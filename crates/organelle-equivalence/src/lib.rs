@@ -1191,6 +1191,10 @@ pub fn receipt_payload(r: &organelle_host::Receipt) -> Value {
         "valence": format!("{:?}", r.valence),
         "input_hash": r.input_hash,
         "output_hash": r.output_hash,
+        // F6-H10: the granted caps are part of the domain outcome —
+        // stripping them made cross-transport capability differences
+        // invisible to the typed matrix.
+        "granted_capabilities": r.granted_capabilities,
         "truth": truth,
         "provenance": provenance,
     })
@@ -1729,4 +1733,65 @@ pub fn build_typed_scenarios() -> Vec<Scenario> {
             expect: Expectation::ErrContains("Rejected".to_string()),
         },
     ]
+}
+
+// -- F6: hostile review -------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use organelle_host::{CallVerdict, Receipt, ReceiptKind};
+    use organelle_manifest::{Transport, Valence};
+
+    fn receipt_with_caps(caps: Vec<String>) -> Receipt {
+        Receipt {
+            id: "r1".to_string(),
+            ts: "2026-11-18T00:00:00.000000Z".to_string(),
+            seq: 1,
+            kind: ReceiptKind::Invocation,
+            codon: "th".to_string(),
+            op: "sha256".to_string(),
+            manifest_version: "1.0.0".to_string(),
+            caller: "test".to_string(),
+            granted_capabilities: caps,
+            transport: Some(Transport::Mcp),
+            input_hash: "aa".to_string(),
+            output_hash: "bb".to_string(),
+            verdict: CallVerdict::Ok,
+            valence: Valence::Proven,
+            typed_outcome: Some(serde_json::json!({
+                "truth": {"status": "proven", "basis": "test"},
+                "provenance": {
+                    "source": "computed_locally",
+                    "input_hash": "aa",
+                    "produced_by": "th@1.0.0",
+                    "produced_at": "2026-11-18T00:00:00.000000Z"
+                }
+            })),
+            prev: "GENESIS".to_string(),
+            note: None,
+        }
+    }
+
+    /// F6-H10: the receipt payload must keep `granted_capabilities`.
+    /// The payload is the typed matrix's comparison surface; stripping
+    /// the caps makes cross-transport capability differences invisible
+    /// (e.g. one transport binding wider authority than another).
+    #[test]
+    fn f6_receipt_payload_keeps_granted_capabilities() {
+        let a = receipt_with_caps(vec!["equivalence".to_string()]);
+        let b = receipt_with_caps(vec!["equivalence".to_string(), "admin.*".to_string()]);
+        let pa = receipt_payload(&a);
+        let pb = receipt_payload(&b);
+        assert_eq!(
+            pa["granted_capabilities"],
+            serde_json::json!(["equivalence"]),
+            "payload must carry the granted caps"
+        );
+        assert_ne!(
+            organelle_manifest::canonical_json(&pa),
+            organelle_manifest::canonical_json(&pb),
+            "receipts differing only in granted caps must differ in payload"
+        );
+    }
 }

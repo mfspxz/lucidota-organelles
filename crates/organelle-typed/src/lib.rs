@@ -81,14 +81,16 @@
 //! - No bincode transport, no dynamic executor, no Capacity/Clearance
 //!   migration — those belong to other families / backlog items.
 
-use organelle_host::{CallContext, CallError, Host, HostRef, Organelle, OrganelleError};
+use organelle_host::{
+    CallContext, CallError, Host, HostRef, Organelle, OrganelleError, RoutePolicy,
+};
 use organelle_manifest::{
-    hash_value, utc_now_iso, validate_input_against_schema, validate_manifest_json, ManifestError,
-    OrganelleManifest, Transport,
+    hash_value, utc_now_iso, validate_input_against_schema, validate_manifest_json,
+    validate_schema_shape, ManifestError, OrganelleManifest, Transport,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
@@ -357,24 +359,19 @@ fn validate_term_array(
     }
 }
 
-fn valid_output_schema(schema: &Value) -> Option<String> {
-    let obj = schema.as_object()?;
-    if let Some(t) = obj.get("type") {
-        let ok = matches!(
-            t.as_str(),
-            Some("object")
-                | Some("array")
-                | Some("string")
-                | Some("number")
-                | Some("integer")
-                | Some("boolean")
-                | Some("null")
-        );
-        if !ok {
-            return Some("output_schema.type is not a known JSON type".to_string());
-        }
+/// F6-H7: output schemas are validated with the same deep checker
+/// the October validator runs over input schemas
+/// (`validate_schema_shape`: type / required / properties / items,
+/// recursive) — the old top-level-type-only check silently ignored
+/// malformed constraints at runtime. Called from
+/// `validate_manifest_v1`; kept as a function so the call site stays
+/// one line.
+fn validate_output_schema(schema: &Value, path: &str, errs: &mut Vec<ManifestError>) {
+    if !schema.is_object() {
+        errs.push(manifest_err(path, "must be a JSON object"));
+        return;
     }
-    None
+    errs.extend(validate_schema_shape(schema, path));
 }
 
 /// Validate a typed manifest against the loaded ontology locks.
@@ -465,14 +462,7 @@ pub fn validate_manifest_v1(
                 "must be non-empty",
             ));
         }
-        if let Some(msg) = valid_output_schema(&tc.output_schema) {
-            errs.push(manifest_err(format!("{p}.output_schema"), msg));
-        } else if !tc.output_schema.is_object() {
-            errs.push(manifest_err(
-                format!("{p}.output_schema"),
-                "must be a JSON object",
-            ));
-        }
+        validate_output_schema(&tc.output_schema, &format!("{p}.output_schema"), &mut errs);
     }
 
     if errs.is_empty() {
@@ -1147,8 +1137,20 @@ pub enum TypedDispatchError {
     MissingReceipt(String),
     /// Host receipt lacks `typed_outcome`: the adapter/host typed
     /// path did not run for a typed call (adapter/host mismatch).
-    MissingTypedOutcome(String),
-    MalformedTypedOutcome(String),
+    /// Carries the receipt id — the host call DID execute (and may
+    /// have had side effects), so the caller needs the id to audit
+    /// it (F6-H3: the old variant discarded the id the dispatcher
+    /// held).
+    MissingTypedOutcome {
+        receipt_id: String,
+        message: String,
+    },
+    /// The recorded typed outcome does not decode as truth +
+    /// provenance. Carries the receipt id for the same reason.
+    MalformedTypedOutcome {
+        receipt_id: String,
+        message: String,
+    },
 }
 
 impl std::fmt::Display for TypedDispatchError {
@@ -1175,11 +1177,11 @@ impl std::fmt::Display for TypedDispatchError {
             }
             TypedDispatchError::Host(e) => write!(f, "host: {e}"),
             TypedDispatchError::MissingReceipt(m) => write!(f, "missing receipt: {m}"),
-            TypedDispatchError::MissingTypedOutcome(m) => {
-                write!(f, "missing typed outcome: {m}")
+            TypedDispatchError::MissingTypedOutcome { message, .. } => {
+                write!(f, "missing typed outcome: {message}")
             }
-            TypedDispatchError::MalformedTypedOutcome(m) => {
-                write!(f, "malformed typed outcome: {m}")
+            TypedDispatchError::MalformedTypedOutcome { message, .. } => {
+                write!(f, "malformed typed outcome: {message}")
             }
         }
     }
@@ -1208,20 +1210,24 @@ impl TypedDispatchError {
                 organelle_host::CallVerdict::Failed => "Failed",
             },
             TypedDispatchError::MissingReceipt(_)
-            | TypedDispatchError::MissingTypedOutcome(_)
-            | TypedDispatchError::MalformedTypedOutcome(_)
+            | TypedDispatchError::MissingTypedOutcome { .. }
+            | TypedDispatchError::MalformedTypedOutcome { .. }
             | TypedDispatchError::OracleUnavailable(_)
             | TypedDispatchError::GovernUnavailable(_) => "Failed",
         }
     }
 
-    /// The host receipt id, when one exists. Only host refusals carry
-    /// one; pre-host refusals (envelope, ontology, PT Coin, oracle,
-    /// govern) return the empty string — no invocation reached the
-    /// membrane, so no host receipt exists (F3-G4 boundary, kept).
+    /// The host receipt id, when one exists. Host refusals carry
+    /// one; so do the typed-outcome failures (the host call DID
+    /// execute — F6-H3). Pre-host refusals (envelope, ontology, PT
+    /// Coin, oracle, govern) return the empty string — no invocation
+    /// reached the membrane, so no host receipt exists (F3-G4
+    /// boundary, kept).
     pub fn receipt_id(&self) -> String {
         match self {
             TypedDispatchError::Host(e) => e.receipt_id.clone(),
+            TypedDispatchError::MissingTypedOutcome { receipt_id, .. }
+            | TypedDispatchError::MalformedTypedOutcome { receipt_id, .. } => receipt_id.clone(),
             _ => String::new(),
         }
     }
@@ -1324,6 +1330,23 @@ pub fn discover_typed_manifests_dir(
             }
         }
     }
+    // F6-H3: duplicate codons within one discovery batch are
+    // refused (atomic: none recorded) — last-win would silently
+    // pick one manifest over another.
+    {
+        let mut seen = BTreeSet::new();
+        for m in &parsed {
+            if !seen.insert(m.base.codon.clone()) {
+                errs.push(manifest_err(
+                    format!("discovery:{}", m.base.codon),
+                    format!(
+                        "duplicate codon \"{}\" in one discovery batch",
+                        m.base.codon
+                    ),
+                ));
+            }
+        }
+    }
     if errs.is_empty() {
         Ok(parsed)
     } else {
@@ -1392,6 +1415,12 @@ pub struct TypedDispatcher {
     /// by `register_typed` (with an implementation) and by
     /// `load_manifests_dir` (manifests only, ParkWreck semantics).
     manifests: RwLock<HashMap<String, OrganelleManifestV1>>,
+    /// Codons with a typed implementation registered via
+    /// `register_typed` (F6-H3). A manifest without an implementation
+    /// is discovery-only: dispatch refuses it before the host call,
+    /// so an untyped organelle behind the codon never executes for a
+    /// typed call that is then reported as failed.
+    impls: RwLock<HashSet<String>>,
     pt_coin: Box<dyn PtCoinAdmission>,
     /// Live role/state oracle (F4, GAP F4-G1). `None` = unconfigured:
     /// dispatch proceeds on host grants alone and the Phase 0 TOCTOU
@@ -1410,6 +1439,7 @@ impl TypedDispatcher {
             host,
             locks: RwLock::new(locks),
             manifests: RwLock::new(HashMap::new()),
+            impls: RwLock::new(HashSet::new()),
             pt_coin: Box::new(NoPtCoinAdmission),
             oracle: None,
             govern: None,
@@ -1425,6 +1455,7 @@ impl TypedDispatcher {
             host,
             locks: RwLock::new(locks),
             manifests: RwLock::new(HashMap::new()),
+            impls: RwLock::new(HashSet::new()),
             pt_coin,
             oracle: None,
             govern: None,
@@ -1476,15 +1507,40 @@ impl TypedDispatcher {
     /// dispatch time (stage 3 re-resolution); a lock change that
     /// invalidates a registered manifest fails its next dispatch
     /// fail-closed rather than silently un-registering it.
-    pub fn insert_lock(&self, lock: OntologyLock) {
+    ///
+    /// F6-H6: a GO-50 lock is refused unless its recorded sha matches
+    /// the pinned constant — the pin is the only thing tying the
+    /// in-memory lock to the countersigned board file. This catches
+    /// operator error (a stale/wrong lock file), not a lying caller:
+    /// the sha is self-reported, and anyone who can call this can
+    /// construct a rogue registry directly. DO/CO locks have no pin
+    /// (no const exists for them) and are accepted as before.
+    pub fn insert_lock(&self, lock: OntologyLock) -> Result<(), String> {
+        if lock.id == GO50_LOCK_ID && lock.source_sha256 != GO50_LOCK_SHA256 {
+            return Err(format!(
+                "refusing GO-50 lock with source_sha256 {}: does not match the pinned {}",
+                lock.source_sha256, GO50_LOCK_SHA256
+            ));
+        }
         self.locks.write().unwrap().insert(lock);
+        Ok(())
     }
 
     /// Register a typed organelle: validate its V1 manifest against
     /// the locks, wrap it in the erased adapter, register the base
-    /// manifest + adapter on the host, and index the V1 manifest.
-    /// The host registration happens BEFORE the index insert, so a
-    /// failed host registration leaves the typed index untouched.
+    /// manifest + adapter on the host, pin the host route to the
+    /// typed version, and index the V1 manifest. The host
+    /// registration happens BEFORE the index insert, so a failed host
+    /// registration leaves the typed index untouched.
+    ///
+    /// F6-H3: the route pin is load-bearing. `RoutePolicy::Latest`
+    /// resolves to the LAST registered version, so a later direct
+    /// host registration of the same codon would otherwise shadow
+    /// the typed adapter — dispatch would execute the untyped
+    /// organelle and then fail with MissingTypedOutcome. Pinning
+    /// keeps typed dispatch on the typed implementation; an operator
+    /// who wants to re-route a typed codon calls `Host::set_route`
+    /// explicitly.
     pub fn register_typed<T: TypedOrganelle + 'static>(
         &self,
         organelle: T,
@@ -1495,9 +1551,17 @@ impl TypedDispatcher {
         };
         let manifest_v1 = adapter.manifest_v1().clone();
         let codon = manifest_v1.base.codon.clone();
+        let version = manifest_v1.base.version.clone();
         self.host
             .register(Arc::new(adapter))
             .map_err(TypedRegisterError::Host)?;
+        if let Err(e) = self
+            .host
+            .set_route(&codon, RoutePolicy::Pinned(version.clone()))
+        {
+            return Err(TypedRegisterError::Host(vec![manifest_err("route", e)]));
+        }
+        self.impls.write().unwrap().insert(codon.clone());
         self.manifests.write().unwrap().insert(codon, manifest_v1);
         Ok(())
     }
@@ -1508,11 +1572,35 @@ impl TypedDispatcher {
     /// Implementations are NOT registered by discovery — they still
     /// register via `register_typed` (ParkWreck semantics: dir-load
     /// only records manifests).
+    ///
+    /// F6-H3: duplicate codons are refused, both within the batch
+    /// (checked in `discover_typed_manifests_dir`) and against the
+    /// already-indexed manifests (checked here, before any insert,
+    /// so the load stays atomic). Discovery never silently overwrites
+    /// a registered or previously discovered manifest.
     pub fn load_manifests_dir(&self, dir: &Path) -> Result<Vec<String>, Vec<ManifestError>> {
         let manifests = {
             let locks = self.locks.read().unwrap();
             discover_typed_manifests_dir(dir, &locks)?
         };
+        let mut errs: Vec<ManifestError> = Vec::new();
+        {
+            let index = self.manifests.read().unwrap();
+            for m in &manifests {
+                if index.contains_key(&m.base.codon) {
+                    errs.push(manifest_err(
+                        format!("discovery:{}", m.base.codon),
+                        format!(
+                            "codon \"{}\" is already indexed; discovery never overwrites",
+                            m.base.codon
+                        ),
+                    ));
+                }
+            }
+        }
+        if !errs.is_empty() {
+            return Err(errs);
+        }
         let mut codons = Vec::new();
         let mut index = self.manifests.write().unwrap();
         for m in manifests {
@@ -1576,6 +1664,17 @@ impl TypedDispatcher {
                 envelope.codon
             ))
         })?;
+        // F6-H3: a manifest without a registered typed implementation
+        // is discovery-only — refuse BEFORE the host call. Without
+        // this, dispatch would execute the untyped organelle behind
+        // the codon (side effects included) and then fail with
+        // MissingTypedOutcome.
+        if !self.impls.read().unwrap().contains(&envelope.codon) {
+            return Err(TypedDispatchError::NotTyped(format!(
+                "codon \"{}\" has a V1 manifest but no typed implementation registered (discovery-only); register via register_typed",
+                envelope.codon
+            )));
+        }
         {
             let locks = self.locks.read().unwrap();
             let mut errs = Vec::new();
@@ -1704,19 +1803,28 @@ impl TypedDispatcher {
                 ok.receipt_id
             ))
         })?;
-        let typed = receipt.typed_outcome.ok_or_else(|| {
-            TypedDispatchError::MissingTypedOutcome(format!(
-                "receipt {} for typed call {}.{} carries no typed outcome",
-                ok.receipt_id, envelope.codon, envelope.op
-            ))
+        let typed =
+            receipt
+                .typed_outcome
+                .ok_or_else(|| TypedDispatchError::MissingTypedOutcome {
+                    receipt_id: ok.receipt_id.clone(),
+                    message: format!(
+                        "receipt {} for typed call {}.{} carries no typed outcome",
+                        ok.receipt_id, envelope.codon, envelope.op
+                    ),
+                })?;
+        let truth: ClaimTruth = serde_json::from_value(
+            typed.get("truth").cloned().unwrap_or(Value::Null),
+        )
+        .map_err(|e| TypedDispatchError::MalformedTypedOutcome {
+            receipt_id: ok.receipt_id.clone(),
+            message: format!("truth: {e}"),
         })?;
-        let truth: ClaimTruth =
-            serde_json::from_value(typed.get("truth").cloned().unwrap_or(Value::Null))
-                .map_err(|e| TypedDispatchError::MalformedTypedOutcome(format!("truth: {e}")))?;
         let provenance: PayloadProvenance =
             serde_json::from_value(typed.get("provenance").cloned().unwrap_or(Value::Null))
-                .map_err(|e| {
-                    TypedDispatchError::MalformedTypedOutcome(format!("provenance: {e}"))
+                .map_err(|e| TypedDispatchError::MalformedTypedOutcome {
+                    receipt_id: ok.receipt_id.clone(),
+                    message: format!("provenance: {e}"),
                 })?;
         Ok(TypedCallOk {
             output: ok.output,
@@ -2480,5 +2588,286 @@ mod tests {
     fn typed_dispatcher_is_send_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<TypedDispatcher>();
+    }
+
+    // -- F6: hostile review (adversarial tests) -------------------------
+
+    /// F6: untyped organelle with a side-effect counter, for proving
+    /// the dispatcher never executes a discovery-only codon and never
+    /// routes to a shadowing untyped registration.
+    struct CountingEcho {
+        manifest: OrganelleManifest,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Organelle for CountingEcho {
+        fn manifest(&self) -> OrganelleManifest {
+            self.manifest.clone()
+        }
+
+        fn handle(
+            &self,
+            _ctx: &CallContext,
+            _host: &dyn HostRef,
+            _op: &str,
+            input: Value,
+        ) -> Result<Value, OrganelleError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(input)
+        }
+    }
+
+    fn write_v1(dir: &Path, name: &str, m: &OrganelleManifestV1) {
+        let s = serde_json::to_string(m).unwrap();
+        std::fs::write(dir.join(name), s).unwrap();
+    }
+
+    /// F6 (prove-sound): ontology term edge cases are rejected at
+    /// validation — whitespace-only, trailing-space, lowercase, and
+    /// duplicate terms are all unknown to the lock (exact match).
+    #[test]
+    fn f6_ontology_term_edge_cases_rejected() {
+        let locks = LockRegistry::with_go50();
+        for terms in [
+            vec!["   ".to_string()],
+            vec!["TOOL ".to_string()],
+            vec!["tool".to_string()],
+            vec!["TOOL".to_string(), "TOOL".to_string()],
+            vec!["TOOL".to_string(), "".to_string()],
+        ] {
+            let mut m = good_v1("te");
+            m.ontology.go = terms.clone();
+            let errs = validate_manifest_v1(&m, &locks).unwrap_err();
+            assert!(
+                !errs.is_empty(),
+                "terms {terms:?} must be rejected, validated clean"
+            );
+        }
+    }
+
+    /// F6 (prove-sound): a whitespace-only caller is rejected at
+    /// stage 1, like an empty caller.
+    #[test]
+    fn f6_whitespace_caller_rejected() {
+        let d = dispatcher_with_echo();
+        let err = d
+            .dispatch(InvocationEnvelope::native(
+                "   ",
+                "te",
+                "echo",
+                serde_json::json!({"text": "x"}),
+            ))
+            .unwrap_err();
+        assert!(matches!(err, TypedDispatchError::InvalidEnvelope(_)));
+    }
+
+    /// F6 (prove-sound): replacing the GO-50 lock under a registered
+    /// manifest fails the NEXT dispatch fail-closed (stage 3
+    /// re-resolution), it does not silently keep serving.
+    #[test]
+    fn f6_lock_replacement_fails_next_dispatch() {
+        let d = dispatcher_with_echo();
+        let mut lock = OntologyLock::go50();
+        lock.terms.remove("TOOL");
+        let _ = d.insert_lock(lock);
+        let err = d
+            .dispatch(InvocationEnvelope::native(
+                "test",
+                "te",
+                "echo",
+                serde_json::json!({"text": "x"}),
+            ))
+            .unwrap_err();
+        assert!(matches!(err, TypedDispatchError::OntologyRefused(_)));
+    }
+
+    /// F6-H3: two V1 manifests for the same codon in one discovery
+    /// batch must be rejected (atomic: none recorded), not last-win.
+    #[test]
+    fn f6_discovery_duplicate_codons_in_one_batch_rejected() {
+        let d = TypedDispatcher::new(Host::new(), LockRegistry::with_go50());
+        let dir = temp_dir("f6-dup-batch");
+        write_v1(&dir, "a.json", &good_v1("dd"));
+        let mut other = good_v1("dd");
+        other.base.description = "a different dd".to_string();
+        write_v1(&dir, "b.json", &other);
+        let errs = d.load_manifests_dir(&dir).unwrap_err();
+        assert!(!errs.is_empty());
+        assert!(
+            d.typed_manifest("dd").is_none(),
+            "atomic: no duplicate-codon manifest recorded"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F6-H3: discovery must not silently overwrite an already-indexed
+    /// manifest (registered or previously discovered).
+    #[test]
+    fn f6_discovery_overwrite_of_registered_codon_rejected() {
+        let d = dispatcher_with_echo();
+        let dir = temp_dir("f6-dup-shadow");
+        let mut other = good_v1("te");
+        other.ontology.go = vec!["PROCESS".to_string()];
+        write_v1(&dir, "te.json", &other);
+        let errs = d.load_manifests_dir(&dir).unwrap_err();
+        assert!(!errs.is_empty());
+        let kept = d.typed_manifest("te").expect("original intact");
+        assert_eq!(kept.ontology.go, vec!["TOOL", "PROCESS"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F6-H3: a codon with a discovered V1 manifest but NO typed
+    /// implementation must be refused BEFORE the host call — the
+    /// untyped organelle behind the codon must never execute (its
+    /// side effects would otherwise run, then the dispatcher would
+    /// report failure with no receipt id).
+    #[test]
+    fn f6_dispatch_to_discovery_only_codon_refused_without_execution() {
+        let host = Host::new();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        host.register(Arc::new(CountingEcho {
+            manifest: base_manifest("ce"),
+            calls: calls.clone(),
+        }))
+        .expect("untyped ce must register");
+        let d = TypedDispatcher::new(host, LockRegistry::with_go50());
+        let dir = temp_dir("f6-disc-only");
+        write_v1(&dir, "ce.json", &good_v1("ce"));
+        d.load_manifests_dir(&dir).expect("discovery must load");
+        let err = d
+            .dispatch(InvocationEnvelope::native(
+                "test",
+                "ce",
+                "echo",
+                serde_json::json!({"text": "x"}),
+            ))
+            .unwrap_err();
+        match err {
+            TypedDispatchError::NotTyped(msg) => {
+                assert!(msg.contains("discovery-only"), "message: {msg}");
+            }
+            other => panic!("expected NotTyped(discovery-only), got {other:?}"),
+        }
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the untyped organelle must not have executed"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F6-H3: a later direct host registration of the same codon must
+    /// not shadow the typed adapter. `RoutePolicy::Latest` resolves
+    /// to the LAST registered version, so without pinning, a direct
+    /// untyped registration steals typed dispatch (host succeeds,
+    /// dispatcher fails with MissingTypedOutcome).
+    #[test]
+    fn f6_register_typed_pins_route_against_later_shadow() {
+        let host = Host::new();
+        let d = TypedDispatcher::new(host.clone(), LockRegistry::with_go50());
+        d.register_typed(EchoTyped {
+            manifest: good_v1("te"),
+        })
+        .expect("echo must register");
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut shadow = base_manifest("te");
+        shadow.version = "9.9.9".to_string();
+        host.register(Arc::new(CountingEcho {
+            manifest: shadow,
+            calls: calls.clone(),
+        }))
+        .expect("untyped shadow must register");
+        let ok = d
+            .dispatch(InvocationEnvelope::native(
+                "test",
+                "te",
+                "echo",
+                serde_json::json!({"text": "still typed"}),
+            ))
+            .expect("typed dispatch must still reach the typed adapter");
+        assert_eq!(ok.output, serde_json::json!({"echoed": "still typed"}));
+        assert_eq!(ok.truth.status, TruthStatus::Candidate);
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the untyped shadow must never have executed"
+        );
+    }
+
+    /// F6-H6: a GO-50 lock whose recorded sha does not match the
+    /// pinned constant must be refused — the pin is the only thing
+    /// tying the in-memory lock to the countersigned board file.
+    #[test]
+    fn f6_go50_lock_sha_pin() {
+        let d = dispatcher_with_echo();
+        let mut bad = OntologyLock::go50();
+        bad.source_sha256 = "0".repeat(64);
+        let err = d.insert_lock(bad).unwrap_err();
+        assert!(err.contains("pinned"), "{err}");
+        assert_eq!(
+            d.locks().get("GO-50").unwrap().source_sha256,
+            GO50_LOCK_SHA256,
+            "a wrong-sha GO-50 lock must not replace the pinned lock"
+        );
+        // A correctly pinned GO-50 lock and an unpinned DO-25 lock
+        // still insert.
+        assert!(d.insert_lock(OntologyLock::go50()).is_ok());
+        assert!(d
+            .insert_lock(OntologyLock {
+                id: "DO-25".to_string(),
+                version: "v1".to_string(),
+                status: "test".to_string(),
+                source: "test".to_string(),
+                source_sha256: "0".repeat(64),
+                terms: ["GATE".to_string()].into_iter().collect(),
+            })
+            .is_ok());
+    }
+
+    /// F6-H3: the typed-outcome failures carry the receipt id of the
+    /// host call that executed — the dispatcher held it and the old
+    /// variants discarded it.
+    #[test]
+    fn f6_typed_outcome_errors_carry_receipt_id() {
+        let e = TypedDispatchError::MissingTypedOutcome {
+            receipt_id: "r-abc".to_string(),
+            message: "m".to_string(),
+        };
+        assert_eq!(e.receipt_id(), "r-abc");
+        assert_eq!(e.verdict(), "Failed");
+        let e = TypedDispatchError::MalformedTypedOutcome {
+            receipt_id: "r-def".to_string(),
+            message: "m".to_string(),
+        };
+        assert_eq!(e.receipt_id(), "r-def");
+        assert_eq!(e.verdict(), "Failed");
+    }
+
+    /// F6-H7 (F3-G7 follow-up): the output-schema check must be deep,
+    /// not top-level-type-only. A malformed `required` (string, not
+    /// array) or an unknown property type must reject the manifest —
+    /// otherwise output validation silently ignores the malformed
+    /// constraint at runtime.
+    #[test]
+    fn f6_deep_output_schema_rejected() {
+        let locks = LockRegistry::with_go50();
+        let mut bad_required = good_v1("te");
+        bad_required.typed_contracts[0].output_schema = serde_json::json!({
+            "type": "object", "required": "nope",
+            "properties": {"echoed": {"type": "string"}}
+        });
+        assert!(
+            validate_manifest_v1(&bad_required, &locks).is_err(),
+            "string `required` must be rejected"
+        );
+        let mut bad_prop = good_v1("te");
+        bad_prop.typed_contracts[0].output_schema = serde_json::json!({
+            "type": "object",
+            "properties": {"echoed": {"type": "bogus"}}
+        });
+        assert!(
+            validate_manifest_v1(&bad_prop, &locks).is_err(),
+            "unknown property type must be rejected"
+        );
     }
 }

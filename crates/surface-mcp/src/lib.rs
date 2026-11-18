@@ -90,10 +90,27 @@ pub fn generate_tools_typed(dispatcher: &TypedDispatcher) -> Vec<McpTool> {
             if let Some(t) = typed {
                 description.push_str(&format!(" [output: {}]", t.output_type));
             }
+            let mut schema = with_envelope_fields(&c.input_schema);
+            // F6-H5: the dispatcher rejects an empty caller at stage 1,
+            // before grant verification, so a grant-only typed call can
+            // never succeed — advertise `caller` as required on the
+            // typed surface. The untyped surface genuinely allows
+            // grant-only calls (caller from the grant subject), so only
+            // the typed generator adds it.
+            if let Some(obj) = schema.as_object_mut() {
+                let req = obj
+                    .entry("required")
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                if let Some(arr) = req.as_array_mut() {
+                    if !arr.iter().any(|r| r == "caller") {
+                        arr.push(Value::String("caller".to_string()));
+                    }
+                }
+            }
             tools.push(McpTool {
                 name: format!("{}.{}", m.base.name, c.op),
                 description,
-                input_schema: with_envelope_fields(&c.input_schema),
+                input_schema: schema,
                 codon: m.base.codon.clone(),
                 op: c.op.clone(),
             });
@@ -189,6 +206,11 @@ pub fn dispatch(host: &Host, tools: &[McpTool], msg: &Value) -> Option<Value> {
                             serde_json::json!({
                                 "content": [{"type": "text", "text": format!("{:?}: {}", e.verdict, e.reason)}],
                                 "isError": true,
+                                // F6-H2: the denial's receipt id rides
+                                // with the error, like the REST and unix
+                                // surfaces — a refusal without a receipt
+                                // is a bug.
+                                "receipt": e.receipt_id,
                             }),
                         ),
                     }
@@ -290,6 +312,11 @@ pub fn dispatch_typed(
                             serde_json::json!({
                                 "content": [{"type": "text", "text": format!("{}: {}", e.verdict(), e)}],
                                 "isError": true,
+                                // F6-H2: the denial's receipt id rides
+                                // with the error, like the REST and unix
+                                // surfaces (empty for pre-host refusals,
+                                // which emit no receipt).
+                                "receipt": e.receipt_id(),
                             }),
                         ),
                     }
@@ -676,5 +703,110 @@ mod tests {
         let tools = generate_tools_typed(&d);
         let resp = typed_tools_call(&d, &tools, 1, "kv-store.put", serde_json::json!({}));
         assert_eq!(resp["error"]["code"], serde_json::json!(-32602));
+    }
+
+    // -- F6: hostile review ----------------------------------------------
+
+    /// F6-H2: a typed denial over MCP must carry the receipt id, like
+    /// the REST and unix surfaces do. A refusal without a receipt is
+    /// a bug (host doctrine) — the caller cannot audit the denial.
+    #[test]
+    fn f6_typed_denial_carries_receipt() {
+        let d = typed_dispatcher();
+        let tools = generate_tools_typed(&d);
+        let resp = typed_tools_call(
+            &d,
+            &tools,
+            1,
+            "typed-hash.sha256",
+            serde_json::json!({"caller": "test", "text": "abc"}),
+        );
+        assert_eq!(resp["result"]["isError"], serde_json::json!(true));
+        let rid = resp["result"]["receipt"]
+            .as_str()
+            .expect("denial must carry a receipt id");
+        assert!(!rid.is_empty());
+        let r = d.host().receipt_by_id(rid).expect("receipt resolves");
+        assert_eq!(r.codon, "th");
+        assert_eq!(r.op, "sha256");
+        assert_eq!(r.verdict, organelle_host::CallVerdict::Denied);
+    }
+
+    /// F6-H2 (untyped twin): the untyped MCP error arm drops the
+    /// receipt id too.
+    #[test]
+    fn f6_untyped_denial_carries_receipt() {
+        let h = host();
+        let tools = generate_tools(&h);
+        let msg = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "kv-store.put",
+                       "arguments": {"caller": "test", "key": "a", "value": 1}},
+        });
+        let resp = dispatch(&h, &tools, &msg).expect("response");
+        assert_eq!(resp["result"]["isError"], serde_json::json!(true));
+        let rid = resp["result"]["receipt"]
+            .as_str()
+            .expect("denial must carry a receipt id");
+        assert!(!rid.is_empty());
+        let r = h.receipt_by_id(rid).expect("receipt resolves");
+        assert_eq!(r.codon, "kv");
+        assert_eq!(r.verdict, organelle_host::CallVerdict::Denied);
+    }
+
+    /// F6-H5: the typed MCP schema must advertise `caller` as
+    /// required — the dispatcher rejects an empty caller at stage 1,
+    /// before grant verification, so a grant-only typed call can
+    /// never succeed. The untyped surface genuinely allows
+    /// grant-only calls (caller from the grant subject), so only the
+    /// typed generator changes.
+    #[test]
+    fn f6_typed_tool_schema_requires_caller() {
+        let d = typed_dispatcher();
+        let tools = generate_tools_typed(&d);
+        for t in &tools {
+            let req = t.input_schema["required"]
+                .as_array()
+                .expect("typed tool schema has required");
+            assert!(
+                req.iter().any(|r| r == "caller"),
+                "tool {} must require caller: {}",
+                t.name,
+                t.input_schema
+            );
+        }
+        // And the untyped schema still does not (grant-only is valid
+        // there).
+        let h = host();
+        let untyped = generate_tools(&h);
+        let put = untyped.iter().find(|t| t.name == "kv-store.put").unwrap();
+        let req = put.input_schema["required"].as_array().unwrap();
+        assert!(!req.iter().any(|r| r == "caller"));
+    }
+
+    /// F6 (prove-sound): smuggled `capabilities` on a typed MCP call
+    /// are stripped before the envelope is built — if stripping
+    /// broke, the dispatcher's grant-XOR-capabilities check would
+    /// reject the call. A valid grant + smuggled caps succeeds.
+    #[test]
+    fn f6_typed_capabilities_smuggled_are_stripped() {
+        let d = typed_dispatcher();
+        let tools = generate_tools_typed(&d);
+        let grant = d.host().issue_grant("test", vec![], 300);
+        let resp = typed_tools_call(
+            &d,
+            &tools,
+            1,
+            "typed-hash.sha256",
+            serde_json::json!({
+                "grant": grant, "caller": "test", "text": "abc",
+                "capabilities": ["admin.*", "hash"],
+            }),
+        );
+        assert_eq!(resp["result"]["isError"], serde_json::json!(false));
+        assert_eq!(
+            resp["result"]["truth"]["status"],
+            serde_json::json!("proven")
+        );
     }
 }

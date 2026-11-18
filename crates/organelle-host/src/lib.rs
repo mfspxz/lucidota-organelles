@@ -467,19 +467,42 @@ struct HostInner {
     /// traces may exercise at most the intersection of the calling
     /// organelle's manifest grants and this domain — a grant for capability
     /// X cannot be escalated to capability Y through a nested call (P1
-    /// lane 3). Trace ids are never reused, so an entry that leaks (panic
-    /// in a handler) cannot authorize any other invocation.
+    /// lane 3). A leaked entry (panic in a handler — F6-H4-adjacent,
+    /// deferred) can only narrow a later call under a reused trace id,
+    /// never widen it: the domain is consulted as an intersection, so
+    /// a stale entry over-restricts, it cannot authorize.
     grant_domains: HashMap<String, Vec<String>>,
     /// Typed-outcome stash (GO-50 Phase 1, family F3): trace_id ->
     /// `{"truth": ..., "provenance": ...}` recorded by a typed
     /// organelle's erased adapter during `handle()`; consumed by
     /// `invoke_resolved` when it emits the invocation receipt. Entries
-    /// are taken (removed) on every path out of `invoke_resolved`, so a
-    /// stash entry never outlives its invocation — except when a
-    /// handler panics after recording, which leaks one small value per
-    /// panicked typed call. Trace ids are never reused, so a leaked
-    /// entry cannot attribute to any other invocation.
+    /// are taken (removed) on every path out of `invoke_resolved`,
+    /// including a handler panic — a `TypedOutcomeGuard` removes the
+    /// entry on unwind (F6-H4). Without the guard, a panic after
+    /// recording leaked the entry, and trace ids ARE reusable on the
+    /// native path (the dispatcher honors caller-supplied trace ids),
+    /// so a later call could pick up another invocation's truth and
+    /// provenance.
     typed_outcomes: HashMap<String, Value>,
+}
+
+/// F6-H4: removes the typed-outcome stash entry for one trace id
+/// when dropped — including on unwind. Created in `invoke_resolved`
+/// before `handle()` runs; on the normal path the explicit remove
+/// below takes the entry first and the guard's drop is a no-op. The
+/// drop never unwraps the lock: a poisoned lock must not turn a
+/// panic into an abort.
+struct TypedOutcomeGuard<'a> {
+    host: &'a Host,
+    trace_id: String,
+}
+
+impl Drop for TypedOutcomeGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut inner) = self.host.inner.write() {
+            inner.typed_outcomes.remove(&self.trace_id);
+        }
+    }
 }
 
 /// parkwreck-organelle-host. Share via `Arc<Host>`; all methods take `&self`.
@@ -1160,6 +1183,13 @@ impl Host {
         input: Value,
     ) -> Result<CallOk, CallError> {
         let binding = rc.binding.clone();
+        // F6-H4: the stash entry must not outlive this invocation even
+        // if handle() panics — the guard removes it on unwind (on the
+        // normal path the explicit remove below takes it first).
+        let _typed_guard = TypedOutcomeGuard {
+            host: self,
+            trace_id: ctx.trace_id.clone(),
+        };
         let (verdict, output_hash, valence, note, result): (
             CallVerdict,
             String,
@@ -1189,8 +1219,9 @@ impl Host {
         // GO-50 F3: a typed organelle's adapter records its truth +
         // provenance under this trace id during handle(); attach it to
         // the receipt on success. Taken (removed) on every path so the
-        // stash never outlives the invocation. Untyped invocations
-        // record nothing and get None, exactly like pre-F3 receipts.
+        // stash never outlives the invocation; the guard above covers
+        // the panic path too (F6-H4). Untyped invocations record
+        // nothing and get None, exactly like pre-F3 receipts.
         // A failed invocation never carries a typed outcome: the
         // adapter records only after successful typed execution, and a
         // stale entry (buggy adapter) is dropped, not attached.
@@ -3199,6 +3230,86 @@ mod tests {
         assert_eq!(err.verdict, CallVerdict::Failed);
         let receipt = h.receipt_by_id(&err.receipt_id).unwrap();
         assert!(receipt.typed_outcome.is_none());
+        assert!(h.verify_chain().is_ok());
+    }
+
+    // -- F6: hostile review ----------------------------------------------
+
+    /// Organelle that records a typed outcome and then panics — the
+    /// F3-G6 stash-leak vector: the stash entry is removed only after
+    /// handle() returns, so a panic leaves it behind for a later
+    /// call to pick up.
+    struct PanicRecorder {
+        manifest: OrganelleManifest,
+    }
+
+    impl Organelle for PanicRecorder {
+        fn manifest(&self) -> OrganelleManifest {
+            self.manifest.clone()
+        }
+        fn handle(
+            &self,
+            ctx: &CallContext,
+            host: &dyn HostRef,
+            _op: &str,
+            _input: Value,
+        ) -> Result<Value, OrganelleError> {
+            host.record_typed_outcome(
+                &ctx.trace_id,
+                serde_json::json!({
+                    "truth": {"status": "proven", "basis": "test"},
+                    "provenance": {
+                        "source": "computed_locally",
+                        "input_hash": "aa",
+                        "produced_by": "pr@1.0.0",
+                        "produced_at": "2026-11-18T00:00:00.000000Z"
+                    }
+                }),
+            );
+            panic!("f6: handler panics after recording a typed outcome");
+        }
+    }
+
+    /// F6-H4: a handler that records a typed outcome and then panics
+    /// must not leak the stash entry. Trace ids are caller-controlled
+    /// on the native path (the dispatcher honors envelope.trace_id),
+    /// so a later call reusing the same trace id would pick up the
+    /// stale outcome — cross-attributing one invocation's truth and
+    /// provenance to another invocation's receipt.
+    #[test]
+    fn f6_panic_after_record_does_not_leak_stash_entry() {
+        let h = Host::new();
+        h.register(Arc::new(PanicRecorder {
+            manifest: test_manifest("pr", "1.0.0", vec![]),
+        }))
+        .unwrap();
+        h.register(Arc::new(Echo {
+            manifest: test_manifest("te", "1.0.0", vec![]),
+            tag: "v1".into(),
+        }))
+        .unwrap();
+        let trace = "f6-reused-trace-id".to_string();
+        let mut ctx1 = CallContext::new("test", vec![]);
+        ctx1.trace_id = trace.clone();
+        // The panic still propagates (host behavior preserved); the
+        // test only catches it to keep running.
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            h.call(&ctx1, "pr", "echo", serde_json::json!({}))
+        }));
+        assert!(r.is_err(), "the handler panic must propagate");
+        // Same trace id, untyped call: its receipt must carry NO
+        // typed outcome (the stale entry must be gone).
+        let mut ctx2 = CallContext::new("test", vec![]);
+        ctx2.trace_id = trace;
+        let ok = h
+            .call(&ctx2, "te", "echo", serde_json::json!({"x": 1}))
+            .unwrap();
+        let receipt = h.receipt_by_id(&ok.receipt_id).unwrap();
+        assert!(
+            receipt.typed_outcome.is_none(),
+            "stale typed outcome leaked across a reused trace id: {:?}",
+            receipt.typed_outcome
+        );
         assert!(h.verify_chain().is_ok());
     }
 }

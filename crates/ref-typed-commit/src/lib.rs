@@ -794,4 +794,31 @@ mod tests {
             .expect("checked-in manifest must discover + validate");
         assert_eq!(codons, vec!["tc".to_string()]);
     }
+
+    // -- F6: hostile review ----------------------------------------------
+
+    /// F6 (prove-sound): a commit cannot parent itself. The id of
+    /// the genesis commit for this triple is computable, but naming
+    /// it as the parent fails — the parent must pre-exist, and a
+    /// commit's id is derived from its parent, so a cycle would
+    /// require the parent to exist before the child that defines it.
+    #[test]
+    fn f6_commit_cannot_parent_itself() {
+        let d = dispatcher();
+        let value_hash = hash_value(&serde_json::json!("hello"));
+        let genesis_id = hash_value(&serde_json::json!({
+            "key": "self", "parent": "", "value_hash": value_hash,
+        }));
+        let mut env = commit_envelope("self", serde_json::json!("hello"));
+        env.input["parent"] = serde_json::json!(genesis_id);
+        let err = d.dispatch(env).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                organelle_typed::TypedDispatchError::Host(ref e)
+                    if e.verdict == organelle_host::CallVerdict::Failed
+            ),
+            "{err:?}"
+        );
+    }
 }

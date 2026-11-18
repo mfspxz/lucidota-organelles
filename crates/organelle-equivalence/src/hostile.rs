@@ -42,6 +42,9 @@ pub enum HostileToken {
     Expired,
     /// Not a grant at all.
     Malformed,
+    /// Empty string — the no-grant presentation. Must deny as a
+    /// malformed grant, never default-allow onto the native path.
+    Empty,
     /// Honestly issued grant — the attack is in the input or the arrival
     /// transport, not the token.
     Honest,
@@ -134,6 +137,7 @@ pub fn build_hostile_token(host: &Host, case: &HostileCase) -> String {
         HostileToken::CrossOrganelle => host.issue_scoped_grant(sub, "kv", caps, 300),
         HostileToken::Expired => host.issue_grant(sub, caps, 0),
         HostileToken::Malformed => "not-a-grant".to_string(),
+        HostileToken::Empty => String::new(),
         HostileToken::Honest => host.issue_grant(sub, caps, 300),
     }
 }
@@ -604,6 +608,20 @@ pub fn build_typed_hostile_cases() -> Vec<HostileCase> {
             input: serde_json::json!({"key": "hx", "value": 1}),
             capabilities: vec![],
             expect: HostileExpect::deny("missing capability", CallVerdict::Denied),
+            only: None,
+        },
+        // F6: an empty grant is a malformed grant on every typed
+        // transport — never a silent fall-through to the native
+        // (grantless) path.
+        HostileCase {
+            name: "typed-empty-grant",
+            token: HostileToken::Empty,
+            caller_claim: "equivalence",
+            codon: "th",
+            op: "sha256",
+            input: sha.clone(),
+            capabilities: vec![],
+            expect: HostileExpect::deny("malformed grant", CallVerdict::Denied),
             only: None,
         },
         // Positive control: the same honest grant over th.sha256 (a

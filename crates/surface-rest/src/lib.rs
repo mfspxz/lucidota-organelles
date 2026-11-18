@@ -124,7 +124,16 @@ pub fn openapi_json_typed(dispatcher: &TypedDispatcher) -> Value {
                                 "application/json": {
                                     "schema": {
                                         "type": "object",
-                                        "required": ["input"],
+                                        // F6-H5: `caller` is required on
+                                        // the typed surface — the
+                                        // dispatcher rejects an empty
+                                        // caller at stage 1, so a
+                                        // grant-only typed call can
+                                        // never succeed. (The untyped
+                                        // doc keeps caller optional:
+                                        // grant-only calls are valid
+                                        // there.)
+                                        "required": ["caller", "input"],
                                         "properties": {
                                             "caller": {"type": "string", "description": "claimed caller identity; must match the grant's subject"},
                                             "input": c.input_schema,
@@ -272,11 +281,187 @@ fn handle_conn(host: Arc<Host>, mut stream: TcpStream) {
     route_request(&host, req, stream);
 }
 
+/// Parse a call body: JSON, with no `capabilities` (P0:
+/// caller-supplied capability claims are rejected outright —
+/// authority comes only from the host-issued grant). Returns None
+/// after responding 400. Shared by the `/call` routes and the
+/// per-op routes (F6-H1).
+fn parse_call_body(stream: &mut TcpStream, body: &[u8]) -> Option<Value> {
+    let v: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => {
+            respond(
+                stream,
+                400,
+                &serde_json::json!({"ok": false, "error": format!("bad json: {e}")}),
+            );
+            return None;
+        }
+    };
+    if v.get("capabilities").is_some() {
+        respond(
+            stream,
+            400,
+            &serde_json::json!({
+                "ok": false,
+                "error": {"verdict": "Rejected", "reason": "capabilities must be granted, not claimed"},
+                "receipt": "",
+            }),
+        );
+        return None;
+    }
+    Some(v)
+}
+
+/// The grant from the Authorization header (`Bearer <grant>`); empty
+/// when absent, so the host's grant verification denies it — never
+/// default-allow.
+fn bearer_grant(req: &HttpRequest) -> &str {
+    req.authorization
+        .as_deref()
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or("")
+}
+
+/// Split a per-op path (`/api/organelle/{codon}/{op}` or its `/v1/`
+/// twin) into (codon, op). Exactly two non-empty segments after the
+/// prefix; anything else — including the `/call` route itself — is
+/// not a per-op path.
+fn per_op_path<'a>(path: &'a str, prefix: &str) -> Option<(&'a str, &'a str)> {
+    let rest = path.strip_prefix(prefix)?;
+    let (codon, op) = rest.split_once('/')?;
+    if codon.is_empty() || op.is_empty() || op.contains('/') {
+        return None;
+    }
+    Some((codon, op))
+}
+
+/// Execute an untyped call: grant from the Bearer token, caller +
+/// input from the body, codon/op from the caller. Shared by
+/// `POST /api/organelle/call` (codon/op in the body) and
+/// `POST /api/organelle/{codon}/{op}` (codon/op in the path).
+fn run_untyped_call(
+    host: &Host,
+    req: &HttpRequest,
+    mut stream: TcpStream,
+    body: Value,
+    codon: &str,
+    op: &str,
+) {
+    let grant = bearer_grant(req);
+    let caller = body.get("caller").and_then(|c| c.as_str());
+    let input = body.get("input").cloned().unwrap_or(Value::Null);
+    match host.call_with_grant(
+        grant,
+        caller,
+        organelle_manifest::Transport::Rest,
+        codon,
+        op,
+        input,
+    ) {
+        Ok(ok) => {
+            // P1: the receipt id comes from the invocation result —
+            // the exact receipt this invocation emitted — never from
+            // a global "latest receipt" read (which cross-wires under
+            // concurrency).
+            respond(
+                &mut stream,
+                200,
+                &serde_json::json!({"ok": true, "output": ok.output, "receipt": ok.receipt_id}),
+            );
+        }
+        Err(e) => {
+            let status = match e.verdict {
+                organelle_host::CallVerdict::Denied => 400,
+                organelle_host::CallVerdict::Rejected => 400,
+                organelle_host::CallVerdict::Failed => 400,
+                organelle_host::CallVerdict::Ok => 200,
+            };
+            respond(
+                &mut stream,
+                status,
+                &serde_json::json!({
+                    "ok": false,
+                    "error": {"verdict": format!("{:?}", e.verdict), "reason": e.reason},
+                    "receipt": e.receipt_id,
+                }),
+            );
+        }
+    }
+}
+
+/// Execute a typed call through the dispatcher. Shared by
+/// `POST /v1/organelle/call` (codon/op in the body) and
+/// `POST /v1/organelle/{codon}/{op}` (codon/op in the path).
+fn run_typed_call(
+    dispatcher: &TypedDispatcher,
+    req: &HttpRequest,
+    mut stream: TcpStream,
+    body: Value,
+    codon: &str,
+    op: &str,
+) {
+    // The grant travels as a Bearer token; an empty grant is passed
+    // through as Some("") so the host's grant verification denies
+    // it — never default-allowed onto the native path.
+    let grant = bearer_grant(req);
+    let caller = body.get("caller").and_then(|c| c.as_str()).unwrap_or("");
+    let input = body.get("input").cloned().unwrap_or(Value::Null);
+    let envelope = InvocationEnvelope {
+        caller: caller.to_string(),
+        codon: codon.to_string(),
+        op: op.to_string(),
+        input,
+        trace_id: None,
+        capabilities: Vec::new(),
+        transport: organelle_manifest::Transport::Rest,
+        grant: Some(grant.to_string()),
+    };
+    match dispatcher.dispatch(envelope) {
+        Ok(ok) => {
+            respond(
+                &mut stream,
+                200,
+                &serde_json::json!({
+                    "ok": true,
+                    "output": ok.output,
+                    "truth": ok.truth,
+                    "provenance": ok.provenance,
+                    "receipt": ok.receipt_id,
+                }),
+            );
+        }
+        Err(e) => {
+            respond(
+                &mut stream,
+                400,
+                &serde_json::json!({
+                    "ok": false,
+                    "error": {"verdict": e.verdict(), "reason": e.to_string()},
+                    "receipt": e.receipt_id(),
+                }),
+            );
+        }
+    }
+}
+
 /// Route one parsed request against the host's untyped `/api/*`
 /// routes. Split out of `handle_conn` so the typed server can serve
 /// the same routes (same host underneath) alongside its `/v1/*`
 /// routes.
 fn route_request(host: &Arc<Host>, req: HttpRequest, mut stream: TcpStream) {
+    // F6-H1: the per-op path the generated OpenAPI advertises
+    // (POST /api/organelle/{codon}/{op}) — body {caller, input},
+    // grant as Bearer, same P0 rules as the call route.
+    if req.method == "POST" {
+        if let Some((codon, op)) = per_op_path(&req.path, "/api/organelle/") {
+            let Some(body) = parse_call_body(&mut stream, &req.body) else {
+                return;
+            };
+            run_untyped_call(host, &req, stream, body, codon, op);
+            return;
+        }
+    }
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/organelles") => {
             let manifests: Vec<Value> = host
@@ -312,79 +497,20 @@ fn route_request(host: &Arc<Host>, req: HttpRequest, mut stream: TcpStream) {
             );
         }
         ("POST", "/api/organelle/call") => {
-            let body: Value = match serde_json::from_slice(&req.body) {
-                Ok(v) => v,
-                Err(e) => {
-                    respond(
-                        &mut stream,
-                        400,
-                        &serde_json::json!({"ok": false, "error": format!("bad json: {e}")}),
-                    );
-                    return;
-                }
-            };
-            // P0: caller-supplied capability claims are rejected outright —
-            // authority comes only from the host-issued grant.
-            if body.get("capabilities").is_some() {
-                respond(
-                    &mut stream,
-                    400,
-                    &serde_json::json!({
-                        "ok": false,
-                        "error": {"verdict": "Rejected", "reason": "capabilities must be granted, not claimed"},
-                        "receipt": "",
-                    }),
-                );
+            let Some(body) = parse_call_body(&mut stream, &req.body) else {
                 return;
-            }
-            // The grant travels as a Bearer token (Authorization header);
-            // no auth material -> denial, never default-allow.
-            let grant = req
-                .authorization
-                .as_deref()
-                .and_then(|v| v.strip_prefix("Bearer "))
-                .unwrap_or("");
-            let caller = body.get("caller").and_then(|c| c.as_str());
-            let codon = body.get("codon").and_then(|c| c.as_str()).unwrap_or("");
-            let op = body.get("op").and_then(|c| c.as_str()).unwrap_or("");
-            let input = body.get("input").cloned().unwrap_or(Value::Null);
-            match host.call_with_grant(
-                grant,
-                caller,
-                organelle_manifest::Transport::Rest,
-                codon,
-                op,
-                input,
-            ) {
-                Ok(ok) => {
-                    // P1: the receipt id comes from the invocation result —
-                    // the exact receipt this invocation emitted — never from
-                    // a global "latest receipt" read (which cross-wires under
-                    // concurrency).
-                    respond(
-                        &mut stream,
-                        200,
-                        &serde_json::json!({"ok": true, "output": ok.output, "receipt": ok.receipt_id}),
-                    );
-                }
-                Err(e) => {
-                    let status = match e.verdict {
-                        organelle_host::CallVerdict::Denied => 400,
-                        organelle_host::CallVerdict::Rejected => 400,
-                        organelle_host::CallVerdict::Failed => 400,
-                        organelle_host::CallVerdict::Ok => 200,
-                    };
-                    respond(
-                        &mut stream,
-                        status,
-                        &serde_json::json!({
-                            "ok": false,
-                            "error": {"verdict": format!("{:?}", e.verdict), "reason": e.reason},
-                            "receipt": e.receipt_id,
-                        }),
-                    );
-                }
-            }
+            };
+            let codon = body
+                .get("codon")
+                .and_then(|c| c.as_str())
+                .unwrap_or("")
+                .to_string();
+            let op = body
+                .get("op")
+                .and_then(|c| c.as_str())
+                .unwrap_or("")
+                .to_string();
+            run_untyped_call(host, &req, stream, body, &codon, &op);
         }
         _ => respond(
             &mut stream,
@@ -409,6 +535,18 @@ fn handle_conn_typed(dispatcher: Arc<TypedDispatcher>, mut stream: TcpStream) {
             return;
         }
     };
+    // F6-H1: the per-op path the generated OpenAPI advertises
+    // (POST /v1/organelle/{codon}/{op}) — body {caller, input},
+    // grant as Bearer, same P0 rules as the call route.
+    if req.method == "POST" {
+        if let Some((codon, op)) = per_op_path(&req.path, "/v1/organelle/") {
+            let Some(body) = parse_call_body(&mut stream, &req.body) else {
+                return;
+            };
+            run_typed_call(&dispatcher, &req, stream, body, codon, op);
+            return;
+        }
+    }
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/v1/organelles") => {
             // Full V1 manifests (ontology + typed contracts), straight
@@ -428,81 +566,20 @@ fn handle_conn_typed(dispatcher: Arc<TypedDispatcher>, mut stream: TcpStream) {
             respond(&mut stream, 200, &openapi_json_typed(&dispatcher));
         }
         ("POST", "/v1/organelle/call") => {
-            let body: Value = match serde_json::from_slice(&req.body) {
-                Ok(v) => v,
-                Err(e) => {
-                    respond(
-                        &mut stream,
-                        400,
-                        &serde_json::json!({"ok": false, "error": format!("bad json: {e}")}),
-                    );
-                    return;
-                }
-            };
-            // P0: caller-supplied capability claims are rejected
-            // outright — authority comes only from the host-issued
-            // grant (same rule as the untyped call route).
-            if body.get("capabilities").is_some() {
-                respond(
-                    &mut stream,
-                    400,
-                    &serde_json::json!({
-                        "ok": false,
-                        "error": {"verdict": "Rejected", "reason": "capabilities must be granted, not claimed"},
-                        "receipt": "",
-                    }),
-                );
+            let Some(body) = parse_call_body(&mut stream, &req.body) else {
                 return;
-            }
-            // The grant travels as a Bearer token; an empty grant is
-            // passed through as Some("") so the host's grant
-            // verification denies it — never default-allowed onto
-            // the native path.
-            let grant = req
-                .authorization
-                .as_deref()
-                .and_then(|v| v.strip_prefix("Bearer "))
-                .unwrap_or("");
-            let caller = body.get("caller").and_then(|c| c.as_str()).unwrap_or("");
-            let codon = body.get("codon").and_then(|c| c.as_str()).unwrap_or("");
-            let op = body.get("op").and_then(|c| c.as_str()).unwrap_or("");
-            let input = body.get("input").cloned().unwrap_or(Value::Null);
-            let envelope = InvocationEnvelope {
-                caller: caller.to_string(),
-                codon: codon.to_string(),
-                op: op.to_string(),
-                input,
-                trace_id: None,
-                capabilities: Vec::new(),
-                transport: organelle_manifest::Transport::Rest,
-                grant: Some(grant.to_string()),
             };
-            match dispatcher.dispatch(envelope) {
-                Ok(ok) => {
-                    respond(
-                        &mut stream,
-                        200,
-                        &serde_json::json!({
-                            "ok": true,
-                            "output": ok.output,
-                            "truth": ok.truth,
-                            "provenance": ok.provenance,
-                            "receipt": ok.receipt_id,
-                        }),
-                    );
-                }
-                Err(e) => {
-                    respond(
-                        &mut stream,
-                        400,
-                        &serde_json::json!({
-                            "ok": false,
-                            "error": {"verdict": e.verdict(), "reason": e.to_string()},
-                            "receipt": e.receipt_id(),
-                        }),
-                    );
-                }
-            }
+            let codon = body
+                .get("codon")
+                .and_then(|c| c.as_str())
+                .unwrap_or("")
+                .to_string();
+            let op = body
+                .get("op")
+                .and_then(|c| c.as_str())
+                .unwrap_or("")
+                .to_string();
+            run_typed_call(&dispatcher, &req, stream, body, &codon, &op);
         }
         _ => route_request(dispatcher.host(), req, stream),
     }
@@ -532,9 +609,11 @@ impl RestHandle {
 }
 
 /// Spawn the typed REST surface on 127.0.0.1 (port 0 = ephemeral).
-/// Serves `GET /v1/organelles`, `GET /v1/openapi.json`, and
-/// `POST /v1/organelle/call` from the dispatcher, plus the untyped
-/// `/api/*` routes on the same host.
+/// Serves `GET /v1/organelles`, `GET /v1/openapi.json`,
+/// `POST /v1/organelle/call`, and the per-op paths
+/// `POST /v1/organelle/{codon}/{op}` from the dispatcher, plus the
+/// untyped `/api/*` routes (including per-op
+/// `POST /api/organelle/{codon}/{op}`) on the same host.
 pub fn spawn_typed(dispatcher: Arc<TypedDispatcher>, port: u16) -> std::io::Result<RestHandle> {
     let listener = TcpListener::bind(format!("127.0.0.1:{port}"))?;
     listener.set_nonblocking(true)?;
@@ -1063,5 +1142,131 @@ mod tests {
         assert_eq!(orgs.len(), 1);
         assert_eq!(orgs[0]["codon"], serde_json::json!("th"));
         srv.shutdown();
+    }
+
+    // -- F6: hostile review ----------------------------------------------
+
+    /// F6-H1: the per-op path the generated OpenAPI advertises
+    /// (`POST /v1/organelle/{codon}/{op}`) must actually be served —
+    /// it 404s today, and the acceptance test only asserts the doc
+    /// *contains* the path, never calls it.
+    #[test]
+    fn f6_v1_per_op_path_served() {
+        let d = typed_dispatcher();
+        let srv = spawn_typed(d.clone(), 0).unwrap();
+        let g = grant_for(d.host(), "t", &[]);
+        let (status, body) = post_auth(
+            srv.port(),
+            "/v1/organelle/th/sha256",
+            Some(&g),
+            &serde_json::json!({
+                "caller": "t", "input": {"text": "abc"},
+            }),
+        );
+        assert!(status.contains("200"), "{status} {body}");
+        assert_eq!(body["ok"], serde_json::json!(true));
+        assert_eq!(
+            body["output"]["hex"],
+            serde_json::json!("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
+        assert_eq!(body["truth"]["status"], serde_json::json!("proven"));
+        let rid = body["receipt"].as_str().unwrap();
+        let r = d
+            .host()
+            .receipts()
+            .into_iter()
+            .find(|r| r.id == rid)
+            .expect("receipt id must resolve in store");
+        assert_eq!(r.codon, "th");
+        assert_eq!(r.op, "sha256");
+        srv.shutdown();
+    }
+
+    /// F6-H1 (untyped twin): the untyped OpenAPI advertises the same
+    /// per-op shape (`POST /api/organelle/{codon}/{op}`) and it 404s
+    /// the same way.
+    #[test]
+    fn f6_per_op_path_served_untyped() {
+        let h = host();
+        let srv = spawn(h.clone(), 0).unwrap();
+        let g = grant_for(&h, "t", &[]);
+        let (status, body) = post_auth(
+            srv.port(),
+            "/api/organelle/tt/transform",
+            Some(&g),
+            &serde_json::json!({
+                "caller": "t", "input": {"text": "hi", "mode": "upper"},
+            }),
+        );
+        assert!(status.contains("200"), "{status} {body}");
+        assert_eq!(body["ok"], serde_json::json!(true));
+        assert_eq!(body["output"]["result"], serde_json::json!("HI"));
+        let rid = body["receipt"].as_str().unwrap();
+        let r = h
+            .receipts()
+            .into_iter()
+            .find(|r| r.id == rid)
+            .expect("receipt id must resolve in store");
+        assert_eq!(r.codon, "tt");
+        assert_eq!(r.op, "transform");
+        srv.shutdown();
+    }
+
+    /// F6-H1: the per-op route applies the same P0 rule as the call
+    /// route — caller-supplied capabilities are rejected, not
+    /// stripped or honored.
+    #[test]
+    fn f6_v1_per_op_capabilities_rejected() {
+        let d = typed_dispatcher();
+        let srv = spawn_typed(d.clone(), 0).unwrap();
+        let g = grant_for(d.host(), "t", &[]);
+        let (status, body) = post_auth(
+            srv.port(),
+            "/v1/organelle/th/sha256",
+            Some(&g),
+            &serde_json::json!({
+                "caller": "t", "capabilities": ["admin.*"],
+                "input": {"text": "abc"},
+            }),
+        );
+        assert!(status.contains("400"), "{status}");
+        assert_eq!(body["error"]["verdict"], serde_json::json!("Rejected"));
+        srv.shutdown();
+    }
+
+    /// F6-H1: a per-op path with an unknown op is a 400 from the
+    /// typed pipeline (rejected by authorize), not a 404 — the route
+    /// exists, the op does not.
+    #[test]
+    fn f6_v1_per_op_unknown_op_is_400_not_404() {
+        let d = typed_dispatcher();
+        let srv = spawn_typed(d.clone(), 0).unwrap();
+        let g = grant_for(d.host(), "t", &[]);
+        let (status, body) = post_auth(
+            srv.port(),
+            "/v1/organelle/th/nope",
+            Some(&g),
+            &serde_json::json!({
+                "caller": "t", "input": {"text": "abc"},
+            }),
+        );
+        assert!(status.contains("400"), "{status} {body}");
+        assert_eq!(body["ok"], serde_json::json!(false));
+        srv.shutdown();
+    }
+
+    /// F6-H5: the typed OpenAPI must advertise `caller` as required —
+    /// the dispatcher rejects an empty caller at stage 1, so a
+    /// grant-only typed call can never succeed. (The untyped doc
+    /// keeps caller optional: grant-only calls are valid there.)
+    #[test]
+    fn f6_v1_openapi_requires_caller() {
+        let d = typed_dispatcher();
+        let doc = openapi_json_typed(&d);
+        let schema = &doc["paths"]["/v1/organelle/th/sha256"]["post"]["requestBody"]["content"]
+            ["application/json"]["schema"];
+        let req = schema["required"].as_array().unwrap();
+        assert!(req.iter().any(|r| r == "caller"), "{schema}");
+        assert!(req.iter().any(|r| r == "input"), "{schema}");
     }
 }
