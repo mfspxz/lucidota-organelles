@@ -150,6 +150,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "organelle-typed"
+version = "1.0.0"
+dependencies = [
+ "organelle-host",
+ "organelle-manifest",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -294,6 +304,18 @@ version = "1.0.0"
 dependencies = [
  "organelle-host",
  "organelle-manifest",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "ref-typed-hash"
+version = "1.0.0"
+dependencies = [
+ "organelle-host",
+ "organelle-manifest",
+ "organelle-typed",
+ "ref-hash-seal",
  "serde",
  "serde_json",
 ]
