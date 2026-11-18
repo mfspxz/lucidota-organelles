@@ -27,9 +27,9 @@ use std::time::Duration;
 
 pub mod hostile;
 pub use hostile::{
-    build_hostile_cases, build_hostile_host, build_hostile_token, register_hostile_organelles,
-    run_hostile_equivalence, HostileCase, HostileExpect, HostileReport, HostileToken,
-    HostileTransportReport,
+    build_hostile_cases, build_hostile_host, build_hostile_token, build_typed_hostile_cases,
+    register_hostile_organelles, run_hostile_equivalence, HostileCase, HostileExpect,
+    HostileReport, HostileToken, HostileTransportReport,
 };
 
 // ---------------------------------------------------------------------------
@@ -722,6 +722,11 @@ pub fn build_typed_dispatcher() -> Arc<TypedDispatcher> {
     let d = TypedDispatcher::new(host, LockRegistry::with_go50());
     d.register_typed(ref_typed_hash::TypedHash::new())
         .expect("typed-hash must register");
+    // F5: the second typed organelle — every typed adapter (and the
+    // acceptance test's equivalence pass) now proves projections for
+    // TWO organelles, not one.
+    d.register_typed(ref_typed_commit::TypedCommit::new())
+        .expect("typed-commit must register");
     Arc::new(d)
 }
 
@@ -1588,6 +1593,21 @@ pub fn build_typed_scenarios() -> Vec<Scenario> {
     let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
     let abd = "a52d159f262b2c6ddb724a61840befc36eb30c88877a4030b65cbe86298449c9";
     let empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    // F5: expected tc values, computed with the organelle's own pure
+    // helpers (the oracle shares the hash functions; the organelle's
+    // unit tests verify those helpers against independently built
+    // records, so this is not circular). Both commits name their
+    // parent EXPLICITLY (genesis "" for the first) so the receipt
+    // pass — which re-runs every scenario — is idempotent too:
+    // idempotency is by the full (key, value, parent) triple, and a
+    // bare re-commit would parent onto the moving head instead.
+    // "A second pass costs nothing" stays literally true.
+    let tc_vh1 = ref_typed_commit::value_hash_for(&serde_json::json!("hello"));
+    let tc_id1 = ref_typed_commit::commit_id_for("greeting", &tc_vh1, "");
+    let tc_vh2 = ref_typed_commit::value_hash_for(&serde_json::json!("goodbye"));
+    let tc_id2 = ref_typed_commit::commit_id_for("farewell", &tc_vh2, &tc_id1);
+    let tc_caps = caps(&["tc.commit"]);
+    let tc_unknown = "00".repeat(32);
     vec![
         Scenario {
             name: "th-sha256-abc",
@@ -1631,6 +1651,81 @@ pub fn build_typed_scenarios() -> Vec<Scenario> {
             op: "verify",
             input: serde_json::json!({"text": "abc"}),
             capabilities: vec![],
+            expect: Expectation::ErrContains("Rejected".to_string()),
+        },
+        // --- tc (typed-commit): the second typed organelle -----------
+        // Order matters: commit-basic runs first (genesis), the rest
+        // read the state it creates. Every adapter runs the same
+        // sequence on its own fresh store, so all outputs agree.
+        Scenario {
+            name: "tc-commit-basic",
+            codon: "tc",
+            op: "commit",
+            input: serde_json::json!({"key": "greeting", "value": "hello", "parent": ""}),
+            capabilities: tc_caps.clone(),
+            expect: Expectation::Exact(serde_json::json!({
+                "commit_id": tc_id1, "key": "greeting",
+                "value_hash": tc_vh1, "parent": "", "seq": 1,
+            })),
+        },
+        Scenario {
+            name: "tc-commit-second",
+            codon: "tc",
+            op: "commit",
+            input: serde_json::json!({"key": "farewell", "value": "goodbye", "parent": tc_id1}),
+            capabilities: tc_caps.clone(),
+            expect: Expectation::Exact(serde_json::json!({
+                "commit_id": tc_id2, "key": "farewell",
+                "value_hash": tc_vh2, "parent": tc_id1, "seq": 2,
+            })),
+        },
+        Scenario {
+            name: "tc-get-after-commit",
+            codon: "tc",
+            op: "get",
+            input: serde_json::json!({"commit_id": tc_id1}),
+            capabilities: vec![],
+            expect: Expectation::Exact(serde_json::json!({
+                "found": true, "commit_id": tc_id1,
+                "key": "greeting", "value": "hello",
+            })),
+        },
+        Scenario {
+            name: "tc-verify-after-commit",
+            codon: "tc",
+            op: "verify",
+            input: serde_json::json!({"commit_id": tc_id1}),
+            capabilities: vec![],
+            expect: Expectation::Exact(serde_json::json!({
+                "found": true, "commit_id": tc_id1,
+                "hash_matches": true, "parent_known": true,
+            })),
+        },
+        Scenario {
+            name: "tc-verify-unknown",
+            codon: "tc",
+            op: "verify",
+            input: serde_json::json!({"commit_id": tc_unknown}),
+            capabilities: vec![],
+            expect: Expectation::Exact(serde_json::json!({
+                "found": false, "commit_id": tc_unknown,
+                "hash_matches": false, "parent_known": false,
+            })),
+        },
+        Scenario {
+            name: "tc-commit-denied-no-cap",
+            codon: "tc",
+            op: "commit",
+            input: serde_json::json!({"key": "x", "value": 1}),
+            capabilities: vec![],
+            expect: Expectation::ErrContains("Denied".to_string()),
+        },
+        Scenario {
+            name: "tc-commit-missing-field",
+            codon: "tc",
+            op: "commit",
+            input: serde_json::json!({"key": "x"}),
+            capabilities: tc_caps.clone(),
             expect: Expectation::ErrContains("Rejected".to_string()),
         },
     ]

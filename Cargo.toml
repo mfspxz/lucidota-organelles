@@ -5,6 +5,7 @@ members = [
     "crates/organelle-typed",
     "crates/ref-common",
     "crates/ref-typed-hash",
+    "crates/ref-typed-commit",
     "crates/ref-kv-store",
     "crates/ref-http-fetch",
     "crates/ref-text-transform",

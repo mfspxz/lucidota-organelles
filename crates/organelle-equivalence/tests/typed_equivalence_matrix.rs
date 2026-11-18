@@ -7,7 +7,7 @@ use organelle_equivalence::*;
 #[test]
 fn typed_transports_agree_on_outputs_and_receipts() {
     let scenarios = build_typed_scenarios();
-    assert_eq!(scenarios.len(), 5);
+    assert_eq!(scenarios.len(), 12);
 
     let mut adapters: Vec<Box<dyn TransportAdapter>> = vec![
         Box::new(TypedNativeAdapter::new()),
@@ -39,8 +39,8 @@ fn typed_transports_agree_on_outputs_and_receipts() {
         );
     }
     assert!(report.all_green());
-    // 5 scenarios x 4 transports = 20 output assertions, all passing.
-    assert_eq!(report.base.total_assertions(), 20);
+    // 12 scenarios x 4 transports = 48 output assertions, all passing.
+    assert_eq!(report.base.total_assertions(), 48);
 }
 
 #[test]

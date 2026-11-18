@@ -121,6 +121,7 @@ dependencies = [
  "ref-scrape-extract",
  "ref-text-transform",
  "ref-time-oracle",
+ "ref-typed-commit",
  "ref-typed-hash",
  "serde",
  "serde_json",
@@ -306,6 +307,17 @@ version = "1.0.0"
 dependencies = [
  "organelle-host",
  "organelle-manifest",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "ref-typed-commit"
+version = "1.0.0"
+dependencies = [
+ "organelle-host",
+ "organelle-manifest",
+ "organelle-typed",
  "serde",
  "serde_json",
 ]
