@@ -12,8 +12,20 @@
 //! a host-issued capability grant as a Bearer token; capabilities are
 //! derived only from the verified grant. A `capabilities` field in the body
 //! is rejected outright — authority is granted, never claimed.
+//!
+//! GO-50 Phase 1, family F4 — typed projection: `spawn_typed` serves the
+//! `/v1/*` routes from the universal dispatcher instead of the host
+//! registry. Single source: [`organelle_typed::TypedDispatcher::
+//! typed_manifests`]. A typed organelle registered once via
+//! `register_typed` appears in `GET /v1/organelles` (full V1 manifest,
+//! ontology + typed contracts) and in the generated OpenAPI document
+//! (`GET /v1/openapi.json`, per-op paths with typed response schemas),
+//! and `POST /v1/organelle/call` routes through the dispatcher's staged
+//! pipeline, returning truth + provenance with the output. The typed
+//! server also serves the untyped `/api/*` routes (same host underneath).
 
 use organelle_host::Host;
+use organelle_typed::{InvocationEnvelope, TypedDispatcher};
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -65,6 +77,75 @@ pub fn openapi_json(host: &Host) -> Value {
     serde_json::json!({
         "openapi": "3.0.0",
         "info": {"title": "parkwreck-organelle-host", "version": "1.0.0"},
+        "paths": paths,
+        "components": {
+            "securitySchemes": {
+                "bearerAuth": {
+                    "type": "http",
+                    "scheme": "bearer",
+                    "description": "host-issued capability grant (see Host::issue_grant)",
+                }
+            }
+        },
+    })
+}
+
+/// OpenAPI 3.0 generated from the typed dispatcher's registry — the
+/// typed projection. Single source: `dispatcher.typed_manifests()`.
+/// Generated, never hand-written: one path per typed `codon.op` at
+/// `/v1/organelle/{codon}/{op}`, with the contract's input schema in
+/// the request body, the TYPED contract's `output_schema` in the 200
+/// response, and the GO/DO/CO declarations as an `x-go50-ontology`
+/// extension. Same bearerAuth security as the untyped document.
+pub fn openapi_json_typed(dispatcher: &TypedDispatcher) -> Value {
+    let mut paths = serde_json::Map::new();
+    for m in dispatcher.typed_manifests() {
+        for c in &m.base.contracts {
+            let typed = m.typed_contract(&c.op);
+            let response_schema = typed
+                .map(|t| t.output_schema.clone())
+                .unwrap_or_else(|| serde_json::json!({"type": "object"}));
+            let path = format!("/v1/organelle/{}/{}", m.base.codon, c.op);
+            paths.insert(
+                path,
+                serde_json::json!({
+                    "post": {
+                        "summary": c.description,
+                        "operationId": format!("{}.{}", m.base.name, c.op),
+                        "security": [{"bearerAuth": []}],
+                        "x-go50-ontology": {
+                            "go": m.ontology.go,
+                            "domain": m.ontology.domain,
+                            "client": m.ontology.client,
+                        },
+                        "requestBody": {
+                            "required": true,
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "required": ["input"],
+                                        "properties": {
+                                            "caller": {"type": "string", "description": "claimed caller identity; must match the grant's subject"},
+                                            "input": c.input_schema,
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        "responses": {
+                            "200": {"description": "ok",
+                                "content": {"application/json": {"schema": response_schema}}},
+                            "400": {"description": "denied/rejected/failed"}
+                        }
+                    }
+                }),
+            );
+        }
+    }
+    serde_json::json!({
+        "openapi": "3.0.0",
+        "info": {"title": "parkwreck-organelle-host (typed)", "version": "1.0.0"},
         "paths": paths,
         "components": {
             "securitySchemes": {
@@ -140,7 +221,13 @@ fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
         }
     }
     body.truncate(read);
-    Ok(HttpRequest { method, path, query, authorization, body })
+    Ok(HttpRequest {
+        method,
+        path,
+        query,
+        authorization,
+        body,
+    })
 }
 
 fn respond(stream: &mut TcpStream, status: u16, body: &Value) {
@@ -174,10 +261,22 @@ fn handle_conn(host: Arc<Host>, mut stream: TcpStream) {
     let req = match read_request(&mut stream) {
         Ok(r) => r,
         Err(_) => {
-            respond(&mut stream, 400, &serde_json::json!({"ok": false, "error": "bad request"}));
+            respond(
+                &mut stream,
+                400,
+                &serde_json::json!({"ok": false, "error": "bad request"}),
+            );
             return;
         }
     };
+    route_request(&host, req, stream);
+}
+
+/// Route one parsed request against the host's untyped `/api/*`
+/// routes. Split out of `handle_conn` so the typed server can serve
+/// the same routes (same host underneath) alongside its `/v1/*`
+/// routes.
+fn route_request(host: &Arc<Host>, req: HttpRequest, mut stream: TcpStream) {
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/organelles") => {
             let manifests: Vec<Value> = host
@@ -185,7 +284,11 @@ fn handle_conn(host: Arc<Host>, mut stream: TcpStream) {
                 .iter()
                 .map(|m| serde_json::to_value(m).unwrap())
                 .collect();
-            respond(&mut stream, 200, &serde_json::json!({"ok": true, "organelles": manifests}));
+            respond(
+                &mut stream,
+                200,
+                &serde_json::json!({"ok": true, "organelles": manifests}),
+            );
         }
         ("GET", "/openapi.json") => {
             respond(&mut stream, 200, &openapi_json(&host));
@@ -202,7 +305,11 @@ fn handle_conn(host: Arc<Host>, mut stream: TcpStream) {
                 .take(limit)
                 .map(|r| serde_json::to_value(r).unwrap())
                 .collect();
-            respond(&mut stream, 200, &serde_json::json!({"ok": true, "receipts": tail}));
+            respond(
+                &mut stream,
+                200,
+                &serde_json::json!({"ok": true, "receipts": tail}),
+            );
         }
         ("POST", "/api/organelle/call") => {
             let body: Value = match serde_json::from_slice(&req.body) {
@@ -241,7 +348,14 @@ fn handle_conn(host: Arc<Host>, mut stream: TcpStream) {
             let codon = body.get("codon").and_then(|c| c.as_str()).unwrap_or("");
             let op = body.get("op").and_then(|c| c.as_str()).unwrap_or("");
             let input = body.get("input").cloned().unwrap_or(Value::Null);
-            match host.call_with_grant(grant, caller, organelle_manifest::Transport::Rest, codon, op, input) {
+            match host.call_with_grant(
+                grant,
+                caller,
+                organelle_manifest::Transport::Rest,
+                codon,
+                op,
+                input,
+            ) {
                 Ok(ok) => {
                     // P1: the receipt id comes from the invocation result —
                     // the exact receipt this invocation emitted — never from
@@ -272,7 +386,125 @@ fn handle_conn(host: Arc<Host>, mut stream: TcpStream) {
                 }
             }
         }
-        _ => respond(&mut stream, 404, &serde_json::json!({"ok": false, "error": "not found"})),
+        _ => respond(
+            &mut stream,
+            404,
+            &serde_json::json!({"ok": false, "error": "not found"}),
+        ),
+    }
+}
+
+/// Handle one connection on the typed server: the `/v1/*` routes come
+/// from the dispatcher; everything else falls through to the untyped
+/// `/api/*` routes on the same host.
+fn handle_conn_typed(dispatcher: Arc<TypedDispatcher>, mut stream: TcpStream) {
+    let req = match read_request(&mut stream) {
+        Ok(r) => r,
+        Err(_) => {
+            respond(
+                &mut stream,
+                400,
+                &serde_json::json!({"ok": false, "error": "bad request"}),
+            );
+            return;
+        }
+    };
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/v1/organelles") => {
+            // Full V1 manifests (ontology + typed contracts), straight
+            // from the dispatcher's registry — the single source.
+            let manifests: Vec<Value> = dispatcher
+                .typed_manifests()
+                .iter()
+                .map(|m| serde_json::to_value(m).unwrap())
+                .collect();
+            respond(
+                &mut stream,
+                200,
+                &serde_json::json!({"ok": true, "organelles": manifests}),
+            );
+        }
+        ("GET", "/v1/openapi.json") => {
+            respond(&mut stream, 200, &openapi_json_typed(&dispatcher));
+        }
+        ("POST", "/v1/organelle/call") => {
+            let body: Value = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(e) => {
+                    respond(
+                        &mut stream,
+                        400,
+                        &serde_json::json!({"ok": false, "error": format!("bad json: {e}")}),
+                    );
+                    return;
+                }
+            };
+            // P0: caller-supplied capability claims are rejected
+            // outright — authority comes only from the host-issued
+            // grant (same rule as the untyped call route).
+            if body.get("capabilities").is_some() {
+                respond(
+                    &mut stream,
+                    400,
+                    &serde_json::json!({
+                        "ok": false,
+                        "error": {"verdict": "Rejected", "reason": "capabilities must be granted, not claimed"},
+                        "receipt": "",
+                    }),
+                );
+                return;
+            }
+            // The grant travels as a Bearer token; an empty grant is
+            // passed through as Some("") so the host's grant
+            // verification denies it — never default-allowed onto
+            // the native path.
+            let grant = req
+                .authorization
+                .as_deref()
+                .and_then(|v| v.strip_prefix("Bearer "))
+                .unwrap_or("");
+            let caller = body.get("caller").and_then(|c| c.as_str()).unwrap_or("");
+            let codon = body.get("codon").and_then(|c| c.as_str()).unwrap_or("");
+            let op = body.get("op").and_then(|c| c.as_str()).unwrap_or("");
+            let input = body.get("input").cloned().unwrap_or(Value::Null);
+            let envelope = InvocationEnvelope {
+                caller: caller.to_string(),
+                codon: codon.to_string(),
+                op: op.to_string(),
+                input,
+                trace_id: None,
+                capabilities: Vec::new(),
+                transport: organelle_manifest::Transport::Rest,
+                grant: Some(grant.to_string()),
+            };
+            match dispatcher.dispatch(envelope) {
+                Ok(ok) => {
+                    respond(
+                        &mut stream,
+                        200,
+                        &serde_json::json!({
+                            "ok": true,
+                            "output": ok.output,
+                            "truth": ok.truth,
+                            "provenance": ok.provenance,
+                            "receipt": ok.receipt_id,
+                        }),
+                    );
+                }
+                Err(e) => {
+                    respond(
+                        &mut stream,
+                        400,
+                        &serde_json::json!({
+                            "ok": false,
+                            "error": {"verdict": e.verdict(), "reason": e.to_string()},
+                            "receipt": e.receipt_id(),
+                        }),
+                    );
+                }
+            }
+        }
+        _ => route_request(dispatcher.host(), req, stream),
     }
 }
 
@@ -299,6 +531,37 @@ impl RestHandle {
     }
 }
 
+/// Spawn the typed REST surface on 127.0.0.1 (port 0 = ephemeral).
+/// Serves `GET /v1/organelles`, `GET /v1/openapi.json`, and
+/// `POST /v1/organelle/call` from the dispatcher, plus the untyped
+/// `/api/*` routes on the same host.
+pub fn spawn_typed(dispatcher: Arc<TypedDispatcher>, port: u16) -> std::io::Result<RestHandle> {
+    let listener = TcpListener::bind(format!("127.0.0.1:{port}"))?;
+    listener.set_nonblocking(true)?;
+    let actual = listener.local_addr()?.port();
+    let (tx, rx) = mpsc::channel::<()>();
+    let thread = thread::spawn(move || loop {
+        if rx.try_recv().is_ok() {
+            break;
+        }
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let d = dispatcher.clone();
+                thread::spawn(move || handle_conn_typed(d, stream));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => break,
+        }
+    });
+    Ok(RestHandle {
+        port: actual,
+        shutdown: tx,
+        thread: Some(thread),
+    })
+}
+
 /// Spawn the REST surface on 127.0.0.1 (port 0 = ephemeral).
 pub fn spawn(host: Arc<Host>, port: u16) -> std::io::Result<RestHandle> {
     let listener = TcpListener::bind(format!("127.0.0.1:{port}"))?;
@@ -320,7 +583,11 @@ pub fn spawn(host: Arc<Host>, port: u16) -> std::io::Result<RestHandle> {
             Err(_) => break,
         }
     });
-    Ok(RestHandle { port: actual, shutdown: tx, thread: Some(thread) })
+    Ok(RestHandle {
+        port: actual,
+        shutdown: tx,
+        thread: Some(thread),
+    })
 }
 
 #[cfg(test)]
@@ -363,7 +630,10 @@ mod tests {
     }
 
     fn get(port: u16, path: &str) -> (String, Value) {
-        raw(port, &format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"))
+        raw(
+            port,
+            &format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
+        )
     }
 
     fn grant_for(h: &Host, caller: &str, caps: &[&str]) -> String {
@@ -400,7 +670,11 @@ mod tests {
         // THIS call in the host store, not just be non-empty.
         let rid = body["receipt"].as_str().unwrap();
         assert!(!rid.is_empty());
-        let r = h.receipts().into_iter().find(|r| r.id == rid).expect("returned receipt id must resolve in store");
+        let r = h
+            .receipts()
+            .into_iter()
+            .find(|r| r.id == rid)
+            .expect("returned receipt id must resolve in store");
         assert_eq!(r.caller, "t");
         assert_eq!(r.codon, "tt");
         assert_eq!(r.op, "transform");
@@ -447,7 +721,11 @@ mod tests {
         // P1: the denial's receipt id is invocation-specific too.
         let rid = body["receipt"].as_str().unwrap();
         assert!(!rid.is_empty());
-        let r = h.receipts().into_iter().find(|r| r.id == rid).expect("denial receipt id must resolve in store");
+        let r = h
+            .receipts()
+            .into_iter()
+            .find(|r| r.id == rid)
+            .expect("denial receipt id must resolve in store");
         assert_eq!(format!("{:?}", r.verdict), "Denied");
         assert_eq!(r.caller, "t");
         assert_eq!(r.codon, "kv");
@@ -464,9 +742,8 @@ mod tests {
         assert!(body["paths"]["/api/organelle/tt/transform"].is_object());
         assert!(body["paths"]["/api/organelle/kv/put"].is_object());
         // No capability claims in the advertised schema; bearer documented.
-        let schema_props =
-            &body["paths"]["/api/organelle/kv/put"]["post"]["requestBody"]["content"]
-                ["application/json"]["schema"]["properties"];
+        let schema_props = &body["paths"]["/api/organelle/kv/put"]["post"]["requestBody"]
+            ["content"]["application/json"]["schema"]["properties"];
         assert!(schema_props.get("capabilities").is_none());
         assert!(body["components"]["securitySchemes"]["bearerAuth"].is_object());
         srv.shutdown();
@@ -520,7 +797,10 @@ mod tests {
         );
         assert!(status.contains("400"), "{status}");
         assert_eq!(body["error"]["verdict"], serde_json::json!("Denied"));
-        assert!(body["error"]["reason"].as_str().unwrap().contains("signature"));
+        assert!(body["error"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("signature"));
         assert!(!body["receipt"].as_str().unwrap().is_empty());
         srv.shutdown();
     }
@@ -542,7 +822,10 @@ mod tests {
         );
         assert!(status.contains("400"), "{status}");
         assert_eq!(body["error"]["verdict"], serde_json::json!("Denied"));
-        assert!(body["error"]["reason"].as_str().unwrap().contains("kv.write"));
+        assert!(body["error"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("kv.write"));
         srv.shutdown();
     }
 
@@ -625,6 +908,160 @@ mod tests {
         assert!(status.contains("400"), "{status}");
         assert_eq!(body["ok"], serde_json::json!(false));
         assert_eq!(body["error"]["verdict"], serde_json::json!("Denied"));
+        srv.shutdown();
+    }
+
+    // -- F4: typed projection (single source: typed_manifests()) --------
+
+    fn typed_dispatcher() -> Arc<TypedDispatcher> {
+        let h = Host::new();
+        let d = TypedDispatcher::new(h, organelle_typed::LockRegistry::with_go50());
+        d.register_typed(ref_typed_hash::TypedHash::new())
+            .expect("typed-hash must register");
+        Arc::new(d)
+    }
+
+    #[test]
+    fn v1_lists_typed_organelles() {
+        let srv = spawn_typed(typed_dispatcher(), 0).unwrap();
+        let (status, body) = get(srv.port(), "/v1/organelles");
+        assert!(status.contains("200"), "{status}");
+        let orgs = body["organelles"].as_array().unwrap();
+        assert_eq!(orgs.len(), 1);
+        assert_eq!(orgs[0]["base"]["codon"], serde_json::json!("th"));
+        assert_eq!(orgs[0]["base"]["name"], serde_json::json!("typed-hash"));
+        // Full V1 manifest: ontology + typed contracts.
+        assert_eq!(
+            orgs[0]["ontology"]["go"],
+            serde_json::json!(["TOOL", "PROCESS", "EVIDENCE", "IDENTITY"])
+        );
+        assert_eq!(orgs[0]["typed_contracts"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            orgs[0]["typed_contracts"][0]["output_type"],
+            serde_json::json!("HashOutput::Sha256")
+        );
+        srv.shutdown();
+    }
+
+    #[test]
+    fn v1_openapi_generated_from_typed_manifests() {
+        let srv = spawn_typed(typed_dispatcher(), 0).unwrap();
+        let (status, body) = get(srv.port(), "/v1/openapi.json");
+        assert!(status.contains("200"), "{status}");
+        assert_eq!(body["openapi"], serde_json::json!("3.0.0"));
+        let sha = &body["paths"]["/v1/organelle/th/sha256"]["post"];
+        assert!(sha.is_object(), "{body}");
+        assert_eq!(sha["operationId"], serde_json::json!("typed-hash.sha256"));
+        // Typed response schema from the typed contract.
+        assert_eq!(
+            sha["responses"]["200"]["content"]["application/json"]["schema"]["required"],
+            serde_json::json!(["algorithm", "hex", "input_bytes"])
+        );
+        // Ontology extension.
+        assert_eq!(
+            sha["x-go50-ontology"]["go"],
+            serde_json::json!(["TOOL", "PROCESS", "EVIDENCE", "IDENTITY"])
+        );
+        // Input schema in the request body; no capability claims.
+        let props = &sha["requestBody"]["content"]["application/json"]["schema"]["properties"];
+        assert!(props["input"]["properties"]["text"].is_object());
+        assert!(props.get("capabilities").is_none());
+        assert!(body["paths"]["/v1/organelle/th/verify"].is_object());
+        assert!(body["components"]["securitySchemes"]["bearerAuth"].is_object());
+        srv.shutdown();
+    }
+
+    #[test]
+    fn v1_call_ok_with_truth_and_provenance() {
+        let d = typed_dispatcher();
+        let srv = spawn_typed(d.clone(), 0).unwrap();
+        let g = grant_for(d.host(), "t", &[]);
+        let (status, body) = post_auth(
+            srv.port(),
+            "/v1/organelle/call",
+            Some(&g),
+            &serde_json::json!({
+                "caller": "t", "codon": "th", "op": "sha256",
+                "input": {"text": "abc"},
+            }),
+        );
+        assert!(status.contains("200"), "{status} {body}");
+        assert_eq!(body["ok"], serde_json::json!(true));
+        assert_eq!(
+            body["output"]["hex"],
+            serde_json::json!("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
+        assert_eq!(body["truth"]["status"], serde_json::json!("proven"));
+        assert_eq!(
+            body["provenance"]["source"],
+            serde_json::json!("computed_locally")
+        );
+        assert_eq!(
+            body["provenance"]["produced_by"],
+            serde_json::json!("th@1.0.0")
+        );
+        // The receipt id resolves and names this invocation.
+        let rid = body["receipt"].as_str().unwrap();
+        let r = d
+            .host()
+            .receipts()
+            .into_iter()
+            .find(|r| r.id == rid)
+            .expect("receipt id must resolve in store");
+        assert_eq!(r.codon, "th");
+        assert_eq!(r.op, "sha256");
+        assert_eq!(r.caller, "t");
+        srv.shutdown();
+    }
+
+    #[test]
+    fn v1_call_missing_grant_denied() {
+        let srv = spawn_typed(typed_dispatcher(), 0).unwrap();
+        let (status, body) = post_auth(
+            srv.port(),
+            "/v1/organelle/call",
+            None,
+            &serde_json::json!({
+                "caller": "t", "codon": "th", "op": "sha256",
+                "input": {"text": "abc"},
+            }),
+        );
+        assert!(status.contains("400"), "{status}");
+        assert_eq!(body["ok"], serde_json::json!(false));
+        assert_eq!(body["error"]["verdict"], serde_json::json!("Denied"));
+        srv.shutdown();
+    }
+
+    #[test]
+    fn v1_call_capabilities_rejected() {
+        let d = typed_dispatcher();
+        let srv = spawn_typed(d.clone(), 0).unwrap();
+        let g = grant_for(d.host(), "t", &[]);
+        let (status, body) = post_auth(
+            srv.port(),
+            "/v1/organelle/call",
+            Some(&g),
+            &serde_json::json!({
+                "caller": "t", "capabilities": ["admin.*"],
+                "codon": "th", "op": "sha256",
+                "input": {"text": "abc"},
+            }),
+        );
+        assert!(status.contains("400"), "{status}");
+        assert_eq!(body["error"]["verdict"], serde_json::json!("Rejected"));
+        srv.shutdown();
+    }
+
+    #[test]
+    fn typed_server_still_serves_untyped_routes() {
+        // The typed server is the same host underneath: /api/organelles
+        // lists the base manifest of the typed organelle too.
+        let srv = spawn_typed(typed_dispatcher(), 0).unwrap();
+        let (status, body) = get(srv.port(), "/api/organelles");
+        assert!(status.contains("200"), "{status}");
+        let orgs = body["organelles"].as_array().unwrap();
+        assert_eq!(orgs.len(), 1);
+        assert_eq!(orgs[0]["codon"], serde_json::json!("th"));
         srv.shutdown();
     }
 }

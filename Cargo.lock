@@ -107,6 +107,7 @@ dependencies = [
  "hex",
  "organelle-host",
  "organelle-manifest",
+ "organelle-typed",
  "ref-common",
  "ref-file-cas",
  "ref-geo-point",
@@ -120,6 +121,7 @@ dependencies = [
  "ref-scrape-extract",
  "ref-text-transform",
  "ref-time-oracle",
+ "ref-typed-hash",
  "serde",
  "serde_json",
  "surface-mcp",
@@ -387,6 +389,7 @@ dependencies = [
  "hex",
  "organelle-host",
  "organelle-manifest",
+ "organelle-typed",
  "ref-common",
  "ref-file-cas",
  "ref-geo-point",
@@ -400,6 +403,7 @@ dependencies = [
  "ref-scrape-extract",
  "ref-text-transform",
  "ref-time-oracle",
+ "ref-typed-hash",
  "serde",
  "serde_json",
 ]
@@ -410,8 +414,10 @@ version = "1.0.0"
 dependencies = [
  "organelle-host",
  "organelle-manifest",
+ "organelle-typed",
  "ref-kv-store",
  "ref-text-transform",
+ "ref-typed-hash",
  "serde",
  "serde_json",
 ]
@@ -422,8 +428,10 @@ version = "1.0.0"
 dependencies = [
  "organelle-host",
  "organelle-manifest",
+ "organelle-typed",
  "ref-kv-store",
  "ref-text-transform",
+ "ref-typed-hash",
  "serde",
  "serde_json",
 ]

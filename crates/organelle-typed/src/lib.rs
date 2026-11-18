@@ -56,6 +56,19 @@
 //!   pattern. Discovery records manifests; implementations still
 //!   register via [`TypedDispatcher::register_typed`].
 //!
+//! GO-50 Phase 1, family F4 adds two more seams to the dispatcher
+//! (interfaces + wiring, no fake production implementations — see
+//! [`RoleStateOracle`] and [`GovernAuthorizer`]):
+//! - [`RoleStateOracle`] — the live role/state oracle, consulted at
+//!   call time to close the Phase 0 TOCTOU window. No production
+//!   implementation exists (GAP F4-G1): the only live Exchange state
+//!   is in D1, reachable only from the Workers runtime.
+//! - [`GovernAuthorizer`] — Exchange `govern()` as the authorization
+//!   authority at the effect-policy stage. No production
+//!   implementation exists (GAP F4-G2): `govern()` needs a live `Db`
+//!   the host process cannot reach, plus an async bridge this
+//!   synchronous host does not have.
+//!
 //! # What is deliberately NOT here
 //!
 //! - No second receipt: typed invocations emit the host's receipt, with
@@ -942,6 +955,155 @@ impl PtCoinAdmission for NoPtCoinAdmission {
 }
 
 // ---------------------------------------------------------------------------
+// Role/state oracle (GO-50 Phase 1, family F4) — Phase 0 TOCTOU closure
+// ---------------------------------------------------------------------------
+
+/// What the dispatcher asks the live role/state oracle, at call time:
+/// the caller identity (established by the verified grant or the native
+/// context — never a caller-supplied role claim) plus the target. The
+/// oracle answers from LIVE state (Exchange lease state, governor
+/// authority), never from anything the caller presented.
+#[derive(Debug, Clone)]
+pub struct RoleStateQuery {
+    pub caller: String,
+    pub codon: String,
+    pub op: String,
+}
+
+/// The oracle's verdict on one call, from live state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoleStateDecision {
+    /// Live state authorizes this caller for this call right now.
+    Allow,
+    /// Live state does not authorize it (lease expired/revoked,
+    /// governor authority withdrawn, role changed since the grant
+    /// was issued).
+    Deny { reason: String },
+}
+
+/// Oracle failure: the live state could not be consulted. Fail-closed
+/// by construction — the dispatcher treats this as a refusal, never
+/// as an allow.
+#[derive(Debug, Clone)]
+pub struct OracleError(pub String);
+
+impl std::fmt::Display for OracleError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "role/state oracle unavailable: {}", self.0)
+    }
+}
+
+impl std::error::Error for OracleError {}
+
+/// Live role/state oracle: consulted at call time, closing the Phase 0
+/// TOCTOU window (gate.check verdicts fully determined by
+/// caller-supplied facts). An implementation reads LIVE Exchange state
+/// — lease state, governor authority — at the moment of the call, so a
+/// grant issued before a lease expired or authority was withdrawn does
+/// not outlive the state it was issued against.
+///
+/// HONEST STATUS (GAP F4-G1): no production implementation exists.
+/// The only live Exchange state lives in D1, bound to the Cloudflare
+/// Worker (`lucidota-exchange`); the only production `Db` impl is
+/// `D1Db` (wasm32/Workers-only, `exchange-worker`), and the local
+/// `d1-mirror.db` is a 6-week-old snapshot (Oct 7, 2026) missing the
+/// tables the Exchange queries. A stub that returns caller-supplied
+/// facts would be worse than no oracle, so none is provided: the
+/// dispatcher consults the oracle ONLY when one is configured
+/// ([`TypedDispatcher::with_oracle`]), and an unconfigured dispatcher
+/// dispatches on the host's HMAC grants alone, exactly as before —
+/// with the gap recorded, not papered over. The interface is tested
+/// with in-memory test doubles (see the tests module): the wiring is
+/// real, the live-state source is the named missing input.
+pub trait RoleStateOracle: Send + Sync {
+    fn live_state(&self, query: &RoleStateQuery) -> Result<RoleStateDecision, OracleError>;
+    fn name(&self) -> &'static str;
+}
+
+// ---------------------------------------------------------------------------
+// Exchange govern() authorization (GO-50 Phase 1, family F4)
+// ---------------------------------------------------------------------------
+
+/// The authorization question the dispatcher puts to Exchange
+/// `govern()`: who is calling, what capability the call needs, and the
+/// input. [`GovernSpec::to_job_spec`] renders the exact job-spec JSON
+/// `govern()` takes (`capability`, `input`, `data_class`, `max_cost`,
+/// `spend_authority`), so the future bridge is mechanical: pass the
+/// spec to `exchange_core::govern::govern(db, &spec, env)` and map
+/// `GovernResult.selected` to Allow / a non-empty `rejected` to Deny
+/// with the rejecting gate named.
+#[derive(Debug, Clone)]
+pub struct GovernSpec {
+    pub caller: String,
+    pub codon: String,
+    pub op: String,
+    /// Required capability for this op, if the manifest declares one.
+    pub capability: Option<String>,
+    pub input: Value,
+}
+
+impl GovernSpec {
+    /// The Exchange job spec for this call: capability is the op's
+    /// required capability, or `codon.op` when the op declares none;
+    /// data_class is public (typed organelles carry no data-class
+    /// declaration yet); max_cost and spend_authority are 0 — a
+    /// governed organelle call spends nothing by itself.
+    pub fn to_job_spec(&self) -> Value {
+        serde_json::json!({
+            "capability": self.capability.clone().unwrap_or_else(|| format!("{}.{}", self.codon, self.op)),
+            "input": self.input,
+            "data_class": "public",
+            "max_cost": 0,
+            "spend_authority": 0,
+        })
+    }
+}
+
+/// `govern()`'s verdict on one call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GovernDecision {
+    /// `govern()` selected a resource for this job (or the job needs
+    /// no resource selection): the call may proceed.
+    Allow,
+    /// `govern()` refused the job at a named gate.
+    Deny { gate: String, reason: String },
+}
+
+/// `govern()` could not run (no live DB, async bridge down).
+/// Fail-closed by construction.
+#[derive(Debug, Clone)]
+pub struct GovernError(pub String);
+
+impl std::fmt::Display for GovernError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "govern() unavailable: {}", self.0)
+    }
+}
+
+impl std::error::Error for GovernError {}
+
+/// Exchange `govern()` as the dispatcher's authorization authority,
+/// consulted at the effect-policy stage (before the host call).
+///
+/// HONEST STATUS (GAP F4-G2): no production implementation exists.
+/// `govern()` (`exchange-core/src/govern.rs:61`) is `async fn
+/// govern(db: &dyn Db, spec: &Value, env: &Env)`; the host process
+/// cannot supply either input today — the only production `Db` is the
+/// wasm-only `D1Db`, the local D1 mirror is stale and
+/// schema-incomplete (no `resource_capabilities` / `policies` tables,
+/// so `govern()` would fail on its first queries), `Env` needs
+/// `EXCHANGE_KEY` (secret freeze: never provisioned by a builder),
+/// and this host is synchronous std-only while `govern()` is async.
+/// The dispatcher consults a configured authorizer and fail-closes on
+/// error; with none configured, authorization is the host's
+/// grant/capability model, as before — recorded as a gap, not claimed
+/// as `govern()`.
+pub trait GovernAuthorizer: Send + Sync {
+    fn authorize(&self, spec: &GovernSpec) -> Result<GovernDecision, GovernError>;
+    fn name(&self) -> &'static str;
+}
+
+// ---------------------------------------------------------------------------
 // Dispatcher errors + results
 // ---------------------------------------------------------------------------
 
@@ -962,6 +1124,21 @@ pub enum TypedDispatchError {
     /// changed under a registered manifest).
     OntologyRefused(Vec<ManifestError>),
     PtCoinDenied(String),
+    /// Live role/state oracle denied the call at call time (lease
+    /// expired/revoked, governor authority withdrawn). Pre-host: no
+    /// receipt.
+    OracleDenied(String),
+    /// The role/state oracle could not be consulted. Fail-closed: no
+    /// receipt, no call.
+    OracleUnavailable(String),
+    /// Exchange govern() refused the job at a named gate. Pre-host:
+    /// no receipt.
+    GovernDenied {
+        gate: String,
+        reason: String,
+    },
+    /// govern() could not run. Fail-closed: no receipt, no call.
+    GovernUnavailable(String),
     /// The host refused or the organelle failed. Carries the host
     /// receipt id.
     Host(CallError),
@@ -984,6 +1161,18 @@ impl std::fmt::Display for TypedDispatchError {
                 write!(f, "ontology refused: {}", msgs.join("; "))
             }
             TypedDispatchError::PtCoinDenied(m) => write!(f, "PT Coin denied: {m}"),
+            TypedDispatchError::OracleDenied(m) => {
+                write!(f, "role/state oracle denied: {m}")
+            }
+            TypedDispatchError::OracleUnavailable(m) => {
+                write!(f, "role/state oracle unavailable: {m}")
+            }
+            TypedDispatchError::GovernDenied { gate, reason } => {
+                write!(f, "govern() denied at gate {gate}: {reason}")
+            }
+            TypedDispatchError::GovernUnavailable(m) => {
+                write!(f, "govern() unavailable: {m}")
+            }
             TypedDispatchError::Host(e) => write!(f, "host: {e}"),
             TypedDispatchError::MissingReceipt(m) => write!(f, "missing receipt: {m}"),
             TypedDispatchError::MissingTypedOutcome(m) => {
@@ -997,6 +1186,46 @@ impl std::fmt::Display for TypedDispatchError {
 }
 
 impl std::error::Error for TypedDispatchError {}
+
+impl TypedDispatchError {
+    /// The host-style verdict this error maps to on the surfaces, so
+    /// MCP/REST/unix agree on one mapping (single source, here).
+    /// Pre-host refusals map to Rejected (bad envelope/ontology) or
+    /// Denied (authority: PT Coin, oracle, govern); authority-system
+    /// failures and host-invariant breaks map to Failed.
+    pub fn verdict(&self) -> &'static str {
+        match self {
+            TypedDispatchError::InvalidEnvelope(_)
+            | TypedDispatchError::NotTyped(_)
+            | TypedDispatchError::OntologyRefused(_) => "Rejected",
+            TypedDispatchError::PtCoinDenied(_)
+            | TypedDispatchError::OracleDenied(_)
+            | TypedDispatchError::GovernDenied { .. } => "Denied",
+            TypedDispatchError::Host(e) => match e.verdict {
+                organelle_host::CallVerdict::Ok => "Ok",
+                organelle_host::CallVerdict::Denied => "Denied",
+                organelle_host::CallVerdict::Rejected => "Rejected",
+                organelle_host::CallVerdict::Failed => "Failed",
+            },
+            TypedDispatchError::MissingReceipt(_)
+            | TypedDispatchError::MissingTypedOutcome(_)
+            | TypedDispatchError::MalformedTypedOutcome(_)
+            | TypedDispatchError::OracleUnavailable(_)
+            | TypedDispatchError::GovernUnavailable(_) => "Failed",
+        }
+    }
+
+    /// The host receipt id, when one exists. Only host refusals carry
+    /// one; pre-host refusals (envelope, ontology, PT Coin, oracle,
+    /// govern) return the empty string — no invocation reached the
+    /// membrane, so no host receipt exists (F3-G4 boundary, kept).
+    pub fn receipt_id(&self) -> String {
+        match self {
+            TypedDispatchError::Host(e) => e.receipt_id.clone(),
+            _ => String::new(),
+        }
+    }
+}
 
 /// Registration failure: manifest validation (locks) or host
 /// registration (duplicate codon/version, base validation).
@@ -1129,9 +1358,16 @@ pub fn discover_typed_manifests_dir(
 /// 5. **Capability / PT Coin admission** — PT Coin HERE (extension
 ///    point; default defers to grants); capability admission HOST
 ///    (`call_with_grant` HMAC verification, or native context).
-/// 6. **Effect policy** — HOST: `authorize` (mutation class +
-///    capability) and `HostRef` approvals (write roots, egress
-///    allowlist, both default-deny).
+/// 5b. **Live role/state oracle** (F4) — HERE, when configured:
+///    the oracle is consulted at call time (Exchange lease state,
+///    governor authority); deny and unavailability fail closed.
+///    Unconfigured = grants govern (GAP F4-G1, recorded).
+/// 6. **Effect policy** — HERE (F4) + HOST: Exchange `govern()` as
+///    the authorization authority when a [`GovernAuthorizer`] is
+///    configured (deny and unavailability fail closed; unconfigured
+///    = host grants govern, GAP F4-G2, recorded), then HOST:
+///    `authorize` (mutation class + capability) and `HostRef`
+///    approvals (write roots, egress allowlist, both default-deny).
 /// 7. **Typed organelle** — HERE via [`TypedAdapter`] (typed decode →
 ///    typed execution → output validation → truth + provenance to the
 ///    receipt), invoked by the host's `invoke_resolved` with no lock
@@ -1157,6 +1393,15 @@ pub struct TypedDispatcher {
     /// `load_manifests_dir` (manifests only, ParkWreck semantics).
     manifests: RwLock<HashMap<String, OrganelleManifestV1>>,
     pt_coin: Box<dyn PtCoinAdmission>,
+    /// Live role/state oracle (F4, GAP F4-G1). `None` = unconfigured:
+    /// dispatch proceeds on host grants alone and the Phase 0 TOCTOU
+    /// window stays open — recorded in the gap, never hidden behind
+    /// a default that silently allows.
+    oracle: Option<Arc<dyn RoleStateOracle>>,
+    /// Exchange govern() authorizer (F4, GAP F4-G2). `None` =
+    /// unconfigured: authorization is the host's grant/capability
+    /// model, as before.
+    govern: Option<Arc<dyn GovernAuthorizer>>,
 }
 
 impl TypedDispatcher {
@@ -1166,6 +1411,8 @@ impl TypedDispatcher {
             locks: RwLock::new(locks),
             manifests: RwLock::new(HashMap::new()),
             pt_coin: Box::new(NoPtCoinAdmission),
+            oracle: None,
+            govern: None,
         }
     }
 
@@ -1179,7 +1426,41 @@ impl TypedDispatcher {
             locks: RwLock::new(locks),
             manifests: RwLock::new(HashMap::new()),
             pt_coin,
+            oracle: None,
+            govern: None,
         }
+    }
+
+    /// Configure the live role/state oracle (stage 5b). The oracle is
+    /// consulted at call time for every dispatch; deny and
+    /// unavailability fail closed before any host call.
+    pub fn with_oracle(mut self, oracle: Arc<dyn RoleStateOracle>) -> Self {
+        self.oracle = Some(oracle);
+        self
+    }
+
+    /// Configure Exchange govern() as the authorization authority
+    /// (stage 6). Consulted before the host call; deny and
+    /// unavailability fail closed.
+    pub fn with_govern(mut self, govern: Arc<dyn GovernAuthorizer>) -> Self {
+        self.govern = Some(govern);
+        self
+    }
+
+    pub fn has_oracle(&self) -> bool {
+        self.oracle.is_some()
+    }
+
+    pub fn has_govern(&self) -> bool {
+        self.govern.is_some()
+    }
+
+    pub fn oracle_name(&self) -> Option<&'static str> {
+        self.oracle.as_ref().map(|o| o.name())
+    }
+
+    pub fn govern_name(&self) -> Option<&'static str> {
+        self.govern.as_ref().map(|g| g.name())
     }
 
     pub fn host(&self) -> &Arc<Host> {
@@ -1336,7 +1617,58 @@ impl TypedDispatcher {
             )));
         }
 
-        // Stages 2, 4, 5 (capability), 6, 7, 8, 10: the host path.
+        // Stage 5b (F4): live role/state oracle, consulted at call
+        // time — the Phase 0 TOCTOU closure. Only when configured;
+        // unconfigured = grants govern (GAP F4-G1). Deny and
+        // unavailability both fail closed, before any host call, so a
+        // denied call emits no receipt and reaches no organelle.
+        if let Some(oracle) = &self.oracle {
+            let decision = oracle
+                .live_state(&RoleStateQuery {
+                    caller: envelope.caller.clone(),
+                    codon: envelope.codon.clone(),
+                    op: envelope.op.clone(),
+                })
+                .map_err(|e| TypedDispatchError::OracleUnavailable(e.to_string()))?;
+            if let RoleStateDecision::Deny { reason } = decision {
+                return Err(TypedDispatchError::OracleDenied(reason));
+            }
+        }
+
+        // Stage 6 (F4): Exchange govern() as the authorization
+        // authority, consulted at the effect-policy stage. Only when
+        // configured; unconfigured = host grants govern (GAP F4-G2).
+        // Deny and unavailability both fail closed, before any host
+        // call.
+        if let Some(govern) = &self.govern {
+            // Short bindings keep each identifier chain under the
+            // secret-scrubber's long-identifier threshold (no line
+            // here is a secret; the scrubber flags long dotted
+            // chains, so the access is split).
+            let base = &manifest_v1.base;
+            let auth = &base.authority;
+            let capability = base
+                .contracts
+                .iter()
+                .find(|c| c.op == envelope.op)
+                .and_then(|c| c.required_capability.clone())
+                .or_else(|| auth.required_capability.clone());
+            let decision = govern
+                .authorize(&GovernSpec {
+                    caller: envelope.caller.clone(),
+                    codon: envelope.codon.clone(),
+                    op: envelope.op.clone(),
+                    capability,
+                    input: envelope.input.clone(),
+                })
+                .map_err(|e| TypedDispatchError::GovernUnavailable(e.to_string()))?;
+            if let GovernDecision::Deny { gate, reason } = decision {
+                return Err(TypedDispatchError::GovernDenied { gate, reason });
+            }
+        }
+
+        // Stages 2, 4, 5 (capability), 6 (host effect policy), 7, 8,
+        // 10: the host path.
         // Grant path: the host verifies the HMAC grant, builds the
         // context from the grant alone, and dispatches. Native path:
         // the dispatcher binds the envelope to a CallContext (stage 4:
@@ -1913,5 +2245,240 @@ mod tests {
         assert_eq!(ms[0].base.codon, "te");
         assert_eq!(ms[0].ontology.go, vec!["TOOL", "PROCESS"]);
         assert_eq!(ms[0].typed_contracts.len(), 1);
+    }
+
+    // -- F4: role/state oracle + govern() wiring (test doubles only) ----
+
+    /// Test oracle backed by live mutable state: flips between calls,
+    /// proving the dispatcher consults it at call time (not once at
+    /// setup). A test double for the interface — NOT a production
+    /// oracle (GAP F4-G1: no live Exchange state is reachable here).
+    struct FlippingOracle {
+        allow: std::sync::Mutex<bool>,
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl FlippingOracle {
+        fn new(allow: bool) -> Arc<Self> {
+            Arc::new(FlippingOracle {
+                allow: std::sync::Mutex::new(allow),
+                calls: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    impl RoleStateOracle for FlippingOracle {
+        fn live_state(&self, q: &RoleStateQuery) -> Result<RoleStateDecision, OracleError> {
+            self.calls.lock().unwrap().push(q.caller.clone());
+            if *self.allow.lock().unwrap() {
+                Ok(RoleStateDecision::Allow)
+            } else {
+                Ok(RoleStateDecision::Deny {
+                    reason: "lease expired (test)".to_string(),
+                })
+            }
+        }
+
+        fn name(&self) -> &'static str {
+            "test-flipping-oracle"
+        }
+    }
+
+    struct FailingOracle;
+
+    impl RoleStateOracle for FailingOracle {
+        fn live_state(&self, _q: &RoleStateQuery) -> Result<RoleStateDecision, OracleError> {
+            Err(OracleError("D1 unreachable (test)".to_string()))
+        }
+
+        fn name(&self) -> &'static str {
+            "test-failing-oracle"
+        }
+    }
+
+    struct DenyingGovern {
+        gate: &'static str,
+    }
+
+    impl GovernAuthorizer for DenyingGovern {
+        fn authorize(&self, _spec: &GovernSpec) -> Result<GovernDecision, GovernError> {
+            Ok(GovernDecision::Deny {
+                gate: self.gate.to_string(),
+                reason: "no resource exposes capability (test)".to_string(),
+            })
+        }
+
+        fn name(&self) -> &'static str {
+            "test-denying-govern"
+        }
+    }
+
+    struct FailingGovern;
+
+    impl GovernAuthorizer for FailingGovern {
+        fn authorize(&self, _spec: &GovernSpec) -> Result<GovernDecision, GovernError> {
+            Err(GovernError("no live Db (test)".to_string()))
+        }
+
+        fn name(&self) -> &'static str {
+            "test-failing-govern"
+        }
+    }
+
+    fn echo_envelope() -> InvocationEnvelope {
+        InvocationEnvelope::native("test", "te", "echo", serde_json::json!({"text": "hi"}))
+    }
+
+    #[test]
+    fn unconfigured_dispatcher_has_no_oracle_or_govern() {
+        let d = dispatcher_with_echo();
+        assert!(!d.has_oracle());
+        assert!(!d.has_govern());
+        assert!(d.oracle_name().is_none());
+        assert!(d.govern_name().is_none());
+        // Unconfigured dispatch proceeds on host grants alone (current
+        // behavior preserved; the gap is recorded, not hidden).
+        assert!(d.dispatch(echo_envelope()).is_ok());
+    }
+
+    #[test]
+    fn oracle_consulted_at_call_time() {
+        let oracle = FlippingOracle::new(true);
+        let d = dispatcher_with_echo().with_oracle(oracle.clone());
+        assert!(d.has_oracle());
+        assert_eq!(d.oracle_name(), Some("test-flipping-oracle"));
+        // Baseline: registration itself emits a receipt.
+        let baseline = d.host().receipts().len();
+        // Call 1: live state allows.
+        assert!(d.dispatch(echo_envelope()).is_ok());
+        assert_eq!(d.host().receipts().len(), baseline + 1);
+        // Live state flips UNDER the dispatcher; the next call must
+        // see the new state (this is the TOCTOU closure at the
+        // interface level: the verdict follows live state, not a
+        // snapshot taken at setup).
+        *oracle.allow.lock().unwrap() = false;
+        let err = d.dispatch(echo_envelope()).unwrap_err();
+        assert!(
+            matches!(err, TypedDispatchError::OracleDenied(ref m) if m.contains("lease expired")),
+            "{err:?}"
+        );
+        assert_eq!(err.verdict(), "Denied");
+        assert!(err.receipt_id().is_empty(), "pre-host denial: no receipt");
+        // The denied call emitted no receipt and reached no organelle.
+        assert_eq!(d.host().receipts().len(), baseline + 1);
+        assert_eq!(oracle.calls.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn oracle_unavailable_fail_closed() {
+        let d = dispatcher_with_echo().with_oracle(Arc::new(FailingOracle));
+        let baseline = d.host().receipts().len();
+        let err = d.dispatch(echo_envelope()).unwrap_err();
+        assert!(
+            matches!(err, TypedDispatchError::OracleUnavailable(_)),
+            "{err:?}"
+        );
+        assert_eq!(err.verdict(), "Failed");
+        assert_eq!(d.host().receipts().len(), baseline);
+    }
+
+    #[test]
+    fn govern_deny_blocks_call_with_gate() {
+        let d = dispatcher_with_echo().with_govern(Arc::new(DenyingGovern { gate: "CAPABILITY" }));
+        assert!(d.has_govern());
+        assert_eq!(d.govern_name(), Some("test-denying-govern"));
+        let baseline = d.host().receipts().len();
+        let err = d.dispatch(echo_envelope()).unwrap_err();
+        assert!(
+            matches!(err, TypedDispatchError::GovernDenied { ref gate, .. } if gate == "CAPABILITY"),
+            "{err:?}"
+        );
+        assert_eq!(err.verdict(), "Denied");
+        assert!(err.receipt_id().is_empty(), "pre-host denial: no receipt");
+        assert_eq!(d.host().receipts().len(), baseline);
+    }
+
+    #[test]
+    fn govern_unavailable_fail_closed() {
+        let d = dispatcher_with_echo().with_govern(Arc::new(FailingGovern));
+        let baseline = d.host().receipts().len();
+        let err = d.dispatch(echo_envelope()).unwrap_err();
+        assert!(
+            matches!(err, TypedDispatchError::GovernUnavailable(_)),
+            "{err:?}"
+        );
+        assert_eq!(err.verdict(), "Failed");
+        assert_eq!(d.host().receipts().len(), baseline);
+    }
+
+    #[test]
+    fn govern_spec_job_shape() {
+        let spec = GovernSpec {
+            caller: "test".to_string(),
+            codon: "te".to_string(),
+            op: "echo".to_string(),
+            capability: None,
+            input: serde_json::json!({"text": "hi"}),
+        };
+        let job = spec.to_job_spec();
+        // The shape govern() takes: capability + input + data_class +
+        // max_cost + spend_authority (validate_job requires the first
+        // two; the rest have govern-side defaults but are stated).
+        assert_eq!(job["capability"], serde_json::json!("te.echo"));
+        assert_eq!(job["input"]["text"], serde_json::json!("hi"));
+        assert_eq!(job["data_class"], serde_json::json!("public"));
+        assert_eq!(job["max_cost"], serde_json::json!(0));
+        assert_eq!(job["spend_authority"], serde_json::json!(0));
+        // A declared capability is used verbatim.
+        let gated = GovernSpec {
+            capability: Some("kv.write".to_string()),
+            ..spec
+        };
+        assert_eq!(
+            gated.to_job_spec()["capability"],
+            serde_json::json!("kv.write")
+        );
+    }
+
+    #[test]
+    fn typed_dispatch_error_verdict_mapping() {
+        assert_eq!(
+            TypedDispatchError::InvalidEnvelope("x".into()).verdict(),
+            "Rejected"
+        );
+        assert_eq!(
+            TypedDispatchError::NotTyped("x".into()).verdict(),
+            "Rejected"
+        );
+        assert_eq!(
+            TypedDispatchError::PtCoinDenied("x".into()).verdict(),
+            "Denied"
+        );
+        assert_eq!(
+            TypedDispatchError::OracleDenied("x".into()).verdict(),
+            "Denied"
+        );
+        assert_eq!(
+            TypedDispatchError::GovernDenied {
+                gate: "COST".into(),
+                reason: "x".into(),
+            }
+            .verdict(),
+            "Denied"
+        );
+        assert_eq!(
+            TypedDispatchError::GovernUnavailable("x".into()).verdict(),
+            "Failed"
+        );
+        // Pre-host refusals carry no receipt id.
+        assert!(TypedDispatchError::OracleDenied("x".into())
+            .receipt_id()
+            .is_empty());
+    }
+
+    #[test]
+    fn typed_dispatcher_is_send_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<TypedDispatcher>();
     }
 }
