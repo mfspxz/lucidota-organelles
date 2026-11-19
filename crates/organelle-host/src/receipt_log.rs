@@ -176,6 +176,9 @@ impl ReceiptLog {
 /// States mirror the dispatch side: UNKNOWN (reserved, outcome unknown —
 /// reconcile, never blindly re-execute) and PROVEN (confirmed with a
 /// digest; a conflicting digest is refused).
+// Effect-state log API: load-bearing design (dispatch-side mirror over the
+// same file), no in-crate caller yet. Kept deliberately; silence dead_code.
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostEffectState {
     Unknown { reserved_ms: u64 },
@@ -187,6 +190,8 @@ pub enum HostEffectState {
 
 /// One effect-state record as written to the file. Only the fields this
 /// side needs are modeled; everything else is ignored on read.
+// Part of the effect-state log API (see HostEffectState above).
+#[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 struct EffectFileRecord {
     op: String,
@@ -199,6 +204,8 @@ struct EffectFileRecord {
     provider_id: Option<String>,
 }
 
+// Part of the effect-state log API (see HostEffectState above).
+#[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 struct EffectFileReceipt {
     result_digest: String,
@@ -208,12 +215,16 @@ struct EffectFileReceipt {
 /// transition is reported done. Torn-final-line repair mirrors
 /// [`ReceiptLog`]: a crash mid-append truncates, a complete-but-bad
 /// record fails closed.
+// Part of the effect-state log API (see HostEffectState above).
+#[allow(dead_code)]
 pub struct EffectStateLog {
     file: File,
     pub path: PathBuf,
     states: std::collections::HashMap<String, HostEffectState>,
 }
 
+// Part of the effect-state log API (see HostEffectState above).
+#[allow(dead_code)]
 impl EffectStateLog {
     pub fn open(path: &Path) -> Result<Self, String> {
         let mut file = OpenOptions::new()
