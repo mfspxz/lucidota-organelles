@@ -89,10 +89,9 @@ pub struct ReceiptAnchor {
 impl ReceiptAnchor {
     /// Read an anchor back from a JSON file written by `write_anchor`.
     pub fn load(path: &Path) -> Result<Self, String> {
-        let bytes = std::fs::read(path)
-            .map_err(|e| format!("anchor read {}: {e}", path.display()))?;
-        serde_json::from_slice(&bytes)
-            .map_err(|e| format!("anchor parse {}: {e}", path.display()))
+        let bytes =
+            std::fs::read(path).map_err(|e| format!("anchor read {}: {e}", path.display()))?;
+        serde_json::from_slice(&bytes).map_err(|e| format!("anchor parse {}: {e}", path.display()))
     }
 }
 
@@ -141,8 +140,7 @@ impl ReceiptLog {
     /// Append one receipt and fsync before returning. Callers must treat
     /// the receipt id as durable only after this returns `Ok`.
     pub fn append(&mut self, r: &Receipt) -> Result<(), String> {
-        let body =
-            serde_json::to_vec(r).map_err(|e| format!("receipt log serialize: {e}"))?;
+        let body = serde_json::to_vec(r).map_err(|e| format!("receipt log serialize: {e}"))?;
         let mut buf = Vec::with_capacity(12 + body.len());
         buf.extend_from_slice(LOG_MAGIC);
         buf.extend_from_slice(&(body.len() as u64).to_le_bytes());
@@ -181,7 +179,9 @@ impl ReceiptLog {
 #[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostEffectState {
-    Unknown { reserved_ms: u64 },
+    Unknown {
+        reserved_ms: u64,
+    },
     Proven {
         result_digest: String,
         provider_id: Option<String>,
@@ -356,11 +356,7 @@ impl EffectStateLog {
     /// fsync'd append fails, NO reservation is recorded in memory: the
     /// caller must not send, because a crash would leave no UNKNOWN
     /// marker to reconcile against.
-    pub fn reserve(
-        &mut self,
-        key: &str,
-        reserved_ms: u64,
-    ) -> Result<HostEffectState, String> {
+    pub fn reserve(&mut self, key: &str, reserved_ms: u64) -> Result<HostEffectState, String> {
         match self.states.get(key) {
             Some(s) => Ok(s.clone()),
             None => {
@@ -396,9 +392,7 @@ impl EffectStateLog {
             }) if prev != result_digest => Err(format!(
                 "conflicting confirm for key {key}: first digest wins"
             )),
-            Some(HostEffectState::Proven { .. }) => {
-                Ok(self.states.get(key).unwrap().clone())
-            }
+            Some(HostEffectState::Proven { .. }) => Ok(self.states.get(key).unwrap().clone()),
             Some(HostEffectState::Unknown { .. }) => {
                 let line = serde_json::json!({
                     "op": "confirm", "key": key,
@@ -457,9 +451,7 @@ fn scan_and_repair(file: &File, path: &Path) -> Result<Recovery, String> {
                 }
                 break; // clean EOF on a record boundary
             }
-            Err(Tracked::Io(e)) => {
-                return Err(format!("receipt log read {}: {e}", path.display()))
-            }
+            Err(Tracked::Io(e)) => return Err(format!("receipt log read {}: {e}", path.display())),
         }
         if &magic != LOG_MAGIC {
             return Err(format!(
@@ -484,9 +476,7 @@ fn scan_and_repair(file: &File, path: &Path) -> Result<Recovery, String> {
                     receipts,
                 });
             }
-            Err(Tracked::Io(e)) => {
-                return Err(format!("receipt log read {}: {e}", path.display()))
-            }
+            Err(Tracked::Io(e)) => return Err(format!("receipt log read {}: {e}", path.display())),
         }
         let len = u64::from_le_bytes(lenb);
         if len == 0 || len > MAX_RECORD_BYTES {
@@ -513,9 +503,7 @@ fn scan_and_repair(file: &File, path: &Path) -> Result<Recovery, String> {
                     receipts,
                 });
             }
-            Err(Tracked::Io(e)) => {
-                return Err(format!("receipt log read {}: {e}", path.display()))
-            }
+            Err(Tracked::Io(e)) => return Err(format!("receipt log read {}: {e}", path.display())),
         }
         // A complete record that does not parse is corruption, not a crash
         // artifact: fail closed.
@@ -567,7 +555,9 @@ fn scan_and_repair(file: &File, path: &Path) -> Result<Recovery, String> {
 
 enum Tracked {
     /// Hit EOF; `partial` bytes were read before it.
-    Eof { partial: usize },
+    Eof {
+        partial: usize,
+    },
     Io(std::io::Error),
 }
 
@@ -608,7 +598,8 @@ mod effect_state_tests {
     use super::*;
 
     fn tmp_path(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("lucidota-host-effects-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("lucidota-host-effects-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         dir.join(format!("{tag}.jsonl"))
     }
@@ -635,7 +626,11 @@ mod effect_state_tests {
         );
         // Reconcile with the provider's digest instead of re-sending.
         let proven = log
-            .confirm("ext:send-123", "sha256:provider-receipt", Some("provider:msg-123"))
+            .confirm(
+                "ext:send-123",
+                "sha256:provider-receipt",
+                Some("provider:msg-123"),
+            )
             .unwrap();
         assert_eq!(
             proven,
@@ -687,7 +682,10 @@ mod effect_state_tests {
         }
         {
             use std::io::Write;
-            let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
             f.write_all(b"{\"op\":\"reserve\",\"key\":\"tor").unwrap();
             f.sync_all().unwrap();
         }
