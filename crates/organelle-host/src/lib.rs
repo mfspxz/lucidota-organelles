@@ -37,7 +37,7 @@ use std::sync::{
 };
 
 mod authority;
-pub use authority::{GrantError, GrantErrorKind, VerifiedGrant};
+pub use authority::{GrantAuthority, GrantError, GrantErrorKind, VerifiedGrant};
 mod policy;
 pub use policy::{EgressPolicy, HostPattern};
 mod receipt_log;
