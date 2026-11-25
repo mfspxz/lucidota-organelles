@@ -405,6 +405,18 @@ pub struct CallOk {
     pub receipt_id: String,
 }
 
+/// The output payload is the primary value of a successful call: deref to
+/// it so callers can use the `serde_json::Value` surface (`get`, `as_array`,
+/// indexing, …) directly on a `CallOk` without dropping the receipt id
+/// binding. Field access (`.output`, `.receipt_id`) is unaffected.
+impl std::ops::Deref for CallOk {
+    type Target = Value;
+
+    fn deref(&self) -> &Value {
+        &self.output
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Routing (org-012 hot-swap)
 // ---------------------------------------------------------------------------
