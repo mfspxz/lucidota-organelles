@@ -58,6 +58,37 @@ impl SqliteStore {
             .map_err(|e| GraphError::Store(format!("schema: {e}")))?;
         Ok(Self { conn })
     }
+
+    /// Begin a batch: subsequent `Store` writes on this
+    /// connection join one explicit transaction instead of
+    /// autocommitting one journal cycle per write (MSX-128:
+    /// the per-assertion journal commit measured ~535 KB of
+    /// writes per assertion and ~2.8 assertions/s). Reads
+    /// inside the batch see the batch's own writes. The
+    /// caller owns the batch: exactly one of
+    /// [`SqliteStore::commit_batch`] /
+    /// [`SqliteStore::rollback_batch`] must follow.
+    pub fn begin_batch(&mut self) -> Result<(), GraphError> {
+        self.conn
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(|e| GraphError::Store(format!("begin batch: {e}")))
+    }
+
+    /// Commit the open batch: one journal cycle for every
+    /// write since [`SqliteStore::begin_batch`].
+    pub fn commit_batch(&mut self) -> Result<(), GraphError> {
+        self.conn
+            .execute_batch("COMMIT")
+            .map_err(|e| GraphError::Store(format!("commit batch: {e}")))
+    }
+
+    /// Roll the open batch back, discarding every write
+    /// since [`SqliteStore::begin_batch`]. Best-effort: a
+    /// failed rollback (e.g. no transaction open) is not
+    /// itself an error worth masking the original one with.
+    pub fn rollback_batch(&mut self) {
+        let _ = self.conn.execute_batch("ROLLBACK");
+    }
 }
 
 fn to_json<T: serde::Serialize>(v: &T) -> Result<String, GraphError> {
