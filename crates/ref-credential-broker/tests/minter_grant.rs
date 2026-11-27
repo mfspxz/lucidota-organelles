@@ -33,7 +33,13 @@ fn grant_mints_and_debug_dump_has_no_raw_key() {
     let broker = broker_with_secret();
     let r = CredentialRef::new("demo-key", "gateway").unwrap();
     let (handle, receipt) = broker
-        .grant("gateway-minter", &r, vec!["api.example.test".to_string()], 60_000, Some(1))
+        .grant(
+            "gateway-minter",
+            &r,
+            vec!["api.example.test".to_string()],
+            60_000,
+            Some(1),
+        )
         .expect("grant must succeed for a held credential");
     let token = Minter::mint_with_grant(&handle.id, "fs_read").expect("mint via grant");
     assert!(token.starts_with("minted:fs_read:grant_"));
@@ -41,5 +47,8 @@ fn grant_mints_and_debug_dump_has_no_raw_key() {
     assert!(Minter::mint_with_grant("bogus", "fs_read").is_err());
     // Debug dumps carry no raw key material.
     let dump = format!("{:?} {:?} {:?}", handle, receipt, broker.receipts());
-    assert!(!dump.contains("RAW-SECRET-VALUE-NEVER-PRINT"), "raw key leaked into debug dump");
+    assert!(
+        !dump.contains("RAW-SECRET-VALUE-NEVER-PRINT"),
+        "raw key leaked into debug dump"
+    );
 }

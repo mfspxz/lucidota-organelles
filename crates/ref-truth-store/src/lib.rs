@@ -35,7 +35,9 @@ pub trait TruthStore {
     fn read(&self, id: &str) -> Option<&TruthRecord>;
     fn read_by_entity(&self, entity: &str) -> Vec<&TruthRecord>;
     fn len(&self) -> usize;
-    fn is_empty(&self) -> bool { self.len() == 0 }
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 #[derive(Debug, Default)]
@@ -48,16 +50,33 @@ impl TruthStore for MemoryTruthStore {
     fn upsert(&mut self, entity: &str, payload: serde_json::Value) -> String {
         let id = content_id(entity, &payload);
         if !self.by_id.contains_key(&id) {
-            self.by_id.insert(id.clone(), TruthRecord { id: id.clone(), entity: entity.to_string(), payload });
-            self.by_entity.entry(entity.to_string()).or_default().push(id.clone());
+            self.by_id.insert(
+                id.clone(),
+                TruthRecord {
+                    id: id.clone(),
+                    entity: entity.to_string(),
+                    payload,
+                },
+            );
+            self.by_entity
+                .entry(entity.to_string())
+                .or_default()
+                .push(id.clone());
         }
         id
     }
-    fn read(&self, id: &str) -> Option<&TruthRecord> { self.by_id.get(id) }
-    fn read_by_entity(&self, entity: &str) -> Vec<&TruthRecord> {
-        self.by_entity.get(entity).map(|ids| ids.iter().filter_map(|i| self.by_id.get(i)).collect()).unwrap_or_default()
+    fn read(&self, id: &str) -> Option<&TruthRecord> {
+        self.by_id.get(id)
     }
-    fn len(&self) -> usize { self.by_id.len() }
+    fn read_by_entity(&self, entity: &str) -> Vec<&TruthRecord> {
+        self.by_entity
+            .get(entity)
+            .map(|ids| ids.iter().filter_map(|i| self.by_id.get(i)).collect())
+            .unwrap_or_default()
+    }
+    fn len(&self) -> usize {
+        self.by_id.len()
+    }
 }
 
 #[cfg(test)]

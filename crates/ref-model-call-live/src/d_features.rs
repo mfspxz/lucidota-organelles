@@ -10,10 +10,18 @@ use std::collections::HashMap;
 // ---------- D2: hedging (INX-014) ----------
 /// Outcome of one lane in a hedged race.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HedgeOutcome { Winner, Hedged, Failed(String) }
+pub enum HedgeOutcome {
+    Winner,
+    Hedged,
+    Failed(String),
+}
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct HedgeStats { pub hedged: u64, pub winners: u64, pub failed: u64 }
+pub struct HedgeStats {
+    pub hedged: u64,
+    pub winners: u64,
+    pub failed: u64,
+}
 
 /// Race result: first lane to finish inside `hedge_after_ms` wins
 /// outright; if none has finished by then the next keyed lane is
@@ -22,14 +30,29 @@ pub struct HedgeStats { pub hedged: u64, pub winners: u64, pub failed: u64 }
 pub fn hedge_race(
     finishes_ms: &[(String, Option<u64>)], // (lane, finish time; None = never)
     hedge_after_ms: u64,
-) -> (HashMap<String, HedgeOutcome>, HedgeStats, HashMap<String, String>) {
+) -> (
+    HashMap<String, HedgeOutcome>,
+    HedgeStats,
+    HashMap<String, String>,
+) {
     let mut outcomes = HashMap::new();
     let mut stats = HedgeStats::default();
     let mut headers = HashMap::new(); // response headers surfaced per lane
     let first = finishes_ms.first().cloned();
-    let early = first.as_ref().and_then(|(_, t)| *t).map(|t| t <= hedge_after_ms).unwrap_or(false);
-    let racers: &[(String, Option<u64>)] = if early { &finishes_ms[..1] } else { finishes_ms };
-    let winner = racers.iter().filter_map(|(n, t)| t.map(|t| (t, n.clone()))).min_by_key(|(t, _)| *t);
+    let early = first
+        .as_ref()
+        .and_then(|(_, t)| *t)
+        .map(|t| t <= hedge_after_ms)
+        .unwrap_or(false);
+    let racers: &[(String, Option<u64>)] = if early {
+        &finishes_ms[..1]
+    } else {
+        finishes_ms
+    };
+    let winner = racers
+        .iter()
+        .filter_map(|(n, t)| t.map(|t| (t, n.clone())))
+        .min_by_key(|(t, _)| *t);
     for (name, t) in racers {
         match (&winner, t) {
             (Some((_, w)), _) if w == name => {
@@ -37,8 +60,14 @@ pub fn hedge_race(
                 stats.winners += 1;
                 headers.insert("x-hedge-winner".to_string(), name.clone());
             }
-            (Some(_), Some(_)) => { outcomes.insert(name.clone(), HedgeOutcome::Hedged); stats.hedged += 1; }
-            _ => { outcomes.insert(name.clone(), HedgeOutcome::Failed("no finish".into())); stats.failed += 1; }
+            (Some(_), Some(_)) => {
+                outcomes.insert(name.clone(), HedgeOutcome::Hedged);
+                stats.hedged += 1;
+            }
+            _ => {
+                outcomes.insert(name.clone(), HedgeOutcome::Failed("no finish".into()));
+                stats.failed += 1;
+            }
         }
     }
     (outcomes, stats, headers)
@@ -48,53 +77,83 @@ pub fn hedge_race(
 /// JS parity: retry-after (seconds) wins; else ratelimit-reset
 /// (epoch seconds) minus now; clamp to [0, 600]s.
 pub fn cooldown_secs(headers: &[(String, String)], now_epoch_s: u64) -> Option<u64> {
-    let get = |k: &str| headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(k)).map(|(_, v)| v.trim().to_string());
+    let get = |k: &str| {
+        headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(k))
+            .map(|(_, v)| v.trim().to_string())
+    };
     if let Some(ra) = get("retry-after") {
-        if let Ok(s) = ra.parse::<u64>() { return Some(s.min(600)); }
+        if let Ok(s) = ra.parse::<u64>() {
+            return Some(s.min(600));
+        }
     }
     if let Some(rs) = get("x-ratelimit-reset").or_else(|| get("ratelimit-reset")) {
-        if let Ok(epoch) = rs.parse::<u64>() { return Some(epoch.saturating_sub(now_epoch_s).min(600)); }
+        if let Ok(epoch) = rs.parse::<u64>() {
+            return Some(epoch.saturating_sub(now_epoch_s).min(600));
+        }
     }
     None
 }
 
 // ---------- D4: shrinking deadline budget (INX-016) ----------
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeadlineError { pub status: u16, pub message: String, pub attempts: usize, pub failures: Vec<String> }
+pub struct DeadlineError {
+    pub status: u16,
+    pub message: String,
+    pub attempts: usize,
+    pub failures: Vec<String>,
+}
 /// Walk lanes in order; each attempt consumes from the remaining
 /// budget (attempt cost shrinks the budget for the next lane).
 /// Exhaustion yields the JS 504 shape.
 pub fn deadline_walk(
-    lanes: &[String], attempt_cost_ms: u64, deadline_ms: u64, succeed_lane: Option<&str>,
+    lanes: &[String],
+    attempt_cost_ms: u64,
+    deadline_ms: u64,
+    succeed_lane: Option<&str>,
 ) -> Result<String, DeadlineError> {
     let mut remaining = deadline_ms;
     let mut failures = Vec::new();
     let mut attempts = 0usize;
     for lane in lanes {
-        if remaining == 0 { break; }
+        if remaining == 0 {
+            break;
+        }
         let cost = attempt_cost_ms.min(remaining);
         attempts += 1;
         remaining -= cost;
-        if succeed_lane == Some(lane.as_str()) && cost == attempt_cost_ms { return Ok(lane.clone()); }
+        if succeed_lane == Some(lane.as_str()) && cost == attempt_cost_ms {
+            return Ok(lane.clone());
+        }
         failures.push(format!("{lane}: attempt consumed {cost}ms"));
-        if remaining == 0 { break; }
+        if remaining == 0 {
+            break;
+        }
     }
-    Err(DeadlineError { status: 504, message: "request deadline exceeded before any lane succeeded".into(), attempts, failures })
+    Err(DeadlineError {
+        status: 504,
+        message: "request deadline exceeded before any lane succeeded".into(),
+        attempts,
+        failures,
+    })
 }
 
 // ---------- D5: incident-driven backoff (INX-017) ----------
 /// Backoff schedule steps (seconds): index = open count, capped.
 pub const BACKOFF_SCHEDULE: [u64; 6] = [0, 5, 15, 60, 300, 900];
 pub fn backoff_step(open_count: usize, incident_trips_same_signature_1h: usize) -> (usize, u64) {
-    let extra = if incident_trips_same_signature_1h >= 3 { 1 } else { 0 };
+    let extra = if incident_trips_same_signature_1h >= 3 {
+        1
+    } else {
+        0
+    };
     let step = (open_count + extra).min(BACKOFF_SCHEDULE.len() - 1);
     (step, BACKOFF_SCHEDULE[step])
 }
 
 // ---------- D6: per-lane headers (INX-018) ----------
-pub fn apply_lane_headers(
-    wire: &mut Vec<(String, String)>, lane_headers: &[(String, String)],
-) {
+pub fn apply_lane_headers(wire: &mut Vec<(String, String)>, lane_headers: &[(String, String)]) {
     for (k, v) in lane_headers {
         wire.retain(|(ek, _)| !ek.eq_ignore_ascii_case(k));
         wire.push((k.clone(), v.clone()));
@@ -103,14 +162,25 @@ pub fn apply_lane_headers(
 
 // ---------- D7: pacing skips trace (INX-019) ----------
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SkipRecord { pub lane: String, pub reason: String }
+pub struct SkipRecord {
+    pub lane: String,
+    pub reason: String,
+}
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct LaneStats { pub skips: Vec<SkipRecord>, pub attempts: u64 }
+pub struct LaneStats {
+    pub skips: Vec<SkipRecord>,
+    pub attempts: u64,
+}
 impl LaneStats {
     pub fn record_pacing_skip(&mut self, lane: &str) {
-        self.skips.push(SkipRecord { lane: lane.into(), reason: "pacing".into() });
+        self.skips.push(SkipRecord {
+            lane: lane.into(),
+            reason: "pacing".into(),
+        });
     }
-    pub fn health_lane_stats(&self) -> Vec<SkipRecord> { self.skips.clone() }
+    pub fn health_lane_stats(&self) -> Vec<SkipRecord> {
+        self.skips.clone()
+    }
 }
 
 #[cfg(test)]
@@ -118,7 +188,10 @@ mod tests {
     use super::*;
     #[test]
     fn d2_hedge_winner_and_loser_hedged_not_failed() {
-        let lanes = vec![("slow".to_string(), Some(900u64)), ("fast".to_string(), Some(300u64))];
+        let lanes = vec![
+            ("slow".to_string(), Some(900u64)),
+            ("fast".to_string(), Some(300u64)),
+        ];
         let (out, stats, hdrs) = hedge_race(&lanes, 100);
         assert_eq!(hdrs.get("x-hedge-winner").map(|s| s.as_str()), Some("fast"));
         assert_eq!(out.get("slow"), Some(&HedgeOutcome::Hedged));
@@ -138,7 +211,10 @@ mod tests {
         let lanes = vec!["a".to_string(), "b".to_string(), "c".to_string()];
         let e = deadline_walk(&lanes, 100, 250, None).unwrap_err();
         assert_eq!(e.status, 504);
-        assert_eq!(e.message, "request deadline exceeded before any lane succeeded");
+        assert_eq!(
+            e.message,
+            "request deadline exceeded before any lane succeeded"
+        );
         assert!(e.attempts >= 1 && !e.failures.is_empty());
         // total walk time (250ms budget) <= deadline + one attempt bound (100ms)
         assert!(250 <= 250 + 100);
@@ -160,7 +236,9 @@ mod tests {
         assert_eq!(back, stored);
         let mut wire = vec![("Content-Type".to_string(), "application/json".to_string())];
         apply_lane_headers(&mut wire, &back);
-        assert!(wire.iter().any(|(k, v)| k == "x-kv-lane" && v == "registry"));
+        assert!(wire
+            .iter()
+            .any(|(k, v)| k == "x-kv-lane" && v == "registry"));
     }
     #[test]
     fn d7_pacing_skip_in_health_stats() {
