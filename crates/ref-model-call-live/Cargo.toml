@@ -40,12 +40,14 @@ ref-https-transport = { path = "../ref-https-transport", default-features = fals
 # through this crate's CredentialResolver trait, implemented by the
 # host over its own provisioning (see APPLICATION.md).
 ref-credential-broker = { path = "../ref-credential-broker", default-features = false }
+# The shared call kit (time / receipt sinks / async seam), N-12.
+ref-common = { workspace = true }
 # Optional guard composition (org-032 state machines).
 ref-breaker-quota = { path = "../ref-breaker-quota", default-features = false, optional = true }
 
-# Wasm clock: wasm32-unknown-unknown has no std clock (SystemTime /
-# Instant trap with `unreachable` — proven 2026-11-23), so the
-# crate's time helpers read the host Date on that target, the same
-# resolution org-026 uses for host functions.
+# Wasm clock: this crate's js-sys dependency remains for its own
+# wasm code; the shared time helpers' host-Date clock moved with
+# them into ref_common::callkit (N-12), which carries its own
+# target-gated js-sys.
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 js-sys = "0.3"

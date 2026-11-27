@@ -119,10 +119,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fmt;
-use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(not(target_arch = "wasm32"))]
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "organelle")]
 use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
@@ -134,105 +131,13 @@ use organelle_manifest::{
 #[cfg(any(feature = "organelle", test))]
 use std::sync::Arc;
 
+// Time helpers — consolidated into ref_common::callkit (N-12,
+// 2026-11-27).  This crate's copy and ref-mem0-client's were
+// verbatim transcriptions of org-035's kit; one implementation
+// now serves every caller.
 // ---------------------------------------------------------------------
-// Time helpers.  Receipts carry the estate's ISO-8601 UTC shape
-// ("2026-11-23T03:46:05Z"); the conversion is done by hand so the
-// crate needs no date dependency, and it is exact (proleptic
-// Gregorian, Howard Hinnant's civil-from-days algorithm).
-// ---------------------------------------------------------------------
 
-#[cfg(not(target_arch = "wasm32"))]
-fn now_unix_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
-
-/// wasm32-unknown-unknown has no std clock: `SystemTime::now()`
-/// and `Instant::now()` trap with `unreachable` (proven
-/// 2026-11-23 — in a Worker the trap is error 1101 on every
-/// request). The host's `Date` is the clock on that target.
-#[cfg(target_arch = "wasm32")]
-fn now_unix_ms() -> i64 {
-    js_sys::Date::now() as i64
-}
-
-/// A latency mark for the chat drivers. Native: std `Instant`.
-/// wasm32: the host `Date` clock in milliseconds (wall clock —
-/// latency figures are telemetry, and `Date` is the only clock
-/// the target has).
-#[cfg(not(target_arch = "wasm32"))]
-struct Mark(Instant);
-#[cfg(target_arch = "wasm32")]
-struct Mark(f64);
-
-fn mark_now() -> Mark {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        Mark(Instant::now())
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        Mark(js_sys::Date::now())
-    }
-}
-
-impl Mark {
-    fn elapsed_ms(&self) -> u64 {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.0.elapsed().as_millis() as u64
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            (js_sys::Date::now() - self.0).max(0.0) as u64
-        }
-    }
-}
-
-/// (year, month, day, hour, minute, second) in UTC for a Unix
-/// timestamp in seconds.
-fn civil_from_unix(unix_s: i64) -> (i64, u32, u32, u32, u32, u32) {
-    let days = unix_s.div_euclid(86_400);
-    let secs = unix_s.rem_euclid(86_400);
-    let (h, mi, s) = (
-        (secs / 3600) as u32,
-        ((secs % 3600) / 60) as u32,
-        (secs % 60) as u32,
-    );
-    // Civil from days (Hinnant): shift epoch to 0000-03-01.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    let y = if m <= 2 { y + 1 } else { y };
-    (y, m, d, h, mi, s)
-}
-
-/// ISO-8601 UTC timestamp ("2026-11-23T03:46:05Z") for receipt `ts`.
-fn iso_ts(unix_ms: i64) -> String {
-    let (y, mo, d, h, mi, s) = civil_from_unix(unix_ms.div_euclid(1000));
-    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z")
-}
-
-/// Compact timestamp for call ids ("20261123T034605"), the estate
-/// usage-log shape (`nv-20261007T174616-…`).
-fn compact_ts(unix_ms: i64) -> String {
-    let (y, mo, d, h, mi, s) = civil_from_unix(unix_ms.div_euclid(1000));
-    format!("{y:04}{mo:02}{d:02}T{h:02}{mi:02}{s:02}")
-}
-
-// ---------------------------------------------------------------------
-// Configuration — caller-supplied data, stated in full.  No serde
-// defaults, no Default impls: what the caller did not state does
-// not happen.
-// ---------------------------------------------------------------------
+use ref_common::callkit::{compact_ts, iso_ts, mark_now, now_unix_ms};
 
 /// How a lane picks which of its models to try first.  The pick
 /// leads the attempt order; the rest of the pool follows in
@@ -1253,161 +1158,29 @@ pub struct CallReceipt {
     pub response_headers: Vec<(String, String)>,
 }
 
-/// Where receipts go.  Implementations are best-effort by
-/// design (the estate CLIs' log appends swallow I/O errors
-/// rather than failing the call they describe); a sink that
-/// needs durability should say so in its own docs.
-pub trait ReceiptSink: Send + Sync {
-    fn record(&self, receipt: &CallReceipt);
-}
-
-/// Receipts go nowhere.
-pub struct NoopSink;
-
-impl ReceiptSink for NoopSink {
-    fn record(&self, _receipt: &CallReceipt) {}
-}
-
-/// Receipts accumulate in memory — tests, and hosts that batch
-/// their own persistence.
-#[derive(Default)]
-pub struct MemorySink {
-    receipts: std::sync::Mutex<Vec<CallReceipt>>,
-}
-
-impl MemorySink {
-    pub fn new() -> Self {
-        MemorySink::default()
-    }
-
-    pub fn receipts(&self) -> Vec<CallReceipt> {
-        self.receipts.lock().unwrap().clone()
-    }
-}
-
-impl ReceiptSink for MemorySink {
-    fn record(&self, receipt: &CallReceipt) {
-        self.receipts.lock().unwrap().push(receipt.clone());
-    }
-}
-
-/// Receipts append as JSON lines to a file — the estate
-/// usage-log sink.  Append failures are counted, not hidden
-/// and not fatal: [`JsonlFileSink::dropped`] reports how many
-/// receipts never landed.
-#[cfg(not(target_arch = "wasm32"))]
-pub struct JsonlFileSink {
-    path: std::path::PathBuf,
-    dropped: AtomicU64,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl JsonlFileSink {
-    pub fn new(path: impl Into<std::path::PathBuf>) -> Self {
-        JsonlFileSink {
-            path: path.into(),
-            dropped: AtomicU64::new(0),
-        }
-    }
-
-    pub fn dropped(&self) -> u64 {
-        self.dropped.load(Ordering::SeqCst)
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl ReceiptSink for JsonlFileSink {
-    fn record(&self, receipt: &CallReceipt) {
-        use std::io::Write as _;
-        let line = match serde_json::to_string(receipt) {
-            Ok(l) => l,
-            Err(_) => {
-                self.dropped.fetch_add(1, Ordering::SeqCst);
-                return;
-            }
-        };
-        let appended = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .and_then(|mut f| writeln!(f, "{line}"));
-        if appended.is_err() {
-            self.dropped.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-}
-
-// ---------------------------------------------------------------------
-// The async transport seam.  org-026's `HttpsTransport` is
-// synchronous; on wasm32 a send is a host `fetch`, which is a
-// promise — the blocking face of org-026 reports itself
-// `Unsupported` there.  This trait is the same request/response
-// contract with the send as a future, so the caller's walk can
-// run on hosts whose only send is async (Workers).  The walk's
-// policy — pin, failover, substitution, receipts — lives in the
-// caller and is shared verbatim between the two drivers; only
-// the send itself differs.
+// Receipt sinks — consolidated into ref_common::callkit (N-12,
+// 2026-11-27).  The sink kit is generic over the receipt type;
+// this crate's instantiation is ReceiptSink<CallReceipt>.  The
+// sink names stay on this crate's public surface via re-export,
+// and MemorySink keeps its unparameterized name as an alias for
+// this crate's instantiation.
 // ---------------------------------------------------------------------
 
-/// The future an async send returns.  On native targets it
-/// is `Send` (the ureq-backed future is).  On wasm32 it cannot
-/// be: the host fetch future (`JsFuture`) is built on
-/// `Rc<RefCell<..>>`, and the host itself is single-threaded —
-/// so the bound is stated per-target rather than faked with an
-/// unsafe assertion.
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-pub type TransportFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-pub type TransportFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + 'a>>;
+pub use ref_common::callkit::ReceiptSink;
+pub use ref_common::callkit::{JsonlFileSink, NoopSink};
 
-/// An HTTPS transport whose send is a future.  Implementations
-/// must honour the org-026 contract exactly: any HTTP status is
-/// an `Ok` response; `Err` means no response exists.
-pub trait AsyncHttpsTransport: Send + Sync {
-    fn send_async<'a>(
-        &'a self,
-        req: &'a HttpsRequest,
-    ) -> TransportFuture<'a, Result<HttpsResponse, TransportError>>;
-}
+/// In-memory receipt sink for [`CallReceipt`] — tests, and hosts
+/// that batch their own persistence.
+pub type MemorySink = ref_common::callkit::MemorySink<CallReceipt>;
 
-/// The bridge: org-026's `HostTransport` over its async host
-/// send.  Natively this delegates to the same ureq client the
-/// blocking send uses; on wasm32 it is the host `fetch` — the
-/// only send a Worker can perform.  This impl is what makes
-/// `ModelCaller::chat_async` work on a deployed Worker with the
-/// platform default transport.
-impl AsyncHttpsTransport for ref_https_transport::HostTransport {
-    fn send_async<'a>(
-        &'a self,
-        req: &'a HttpsRequest,
-    ) -> TransportFuture<'a, Result<HttpsResponse, TransportError>> {
-        Box::pin(ref_https_transport::send_async(req))
-    }
-}
+// The async transport seam — consolidated into
+// ref_common::callkit (N-12, 2026-11-27), org-035's pattern over
+// org-026's transport, shared with every HTTPS-calling organelle.
+// The streaming seams below stay in this crate: they are this
+// caller's alone today.
+// ---------------------------------------------------------------------
 
-/// Adapter: a synchronous transport serving the async seam by
-/// answering from its blocking send.  For native embedders and
-/// test doubles whose send never actually waits; on wasm32 a
-/// blocking send is `Unsupported`, so this adapter is honest
-/// there too — it surfaces the same error the sync path would.
-pub struct AsyncFromSync<T: HttpsTransport> {
-    pub inner: T,
-}
-
-impl<T: HttpsTransport> AsyncFromSync<T> {
-    pub fn new(inner: T) -> Self {
-        AsyncFromSync { inner }
-    }
-}
-
-impl<T: HttpsTransport + Send + Sync> AsyncHttpsTransport for AsyncFromSync<T> {
-    fn send_async<'a>(
-        &'a self,
-        req: &'a HttpsRequest,
-    ) -> TransportFuture<'a, Result<HttpsResponse, TransportError>> {
-        Box::pin(async move { self.inner.send(req) })
-    }
-}
+pub use ref_common::callkit::{AsyncFromSync, AsyncHttpsTransport, TransportFuture};
 
 // ---------------------------------------------------------------------
 // The streaming transport seams.  Same contract as the whole-body
@@ -1676,7 +1449,7 @@ impl<T, C, G, S> ModelCaller<T, C, G, S>
 where
     C: CredentialResolver,
     G: CallGuard,
-    S: ReceiptSink,
+    S: ReceiptSink<CallReceipt>,
 {
     /// Build a caller over a validated configuration.  A config
     /// that does not validate is refused here, before any call.
@@ -2325,7 +2098,7 @@ where
     T: HttpsTransport + Send + Sync,
     C: CredentialResolver,
     G: CallGuard,
-    S: ReceiptSink,
+    S: ReceiptSink<CallReceipt>,
 {
     /// Perform one chat call under the pin / failover /
     /// substitution contract described in the crate docs.
@@ -2388,7 +2161,7 @@ where
     T: AsyncHttpsTransport,
     C: CredentialResolver,
     G: CallGuard,
-    S: ReceiptSink,
+    S: ReceiptSink<CallReceipt>,
 {
     /// The asynchronous twin of [`ModelCaller::chat`]: the
     /// identical plan, preparation, outcome recording, and
@@ -2514,7 +2287,7 @@ where
     T: StreamTransport,
     C: CredentialResolver,
     G: CallGuard,
-    S: ReceiptSink,
+    S: ReceiptSink<CallReceipt>,
 {
     /// Perform one streaming chat call.  The walk is the
     /// whole-body drivers' walk — same plan (inverted shape
@@ -2659,7 +2432,7 @@ where
     T: AsyncStreamTransport,
     C: CredentialResolver,
     G: CallGuard,
-    S: ReceiptSink,
+    S: ReceiptSink<CallReceipt>,
 {
     /// The asynchronous twin of [`ModelCaller::chat_stream`]:
     /// identical plan, preparation, peek, and outcome recording;
@@ -2830,7 +2603,7 @@ impl<C, G, S> ModelCaller<ref_https_transport::HostTransport, C, G, S>
 where
     C: CredentialResolver,
     G: CallGuard,
-    S: ReceiptSink,
+    S: ReceiptSink<CallReceipt>,
 {
     /// A caller on the platform default transport (org-026's
     /// ureq/rustls client natively).  On wasm32 the blocking
@@ -2921,7 +2694,7 @@ where
     T: HttpsTransport + Send + Sync,
     C: CredentialResolver,
     G: CallGuard,
-    S: ReceiptSink,
+    S: ReceiptSink<CallReceipt>,
 {
     manifest: OrganelleManifest,
     caller: Arc<ModelCaller<T, C, G, S>>,
@@ -2933,7 +2706,7 @@ where
     T: HttpsTransport + Send + Sync + 'static,
     C: CredentialResolver + 'static,
     G: CallGuard + 'static,
-    S: ReceiptSink + 'static,
+    S: ReceiptSink<CallReceipt> + 'static,
 {
     Arc::new(ModelCallLiveOrganelle {
         manifest: manifest(),
@@ -2964,7 +2737,7 @@ where
     T: HttpsTransport + Send + Sync,
     C: CredentialResolver,
     G: CallGuard,
-    S: ReceiptSink,
+    S: ReceiptSink<CallReceipt>,
 {
     fn manifest(&self) -> OrganelleManifest {
         self.manifest.clone()
@@ -3097,7 +2870,7 @@ mod tests {
     /// A park/unpark block_on (the org-031 test pattern),
     /// sufficient for futures that resolve without real I/O
     /// waits.
-    pub(crate) fn block_on<F: Future>(fut: F) -> F::Output {
+    pub(crate) fn block_on<F: std::future::Future>(fut: F) -> F::Output {
         use std::task::{Context, Poll, Wake};
         struct ThreadWaker(std::thread::Thread);
         impl Wake for ThreadWaker {

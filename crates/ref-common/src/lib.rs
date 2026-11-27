@@ -1,6 +1,12 @@
 //! Shared helpers for reference organelles: a minimal dependency-free
 //! HTTP/1.1 client (http:// only — https is honestly refused) and a small
 //! HTML text extractor. Pure std; deterministic.
+//!
+//! [`callkit`] is the exception that proves the rule: the time,
+//! receipt-sink, and async-transport machinery for HTTPS-calling
+//! organelles, implemented once (it carries this crate's only
+//! non-std dependencies, target-gated exactly as its consumers
+//! gated them before consolidation).
 
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -360,3 +366,5 @@ mod tests {
         assert_eq!(v["reply"], serde_json::json!("hi"));
     }
 }
+
+pub mod callkit;

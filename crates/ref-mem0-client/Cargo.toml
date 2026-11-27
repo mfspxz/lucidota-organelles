@@ -28,6 +28,8 @@ hex = { workspace = true }
 # default-features = false: this crate defines its own organelle
 # surface; it does not need the transport's.
 ref-https-transport = { path = "../ref-https-transport", default-features = false }
+# The shared call kit (time / receipt sinks / async seam), N-12.
+ref-common = { workspace = true }
 
 # Wasm clock: wasm32-unknown-unknown has no std clock (SystemTime /
 # Instant trap with `unreachable` — proven 2026-11-23), so the
