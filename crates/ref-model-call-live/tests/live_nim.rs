@@ -106,6 +106,7 @@ fn live_pinned_nim_call_is_served_by_the_pinned_model() {
         max_response_bytes: 1_048_576,
         allow_http: false,
         abort_lane_on_429: false,
+        headers: vec![],
     };
     let config = RouterConfig {
         lanes: vec![lane],
@@ -128,7 +129,9 @@ fn live_pinned_nim_call_is_served_by_the_pinned_model() {
     .max_tokens(64)
     .purpose("a4-live-proof");
 
-    let response = caller.chat(&request).expect("live pinned NIM call succeeds");
+    let response = caller
+        .chat(&request)
+        .expect("live pinned NIM call succeeds");
     assert_eq!(response.lane, "nvidia");
     assert_eq!(response.pin.as_ref().unwrap().model, MODEL);
     assert_eq!(response.model_sent, MODEL);

@@ -878,7 +878,9 @@ fn parse_retry_after(resp: &HttpsResponse) -> Option<u64> {
 
 fn parse_memory_record(v: &Value) -> Result<MemoryRecord, Mem0Error> {
     serde_json::from_value(v.clone()).map_err(|e| {
-        Mem0Error::Decode(format!("memory record does not match the documented shape: {e}"))
+        Mem0Error::Decode(format!(
+            "memory record does not match the documented shape: {e}"
+        ))
     })
 }
 
@@ -954,7 +956,9 @@ fn parse_add_events(body: &[u8]) -> Result<Vec<AddEvent>, Mem0Error> {
         .iter()
         .map(|v| {
             serde_json::from_value(v.clone()).map_err(|e| {
-                Mem0Error::Decode(format!("add event does not match the documented shape: {e}"))
+                Mem0Error::Decode(format!(
+                    "add event does not match the documented shape: {e}"
+                ))
             })
         })
         .collect()
@@ -1828,7 +1832,12 @@ mod tests {
         config: Mem0Config,
         transport: StubTransport,
     ) -> Mem0Client<StubTransport, MemorySink> {
-        Mem0Client::new(config, Mem0ApiKey::new(LOUD_KEY), transport, MemorySink::new())
+        Mem0Client::new(
+            config,
+            Mem0ApiKey::new(LOUD_KEY),
+            transport,
+            MemorySink::new(),
+        )
     }
 
     fn body_json(req: &HttpsRequest) -> Value {
@@ -1974,8 +1983,13 @@ mod tests {
         );
         let record = client.get("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").unwrap();
         assert_eq!(record.memory, "Zack prefers terse replies with receipts.");
-        let deleted = client.delete("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").unwrap();
-        assert_eq!(deleted.message.as_deref(), Some("Memory deleted successfully!"));
+        let deleted = client
+            .delete("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+            .unwrap();
+        assert_eq!(
+            deleted.message.as_deref(),
+            Some("Memory deleted successfully!")
+        );
         let sent = client.transport.sent();
         assert_eq!(sent[0].method, Method::Get);
         assert_eq!(
@@ -2022,7 +2036,10 @@ mod tests {
 
     #[test]
     fn v3_search_nests_entity_ids_in_filters() {
-        let client = client_with(v3_config(), StubTransport::respond(200, r#"{"results":[]}"#));
+        let client = client_with(
+            v3_config(),
+            StubTransport::respond(200, r#"{"results":[]}"#),
+        );
         let records = client
             .search(
                 &SearchRequest::new("preferences", Scope::user("zack").with_agent("lucidota"))
@@ -2044,9 +2061,8 @@ mod tests {
 
     #[test]
     fn v3_list_posts_filters_and_parses_the_paginated_envelope() {
-        let body = format!(
-            r#"{{"count":1,"next":null,"previous":null,"results":[{RECORD_JSON}]}}"#
-        );
+        let body =
+            format!(r#"{{"count":1,"next":null,"previous":null,"results":[{RECORD_JSON}]}}"#);
         let client = client_with(v3_config(), StubTransport::respond(200, &body));
         let out = client
             .list(&ListRequest::new(Scope::user("zack")).page(2).page_size(50))
@@ -2086,7 +2102,9 @@ mod tests {
             ]),
         );
         client.get("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").unwrap();
-        let deleted = client.delete("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").unwrap();
+        let deleted = client
+            .delete("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+            .unwrap();
         assert_eq!(deleted.message, None); // empty body, honestly None
         let sent = client.transport.sent();
         assert!(sent[0].url.starts_with("https://api.mem0.ai/v1/memories/"));
@@ -2102,7 +2120,9 @@ mod tests {
             .add(&AddRequest::new(vec![Message::user("x")], Scope::new()))
             .unwrap_err();
         assert!(matches!(err, Mem0Error::InvalidRequest(_)));
-        let err = client.search(&SearchRequest::new("q", Scope::new())).unwrap_err();
+        let err = client
+            .search(&SearchRequest::new("q", Scope::new()))
+            .unwrap_err();
         assert!(matches!(err, Mem0Error::InvalidRequest(_)));
         let err = client.list(&ListRequest::new(Scope::new())).unwrap_err();
         assert!(matches!(err, Mem0Error::InvalidRequest(_)));
@@ -2136,7 +2156,11 @@ mod tests {
         let receipts = client.sink().receipts();
         assert_eq!(receipts[0].status, "error");
         assert_eq!(receipts[0].http, Some(429));
-        assert!(receipts[0].error.as_deref().unwrap().contains("rate limited"));
+        assert!(receipts[0]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("rate limited"));
     }
 
     #[test]
@@ -2145,7 +2169,9 @@ mod tests {
             v1_config(),
             StubTransport::respond(401, r#"{"detail":"Invalid API key"}"#),
         );
-        let err = client.list(&ListRequest::new(Scope::user("zack"))).unwrap_err();
+        let err = client
+            .list(&ListRequest::new(Scope::user("zack")))
+            .unwrap_err();
         match err {
             Mem0Error::Http { status, body } => {
                 assert_eq!(status, 401);
@@ -2159,7 +2185,9 @@ mod tests {
     fn transport_failure_is_an_error_never_an_empty_result() {
         let client = client_with(
             v1_config(),
-            StubTransport::new(vec![Err(TransportError::Network("proxy refused".to_string()))]),
+            StubTransport::new(vec![Err(TransportError::Network(
+                "proxy refused".to_string(),
+            ))]),
         );
         let err = client
             .search(&SearchRequest::new("q", Scope::user("zack")))
@@ -2174,7 +2202,9 @@ mod tests {
     #[test]
     fn garbage_response_is_a_decode_error() {
         let client = client_with(v1_config(), StubTransport::respond(200, "not json at all"));
-        let err = client.list(&ListRequest::new(Scope::user("zack"))).unwrap_err();
+        let err = client
+            .list(&ListRequest::new(Scope::user("zack")))
+            .unwrap_err();
         assert!(matches!(err, Mem0Error::Decode(_)));
     }
 
@@ -2237,7 +2267,10 @@ mod tests {
         );
         // (a) Every op runs against the loud key.
         client
-            .add(&AddRequest::new(vec![Message::user("hello")], Scope::user("zack")))
+            .add(&AddRequest::new(
+                vec![Message::user("hello")],
+                Scope::user("zack"),
+            ))
             .unwrap();
         let records = client
             .search(&SearchRequest::new("preferences", Scope::user("zack")))
@@ -2246,7 +2279,9 @@ mod tests {
         let err429 = client
             .search(&SearchRequest::new("again", Scope::user("zack")))
             .unwrap_err();
-        let err_transport = client.list(&ListRequest::new(Scope::user("zack"))).unwrap_err();
+        let err_transport = client
+            .list(&ListRequest::new(Scope::user("zack")))
+            .unwrap_err();
 
         // (b) The key DID reach the wire — in the header, on
         // every request.  Placement is proven, not assumed.
@@ -2272,14 +2307,23 @@ mod tests {
         assert_eq!(receipts.len(), 4);
         for r in &receipts {
             let serialized = serde_json::to_string(r).unwrap();
-            assert!(!serialized.contains(LOUD_KEY), "key leaked into a receipt: {serialized}");
+            assert!(
+                !serialized.contains(LOUD_KEY),
+                "key leaked into a receipt: {serialized}"
+            );
             assert!(!format!("{r:?}").contains(LOUD_KEY));
         }
         for e in [&err429, &err_transport] {
-            assert!(!e.to_string().contains(LOUD_KEY), "key leaked into an error: {e}");
+            assert!(
+                !e.to_string().contains(LOUD_KEY),
+                "key leaked into an error: {e}"
+            );
             assert!(!format!("{e:?}").contains(LOUD_KEY));
         }
-        assert_eq!(format!("{:?}", Mem0ApiKey::new(LOUD_KEY)), "Mem0ApiKey(<redacted>)");
+        assert_eq!(
+            format!("{:?}", Mem0ApiKey::new(LOUD_KEY)),
+            "Mem0ApiKey(<redacted>)"
+        );
         assert!(!format!("{:?}", v1_config()).contains(LOUD_KEY));
 
         // (d) Receipts carry ids and counts, never content: the

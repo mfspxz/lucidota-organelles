@@ -34,8 +34,7 @@ fn live_mem0_add_search_delete_round_trip() {
         return;
     }
     let key = std::env::var("MEM0_KEY").expect("MEM0_KEY must be set for the live smoke");
-    let base = std::env::var("MEM0_API_BASE")
-        .unwrap_or_else(|_| "https://api.mem0.ai".to_string());
+    let base = std::env::var("MEM0_API_BASE").unwrap_or_else(|_| "https://api.mem0.ai".to_string());
     let version = match std::env::var("MEM0_API_VERSION").as_deref() {
         Ok("v3") => ApiVersion::V3,
         _ => ApiVersion::V1,
@@ -48,17 +47,18 @@ fn live_mem0_add_search_delete_round_trip() {
     // PENDING event receipt, not a memory.
     let outcome = client
         .add(
-            &AddRequest::new(
-                vec![Message::user(PROBE_TEXT)],
-                Scope::user(SMOKE_USER),
-            )
-            .metadata(serde_json::json!({"source": "ref-mem0-client live smoke"})),
+            &AddRequest::new(vec![Message::user(PROBE_TEXT)], Scope::user(SMOKE_USER))
+                .metadata(serde_json::json!({"source": "ref-mem0-client live smoke"})),
         )
         .expect("live add succeeds");
     println!(
         "step 1 add: {} event(s), statuses {:?}, event_ids {:?}",
         outcome.events.len(),
-        outcome.events.iter().map(|e| e.status.as_str()).collect::<Vec<_>>(),
+        outcome
+            .events
+            .iter()
+            .map(|e| e.status.as_str())
+            .collect::<Vec<_>>(),
         outcome.event_ids()
     );
     assert!(!outcome.events.is_empty(), "add returned no event records");
@@ -112,7 +112,10 @@ fn live_mem0_add_search_delete_round_trip() {
 
     // Every call left exactly one receipt, in the estate shape.
     let receipts = client.sink().receipts();
-    assert!(receipts.len() >= 4, "expected receipts for add/search/delete/get");
+    assert!(
+        receipts.len() >= 4,
+        "expected receipts for add/search/delete/get"
+    );
     for r in &receipts {
         assert_eq!(r.tool, "ref-mem0-client");
         assert_eq!(r.version, version.as_str());
@@ -120,6 +123,9 @@ fn live_mem0_add_search_delete_round_trip() {
     println!(
         "receipts: {} recorded, statuses {:?}",
         receipts.len(),
-        receipts.iter().map(|r| r.status.as_str()).collect::<Vec<_>>()
+        receipts
+            .iter()
+            .map(|r| r.status.as_str())
+            .collect::<Vec<_>>()
     );
 }

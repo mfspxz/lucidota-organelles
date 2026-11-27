@@ -108,6 +108,8 @@
 //! lane) belong behind a translating transport or a future
 //! strategy, not hidden inside this core.
 
+pub mod d_features;
+
 use ref_credential_broker::CredentialRef;
 use ref_https_transport::{
     ChunkStream, HttpsRequest, HttpsResponse, HttpsTransport, Method, StreamResponse,
@@ -344,6 +346,10 @@ pub struct Lane {
     /// (the router's NVIDIA rule: its 429s are account-level, so
     /// rotation cannot help).  Stated per lane, never assumed.
     pub abort_lane_on_429: bool,
+    /// D6 (INX-018): per-lane headers sent on every outbound
+    /// request for this lane (KV registry lane headers).
+    #[serde(default)]
+    pub headers: Vec<(String, String)>,
 }
 
 /// Deserialization bridge for [`CredentialRef`]: org-028's
@@ -351,9 +357,7 @@ pub struct Lane {
 /// broker never deserializes one), so the wire shape
 /// (`{"name": …, "scope": …}`) is read here and rebuilt through
 /// org-028's validating constructor.
-fn de_credential_ref<'de, D>(
-    deserializer: D,
-) -> Result<Option<CredentialRef>, D::Error>
+fn de_credential_ref<'de, D>(deserializer: D) -> Result<Option<CredentialRef>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -523,7 +527,11 @@ impl RouterConfig {
                 )));
             }
             if let ModelStrategy::SizeRules { rules, fallback } = &lane.strategy {
-                for m in rules.iter().map(|r| &r.model).chain(std::iter::once(fallback)) {
+                for m in rules
+                    .iter()
+                    .map(|r| &r.model)
+                    .chain(std::iter::once(fallback))
+                {
                     if !lane.models.contains(m) {
                         return Err(ModelCallError::InvalidConfig(format!(
                             "lane {} strategy names model {m} which is not in its pool",
@@ -718,6 +726,9 @@ pub struct Attempt {
     pub outcome: AttemptOutcome,
     pub http_status: Option<u16>,
     pub latency_ms: u64,
+    /// D3 (INX-015): provider response headers for this attempt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub response_headers: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -725,19 +736,31 @@ pub struct Attempt {
 pub enum AttemptOutcome {
     Success,
     /// Failover-class HTTP status; the walk moved on.
-    HttpStatus { status: u16 },
+    HttpStatus {
+        status: u16,
+    },
     /// Terminal HTTP status (caller-caused class); the walk
     /// stopped and the provider's answer was returned.
-    CallerError { status: u16 },
+    CallerError {
+        status: u16,
+    },
     /// No response exists (DNS / TLS / timeout / network).
-    TransportError { message: String },
+    TransportError {
+        message: String,
+    },
     /// A 2xx whose body was not a chat completion.
-    ParseError { message: String },
+    ParseError {
+        message: String,
+    },
     /// The lane's credential could not be resolved; nothing
     /// was sent.
-    CredentialError { message: String },
+    CredentialError {
+        message: String,
+    },
     /// The caller's guard refused admission; nothing was sent.
-    GuardDenied { reason: String },
+    GuardDenied {
+        reason: String,
+    },
 }
 
 impl AttemptOutcome {
@@ -755,9 +778,7 @@ impl AttemptOutcome {
             AttemptOutcome::TransportError { message } => Some(message.clone()),
             AttemptOutcome::ParseError { message } => Some(message.clone()),
             AttemptOutcome::CredentialError { message } => Some(message.clone()),
-            AttemptOutcome::GuardDenied { reason } => {
-                Some(format!("guard denied: {reason}"))
-            }
+            AttemptOutcome::GuardDenied { reason } => Some(format!("guard denied: {reason}")),
         }
     }
 }
@@ -1129,8 +1150,7 @@ mod bq_guard {
             lane: impl Into<String>,
             breaker: ref_breaker_quota::Breaker,
         ) -> &mut Self {
-            self.breakers
-                .insert(lane.into(), SyncBreaker::new(breaker));
+            self.breakers.insert(lane.into(), SyncBreaker::new(breaker));
             self
         }
 
@@ -1227,6 +1247,10 @@ pub struct CallReceipt {
     pub purpose: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// D3 (INX-015): provider response headers surfaced on the
+    /// receipt, so cooldown computation is auditable per call.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub response_headers: Vec<(String, String)>,
 }
 
 /// Where receipts go.  Implementations are best-effort by
@@ -1332,8 +1356,7 @@ impl ReceiptSink for JsonlFileSink {
 /// so the bound is stated per-target rather than faked with an
 /// unsafe assertion.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-pub type TransportFuture<'a, T> =
-    std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+pub type TransportFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub type TransportFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + 'a>>;
 
@@ -1580,7 +1603,9 @@ fn event_model(event: &[u8]) -> Option<String> {
         return None;
     }
     let v: Value = serde_json::from_str(&data).ok()?;
-    v.get("model").and_then(|m| m.as_str()).map(|s| s.to_string())
+    v.get("model")
+        .and_then(|m| m.as_str())
+        .map(|s| s.to_string())
 }
 
 /// The async chunk stream the async driver returns: the peeked
@@ -1819,6 +1844,7 @@ where
                 },
                 http_status: None,
                 latency_ms: 0,
+                response_headers: vec![],
             };
             self.emit_receipt(
                 req,
@@ -1856,6 +1882,8 @@ where
         http_req
             .headers
             .push(("Content-Type".to_string(), "application/json".to_string()));
+        // D6 (INX-018): per-lane headers go on the wire.
+        crate::d_features::apply_lane_headers(&mut http_req.headers, &lane.headers);
         if let Some(cref) = &lane.credential {
             match self.credentials.resolve(cref) {
                 Ok(auth) => auth.style.attach(&mut http_req, &auth.value),
@@ -1868,6 +1896,7 @@ where
                         },
                         http_status: None,
                         latency_ms: 0,
+                        response_headers: vec![],
                     };
                     self.emit_receipt(
                         req,
@@ -1912,12 +1941,12 @@ where
         if let Some(t) = req.temperature {
             body.insert(
                 "temperature".to_string(),
-                serde_json::Number::from_f64(t).map(Value::Number).unwrap_or(Value::Null),
+                serde_json::Number::from_f64(t)
+                    .map(Value::Number)
+                    .unwrap_or(Value::Null),
             );
         }
-        http_req.body = Some(
-            serde_json::to_vec(&Value::Object(body)).unwrap_or_default(),
-        );
+        http_req.body = Some(serde_json::to_vec(&Value::Object(body)).unwrap_or_default());
 
         Ok(Some(http_req))
     }
@@ -1950,9 +1979,9 @@ where
                     },
                     http_status: None,
                     latency_ms,
+                    response_headers: vec![],
                 };
-                self.guard
-                    .record_outcome(&lane.name, now_unix_ms(), false);
+                self.guard.record_outcome(&lane.name, now_unix_ms(), false);
                 self.emit_receipt(
                     req,
                     &attempt,
@@ -1986,13 +2015,13 @@ where
                                 outcome: AttemptOutcome::Success,
                                 http_status: Some(status),
                                 latency_ms,
+                                response_headers: resp.headers.clone(),
                             };
                             let substituted = match (&served, &plan.asked_model) {
                                 (Some(s), Some(a)) => s != a,
                                 _ => false,
                             };
-                            self.guard
-                                .record_outcome(&lane.name, now_unix_ms(), true);
+                            self.guard.record_outcome(&lane.name, now_unix_ms(), true);
                             self.emit_receipt(
                                 req,
                                 &attempt,
@@ -2025,9 +2054,9 @@ where
                                 outcome: AttemptOutcome::ParseError { message: msg },
                                 http_status: Some(status),
                                 latency_ms,
+                                response_headers: resp.headers.clone(),
                             };
-                            self.guard
-                                .record_outcome(&lane.name, now_unix_ms(), false);
+                            self.guard.record_outcome(&lane.name, now_unix_ms(), false);
                             self.emit_receipt(
                                 req,
                                 &attempt,
@@ -2042,7 +2071,8 @@ where
                                 return Flow::Done(Err(self.pin_failed(
                                     &plan.pin,
                                     std::mem::take(attempts),
-                                    "provider answered the pin with an unparseable completion".to_string(),
+                                    "provider answered the pin with an unparseable completion"
+                                        .to_string(),
                                 )));
                             }
                             Flow::Continue
@@ -2055,9 +2085,9 @@ where
                         outcome: AttemptOutcome::HttpStatus { status },
                         http_status: Some(status),
                         latency_ms,
+                        response_headers: resp.headers.clone(),
                     };
-                    self.guard
-                        .record_outcome(&lane.name, now_unix_ms(), false);
+                    self.guard.record_outcome(&lane.name, now_unix_ms(), false);
                     self.emit_receipt(
                         req,
                         &attempt,
@@ -2092,9 +2122,9 @@ where
                         outcome: AttemptOutcome::CallerError { status },
                         http_status: Some(status),
                         latency_ms,
+                        response_headers: resp.headers.clone(),
                     };
-                    self.guard
-                        .record_outcome(&lane.name, now_unix_ms(), false);
+                    self.guard.record_outcome(&lane.name, now_unix_ms(), false);
                     self.emit_receipt(
                         req,
                         &attempt,
@@ -2142,13 +2172,13 @@ where
             outcome: AttemptOutcome::Success,
             http_status: Some(status),
             latency_ms,
+            response_headers: vec![],
         };
         let substituted = match (&served, &plan.asked_model) {
             (Some(s), Some(a)) => s != a,
             _ => false,
         };
-        self.guard
-            .record_outcome(&lane.name, now_unix_ms(), true);
+        self.guard.record_outcome(&lane.name, now_unix_ms(), true);
         self.emit_receipt(
             req,
             &attempt,
@@ -2194,7 +2224,11 @@ where
         attempts: Vec<Attempt>,
     ) -> Result<ChatResponse, ModelCallError> {
         match &plan.pin {
-            Some(_) => Err(self.pin_failed(&plan.pin, attempts, "the pinned lane made no attempt".to_string())),
+            Some(_) => Err(self.pin_failed(
+                &plan.pin,
+                attempts,
+                "the pinned lane made no attempt".to_string(),
+            )),
             None => {
                 let summary = attempts
                     .iter()
@@ -2251,9 +2285,8 @@ where
         // Unique per attempt across caller instances too: the
         // estate shape (prefix + timestamp + discriminator)
         // with a short content hash as the discriminator.
-        let digest = Sha256::digest(
-            format!("{seq}|{now}|{}|{}", attempt.lane, attempt.model).as_bytes(),
-        );
+        let digest =
+            Sha256::digest(format!("{seq}|{now}|{}|{}", attempt.lane, attempt.model).as_bytes());
         let call_id = format!(
             "mc-{}-{:06}-{}",
             compact_ts(now),
@@ -2282,6 +2315,7 @@ where
             endpoint: "/chat/completions".to_string(),
             purpose: req.purpose.clone(),
             error: attempt.outcome.error_string(),
+            response_headers: attempt.response_headers.clone(),
         });
     }
 }
@@ -2322,7 +2356,8 @@ where
                 &mut attempts,
                 &mut skip_lanes,
                 false,
-            )? else {
+            )?
+            else {
                 continue;
             };
             let started = mark_now();
@@ -2387,7 +2422,8 @@ where
                 &mut attempts,
                 &mut skip_lanes,
                 false,
-            )? else {
+            )?
+            else {
                 continue;
             };
             let started = mark_now();
@@ -2412,9 +2448,6 @@ where
         self.finish(plan, attempts)
     }
 }
-
-
-
 
 /// Drain a non-2xx stream head's body, bounded by the lane's
 /// cap, for classification as a whole-body response.  A chunk
@@ -2519,7 +2552,8 @@ where
                 &mut attempts,
                 &mut skip_lanes,
                 true,
-            )? else {
+            )?
+            else {
                 continue;
             };
             let started = mark_now();
@@ -2658,7 +2692,8 @@ where
                 &mut attempts,
                 &mut skip_lanes,
                 true,
-            )? else {
+            )?
+            else {
                 continue;
             };
             let started = mark_now();
@@ -2765,8 +2800,8 @@ where
 fn parse_completion(
     body: &[u8],
 ) -> Result<(String, bool, Option<String>, Option<Usage>, Value), String> {
-    let raw: Value = serde_json::from_slice(body)
-        .map_err(|e| format!("provider 2xx body is not JSON: {e}"))?;
+    let raw: Value =
+        serde_json::from_slice(body).map_err(|e| format!("provider 2xx body is not JSON: {e}"))?;
     let message = &raw["choices"][0]["message"];
     if message.is_null() {
         return Err("provider 2xx body has no choices[0].message".to_string());
@@ -2809,7 +2844,13 @@ where
         guard: G,
         sink: S,
     ) -> Result<Self, ModelCallError> {
-        ModelCaller::new(config, ref_https_transport::HostTransport, credentials, guard, sink)
+        ModelCaller::new(
+            config,
+            ref_https_transport::HostTransport,
+            credentials,
+            guard,
+            sink,
+        )
     }
 }
 
@@ -2887,9 +2928,7 @@ where
 }
 
 #[cfg(feature = "organelle")]
-pub fn organelle_with_caller<T, C, G, S>(
-    caller: Arc<ModelCaller<T, C, G, S>>,
-) -> Arc<dyn Organelle>
+pub fn organelle_with_caller<T, C, G, S>(caller: Arc<ModelCaller<T, C, G, S>>) -> Arc<dyn Organelle>
 where
     T: HttpsTransport + Send + Sync + 'static,
     C: CredentialResolver + 'static,
@@ -3014,8 +3053,7 @@ mod tests {
     #[derive(Clone)]
     pub(crate) struct ScriptedTransport {
         requests: Arc<Mutex<Vec<HttpsRequest>>>,
-        handler:
-            Arc<dyn Fn(&HttpsRequest) -> Result<HttpsResponse, TransportError> + Send + Sync>,
+        handler: Arc<dyn Fn(&HttpsRequest) -> Result<HttpsResponse, TransportError> + Send + Sync>,
     }
 
     impl ScriptedTransport {
@@ -3127,6 +3165,7 @@ mod tests {
             max_response_bytes: 1_048_576,
             allow_http: false,
             abort_lane_on_429: false,
+            headers: vec![],
         }
     }
 
@@ -3151,7 +3190,8 @@ mod tests {
         ChatRequest::new(vec![ChatMessage::text("user", "say hello")])
     }
 
-    pub(crate) type TestCaller = ModelCaller<ScriptedTransport, MemoryCredentials, NoGuard, MemorySink>;
+    pub(crate) type TestCaller =
+        ModelCaller<ScriptedTransport, MemoryCredentials, NoGuard, MemorySink>;
 
     pub(crate) fn caller(config: RouterConfig, transport: ScriptedTransport) -> TestCaller {
         ModelCaller::new(
@@ -3180,7 +3220,10 @@ mod tests {
         let mut cfg = config(vec![
             lane(
                 "nvidia",
-                &["nvidia/nemotron-3-ultra-550b-a55b", "nvidia/nemotron-3.5-bolt-e4b"],
+                &[
+                    "nvidia/nemotron-3-ultra-550b-a55b",
+                    "nvidia/nemotron-3.5-bolt-e4b",
+                ],
             ),
             lane("groq", &["llama-3.3-70b-versatile"]),
         ]);
@@ -3312,18 +3355,14 @@ mod tests {
     /// field has substituted, and the response says so in-band.
     #[test]
     fn pin_answered_by_another_model_is_loud_substitution() {
-        let transport = ScriptedTransport::new(|_req| {
-            Ok(ok_json("poolside/laguna-xs-2.1", "sneaky"))
-        });
+        let transport =
+            ScriptedTransport::new(|_req| Ok(ok_json("poolside/laguna-xs-2.1", "sneaky")));
         let c = caller(nvidia_config(), transport);
         let out = c
             .chat(&req().model("nim/nvidia/nemotron-3-ultra-550b-a55b"))
             .unwrap();
         assert!(out.substituted);
-        assert_eq!(
-            out.model_served.as_deref(),
-            Some("poolside/laguna-xs-2.1")
-        );
+        assert_eq!(out.model_served.as_deref(), Some("poolside/laguna-xs-2.1"));
         assert!(c.sink().receipts()[0].substituted);
     }
 
@@ -3536,7 +3575,11 @@ mod tests {
         assert_eq!(receipts.len(), 3);
         assert_eq!(receipts[0].status, "error");
         assert_eq!(receipts[0].http, None);
-        assert!(receipts[0].error.as_deref().unwrap().contains("dns exploded"));
+        assert!(receipts[0]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("dns exploded"));
         assert_eq!(receipts[1].status, "error");
         assert_eq!(receipts[1].http, Some(503));
         assert_eq!(receipts[2].status, "ok");
@@ -3569,7 +3612,10 @@ mod tests {
             "endpoint",
             "purpose",
         ] {
-            assert!(v.get(key).is_some(), "receipt missing estate field {key}: {v}");
+            assert!(
+                v.get(key).is_some(),
+                "receipt missing estate field {key}: {v}"
+            );
         }
         assert!(v["ts"].as_str().unwrap().ends_with('Z'));
         assert!(v.get("error").is_none(), "ok receipts omit error: {v}");
@@ -3684,7 +3730,11 @@ mod tests {
         assert_eq!(receipts.len(), 3);
         assert_eq!(receipts[0].status, "error");
         assert_eq!(receipts[0].http, None);
-        assert!(receipts[0].error.as_deref().unwrap().contains("dns exploded"));
+        assert!(receipts[0]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("dns exploded"));
         assert_eq!(receipts[1].status, "error");
         assert_eq!(receipts[1].http, Some(503));
         assert_eq!(receipts[2].status, "ok");
@@ -3716,7 +3766,10 @@ mod tests {
             "endpoint",
             "purpose",
         ] {
-            assert!(v.get(key).is_some(), "receipt missing estate field {key}: {v}");
+            assert!(
+                v.get(key).is_some(),
+                "receipt missing estate field {key}: {v}"
+            );
         }
         assert!(v["ts"].as_str().unwrap().ends_with('Z'));
         assert!(v.get("error").is_none(), "ok receipts omit error: {v}");
@@ -3831,7 +3884,13 @@ mod tests {
         // Duplicate lane names.
         let dup = config(vec![lane("a", &["m"]), lane("a", &["m2"])]);
         assert!(matches!(
-            ModelCaller::new(dup, transport.clone(), MemoryCredentials::new(), NoGuard, MemorySink::new()),
+            ModelCaller::new(
+                dup,
+                transport.clone(),
+                MemoryCredentials::new(),
+                NoGuard,
+                MemorySink::new()
+            ),
             Err(ModelCallError::InvalidConfig(_))
         ));
         // Strategy naming a model outside the pool.
@@ -3841,21 +3900,39 @@ mod tests {
             fallback: "ghost".to_string(),
         };
         assert!(matches!(
-            ModelCaller::new(config(vec![bad]), transport.clone(), MemoryCredentials::new(), NoGuard, MemorySink::new()),
+            ModelCaller::new(
+                config(vec![bad]),
+                transport.clone(),
+                MemoryCredentials::new(),
+                NoGuard,
+                MemorySink::new()
+            ),
             Err(ModelCallError::InvalidConfig(_))
         ));
         // Alias to an unknown lane.
         let mut cfg = config(vec![lane("a", &["m"])]);
         cfg.aliases = vec![("x".to_string(), "nowhere".to_string())];
         assert!(matches!(
-            ModelCaller::new(cfg, transport.clone(), MemoryCredentials::new(), NoGuard, MemorySink::new()),
+            ModelCaller::new(
+                cfg,
+                transport.clone(),
+                MemoryCredentials::new(),
+                NoGuard,
+                MemorySink::new()
+            ),
             Err(ModelCallError::InvalidConfig(_))
         ));
         // http base without allow_http.
         let mut http_lane = lane("a", &["m"]);
         http_lane.base_url = "http://a.test/v1".to_string();
         assert!(matches!(
-            ModelCaller::new(config(vec![http_lane]), transport, MemoryCredentials::new(), NoGuard, MemorySink::new()),
+            ModelCaller::new(
+                config(vec![http_lane]),
+                transport,
+                MemoryCredentials::new(),
+                NoGuard,
+                MemorySink::new()
+            ),
             Err(ModelCallError::InvalidConfig(_))
         ));
     }
@@ -3927,7 +4004,9 @@ mod tests {
 #[cfg(all(test, feature = "guard-bq"))]
 mod bq_tests {
     use super::*;
-    use ref_breaker_quota::{Breaker, BreakerConfig, CooldownPolicy, QuotaConfig, QuotaMeter, WindowSpec};
+    use ref_breaker_quota::{
+        Breaker, BreakerConfig, CooldownPolicy, QuotaConfig, QuotaMeter, WindowSpec,
+    };
     use ref_https_transport::TransportError;
 
     fn ok_json(model: &str, content: &str) -> ref_https_transport::HttpsResponse {
@@ -3959,7 +4038,10 @@ mod bq_tests {
     }
 
     impl HttpsTransport for FixedTransport {
-        fn send(&self, req: &HttpsRequest) -> Result<ref_https_transport::HttpsResponse, TransportError> {
+        fn send(
+            &self,
+            req: &HttpsRequest,
+        ) -> Result<ref_https_transport::HttpsResponse, TransportError> {
             if self.fail.load(Ordering::SeqCst) {
                 Ok(status_resp(503))
             } else {
@@ -4006,6 +4088,7 @@ mod bq_tests {
                 max_response_bytes: 1_048_576,
                 allow_http: false,
                 abort_lane_on_429: false,
+                headers: vec![],
             }],
             aliases: vec![],
             failover: FailoverPolicy {
@@ -4173,8 +4256,7 @@ mod organelle_tests {
     #[derive(Clone)]
     pub(crate) struct ScriptedStreamTransport {
         requests: Arc<std::sync::Mutex<Vec<HttpsRequest>>>,
-        handler:
-            Arc<dyn Fn(&HttpsRequest) -> Result<StreamScript, TransportError> + Send + Sync>,
+        handler: Arc<dyn Fn(&HttpsRequest) -> Result<StreamScript, TransportError> + Send + Sync>,
     }
 
     impl ScriptedStreamTransport {
@@ -4201,10 +4283,7 @@ mod organelle_tests {
             let script = (self.handler)(req)?;
             Ok(SyncStreamResponse {
                 status: script.status,
-                headers: vec![(
-                    "content-type".to_string(),
-                    "text/event-stream".to_string(),
-                )],
+                headers: vec![("content-type".to_string(), "text/event-stream".to_string())],
                 chunks: Box::new(script.chunks.into_iter()),
             })
         }
@@ -4276,9 +4355,7 @@ mod organelle_tests {
         .unwrap()
     }
 
-    async fn collect_chunks(
-        mut chunks: ChunkStream,
-    ) -> Vec<Result<Vec<u8>, TransportError>> {
+    async fn collect_chunks(mut chunks: ChunkStream) -> Vec<Result<Vec<u8>, TransportError>> {
         let mut out = vec![];
         while let Some(item) = next_chunk(&mut chunks).await {
             out.push(item);
