@@ -629,6 +629,11 @@ impl Host {
         self.inner.read().unwrap().receipts.clone()
     }
 
+    /// Read only the latest receipt without cloning the entire history.
+    pub fn last_receipt(&self) -> Option<Receipt> {
+        self.inner.read().unwrap().receipts.last().cloned()
+    }
+
     /// The receipt with this id, if the host has emitted it. The typed
     /// dispatcher (GO-50 F3) uses this to read a typed outcome back
     /// from its invocation's receipt without cloning the whole chain.

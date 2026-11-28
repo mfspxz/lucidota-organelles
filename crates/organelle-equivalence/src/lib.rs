@@ -94,7 +94,16 @@ pub struct EquivalenceReport {
 
 impl EquivalenceReport {
     pub fn all_green(&self) -> bool {
-        self.transports.iter().all(|t| t.failed == 0) && self.cross_transport_diffs.is_empty()
+        self.scenarios > 0
+            && self.transports.len() >= 2
+            && self.transports.iter().enumerate().all(|(i, t)| {
+                t.failed == 0
+                    && t.passed == self.scenarios
+                    && !self.transports[..i]
+                        .iter()
+                        .any(|p| p.transport == t.transport)
+            })
+            && self.cross_transport_diffs.is_empty()
     }
 
     pub fn total_assertions(&self) -> usize {
@@ -137,6 +146,16 @@ pub fn run_equivalence(
     scenarios: &[Scenario],
     adapters: &mut [Box<dyn TransportAdapter>],
 ) -> EquivalenceReport {
+    run_equivalence_observed(scenarios, adapters, None)
+}
+
+type ReceiptObserver<'a> = dyn FnMut(usize, &dyn TransportAdapter, &Scenario, Option<String>) + 'a;
+
+fn run_equivalence_observed(
+    scenarios: &[Scenario],
+    adapters: &mut [Box<dyn TransportAdapter>],
+    mut observe: Option<&mut ReceiptObserver<'_>>,
+) -> EquivalenceReport {
     // exact_outputs[adapter_idx][exact_scenario_idx] = (name, canonical)
     let mut exact_outputs: Vec<Vec<(String, String)>> = vec![Vec::new(); adapters.len()];
     let mut reports = Vec::new();
@@ -149,6 +168,11 @@ pub fn run_equivalence(
             failures: Vec::new(),
         };
         for sc in scenarios {
+            let previous = if observe.is_some() {
+                adapter.last_receipt().map(|r| r.id)
+            } else {
+                None
+            };
             let res = adapter.call(
                 "equivalence",
                 &sc.capabilities,
@@ -156,6 +180,9 @@ pub fn run_equivalence(
                 sc.op,
                 sc.input.clone(),
             );
+            if let Some(observer) = observe.as_deref_mut() {
+                observer(ai, adapter.as_ref(), sc, previous);
+            }
             match (&sc.expect, res) {
                 (Expectation::ErrContains(needle), Err(msg)) => {
                     if msg.contains(needle.as_str()) {
@@ -373,7 +400,7 @@ impl TransportAdapter for NativeAdapter {
     }
 
     fn last_receipt(&self) -> Option<organelle_host::Receipt> {
-        self.host.receipts().last().cloned()
+        self.host.last_receipt()
     }
 }
 
@@ -475,7 +502,7 @@ impl TransportAdapter for UnixAdapter {
     }
 
     fn last_receipt(&self) -> Option<organelle_host::Receipt> {
-        self.host.receipts().last().cloned()
+        self.host.last_receipt()
     }
 }
 
@@ -589,7 +616,7 @@ impl TransportAdapter for McpAdapter {
     }
 
     fn last_receipt(&self) -> Option<organelle_host::Receipt> {
-        self.host.receipts().last().cloned()
+        self.host.last_receipt()
     }
 }
 
@@ -705,7 +732,7 @@ impl TransportAdapter for RestAdapter {
     }
 
     fn last_receipt(&self) -> Option<organelle_host::Receipt> {
-        self.host.receipts().last().cloned()
+        self.host.last_receipt()
     }
 }
 
@@ -822,7 +849,7 @@ impl TransportAdapter for TypedNativeAdapter {
     }
 
     fn last_receipt(&self) -> Option<organelle_host::Receipt> {
-        self.dispatcher.host().receipts().last().cloned()
+        self.dispatcher.host().last_receipt()
     }
 }
 
@@ -925,7 +952,7 @@ impl TransportAdapter for TypedUnixAdapter {
     }
 
     fn last_receipt(&self) -> Option<organelle_host::Receipt> {
-        self.dispatcher.host().receipts().last().cloned()
+        self.dispatcher.host().last_receipt()
     }
 }
 
@@ -1039,7 +1066,7 @@ impl TransportAdapter for TypedMcpAdapter {
     }
 
     fn last_receipt(&self) -> Option<organelle_host::Receipt> {
-        self.dispatcher.host().receipts().last().cloned()
+        self.dispatcher.host().last_receipt()
     }
 }
 
@@ -1156,7 +1183,7 @@ impl TransportAdapter for TypedRestAdapter {
     }
 
     fn last_receipt(&self) -> Option<organelle_host::Receipt> {
-        self.dispatcher.host().receipts().last().cloned()
+        self.dispatcher.host().last_receipt()
     }
 }
 
@@ -1228,36 +1255,40 @@ impl TypedEquivalenceReport {
     }
 }
 
-/// Run typed scenarios on every adapter, then compare receipt
-/// payloads. Output equivalence runs through the existing
-/// [`run_equivalence`] (no second harness); receipt equivalence is a
-/// second pass over the same scenarios — the typed scenarios are
-/// pure/deterministic, so a second pass costs nothing and keeps the
-/// two comparisons separate. Each adapter's `last_receipt` after its
-/// call is that call's receipt (single-threaded runner).
+/// Compare outputs and fresh receipt payloads from the same invocation.
+/// Never replay a scenario solely to collect its receipt.
 pub fn run_typed_equivalence(
     scenarios: &[Scenario],
     adapters: &mut [Box<dyn TransportAdapter>],
 ) -> TypedEquivalenceReport {
-    let base = run_equivalence(scenarios, adapters);
     let mut payloads: Vec<Vec<(String, String)>> = vec![Vec::new(); adapters.len()];
-    for (ai, adapter) in adapters.iter_mut().enumerate() {
-        for sc in scenarios {
-            let _ = adapter.call(
-                "equivalence",
-                &sc.capabilities,
-                sc.codon,
-                sc.op,
-                sc.input.clone(),
-            );
-            let payload = adapter
-                .last_receipt()
-                .map(|r| organelle_manifest::canonical_json(&receipt_payload(&r)))
-                .unwrap_or_else(|| "NO-RECEIPT".to_string());
-            payloads[ai].push((sc.name.to_string(), payload));
-        }
-    }
     let mut receipt_diffs = Vec::new();
+    let base = run_equivalence_observed(
+        scenarios,
+        adapters,
+        Some(&mut |ai, adapter, sc, previous| {
+            let payload = match adapter.last_receipt() {
+                Some(r)
+                    if previous.as_deref() != Some(r.id.as_str())
+                        && r.codon == sc.codon
+                        && r.op == sc.op
+                        && r.transport == Some(adapter.arrival())
+                        && r.kind == organelle_host::ReceiptKind::Invocation =>
+                {
+                    organelle_manifest::canonical_json(&receipt_payload(&r))
+                }
+                _ => {
+                    receipt_diffs.push(format!(
+                        "{} on {}: missing, stale or mismatched invocation receipt",
+                        sc.name,
+                        adapter.name()
+                    ));
+                    "INVALID-RECEIPT".to_string()
+                }
+            };
+            payloads[ai].push((sc.name.to_string(), payload));
+        }),
+    );
     if adapters.len() > 1 {
         for (i, sc) in scenarios.iter().enumerate() {
             let first = &payloads[0][i].1;
@@ -1771,6 +1802,80 @@ mod tests {
             prev: "GENESIS".to_string(),
             note: None,
         }
+    }
+
+    #[test]
+    fn empty_or_incomplete_equivalence_is_not_green() {
+        assert!(!run_equivalence(&[], &mut []).all_green());
+        let report = EquivalenceReport {
+            scenarios: 1,
+            transports: vec![
+                TransportReport {
+                    transport: "native",
+                    passed: 1,
+                    failed: 0,
+                    failures: vec![],
+                },
+                TransportReport {
+                    transport: "mcp",
+                    passed: 0,
+                    failed: 0,
+                    failures: vec![],
+                },
+            ],
+            cross_transport_diffs: vec![],
+        };
+        assert!(!report.all_green());
+    }
+
+    struct NoReceiptAdapter(&'static str, Transport, Arc<std::sync::atomic::AtomicUsize>);
+
+    impl TransportAdapter for NoReceiptAdapter {
+        fn name(&self) -> &'static str {
+            self.0
+        }
+        fn arrival(&self) -> Transport {
+            self.1
+        }
+        fn call(
+            &mut self,
+            _: &str,
+            _: &[String],
+            _: &str,
+            _: &str,
+            _: Value,
+        ) -> Result<Value, String> {
+            self.2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(Value::Null)
+        }
+        fn hostile_call(&mut self, _: &HostileCase) -> Result<Value, String> {
+            Err("fixture only".into())
+        }
+        fn last_receipt(&self) -> Option<Receipt> {
+            None
+        }
+    }
+
+    #[test]
+    fn typed_matrix_rejects_missing_receipts_without_replaying_calls() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut adapters: Vec<Box<dyn TransportAdapter>> = vec![
+            Box::new(NoReceiptAdapter("native", Transport::Native, calls.clone())),
+            Box::new(NoReceiptAdapter("mcp", Transport::Mcp, calls.clone())),
+        ];
+        let scenarios = [Scenario {
+            name: "fixture",
+            codon: "th",
+            op: "sha256",
+            input: Value::Null,
+            capabilities: vec![],
+            expect: Expectation::Exact(Value::Null),
+        }];
+        let report = run_typed_equivalence(&scenarios, &mut adapters);
+        assert!(report.base.all_green());
+        assert!(!report.all_green());
+        assert_eq!(report.receipt_diffs.len(), 2);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 2);
     }
 
     /// F6-H10: the receipt payload must keep `granted_capabilities`.
