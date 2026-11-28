@@ -27,6 +27,7 @@ members = [
     "crates/ref-code-graph-parse",
     "crates/ref-payout-split",
     "crates/ref-mem0-client",
+    "crates/ref-truth-store",
     "crates/ref-geo-point",
     "crates/ref-ledger-append",
     "crates/ref-notify",
@@ -43,6 +44,7 @@ members = [
     "crates/ref-verified-context",
     "crates/ref-epistemic-gate",
     "crates/ref-keystore",
+    "crates/ref-device-discovery",
     "crates/ref-contracts-vm",
     "crates/ref-evidence-gate",
 ]
