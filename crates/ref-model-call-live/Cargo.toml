@@ -2,6 +2,9 @@
 name = "ref-model-call-live"
 version = "1.0.0"
 edition = "2021"
+description = "Production OpenAI-compatible model call: caller-configured lanes, exact-model pins, loud substitution, per-attempt receipts (GAP-10)"
+license.workspace = true
+repository.workspace = true
 
 [features]
 default = ["organelle", "native"]

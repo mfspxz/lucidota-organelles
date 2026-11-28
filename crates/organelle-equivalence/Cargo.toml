@@ -2,6 +2,9 @@
 name = "organelle-equivalence"
 version = "1.0.0"
 edition = "2021"
+description = "Hostile-matrix probe: native transport only"
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
 organelle-manifest = { workspace = true }

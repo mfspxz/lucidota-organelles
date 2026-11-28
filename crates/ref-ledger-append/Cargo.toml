@@ -2,6 +2,9 @@
 name = "ref-ledger-append"
 version = "1.0.0"
 edition = "2021"
+description = "Reference JSONL ledger-append organelle"
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
 organelle-manifest = { workspace = true }

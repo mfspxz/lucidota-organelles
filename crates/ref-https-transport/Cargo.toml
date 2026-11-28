@@ -2,6 +2,9 @@
 name = "ref-https-transport"
 version = "1.0.0"
 edition = "2021"
+description = "Production HTTPS transport organelle (ureq/rustls native; host fetch on wasm)"
+license.workspace = true
+repository.workspace = true
 
 [features]
 default = ["organelle", "native"]

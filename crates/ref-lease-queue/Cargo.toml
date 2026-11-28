@@ -2,6 +2,9 @@
 name = "ref-lease-queue"
 version = "1.0.0"
 edition = "2021"
+description = "Job queue with leases: atomic single-winner claim, claim-resume, heartbeat,  complete/fail with caller-supplied backoff, lease-expiry reap, idempotency keys;  all policy (lease duration, attempt cap, backoff, exhausted action) is  configuration the caller states in full"
+license.workspace = true
+repository.workspace = true
 
 [features]
 default = ["organelle"]

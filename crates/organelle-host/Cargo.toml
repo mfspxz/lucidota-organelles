@@ -2,6 +2,8 @@
 name = "organelle-host"
 version = "1.0.0"
 edition = "2021"
+license.workspace = true
+repository.workspace = true
 description = "org-002: parkwreck-organelle-host rebuild — registry, router, fail-closed enforcement, receipts, profiles, authority, hot-swap"
 
 [dependencies]

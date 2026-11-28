@@ -2,6 +2,9 @@
 name = "ref-graph-store"
 version = "1.0.0"
 edition = "2021"
+description = "Typed triple store with ternary state (proven/claimed/unknown), provenance,  and validity intervals on every assertion; point lookup, predicate scan,  one-hop and bounded traversal, temporal filtering; no query returns a bare  fact stripped of state or provenance"
+license.workspace = true
+repository.workspace = true
 
 [features]
 default = ["organelle"]

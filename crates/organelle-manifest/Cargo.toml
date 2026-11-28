@@ -2,6 +2,8 @@
 name = "organelle-manifest"
 version = "1.0.0"
 edition = "2021"
+license.workspace = true
+repository.workspace = true
 description = "org-001: Organelle manifest schema v1 — name, version, contracts, authority, transports, receipts"
 
 [dependencies]

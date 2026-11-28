@@ -2,6 +2,9 @@
 name = "ref-common"
 version = "1.0.0"
 edition = "2021"
+description = "The call kit: the time, receipt-sink, and async-transport machinery every HTTPS-calling reference organelle needs, implemented exactly…"
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
 serde = { workspace = true }

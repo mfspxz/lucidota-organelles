@@ -4,6 +4,7 @@ version = "1.0.0"
 edition = "2021"
 description = "Claim-defeat reconciliation organelle: permanent claim IDs, instance-only default scope, gated class closure, bypass-linked supersede, append-only hash-chained event store"
 license = "MIT"
+repository.workspace = true
 
 [dependencies]
 organelle-manifest = { workspace = true }

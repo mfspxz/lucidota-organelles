@@ -2,6 +2,9 @@
 name = "ref-device-discovery"
 version = "1.0.0"
 edition = "2021"
+description = "Compute-device discovery: enumerate local CPU/accelerator devices and emit a signed, exportable capability advertisement file (OPERATION MITOCHONDRIA PREP 5.1)"
+license.workspace = true
+repository.workspace = true
 
 # OPERATION MITOCHONDRIA PREP 5.1 — compute-device discovery organelle.
 # Signing reuses ref-keystore's pure API (default-features = false: the

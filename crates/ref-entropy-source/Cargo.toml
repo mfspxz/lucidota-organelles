@@ -2,6 +2,9 @@
 name = "ref-entropy-source"
 version = "1.0.0"
 edition = "2021"
+description = "Reference host-entropy organelle (WebCrypto on WASM; /dev/urandom on Unix)"
+license.workspace = true
+repository.workspace = true
 
 [features]
 default = ["organelle"]
