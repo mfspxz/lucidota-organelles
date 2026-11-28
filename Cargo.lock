@@ -1029,6 +1029,8 @@ dependencies = [
 name = "ref-common"
 version = "1.0.0"
 dependencies = [
+ "js-sys",
+ "ref-https-transport",
  "serde",
  "serde_json",
 ]
@@ -1055,6 +1057,19 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "ref-device-discovery"
+version = "1.0.0"
+dependencies = [
+ "ed25519-dalek",
+ "hex",
+ "organelle-host",
+ "organelle-manifest",
+ "ref-keystore",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1264,6 +1279,7 @@ dependencies = [
  "js-sys",
  "organelle-host",
  "organelle-manifest",
+ "ref-common",
  "ref-https-transport",
  "serde",
  "serde_json",
@@ -1291,6 +1307,7 @@ dependencies = [
  "organelle-host",
  "organelle-manifest",
  "ref-breaker-quota",
+ "ref-common",
  "ref-credential-broker",
  "ref-https-transport",
  "serde",
@@ -1392,6 +1409,16 @@ dependencies = [
  "organelle-manifest",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "ref-truth-store"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]
