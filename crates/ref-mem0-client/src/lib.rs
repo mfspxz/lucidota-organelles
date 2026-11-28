@@ -1216,9 +1216,11 @@ impl<S: ReceiptSink<Mem0Receipt>> Mem0Client<ref_https_transport::HostTransport,
 
 // ---------------------------------------------------------------------
 // Organelle surface (feature `organelle`).  ExternalEffect: add
-// and delete mutate state on Mem0's servers.  The surface drives
-// the synchronous client; hosts on async-only transports use the
-// library API directly.
+// and delete mutate state on Mem0's servers and require the
+// `mem0.write` capability; the ReadOnly ops (search/list/get)
+// carry no capability, the ref-kv-store pattern.  The surface
+// drives the synchronous client; hosts on async-only transports
+// use the library API directly.
 // ---------------------------------------------------------------------
 
 #[cfg(feature = "organelle")]
@@ -1259,7 +1261,7 @@ fn manifest() -> OrganelleManifest {
                     }
                 }),
                 mutation_class: Some(MutationClass::ExternalEffect),
-                required_capability: None,
+                required_capability: Some("mem0.write".to_string()),
             },
             Contract {
                 op: "search".to_string(),
@@ -1314,7 +1316,7 @@ fn manifest() -> OrganelleManifest {
                     "properties": {"memory_id": {"type": "string", "minLength": 1}}
                 }),
                 mutation_class: Some(MutationClass::ExternalEffect),
-                required_capability: None,
+                required_capability: Some("mem0.write".to_string()),
             },
         ],
         authority: Authority {
@@ -2137,5 +2139,162 @@ mod tests {
         // client at all), so manifest + type inspection is the
         // assertion available without a host.  The configured
         // surface is exercised by hosts.
+    }
+
+    // -- the capability gate (ontology slot 3e finding): the two
+    // ExternalEffect ops carry `mem0.write`; before the fix every
+    // op carried required_capability: None and the manifest
+    // failed the manifest crate's own fail-closed rule (a
+    // non-ReadOnly contract must declare a capability).
+
+    #[cfg(feature = "organelle")]
+    #[test]
+    fn manifest_validates() {
+        let m = serde_json::to_value(&manifest()).unwrap();
+        assert!(organelle_manifest::validate_manifest_json(&m).is_ok());
+    }
+
+    #[cfg(feature = "organelle")]
+    fn host_with(
+        caps: Vec<String>,
+        script: Vec<Result<HttpsResponse, TransportError>>,
+    ) -> (
+        Arc<organelle_host::Host>,
+        CallContext,
+        Arc<Mem0Client<StubTransport, MemorySink>>,
+    ) {
+        let client = Arc::new(client_with(v1_config(), StubTransport::new(script)));
+        let h = organelle_host::Host::new();
+        h.set_egress_policy(
+            organelle_host::EgressPolicy::allowlist(&["api.mem0.ai"])
+                .expect("test allowlist parses"),
+        );
+        h.register(organelle_with_client(client.clone())).unwrap();
+        (h, CallContext::new("test", caps), client)
+    }
+
+    #[cfg(feature = "organelle")]
+    fn ok200(body: &str) -> Result<HttpsResponse, TransportError> {
+        Ok(HttpsResponse {
+            status: 200,
+            headers: vec![],
+            body: body.as_bytes().to_vec(),
+            truncated: false,
+        })
+    }
+
+    #[cfg(feature = "organelle")]
+    #[test]
+    fn add_and_delete_without_capability_denied_and_nothing_sent() {
+        let (h, ctx, client) = host_with(vec![], vec![]);
+        let e = h
+            .call(
+                &ctx,
+                "m0",
+                "add",
+                json!({
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "user_id": "zack"
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(e.verdict, organelle_host::CallVerdict::Denied);
+        let e = h
+            .call(
+                &ctx,
+                "m0",
+                "delete",
+                json!({"memory_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}),
+            )
+            .unwrap_err();
+        assert_eq!(e.verdict, organelle_host::CallVerdict::Denied);
+        // The denial happens at the host's contract layer, before
+        // handle() runs: no request ever reached the transport.
+        assert!(client.transport.sent().is_empty());
+    }
+
+    #[cfg(feature = "organelle")]
+    #[test]
+    fn add_and_delete_with_capability_succeed() {
+        let (h, ctx, client) = host_with(
+            vec!["mem0.write".to_string()],
+            vec![
+                ok200(ADD_V1_RESPONSE),
+                ok200(r#"{"message":"Memory deleted successfully!"}"#),
+            ],
+        );
+        let out = h
+            .call(
+                &ctx,
+                "m0",
+                "add",
+                json!({
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "user_id": "zack"
+                }),
+            )
+            .unwrap()
+            .output;
+        assert_eq!(out["all_pending"], json!(true));
+        assert_eq!(
+            out["events"][0]["event_id"],
+            json!("11111111-2222-3333-4444-555555555555")
+        );
+        let out = h
+            .call(
+                &ctx,
+                "m0",
+                "delete",
+                json!({"memory_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}),
+            )
+            .unwrap()
+            .output;
+        assert_eq!(out["deleted"], json!(true));
+        assert_eq!(client.transport.sent().len(), 2);
+    }
+
+    #[cfg(feature = "organelle")]
+    #[test]
+    fn reads_need_no_capability() {
+        // search/list/get are ReadOnly and stay ungated, exactly
+        // as before the fix (the ref-kv-store shape).
+        let (h, ctx, _client) = host_with(
+            vec![],
+            vec![
+                ok200(&format!("{{\"results\":[{RECORD_JSON}]}}")),
+                ok200(&format!("[{RECORD_JSON}]")),
+                ok200(RECORD_JSON),
+            ],
+        );
+        let out = h
+            .call(
+                &ctx,
+                "m0",
+                "search",
+                json!({"query": "preferences", "user_id": "zack"}),
+            )
+            .unwrap()
+            .output;
+        assert_eq!(out["count"], json!(1));
+        let out = h
+            .call(&ctx, "m0", "list", json!({"user_id": "zack"}))
+            .unwrap()
+            .output;
+        // v1's bare-array list response carries no envelope
+        // count (it serializes as null); the records are the proof.
+        assert_eq!(out["memories"].as_array().unwrap().len(), 1);
+        let out = h
+            .call(
+                &ctx,
+                "m0",
+                "get",
+                json!({"memory_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}),
+            )
+            .unwrap()
+            .output;
+        assert_eq!(
+            out["memory"],
+            json!("Zack prefers terse replies with receipts.")
+        );
     }
 }
