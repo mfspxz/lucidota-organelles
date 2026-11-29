@@ -141,6 +141,18 @@ impl ReceiptLog {
     /// the receipt id as durable only after this returns `Ok`.
     pub fn append(&mut self, r: &Receipt) -> Result<(), String> {
         let body = serde_json::to_vec(r).map_err(|e| format!("receipt log serialize: {e}"))?;
+        // Enforce at append the same cap recovery enforces at open
+        // (`len > MAX_RECORD_BYTES` is corruption there): reject BEFORE
+        // writing anything, so an oversized receipt can never make the
+        // log unloadable at next open.
+        if body.len() as u64 > MAX_RECORD_BYTES {
+            return Err(format!(
+                "receipt log append {}: record body {} bytes exceeds MAX_RECORD_BYTES {}",
+                self.path.display(),
+                body.len(),
+                MAX_RECORD_BYTES
+            ));
+        }
         let mut buf = Vec::with_capacity(12 + body.len());
         buf.extend_from_slice(LOG_MAGIC);
         buf.extend_from_slice(&(body.len() as u64).to_le_bytes());
@@ -244,7 +256,23 @@ impl EffectStateLog {
             offset += line.len();
             let text = match std::str::from_utf8(line) {
                 Ok(t) => t.trim_end_matches(['\n', '\r']),
-                Err(_) => break, // torn non-UTF8 tail: truncate below
+                Err(_) => {
+                    // Same torn-tail rule as the JSON path below: only a
+                    // partial FINAL line (no trailing newline) is a crash
+                    // artifact. Invalid UTF-8 anywhere else — including a
+                    // complete final line — is corruption: fail closed
+                    // WITHOUT truncating, so valid records after the bad
+                    // line are never silently discarded.
+                    let torn_tail = offset >= bytes.len() && !line.ends_with(b"\n");
+                    if torn_tail {
+                        break;
+                    }
+                    return Err(format!(
+                        "effect log {}: invalid UTF-8 at byte {line_start}: \
+                         corruption — refusing to load",
+                        path.display()
+                    ));
+                }
             };
             if text.is_empty() {
                 good_end = offset;
@@ -694,6 +722,154 @@ mod effect_state_tests {
             log.state("torn:1"),
             Some(&HostEffectState::Unknown { reserved_ms: 7 })
         );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn mid_file_invalid_utf8_refuses_recovery_without_modifying_file() {
+        // Regression (ORL1-2 fix c): a non-UTF-8 line MID-file used to
+        // truncate the file at that point, silently discarding every
+        // valid record after it. Now: open must fail closed and the
+        // file must be byte-identical afterwards.
+        let path = tmp_path("mid-utf8");
+        let _ = std::fs::remove_file(&path);
+        let mut content = Vec::new();
+        content.extend_from_slice(
+            b"{\"op\":\"reserve\",\"key\":\"mid:before\",\"reserved_ms\":1}\n",
+        );
+        content.extend_from_slice(b"\xff\xfe not utf-8\n");
+        content.extend_from_slice(
+            b"{\"op\":\"reserve\",\"key\":\"mid:after\",\"reserved_ms\":2}\n",
+        );
+        std::fs::write(&path, &content).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(EffectStateLog::open(&path).is_err());
+        let after = std::fs::read(&path).unwrap();
+        assert_eq!(
+            before, after,
+            "failed open must not modify the file (no silent truncation)"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn torn_tail_invalid_utf8_still_recovers_valid_prefix() {
+        // The legitimate crash artifact: a partial final line that is
+        // not valid UTF-8 (and has no trailing newline) is a torn tail —
+        // the valid prefix still recovers and the tail is truncated,
+        // exactly like the torn-JSON path.
+        let path = tmp_path("torn-utf8");
+        let _ = std::fs::remove_file(&path);
+        let valid =
+            b"{\"op\":\"reserve\",\"key\":\"tornutf8:1\",\"reserved_ms\":9}\n".to_vec();
+        {
+            let mut content = valid.clone();
+            content.extend_from_slice(b"\xff\xfe partial write, no newline");
+            std::fs::write(&path, &content).unwrap();
+        }
+        let log = EffectStateLog::open(&path).unwrap();
+        assert_eq!(
+            log.state("tornutf8:1"),
+            Some(&HostEffectState::Unknown { reserved_ms: 9 })
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), valid);
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod receipt_log_tests {
+    use super::*;
+
+    fn tmp_path(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("lucidota-host-receipts-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        dir.join(format!("{tag}.orl1"))
+    }
+
+    /// A chain-valid receipt whose serialized body is exactly `target`
+    /// bytes (the `note` field absorbs the size; 'x' needs no JSON
+    /// escaping, so body length is linear in note length).
+    fn receipt_with_body_len(seq: u64, prev: &str, target: usize) -> Receipt {
+        let mut r = Receipt {
+            id: "0".repeat(64),
+            ts: "2026-11-29T00:00:00Z".to_string(),
+            seq,
+            kind: crate::ReceiptKind::Invocation,
+            codon: "test".to_string(),
+            op: "append".to_string(),
+            manifest_version: "1.0.0".to_string(),
+            caller: "test".to_string(),
+            granted_capabilities: Vec::new(),
+            transport: None,
+            input_hash: "sha256:input".to_string(),
+            output_hash: "sha256:output".to_string(),
+            verdict: crate::CallVerdict::Ok,
+            valence: organelle_manifest::Valence::Proven,
+            typed_outcome: None,
+            prev: prev.to_string(),
+            note: Some(String::new()),
+        };
+        let base = serde_json::to_vec(&r).unwrap().len();
+        assert!(target >= base, "target {target} below base body {base}");
+        r.note = Some("x".repeat(target - base));
+        r.id = r.compute_id();
+        assert_eq!(serde_json::to_vec(&r).unwrap().len(), target);
+        r
+    }
+
+    #[test]
+    fn oversized_append_rejected_before_writing() {
+        // Regression (ORL1-2 fix b): append used to write records that
+        // recovery would refuse (`len > MAX_RECORD_BYTES`), making the
+        // log unloadable at next open. Now the oversized append must
+        // error BEFORE writing — file length and hash unchanged.
+        let path = tmp_path("oversized");
+        let _ = std::fs::remove_file(&path);
+        let (mut log, _) = ReceiptLog::open(&path).unwrap();
+        let first = receipt_with_body_len(1, "GENESIS", 512);
+        let first_id = first.id.clone();
+        log.append(&first).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let before_hash = organelle_manifest::sha256_hex(&before);
+
+        let big = receipt_with_body_len(2, &first_id, MAX_RECORD_BYTES as usize + 1);
+        let err = log.append(&big).unwrap_err();
+        assert!(
+            err.contains("MAX_RECORD_BYTES"),
+            "error must name the cap, got: {err}"
+        );
+
+        let after = std::fs::read(&path).unwrap();
+        assert_eq!(after.len(), before.len(), "file length must not change");
+        assert_eq!(
+            organelle_manifest::sha256_hex(&after),
+            before_hash,
+            "file hash must not change"
+        );
+        assert_eq!(before, after);
+        drop(log);
+        // And the log still loads cleanly with just the first receipt.
+        let (_, recovery) = ReceiptLog::open(&path).unwrap();
+        assert_eq!(recovery.outcome, RecoveryOutcome::Loaded { count: 1 });
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn append_at_exact_cap_boundary_accepted_and_reloads() {
+        // Boundary parity with recovery: scan_and_repair rejects only
+        // `len > MAX_RECORD_BYTES`, so a body of exactly MAX_RECORD_BYTES
+        // must append successfully AND reload cleanly.
+        let path = tmp_path("cap-boundary");
+        let _ = std::fs::remove_file(&path);
+        let (mut log, _) = ReceiptLog::open(&path).unwrap();
+        let r = receipt_with_body_len(1, "GENESIS", MAX_RECORD_BYTES as usize);
+        log.append(&r).unwrap();
+        drop(log);
+        let (_, recovery) = ReceiptLog::open(&path).unwrap();
+        assert_eq!(recovery.outcome, RecoveryOutcome::Loaded { count: 1 });
+        assert_eq!(recovery.receipts[0].id, r.id);
         let _ = std::fs::remove_file(&path);
     }
 }
