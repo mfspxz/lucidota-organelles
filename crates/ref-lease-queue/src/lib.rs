@@ -96,7 +96,11 @@ pub enum BackoffPolicy {
     /// Attempt `n` waits `base_ms + step_ms * (n - 1)`.
     Linear { base_ms: u64, step_ms: u64 },
     /// Attempt `n` waits `min(cap_ms, base_ms * factor^(n-1))`.
-    Exponential { base_ms: u64, factor: u32, cap_ms: u64 },
+    Exponential {
+        base_ms: u64,
+        factor: u32,
+        cap_ms: u64,
+    },
     /// Attempt `n` waits `delays_ms[n - 1]`.  Construction
     /// validates that the schedule covers every retry the attempt
     /// cap can produce (`delays_ms.len() >= max_attempts - 1`).
@@ -113,8 +117,9 @@ impl BackoffPolicy {
         let n = failed_attempt.max(1);
         match self {
             BackoffPolicy::Fixed { delay_ms } => *delay_ms,
-            BackoffPolicy::Linear { base_ms, step_ms } => base_ms
-                .saturating_add(step_ms.saturating_mul(u64::from(n - 1))),
+            BackoffPolicy::Linear { base_ms, step_ms } => {
+                base_ms.saturating_add(step_ms.saturating_mul(u64::from(n - 1)))
+            }
             BackoffPolicy::Exponential {
                 base_ms,
                 factor,
@@ -216,8 +221,7 @@ impl ManualClock {
         }
     }
     pub fn set(&self, now_ms: i64) {
-        self.now
-            .store(now_ms, std::sync::atomic::Ordering::SeqCst);
+        self.now.store(now_ms, std::sync::atomic::Ordering::SeqCst);
     }
     pub fn advance(&self, delta_ms: i64) {
         self.now
@@ -403,7 +407,11 @@ impl Store for MemoryStore {
             return Err(QueueError::DuplicateId(item.id.clone()));
         }
         if let Some(key) = &item.idempotency_key {
-            if self.items.values().any(|i| i.idempotency_key.as_ref() == Some(key)) {
+            if self
+                .items
+                .values()
+                .any(|i| i.idempotency_key.as_ref() == Some(key))
+            {
                 return Err(QueueError::DuplicateId(item.id.clone()));
             }
         }
@@ -433,7 +441,9 @@ impl Store for MemoryStore {
 
     fn cas(&mut self, expected_version: u64, item: Item) -> Result<bool, QueueError> {
         match self.items.get(&item.id) {
-            Some(stored) if stored.version == expected_version && item.version == expected_version + 1 => {
+            Some(stored)
+                if stored.version == expected_version && item.version == expected_version + 1 =>
+            {
                 self.items.insert(item.id.clone(), item);
                 Ok(true)
             }
@@ -589,7 +599,14 @@ impl<S: Store, C: Clock> LeaseQueue<S, C> {
         self.clock.now_ms()
     }
 
-    fn emit(&self, at_ms: i64, kind: EventKind, item_id: &str, claimant: Option<&str>, detail: String) {
+    fn emit(
+        &self,
+        at_ms: i64,
+        kind: EventKind,
+        item_id: &str,
+        claimant: Option<&str>,
+        detail: String,
+    ) {
         let mut seq = self.next_event_seq.lock().expect("event seq lock");
         *seq += 1;
         let event = QueueEvent {
@@ -627,7 +644,10 @@ impl<S: Store, C: Clock> LeaseQueue<S, C> {
                     EventKind::DuplicateEnqueue,
                     &existing.id,
                     None,
-                    format!("idempotency key replay; existing state {:?}", existing.state),
+                    format!(
+                        "idempotency key replay; existing state {:?}",
+                        existing.state
+                    ),
                 );
                 return Ok(EnqueueOutcome::Duplicate {
                     item_id: existing.id,
@@ -653,10 +673,14 @@ impl<S: Store, C: Clock> LeaseQueue<S, C> {
             last_error: None,
         };
         let stored = store.insert(item)?;
-        self.emit(now, EventKind::Enqueued, &stored.id, None, "enqueued".to_string());
-        Ok(EnqueueOutcome::Enqueued {
-            item_id: stored.id,
-        })
+        self.emit(
+            now,
+            EventKind::Enqueued,
+            &stored.id,
+            None,
+            "enqueued".to_string(),
+        );
+        Ok(EnqueueOutcome::Enqueued { item_id: stored.id })
     }
 
     /// Claim the next available item for `claimant`.
@@ -995,7 +1019,10 @@ impl<S: Store, C: Clock> LeaseQueue<S, C> {
                 EventKind::Exhausted,
                 &item.id,
                 None,
-                format!("attempts {} reached cap {}", item.attempts, self.config.max_attempts),
+                format!(
+                    "attempts {} reached cap {}",
+                    item.attempts, self.config.max_attempts
+                ),
             );
             return Ok(FailOutcome::Exhausted { action });
         }
@@ -1018,7 +1045,10 @@ impl<S: Store, C: Clock> LeaseQueue<S, C> {
             EventKind::RetryScheduled,
             &item.id,
             None,
-            format!("attempt {} over ({reason}); available at {available_at_ms}", item.attempts),
+            format!(
+                "attempt {} over ({reason}); available at {available_at_ms}",
+                item.attempts
+            ),
         );
         Ok(FailOutcome::RetryScheduled {
             available_at_ms,
@@ -1034,7 +1064,10 @@ impl<S: Store, C: Clock> LeaseQueue<S, C> {
             EventKind::LeaseExpired,
             &item.id,
             Some(&lease.claimant),
-            format!("lease {} expired at {}", lease.lease_id, lease.expires_at_ms),
+            format!(
+                "lease {} expired at {}",
+                lease.lease_id, lease.expires_at_ms
+            ),
         );
         let outcome = self.retire_attempt(store, item, now, "lease expired")?;
         Ok(ReapedItem {
@@ -1062,7 +1095,13 @@ impl<S: Store, C: Clock> LeaseQueue<S, C> {
 /// sha256 over the canonical JSON of {item, claimant,
 /// claimed_at_ms, attempt, version}.  Same claim → same id; the
 /// id is a name for the claim, not a secret.
-fn lease_id_for(item_id: &str, claimant: &str, claimed_at_ms: i64, attempt: u32, version: u64) -> String {
+fn lease_id_for(
+    item_id: &str,
+    claimant: &str,
+    claimed_at_ms: i64,
+    attempt: u32,
+    version: u64,
+) -> String {
     let canonical = serde_json::json!({
         "item": item_id,
         "claimant": claimant,
@@ -1315,8 +1354,7 @@ impl Organelle for LeaseQueueOrganelle {
         };
         let fail = |e: QueueError| OrganelleError::failed(e.to_string());
         fn to_json<T: Serialize>(v: &T) -> Result<Value, OrganelleError> {
-            serde_json::to_value(v)
-                .map_err(|e| OrganelleError::failed(format!("serialize: {e}")))
+            serde_json::to_value(v).map_err(|e| OrganelleError::failed(format!("serialize: {e}")))
         }
         match op {
             "enqueue" => {
@@ -1326,7 +1364,11 @@ impl Organelle for LeaseQueueOrganelle {
                     return rejected("payload is required");
                 }
                 let outcome = queue
-                    .enqueue(&id, input["payload"].clone(), input["idempotency_key"].as_str())
+                    .enqueue(
+                        &id,
+                        input["payload"].clone(),
+                        input["idempotency_key"].as_str(),
+                    )
                     .map_err(fail)?;
                 to_json(&outcome)
             }
@@ -1393,9 +1435,7 @@ impl Organelle for LeaseQueueOrganelle {
                     None => None,
                     Some(s) => Some(
                         serde_json::from_value::<ItemState>(Value::String(s.to_string()))
-                            .map_err(|e| {
-                                OrganelleError::new("rejected", format!("state: {e}"))
-                            })?,
+                            .map_err(|e| OrganelleError::new("rejected", format!("state: {e}")))?,
                     ),
                 };
                 to_json(&queue.list(state).map_err(fail)?)
@@ -1439,10 +1479,7 @@ mod tests {
         BackoffPolicy::Fixed { delay_ms }
     }
 
-    fn queue(
-        cfg: QueueConfig,
-        clock: ManualClock,
-    ) -> LeaseQueue<MemoryStore, ManualClock> {
+    fn queue(cfg: QueueConfig, clock: ManualClock) -> LeaseQueue<MemoryStore, ManualClock> {
         LeaseQueue::new(cfg, MemoryStore::new(), clock).unwrap()
     }
 
@@ -1461,8 +1498,7 @@ mod tests {
                 q.claim(&format!("worker-{i}")).unwrap()
             }));
         }
-        let results: Vec<Option<Claim>> =
-            handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let results: Vec<Option<Claim>> = handles.into_iter().map(|h| h.join().unwrap()).collect();
         let winners: Vec<&Claim> = results.iter().filter_map(|r| r.as_ref()).collect();
         assert_eq!(winners.len(), 1, "exactly one claimant may win the item");
         assert_eq!(winners[0].item_id, "only-item");
@@ -1792,9 +1828,7 @@ mod tests {
             config(10_000, 3, fixed(0), ExhaustedAction::DeadLetter),
             ManualClock::new(0),
         );
-        let first = q
-            .enqueue("item-a", json!(1), Some("key-1"))
-            .unwrap();
+        let first = q.enqueue("item-a", json!(1), Some("key-1")).unwrap();
         assert_eq!(
             first,
             EnqueueOutcome::Enqueued {
@@ -1802,9 +1836,7 @@ mod tests {
             }
         );
         // Same key, different id: a replay, not a new item.
-        let replay = q
-            .enqueue("item-b", json!(2), Some("key-1"))
-            .unwrap();
+        let replay = q.enqueue("item-b", json!(2), Some("key-1")).unwrap();
         assert_eq!(
             replay,
             EnqueueOutcome::Duplicate {
@@ -1950,7 +1982,8 @@ mod tests {
             q.fail(&c1.lease_id, "alice", "boom").unwrap();
             q.clock().set(200);
             let c2 = q.claim("bob").unwrap().unwrap();
-            q.complete(&c2.lease_id, "bob", json!({"ok": true})).unwrap();
+            q.complete(&c2.lease_id, "bob", json!({"ok": true}))
+                .unwrap();
             q.clock().set(5_000);
             q.reap().unwrap();
             (
@@ -1961,7 +1994,10 @@ mod tests {
         let (items1, events1) = run();
         let (items2, events2) = run();
         assert_eq!(items1, items2, "same script must produce identical items");
-        assert_eq!(events1, events2, "same script must produce identical events");
+        assert_eq!(
+            events1, events2,
+            "same script must produce identical events"
+        );
     }
 
     #[test]
@@ -2007,8 +2043,12 @@ mod sqlite_tests {
 
     #[test]
     fn sqlite_in_memory_full_flow() {
-        let q = LeaseQueue::new(cfg(), SqliteStore::in_memory().unwrap(), ManualClock::new(0))
-            .unwrap();
+        let q = LeaseQueue::new(
+            cfg(),
+            SqliteStore::in_memory().unwrap(),
+            ManualClock::new(0),
+        )
+        .unwrap();
         q.enqueue("job", json!({"x": 1}), Some("k1")).unwrap();
         // Idempotency holds on this backend too.
         assert_eq!(

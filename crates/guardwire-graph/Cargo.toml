@@ -1,0 +1,26 @@
+[package]
+name = "guardwire-graph"
+version = "1.0.0"
+edition = "2021"
+description = "The composition crate of the composed organism (WIRING-DESIGN §2): depended on by nothing, it owns the host boundary — HostConfig construction, run-request admission (ScenarioWork only, §56 allowlist), and host-side assembly of everything the ref-guards kernel pipeline needs — and links the graphapp substrate the guarded executor will drive. Secrets, clocks, grants and resource policy live here at the host layer, never in run data."
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ref-guards = { path = "../ref-guards" }
+# Durable work leases (Sun Eater P10): the estate's lease-queue
+# (claim/lease/fencing/heartbeat over its SQLite store), composed
+# without its organelle surface — the pure queue API only.
+ref-lease-queue = { path = "../ref-lease-queue", default-features = false, features = ["sqlite"] }
+host-boundary = { path = "../host-boundary" }
+graphapp = { path = "../../../kernel-bench/graphapp", features = ["governed"] }
+pl = { path = "../../../proof-ledger/rs" }
+fabric-dispatch = { path = "../../../dispatch-fabric/crates/fabric-dispatch" }
+fabric-types = { path = "../../../dispatch-fabric/crates/fabric-types" }
+serde_json = { workspace = true }
+hex = { workspace = true }
+# Execution boundaries (Sun Eater P6): Landlock path policy + seccomp-BPF
+# deny-by-default filter for the dispatcher's confined work child.
+landlock = "0.4"
+seccompiler = "0.5"
+libc = "0.2"

@@ -79,7 +79,10 @@ fn row_to_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<Item> {
     let payload_s: String = row.get(2)?;
     let state_s: String = row.get(3)?;
     let result_s: Option<String> = row.get(13)?;
-    let lease = match (row.get::<_, Option<String>>(9)?, row.get::<_, Option<String>>(10)?) {
+    let lease = match (
+        row.get::<_, Option<String>>(9)?,
+        row.get::<_, Option<String>>(10)?,
+    ) {
         (Some(lease_id), Some(claimant)) => Some(crate::Lease {
             lease_id,
             claimant,
