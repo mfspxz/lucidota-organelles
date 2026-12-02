@@ -571,6 +571,18 @@ pub fn mint_claim_credential(
 // Supervision records: who supervises a work item, and which
 // worker process it spawned. Written by the work supervisor at
 // spawn; consumed by `reconcile` after a supervisor death.
+//
+// One file per work item names the LATEST attempt
+// (`{work_id}.supervisor.json`); when a later claim supersedes
+// it, the superseded attempt's record is first preserved under
+// its own (work, lease) name (`{work_id}.{lease_id}.supervisor
+// .json`). The preservation is load-bearing (F1 residual R1):
+// reconcile resolves a dead attempt FROM its supervision
+// record, and the lease store keeps only the item's current
+// lease — once the sole record was overwritten, a dead attempt
+// whose termination no living process had recorded became
+// invisible, and its `termination_verified` was never written.
+// `list_supervision_records` returns every attempt's record.
 // ---------------------------------------------------------------------
 
 /// A durable record of one supervised work item.
@@ -593,9 +605,19 @@ pub struct SupervisionRecord {
 }
 
 /// The supervision record's path for a work item (the cancel
-/// directory is the host's per-ledger work directory family).
+/// directory is the host's per-ledger work directory family):
+/// the record of the work item's LATEST claim.
 pub fn supervision_path(dir: &Path, work_id: &str) -> PathBuf {
     dir.join(format!("{work_id}.supervisor.json"))
+}
+
+/// The archive path of one claim's supervision record, named by
+/// (work, lease): where a superseded attempt's record is
+/// preserved when a later claim takes the latest-record path
+/// over. Lease ids are `lease_<hex>`, so the name is
+/// filename-safe; readers parse record content, never names.
+pub fn supervision_archive_path(dir: &Path, work_id: &str, lease_id: &str) -> PathBuf {
+    dir.join(format!("{work_id}.{lease_id}.supervisor.json"))
 }
 
 /// Write a supervision record durably (same discipline as the
@@ -616,6 +638,41 @@ pub fn write_supervision_record(
         body["claim_commitment"] = Value::String(c.clone());
     }
     let dst = supervision_path(dir, &rec.work_id);
+    // Preserve the superseded attempt's record BEFORE the
+    // overwrite (F1 residual R1): if the standing latest record
+    // names a DIFFERENT lease, archive its exact bytes under
+    // that claim's (work, lease) name, durably, first. The
+    // standing record is the only durable witness of the dead
+    // attempt's (lease, supervisor, worker) binding — the lease
+    // store keeps only the current lease — and reconcile
+    // resolves dead attempts from these records; losing it
+    // loses the attempt's termination record with it. An
+    // archive write failure fails the claim's record write
+    // (fail-closed): proceeding would silently recreate R1.
+    // An unparseable standing record is not archived — it
+    // cannot ground a termination claim (see
+    // `list_supervision_records`) — and the overwrite proceeds
+    // as it always has.
+    if let Ok(existing) = std::fs::read_to_string(&dst) {
+        let old_lease = serde_json::from_str::<Value>(&existing).ok().and_then(|v| {
+            v.get("lease_id")
+                .and_then(|x| x.as_str())
+                .map(|x| x.to_string())
+        });
+        if let Some(old_lease) = old_lease {
+            if old_lease != rec.lease_id {
+                let archive = supervision_archive_path(dir, &rec.work_id, &old_lease);
+                if !archive.exists() {
+                    write_durable(
+                        dir,
+                        &format!(".{}.{old_lease}.supervisor.tmp", rec.work_id),
+                        &archive,
+                        existing.as_bytes(),
+                    )?;
+                }
+            }
+        }
+    }
     write_durable(
         dir,
         &format!(".{}.supervisor.tmp", rec.work_id),
@@ -625,22 +682,35 @@ pub fn write_supervision_record(
     Ok(dst)
 }
 
-/// Every readable supervision record in `dir` (unparseable files
-/// are skipped — reconcile names what it cannot read separately
-/// is the dispatcher's concern; a record that cannot be parsed
-/// cannot ground a termination claim).
+/// Every readable supervision record in `dir` — the latest
+/// record per work item AND every archived (superseded)
+/// attempt's record, one entry per (work, lease), ordered by
+/// (work, started_at_ms, lease) so consumers process attempts
+/// oldest-first. (Unparseable files are skipped — reconcile
+/// names what it cannot read separately is the dispatcher's
+/// concern; a record that cannot be parsed cannot ground a
+/// termination claim.) A claim can appear twice on disk — its
+/// archive is written before the overwrite that supersedes it,
+/// so a crash between the two writes leaves the archive and
+/// the still-standing latest file naming the same claim; the
+/// duplicate is collapsed, the latest file's copy winning.
 pub fn list_supervision_records(dir: &Path) -> Vec<SupervisionRecord> {
-    let mut out = Vec::new();
+    let mut parsed: Vec<(String, SupervisionRecord)> = Vec::new();
     let rd = match std::fs::read_dir(dir) {
         Ok(r) => r,
-        Err(_) => return out,
+        Err(_) => return Vec::new(),
     };
-    for e in rd.flatten() {
-        let name = e.file_name().to_string_lossy().to_string();
+    let mut paths: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
         if !name.ends_with(".supervisor.json") {
             continue;
         }
-        let text = match std::fs::read_to_string(e.path()) {
+        let text = match std::fs::read_to_string(&path) {
             Ok(t) => t,
             Err(_) => continue,
         };
@@ -653,18 +723,40 @@ pub fn list_supervision_records(dir: &Path) -> Vec<SupervisionRecord> {
         if let (Some(work_id), Some(lease_id), Some(claimant)) =
             (f("work_id"), f("lease_id"), f("claimant"))
         {
-            out.push(SupervisionRecord {
-                work_id,
-                lease_id,
-                claimant,
-                supervisor_pid: n("supervisor_pid") as u32,
-                worker_pid: n("worker_pid") as u32,
-                started_at_ms: n("started_at_ms"),
-                claim_commitment: f("claim_commitment"),
-            });
+            parsed.push((
+                name,
+                SupervisionRecord {
+                    work_id,
+                    lease_id,
+                    claimant,
+                    supervisor_pid: n("supervisor_pid") as u32,
+                    worker_pid: n("worker_pid") as u32,
+                    started_at_ms: n("started_at_ms"),
+                    claim_commitment: f("claim_commitment"),
+                },
+            ));
         }
     }
-    out.sort_by(|a, b| a.work_id.cmp(&b.work_id));
+    let mut out: Vec<SupervisionRecord> = Vec::new();
+    for (name, rec) in parsed {
+        let is_latest_file = name == format!("{}.supervisor.json", rec.work_id);
+        if let Some(slot) = out
+            .iter_mut()
+            .find(|r| r.work_id == rec.work_id && r.lease_id == rec.lease_id)
+        {
+            if is_latest_file {
+                *slot = rec;
+            }
+            continue;
+        }
+        out.push(rec);
+    }
+    out.sort_by(|a, b| {
+        a.work_id
+            .cmp(&b.work_id)
+            .then(a.started_at_ms.cmp(&b.started_at_ms))
+            .then(a.lease_id.cmp(&b.lease_id))
+    });
     out
 }
 

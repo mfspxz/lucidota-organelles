@@ -262,7 +262,7 @@ use ref_guards::predicate::{eval as predicate_eval, truthy as predicate_truthy};
 use ref_guards::replay::sha256_hex;
 use ref_guards::resource::Budgets;
 use serde_json::{json, Map, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -1783,7 +1783,10 @@ fn workrun_mode(args: &Args) -> ExitCode {
     // extends the original holder's fence window). Recovery
     // from a dead holder is unchanged: lease expiry + a fresh
     // claim, with reconcile supplying the dead attempt's
-    // termination record.
+    // termination record — in either order (F1 residual R1):
+    // the fresh claim's record write preserves the dead
+    // attempt's supervision record under its (work, lease)
+    // name, so reconcile can still resolve it after a takeover.
     if claim.resumed {
         let detail = format!(
             "workrun refused: the claim on work item {work_id} resumed live lease {} \
@@ -2011,10 +2014,13 @@ fn workrun_mode(args: &Args) -> ExitCode {
     // Claim-credential commitment integrity: the commitment
     // this supervisor stored at spawn must still be the one on
     // record for this claim. A changed or vanished commitment
-    // means the claim's record was superseded by a later claim
-    // or rewritten under it — the fencing above proceeds
-    // regardless (safety is never gated on evidence), but the
-    // discrepancy is receipted, naming it.
+    // means the claim's record was rewritten or removed under
+    // it — since the R1 fix, a later claim PRESERVES this
+    // claim's record under its (work, lease) name instead of
+    // overwriting it, so supersession alone cannot explain a
+    // mismatch — the fencing above proceeds regardless
+    // (safety is never gated on evidence), but the discrepancy
+    // is receipted, naming it.
     if let Some(c) = &credential {
         let on_record = list_supervision_records(&cdir)
             .into_iter()
@@ -2023,7 +2029,7 @@ fn workrun_mode(args: &Args) -> ExitCode {
         if on_record.as_deref() != Some(c.commitment.as_str()) {
             let detail = format!(
                 "claim credential commitment for lease {} no longer matches the \
-                 supervision record (superseded by a later claim or rewritten) — \
+                 supervision record (the claim's record was rewritten or removed) — \
                  the claim's credential does not verify against its record",
                 claim.lease_id
             );
@@ -2317,12 +2323,15 @@ fn work_child_mode(args: &Args) -> ExitCode {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     // Re-verify the claim credential before publishing: the
-    // claim's record may have been superseded while this
-    // worker ran (a later attempt claimed after this lease
-    // expired and overwrote the record). A worker whose claim
-    // no longer verifies publishes nothing — the queue's
-    // completion fence below is the second layer of the same
-    // check, and the refusal takes its exit shape (4).
+    // claim's record may have been rewritten while this
+    // worker ran. (Supersession alone no longer has that
+    // effect: since the R1 fix a later claim preserves this
+    // claim's record under its (work, lease) name, so a
+    // superseded worker's credential still verifies here and
+    // the queue's completion fence below is what refuses its
+    // publication.) A worker whose claim no longer verifies
+    // publishes nothing — the fence is the second layer of
+    // the same check, and the refusal takes its exit shape (4).
     if gate_active {
         let still = list_supervision_records(&cdir)
             .into_iter()
@@ -2337,7 +2346,7 @@ fn work_child_mode(args: &Args) -> ExitCode {
         if !verifies {
             eprintln!(
                 "work child {work_id}: claim credential no longer verifies — \
-                 the claim was superseded; publishing nothing"
+                 the claim's supervision record was rewritten or removed; publishing nothing"
             );
             return ExitCode::from(4);
         }
@@ -2571,7 +2580,12 @@ fn cancel_mode(args: &Args) -> ExitCode {
             // been governed-run and has no owner to protect.
             let owner = list_supervision_records(&cdir)
                 .into_iter()
-                .find(|r| r.work_id == work_id)
+                .filter(|r| r.work_id == work_id)
+                .max_by(|a, b| {
+                    a.started_at_ms
+                        .cmp(&b.started_at_ms)
+                        .then_with(|| a.lease_id.cmp(&b.lease_id))
+                })
                 .map(|r| r.claimant)
                 .or_else(|| sink.recorded_work_principal(&work_id).ok().flatten());
             if let Some(owner) = &owner {
@@ -3196,6 +3210,24 @@ fn reconcile_mode(args: &Args) -> ExitCode {
     //     heartbeating orphan's heartbeat and publication "will
     //     be refused" — false, and demonstrated false by
     //     scenario S4, where the orphan publishes.)
+    // SUPERSEDED records (F1 residual R1): supervision records
+    // are preserved per (work, lease) — when a later claim took
+    // an item over, the dead attempt's record was archived at
+    // takeover instead of being overwritten, so it is iterated
+    // here like any other. A superseded attempt is resolved
+    // from its own record, BEFORE the item-state branches
+    // below (those describe the LATEST attempt's lease): if
+    // its worker is also gone, its termination is recorded
+    // here — it published nothing (a later claim exists only
+    // because this attempt never completed the item: a
+    // completed item is not claimable), so effect_published is
+    // false and the lease_state is `superseded`; if its worker
+    // still lives (wedged: alive but no longer heartbeating —
+    // a heartbeating worker's lease could never have been
+    // superseded), the bounded Unverified is receipted for
+    // THAT lease: the worker is fenced, its expired lease
+    // refuses heartbeat and publication, and a later reconcile
+    // records the termination once the worker is gone.
     // A leased item with NO supervision record is a run-seam item:
     // its run process was its own supervisor, so there is no
     // worker to witness — it is reported, liveness UNKNOWN, and
@@ -3226,6 +3258,17 @@ fn reconcile_mode(args: &Args) -> ExitCode {
         };
         let records = list_supervision_records(&cdir);
         let supervised: BTreeSet<&str> = records.iter().map(|r| r.work_id.as_str()).collect();
+        // The latest record per work item, by (started_at_ms,
+        // lease): a record that is not its work item's latest
+        // belongs to a superseded attempt (R1).
+        let mut latest: BTreeMap<&str, (u64, &str)> = BTreeMap::new();
+        for r in &records {
+            let key = (r.started_at_ms, r.lease_id.as_str());
+            let cur = latest.entry(r.work_id.as_str()).or_insert(key);
+            if key > *cur {
+                *cur = key;
+            }
+        }
         for rec in &records {
             if pid_alive(rec.supervisor_pid) {
                 continue; // a live supervisor owns its own receipts
@@ -3262,6 +3305,96 @@ fn reconcile_mode(args: &Args) -> ExitCode {
             };
             let state_name = format!("{:?}", item.state).to_lowercase();
             let worker_alive = pid_alive(rec.worker_pid);
+            let superseded = latest
+                .get(wid)
+                .map(|&(t, l)| (t, l) != (rec.started_at_ms, rec.lease_id.as_str()))
+                .unwrap_or(false);
+            if superseded {
+                // A superseded attempt (R1): resolve it from its
+                // own preserved record. The item-state branches
+                // below describe the LATEST attempt's lease and
+                // must not be read as this attempt's outcome —
+                // in particular the Done branch: if the item is
+                // Done, the LATER attempt completed it.
+                if worker_alive {
+                    // Bounded UNVERIFIED, receipted once per
+                    // (work, lease): the dedupe names this lease
+                    // (the detail carries it), so one dead
+                    // attempt's Unverified cannot suppress
+                    // another attempt's.
+                    let already = sink.entries().map(|es| {
+                        es.iter().any(|e| {
+                            e.get("kind").and_then(|v| v.as_str()) == Some("pipeline_outcome")
+                                && e.get("run_id").and_then(|v| v.as_str()) == Some(wid)
+                                && e.get("outcome").and_then(|v| v.as_str()) == Some("Unverified")
+                                && e.get("detail").and_then(|v| v.as_str())
+                                    .map(|d| d.contains("supervisor lost")
+                                        && d.contains(rec.lease_id.as_str()))
+                                    .unwrap_or(false)
+                        })
+                    }).unwrap_or(false);
+                    if !already {
+                        let detail = format!(
+                            "supervisor lost (pid {} dead); worker pid {} still alive, \
+                             but its lease {} was superseded by a later attempt before \
+                             reconcile ran — termination UNVERIFIED-but-bounded: the \
+                             worker is fenced (its lease expired or was retired, so \
+                             its heartbeats and publication are refused by the lease \
+                             fence); a later reconcile records termination once the \
+                             worker is gone (witness = reconcile)",
+                            rec.supervisor_pid, rec.worker_pid, rec.lease_id
+                        );
+                        let _ = sink.record_pipeline_outcome(wid, &wcfg.principal, "Unverified", &detail);
+                    }
+                    orphans += 1;
+                    println!(
+                        "lease resolution: work {wid} superseded attempt (lease {}) supervisor dead, worker pid {} ALIVE — worker fenced by its expired lease; termination UNVERIFIED-but-bounded",
+                        rec.lease_id, rec.worker_pid
+                    );
+                    lease_resolution.push(json!({
+                        "work_id": wid, "lease_id": rec.lease_id,
+                        "resolution": "superseded-worker-alive-unverified",
+                        "worker_pid": rec.worker_pid,
+                    }));
+                    continue;
+                }
+                // Both gone: record the dead attempt's
+                // termination. effect_published is false — a
+                // later claim exists only because this attempt
+                // never completed the item (completion is
+                // terminal; a Done item is not claimable), and
+                // the death witness is this record's own pids.
+                let death = format!(
+                    "worker pid {} gone at reconcile (liveness probe: no such process); \
+                     supervisor pid {} died before reaping",
+                    rec.worker_pid, rec.supervisor_pid
+                );
+                let detail = format!(
+                    "supervisor-lost reconciliation: supervisor pid {} and worker pid {} both \
+                     dead; the attempt's lease {} expired and the work item was claimed by a \
+                     later attempt before reconcile ran — termination recorded from the \
+                     attempt's preserved supervision record; the attempt published nothing; \
+                     witness = this reconcile check",
+                    rec.supervisor_pid, rec.worker_pid, rec.lease_id
+                );
+                if let Err(e) = sink.record_termination_verified(
+                    wid, &wcfg.principal, &rec.lease_id,
+                    "supervisor-lost-reconciled", &death, false, "superseded", &detail,
+                ) {
+                    eprintln!("dispatcher reconcile: recording termination for {wid}: {e}");
+                    return ExitCode::from(1);
+                }
+                println!(
+                    "lease resolution: work {wid} superseded attempt (lease {}) supervisor + worker dead — termination_verified recorded (witness: reconcile)",
+                    rec.lease_id
+                );
+                lease_resolution.push(json!({
+                    "work_id": wid, "lease_id": rec.lease_id,
+                    "resolution": "termination-verified-reconciled-superseded",
+                    "effect_published": false, "lease_state": "superseded",
+                }));
+                continue;
+            }
             if state_name == "done" {
                 let death = format!(
                     "worker exit unobserved — supervisor pid {} died before reaping; \
@@ -3294,14 +3427,20 @@ fn reconcile_mode(args: &Args) -> ExitCode {
                 continue;
             }
             if worker_alive {
-                // Bounded UNVERIFIED, receipted once per work item.
+                // Bounded UNVERIFIED, receipted once per (work,
+                // lease) — the matcher names this lease (the
+                // detail below carries it), the same granularity
+                // as the superseded branch: with records preserved
+                // per attempt, a per-work dedupe would let one
+                // attempt's Unverified suppress another's.
                 let already = sink.entries().map(|es| {
                     es.iter().any(|e| {
                         e.get("kind").and_then(|v| v.as_str()) == Some("pipeline_outcome")
                             && e.get("run_id").and_then(|v| v.as_str()) == Some(wid)
                             && e.get("outcome").and_then(|v| v.as_str()) == Some("Unverified")
                             && e.get("detail").and_then(|v| v.as_str())
-                                .map(|d| d.contains("supervisor lost"))
+                                .map(|d| d.contains("supervisor lost")
+                                    && d.contains(rec.lease_id.as_str()))
                                 .unwrap_or(false)
                     })
                 }).unwrap_or(false);
