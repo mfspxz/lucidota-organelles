@@ -53,6 +53,62 @@
 //! issued before a suspend/resume boundary are rejected after it. The
 //! default (ephemeral) checkpoint stays honest.
 //!
+//! ## P9 — write isolation (DR-3, Option A: per-operator write roots)
+//!
+//! The r5 retest proved the grant repair did not close CR-1..CR-4:
+//! `open-store` was self-service (any `claims.write` holder could open a
+//! grant for *another operator's* book), self-attestation refusal was
+//! per-GRANT (a fresh self-service grant from the same caller defeated
+//! it), and `verify` blessed the resulting poisoned book. DR-3's fork —
+//! per-operator write roots (A) vs a book-ownership registry (B) — was
+//! resolved for **Option A** by the operator's blanket go-ahead
+//! (2026-12-01; forks resolve on the executing lanes' documented
+//! recommendations: DR-3's own text calls A "simple, strong isolation"
+//! and warns B's registry "becomes a trust anchor that needs its own
+//! protection"; the fe82e79 repair already built on membrane write
+//! roots; no lane ever prototyped a registry). P9 implements A in three
+//! layers:
+//!
+//! - **Membrane:** `open-store` approves the path through
+//!   `HostRef::approve_write_path_for` — the caller is confined to its
+//!   own operator-configured write roots when it has any, and is fenced
+//!   out of every other caller's roots when it has none.
+//! - **Book ownership:** the first write-mode `open-store` on an
+//!   unbound book appends a `store-opened` genesis entry binding the
+//!   book to its owner (the opening caller). A write-mode open by any
+//!   other caller is denied, durably — the binding lives in the book,
+//!   not in the process-lifetime grant registry. Legacy books (no
+//!   genesis) derive their owner from the first entry's `actor`.
+//!   Ingest ops additionally require the grant's caller to be the
+//!   book's owner, so a token cannot be laundered across books.
+//! - **Per-caller attestation:** self-attestation refusal is now
+//!   per-CALLER, not per-grant — the caller that recorded a claim may
+//!   not attest its closure under any number of fresh grants, and
+//!   `verify` fails closures whose attesting `actor` equals the
+//!   recording `actor`. The sharing Option A deferred is designed
+//!   minimally: an **attest-mode** grant (`open-store` with
+//!   `"mode": "attest"`) lets a non-owner open a book for exactly one
+//!   purpose — `request-class-closure`. Attest grants cannot ingest
+//!   claims or defects.
+//!
+//! `verify` is now an ownership oracle as well as a chain oracle: in an
+//! owned book, any claim/defect/supersede entry whose `actor` is not
+//! the owner fails verification (CR-4 closed for the poisoning class).
+//!
+//! Write discipline (AF-16 adjacency): appends now hold an inter-process
+//! store lock across the read-tail + append and `sync_all` before
+//! returning — the full re-read + unlocked `write_all` with no fsync is
+//! gone. Mutation ops hold the same lock across their whole
+//! read-check-append sequence, so claim-ID assignment cannot race.
+//!
+//! Residual (named, not hidden): CR-2's content half survives — a probe
+//! artifact that exists and hash-matches can still carry fabricated
+//! *content*; hash integrity cannot judge what a probe's bytes claim.
+//! Write isolation removes the cross-operator instance (a foreign
+//! caller can no longer write into the book at all); content
+//! authenticity of the owner's own probes remains UNKNOWN-grade and is
+//! a §7 evidence-semantics question, not a write-isolation one.
+//!
 //! The event store is an append-only JSONL file with a sha256 chain over
 //! `prev_hash + seq + canonical(entry)`.
 
@@ -96,13 +152,13 @@ fn manifest() -> OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "claim-reconciler".to_string(),
         codon: "cr".to_string(),
-        version: "1.1.0".to_string(),
-        description: "claim-defeat reconciliation: grant-bound store handles, permanent claim IDs, instance-only default scope, gated class closure with self-attestation refusal, hash-resolvable defeating probes, bypass-linked supersede preserving the original receipt, append-only hash-chained event store".to_string(),
+        version: "1.2.0".to_string(),
+        description: "claim-defeat reconciliation: per-operator write roots and book ownership (DR-3 Option A), grant-bound store handles, permanent claim IDs, instance-only default scope, gated class closure with per-caller self-attestation refusal, hash-resolvable defeating probes, bypass-linked supersede preserving the original receipt, append-only hash-chained event store".to_string(),
         contracts: vec![
             Contract {
                 op: "open-store".to_string(),
-                description: "bind a store path (host-approved under an operator write root) to an unforgeable grant token; mutating ops take the token, never a raw path".to_string(),
-                input_schema: obj_schema(&[("store_path","string",true),("ttl_seconds","integer",false)]),
+                description: "bind a store path to an unforgeable grant token; the path is approved under the CALLER's own write roots (DR-3 Option A). mode=write (default) binds an unbound book to its owner caller and is denied on a book owned by another caller; mode=attest issues a closure-attestation-only grant that cannot ingest".to_string(),
+                input_schema: obj_schema(&[("store_path","string",true),("ttl_seconds","integer",false),("mode","string",false)]),
                 mutation_class: Some(MutationClass::Write),
                 required_capability: Some("claims.write".to_string()),
             },
@@ -115,7 +171,7 @@ fn manifest() -> OrganelleManifest {
             },
             Contract {
                 op: "ingest-claim".to_string(),
-                description: "record a fix claim; permanent ID FC-<n> assigned when absent; scope locked to INSTANCE_ONLY; provenance recorded_by the issuing grant".to_string(),
+                description: "record a fix claim in a book the grant's caller OWNS (write-mode grant); permanent ID FC-<n> assigned when absent; scope locked to INSTANCE_ONLY; provenance recorded_by the issuing grant".to_string(),
                 input_schema: obj_schema(&[("grant_token","string",true),("claim_id","string",false),("fix_evidence","array",true),("proof_script_path","string",true),("commit","string",true),("description","string",false),("scope","string",false)]),
                 mutation_class: Some(MutationClass::Write),
                 required_capability: Some("claims.write".to_string()),
@@ -136,14 +192,14 @@ fn manifest() -> OrganelleManifest {
             },
             Contract {
                 op: "request-class-closure".to_string(),
-                description: "request class closure for a claim; granted only with all four evidence pieces, independent review that is not a reproducer replay, and an attesting grant different from the recording grant (self-attestation refused)".to_string(),
+                description: "request class closure for a claim; granted only with all four evidence pieces, independent review that is not a reproducer replay, and an attesting CALLER different from the caller that recorded the claim (self-attestation refused per-caller, not merely per-grant; attest-mode grants exist for this op)".to_string(),
                 input_schema: obj_schema(&[("grant_token","string",true),("claim_id","string",true),("evidence","object",false)]),
                 mutation_class: Some(MutationClass::Write),
                 required_capability: Some("claims.class_close".to_string()),
             },
             Contract {
                 op: "verify".to_string(),
-                description: "recompute the event-store hash chain and provenance checks (probe artifacts resolvable + hash-matching; no self-attested closures); reports ok or the first breaking seq".to_string(),
+                description: "recompute the event-store hash chain and provenance checks (probe artifacts resolvable + hash-matching; no self-attested closures per-grant or per-caller; in an owned book, claim/defect/supersede entries recorded by a non-owner fail); reports ok or the first breaking seq".to_string(),
                 input_schema: obj_schema(&[("store_path","string",true)]),
                 mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
@@ -173,6 +229,26 @@ const DEFAULT_GRANT_TTL_SECS: u64 = 3600;
 const MIN_GRANT_TTL_SECS: u64 = 60;
 const MAX_GRANT_TTL_SECS: u64 = 86400;
 
+/// What a store grant authorizes (P9 / DR-3 Option A). `Write` grants
+/// ingest claims and defects into a book the issuing caller owns.
+/// `Attest` grants are the minimal delegation Option A deferred: they
+/// may only request class closure (the independent-attestation write),
+/// in any book, and are refused by every ingest op.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GrantMode {
+    Write,
+    Attest,
+}
+
+impl GrantMode {
+    fn as_str(&self) -> &'static str {
+        match self {
+            GrantMode::Write => "write",
+            GrantMode::Attest => "attest",
+        }
+    }
+}
+
 /// A live store grant: ONE canonical store path bound to ONE unguessable
 /// token, issued to ONE caller, valid until `expires_at`. Every mutating op
 /// resolves its `grant_token` through the registry — raw caller-supplied
@@ -187,6 +263,7 @@ struct StoreGrant {
     root: PathBuf,
     issued_to: String,
     expires_at: u64,
+    mode: GrantMode,
 }
 
 fn now_unix() -> u64 {
@@ -293,6 +370,7 @@ pub const STATUS_CLASS_CLOSED: &str = "CLASS_CLOSED";
 pub const STATUS_SUPERSEDED_BY_BYPASS: &str = "SUPERSEDED_BY_BYPASS";
 
 /// Event kinds written to the store.
+pub const KIND_STORE_OPENED: &str = "store-opened";
 pub const KIND_CLAIM_INGESTED: &str = "claim-ingested";
 pub const KIND_DEFECT_INGESTED: &str = "defect-ingested";
 pub const KIND_CLAIM_SUPERSEDED: &str = "claim-superseded";
@@ -357,9 +435,104 @@ fn read_store(path: &Path) -> Result<Vec<StoredEntry>, OrganelleError> {
     Ok(out)
 }
 
-/// Append one event payload. Returns the sealed stored line.
+/// Inter-process store lock (P9 write discipline): an adjacent
+/// `<store>.lock` file created with `create_new`; the holder owns the
+/// store's read-tail + append sequence. Stale locks (mtime older than
+/// the stale bound, e.g. a holder killed mid-append) are broken so a
+/// crash cannot wedge the book forever; a live lock is never broken.
+/// Released on drop. This replaces the pre-P9 discipline — full re-read
+/// plus an unlocked, unsynced `write_all` — under which two writers
+/// could fork the hash chain and a crash could lose a sealed entry.
+struct StoreLock {
+    lock_path: PathBuf,
+}
+
+const LOCK_STALE_MS: u128 = 30_000;
+const LOCK_MAX_SPINS: u32 = 400; // 400 * 5ms = 2s worst wait
+
+fn lock_path_for(store: &Path) -> PathBuf {
+    let mut s = store.as_os_str().to_os_string();
+    s.push(".lock");
+    PathBuf::from(s)
+}
+
+fn lock_store(path: &Path) -> Result<StoreLock, OrganelleError> {
+    let lock_path = lock_path_for(path);
+    for _ in 0..LOCK_MAX_SPINS {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(mut f) => {
+                use std::io::Write;
+                let _ = writeln!(f, "{}", std::process::id());
+                return Ok(StoreLock { lock_path });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let stale = std::fs::metadata(&lock_path)
+                    .and_then(|m| m.modified())
+                    .map(|t| {
+                        t.elapsed()
+                            .map(|d| d.as_millis() > LOCK_STALE_MS)
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
+                if stale {
+                    let _ = std::fs::remove_file(&lock_path);
+                    continue;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(e) => {
+                return Err(OrganelleError::failed(format!(
+                    "acquire store lock {}: {e}",
+                    lock_path.display()
+                )))
+            }
+        }
+    }
+    Err(OrganelleError::failed(format!(
+        "store lock busy after {LOCK_MAX_SPINS} spins: {}",
+        lock_path.display()
+    )))
+}
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.lock_path);
+    }
+}
+
+/// The book's owner (P9 / DR-3 Option A), if bound. The binding is the
+/// `store-opened` genesis entry's `owner`; legacy books written before
+/// P9 carry no genesis, so their owner is derived from the first
+/// entry's `actor` (every pre-P9 mutation recorded its actor). `None`
+/// only for an empty book — an unbound book binds to its first
+/// write-mode opener.
+fn book_owner(entries: &[StoredEntry]) -> Option<String> {
+    for e in entries {
+        if e.entry["kind"].as_str() == Some(KIND_STORE_OPENED) {
+            if let Some(o) = e.entry["owner"].as_str() {
+                if !o.is_empty() {
+                    return Some(o.to_string());
+                }
+            }
+        }
+    }
+    entries
+        .first()
+        .and_then(|e| e.entry["actor"].as_str())
+        .filter(|a| !a.is_empty())
+        .map(str::to_string)
+}
+
+/// Append one event payload. The caller MUST hold the store lock
+/// (see [`lock_store`]); mutation ops hold it across their whole
+/// read-check-append sequence so seq assignment and claim-ID
+/// allocation cannot race. Returns the sealed stored line.
 /// `path` must be a grant-bound canonical path — never raw caller input.
-fn append_entry(path: &Path, entry: Value) -> Result<StoredEntry, OrganelleError> {
+fn append_locked(path: &Path, entry: Value) -> Result<StoredEntry, OrganelleError> {
     let existing = read_store(path)?;
     let seq = existing.len() as u64;
     let prev_hash = existing
@@ -385,7 +558,10 @@ fn append_entry(path: &Path, entry: Value) -> Result<StoredEntry, OrganelleError
         .open(path)
         .and_then(|mut f| {
             use std::io::Write;
-            f.write_all(line.as_bytes())
+            f.write_all(line.as_bytes())?;
+            // Durability: a sealed entry that a crash can silently drop
+            // is a receipt the store never made. Sync before returning.
+            f.sync_all()
         })
         .map_err(|e| OrganelleError::failed(format!("append to store: {e}")))?;
     Ok(stored)
@@ -419,6 +595,8 @@ fn verify_store(path: &str) -> Result<Value, OrganelleError> {
     // --- R3-V4 provenance checks --------------------------------------
     // claim_id -> recording grant id (absent for pre-grant legacy entries).
     let mut recorded_by: HashMap<&str, &str> = HashMap::new();
+    // claim_id -> recording CALLER (P9: per-caller attestation check).
+    let mut recorded_actor: HashMap<&str, &str> = HashMap::new();
     for e in &entries {
         if e.entry["kind"].as_str() == Some(KIND_CLAIM_INGESTED) {
             if let (Some(cid), Some(rb)) = (
@@ -427,8 +605,19 @@ fn verify_store(path: &str) -> Result<Value, OrganelleError> {
             ) {
                 recorded_by.insert(cid, rb);
             }
+            if let (Some(cid), Some(ra)) = (e.entry["claim_id"].as_str(), e.entry["actor"].as_str())
+            {
+                recorded_actor.insert(cid, ra);
+            }
         }
     }
+    // P9 book ownership: in an owned book, the write-side event kinds
+    // (claim / defect / supersede) may only ever be recorded by the
+    // owner. A foreign actor in any of them is the CR-1 poisoning
+    // signature, however well-formed the chain is (CR-4). Closure
+    // events are exempt: attestation is the designed cross-caller
+    // write, policed by the self-attestation checks below.
+    let owner = book_owner(&entries);
     // Grant-bound root for probe resolution: canonical parent directory of
     // the store file. Matches the root bound at open-store time.
     let canon_store = store_path.canonicalize().map_err(|e| {
@@ -440,6 +629,18 @@ fn verify_store(path: &str) -> Result<Value, OrganelleError> {
 
     for e in &entries {
         let kind = e.entry["kind"].as_str().unwrap_or("");
+        // P9 ownership: write-side entries recorded by a non-owner fail.
+        if matches!(
+            kind,
+            KIND_CLAIM_INGESTED | KIND_DEFECT_INGESTED | KIND_CLAIM_SUPERSEDED
+        ) {
+            if let (Some(o), Some(a)) = (owner.as_deref(), e.entry["actor"].as_str()) {
+                if a != o {
+                    return Ok(json!({"ok": false, "break_at_seq": e.seq,
+                        "reason": format!("write isolation violated: {kind} at seq {} recorded by {a} in a book owned by {o}", e.seq)}));
+                }
+            }
+        }
         // Every SUPERSEDED_BY_BYPASS must resolve to a stored,
         // hash-matching probe artifact. No invented probes.
         if kind == KIND_CLAIM_SUPERSEDED {
@@ -464,7 +665,10 @@ fn verify_store(path: &str) -> Result<Value, OrganelleError> {
             }
         }
         // No self-attested class closure: the attesting grant must differ
-        // from the grant that recorded the claim.
+        // from the grant that recorded the claim (per-grant, R3-V4), AND
+        // the attesting caller must differ from the recording caller
+        // (per-caller, P9 / CR-3 — a fresh grant from the same caller
+        // does not cure self-attestation).
         if kind == KIND_CLASS_CLOSURE_GRANTED {
             if let (Some(cid), Some(ab)) = (
                 e.entry["claim_id"].as_str(),
@@ -474,6 +678,15 @@ fn verify_store(path: &str) -> Result<Value, OrganelleError> {
                     if *rb == ab {
                         return Ok(json!({"ok": false, "break_at_seq": e.seq,
                             "reason": format!("self-attested class closure for {cid}: recording grant {rb} attested its own closure")}));
+                    }
+                }
+            }
+            if let (Some(cid), Some(aa)) = (e.entry["claim_id"].as_str(), e.entry["actor"].as_str())
+            {
+                if let Some(ra) = recorded_actor.get(cid) {
+                    if *ra == aa {
+                        return Ok(json!({"ok": false, "break_at_seq": e.seq,
+                            "reason": format!("self-attested class closure for {cid}: recording caller {ra} attested its own closure")}));
                     }
                 }
             }
@@ -600,6 +813,29 @@ impl ClaimReconciler {
         Ok(g)
     }
 
+    /// Ingest gate (P9): the grant must be a WRITE grant, and — when the
+    /// book's owner is already bound — the grant's caller must BE the
+    /// owner. Ownership is bound at open-store; this is defense in depth
+    /// so a grant can never be laundered into a foreign book.
+    fn require_write_owner(
+        grant: &StoreGrant,
+        entries: &[StoredEntry],
+    ) -> Result<(), OrganelleError> {
+        if grant.mode != GrantMode::Write {
+            return Err(OrganelleError::denied(
+                "attest grant cannot ingest: attest-mode grants may only request class closure",
+            ));
+        }
+        if let Some(owner) = book_owner(entries) {
+            if owner != grant.issued_to {
+                return Err(OrganelleError::denied(format!(
+                    "write isolation: this book is owned by {owner}; only its owner may ingest into it"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn op_open_store(
         &self,
         ctx: &CallContext,
@@ -608,11 +844,22 @@ impl ClaimReconciler {
     ) -> Result<Value, OrganelleError> {
         let raw = non_empty_str(input, "store_path")
             .ok_or_else(|| OrganelleError::denied("store_path required"))?;
-        // Membrane approval: canonicalizes, enforces the operator's write
-        // roots (default deny when none are configured), rejects `..` and
-        // symlink escapes. The grant binds the APPROVED path — raw caller
-        // input is never consulted again after this point.
-        let approved = host.approve_write_path(&raw)?;
+        let mode = match input["mode"].as_str().unwrap_or("write") {
+            "write" => GrantMode::Write,
+            "attest" => GrantMode::Attest,
+            other => {
+                return Err(OrganelleError::denied(format!(
+                    "open-store mode must be \"write\" or \"attest\", got {other:?}"
+                )))
+            }
+        };
+        // Membrane approval, caller-scoped (P9 / DR-3 Option A):
+        // canonicalizes, enforces the CALLER's own write roots when it
+        // has any (and fences it out of every other caller's roots when
+        // it has none), rejects `..` and symlink escapes. The grant
+        // binds the APPROVED path — raw caller input is never consulted
+        // again after this point.
+        let approved = host.approve_write_path_for(&ctx.caller, &raw)?;
         let root = approved
             .parent()
             .ok_or_else(|| OrganelleError::denied("store path has no parent directory"))?
@@ -625,6 +872,45 @@ impl ClaimReconciler {
         let grant_id = format!("g-{}", &token[..12]);
         let now = now_unix();
         let expires_at = now + ttl;
+
+        // Book ownership (P9): decided under the store lock so two
+        // first-openers cannot both bind the book. Write mode binds an
+        // unbound book to the opening caller via a `store-opened`
+        // genesis entry, and is denied on a book owned by another
+        // caller. Attest mode binds nothing and is denied nothing here:
+        // it carries no ingest rights, only the closure request.
+        let owner = {
+            let _lock = lock_store(&approved)?;
+            let entries = read_store(&approved)?;
+            match book_owner(&entries) {
+                Some(existing) => {
+                    if mode == GrantMode::Write && existing != ctx.caller {
+                        return Err(OrganelleError::denied(format!(
+                            "write isolation: this book is owned by {existing}; \
+                             a write grant for it cannot be opened by {} \
+                             (attest mode is available for class-closure attestation)",
+                            ctx.caller
+                        )));
+                    }
+                    existing
+                }
+                None => {
+                    if mode == GrantMode::Write {
+                        append_locked(
+                            &approved,
+                            json!({
+                                "kind": KIND_STORE_OPENED,
+                                "owner": ctx.caller,
+                                "recorded_by": grant_id,
+                                "ts": utc_now_iso(),
+                                "actor": ctx.caller,
+                            }),
+                        )?;
+                    }
+                    ctx.caller.clone()
+                }
+            }
+        };
         {
             let mut grants = self.grants.lock().unwrap();
             Self::prune_expired_locked(&mut grants, now);
@@ -637,6 +923,7 @@ impl ClaimReconciler {
                     root: root.clone(),
                     issued_to: ctx.caller.clone(),
                     expires_at,
+                    mode,
                 },
             );
         }
@@ -648,6 +935,8 @@ impl ClaimReconciler {
             "write_root": root.to_string_lossy(),
             "issued_to": ctx.caller,
             "expires_at": expires_at,
+            "mode": mode.as_str(),
+            "owner": owner,
         }))
     }
 
@@ -659,7 +948,12 @@ impl ClaimReconciler {
 
     fn op_ingest_claim(&self, ctx: &CallContext, input: &Value) -> Result<Value, OrganelleError> {
         let grant = self.resolve_grant(ctx, input)?;
+        // P9: the store lock is held across the whole read-check-append
+        // sequence — claim-ID allocation reads the book, so an unlocked
+        // gap here is an ID-collision race between concurrent writers.
+        let _lock = lock_store(&grant.store_path)?;
         let entries = read_store(&grant.store_path)?;
+        Self::require_write_owner(&grant, &entries)?;
 
         let fix_evidence = input["fix_evidence"]
             .as_array()
@@ -716,7 +1010,7 @@ impl ClaimReconciler {
             "ts": utc_now_iso(),
             "actor": ctx.caller,
         });
-        let stored = append_entry(&grant.store_path, entry)?;
+        let stored = append_locked(&grant.store_path, entry)?;
         Ok(json!({
             "ok": true,
             "claim_id": claim_id,
@@ -730,7 +1024,9 @@ impl ClaimReconciler {
         let grant = self.resolve_grant(ctx, input)?;
         let defect_id = non_empty_str(input, "defect_id")
             .ok_or_else(|| OrganelleError::denied("defect_id required"))?;
+        let _lock = lock_store(&grant.store_path)?;
         let entries = read_store(&grant.store_path)?;
+        Self::require_write_owner(&grant, &entries)?;
 
         if entries
             .iter()
@@ -788,7 +1084,7 @@ impl ClaimReconciler {
                 "ts": utc_now_iso(),
                 "actor": ctx.caller,
             });
-            let d = append_entry(&grant.store_path, defect_entry)?;
+            let d = append_locked(&grant.store_path, defect_entry)?;
             // The original claim receipt is preserved; a NEW event carries
             // the supersede linkage. Nothing is overwritten.
             let sup_entry = json!({
@@ -803,7 +1099,7 @@ impl ClaimReconciler {
                 "ts": utc_now_iso(),
                 "actor": ctx.caller,
             });
-            let s = append_entry(&grant.store_path, sup_entry)?;
+            let s = append_locked(&grant.store_path, sup_entry)?;
             return Ok(json!({
                 "ok": true,
                 "defect_id": defect_id,
@@ -825,7 +1121,7 @@ impl ClaimReconciler {
             "ts": utc_now_iso(),
             "actor": ctx.caller,
         });
-        let stored = append_entry(&grant.store_path, entry)?;
+        let stored = append_locked(&grant.store_path, entry)?;
         Ok(json!({
             "ok": true,
             "defect_id": defect_id,
@@ -909,6 +1205,7 @@ impl ClaimReconciler {
         claim_id: &str,
         evidence: &Value,
         attesting_grant_id: &str,
+        attesting_caller: &str,
     ) -> Vec<String> {
         let mut reasons: Vec<String> = Vec::new();
 
@@ -928,9 +1225,22 @@ impl ClaimReconciler {
         if let Some(recorded_by) = original["recorded_by"].as_str() {
             if !recorded_by.is_empty() && recorded_by == attesting_grant_id {
                 reasons.push(format!(
-                    "self-attestation refused: claim {claim_id} was recorded by grant {recorded_by}, which may not attest its own closure; open a fresh grant for the closure ceremony"
+                    "self-attestation refused: claim {claim_id} was recorded by grant {recorded_by}, which may not attest its own closure"
                 ));
             }
+        }
+
+        // P9 / CR-3: the CALLER that recorded the claim may not attest
+        // its closure either — under any grant. The r5 bypass was a
+        // fresh self-service grant from the same caller; per-grant
+        // refusal alone cannot hold while grants are self-service, so
+        // the refusal is keyed to the caller identity the host bound.
+        // Closure is attested by a different caller (an attest-mode
+        // grant exists for exactly this write).
+        if !writer.is_empty() && writer == attesting_caller {
+            reasons.push(format!(
+                "self-attestation refused: claim {claim_id} was recorded by caller {writer}, who may not attest its own closure; closure must be attested by a different caller"
+            ));
         }
 
         // The claim must be in a closable state.
@@ -1065,6 +1375,7 @@ impl ClaimReconciler {
         let grant = self.resolve_grant(ctx, input)?;
         let claim_id = non_empty_str(input, "claim_id")
             .ok_or_else(|| OrganelleError::denied("claim_id required"))?;
+        let _lock = lock_store(&grant.store_path)?;
         let entries = read_store(&grant.store_path)?;
         if claim_ingested_seq(&entries, &claim_id).is_none() {
             return Err(OrganelleError::not_found(format!(
@@ -1072,8 +1383,13 @@ impl ClaimReconciler {
             )));
         }
 
-        let reasons =
-            Self::closure_reasons(&entries, &claim_id, &input["evidence"], &grant.grant_id);
+        let reasons = Self::closure_reasons(
+            &entries,
+            &claim_id,
+            &input["evidence"],
+            &grant.grant_id,
+            &ctx.caller,
+        );
         if !reasons.is_empty() {
             // Refusal is an error to the caller AND an audit event in the
             // store: it is not a claim, and the organelle certifies nothing.
@@ -1085,7 +1401,7 @@ impl ClaimReconciler {
                 "ts": utc_now_iso(),
                 "actor": ctx.caller,
             });
-            let stored = append_entry(&grant.store_path, refusal)?;
+            let stored = append_locked(&grant.store_path, refusal)?;
             return Err(OrganelleError::denied(format!(
                 "class closure refused for {claim_id}: {} (refusal recorded at seq {})",
                 reasons.join("; "),
@@ -1101,7 +1417,7 @@ impl ClaimReconciler {
             "ts": utc_now_iso(),
             "actor": ctx.caller,
         });
-        let stored = append_entry(&grant.store_path, grant_entry)?;
+        let stored = append_locked(&grant.store_path, grant_entry)?;
         Ok(json!({
             "ok": true,
             "claim_id": claim_id,
@@ -1350,7 +1666,9 @@ mod tests {
             .call(&ctx, "cr", "verify", json!({"store_path": store}))
             .unwrap();
         assert_eq!(v1.output["ok"], json!(true));
-        assert_eq!(v1.output["entries"], json!(1));
+        // P9: the book carries its `store-opened` ownership genesis
+        // (seq 0) ahead of the claim (seq 1).
+        assert_eq!(v1.output["entries"], json!(2));
         assert_eq!(v1.output["head_hash"].as_str().unwrap().len(), 64);
     }
 
@@ -1537,7 +1855,7 @@ mod tests {
     }
 
     #[test]
-    fn self_attestation_refused_then_granted_with_fresh_grant() {
+    fn self_attestation_refused_per_caller_then_granted_with_attest_grant() {
         let store = tmp_store("selfatt");
         let (h, ctx) = host_with_caps(&["claims.write", "claims.class_close"]);
         let token_a = open_store(&h, &ctx, &store);
@@ -1559,16 +1877,53 @@ mod tests {
             err.reason
         );
 
-        // A fresh grant attests: the closure ceremony is a distinct
-        // authorization event.
+        // P9 / CR-3: a FRESH grant from the SAME caller is still
+        // self-attestation — the per-grant refusal alone was the r5
+        // bypass. Refused, and the refusal names the cure honestly:
+        // a different caller, not a different grant.
         let token_b = open_store(&h, &ctx, &store);
         assert_ne!(token_a, token_b);
-        let out = h
+        let err2 = h
             .call(
                 &ctx,
                 "cr",
                 "request-class-closure",
                 json!({"grant_token": token_b, "claim_id": "FC-1", "evidence": good_evidence()}),
+            )
+            .unwrap_err();
+        assert!(
+            err2.reason.contains("different caller"),
+            "reason: {}",
+            err2.reason
+        );
+
+        // A different caller attests, through an attest-mode grant (the
+        // minimal delegation: closure attestation only, no ingest).
+        let reviewer = CallContext::new(
+            "unit-reviewer",
+            vec!["claims.write".to_string(), "claims.class_close".to_string()],
+        );
+        let attest = h
+            .call(
+                &reviewer,
+                "cr",
+                "open-store",
+                json!({"store_path": store, "mode": "attest"}),
+            )
+            .unwrap()
+            .output;
+        assert_eq!(attest["mode"], json!("attest"));
+        let token_r = attest["grant_token"].as_str().unwrap().to_string();
+        // The attest grant cannot ingest into the book.
+        assert!(h
+            .call(&reviewer, "cr", "ingest-claim", claim_input(&token_r))
+            .is_err());
+        let out = h
+            .call(
+                &reviewer,
+                "cr",
+                "request-class-closure",
+                json!({"grant_token": token_r, "claim_id": "FC-1", "evidence": good_evidence()}),
             )
             .unwrap();
         assert_eq!(out.output["status"], json!("CLASS_CLOSED"));
@@ -1624,11 +1979,13 @@ mod tests {
             v.output["reason"]
         );
 
-        // Control: a distinct attesting grant verifies clean.
+        // Control: a distinct attesting grant AND a distinct attesting
+        // caller verify clean. (P9: the control's closure actor must
+        // differ from the recording actor too — per-caller refusal.)
         let good_close = json!({
             "kind": KIND_CLASS_CLOSURE_GRANTED, "claim_id": "FC-1",
             "evidence": {}, "attested_by": "g-ceremony99",
-            "ts": utc_now_iso(), "actor": "mallory",
+            "ts": utc_now_iso(), "actor": "reviewer-1",
         });
         std::fs::write(&store, seal_lines(&[claim, good_close])).unwrap();
         let v2 = h
@@ -1652,6 +2009,58 @@ mod tests {
         // Double close is also rejected (unknown token now).
         assert!(h
             .call(&ctx, "cr", "close-store", json!({"grant_token": token}))
+            .is_err());
+    }
+
+    #[test]
+    fn foreign_write_open_denied_and_owner_reopen_ok() {
+        // P9 / CR-1: a book binds to its first write-mode opener. A
+        // different caller cannot open a write grant on it at all —
+        // the self-service open was the poisoning chain's first step.
+        let store = tmp_store("owner");
+        let (h, ctx_a) = host_with_caps(&["claims.write", "claims.class_close"]);
+        let out_a = h
+            .call(&ctx_a, "cr", "open-store", json!({"store_path": store}))
+            .unwrap()
+            .output;
+        assert_eq!(out_a["owner"], json!("unit-test"));
+        assert_eq!(out_a["mode"], json!("write"));
+
+        let ctx_b = CallContext::new(
+            "mallory",
+            vec!["claims.write".to_string(), "claims.class_close".to_string()],
+        );
+        let err = h
+            .call(&ctx_b, "cr", "open-store", json!({"store_path": store}))
+            .unwrap_err();
+        assert!(err.reason.contains("owned by"), "reason: {}", err.reason);
+        // The owner reopens freely (fresh grants, same book).
+        let token2 = open_store(&h, &ctx_a, &store);
+        assert!(h
+            .call(&ctx_a, "cr", "ingest-claim", claim_input(&token2))
+            .is_ok());
+        // Mallory's attest-mode open is the one cross-caller door, and
+        // it carries no ingest rights.
+        let attest = h
+            .call(
+                &ctx_b,
+                "cr",
+                "open-store",
+                json!({"store_path": store, "mode": "attest"}),
+            )
+            .unwrap()
+            .output;
+        let tok_m = attest["grant_token"].as_str().unwrap().to_string();
+        assert!(h
+            .call(&ctx_b, "cr", "ingest-claim", claim_input(&tok_m))
+            .is_err());
+        assert!(h
+            .call(
+                &ctx_b,
+                "cr",
+                "ingest-defect",
+                json!({"grant_token": tok_m, "defect_id": "D-x"}),
+            )
             .is_err());
     }
 

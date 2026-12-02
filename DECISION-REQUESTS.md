@@ -38,7 +38,23 @@ architecture, not a bug fix.
 
 ## DR-3: CR-1 — claim-reconciler `open-store` is self-service (CRITICAL)
 
-**Status:** AWAITING DECISION
+**Status:** DECIDED 2026-12-01 — **Option A (per-operator write roots)**, executed
+as Sun Eater priority P9 (receipt: `~/workspace/sun-eater/integration/P9-WRITE-ISOLATION-RECEIPT.md`).
+Decided under the operator's blanket go-ahead (2026-12-01 ~15:30 CST; condition:
+nothing destructive, nothing that removes functionality; forks resolve on the
+executing lanes' documented recommendations). Recommendation basis: this
+record's own framing (A = "simple, strong isolation"; B's registry "becomes a
+trust anchor that needs its own protection"), the fe82e79 repair lane's shipped
+design (membrane write roots), and the absence of any registry prototype in any
+lane. Option A's deferred item — a sharing/delegation mechanism — was designed
+minimally in P9: attest-mode grants (closure attestation only, no ingest).
+CR-1 and CR-3 are CLOSED; CR-4 is CLOSED for the poisoning class (verify is an
+ownership oracle); CR-2 stands as a named residual (probe *content* authenticity
+— hash integrity cannot judge content; the cross-operator instance is closed
+because a foreign caller can no longer write into the book at all).
+The standing rule below is therefore LIFTED for books under the P9 build:
+reconciler `verify`/CLASS_CLOSED outputs may again be treated as verification
+authority within the threat model stated in the P9 receipt.
 **Source:** swarm round 3 (R3-V4), retested by rollout round-5 lane-5 (`0ff03e7`, 11/11 green, 4 bypasses filed: CR-1..CR-4)
 
 **The finding:** `open-store` is self-service — any `claims.write` holder can open a grant

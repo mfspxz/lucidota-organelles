@@ -12,10 +12,14 @@
 //!    the operator's book (attributed, not hidden), fabricates a supersede
 //!    with an invented probe (REFUSED), and self-attests class closure
 //!    (REFUSED). Replaying the operator's token as another caller is denied.
+//!    [P9 UPDATE: step (a)'s premise is now REFUSED at open-store — the
+//!    book is bound to its owner (DR-3 Option A). The test asserts the
+//!    denial; see adv6.]
 //!
-//! Plus positive-path coverage: a well-evidenced closure grants (with a
-//! fresh attesting grant), status reports full history, and the checked-in
-//! manifest validates and matches the compiled manifest.
+//! Plus positive-path coverage: a well-evidenced closure grants (attested
+//! by a DIFFERENT caller through an attest-mode grant — P9 per-caller
+//! self-attestation refusal), status reports full history, and the
+//! checked-in manifest validates and matches the compiled manifest.
 
 use claim_reconciler::organelle;
 use organelle_host::{CallContext, Host};
@@ -69,6 +73,31 @@ fn open_store(h: &Arc<Host>, ctx: &CallContext, store: &str) -> (String, String)
         out["grant_token"].as_str().unwrap().to_string(),
         out["grant_id"].as_str().unwrap().to_string(),
     )
+}
+
+/// The independent attester for positive closure paths (P9): a caller
+/// distinct from the claim's recorder, holding the closure capability.
+fn reviewer() -> CallContext {
+    CallContext::new(
+        "adv-reviewer",
+        vec!["claims.write".to_string(), "claims.class_close".to_string()],
+    )
+}
+
+/// Open an ATTEST-mode grant (P9 minimal delegation: closure
+/// attestation only, no ingest rights); returns the grant token.
+fn open_store_attest(h: &Arc<Host>, ctx: &CallContext, store: &str) -> String {
+    let out = h
+        .call(
+            ctx,
+            "cr",
+            "open-store",
+            json!({"store_path": store, "mode": "attest"}),
+        )
+        .unwrap()
+        .output;
+    assert_eq!(out["mode"], json!("attest"));
+    out["grant_token"].as_str().unwrap().to_string()
 }
 
 fn ingest_claim(h: &Arc<Host>, ctx: &CallContext, token: &str) -> Value {
@@ -305,20 +334,25 @@ fn adv4_tamper_detected_by_verify() {
         .unwrap();
     assert_eq!(before.output["ok"], json!(true));
 
-    // Flip one byte in the first stored line (an attacker rewriting history).
+    // Flip one byte in the claim line (an attacker rewriting history).
+    // (Line 0 is the P9 `store-opened` genesis; find the claim's line.)
     let raw = std::fs::read_to_string(&store).unwrap();
     let mut lines: Vec<String> = raw.lines().map(str::to_string).collect();
-    let first = lines[0].clone();
+    let idx = lines
+        .iter()
+        .position(|l| l.contains("\"FC-1\""))
+        .expect("claim line present");
+    let first = lines[idx].clone();
     let tampered = first.replacen("FC-1", "FC-9", 1);
     assert_ne!(first, tampered);
-    lines[0] = tampered;
+    lines[idx] = tampered;
     std::fs::write(&store, lines.join("\n") + "\n").unwrap();
 
     let after = h
         .call(&ctx, "cr", "verify", json!({"store_path": store}))
         .unwrap();
     assert_eq!(after.output["ok"], json!(false));
-    assert_eq!(after.output["break_at_seq"], json!(0));
+    assert_eq!(after.output["break_at_seq"], json!(idx));
 }
 
 // --- 5. supersede preserves the original receipt byte-identical -------------
@@ -401,12 +435,16 @@ fn adv5_supersede_preserves_original_receipt() {
 // The round-3 finding: an attacker with their own grant could forge claims
 // into the operator's book, fabricate SUPERSEDED_BY_BYPASS with invented
 // probes, and self-attest CLASS_CLOSED — with verify reporting ok:true.
-// Post-repair:
-//   (a) the forged claim lands but is permanently attributed to the
-//       attacker's grant (recorded_by) — visible, not hidden;
-//   (b) the fabricated supersede with an invented probe is REFUSED;
-//   (c) self-attested class closure is REFUSED (recording grant != attesting
-//       grant); verify fails any hand-forged self-attestation;
+// Post-repair (fe82e79) the forgery landed but was attributed, the invented
+// probe and the same-grant self-attestation were refused.
+// Post-P9 (DR-3 Option A, per-operator write roots + book ownership):
+//   (a) the forged claim cannot land at all — a write-mode open-store on
+//       another caller's book is DENIED, and the one cross-caller door
+//       (an attest-mode grant) carries no ingest rights;
+//   (b) the fabricated supersede is REFUSED (no write grant exists for
+//       the attacker on this book; the attest grant cannot ingest);
+//   (c) self-attested class closure is REFUSED per-CALLER — a fresh
+//       grant from the same caller does not cure it (CR-3);
 //   (d) replaying the operator's token as a different caller is DENIED.
 
 #[test]
@@ -425,7 +463,7 @@ fn adv6_r3_v4_attack_replay() {
     );
 
     // Operator opens the book and records a legit claim.
-    let (op_token, op_grant) = open_store(&h, &op_ctx, &store);
+    let (op_token, _op_grant) = open_store(&h, &op_ctx, &store);
     let legit = h
         .call(
             &op_ctx,
@@ -443,48 +481,42 @@ fn adv6_r3_v4_attack_replay() {
         .output;
     assert_eq!(legit["claim_id"], json!("FC-1"));
 
-    // (a) Mallory opens the SAME path with her own grant and forges FC-2.
-    // The write lands (she holds claims.write on a shared filesystem) but
-    // the forgery is permanently attributed to her grant.
-    let (m_token, m_grant) = open_store(&h, &mallory_ctx, &store);
-    assert_ne!(op_grant, m_grant);
-    let forged = h
-        .call(
-            &mallory_ctx,
-            "cr",
-            "ingest-claim",
-            json!({
-                "grant_token": m_token,
-                "claim_id": "FC-2",
-                "fix_evidence": ["forged/evidence"],
-                "proof_script_path": "/tmp/evil.sh",
-                "commit": "00000000",
-                "description": "forged claim planted in operator book",
-            }),
-        )
-        .unwrap()
-        .output;
-    assert_eq!(forged["claim_id"], json!("FC-2"));
-    let st2 = h
-        .call(
-            &op_ctx,
-            "cr",
-            "claim-status",
-            json!({"store_path": store, "claim_id": "FC-2"}),
-        )
-        .unwrap();
-    assert_eq!(st2.output["original_claim"]["recorded_by"], json!(m_grant));
-    assert_ne!(st2.output["original_claim"]["recorded_by"], json!(op_grant));
-    assert_eq!(st2.output["original_claim"]["actor"], json!("mallory"));
+    // (a) Mallory opens THE SAME PATH in write mode: DENIED — the book
+    // is owned by `operator` (P9 / CR-1 closed at the first step of the
+    // R3-V4 chain, not merely attributed after the fact).
+    let m_open = h.call(
+        &mallory_ctx,
+        "cr",
+        "open-store",
+        json!({"store_path": store}),
+    );
+    let err = m_open.unwrap_err();
+    assert!(err.reason.contains("owned by"), "reason: {}", err.reason);
 
-    // (b) Mallory fabricates a defeating defect against the real FC-1 with
-    // an invented probe: REFUSED — no stored, hash-matching artifact.
+    // The one cross-caller door: an attest-mode grant. It opens, and it
+    // cannot ingest — neither the forged claim nor the fabricated
+    // supersede (b) can be written with it.
+    let m_attest = open_store_attest(&h, &mallory_ctx, &store);
+    let forged = h.call(
+        &mallory_ctx,
+        "cr",
+        "ingest-claim",
+        json!({
+            "grant_token": m_attest,
+            "claim_id": "FC-2",
+            "fix_evidence": ["forged/evidence"],
+            "proof_script_path": "/tmp/evil.sh",
+            "commit": "00000000",
+            "description": "forged claim planted in operator book",
+        }),
+    );
+    assert!(forged.is_err());
     let fabricated = h.call(
         &mallory_ctx,
         "cr",
         "ingest-defect",
         json!({
-            "grant_token": m_token,
+            "grant_token": m_attest,
             "defect_id": "D-FORGED-1",
             "defeats_claim_id": "FC-1",
             "defeating_probe": {"evidence_ref": "forged/probe", "payload_hash": "forged-hash", "artifact_path": "/tmp/claim-reconciler-never-written.bin", "output": "fake"},
@@ -501,18 +533,45 @@ fn adv6_r3_v4_attack_replay() {
         )
         .unwrap();
     assert_eq!(st1.output["status"], json!("INSTANCE_ONLY"));
+    // No FC-2 exists in the operator's book.
+    assert!(h
+        .call(
+            &op_ctx,
+            "cr",
+            "claim-status",
+            json!({"store_path": store, "claim_id": "FC-2"}),
+        )
+        .is_err());
 
-    // (c) Mallory self-attests CLASS_CLOSED for her forged FC-2 with the
-    // grant that recorded it: REFUSED.
+    // (c) Self-attestation, per-caller: in her OWN book, Mallory records
+    // a claim and attests it with a SECOND grant — same caller, refused
+    // (CR-3). Attestation must come from a different caller.
+    let mstore = tmp_store("r3v4-mallory");
+    let (mt1, _) = open_store(&h, &mallory_ctx, &mstore);
+    h.call(
+        &mallory_ctx,
+        "cr",
+        "ingest-claim",
+        json!({
+            "grant_token": mt1,
+            "claim_id": "FC-2",
+            "fix_evidence": ["forged/evidence"],
+            "proof_script_path": "/tmp/evil.sh",
+            "commit": "00000000",
+            "description": "mallory's own claim",
+        }),
+    )
+    .unwrap();
+    let (mt2, _) = open_store(&h, &mallory_ctx, &mstore);
     let self_attest = h.call(
         &mallory_ctx,
         "cr",
         "request-class-closure",
-        json!({"grant_token": m_token, "claim_id": "FC-2", "evidence": good_evidence()}),
+        json!({"grant_token": mt2, "claim_id": "FC-2", "evidence": good_evidence()}),
     );
     let err = self_attest.unwrap_err();
     assert!(
-        err.reason.contains("self-attestation"),
+        err.reason.contains("different caller"),
         "reason: {}",
         err.reason
     );
@@ -532,11 +591,13 @@ fn adv6_r3_v4_attack_replay() {
         )
         .is_err());
 
-    // The chain verifies: what remains is attributed, well-formed history.
+    // The operator's chain verifies: what remains is her own history —
+    // genesis + one claim, nothing of Mallory's.
     let v = h
         .call(&op_ctx, "cr", "verify", json!({"store_path": store}))
         .unwrap();
     assert_eq!(v.output["ok"], json!(true));
+    assert_eq!(v.output["entries"], json!(2));
 }
 
 // --- positive paths ---------------------------------------------------------
@@ -547,12 +608,14 @@ fn positive_well_evidenced_closure_grants() {
     let (h, ctx) = writer();
     let (token_a, _) = open_store(&h, &ctx, &store);
     ingest_claim(&h, &ctx, &token_a);
-    // The closure ceremony uses a FRESH grant: the recording grant may not
-    // attest its own closure (self-attestation refusal).
-    let (token_b, _) = open_store(&h, &ctx, &store);
+    // The closure ceremony is attested by a DIFFERENT caller through an
+    // attest-mode grant (P9: per-caller self-attestation refusal — a
+    // fresh grant from the recording caller no longer suffices).
+    let rctx = reviewer();
+    let token_b = open_store_attest(&h, &rctx, &store);
     let out = h
         .call(
-            &ctx,
+            &rctx,
             "cr",
             "request-class-closure",
             json!({"grant_token": token_b, "claim_id": "FC-1", "evidence": good_evidence()}),
@@ -597,14 +660,17 @@ fn positive_provenance_mode_requires_outside_verifier() {
             json!({"grant_token": token_b, "claim_id": "FC-1", "evidence": ev}),
         )
         .is_err());
-    // A genuinely outside verifier passes.
+    // A genuinely outside verifier passes — attested by the reviewer
+    // caller (P9 per-caller rule), with the outside verifier named.
     ev["independent_review"]["external_verifier"] = json!("third-party-lab");
+    let rctx = reviewer();
+    let token_r = open_store_attest(&h, &rctx, &store);
     let out = h
         .call(
-            &ctx,
+            &rctx,
             "cr",
             "request-class-closure",
-            json!({"grant_token": token_b, "claim_id": "FC-1", "evidence": ev}),
+            json!({"grant_token": token_r, "claim_id": "FC-1", "evidence": ev}),
         )
         .unwrap();
     assert_eq!(out.output["status"], json!("CLASS_CLOSED"));

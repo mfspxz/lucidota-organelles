@@ -907,13 +907,11 @@ mod effect_state_tests {
         let path = tmp_path("mid-utf8");
         let _ = std::fs::remove_file(&path);
         let mut content = Vec::new();
-        content.extend_from_slice(
-            b"{\"op\":\"reserve\",\"key\":\"mid:before\",\"reserved_ms\":1}\n",
-        );
+        content
+            .extend_from_slice(b"{\"op\":\"reserve\",\"key\":\"mid:before\",\"reserved_ms\":1}\n");
         content.extend_from_slice(b"\xff\xfe not utf-8\n");
-        content.extend_from_slice(
-            b"{\"op\":\"reserve\",\"key\":\"mid:after\",\"reserved_ms\":2}\n",
-        );
+        content
+            .extend_from_slice(b"{\"op\":\"reserve\",\"key\":\"mid:after\",\"reserved_ms\":2}\n");
         std::fs::write(&path, &content).unwrap();
         let before = std::fs::read(&path).unwrap();
         assert!(EffectStateLog::open(&path).is_err());
@@ -933,8 +931,7 @@ mod effect_state_tests {
         // exactly like the torn-JSON path.
         let path = tmp_path("torn-utf8");
         let _ = std::fs::remove_file(&path);
-        let valid =
-            b"{\"op\":\"reserve\",\"key\":\"tornutf8:1\",\"reserved_ms\":9}\n".to_vec();
+        let valid = b"{\"op\":\"reserve\",\"key\":\"tornutf8:1\",\"reserved_ms\":9}\n".to_vec();
         {
             let mut content = valid.clone();
             content.extend_from_slice(b"\xff\xfe partial write, no newline");
