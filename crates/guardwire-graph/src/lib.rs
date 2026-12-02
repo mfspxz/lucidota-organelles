@@ -36,6 +36,7 @@
 //! registered ceiling, or assembly fails closed.
 
 pub mod confine;
+pub mod fence;
 pub mod hooks;
 pub mod receipts;
 pub mod toolerr;

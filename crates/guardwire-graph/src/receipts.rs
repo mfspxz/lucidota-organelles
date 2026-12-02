@@ -1453,6 +1453,31 @@ impl ReceiptSink {
         Ok(PublicationState::NoPriorIntent)
     }
 
+    /// Fence digest lookup: has the publication fence seen
+    /// `digest` — an operation-identity digest, the same digest
+    /// [`Self::publication_state_by_identity`] matches on — in this
+    /// chain? Answered from the rebuildable SQLite digest index
+    /// ([`crate::fence::FenceIndex`]) after reconciling it to the
+    /// verified ledger head: a prepared point query against the
+    /// index's unique digest key, never a chain scan. This is the
+    /// lookup agents and tooling should use; the classification
+    /// fence above remains the dispatcher's authorizing path and
+    /// still reads the chain itself.
+    pub fn seen(&self, digest: &str) -> Result<bool, ReceiptError> {
+        crate::fence::FenceIndex::for_ledger(&self.path).seen(self, digest)
+    }
+
+    /// The subset of `digests` the fence has seen, answered by
+    /// [`Self::seen`]'s index in ONE set-based pass per chunk (a
+    /// VALUES-list join against the digest index) — never a
+    /// per-digest query loop.
+    pub fn seen_many(
+        &self,
+        digests: &[&str],
+    ) -> Result<std::collections::BTreeSet<String>, ReceiptError> {
+        crate::fence::FenceIndex::for_ledger(&self.path).seen_many(self, digests)
+    }
+
     /// Operation-id binding check (publication cluster P0 #1): a
     /// caller-issued `operation_id` is bound, per principal, to the
     /// FIRST operation identity it was used with. Returns the
