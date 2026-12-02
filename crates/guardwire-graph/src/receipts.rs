@@ -1027,6 +1027,23 @@ impl ReceiptSink {
     /// (`exit code N` / `signal N`); `effect_published` is whether
     /// the work's effect exists; `lease_state` is the item's state
     /// in the lease store after fencing.
+    ///
+    /// EXACTLY-ONCE AT THE WRITER (review #21, finding F1 Shape
+    /// B): a termination stands at most once per (work item,
+    /// lease). Before this fix the method appended unconditionally
+    /// and the only dedupe was reconcile's pre-check — a
+    /// check-then-append separated from the append by a process
+    /// boundary, so two finalize paths that both passed their
+    /// checks (two reconciles racing, or a supervisor finalizing
+    /// after a reconcile supplied the record) each appended, and
+    /// the chain carried duplicate `termination_verified` records
+    /// for one lease. Now the standing-record scan and the append
+    /// run inside one critical section — the termination-once
+    /// lock — so the check cannot go stale before the append
+    /// lands. When a record already stands, the call appends
+    /// nothing and returns THAT record's ref: first writer wins,
+    /// and every caller's postcondition ("a termination record
+    /// for this lease stands in the chain") is true.
     #[allow(clippy::too_many_arguments)]
     pub fn record_termination_verified(
         &self,
@@ -1039,6 +1056,10 @@ impl ReceiptSink {
         lease_state: &str,
         detail: &str,
     ) -> Result<ReceiptRef, ReceiptError> {
+        let _guard = self.termination_once_lock()?;
+        if let Some(existing) = self.termination_ref(work_id, lease_id)? {
+            return Ok(existing);
+        }
         let mut m = Self::base(work_id, principal, KIND_TERMINATION_VERIFIED);
         m.insert("work_id".into(), Value::String(work_id.into()));
         m.insert("lease_id".into(), Value::String(lease_id.into()));
@@ -1051,6 +1072,82 @@ impl ReceiptSink {
         m.insert("lease_state".into(), Value::String(lease_state.into()));
         m.insert("detail".into(), Value::String(detail.into()));
         self.append_admitted(m)
+    }
+
+    /// The standing `termination_verified` record for this work
+    /// item AND lease, as the ref of where it landed in the chain,
+    /// if one exists. The scan behind `termination_recorded`,
+    /// returning the record's position so the exactly-once writer
+    /// above can hand the first writer's ref to later callers.
+    fn termination_ref(
+        &self,
+        work_id: &str,
+        lease_id: &str,
+    ) -> Result<Option<ReceiptRef>, ReceiptError> {
+        let entries = self.entries()?;
+        for (i, e) in entries.iter().enumerate() {
+            if e.get("kind").and_then(|v| v.as_str()) == Some(KIND_TERMINATION_VERIFIED)
+                && e.get("run_id").and_then(|v| v.as_str()) == Some(work_id)
+                && e.get("lease_id").and_then(|v| v.as_str()) == Some(lease_id)
+            {
+                let hash = e
+                    .get("hash")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(pl::ledger::GENESIS)
+                    .to_string();
+                return Ok(Some(ReceiptRef {
+                    hash,
+                    count: i + 1,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The cross-process lock that makes the termination
+    /// check-and-append atomic among `ReceiptSink` writers: an
+    /// exclusive flock on a sidecar file next to the ledger, held
+    /// across the standing-record scan and PL's own locked append.
+    /// PL's flock serializes the appends themselves, but the scan
+    /// that must precede this append runs outside it — and
+    /// flocking the ledger file from here would deadlock against
+    /// PL's lock on its separate descriptor, so the sidecar is a
+    /// distinct file. Every writer of `termination_verified`
+    /// funnels through `record_termination_verified`, so this one
+    /// lock covers the kind. Dropping the returned file releases
+    /// the lock — the kernel also releases it on process death,
+    /// so it can never go stale. On non-unix targets there is no
+    /// flock; the in-process `PL_ACCESS` mutex still serializes
+    /// same-process writers (the composition's termination
+    /// writers run on unix).
+    #[cfg(unix)]
+    fn termination_once_lock(&self) -> Result<Option<std::fs::File>, ReceiptError> {
+        use std::os::unix::io::AsRawFd;
+        let mut lock_path = self.path.as_os_str().to_owned();
+        lock_path.push(".termination-once.lock");
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(PathBuf::from(lock_path))
+            .map_err(|e| {
+                ReceiptError::Ledger(LedgerError::Io(format!(
+                    "termination-once lock open: {e}"
+                )))
+            })?;
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(ReceiptError::Ledger(LedgerError::Io(format!(
+                "termination-once flock: {}",
+                std::io::Error::last_os_error()
+            ))));
+        }
+        Ok(Some(f))
+    }
+
+    /// Non-unix: no flock available; see the unix implementation.
+    #[cfg(not(unix))]
+    fn termination_once_lock(&self) -> Result<Option<std::fs::File>, ReceiptError> {
+        Ok(None)
     }
 
     /// Whether a `termination_verified` record already exists for

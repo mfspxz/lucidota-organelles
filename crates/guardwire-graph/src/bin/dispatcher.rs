@@ -202,7 +202,9 @@
 //! --leases` resolves dead-supervisor items to a receipted
 //! terminal state — `termination_verified` witnessed by the
 //! reconcile check when the worker is gone, a bounded Unverified
-//! (worker alive, fenced by lease expiry) while it still lives.
+//! while the worker still lives (it keeps its lease, and may
+//! still publish through the fence until the lease expires or
+//! is retired).
 //!
 //! Cancel replay closure (Sun Eater dogfood wave 2, finding
 //! 5.5): cancel is idempotent per attempt — a replayed cancel
@@ -3184,10 +3186,16 @@ fn reconcile_mode(args: &Args) -> ExitCode {
     //   - worker STILL ALIVE → no termination is recorded (the
     //     kind's contract: death must be witnessed, and this
     //     worker's has not been); a bounded Unverified outcome is
-    //     receipted instead — the worker is fenced by its lease
-    //     (expired or expiring; its heartbeat and publication will
-    //     be refused), and a later reconcile records the
-    //     termination once the worker is gone.
+    //     receipted instead. The worker still holds its lease:
+    //     while it keeps heartbeating the lease stays live and
+    //     it may still publish — exactly once, through the lease
+    //     fence; the fence refuses it only once the lease
+    //     expires or is retired. A later reconcile records the
+    //     termination once the worker is gone. (Review #21, D2:
+    //     an earlier wording of this branch claimed a
+    //     heartbeating orphan's heartbeat and publication "will
+    //     be refused" — false, and demonstrated false by
+    //     scenario S4, where the orphan publishes.)
     // A leased item with NO supervision record is a run-seam item:
     // its run process was its own supervisor, so there is no
     // worker to witness — it is reported, liveness UNKNOWN, and
@@ -3299,10 +3307,12 @@ fn reconcile_mode(args: &Args) -> ExitCode {
                 }).unwrap_or(false);
                 if !already {
                     let detail = format!(
-                        "supervisor lost (pid {} dead); worker pid {} still alive and \
-                         fenced by lease {} expiry — termination UNVERIFIED-but-bounded: \
-                         the worker's heartbeat and late publication are refused by the \
-                         lease fence; a later reconcile records termination once the \
+                        "supervisor lost (pid {} dead); worker pid {} still alive, \
+                         holding lease {} — termination UNVERIFIED-but-bounded: \
+                         the worker's heartbeats keep the lease live and it may \
+                         still publish exactly once through the lease fence; the \
+                         fence refuses it only once the lease expires or is \
+                         retired; a later reconcile records termination once the \
                          worker is gone (witness = reconcile)",
                         rec.supervisor_pid, rec.worker_pid, rec.lease_id
                     );
@@ -3310,7 +3320,7 @@ fn reconcile_mode(args: &Args) -> ExitCode {
                 }
                 orphans += 1;
                 println!(
-                    "lease resolution: work {wid} supervisor dead, worker pid {} ALIVE — fenced by lease expiry; termination UNVERIFIED-but-bounded",
+                    "lease resolution: work {wid} supervisor dead, worker pid {} ALIVE — lease still held by the worker; termination UNVERIFIED-but-bounded",
                     rec.worker_pid
                 );
                 lease_resolution.push(json!({
