@@ -186,9 +186,19 @@ fn admission_table(kind: &str) -> Option<(&'static [&'static str], &'static [&'s
                 "packet_hash",
                 "op_digest",
                 // The effect-log idempotency key, where the seam has
-                // one (injection). The merge seam has no effect-log
-                // key; its op_digest IS the proposal binding digest.
+                // one (injection always; merge when its run is leased
+                // and engages the destination effect log — publication
+                // cluster P0 #1/#2).
                 "effect_key",
+                // Publication cluster P0 #1: the caller-issued
+                // operation identity. `operation_id` is the raw
+                // caller-issued id (absent = the operation defaults to
+                // content-addressed identity); `op_identity` is the
+                // derived identity digest binding principal +
+                // operation_id + seam + intent digest. Allowed, not
+                // required — pre-cluster intents stay admissible.
+                "op_identity",
+                "operation_id",
                 // The Governor decision the materialization rests on
                 // (merge seam, when a decision exists at intent time).
                 "decision_digest",
@@ -451,10 +461,16 @@ impl From<LedgerError> for ReceiptError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IntentReport {
     pub run_id: String,
+    pub principal: String,
     pub seam: String,
     pub packet_hash: String,
     pub op_digest: String,
     pub effect_key: Option<String>,
+    /// Publication cluster P0 #1: the derived operation identity
+    /// digest recorded on the intent, where the seam issued one.
+    pub op_identity: Option<String>,
+    /// The raw caller-issued operation id, where one was issued.
+    pub operation_id: Option<String>,
     /// The consuming outcome word ("Done", "Denied", …), or None when
     /// the intent is orphaned.
     pub consumed_by: Option<String>,
@@ -940,6 +956,8 @@ impl ReceiptSink {
         effect_key: Option<&str>,
         decision_digest: Option<&str>,
         packet_source: &str,
+        op_identity: Option<&str>,
+        operation_id: Option<&str>,
     ) -> Result<ReceiptRef, ReceiptError> {
         let mut m = Self::base(run_id, principal, KIND_PUBLICATION_INTENT);
         m.insert("seam".into(), Value::String(seam.into()));
@@ -953,6 +971,12 @@ impl ReceiptSink {
         );
         if let Some(k) = effect_key {
             m.insert("effect_key".into(), Value::String(k.into()));
+        }
+        if let Some(i) = op_identity {
+            m.insert("op_identity".into(), Value::String(i.into()));
+        }
+        if let Some(o) = operation_id {
+            m.insert("operation_id".into(), Value::String(o.into()));
         }
         if let Some(d) = decision_digest {
             m.insert("decision_digest".into(), Value::String(d.into()));
@@ -1184,6 +1208,11 @@ impl ReceiptSink {
             });
             intents.push(IntentReport {
                 run_id: run_id.clone(),
+                principal: e
+                    .get("principal")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
                 seam: e
                     .get("seam")
                     .and_then(|v| v.as_str())
@@ -1197,6 +1226,14 @@ impl ReceiptSink {
                 op_digest,
                 effect_key: e
                     .get("effect_key")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+                op_identity: e
+                    .get("op_identity")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+                operation_id: e
+                    .get("operation_id")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string()),
                 consumed_by: outcome_after(pos, &run_id),
@@ -1272,6 +1309,80 @@ impl ReceiptSink {
             return Ok(PublicationState::PriorDenied);
         }
         Ok(PublicationState::NoPriorIntent)
+    }
+
+    /// The publication fence keyed on OPERATION IDENTITY (publication
+    /// cluster P0 #1): the same classification as
+    /// [`Self::publication_state`], but prior intents are matched by
+    /// their recorded `op_identity` — the identity derived from
+    /// principal + operation id + seam + intent digest — instead of
+    /// the packet hash. The packet hash binds the mint second, so it
+    /// cannot be the identity: the same operation re-presented a
+    /// second later mints a different packet. Identity matching makes
+    /// the replay verdict timing-independent: an operation the chain
+    /// already published is `Published` whenever it is re-presented.
+    pub fn publication_state_by_identity(
+        &self,
+        op_identity: &str,
+        excluding_run_id: &str,
+    ) -> Result<PublicationState, ReceiptError> {
+        let recon = self.publication_reconciliation()?;
+        let mut denied = false;
+        let mut orphaned_unanchored = false;
+        for i in recon.intents.iter().filter(|i| {
+            i.op_identity.as_deref() == Some(op_identity) && i.run_id != excluding_run_id
+        }) {
+            match &i.consumed_by {
+                Some(o) if o == "Done" => {
+                    return Ok(PublicationState::Published {
+                        run_id: i.run_id.clone(),
+                    });
+                }
+                Some(_) => denied = true,
+                None if i.anchored => {
+                    return Ok(PublicationState::Published {
+                        run_id: i.run_id.clone(),
+                    });
+                }
+                None => orphaned_unanchored = true,
+            }
+        }
+        if orphaned_unanchored {
+            return Ok(PublicationState::PriorOrphanedUnanchored);
+        }
+        if denied {
+            return Ok(PublicationState::PriorDenied);
+        }
+        Ok(PublicationState::NoPriorIntent)
+    }
+
+    /// Operation-id binding check (publication cluster P0 #1): a
+    /// caller-issued `operation_id` is bound, per principal, to the
+    /// FIRST operation identity it was used with. Returns the
+    /// previously bound identity when an intent in the chain carries
+    /// the same (principal, operation_id) with a DIFFERENT identity —
+    /// the same key presented for a different intent, which the
+    /// protocol rejects. `None` when the binding is fresh or the
+    /// presentation matches the bound identity (an idempotent
+    /// replay). Only intents that recorded an issued operation_id
+    /// participate; content-addressed (default) operations have no
+    /// caller binding to violate.
+    pub fn operation_binding_conflict(
+        &self,
+        principal: &str,
+        operation_id: &str,
+        op_identity: &str,
+    ) -> Result<Option<String>, ReceiptError> {
+        let recon = self.publication_reconciliation()?;
+        for i in &recon.intents {
+            if i.principal == principal
+                && i.operation_id.as_deref() == Some(operation_id)
+                && i.op_identity.as_deref() != Some(op_identity)
+            {
+                return Ok(i.op_identity.clone());
+            }
+        }
+        Ok(None)
     }
 
     /// All entries in the canonical chain, read through PL's strict

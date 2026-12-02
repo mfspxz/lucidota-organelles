@@ -75,6 +75,34 @@
 //! principal-checked by the queue's holder check on every
 //! heartbeat, completion and failure, not bearer-checked.
 //!
+//! Claim credentialing (Sun Eater, closing dogfood wave 2
+//! finding W2-F1): a principal name is still only a string —
+//! wave 2 showed a second process presenting the SAME principal
+//! silently resuming the first holder's live lease (the queue's
+//! claim-resume returns a claimant's own live lease), spawning a
+//! duplicate worker that completed the item while the original
+//! holder was fenced only reactively at heartbeat. A claim now
+//! carries a CREDENTIAL: at claim time the claiming supervisor
+//! mints a token under the host key (the P4 pattern again —
+//! `pl::envelope::sign_bytes` over a versioned domain identity
+//! string) binding the principal, the work id, the lease id and
+//! the attempt (the lease generation), over a fresh random nonce
+//! generated at claim time and never persisted. The nonce is
+//! what makes the token unforgeable by anyone who did not make
+//! the claim — including another process holding the host key:
+//! the key alone cannot recompute a token whose nonce it never
+//! saw. Only a one-way commitment (SHA-256 of the token) is
+//! stored, in the claim's supervision record; the token itself
+//! lives only in the claiming supervisor's memory and its
+//! worker child's environment. The worker verifies the
+//! commitment before its first heartbeat and again before it
+//! publishes; a process that resumes a live lease it did not
+//! claim has no token and is refused before it can spawn a
+//! worker. The trust boundary is stated plainly: the host key
+//! is the root of principal identity — whoever holds the key
+//! AND witnesses a claim's nonce can mint that claim's
+//! credential; the config string alone no longer suffices.
+//!
 //! Supervision records: the work supervisor writes a durable
 //! record (worker pid, supervisor pid, lease, claimant) next to
 //! the cancel tokens when it spawns its worker. If the supervisor
@@ -449,6 +477,97 @@ pub fn cancel_requested(cancel_dir: &Path, work_id: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------
+// Claim credentials: a host-key token, minted at claim time over
+// a fresh nonce, binding one principal to one lease claim. The
+// commitment (SHA-256 of the token) is what the claim's
+// supervision record stores; the token itself is never written
+// to durable state.
+// ---------------------------------------------------------------------
+
+/// Domain tag for the claim-credential identity string
+/// (versioned, the P4 checkpoint pattern: a purpose-named
+/// domain, a newline-joined identity, `pl::envelope::sign_bytes`
+/// as the MAC — purpose-separated from checkpoints and cancel
+/// tokens by the domain tag, so no signature from one surface
+/// can be replayed on another).
+pub const CLAIM_CREDENTIAL_DOMAIN: &str = "guardwire-claim/1";
+
+/// The canonical identity string a claim credential's MAC
+/// covers: the principal, the work item, the lease, the attempt
+/// (the lease generation — a credential for attempt N is
+/// worthless for attempt N+1, whose lease id differs anyway),
+/// and the claim nonce. Binding all five is what makes a
+/// credential issued for one claim unreplayable for another.
+pub fn claim_message(
+    principal: &str,
+    work_id: &str,
+    lease_id: &str,
+    attempt: u32,
+    nonce_hex: &str,
+) -> String {
+    format!("{CLAIM_CREDENTIAL_DOMAIN}\n{principal}\n{work_id}\n{lease_id}\n{attempt}\n{nonce_hex}")
+}
+
+/// A minted claim credential: the bearer token (held only in
+/// the claiming supervisor's memory and its worker's
+/// environment) and the commitment stored in the claim's
+/// supervision record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimCredential {
+    /// `HS256:<hex>` over [`claim_message`].
+    pub token: String,
+    /// SHA-256 (hex) of `token` — the one-way commitment a
+    /// verifier checks a presented token against, without the
+    /// nonce and without the token ever touching durable state.
+    pub commitment: String,
+}
+
+/// The commitment for a claim-credential token: SHA-256 of the
+/// token string. Verification is a hash comparison — a
+/// presented token either is the minted token or it is not;
+/// the nonce inside the MAC'd identity is what keeps the
+/// minted token itself unguessable.
+pub fn claim_commitment(token: &str) -> String {
+    ref_guards::replay::sha256_hex(token.as_bytes())
+}
+
+/// Verify a presented claim-credential token against the
+/// commitment recorded for its claim.
+pub fn verify_claim_commitment(commitment: &str, presented_token: &str) -> bool {
+    !presented_token.is_empty() && claim_commitment(presented_token) == commitment
+}
+
+/// Mint a claim credential for a fresh claim. The nonce is 32
+/// bytes of OS randomness, generated here and never returned,
+/// logged or persisted — the returned token is the only
+/// artefact of it, and the commitment is the only durable
+/// trace of the token. Keyed by the host key in the
+/// `$PL_CKPT_KEY` slot, like the cancel tokens (no new key
+/// custody).
+pub fn mint_claim_credential(
+    key: &[u8; 32],
+    principal: &str,
+    work_id: &str,
+    lease_id: &str,
+    attempt: u32,
+) -> Result<ClaimCredential, String> {
+    let mut nonce = [0u8; 32];
+    {
+        use std::io::Read;
+        let mut f = std::fs::File::open("/dev/urandom")
+            .map_err(|e| format!("claim credential: opening /dev/urandom: {e}"))?;
+        f.read_exact(&mut nonce)
+            .map_err(|e| format!("claim credential: reading /dev/urandom: {e}"))?;
+    }
+    let token = pl::envelope::sign_bytes(
+        key,
+        &claim_message(principal, work_id, lease_id, attempt, &hex::encode(nonce)),
+    );
+    let commitment = claim_commitment(&token);
+    Ok(ClaimCredential { token, commitment })
+}
+
+// ---------------------------------------------------------------------
 // Supervision records: who supervises a work item, and which
 // worker process it spawned. Written by the work supervisor at
 // spawn; consumed by `reconcile` after a supervisor death.
@@ -464,6 +583,13 @@ pub struct SupervisionRecord {
     pub supervisor_pid: u32,
     pub worker_pid: u32,
     pub started_at_ms: u64,
+    /// The claim credential's commitment (SHA-256 of the
+    /// token), when the claim was credentialed — a host key was
+    /// configured at claim time. Absent on records written
+    /// before claim credentialing, and on uncredentialed
+    /// (development, keyless) claims. The token itself is
+    /// never stored.
+    pub claim_commitment: Option<String>,
 }
 
 /// The supervision record's path for a work item (the cancel
@@ -478,7 +604,7 @@ pub fn write_supervision_record(
     dir: &Path,
     rec: &SupervisionRecord,
 ) -> Result<PathBuf, String> {
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "work_id": rec.work_id,
         "lease_id": rec.lease_id,
         "claimant": rec.claimant,
@@ -486,6 +612,9 @@ pub fn write_supervision_record(
         "worker_pid": rec.worker_pid,
         "started_at_ms": rec.started_at_ms,
     });
+    if let Some(c) = &rec.claim_commitment {
+        body["claim_commitment"] = Value::String(c.clone());
+    }
     let dst = supervision_path(dir, &rec.work_id);
     write_durable(
         dir,
@@ -531,6 +660,7 @@ pub fn list_supervision_records(dir: &Path) -> Vec<SupervisionRecord> {
                 supervisor_pid: n("supervisor_pid") as u32,
                 worker_pid: n("worker_pid") as u32,
                 started_at_ms: n("started_at_ms"),
+                claim_commitment: f("claim_commitment"),
             });
         }
     }

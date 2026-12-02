@@ -98,6 +98,25 @@ pub struct PreparedInjection {
     pub packet: ControlPacket,
     pub instruction: Tainted<String>,
     pub key: fabric_dispatch::idem::IdempotencyKey,
+    /// Publication cluster P0 #1/#2: the caller-issued operation
+    /// identity has already been folded into `key` by the dispatcher
+    /// (the key IS the identity's effect key). `generation` is the
+    /// work-lease attempt this execution holds, when the run is
+    /// leased: the effect log fences the reservation and the
+    /// confirmation on it, so a superseded holder's late confirmation
+    /// is refused BY THE DESTINATION. `None` = unleased execution,
+    /// pre-fencing semantics.
+    pub generation: Option<u32>,
+    /// Fault injection (publication cluster P0 #2/#3 proofs): sleep
+    /// this long after the effect is performed, before confirming —
+    /// the window in which a lease takeover must fence this holder
+    /// out. Set only from the dispatcher's env hooks, which
+    /// production posture refuses. 0 = off.
+    pub stall_before_confirm_ms: u64,
+    /// Fault injection (P0 #3): abort the process after the effect is
+    /// performed, before the confirmation — the crash window between
+    /// effect and ack. Env-gated like the stall. False = off.
+    pub crash_after_effect: bool,
 }
 
 #[derive(Debug)]
@@ -217,6 +236,9 @@ pub fn prepare_injection(
         packet,
         instruction,
         key,
+        generation: None,
+        stall_before_confirm_ms: 0,
+        crash_after_effect: false,
     })
 }
 
@@ -297,6 +319,39 @@ where
             return Ok(InjectionOutcome::AlreadyPerformed(r));
         }
         IdempotentOutcome::ReservedUnknown { reserved_ms } => {
+            // Publication cluster P0 #2: a leased retry holding a
+            // HIGHER generation than the reservation's registers its
+            // takeover AT THE DESTINATION before returning — the
+            // superseded holder's late confirmation is then refused
+            // by the log itself. The effect is NOT re-performed and
+            // the outcome stays ReservedUnknown: supersession moves
+            // the fence, it does not resolve the uncertainty. A stale
+            // generation (we are the superseded ones) surfaces as an
+            // effect-log error: this execution must not proceed.
+            if let Some(g) = prepared.generation {
+                match effects.reserve_fenced(
+                    prepared.key.clone(),
+                    INJECTION_EFFECT,
+                    task_id.clone(),
+                    INJECTION_ATTEMPT,
+                    run.now.saturating_mul(1000),
+                    g,
+                ) {
+                    Ok(IdempotentOutcome::FirstTime) => {
+                        // Takeover registered; reservation now ours,
+                        // effect still UNKNOWN.
+                        return Ok(InjectionOutcome::ReservedUnknown {
+                            key: prepared.key.as_str().to_string(),
+                            reserved_ms: run.now.saturating_mul(1000),
+                        });
+                    }
+                    Ok(IdempotentOutcome::AlreadyPerformed(r)) => {
+                        return Ok(InjectionOutcome::AlreadyPerformed(r));
+                    }
+                    Ok(IdempotentOutcome::ReservedUnknown { .. }) => {}
+                    Err(e) => return Err(effect_err(e)),
+                }
+            }
             return Ok(InjectionOutcome::ReservedUnknown {
                 key: prepared.key.as_str().to_string(),
                 reserved_ms,
@@ -316,16 +371,24 @@ where
         return Ok(InjectionOutcome::Denied(e));
     }
     let now_ms = run.now.saturating_mul(1000);
-    match effects
-        .reserve(
+    let reserve_outcome = match prepared.generation {
+        Some(g) => effects.reserve_fenced(
             prepared.key.clone(),
             INJECTION_EFFECT,
             task_id.clone(),
             INJECTION_ATTEMPT,
             now_ms,
-        )
-        .map_err(effect_err)?
-    {
+            g,
+        ),
+        None => effects.reserve(
+            prepared.key.clone(),
+            INJECTION_EFFECT,
+            task_id.clone(),
+            INJECTION_ATTEMPT,
+            now_ms,
+        ),
+    };
+    match reserve_outcome.map_err(effect_err)? {
         IdempotentOutcome::FirstTime => {}
         IdempotentOutcome::AlreadyPerformed(r) => {
             return Ok(InjectionOutcome::AlreadyPerformed(r));
@@ -409,8 +472,29 @@ where
                 head,
             )
             .map_err(effect_err)?;
-            effects.confirm(receipt.clone(), None).map_err(effect_err)?;
-            Ok(InjectionOutcome::Confirmed { receipt, delivered })
+            // Fault-injection window (publication cluster P0 #2/#3):
+            // the effect is performed; the ack (confirm) has not
+            // landed. A stall here is where a lease takeover must
+            // fence this holder out; a crash here must leave the
+            // reservation UNKNOWN, never a silent second effect.
+            if prepared.stall_before_confirm_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(
+                    prepared.stall_before_confirm_ms,
+                ));
+            }
+            if prepared.crash_after_effect {
+                std::process::abort();
+            }
+            let confirm_result = match prepared.generation {
+                Some(g) => effects.confirm_fenced(receipt.clone(), None, g),
+                None => effects.confirm(receipt.clone(), None),
+            };
+            match confirm_result {
+                Ok(()) => Ok(InjectionOutcome::Confirmed { receipt, delivered }),
+                Err(e) => Ok(InjectionOutcome::Unverified(format!(
+                    "destination refused the confirmation: {e}"
+                ))),
+            }
         }
         Outcome::Denied(e) => Ok(InjectionOutcome::Denied(e)),
         Outcome::Aborted(why) => Ok(InjectionOutcome::Aborted(why)),
@@ -485,6 +569,58 @@ pub fn reconcile_injection(
     )
     .map_err(effect_err)?;
     effects.confirm(receipt.clone(), None).map_err(effect_err)?;
+    Ok(receipt)
+}
+
+/// Fenced reconcile (publication cluster P0 #2/#3): resolve an
+/// UNKNOWN effect with journal evidence, presented under the lease
+/// generation that currently owns the reservation. A stale
+/// generation's reconciliation is refused by the log, exactly like a
+/// stale confirmation — evidence presented by an obsolete holder does
+/// not move the destination either.
+pub fn reconcile_injection_fenced(
+    effects: &mut DurableEffectLog,
+    prepared: &PreparedInjection,
+    task_id: &TaskId,
+    observed_journal_head: &str,
+    now_ms: u64,
+    generation: u32,
+) -> Result<EffectReceipt, InjectionError> {
+    reconcile_effect_fenced(
+        effects,
+        &prepared.key,
+        task_id,
+        observed_journal_head,
+        now_ms,
+        generation,
+    )
+}
+
+/// Key-level fenced reconcile: the same transition as
+/// [`reconcile_injection_fenced`] for callers that hold the effect key
+/// (the operation identity's key) rather than a prepared injection —
+/// e.g. a reconciliation worker resolving an orphaned intent named by
+/// the dispatcher's reconcile mode.
+pub fn reconcile_effect_fenced(
+    effects: &mut DurableEffectLog,
+    key: &fabric_dispatch::idem::IdempotencyKey,
+    task_id: &TaskId,
+    observed_journal_head: &str,
+    now_ms: u64,
+    generation: u32,
+) -> Result<EffectReceipt, InjectionError> {
+    let receipt = EffectReceipt::new(
+        key.clone(),
+        INJECTION_EFFECT,
+        task_id.clone(),
+        INJECTION_ATTEMPT,
+        now_ms,
+        observed_journal_head,
+    )
+    .map_err(effect_err)?;
+    effects
+        .confirm_fenced(receipt.clone(), None, generation)
+        .map_err(effect_err)?;
     Ok(receipt)
 }
 

@@ -221,7 +221,9 @@
 //! 3 = UNVERIFIED / ABORTED / RESERVED_UNKNOWN; 1 = dispatcher error
 //! (config, admission, I/O) before any governed outcome existed.
 
-use fabric_dispatch::idem::{DurableEffectLog, IdempotentOutcome};
+use fabric_dispatch::idem::{
+    DurableEffectLog, EffectKind, EffectReceipt, IdempotentOutcome, IdempotencyLog,
+};
 use fabric_types::TaskId;
 use graphapp::journal::{JournalAnchor, JournalRecord};
 use graphapp::merge::{
@@ -241,9 +243,9 @@ use guardwire_graph::hooks::{
 };
 use guardwire_graph::toolerr::ToolError;
 use guardwire_graph::worklease::{
-    cancel_token_path, evaluate_cancel, list_supervision_records, pid_alive,
-    write_cancel_token, write_supervision_record, CancelVerdict, SupervisionRecord,
-    WorkLeasePolicy, WorkLeases,
+    cancel_token_path, evaluate_cancel, list_supervision_records, mint_claim_credential,
+    pid_alive, verify_claim_commitment, write_cancel_token, write_supervision_record,
+    CancelVerdict, SupervisionRecord, WorkLeasePolicy, WorkLeases,
 };
 use guardwire_graph::{
     admit_run_request, AssembledRun, AssemblyOptions, Host, PublicationState, ReceiptSink,
@@ -1489,6 +1491,13 @@ const WORK_CHILD_ENV: &str = "GUARDWIRE_DISPATCHER_WORK_CHILD";
 const WORK_LEASE_ENV: &str = "GUARDWIRE_DISPATCHER_WORK_LEASE_ID";
 /// The claimant identity the lease was claimed under (env-only).
 const WORK_CLAIMANT_ENV: &str = "GUARDWIRE_DISPATCHER_WORK_CLAIMANT";
+/// The claim credential token for the lease (env-only, like the
+/// other worker markers): minted by the claiming supervisor at
+/// claim time and handed only to its own worker child. A process
+/// that was not handed this token is not the claim's worker,
+/// whatever principal string it presents (dogfood wave 2,
+/// finding W2-F1).
+const WORK_CREDENTIAL_ENV: &str = "GUARDWIRE_DISPATCHER_WORK_CLAIM_CREDENTIAL";
 /// Fault injection (assurance testing only): the worker aborts
 /// itself this many ms into the run — the crash-of-lease-holder
 /// case, on demand. Environment-only.
@@ -1503,6 +1512,26 @@ const WORK_PAUSE_MS_ENV: &str = "GUARDWIRE_DISPATCHER_WORK_PAUSE_MS";
 /// seams. Environment-only; refused under production posture
 /// with the other fault-injection switches.
 const RUN_STALL_ENV: &str = "GUARDWIRE_DISPATCHER_RUN_STALL_AFTER_CLAIM_MS";
+/// Fault injection (assurance testing only): a leased merge run
+/// stalls this many ms after its delivery, before the destination
+/// confirmation — the window in which a lease takeover must fence
+/// the stalled holder's confirmation out AT THE DESTINATION
+/// (publication cluster P0 #2, the reviewer's decisive test).
+/// Environment-only; refused under production posture.
+const RUN_STALL_BEFORE_COMMIT_ENV: &str = "GUARDWIRE_DISPATCHER_RUN_STALL_BEFORE_COMMIT_MS";
+/// Fault injection (assurance testing only): die after a seam's
+/// effect is performed but before its destination ack (the effect
+/// log's confirmation) — the crash window between effect and ack
+/// (publication cluster P0 #3). Environment-only; refused under
+/// production posture. The injection seam reads it into its
+/// prepared fault flags; the merge seam fires it directly.
+const CRASH_AFTER_EFFECT_ENV: &str = "GUARDWIRE_DISPATCHER_CRASH_AFTER_EFFECT";
+/// Fault injection (assurance testing only): a leased injection run
+/// stalls this many ms after its effect is performed, before the
+/// effect log's confirmation — the injection seam's instance of the
+/// P0 #2 takeover window. Environment-only; refused under
+/// production posture.
+const RUN_STALL_BEFORE_CONFIRM_ENV: &str = "GUARDWIRE_DISPATCHER_RUN_STALL_BEFORE_CONFIRM_MS";
 
 /// Parse the host config's `work_lease` object (Sun Eater P10):
 /// every knob stated, none defaulted. Shared by the full host
@@ -1737,6 +1766,68 @@ fn workrun_mode(args: &Args) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    // Claim credentialing (dogfood wave 2, finding W2-F1): a
+    // claim that RESUMES a live lease is a re-attachment to a
+    // claim another process made. The resuming process cannot
+    // present that claim's credential — the token was minted
+    // over a nonce only the claiming supervisor witnessed — so
+    // it must not spawn a worker on the lease: before this
+    // lane, a second process presenting the same principal
+    // string silently took over in-flight work, ran a duplicate
+    // worker and completed the item while the original holder
+    // was fenced only reactively at heartbeat. The refusal is
+    // receipted; the lease itself is left untouched (the queue
+    // refreshed its expiry as part of the resume, which only
+    // extends the original holder's fence window). Recovery
+    // from a dead holder is unchanged: lease expiry + a fresh
+    // claim, with reconcile supplying the dead attempt's
+    // termination record.
+    if claim.resumed {
+        let detail = format!(
+            "workrun refused: the claim on work item {work_id} resumed live lease {} \
+             (attempt {}) under principal {claimant} — a process that did not make \
+             the claim cannot present its claim credential; cross-process \
+             re-attachment to a live lease is refused (dogfood wave 2, W2-F1)",
+            claim.lease_id, claim.attempt
+        );
+        if let Some(l) = &args.ledger {
+            let sink = ReceiptSink::new(l);
+            let _ = sink.record_pipeline_outcome(&work_id, &cfg.principal, "Denied", &detail);
+        }
+        eprintln!("dispatcher workrun: {detail}");
+        return ExitCode::from(1);
+    }
+    // Mint the claim credential (fresh claims only): bound to
+    // this principal, this work item, this lease and this
+    // attempt, over a nonce no process that did not make the
+    // claim can reproduce — including one holding the host key.
+    // Only the commitment is persisted (in the supervision
+    // record below); the token is handed to the worker child
+    // alone. Without a host key (development posture only —
+    // production already refused to start keyless in
+    // work_cancel_key) the claim stays uncredentialed, the
+    // legacy shape.
+    let credential = match &key {
+        Some(k) => match mint_claim_credential(
+            k,
+            &claimant,
+            &work_id,
+            &claim.lease_id,
+            claim.attempt,
+        ) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                eprintln!("dispatcher workrun: {e}");
+                let _ = store.retire(
+                    &claim.lease_id,
+                    &claimant,
+                    "claim credential minting failed",
+                );
+                return ExitCode::from(1);
+            }
+        },
+        None => None,
+    };
     println!(
         "workrun {work_id}: lease {} claimed by {claimant} (attempt {}, expires {}ms)",
         claim.lease_id, claim.attempt, claim.expires_at_ms
@@ -1749,13 +1840,20 @@ fn workrun_mode(args: &Args) -> ExitCode {
         }
     };
     let argv: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-    let mut child = match std::process::Command::new(&exe)
-        .args(&argv)
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.args(&argv)
         .env(WORK_CHILD_ENV, "1")
         .env(WORK_LEASE_ENV, &claim.lease_id)
-        .env(WORK_CLAIMANT_ENV, &claimant)
-        .spawn()
-    {
+        .env(WORK_CLAIMANT_ENV, &claimant);
+    if let Some(c) = &credential {
+        // The claim credential token is handed to this claim's
+        // worker alone (env-only, like the other worker
+        // markers). It exists nowhere else: not in the config,
+        // not in the lease store, not in the supervision record
+        // (which carries only its commitment).
+        cmd.env(WORK_CREDENTIAL_ENV, &c.token);
+    }
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
             eprintln!("dispatcher workrun: spawning worker: {e}");
@@ -1777,6 +1875,7 @@ fn workrun_mode(args: &Args) -> ExitCode {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0),
+        claim_commitment: credential.as_ref().map(|c| c.commitment.clone()),
     };
     if let Err(e) = write_supervision_record(&cdir, &sup) {
         eprintln!("dispatcher workrun: writing supervision record: {e}");
@@ -1907,6 +2006,30 @@ fn workrun_mode(args: &Args) -> ExitCode {
             fence_note = "lease re-claimed by a successor holder".to_string();
         }
     }
+    // Claim-credential commitment integrity: the commitment
+    // this supervisor stored at spawn must still be the one on
+    // record for this claim. A changed or vanished commitment
+    // means the claim's record was superseded by a later claim
+    // or rewritten under it — the fencing above proceeds
+    // regardless (safety is never gated on evidence), but the
+    // discrepancy is receipted, naming it.
+    if let Some(c) = &credential {
+        let on_record = list_supervision_records(&cdir)
+            .into_iter()
+            .find(|r| r.work_id == work_id && r.lease_id == claim.lease_id)
+            .and_then(|r| r.claim_commitment);
+        if on_record.as_deref() != Some(c.commitment.as_str()) {
+            let detail = format!(
+                "claim credential commitment for lease {} no longer matches the \
+                 supervision record (superseded by a later claim or rewritten) — \
+                 the claim's credential does not verify against its record",
+                claim.lease_id
+            );
+            let sink = ReceiptSink::new(args.ledger.as_ref().unwrap());
+            let _ = sink.record_pipeline_outcome(&work_id, &cfg.principal, "Denied", &detail);
+            eprintln!("workrun {work_id}: {detail}");
+        }
+    }
     let cause = if code == Some(4) {
         "fenced-late-publication-refused"
     } else if lease_state == "done" {
@@ -1956,6 +2079,77 @@ fn workrun_mode(args: &Args) -> ExitCode {
         "cancelled-killed" => ExitCode::from(2),
         "crashed" => ExitCode::from(3),
         _ => ExitCode::from(u8::try_from(code.unwrap_or(1)).unwrap_or(1)),
+    }
+}
+
+/// The claim-credential gate's verdict for a worker child
+/// presenting itself as the worker of one claim (dogfood
+/// wave 2, finding W2-F1).
+enum ClaimGate {
+    /// The presented token verifies against the claim's
+    /// recorded commitment: this process was handed the
+    /// claim's credential by the supervisor that made it.
+    Verified,
+    /// The supervision record for this lease names a DIFFERENT
+    /// claimant: the presenter is not this claim's worker at
+    /// all, and the queue's holder check — not this gate — is
+    /// the authority that refuses it (at heartbeat, exit 4, as
+    /// before claim credentialing). The gate defers to it.
+    NotThisClaim,
+    /// The presenter claims to be this claim's worker (same
+    /// principal string, same lease id) but cannot prove it:
+    /// no token, a token that does not verify, or no record to
+    /// verify against. Refused before any heartbeat.
+    Refused(String),
+}
+
+/// Verify a worker child's claim credential against the
+/// commitment in its claim's supervision record. The claiming
+/// supervisor writes that record immediately after spawning
+/// the worker, so the lookup waits briefly for the record
+/// naming THIS lease to appear.
+fn verify_worker_claim(
+    cdir: &Path,
+    work_id: &str,
+    lease_id: &str,
+    claimant: &str,
+    token: &str,
+) -> ClaimGate {
+    let mut record = None;
+    for _ in 0..100 {
+        record = list_supervision_records(cdir)
+            .into_iter()
+            .find(|r| r.work_id == work_id && r.lease_id == lease_id);
+        if record.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let record = match record {
+        Some(r) => r,
+        None => {
+            return ClaimGate::Refused(format!(
+                "no supervision record for lease {lease_id} — the claim's \
+                 credential cannot be verified"
+            ))
+        }
+    };
+    if record.claimant != claimant {
+        return ClaimGate::NotThisClaim;
+    }
+    match &record.claim_commitment {
+        None => ClaimGate::Refused(
+            "the claim's supervision record carries no claim credential \
+             commitment — the claim was not credentialed"
+                .to_string(),
+        ),
+        Some(c) if verify_claim_commitment(c, token) => ClaimGate::Verified,
+        Some(_) => ClaimGate::Refused(
+            "claim credential does not verify against the claim's commitment — \
+             this process was not handed the claim's credential \
+             (dogfood wave 2, W2-F1)"
+                .to_string(),
+        ),
     }
 }
 
@@ -2031,6 +2225,38 @@ fn work_child_mode(args: &Args) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    // Claim credential gate (dogfood wave 2, finding W2-F1):
+    // when a host key is configured, this worker must present
+    // the claim credential its supervisor minted for THIS
+    // claim — the token from its environment, verified against
+    // the commitment in the claim's supervision record — before
+    // it heartbeats or publishes anything. A process that
+    // merely copied the principal string (and even the lease
+    // id) has no token and is refused here, receipted. Without
+    // a host key (development posture only — production
+    // refused to start keyless in work_cancel_key) claims are
+    // uncredentialed and the gate is off: the legacy shape.
+    let credential_token = std::env::var(WORK_CREDENTIAL_ENV).unwrap_or_default();
+    let gate_active = key.is_some();
+    if gate_active {
+        match verify_worker_claim(&cdir, &work_id, &lease_id, &claimant, &credential_token) {
+            ClaimGate::Verified | ClaimGate::NotThisClaim => {}
+            ClaimGate::Refused(why) => {
+                let detail = format!("worker refused at startup: {why}");
+                if let Some(l) = &args.ledger {
+                    let sink = ReceiptSink::new(l);
+                    let _ = sink.record_pipeline_outcome(
+                        &work_id,
+                        &cfg.principal,
+                        "Denied",
+                        &detail,
+                    );
+                }
+                eprintln!("dispatcher work child: {detail}");
+                return ExitCode::from(1);
+            }
+        }
+    }
     let crash_ms = std::env::var(WORK_CRASH_MS_ENV)
         .ok()
         .and_then(|v| v.parse::<u64>().ok());
@@ -2087,6 +2313,32 @@ fn work_child_mode(args: &Args) -> ExitCode {
             }
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    // Re-verify the claim credential before publishing: the
+    // claim's record may have been superseded while this
+    // worker ran (a later attempt claimed after this lease
+    // expired and overwrote the record). A worker whose claim
+    // no longer verifies publishes nothing — the queue's
+    // completion fence below is the second layer of the same
+    // check, and the refusal takes its exit shape (4).
+    if gate_active {
+        let still = list_supervision_records(&cdir)
+            .into_iter()
+            .find(|r| r.work_id == work_id && r.lease_id == lease_id);
+        let verifies = match &still {
+            Some(r) if r.claimant == claimant => match &r.claim_commitment {
+                Some(c) => verify_claim_commitment(c, &credential_token),
+                None => false,
+            },
+            _ => false,
+        };
+        if !verifies {
+            eprintln!(
+                "work child {work_id}: claim credential no longer verifies — \
+                 the claim was superseded; publishing nothing"
+            );
+            return ExitCode::from(4);
+        }
     }
     // Publication: the lease completion IS the fence. Only an
     // accepted completion lets the effect artifact exist.
@@ -2687,6 +2939,62 @@ fn crash_after_anchor_hook(production: bool) {
     }
 }
 
+/// Fault injection (publication cluster P0 #2): when the operator's
+/// environment sets `GUARDWIRE_DISPATCHER_RUN_STALL_BEFORE_COMMIT_MS`,
+/// sleep that long — the merge seam calls this after its delivery,
+/// before the destination confirmation, staging a holder that pauses
+/// after its last check while a successor takes over and completes.
+/// Same production guard as the other hooks: never fires in
+/// production posture (run_mode refuses the run first; reaching this
+/// point in production means that check was bypassed).
+fn stall_before_commit_hook(production: bool) {
+    if production {
+        if std::env::var_os(RUN_STALL_BEFORE_COMMIT_ENV).is_some()
+            || std::env::var_os(CRASH_AFTER_EFFECT_ENV).is_some()
+        {
+            eprintln!(
+                "dispatcher: FAULT INJECTION variable set under production posture — \
+                 refusing to continue (Sun Eater P7)"
+            );
+            std::process::exit(1);
+        }
+        return;
+    }
+    if let Some(ms) = std::env::var(RUN_STALL_BEFORE_COMMIT_ENV)
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        eprintln!(
+            "dispatcher: fault injection — stalling {ms}ms after delivery, \
+             before destination confirmation"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+}
+
+/// Fault injection (publication cluster P0 #3): when the operator's
+/// environment sets `GUARDWIRE_DISPATCHER_CRASH_AFTER_EFFECT`, die
+/// after the seam's effect but before its destination ack — for the
+/// merge seam, after delivery and before the effect-log
+/// confirmation. The reservation stands UNKNOWN; the restart must
+/// reconcile, never blindly re-perform. Same production guard.
+fn crash_after_effect_hook(production: bool) {
+    if std::env::var_os(CRASH_AFTER_EFFECT_ENV).is_some() {
+        if production {
+            eprintln!(
+                "dispatcher: FAULT INJECTION variable set under production posture — \
+                 refusing to continue (Sun Eater P7)"
+            );
+            std::process::exit(1);
+        }
+        eprintln!(
+            "dispatcher: FAULT INJECTION — aborting after effect, before destination \
+             ack (GUARDWIRE_DISPATCHER_CRASH_AFTER_EFFECT is set)"
+        );
+        std::process::abort();
+    }
+}
+
 /// Restart reconciliation (Sun Eater P3): read the Proof Ledger chain
 /// and the durable effect log as separate processes find them after a
 /// crash, and name — distinctly —
@@ -3165,6 +3473,27 @@ fn run_mode(args: &Args) -> ExitCode {
         );
         return ExitCode::from(1);
     }
+    if cfg.production && std::env::var_os(RUN_STALL_BEFORE_COMMIT_ENV).is_some() {
+        eprintln!(
+            "dispatcher: {RUN_STALL_BEFORE_COMMIT_ENV} is set under production posture — refusing \
+             to run (fault injection is development-only, Sun Eater P7)"
+        );
+        return ExitCode::from(1);
+    }
+    if cfg.production && std::env::var_os(CRASH_AFTER_EFFECT_ENV).is_some() {
+        eprintln!(
+            "dispatcher: {CRASH_AFTER_EFFECT_ENV} is set under production posture — refusing \
+             to run (fault injection is development-only, Sun Eater P7)"
+        );
+        return ExitCode::from(1);
+    }
+    if cfg.production && std::env::var_os(RUN_STALL_BEFORE_CONFIRM_ENV).is_some() {
+        eprintln!(
+            "dispatcher: {RUN_STALL_BEFORE_CONFIRM_ENV} is set under production posture — refusing \
+             to run (fault injection is development-only, Sun Eater P7)"
+        );
+        return ExitCode::from(1);
+    }
     // Work-lease engagement for the seams (enforcement coverage):
     // `--leases` on the command line opts this run into the P10
     // lease discipline — but only under a policy the host config
@@ -3476,7 +3805,7 @@ fn run_mode(args: &Args) -> ExitCode {
     let mut run = assembled;
     let mut code = match seam.as_str() {
         "injection" => run_injection(args, &mut rep, &sink, &run_id, &principal_name, &mut run, effects_path, out_dir, &cfg.predicates, cfg.production, run_lease.as_ref()),
-        "merge" => run_merge(args, &mut rep, &sink, &run_id, &principal_name, &run, out_dir, &cfg.predicates, cfg.production, &cfg.governor, run_lease.as_ref()),
+        "merge" => run_merge(args, &mut rep, &sink, &run_id, &principal_name, &run, effects_path, out_dir, &cfg.predicates, cfg.production, &cfg.governor, run_lease.as_ref()),
         other => {
             eprintln!("dispatcher: constraint_log.seam {other:?} not recognized (want injection | merge)");
             let _ = sink.record_pipeline_outcome(
@@ -3636,7 +3965,7 @@ fn run_injection(
     let mut engine = settled_engine(&graph);
     let pre_values: Vec<i64> = engine.states().iter().map(|s| s.value).collect();
 
-    let prepared = match prepare_injection(
+    let mut prepared = match prepare_injection(
         run,
         dst,
         &sha256_hex(&canonical_msg_bytes(&msg)),
@@ -3650,6 +3979,39 @@ fn run_injection(
             return ExitCode::from(1);
         }
     };
+    // Publication cluster P0 #1: the operation identity replaces the
+    // content-only key prepare_injection derived. The identity binds
+    // principal + operation id + seam + intent (the packet's op
+    // digest); the prepared key becomes the identity's effect key,
+    // extending the fabric derivation rather than duplicating it.
+    // Two principals injecting identical content are now DIFFERENT
+    // operations; the same principal re-presenting the same
+    // operation (issued id, or identical content under the default)
+    // is the SAME operation whenever it arrives.
+    let identity = match operation_identity(
+        principal,
+        "injection",
+        &prepared.packet.op_digest.clone(),
+        &run.work.constraint_log,
+    ) {
+        Ok(i) => i,
+        Err(e) => {
+            eprintln!("dispatcher: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    prepared.key = identity.effect_key.clone();
+    // Fault-injection flags for the seam (publication cluster
+    // P0 #2/#3): env-gated here, refused under production posture in
+    // run_mode before admission.
+    prepared.stall_before_confirm_ms = std::env::var(RUN_STALL_BEFORE_CONFIRM_ENV)
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    prepared.crash_after_effect = std::env::var_os(CRASH_AFTER_EFFECT_ENV).is_some();
+    rep.set("operation_id", json!(identity.operation_id));
+    rep.set("operation_id_issued", json!(identity.issued));
+    rep.set("op_identity", json!(identity.identity_digest));
     rep.set("effect_key", json!(prepared.key.as_str()));
     // P1B: the minted packet is evaluated against the pinned set
     // (K004 class: it must carry `clause_set`) before its mint is
@@ -3687,6 +4049,41 @@ fn run_injection(
         }
         return ExitCode::from(2);
     }
+    // Publication cluster P0 #1: an ISSUED operation id is bound to
+    // the first operation identity it named for this principal. The
+    // same id presented for a different intent is rejected here —
+    // receipted, before any claim, intent or effect. (An unissued —
+    // content-addressed — operation has no caller binding to
+    // violate; its identity already contains its intent.)
+    if identity.issued {
+        match sink.operation_binding_conflict(
+            principal,
+            &identity.operation_id,
+            &identity.identity_digest,
+        ) {
+            Ok(Some(bound)) => {
+                let detail = format!(
+                    "operation id {:?} is already bound to a different operation \
+                     (identity {bound}…) for principal {principal} — the same key \
+                     with a different intent is rejected (publication cluster P0 #1)",
+                    identity.operation_id
+                );
+                eprintln!("dispatcher: {detail}");
+                rep.set("verdict", json!("DENIED"));
+                rep.set("engine_injected_total", json!(0));
+                if let Err(e) = sink.record_pipeline_outcome(run_id, principal, "Denied", &detail) {
+                    eprintln!("dispatcher: recording denial: {e}");
+                    return ExitCode::from(1);
+                }
+                return ExitCode::from(2);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("dispatcher: operation binding check failed: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
     // Enforcement coverage: under a host-stated lease policy the
     // seam's work — identified by its effect key, the same
     // identity the intent and the effect log use — is claimed
@@ -3695,17 +4092,24 @@ fn run_injection(
     // by an earlier holder: ALREADY_PERFORMED, engine untouched.
     let lease_work_id = prepared.key.as_str().to_string();
     let mut lease_hold: Option<(WorkLeases, String)> = None;
+    let mut lease_generation: Option<u32> = None;
     match run_lease_claim(
         lease_cfg,
         &lease_work_id,
         principal,
-        json!({ "seam": "injection", "run_id": run_id, "packet_hash": prepared.packet.packet_hash }),
+        json!({ "seam": "injection", "run_id": run_id, "packet_hash": prepared.packet.packet_hash, "op_identity": identity.identity_digest }),
     ) {
         Ok(RunLeaseClaim::NotEngaged) => {}
-        Ok(RunLeaseClaim::Held { store, lease_id }) => {
+        Ok(RunLeaseClaim::Held {
+            store,
+            lease_id,
+            generation,
+        }) => {
             rep.set("lease_id", json!(lease_id));
             rep.set("lease_claimant", json!(principal));
+            rep.set("lease_generation", json!(generation));
             lease_hold = Some((store, lease_id));
+            lease_generation = Some(generation);
         }
         Ok(RunLeaseClaim::AlreadyDone) => {
             rep.set("verdict", json!("ALREADY_PERFORMED"));
@@ -3776,11 +4180,16 @@ fn run_injection(
         Some(prepared.key.as_str()),
         None,
         "minted",
+        Some(&identity.identity_digest),
+        identity.issued.then_some(identity.operation_id.as_str()),
     ) {
         eprintln!("dispatcher: recording publication intent: {e}");
         return ExitCode::from(1);
     }
     crash_after_intent_hook(production);
+    // Publication cluster P0 #2: the seam fences its reservation and
+    // confirmation on the lease generation this run holds.
+    prepared.generation = lease_generation;
     let mut effects = match DurableEffectLog::open(effects_path) {
         Ok(f) => f,
         Err(e) => {
@@ -3938,12 +4347,89 @@ struct RunLeaseCfg {
     policy: WorkLeasePolicy,
 }
 
+/// A run's OPERATION IDENTITY (publication cluster P0 #1): the
+/// durable identity of the publication this run performs, derived
+/// from the principal, the caller-issued operation id, the seam and
+/// the seam's intent digest. Mint time is NOT an input — it remains
+/// evidence on the mint receipt, never identity — so the same
+/// operation re-presented at any later second is the same operation.
+///
+/// The caller-issued id comes from the request's
+/// `constraint_log.operation_id`. When none is issued, the operation
+/// defaults to content-addressed identity: the operation id IS the
+/// intent digest, so identical intent from the same principal is the
+/// same operation (an idempotent replay), and a deliberate repeat of
+/// an already-published operation REQUIRES a fresh issued id. The
+/// effect key extends the fabric's existing derivation — the
+/// identity digest takes the envelope-digest slot of
+/// [`IdempotencyLog::derive_key`] — so the lease store, the P3
+/// publication intent and the effect log all name the same work.
+struct OperationIdentity {
+    /// The operation id in force: the issued id, or the intent
+    /// digest when none was issued.
+    operation_id: String,
+    /// True when the caller issued the id (binding checks apply).
+    issued: bool,
+    /// sha256 over the identity preimage — the identity itself.
+    identity_digest: String,
+    /// The effect-log / lease-store key derived from the identity.
+    effect_key: fabric_dispatch::idem::IdempotencyKey,
+}
+
+fn operation_identity(
+    principal: &str,
+    seam: &str,
+    intent_digest: &str,
+    constraint_log: &Value,
+) -> Result<OperationIdentity, String> {
+    let (operation_id, issued) = match constraint_log.get("operation_id") {
+        None => (intent_digest.to_string(), false),
+        Some(v) => {
+            let s = v.as_str().ok_or_else(|| {
+                "constraint_log.operation_id must be a string".to_string()
+            })?;
+            if s.is_empty() || s.len() > 128 {
+                return Err(
+                    "constraint_log.operation_id must be 1..=128 characters".to_string(),
+                );
+            }
+            if !s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
+            {
+                return Err(
+                    "constraint_log.operation_id carries characters outside [A-Za-z0-9-_.:]"
+                        .to_string(),
+                );
+            }
+            (s.to_string(), true)
+        }
+    };
+    let identity_digest = sha256_hex(
+        format!("guardwire-op/1\n{principal}\n{operation_id}\n{seam}\n{intent_digest}").as_bytes(),
+    );
+    let effect_key = IdempotencyLog::derive_key(&identity_digest, EffectKind::ExternalPost, 1)
+        .map_err(|e| format!("deriving operation effect key: {e}"))?;
+    Ok(OperationIdentity {
+        operation_id,
+        issued,
+        identity_digest,
+        effect_key,
+    })
+}
+
 /// The outcome of engaging the lease discipline for one seam run.
 enum RunLeaseClaim {
     /// No lease engagement (legacy run, exactly as before).
     NotEngaged,
     /// This run holds the lease; publication = its completion.
-    Held { store: WorkLeases, lease_id: String },
+    /// `generation` is the claim's attempt number — the fencing
+    /// generation the committing destination checks (publication
+    /// cluster P0 #2).
+    Held {
+        store: WorkLeases,
+        lease_id: String,
+        generation: u32,
+    },
     /// The work item is already Done in the lease store: the
     /// effect was published by an earlier holder — the seam's
     /// verdict is ALREADY_PERFORMED without touching the engine.
@@ -3955,10 +4441,14 @@ enum RunLeaseClaim {
 }
 
 /// Register + claim the seam's work item under the run's
-/// principal. The work identity is the seam's own durable
-/// identity — the injection effect key, the merge packet hash —
-/// so the lease store, the P3 publication intent and the effect
-/// log all name the same work.
+/// principal. The work identity is the seam's OPERATION identity
+/// (publication cluster P0 #1) — the identity-derived effect key
+/// for both seams — so the lease store, the P3 publication intent
+/// and the effect log all name the same work. (Before the cluster,
+/// the merge seam claimed under its packet hash, which binds the
+/// mint second: the same operation a second later was a different
+/// work item. The packet hash remains on the claim payload and the
+/// intent as evidence.)
 fn run_lease_claim(
     lease_cfg: Option<&RunLeaseCfg>,
     work_id: &str,
@@ -3981,7 +4471,24 @@ fn run_lease_claim(
     }
     match store.claim(principal) {
         Ok(Some(claim)) if claim.item_id == work_id => {
+            // Claim credentialing (dogfood wave 2, W2-F1): a
+            // resumed claim is a live lease another process
+            // holds; this run did not make that claim and
+            // cannot present its credential. Refused — the
+            // callers receipt the Denied. A run whose
+            // predecessor died recovers through lease expiry
+            // and a fresh claim (the enforcement lane's stale-
+            // holder case), never through re-attachment.
+            if claim.resumed {
+                return Ok(RunLeaseClaim::Denied(format!(
+                    "lease {} on this work item is a live claim held by another \
+                     process — cross-process re-attachment to a live lease is \
+                     refused (claim credentialing, dogfood wave 2 W2-F1)",
+                    claim.lease_id
+                )));
+            }
             let lease_id = claim.lease_id.clone();
+            let generation = claim.attempt;
             // Fault injection (development only): stall as a
             // lease holder whose lease will expire mid-run.
             if let Some(ms) = std::env::var(RUN_STALL_ENV)
@@ -3993,7 +4500,11 @@ fn run_lease_claim(
                 );
                 std::thread::sleep(std::time::Duration::from_millis(ms));
             }
-            Ok(RunLeaseClaim::Held { store, lease_id })
+            Ok(RunLeaseClaim::Held {
+                store,
+                lease_id,
+                generation,
+            })
         }
         Ok(Some(other)) => Ok(RunLeaseClaim::Denied(format!(
             "lease store claim returned item {} — this store serves another work item; \
@@ -4024,6 +4535,7 @@ fn run_lease_retire(store: &WorkLeases, lease_id: &str, principal: &str, reason:
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn run_merge(
     args: &Args,
     rep: &mut Reporter,
@@ -4031,6 +4543,7 @@ fn run_merge(
     run_id: &str,
     principal: &str,
     run: &AssembledRun,
+    effects_path: &Path,
     out_dir: &Path,
     policy: &[CompiledConstraint],
     production: bool,
@@ -4055,6 +4568,35 @@ fn run_merge(
     rep.set("proposer", json!(proposer_name));
     rep.set("target", json!(target));
     rep.set("new_value", json!(new_value));
+
+    // Publication cluster P0 #1: the merge's OPERATION identity.
+    // The intent digest covers the merge's semantic content — who
+    // proposes setting which target to what value — and nothing
+    // else: not the packet (which binds the mint second and the
+    // admission hash), not the evidence set (supporting material
+    // that may rotate without changing what the operation IS).
+    // Before the cluster, merge publication identity WAS the packet
+    // hash, so the same operation re-presented one second later was
+    // a new operation and published again.
+    let merge_intent_digest = sha256_hex(
+        format!("guardwire-merge-intent/1\n{proposer_id}\n{target}\n{new_value}").as_bytes(),
+    );
+    let identity = match operation_identity(
+        principal,
+        "merge",
+        &merge_intent_digest,
+        &run.work.constraint_log,
+    ) {
+        Ok(i) => i,
+        Err(e) => {
+            eprintln!("dispatcher: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    rep.set("operation_id", json!(identity.operation_id));
+    rep.set("operation_id_issued", json!(identity.issued));
+    rep.set("op_identity", json!(identity.identity_digest));
+    rep.set("effect_key", json!(identity.effect_key.as_str()));
 
     // The host evidence store: populated from the host's evidence
     // directory (deposit index names file + issuer), never from the
@@ -4288,6 +4830,7 @@ fn run_merge(
     };
     rep.set("packet_source", json!(if presented { "presented (file)" } else { "minted" }));
     rep.set("packet_clause_set", json!(packet.clause_set));
+    rep.set("packet_hash", json!(packet.packet_hash));
 
     // P5: a PRESENTED packet's seal is verified HERE — at the seam
     // where the signed object is consumed, before policy evaluation
@@ -4367,6 +4910,72 @@ fn run_merge(
         }
     }
 
+    // Publication cluster P0 #1: the OPERATION fence runs before the
+    // packet fence. First the binding: an issued operation id already
+    // bound to a different intent for this principal is rejected —
+    // the same key with a different intent never reaches the seam.
+    if identity.issued {
+        match sink.operation_binding_conflict(
+            principal,
+            &identity.operation_id,
+            &identity.identity_digest,
+        ) {
+            Ok(Some(bound)) => {
+                let detail = format!(
+                    "operation id {:?} is already bound to a different operation \
+                     (identity {bound}…) for principal {principal} — the same key \
+                     with a different intent is rejected (publication cluster P0 #1)",
+                    identity.operation_id
+                );
+                eprintln!("dispatcher: {detail}");
+                rep.set("verdict", json!("DENIED"));
+                rep.set("governor_applied", json!(governor.is_applied(&proposal.proposal_id)));
+                rep.set("engine_injected_total", json!(0));
+                if let Err(e2) = sink.record_pipeline_outcome(run_id, principal, "Denied", &detail) {
+                    eprintln!("dispatcher: recording denial: {e2}");
+                    return ExitCode::from(1);
+                }
+                return ExitCode::from(2);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("dispatcher: operation binding check failed: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+    // Then the identity fence: what does this chain already know
+    // about THIS OPERATION's publication — under any packet, at any
+    // mint time? An operation already published is refused as
+    // ALREADY_PERFORMED before materialization, however it is
+    // re-presented. This is the timing-independent replay protection
+    // the packet fence alone could not give (the packet hash changes
+    // with the mint second; the identity does not).
+    match sink.publication_state_by_identity(&identity.identity_digest, run_id) {
+        Ok(PublicationState::Published { run_id: prior_run }) => {
+            let detail = format!(
+                "operation fence: operation {}… was already published by run {prior_run} \
+                 in this chain — refused before materialization (publication cluster P0 #1)",
+                &identity.identity_digest[..16]
+            );
+            eprintln!("dispatcher: {detail}");
+            rep.set("verdict", json!("ALREADY_PERFORMED"));
+            rep.set("governor_applied", json!(governor.is_applied(&proposal.proposal_id)));
+            rep.set("engine_injected_total", json!(0));
+            if let Err(e2) = sink.record_pipeline_outcome(run_id, principal, "AlreadyPerformed", &detail) {
+                eprintln!("dispatcher: recording fence refusal: {e2}");
+                return ExitCode::from(1);
+            }
+            return ExitCode::from(0);
+        }
+        Ok(state) => {
+            rep.set("prior_identity_state", json!(format!("{state:?}")));
+        }
+        Err(e) => {
+            eprintln!("dispatcher: operation fence check failed: {e}");
+            return ExitCode::from(1);
+        }
+    }
     // P3 publication fencing (merge seam). First the FENCE: what does
     // this chain already know about THIS packet's publication? A
     // packet already published here — intent consumed by "Done", or
@@ -4404,27 +5013,37 @@ fn run_merge(
             return ExitCode::from(1);
         }
     }
-    // Enforcement coverage: under a host-stated lease policy the
-    // packet's publication is ALSO claimed as leased work —
-    // identity = the packet hash, the same identity the P3 fence
-    // and intent use — before the intent is written. The two
-    // fences compose, neither replaces the other: the P3 fence is
-    // the chain's memory of publication; the lease is the live
+    // Enforcement coverage + publication cluster: under a
+    // host-stated lease policy the operation's publication is ALSO
+    // claimed as leased work — identity = the OPERATION identity's
+    // effect key (publication cluster P0 #1; before the cluster it
+    // was the packet hash, the same mint-second-bound identity the
+    // P3 fence used) — before the intent is written. The fences
+    // compose, none replaces another: the identity fence is the
+    // chain's memory of the operation; the packet fence is its
+    // memory of the presented artifact; the lease is the live
     // holder discipline (claim, expiry, fencing) across processes.
     // An item already Done in the lease store was published by an
-    // earlier holder: ALREADY_PERFORMED, like the fence's refusal.
+    // earlier holder: ALREADY_PERFORMED, like the fences' refusal.
     let mut lease_hold: Option<(WorkLeases, String)> = None;
+    let mut lease_generation: Option<u32> = None;
     match run_lease_claim(
         lease_cfg,
-        &packet.packet_hash,
+        identity.effect_key.as_str(),
         principal,
-        json!({ "seam": "merge", "run_id": run_id, "packet_hash": packet.packet_hash }),
+        json!({ "seam": "merge", "run_id": run_id, "packet_hash": packet.packet_hash, "op_identity": identity.identity_digest }),
     ) {
         Ok(RunLeaseClaim::NotEngaged) => {}
-        Ok(RunLeaseClaim::Held { store, lease_id }) => {
+        Ok(RunLeaseClaim::Held {
+            store,
+            lease_id,
+            generation,
+        }) => {
             rep.set("lease_id", json!(lease_id));
             rep.set("lease_claimant", json!(principal));
+            rep.set("lease_generation", json!(generation));
             lease_hold = Some((store, lease_id));
+            lease_generation = Some(generation);
         }
         Ok(RunLeaseClaim::AlreadyDone) => {
             let detail = "lease fence: this packet's work item is already Done in the \
@@ -4489,14 +5108,155 @@ fn run_merge(
         principal,
         "merge",
         &packet,
-        None,
+        lease_hold
+            .is_some()
+            .then_some(identity.effect_key.as_str()),
         intent_decision_digest.as_deref(),
         if presented { "presented" } else { "minted" },
+        Some(&identity.identity_digest),
+        identity.issued.then_some(identity.operation_id.as_str()),
     ) {
         eprintln!("dispatcher: recording publication intent: {e}");
         return ExitCode::from(1);
     }
     crash_after_intent_hook(production);
+
+    // Publication cluster P0 #2/#3: a LEASED merge engages the
+    // destination outbox — the durable effect log — as its
+    // committing destination. The reservation is staged in the
+    // destination's own durable store under the operation identity,
+    // fenced on this run's lease generation, BEFORE the effect
+    // (materialization + delivery); the confirmation lands after
+    // the delivery, and only then do the lease publication and the
+    // journal anchor follow. Before the cluster the merge seam had
+    // NO destination store at all: its only durable traces were the
+    // PL intent and the journal anchor, and the anchor was committed
+    // before the lease fence was consulted, so a stale holder's
+    // anchor reached the ledger before the fence refused its
+    // outcome. An unleased merge keeps the P3-only discipline
+    // (named residual in the cluster receipt).
+    let merge_task = match TaskId::new(format!("dispatch-{run_id}")) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("dispatcher: task id: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let mut merge_effects: Option<DurableEffectLog> = None;
+    if lease_hold.is_some() {
+        let gen = lease_generation.unwrap_or(0);
+        let mut effects = match DurableEffectLog::open(effects_path) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("dispatcher: opening effect log: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        match effects.reserve_fenced(
+            identity.effect_key.clone(),
+            EffectKind::ExternalPost,
+            merge_task.clone(),
+            1,
+            run.now.saturating_mul(1000),
+            gen,
+        ) {
+            Ok(IdempotentOutcome::FirstTime) => {
+                rep.set(
+                    "effect_state",
+                    json!(format!(
+                        "RESERVED at destination under lease generation {gen}"
+                    )),
+                );
+                merge_effects = Some(effects);
+            }
+            Ok(IdempotentOutcome::AlreadyPerformed(r)) => {
+                // The destination already holds this operation as
+                // PROVEN (an earlier generation completed it; this
+                // run's claim resumed after the completion landed).
+                // Publish through the lease and receipt
+                // ALREADY_PERFORMED — governor untouched from here,
+                // no materialization, no second delivery.
+                rep.set("effect_result_digest", json!(r.result_digest));
+                rep.set("effect_state", json!("PROVEN (destination)"));
+                rep.set("verdict", json!("ALREADY_PERFORMED"));
+                rep.set("governor_applied", json!(governor.is_applied(&proposal.proposal_id)));
+                rep.set("engine_injected_total", json!(0));
+                let detail = "destination effect log already holds this operation as \
+                              PROVEN — published by an earlier lease generation; no \
+                              second materialization or delivery (publication cluster)";
+                if let Some((store, lease_id)) = &lease_hold {
+                    let result = json!({
+                        "outcome": "AlreadyPerformed",
+                        "run_id": run_id,
+                        "packet_hash": packet.packet_hash,
+                        "op_identity": identity.identity_digest,
+                    });
+                    if let Err(e) = store.publish(lease_id, principal, result) {
+                        let detail2 = format!(
+                            "destination holds the effect as PROVEN but lease publication \
+                             REFUSED by the fence ({e}) — the run is UNVERIFIED; reconcile \
+                             owns the disagreement"
+                        );
+                        eprintln!("dispatcher: {detail2}");
+                        rep.set("verdict", json!("UNVERIFIED"));
+                        if let Err(e2) = sink.record_pipeline_outcome(run_id, principal, "Unverified", &detail2) {
+                            eprintln!("dispatcher: recording outcome: {e2}");
+                            return ExitCode::from(1);
+                        }
+                        return ExitCode::from(3);
+                    }
+                    rep.set("lease_published", json!(true));
+                }
+                if let Err(e2) = sink.record_pipeline_outcome(run_id, principal, "AlreadyPerformed", detail) {
+                    eprintln!("dispatcher: recording fence refusal: {e2}");
+                    return ExitCode::from(1);
+                }
+                return ExitCode::from(0);
+            }
+            Ok(IdempotentOutcome::ReservedUnknown { reserved_ms }) => {
+                // A reservation stands UNKNOWN at the destination
+                // under this generation (a crash between effect and
+                // ack, or a takeover that has not yet resolved it):
+                // never blind-retry into a possible second effect.
+                let detail = format!(
+                    "destination effect log holds this operation as RESERVED-UNKNOWN \
+                     since {reserved_ms}ms — the effect may already have happened; \
+                     reconcile with delivery evidence, never re-perform blindly \
+                     (publication cluster P0 #3)"
+                );
+                eprintln!("dispatcher: {detail}");
+                rep.set("verdict", json!("RESERVED_UNKNOWN"));
+                rep.set("engine_injected_total", json!(0));
+                if let Some((store, lease_id)) = &lease_hold {
+                    run_lease_retire(store, lease_id, principal, "ReservedUnknown");
+                }
+                if let Err(e2) = sink.record_pipeline_outcome(run_id, principal, "Unverified", &detail) {
+                    eprintln!("dispatcher: recording outcome: {e2}");
+                    return ExitCode::from(1);
+                }
+                return ExitCode::from(3);
+            }
+            Err(e) => {
+                // Stale generation (or a destination error): this
+                // run must not perform the effect at all.
+                let detail = format!(
+                    "destination refused the reservation: {e} — this run performs no \
+                     effect (publication cluster P0 #2)"
+                );
+                eprintln!("dispatcher: {detail}");
+                rep.set("verdict", json!("UNVERIFIED"));
+                rep.set("engine_injected_total", json!(0));
+                if let Some((store, lease_id)) = &lease_hold {
+                    run_lease_retire(store, lease_id, principal, "destination refused reservation");
+                }
+                if let Err(e2) = sink.record_pipeline_outcome(run_id, principal, "Unverified", &detail) {
+                    eprintln!("dispatcher: recording outcome: {e2}");
+                    return ExitCode::from(1);
+                }
+                return ExitCode::from(3);
+            }
+        }
+    }
 
     match materialize(run, &mut governor, &proposal, &proposer_name, &store, &journal_digests, &packet, 2) {
         Ok(m) => {
@@ -4518,6 +5278,14 @@ fn run_merge(
             // with nothing naming the gap. A crash now leaves the
             // intent orphaned — reconcilable, never a false Done.)
             let mut verdict = "COMPLETED";
+            // Publication cluster P0 #2: when this run is leased, the
+            // destination confirmation (fenced on the lease
+            // generation) is attempted after the effect and BEFORE
+            // the journal anchor and the lease publication — so a
+            // stale holder is refused by the destination itself, and
+            // its delivery is never anchored as published.
+            let mut confirm_failure: Option<String> = None;
+            let has_message = m.message.is_some();
             if let Some(msg) = m.message {
                 let mut engine = settled_engine(&graph);
                 let delivered = engine.inject(target, msg);
@@ -4532,21 +5300,97 @@ fn run_merge(
                 if !delivered || mismatches > 0 {
                     verdict = "UNVERIFIED";
                 }
-                if let Err(e) = commit_journal(sink, run_id, principal, &engine, out_dir, rep, policy) {
-                    eprintln!("dispatcher: {e}");
-                    if let Some((store, lease_id)) = &lease_hold {
-                        run_lease_retire(store, lease_id, principal, "journal commitment failed after delivery");
+                if verdict == "COMPLETED" {
+                    if let (Some(effects), Some(gen)) = (&mut merge_effects, lease_generation) {
+                        // The reviewer's decisive-test window: the
+                        // delivery is done, the ack has not landed.
+                        stall_before_commit_hook(production);
+                        crash_after_effect_hook(production);
+                        let head = engine
+                            .journal()
+                            .last()
+                            .map(|r| hex::encode(r.digest))
+                            .unwrap_or_default();
+                        match EffectReceipt::new(
+                            identity.effect_key.clone(),
+                            EffectKind::ExternalPost,
+                            merge_task.clone(),
+                            1,
+                            run.now.saturating_mul(1000),
+                            head,
+                        ) {
+                            Ok(receipt) => match effects.confirm_fenced(receipt, None, gen) {
+                                Ok(()) => rep.set(
+                                    "effect_state",
+                                    json!(format!(
+                                        "PROVEN at destination under lease generation {gen}"
+                                    )),
+                                ),
+                                Err(e) => {
+                                    confirm_failure = Some(format!(
+                                        "destination REFUSED the merge confirmation: {e}"
+                                    ))
+                                }
+                            },
+                            Err(e) => {
+                                confirm_failure =
+                                    Some(format!("building the destination receipt: {e}"))
+                            }
+                        }
                     }
-                    return ExitCode::from(1);
                 }
-                if sink.audit_journal(run_id, engine.journal()).is_ok() {
-                    rep.set("anchor_audit", json!("PASS"));
+                if confirm_failure.is_none() {
+                    if let Err(e) = commit_journal(sink, run_id, principal, &engine, out_dir, rep, policy) {
+                        eprintln!("dispatcher: {e}");
+                        if let Some((store, lease_id)) = &lease_hold {
+                            run_lease_retire(store, lease_id, principal, "journal commitment failed after delivery");
+                        }
+                        return ExitCode::from(1);
+                    }
+                    if sink.audit_journal(run_id, engine.journal()).is_ok() {
+                        rep.set("anchor_audit", json!("PASS"));
+                    }
+                    // P3 verification fault point: die in the window
+                    // between the anchor commitment and the outcome —
+                    // the delivery is published and evidenced, the
+                    // intent not yet consumed.
+                    crash_after_anchor_hook(production);
                 }
-                // P3 verification fault point: die in the window
-                // between the anchor commitment and the outcome —
-                // the delivery is published and evidenced, the
-                // intent not yet consumed.
-                crash_after_anchor_hook(production);
+            }
+            if !has_message && verdict == "COMPLETED" {
+                // No application message: the materialization itself
+                // is the effect, and its destination record is the
+                // confirmation under the decision digest.
+                if let (Some(effects), Some(gen)) = (&mut merge_effects, lease_generation) {
+                    stall_before_commit_hook(production);
+                    crash_after_effect_hook(production);
+                    match EffectReceipt::new(
+                        identity.effect_key.clone(),
+                        EffectKind::ExternalPost,
+                        merge_task.clone(),
+                        1,
+                        run.now.saturating_mul(1000),
+                        m.decision_digest.clone(),
+                    ) {
+                        Ok(receipt) => match effects.confirm_fenced(receipt, None, gen) {
+                            Ok(()) => rep.set(
+                                "effect_state",
+                                json!(format!(
+                                    "PROVEN at destination under lease generation {gen}"
+                                )),
+                            ),
+                            Err(e) => {
+                                confirm_failure = Some(format!(
+                                    "destination REFUSED the merge confirmation: {e}"
+                                ))
+                            }
+                        },
+                        Err(e) => {
+                            confirm_failure =
+                                Some(format!("building the destination receipt: {e}"))
+                        }
+                    }
+                }
             }
             // Lease finish (enforcement coverage): a COMPLETED
             // merge publishes through the lease fence BEFORE its
@@ -4557,12 +5401,30 @@ fn run_merge(
             // it. A non-completed verdict retires the lease.
             let mut outcome_word = if verdict == "COMPLETED" { "Done" } else { "Unverified" };
             let mut detail = detail;
-            if let Some((store, lease_id)) = &lease_hold {
+            if let Some(failure) = &confirm_failure {
+                // Publication cluster P0 #2: the destination itself
+                // refused this run's confirmation — the run is
+                // UNVERIFIED however clean its own delivery looked,
+                // the journal was deliberately NOT anchored (the
+                // chain must not call this publication published),
+                // and the lease retires for the current generation.
+                verdict = "UNVERIFIED";
+                outcome_word = "Unverified";
+                detail = format!(
+                    "{detail}; {failure} — the destination did not accept this run's \
+                     publication; reconcile owns the disagreement"
+                );
+                rep.set("verdict", json!(verdict));
+                if let Some((store, lease_id)) = &lease_hold {
+                    run_lease_retire(store, lease_id, principal, "destination refused confirmation");
+                }
+            } else if let Some((store, lease_id)) = &lease_hold {
                 if verdict == "COMPLETED" {
                     let result = json!({
                         "outcome": "Done",
                         "run_id": run_id,
                         "packet_hash": packet.packet_hash,
+                        "op_identity": identity.identity_digest,
                     });
                     match store.publish(lease_id, principal, result) {
                         Ok(_) => rep.set("lease_published", json!(true)),
