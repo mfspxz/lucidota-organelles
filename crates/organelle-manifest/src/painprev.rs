@@ -497,6 +497,151 @@ pub fn check_import_surface(
 }
 
 // ---------------------------------------------------------------------------
+// AM-09 adapter — installed-set extraction for file-tree payloads
+// (litebox guest admission; see sun-eater/integration/AM09-ADAPTER-RECEIPT.md)
+//
+// `check_import_surface` above is the pure guard: payload source +
+// declared allowlist + installed set. A consumer whose payload arrives
+// as files (an ELF-carried interpreter script delivered as a file tree)
+// has no source string and no installed set until someone extracts
+// them from the delivered trees. That extraction lives here, next to
+// the guard, so the consumer and the guard can never drift into two
+// definitions of "installed": the host supplies the trees it is about
+// to deliver and the payload script's path; the guard derives the rest.
+// ---------------------------------------------------------------------------
+
+use std::path::Path;
+
+/// Is `name` a plausible top-level Python module name (identifier-ish:
+/// non-empty, not starting with a digit, word characters only)?
+/// Deliberately conservative — a name this rejects is simply not
+/// counted as installed, which fails the payload closed at preflight
+/// rather than waving it through.
+fn is_module_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.chars().next().unwrap().is_ascii_digit()
+        && name.chars().all(|c| c.is_alphanumeric() || c == '_')
+}
+
+/// Collect the directories under `dir` (inclusive) named
+/// `site-packages` or `dist-packages` — the interpreter-convention
+/// module roots inside a delivered tree. Symlinks are never followed
+/// (mirrors the litebox tar builder's walk: symlinks are skipped, so
+/// what the guest sees is what this walk sees).
+fn collect_package_roots(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+    let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if name == "site-packages" || name == "dist-packages" {
+        out.push(dir.to_path_buf());
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_dir() {
+            collect_package_roots(&entry.path(), out);
+        }
+    }
+}
+
+/// AM-09 adapter — derive the installed top-level module set from the
+/// file trees a host is about to deliver to a payload.
+///
+/// A directory counts as a *module root* when it is:
+/// (a) an allowlisted directory entry itself (the governor delivers
+///     that tree as a unit; its top level is a root),
+/// (b) the directory containing the payload script (an interpreter
+///     puts the script's own directory on the module search path), or
+/// (c) a `site-packages` / `dist-packages` directory anywhere inside
+///     a delivered tree (interpreter convention).
+///
+/// A root's immediate children contribute: `<m>.py` → module `m`;
+/// `<m>/__init__.py` → package `m`. Anything deeper is NOT counted:
+/// namespace packages (a directory without `__init__.py`), modules
+/// importable only via nested non-root directories, and interpreter
+/// stdlib that is not part of the delivered trees are outside this
+/// model — the spec names that boundary rather than papering over it.
+///
+/// Fail-closed: an allowlisted entry that cannot be read is an AM-09
+/// violation naming the path (the surface cannot be reconciled), not
+/// a silently empty installed set.
+pub fn installed_modules_from_trees(
+    trees: &[&Path],
+    script_path: &Path,
+) -> Result<BTreeSet<String>, GuardViolation> {
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    for tree in trees {
+        let meta = std::fs::metadata(tree).map_err(|e| {
+            GuardViolation::new(
+                "AM-09",
+                KIND_FATAL,
+                tree.display().to_string(),
+                format!(
+                    "delivered module tree '{}' cannot be read ({e}); import surface cannot be reconciled",
+                    tree.display()
+                ),
+            )
+        })?;
+        if meta.is_dir() {
+            roots.push(tree.to_path_buf());
+            collect_package_roots(tree, &mut roots);
+        }
+        // A lone delivered file contributes no root of its own; its
+        // directory becomes a root only via rule (b) or (a).
+    }
+    if let Some(parent) = script_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            roots.push(parent.to_path_buf());
+        }
+    }
+    roots.sort();
+    roots.dedup();
+
+    let mut installed = BTreeSet::new();
+    for root in &roots {
+        let Ok(rd) = std::fs::read_dir(root) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let Ok(ft) = entry.file_type() else { continue };
+            let path = entry.path();
+            if ft.is_file() {
+                if path.extension().and_then(|x| x.to_str()) == Some("py") {
+                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                        if stem != "__init__" && is_module_name(stem) {
+                            installed.insert(stem.to_string());
+                        }
+                    }
+                }
+            } else if ft.is_dir() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if is_module_name(&name) && path.join("__init__.py").is_file() {
+                    installed.insert(name);
+                }
+            }
+        }
+    }
+    Ok(installed)
+}
+
+/// AM-09 adapter — the full payload preflight for file-tree payloads:
+/// derive the installed set from the delivered trees, then run the
+/// canonical [`check_import_surface`] against the declared allowlist.
+/// This is the single entry point a payload-admission consumer calls;
+/// it refuses (naming the module) before execution, so a refused
+/// payload can never surface as an in-run ImportError.
+pub fn check_payload_import_surface(
+    source: &str,
+    allowlist: &BTreeSet<String>,
+    trees: &[&Path],
+    script_path: &Path,
+) -> Result<(), Vec<GuardViolation>> {
+    let installed = installed_modules_from_trees(trees, script_path)
+        .map_err(|v| vec![v])?;
+    check_import_surface(source, allowlist, &installed)
+}
+
+// ---------------------------------------------------------------------------
 // AM-10 — typed state/memory contract usage check
 // ---------------------------------------------------------------------------
 
@@ -727,6 +872,124 @@ mod tests {
         assert!(errs[0].message.contains("allowlist"));
         let errs = check_import_surface("from ghostlib import run\n", &allow, &installed).unwrap_err();
         assert!(errs[0].message.contains("absent"));
+    }
+
+    // -- AM-09 adapter: installed-set extraction from delivered trees --
+    // Fixture tree:
+    //   <base>/app/payload.py        (the payload script; app = root (b))
+    //   <base>/app/helper.py         -> module "helper"
+    //   <base>/app/pkg/__init__.py   -> package "pkg"
+    //   <base>/app/pkg/inner.py      (NOT top-level: never counted)
+    //   <base>/app/data/notes.py     (data/ has no __init__.py and is not
+    //                                 a root: "notes"/"data" never counted)
+    //   <base>/lib/site-packages/requests/__init__.py -> "requests" (root (c))
+    //   <base>/lib/site-packages/yaml.py              -> "yaml"
+    fn am09_fixture_tree(tag: &str) -> std::path::PathBuf {
+        use std::fs;
+        // Unique per test: the suite runs tests in parallel threads of
+        // one process, so a shared fixture dir would race on cleanup.
+        let base = std::env::temp_dir().join(format!(
+            "am09-adapter-tree-{}-{}",
+            std::process::id(),
+            tag
+        ));
+        let _ = fs::remove_dir_all(&base);
+        for d in [
+            "app/pkg",
+            "app/data",
+            "lib/site-packages/requests",
+        ] {
+            fs::create_dir_all(base.join(d)).unwrap();
+        }
+        for (p, body) in [
+            ("app/payload.py", "import helper\n"),
+            ("app/helper.py", ""),
+            ("app/pkg/__init__.py", ""),
+            ("app/pkg/inner.py", ""),
+            ("app/data/notes.py", ""),
+            ("lib/site-packages/requests/__init__.py", ""),
+            ("lib/site-packages/yaml.py", ""),
+        ] {
+            fs::write(base.join(p), body).unwrap();
+        }
+        base
+    }
+
+    #[test]
+    fn am09_installed_modules_from_trees() {
+        let base = am09_fixture_tree("installed");
+        let app = base.join("app");
+        let lib = base.join("lib");
+        let script = app.join("payload.py");
+        let installed =
+            installed_modules_from_trees(&[app.as_path(), lib.as_path()], &script).unwrap();
+        let expected: BTreeSet<String> = ["helper", "payload", "pkg", "requests", "yaml"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(installed, expected);
+        // Script-directory rule (b): helper is found via the script's own
+        // directory even when the app tree is not itself an allowlist entry.
+        let installed_lib_only =
+            installed_modules_from_trees(&[lib.as_path()], &script).unwrap();
+        assert!(installed_lib_only.contains("helper"));
+        assert!(installed_lib_only.contains("requests"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn am09_payload_preflight_over_trees() {
+        let base = am09_fixture_tree("preflight");
+        let app = base.join("app");
+        let lib = base.join("lib");
+        let script = app.join("payload.py");
+        let trees: Vec<&std::path::Path> = vec![app.as_path(), lib.as_path()];
+        let allow: BTreeSet<String> = ["helper", "requests", "ghostlib"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        // Allowlisted + installed: passes.
+        assert!(check_payload_import_surface(
+            "import helper\nimport requests\n",
+            &allow,
+            &trees,
+            &script
+        )
+        .is_ok());
+        // Undeclared import: refused naming the module + the allowlist.
+        let errs = check_payload_import_surface("import os\n", &allow, &trees, &script)
+            .unwrap_err();
+        assert_eq!(errs[0].class_id, "AM-09");
+        assert_eq!(errs[0].field, "os");
+        assert!(errs[0].message.contains("allowlist"));
+        // Allowlisted but absent from the delivered trees: refused
+        // naming the absence — the in-run ImportError, pre-empted.
+        let errs = check_payload_import_surface(
+            "from ghostlib import run\n",
+            &allow,
+            &trees,
+            &script,
+        )
+        .unwrap_err();
+        assert_eq!(errs[0].field, "ghostlib");
+        assert!(errs[0].message.contains("absent"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn am09_payload_preflight_unreadable_tree_fails_closed() {
+        let missing = std::env::temp_dir().join("am09-adapter-no-such-tree");
+        let script = missing.join("payload.py");
+        let allow: BTreeSet<String> = ["json"].iter().map(|s| s.to_string()).collect();
+        let errs = check_payload_import_surface(
+            "import json\n",
+            &allow,
+            &[missing.as_path()],
+            &script,
+        )
+        .unwrap_err();
+        assert_eq!(errs[0].class_id, "AM-09");
+        assert!(errs[0].message.contains("cannot be read"));
     }
 
     // -- AM-10: read-before-write on a fresh store --------------------
