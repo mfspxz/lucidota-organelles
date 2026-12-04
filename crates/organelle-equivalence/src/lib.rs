@@ -273,10 +273,12 @@ fn run_equivalence_observed(
 }
 
 // ---------------------------------------------------------------------------
-// Host factory: all 18 reference organelles, shared file dirs.
+// Host factory: all 35 reference organelles, shared file dirs.
 // ---------------------------------------------------------------------------
 
-/// Build a host with all 18 reference organelles. `outbox_dir` / `cas_dir`
+/// Build a host with all 35 reference organelles (the original 12,
+/// Lane 9's re-derived credential + integrity-gate 6, and Lane 6's
+/// remaining 17). `outbox_dir` / `cas_dir`
 /// are shared across transports so file-backed outputs stay comparable.
 ///
 /// P1 lane 3: the harness declares the side-effect policy every deployment
@@ -325,6 +327,25 @@ pub fn build_host(outbox_dir: &str, cas_dir: &str) -> Arc<Host> {
     h.register(ref_evidence_gate::organelle()).unwrap();
     h.register(ref_epistemic_gate::organelle()).unwrap();
     h.register(ref_contracts_vm::organelle()).unwrap();
+    // Lane 6 — the remaining 17 previously unwired organelles,
+    // merged from lane6.diff (2026-12-04).
+    h.register(ref_breaker_quota::organelle()).unwrap();
+    h.register(ref_cf_storage::organelle()).unwrap();
+    h.register(ref_code_graph_parse::organelle()).unwrap();
+    h.register(ref_device_discovery::organelle()).unwrap();
+    h.register(ref_edge_worker_shell::organelle()).unwrap();
+    h.register(ref_entropy_source::organelle()).unwrap();
+    h.register(ref_graph_store::organelle()).unwrap();
+    h.register(ref_gtfs_rt_decode::organelle()).unwrap();
+    h.register(ref_https_transport::organelle()).unwrap();
+    h.register(ref_lease_queue::organelle()).unwrap();
+    h.register(ref_mem0_client::organelle()).unwrap();
+    h.register(ref_ontology_terms::organelle()).unwrap();
+    h.register(ref_payout_split::organelle()).unwrap();
+    h.register(ref_policy_gate::organelle()).unwrap();
+    h.register(ref_replay_registry::organelle()).unwrap();
+    h.register(ref_template_engine::organelle()).unwrap();
+    h.register(ref_verified_context::organelle()).unwrap();
     h
 }
 

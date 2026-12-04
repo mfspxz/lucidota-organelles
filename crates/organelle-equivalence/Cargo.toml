@@ -34,6 +34,27 @@ ref-model-call-live = { path = "../ref-model-call-live" }
 ref-evidence-gate = { path = "../ref-evidence-gate" }
 ref-epistemic-gate = { path = "../ref-epistemic-gate" }
 ref-contracts-vm = { path = "../ref-contracts-vm" }
+ref-breaker-quota = { path = "../ref-breaker-quota" }
+ref-cf-storage = { path = "../ref-cf-storage" }
+ref-code-graph-parse = { path = "../ref-code-graph-parse" }
+ref-device-discovery = { path = "../ref-device-discovery" }
+ref-edge-worker-shell = { path = "../ref-edge-worker-shell" }
+ref-entropy-source = { path = "../ref-entropy-source" }
+ref-graph-store = { path = "../ref-graph-store" }
+ref-gtfs-rt-decode = { path = "../ref-gtfs-rt-decode" }
+ref-https-transport = { path = "../ref-https-transport" }
+ref-lease-queue = { path = "../ref-lease-queue" }
+ref-mem0-client = { path = "../ref-mem0-client" }
+ref-ontology-terms = { path = "../ref-ontology-terms" }
+ref-payout-split = { path = "../ref-payout-split" }
+ref-policy-gate = { path = "../ref-policy-gate" }
+ref-replay-registry = { path = "../ref-replay-registry" }
+ref-template-engine = { path = "../ref-template-engine" }
+ref-verified-context = { path = "../ref-verified-context" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 hex = { workspace = true }
+
+[dev-dependencies]
+ref-keystore = { path = "../ref-keystore", default-features = false }
+ref-evidence-gate = { path = "../ref-evidence-gate", default-features = false }
