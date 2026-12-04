@@ -273,10 +273,10 @@ fn run_equivalence_observed(
 }
 
 // ---------------------------------------------------------------------------
-// Host factory: all 12 reference organelles, shared file dirs.
+// Host factory: all 18 reference organelles, shared file dirs.
 // ---------------------------------------------------------------------------
 
-/// Build a host with all 12 reference organelles. `outbox_dir` / `cas_dir`
+/// Build a host with all 18 reference organelles. `outbox_dir` / `cas_dir`
 /// are shared across transports so file-backed outputs stay comparable.
 ///
 /// P1 lane 3: the harness declares the side-effect policy every deployment
@@ -314,6 +314,17 @@ pub fn build_host(outbox_dir: &str, cas_dir: &str) -> Arc<Host> {
     h.register(ref_model_call::organelle()).unwrap();
     h.register(ref_file_cas::organelle_with_dir(cas_dir.to_string()))
         .unwrap();
+    // Lane 9 clean re-derivation (2026-12-04): the credential cluster
+    // and the integrity-gate cluster, registered as their fail-closed
+    // shells. Provisioned variants (broker with a real backend,
+    // model-call with configured lanes) are deployment compositions
+    // exercised by the lane9 fixtures, not host defaults.
+    h.register(ref_keystore::organelle()).unwrap();
+    h.register(ref_credential_broker::organelle()).unwrap();
+    h.register(ref_model_call_live::organelle()).unwrap();
+    h.register(ref_evidence_gate::organelle()).unwrap();
+    h.register(ref_epistemic_gate::organelle()).unwrap();
+    h.register(ref_contracts_vm::organelle()).unwrap();
     h
 }
 

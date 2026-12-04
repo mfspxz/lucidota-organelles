@@ -28,6 +28,12 @@ ref-notify = { path = "../ref-notify" }
 ref-scrape-extract = { path = "../ref-scrape-extract" }
 ref-model-call = { path = "../ref-model-call" }
 ref-file-cas = { path = "../ref-file-cas" }
+ref-credential-broker = { path = "../ref-credential-broker" }
+ref-keystore = { path = "../ref-keystore" }
+ref-model-call-live = { path = "../ref-model-call-live" }
+ref-evidence-gate = { path = "../ref-evidence-gate" }
+ref-epistemic-gate = { path = "../ref-epistemic-gate" }
+ref-contracts-vm = { path = "../ref-contracts-vm" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 hex = { workspace = true }
