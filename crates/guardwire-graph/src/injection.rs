@@ -312,6 +312,21 @@ where
     A: ActorClass,
     B: Backend,
 {
+    // KE003-WIRE Lane D patch (2026-12-04): destination range check FIRST,
+    // before idempotency, reservation, or any engine touch. graphapp's
+    // Engine::inject -> deliver() indexes headers/mailboxes by dst with
+    // no bounds check, so an admissible-but-nonexistent actor (dst=5 on a
+    // 5-actor engine, Lane 2 failure note 2) panicked the dispatcher
+    // (exit 101) instead of producing a governed denial. A Denied outcome
+    // here maps to the dispatcher's DENIED verdict (exit 2) with its
+    // report + pipeline-outcome receipt, and strands no effect key.
+    if prepared.dst >= engine.num_actors() {
+        return Ok(InjectionOutcome::Denied(format!(
+            "destination actor {} out of range (engine has {} actors)",
+            prepared.dst,
+            engine.num_actors()
+        )));
+    }
     // Idempotency first: a performed effect is never re-performed, and
     // an uncertain one is never blindly re-performed.
     match effects.check(&prepared.key) {
@@ -1049,6 +1064,53 @@ mod tests {
                 Outcome::Unverified(d) => format!("Unverified({d:?})"),
                 Outcome::Denied(e) => format!("Denied({e})"),
             }),
+        }
+    }
+
+    // -- (e) KE003-WIRE Wave 1B PROPERTY: nonexistent actor is DENIED,
+    // never a panic -- Regression test for Lane 2 failure note 2:
+    // injection dst=5 into a 5-actor graphapp engine panicked the
+    // dispatcher (index out of bounds, exit 101). Property form (from
+    // Lane D's prepared test): EVERY out-of-range destination — the
+    // full sweep just past the end, far values, and the u32 extremes —
+    // must return a receipted Denied and touch nothing. The test engine
+    // here has 2 actors (indices 0-1), so every dst >= 2 is invalid.
+    #[test]
+    fn property_out_of_range_actor_is_denied_and_touches_nothing() {
+        let mut dsts: Vec<u32> = (2..=64).collect();
+        dsts.extend([1_000, 65_535, u32::MAX - 1, u32::MAX]);
+        for dst in dsts {
+            let h = host();
+            let mut run = assembled(&h);
+            let mut eng = engine();
+            let path = temp_log("oor");
+            let mut fx = DurableEffectLog::open(&path).unwrap();
+            let task = TaskId::new("task-inject-oor").unwrap();
+            let out = execute_injection(
+                &mut run,
+                &mut eng,
+                &mut fx,
+                &task,
+                dst,
+                Ping(7),
+                &7u32.to_le_bytes(),
+                Provenance::Operator,
+                "test",
+                300,
+                1,
+                3,
+                3,
+            )
+            .unwrap();
+            match out {
+                InjectionOutcome::Denied(why) => {
+                    assert!(why.contains("out of range"), "denial: {why}");
+                }
+                other => panic!("expected Denied for dst={dst}, got {other:?}"),
+            }
+            // Engine untouched: no injection counted, journal is genesis only.
+            assert_eq!(eng.injected_total(), 0);
+            assert_eq!(eng.journal().len(), 1);
         }
     }
 }
