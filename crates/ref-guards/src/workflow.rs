@@ -9,12 +9,31 @@ pub enum JobStatus { Queued, Leased, Running, Succeeded, Failed, RetryScheduled,
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Job {
-    pub queue: String, pub kind: String, pub idempotency_key: String,
-    pub status: JobStatus, pub attempts: u32, pub max_attempts: u32,
-    pub lease_holder: Option<String>, pub lease_expires: Option<u64>,
+    // W01 (v4 pattern, as Claim): fields are private — arbitrary Job state
+    // cannot be constructed from outside; enqueue() is the only constructor
+    // and transition()/lease()/cancel() the only mutators.
+    queue: String, kind: String, idempotency_key: String,
+    /// The payload digest bound at enqueue (W09): the content the job
+    /// will perform, hashed by the caller. Empty when the enqueue was
+    /// unbound (plain `enqueue`); a bound enqueue refuses to reuse the
+    /// job for a different payload — see `enqueue_idempotent_bound`.
+    payload_digest: String,
+    status: JobStatus, attempts: u32, max_attempts: u32,
+    lease_holder: Option<String>, lease_expires: Option<u64>,
+}
+impl Job {
+    pub fn queue(&self) -> &str { &self.queue }
+    pub fn kind(&self) -> &str { &self.kind }
+    pub fn idempotency_key(&self) -> &str { &self.idempotency_key }
+    pub fn payload_digest(&self) -> &str { &self.payload_digest }
+    pub fn status(&self) -> JobStatus { self.status }
+    pub fn attempts(&self) -> u32 { self.attempts }
+    pub fn max_attempts(&self) -> u32 { self.max_attempts }
+    pub fn lease_holder(&self) -> Option<&str> { self.lease_holder.as_deref() }
+    pub fn lease_expires(&self) -> Option<u64> { self.lease_expires }
 }
 #[derive(Debug, PartialEq)]
-pub enum WorkflowError { UnknownKind, BadTransition, LeaseHeld, NotFound, ZeroAttempts }
+pub enum WorkflowError { UnknownKind, BadTransition, LeaseHeld, NotFound, ZeroAttempts, IdempotencyConflict }
 
 pub struct Contracts { pairs: Vec<(String, String)> }
 impl Contracts {
@@ -29,6 +48,7 @@ impl Job {
         if max_attempts == 0 { return Err(WorkflowError::ZeroAttempts); }
         if !contracts.admits(queue, kind) { return Err(WorkflowError::UnknownKind); }
         Ok(Self { queue: queue.into(), kind: kind.into(), idempotency_key: idempotency_key.into(),
+            payload_digest: String::new(),
             status: JobStatus::Queued, attempts: 0, max_attempts, lease_holder: None, lease_expires: None })
     }
     /// Idempotent enqueue: same key + same queue returns the existing job, never a duplicate.
@@ -39,6 +59,28 @@ impl Job {
             return Ok(i);
         }
         book.push(Self::enqueue(contracts, queue, kind, key, max_attempts)?);
+        Ok(book.len() - 1)
+    }
+    /// Content-bound idempotent enqueue (W09): the job is bound at
+    /// enqueue to the digest of the payload it will perform — the
+    /// kernel-side form of Dispatch Fabric's content-bound keys
+    /// (`derive_key` over the full envelope). Same key + same payload
+    /// returns the existing job; same key + a DIFFERENT payload is an
+    /// `IdempotencyConflict` error — never the silent return of the
+    /// existing job for work it does not name. An empty digest is a
+    /// construction error at this door (use `enqueue_idempotent` for
+    /// deliberately unbound jobs).
+    pub fn enqueue_idempotent_bound(book: &mut Vec<Job>, contracts: &Contracts, queue: &str, kind: &str, key: &str, payload_digest: &str, max_attempts: u32) -> Result<usize, WorkflowError> {
+        if payload_digest.is_empty() { return Err(WorkflowError::IdempotencyConflict); }
+        if !contracts.admits(queue, kind) { return Err(WorkflowError::UnknownKind); }
+        if let Some(i) = book.iter().position(|j| j.idempotency_key == key && j.queue == queue) {
+            if book[i].kind != kind { return Err(WorkflowError::UnknownKind); }
+            if book[i].payload_digest != payload_digest { return Err(WorkflowError::IdempotencyConflict); }
+            return Ok(i);
+        }
+        let mut job = Self::enqueue(contracts, queue, kind, key, max_attempts)?;
+        job.payload_digest = payload_digest.into();
+        book.push(job);
         Ok(book.len() - 1)
     }
     pub fn lease(&mut self, holder: &str, ttl: u64, now: u64) -> Result<(), WorkflowError> {

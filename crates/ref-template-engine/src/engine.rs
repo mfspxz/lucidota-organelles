@@ -378,7 +378,12 @@ fn lex_expr(src: &str) -> Result<Vec<ETok>, String> {
                     i += 1;
                 }
             }
-            other => return Err(format!("unexpected character '{}' in expression", other as char)),
+            other => {
+                return Err(format!(
+                    "unexpected character '{}' in expression",
+                    other as char
+                ))
+            }
         }
     }
     Ok(out)
@@ -391,7 +396,10 @@ pub struct ExprParser {
 
 impl ExprParser {
     pub fn new(src: &str) -> Result<Self, String> {
-        Ok(ExprParser { toks: lex_expr(src)?, pos: 0 })
+        Ok(ExprParser {
+            toks: lex_expr(src)?,
+            pos: 0,
+        })
     }
     fn peek(&self) -> Option<&ETok> {
         self.toks.get(self.pos)
@@ -777,7 +785,8 @@ fn parse_block(
                                     let cs = s.trim_start()[4..].to_string();
                                     let mut p = ExprParser::new(&cs)?;
                                     let c = p.parse_expr()?;
-                                    let (b, st) = parse_block(toks, pos, &["elif", "else", "endif"])?;
+                                    let (b, st) =
+                                        parse_block(toks, pos, &["elif", "else", "endif"])?;
                                     branches.push((c, b));
                                     stop = st;
                                 }
@@ -796,7 +805,10 @@ fn parse_block(
                             return Err("if without endif".into());
                         }
                         *pos += 1;
-                        nodes.push(Node::If { branches, else_body });
+                        nodes.push(Node::If {
+                            branches,
+                            else_body,
+                        });
                     }
                     "for" => {
                         // for <targets> in <expr>
@@ -817,7 +829,11 @@ fn parse_block(
                             return Err("for without endfor".into());
                         }
                         *pos += 1;
-                        nodes.push(Node::For { targets, iter, body });
+                        nodes.push(Node::For {
+                            targets,
+                            iter,
+                            body,
+                        });
                     }
                     "set" => {
                         // set name = expr | set ns.attr = expr
@@ -860,9 +876,7 @@ fn parse_block(
                     "from" => {
                         // from "path" import a, b, c
                         let rest = src.trim_start()[4..].trim().to_string();
-                        let import_idx = rest
-                            .find(" import ")
-                            .ok_or("from without import")?;
+                        let import_idx = rest.find(" import ").ok_or("from without import")?;
                         let path = rest[..import_idx]
                             .trim()
                             .trim_matches(|c| c == '"' || c == '\'')

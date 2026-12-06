@@ -166,9 +166,8 @@ impl Store for SqliteStore {
                 Ok(NodeDecl {
                     id: row.get(0)?,
                     class: row.get(1)?,
-                    traits: serde_json::from_str(&traits_s).map_err(|e| {
-                        rusqlite::Error::ToSqlConversionFailure(Box::new(e))
-                    })?,
+                    traits: serde_json::from_str(&traits_s)
+                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?,
                 })
             })
             .optional()
@@ -187,9 +186,8 @@ impl Store for SqliteStore {
                 Ok(NodeDecl {
                     id: row.get(0)?,
                     class: row.get(1)?,
-                    traits: serde_json::from_str(&traits_s).map_err(|e| {
-                        rusqlite::Error::ToSqlConversionFailure(Box::new(e))
-                    })?,
+                    traits: serde_json::from_str(&traits_s)
+                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?,
                 })
             })
             .map_err(|e| GraphError::Store(format!("list nodes: {e}")))?;

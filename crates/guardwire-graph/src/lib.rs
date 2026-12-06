@@ -627,10 +627,7 @@ mod tests {
             ResourcePolicy {
                 allow: vec!["/data".to_string()],
                 protect: vec![],
-                budgets: Budgets {
-                    disk_bytes: 1 << 20,
-                    calls: 16,
-                },
+                budgets: Budgets::new(1 << 20, 16),
             },
         );
         h
@@ -870,10 +867,7 @@ mod tests {
             ResourcePolicy {
                 allow: vec!["/data".to_string()],
                 protect: vec![],
-                budgets: Budgets {
-                    disk_bytes: 1 << 20,
-                    calls: 16,
-                },
+                budgets: Budgets::new(1 << 20, 16),
             },
         );
         let wa = ha.config().registry().principal("worker").unwrap();

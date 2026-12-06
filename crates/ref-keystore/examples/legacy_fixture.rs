@@ -10,7 +10,10 @@ fn main() {
     let json = ks.to_json().unwrap();
     std::fs::write(&out, &json).unwrap();
     for r in [KeyRole::Master, KeyRole::Personal, KeyRole::Void] {
-        println!("{r:?} pubkey {}", hex::encode(ks.pubkey(r).unwrap().to_bytes()));
+        println!(
+            "{r:?} pubkey {}",
+            hex::encode(ks.pubkey(r).unwrap().to_bytes())
+        );
     }
     println!("wrote {out} ({} bytes)", json.len());
 }

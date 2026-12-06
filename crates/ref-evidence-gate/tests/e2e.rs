@@ -11,10 +11,18 @@ fn gate_over_realistic_claims() {
         // Broad unscoped overclaim — the thing this gate exists to stop.
         ("the whole system is 100% production ready", "PASS", true),
         // Scoped, checkable claims with terminal statuses.
-        ("golden path regression gate passes on the proof kernel", "VERIFIED", true),
+        (
+            "golden path regression gate passes on the proof kernel",
+            "VERIFIED",
+            true,
+        ),
         ("status ledger spine authority check", "in_progress", true),
         // Broad wording saved by a named scope, killed by an unknown schema.
-        ("the entire canonical graph scanner suite finished", "PASS", false),
+        (
+            "the entire canonical graph scanner suite finished",
+            "PASS",
+            false,
+        ),
         // Gibberish status never admits.
         ("golden path check", "done-ish", true),
     ];
@@ -27,5 +35,12 @@ fn gate_over_realistic_claims() {
     }
     // The headline behaviours:
     assert!(!gate("the whole system is 100% production ready", "PASS", true).admitted);
-    assert!(gate("golden path regression gate passes on the proof kernel", "VERIFIED", true).admitted);
+    assert!(
+        gate(
+            "golden path regression gate passes on the proof kernel",
+            "VERIFIED",
+            true
+        )
+        .admitted
+    );
 }

@@ -20,9 +20,7 @@
 
 mod ontology;
 
-pub use ontology::{
-    InMemoryOntology, OntologyStore, OntologyTerm, TermType, TernaryValence,
-};
+pub use ontology::{InMemoryOntology, OntologyStore, OntologyTerm, TermType, TernaryValence};
 
 // ---------------------------------------------------------------------------
 // Organelle trait surface (glue)
@@ -66,8 +64,16 @@ mod organelle_impl {
             description: "GO-50 ontology term store + canonical TernaryValence".to_string(),
             contracts: vec![
                 contract("resolve", "resolve one GO-50 term by name", &["term"]),
-                contract("is_a", "transitive is-a check in the term hierarchy", &["child", "parent"]),
-                contract("count", "number of terms in the bootstrapped GO-50 store", &[]),
+                contract(
+                    "is_a",
+                    "transitive is-a check in the term hierarchy",
+                    &["child", "parent"],
+                ),
+                contract(
+                    "count",
+                    "number of terms in the bootstrapped GO-50 store",
+                    &[],
+                ),
             ],
             authority: Authority {
                 mutation_class: MutationClass::ReadOnly,

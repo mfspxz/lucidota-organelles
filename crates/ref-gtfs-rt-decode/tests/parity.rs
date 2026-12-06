@@ -39,9 +39,7 @@ fn decode(decoder: &str, buf: &[u8]) -> Result<String, String> {
 use ref_gtfs_rt_decode::{decode_alerts, decode_trips, decode_vehicles};
 
 fn decode_vehicles_text(buf: &[u8]) -> Result<String, String> {
-    decode_vehicles(buf)
-        .map(|f| f.to_json())
-        .map_err(|e| e.0)
+    decode_vehicles(buf).map(|f| f.to_json()).map_err(|e| e.0)
 }
 
 fn decode_trips_text(buf: &[u8]) -> Result<String, String> {
@@ -89,7 +87,8 @@ fn parity_all_fixtures_all_decoders() {
                         panic!("{base}.{decoder}: Rust failed ({e}) but JS golden exists")
                     });
                     assert_eq!(
-                        got, golden,
+                        got,
+                        golden,
                         "{base}.{decoder}: JSON mismatch\nrust: {}\njs:   {}",
                         &got[..got.len().min(400)],
                         &golden[..golden.len().min(400)]

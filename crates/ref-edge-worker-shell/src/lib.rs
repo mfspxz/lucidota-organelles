@@ -126,8 +126,7 @@ impl ShellRequest {
     }
 
     pub fn with_header(mut self, name: &str, value: impl Into<String>) -> Self {
-        self.headers
-            .push((name.to_ascii_lowercase(), value.into()));
+        self.headers.push((name.to_ascii_lowercase(), value.into()));
         self
     }
 
@@ -167,9 +166,8 @@ impl ShellRequest {
     }
 
     pub fn body_text(&self) -> Result<&str, ShellError> {
-        std::str::from_utf8(&self.body).map_err(|_| {
-            ShellError::bad_request("request body is not valid UTF-8")
-        })
+        std::str::from_utf8(&self.body)
+            .map_err(|_| ShellError::bad_request("request body is not valid UTF-8"))
     }
 
     /// Parse the body as JSON.  An empty body is an error, not a
@@ -177,7 +175,9 @@ impl ShellRequest {
     /// `body` themselves and state so.
     pub fn body_json(&self) -> Result<Value, ShellError> {
         if self.body.is_empty() {
-            return Err(ShellError::bad_request("request body is empty, expected JSON"));
+            return Err(ShellError::bad_request(
+                "request body is empty, expected JSON",
+            ));
         }
         serde_json::from_slice(&self.body)
             .map_err(|e| ShellError::bad_request(format!("request body is not valid JSON: {e}")))
@@ -200,8 +200,7 @@ impl ShellRequest {
 pub type ShellStream =
     std::pin::Pin<Box<dyn futures_core::Stream<Item = Result<Vec<u8>, String>> + Send>>;
 #[cfg(target_arch = "wasm32")]
-pub type ShellStream =
-    std::pin::Pin<Box<dyn futures_core::Stream<Item = Result<Vec<u8>, String>>>>;
+pub type ShellStream = std::pin::Pin<Box<dyn futures_core::Stream<Item = Result<Vec<u8>, String>>>>;
 
 /// A streaming response body, carried beside the buffered body
 /// of a [`ShellResponse`].  A newtype so the response can keep a
@@ -260,7 +259,11 @@ impl ShellResponse {
     }
 
     pub fn text(status: u16, text: impl Into<String>) -> Self {
-        ShellResponse::bytes(status, "text/plain; charset=utf-8", text.into().into_bytes())
+        ShellResponse::bytes(
+            status,
+            "text/plain; charset=utf-8",
+            text.into().into_bytes(),
+        )
     }
 
     /// A success envelope: `{"ok": true, ...}`.  An object value
@@ -301,8 +304,7 @@ impl ShellResponse {
     }
 
     pub fn with_header(mut self, name: &str, value: impl Into<String>) -> Self {
-        self.headers
-            .push((name.to_ascii_lowercase(), value.into()));
+        self.headers.push((name.to_ascii_lowercase(), value.into()));
         self
     }
 
@@ -623,10 +625,13 @@ impl SecretGate {
     }
 
     fn is_exempt(&self, path: &str) -> bool {
-        self.config.exempt.iter().any(|ex| match ex.strip_suffix("/*") {
-            Some(prefix) => path == prefix || path.starts_with(&format!("{prefix}/")),
-            None => path == ex,
-        })
+        self.config
+            .exempt
+            .iter()
+            .any(|ex| match ex.strip_suffix("/*") {
+                Some(prefix) => path == prefix || path.starts_with(&format!("{prefix}/")),
+                None => path == ex,
+            })
     }
 
     /// True when the request may proceed.  Exemption is checked
@@ -750,37 +755,29 @@ impl Ctx {
     /// ref-cf-storage directly.
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     pub fn cf(&self) -> Result<ref_cf_storage::wasm_bindings::CfBindings, ShellError> {
-        let raw = self.env.raw_env().ok_or_else(|| {
-            ShellError::internal("this env does not expose a Workers env object")
-        })?;
+        let raw = self
+            .env
+            .raw_env()
+            .ok_or_else(|| ShellError::internal("this env does not expose a Workers env object"))?;
         Ok(ref_cf_storage::wasm_bindings::CfBindings::new(raw))
     }
 
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-    pub fn kv(
-        &self,
-        binding: &str,
-    ) -> Result<ref_cf_storage::wasm_bindings::WasmKv, ShellError> {
+    pub fn kv(&self, binding: &str) -> Result<ref_cf_storage::wasm_bindings::WasmKv, ShellError> {
         self.cf()?
             .kv(binding)
             .map_err(|e| ShellError::internal(format!("kv binding {binding}: {e}")))
     }
 
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-    pub fn d1(
-        &self,
-        binding: &str,
-    ) -> Result<ref_cf_storage::wasm_bindings::WasmD1, ShellError> {
+    pub fn d1(&self, binding: &str) -> Result<ref_cf_storage::wasm_bindings::WasmD1, ShellError> {
         self.cf()?
             .d1(binding)
             .map_err(|e| ShellError::internal(format!("d1 binding {binding}: {e}")))
     }
 
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-    pub fn r2(
-        &self,
-        binding: &str,
-    ) -> Result<ref_cf_storage::wasm_bindings::WasmR2, ShellError> {
+    pub fn r2(&self, binding: &str) -> Result<ref_cf_storage::wasm_bindings::WasmR2, ShellError> {
         self.cf()?
             .r2(binding)
             .map_err(|e| ShellError::internal(format!("r2 binding {binding}: {e}")))
@@ -840,9 +837,8 @@ impl Shell {
         F: Fn(ShellRequest, Ctx) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<ShellResponse, ShellError>> + 'static,
     {
-        let handler: Handler = Arc::new(move |req, ctx| {
-            Box::pin(handler(req, ctx)) as HandlerFuture
-        });
+        let handler: Handler =
+            Arc::new(move |req, ctx| Box::pin(handler(req, ctx)) as HandlerFuture);
         self.router
             .add(method, pattern, handler)
             .unwrap_or_else(|e| panic!("ref-edge-worker-shell: {e}"));
@@ -854,10 +850,8 @@ impl Shell {
     /// and a stated one: the absence is the caller's choice, not
     /// a default the shell slipped in.
     pub fn gate(mut self, config: GateConfig) -> Self {
-        self.gate = Some(
-            SecretGate::new(config)
-                .unwrap_or_else(|e| panic!("ref-edge-worker-shell: {e}")),
-        );
+        self.gate =
+            Some(SecretGate::new(config).unwrap_or_else(|e| panic!("ref-edge-worker-shell: {e}")));
         self
     }
 
@@ -909,11 +903,10 @@ impl Shell {
             )
             .into_response()
             .with_header("allow", allowed.join(", ")),
-            RouteOutcome::NotFound => ShellError::not_found(format!(
-                "no route for {} {}",
-                req.method, req.path
-            ))
-            .into_response(),
+            RouteOutcome::NotFound => {
+                ShellError::not_found(format!("no route for {} {}", req.method, req.path))
+                    .into_response()
+            }
         }
     }
 
@@ -1080,15 +1073,15 @@ impl Organelle for EdgeWorkerShell {
     ) -> Result<Value, OrganelleError> {
         match op {
             "match_route" => {
-                let method = input["method"].as_str().ok_or_else(|| {
-                    OrganelleError::new("rejected", "method must be a string")
-                })?;
-                let path = input["path"].as_str().ok_or_else(|| {
-                    OrganelleError::new("rejected", "path must be a string")
-                })?;
-                let routes = input["routes"].as_array().ok_or_else(|| {
-                    OrganelleError::new("rejected", "routes must be an array")
-                })?;
+                let method = input["method"]
+                    .as_str()
+                    .ok_or_else(|| OrganelleError::new("rejected", "method must be a string"))?;
+                let path = input["path"]
+                    .as_str()
+                    .ok_or_else(|| OrganelleError::new("rejected", "path must be a string"))?;
+                let routes = input["routes"]
+                    .as_array()
+                    .ok_or_else(|| OrganelleError::new("rejected", "routes must be an array"))?;
                 let mut allowed: Vec<String> = Vec::new();
                 for route in routes {
                     let rmethod = route["method"].as_str().ok_or_else(|| {
@@ -1129,12 +1122,12 @@ impl Organelle for EdgeWorkerShell {
                         "secret_eq requires the edge.shell capability",
                     ));
                 }
-                let a = input["a"].as_str().ok_or_else(|| {
-                    OrganelleError::new("rejected", "a must be a string")
-                })?;
-                let b = input["b"].as_str().ok_or_else(|| {
-                    OrganelleError::new("rejected", "b must be a string")
-                })?;
+                let a = input["a"]
+                    .as_str()
+                    .ok_or_else(|| OrganelleError::new("rejected", "a must be a string"))?;
+                let b = input["b"]
+                    .as_str()
+                    .ok_or_else(|| OrganelleError::new("rejected", "b must be a string"))?;
                 Ok(serde_json::json!({"equal": timing_safe_eq(a.as_bytes(), b.as_bytes())}))
             }
             "ok_envelope" => {
@@ -1143,12 +1136,13 @@ impl Organelle for EdgeWorkerShell {
                 Ok(serde_json::json!({"status": resp.status, "body": resp.body_json()}))
             }
             "error_envelope" => {
-                let status = input["status"].as_u64().ok_or_else(|| {
-                    OrganelleError::new("rejected", "status must be an integer")
-                })? as u16;
-                let code = input["code"].as_str().ok_or_else(|| {
-                    OrganelleError::new("rejected", "code must be a string")
-                })?;
+                let status = input["status"]
+                    .as_u64()
+                    .ok_or_else(|| OrganelleError::new("rejected", "status must be an integer"))?
+                    as u16;
+                let code = input["code"]
+                    .as_str()
+                    .ok_or_else(|| OrganelleError::new("rejected", "code must be a string"))?;
                 let message = input["message"].as_str().unwrap_or("");
                 let resp = ShellResponse::error(status, code, message);
                 Ok(serde_json::json!({"status": resp.status, "body": resp.body_json()}))
@@ -1167,11 +1161,7 @@ impl Organelle for EdgeWorkerShell {
 // where native tests can reach it.
 // ---------------------------------------------------------------------
 
-#[cfg(all(
-    target_arch = "wasm32",
-    target_os = "unknown",
-    feature = "workers"
-))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "workers"))]
 pub mod workers_glue {
     use super::*;
     use wasm_bindgen::JsValue;
@@ -1334,13 +1324,15 @@ mod tests {
     /// A shell with one gated route whose handler records that
     /// it ran — the witness for every gate test.
     fn witnessed_shell(ran: Arc<AtomicBool>) -> Shell {
-        Shell::new().gate(gate()).route("GET", "/v1/ping", move |_req, _ctx| {
-            let ran = ran.clone();
-            async move {
-                ran.store(true, Ordering::SeqCst);
-                Ok(ShellResponse::ok(json!({"pong": true})))
-            }
-        })
+        Shell::new()
+            .gate(gate())
+            .route("GET", "/v1/ping", move |_req, _ctx| {
+                let ran = ran.clone();
+                async move {
+                    ran.store(true, Ordering::SeqCst);
+                    Ok(ShellResponse::ok(json!({"pong": true})))
+                }
+            })
     }
 
     #[test]
@@ -1349,7 +1341,10 @@ mod tests {
         let shell = witnessed_shell(ran.clone());
         let resp = block_on(shell.handle(ShellRequest::new("GET", "/v1/ping"), env_with_secret()));
         assert_eq!(resp.status, 401);
-        assert_eq!(resp.body_json(), json!({"ok": false, "error": "unauthorized"}));
+        assert_eq!(
+            resp.body_json(),
+            json!({"ok": false, "error": "unauthorized"})
+        );
         assert!(!ran.load(Ordering::SeqCst), "handler must not run");
     }
 
@@ -1444,13 +1439,15 @@ mod tests {
                 Ok(ShellResponse::ok(json!({"pong": true})))
             });
         let target = format!("/v1/ping?key={SECRET}");
-        let resp = block_on(shell.handle(ShellRequest::from_target("GET", &target), env_with_secret()));
+        let resp =
+            block_on(shell.handle(ShellRequest::from_target("GET", &target), env_with_secret()));
         assert_eq!(resp.status, 200);
 
         // The same request against a header-only gate is denied:
         // the fallback is a stated knob, not a default.
         let shell = witnessed_shell(Arc::new(AtomicBool::new(false)));
-        let resp = block_on(shell.handle(ShellRequest::from_target("GET", &target), env_with_secret()));
+        let resp =
+            block_on(shell.handle(ShellRequest::from_target("GET", &target), env_with_secret()));
         assert_eq!(resp.status, 401);
     }
 
@@ -1464,7 +1461,8 @@ mod tests {
                 Ok(ShellResponse::ok(json!({"rest": req.param("rest")})))
             });
         let env: Arc<dyn ShellEnv> = Arc::new(MockEnv::new());
-        let resp = block_on(shell.handle(ShellRequest::new("GET", "/v1/items/abc-123"), env.clone()));
+        let resp =
+            block_on(shell.handle(ShellRequest::new("GET", "/v1/items/abc-123"), env.clone()));
         assert_eq!(resp.body_json(), json!({"ok": true, "id": "abc-123"}));
         let resp = block_on(shell.handle(ShellRequest::new("GET", "/files/a/b/c.txt"), env));
         assert_eq!(resp.body_json(), json!({"ok": true, "rest": "a/b/c.txt"}));
@@ -1522,8 +1520,7 @@ mod tests {
             let who = ctx.var("WORKER_NAME").unwrap_or_default();
             Ok(ShellResponse::ok(json!({"echo": body, "worker": who})))
         });
-        let env: Arc<dyn ShellEnv> =
-            Arc::new(MockEnv::new().with_var("WORKER_NAME", "edge-test"));
+        let env: Arc<dyn ShellEnv> = Arc::new(MockEnv::new().with_var("WORKER_NAME", "edge-test"));
         let req = ShellRequest::new("POST", "/v1/echo").with_json_body(&json!({"n": 41}));
         let resp = block_on(shell.handle(req, env));
         assert_eq!(
@@ -1645,7 +1642,12 @@ mod tests {
         assert_eq!(out["allowed_methods"], json!(["POST"]));
 
         let out = org
-            .handle(&ctx, &host, "secret_eq", json!({"a": "s3cret", "b": "s3cret"}))
+            .handle(
+                &ctx,
+                &host,
+                "secret_eq",
+                json!({"a": "s3cret", "b": "s3cret"}),
+            )
             .unwrap();
         assert_eq!(out["equal"], json!(true));
 
@@ -1715,9 +1717,7 @@ mod stream_tests {
         let items = block_on(async move {
             let mut stream = stream;
             let mut out = vec![];
-            while let Some(item) =
-                std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await
-            {
+            while let Some(item) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
                 out.push(item);
             }
             out

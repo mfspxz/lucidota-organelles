@@ -69,13 +69,11 @@ use crate::AssembledRun;
 /// gate *as a decision path* — what survives is the vocabulary, and a
 /// three-variant enum is not worth coupling the composition to the
 /// whole crate (fleet, correction store, and the retired gate itself)
-/// to import. Same reason the kernel's `PromotionGate::decide_with`
-/// still takes a boolean resolver in this wave: §4 schedules that type
-/// change for the kernel under the Precision Remainder discipline
-/// (finding ID + regression test + frozen sweep), not for this lane.
-/// The bridge is [`EvidenceResolution`]: the composition resolves
-/// trinary, and the boolean the kernel gate consumes is exactly
-/// `verdict == Proven` per entry — Unknown fails closed.
+/// to import. The kernel's `PromotionGate::decide_with` now consumes
+/// the kernel's own trinary `EvidenceVerdict` (K05, landed under the
+/// Precision Remainder discipline: finding K05 + kernel regression
+/// tests + the frozen scenario sweep); [`materialize`] maps this
+/// seam's per-item verdicts onto it 1:1 — there is no boolean bridge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
     Proven,
@@ -517,10 +515,11 @@ pub fn materialize(
         return Err(MaterializeError::PacketBindingMismatch);
     }
 
-    // 4. The kernel promotion gate decides, with the trinary
-    //    resolution behind its boolean resolver: an entry resolves
-    //    exactly when its trinary verdict is Proven (the policy entry
-    //    resolves against the governor's live policy digest).
+    // 4. The kernel promotion gate decides over the trinary resolution
+    //    itself (K05: `decide_with` consumes `EvidenceVerdict` — there is
+    //    no boolean bridge anymore). The seam's per-item verdicts map
+    //    1:1 onto the kernel type; the policy entry resolves Proven
+    //    against the governor's live policy digest.
     let policy_entry = policy_provenance_entry(&policy_digest);
     let item_verdicts: HashMap<String, Verdict> = resolution
         .items
@@ -532,14 +531,16 @@ pub fn materialize(
         class: MutationClass::Materializer,
         contract: MATERIALIZER_CONTRACT.to_string(),
     }]);
-    let resolve = |entry: &str| -> bool {
+    let resolve = |entry: &str| -> ref_guards::claims::EvidenceVerdict {
+        use ref_guards::claims::EvidenceVerdict;
         if entry == policy_entry {
-            return true;
+            return EvidenceVerdict::Proven;
         }
-        item_verdicts
-            .get(entry)
-            .map(|v| *v == Verdict::Proven)
-            .unwrap_or(false)
+        match item_verdicts.get(entry) {
+            Some(Verdict::Proven) => EvidenceVerdict::Proven,
+            Some(Verdict::Disproven) => EvidenceVerdict::Disproven,
+            _ => EvidenceVerdict::Unknown,
+        }
     };
     match gate.decide_with(&claim, packet.authorized_by, MATERIALIZER_NAME, &resolve) {
         GateVerdict::Promote => {}
@@ -651,10 +652,7 @@ mod tests {
             ResourcePolicy {
                 allow: vec!["/data".to_string()],
                 protect: vec![],
-                budgets: Budgets {
-                    disk_bytes: 1 << 20,
-                    calls: 16,
-                },
+                budgets: Budgets::new(1 << 20, 16),
             },
         );
         h
@@ -994,6 +992,55 @@ mod tests {
         assert_eq!(m.resolution.items[0].verdict, Verdict::Proven);
     }
 
+    // -- (K01) existing-but-non-entailing evidence is refused ----------
+
+    #[test]
+    fn existing_artifact_cited_under_the_wrong_class_is_not_applied() {
+        // K01: the artifact EXISTS in the store under its digest, but
+        // the proposal cites it as journal-internal. Selection ran
+        // against a journal snapshot containing the digest; the
+        // materializer's trusted journal set does NOT — and the gate
+        // re-resolves against the set it is given. Existence is not
+        // entailment: the citation class decides what the digest must
+        // prove membership of, so the item resolves Unknown and the
+        // gate refuses — the acceptance case the register names
+        // ("existing-but-non-entailing evidence refused").
+        let h = host();
+        let run = assembled_run(&h);
+        let mut store = EvidenceStore::new();
+        let digest = store.register("lab-notebook", b"real artifact".to_vec());
+        assert!(store.get(&digest).is_some(), "the artifact exists");
+        let p = correct(
+            7,
+            0,
+            111,
+            vec![EvidenceRef {
+                digest,
+                class: EvidenceClass::JournalInternal,
+            }],
+        );
+        let mut selection_digests = BTreeSet::new();
+        selection_digests.insert(digest);
+        let mut gov = accepted_governor(&[p.clone()], &selection_digests);
+        let packet = materialization_packet(&run, &p, None).unwrap();
+        let err = materialize(&run, &mut gov, &p, "worker-7", &store, &no_digests(), &packet, 2)
+            .err()
+            .unwrap();
+        match err {
+            MaterializeError::EvidenceNotProven(r) => {
+                assert_eq!(r.verdict, Verdict::Unknown);
+                assert_eq!(r.items[0].verdict, Verdict::Unknown);
+                assert!(
+                    r.items[0].note.contains("no digest of the trusted engine journal"),
+                    "refusal must name the non-entailment: {}",
+                    r.items[0].note
+                );
+            }
+            other => panic!("expected EvidenceNotProven, got {other:?}"),
+        }
+        assert!(!gov.is_applied(&p.proposal_id));
+    }
+
     #[test]
     fn wrong_effect_and_foreign_key_packets_are_refused() {
         let h = host();
@@ -1055,10 +1102,7 @@ mod tests {
             ResourcePolicy {
                 allow: vec!["/data".to_string()],
                 protect: vec![],
-                budgets: Budgets {
-                    disk_bytes: 1 << 20,
-                    calls: 16,
-                },
+                budgets: Budgets::new(1 << 20, 16),
             },
         );
         h

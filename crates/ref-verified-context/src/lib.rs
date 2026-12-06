@@ -23,7 +23,9 @@
 
 mod compose;
 
-pub use compose::{sign_verdict, verified_context, verify_signed_verdict, ComposeError, SignedVerdict};
+pub use compose::{
+    sign_verdict, verified_context, verify_signed_verdict, ComposeError, SignedVerdict,
+};
 
 // ---------------------------------------------------------------------------
 // Organelle trait surface (glue)
@@ -45,8 +47,9 @@ mod organelle_impl {
             name: "verified-context".to_string(),
             codon: "vc".to_string(),
             version: "1.0.0".to_string(),
-            description: "signed gate verdicts + signature-earned execution contexts (pt-compose harvest)"
-                .to_string(),
+            description:
+                "signed gate verdicts + signature-earned execution contexts (pt-compose harvest)"
+                    .to_string(),
             contracts: vec![Contract {
                 op: "verify_signed_verdict".to_string(),
                 description:
@@ -101,8 +104,9 @@ mod organelle_impl {
         ) -> Result<Value, OrganelleError> {
             match op {
                 "verify_signed_verdict" => {
-                    let sv: super::SignedVerdict = serde_json::from_value(input["signed_verdict"].clone())
-                        .map_err(|e| OrganelleError::failed(e.to_string()))?;
+                    let sv: super::SignedVerdict =
+                        serde_json::from_value(input["signed_verdict"].clone())
+                            .map_err(|e| OrganelleError::failed(e.to_string()))?;
                     match super::verify_signed_verdict(&sv) {
                         Ok(verdict) => Ok(serde_json::json!({
                             "valid": true,

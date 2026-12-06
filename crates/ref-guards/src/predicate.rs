@@ -126,9 +126,15 @@ fn eval_d(expr: &Value, data: &Value, depth: usize, fuel: &std::cell::Cell<u64>)
             if keys.len() - missing.len() >= want { json!([]) } else { Value::Array(missing) }
         }
         "if" | "?:" => { let mut i = 0; let mut out = Value::Null; while i + 1 < a.len() { if truthy(&ev(i)?) { out = ev(i + 1)?; break; } i += 2; } if i + 1 >= a.len() && i < a.len() { out = ev(i)?; } out }
-        "==" => json!(loose_eq(&ev(0)?, &ev(1)?)), "!=" => json!(!loose_eq(&ev(0)?, &ev(1)?)),
-        "===" => json!(ev(0)? == ev(1)?), "!==" => json!(ev(0)? != ev(1)?),
-        "!" | "not" => json!(!truthy(&ev(0)?)),
+        // P03: every fixed-arity op enforces need() — a missing operand is an
+        // ERROR, never a silent Null that a comparison could read as a verdict.
+        "==" => { need(2)?; json!(loose_eq(&ev(0)?, &ev(1)?)) }
+        "!=" => { need(2)?; json!(!loose_eq(&ev(0)?, &ev(1)?)) }
+        "===" => { need(2)?; json!(ev(0)? == ev(1)?) }
+        "!==" => { need(2)?; json!(ev(0)? != ev(1)?) }
+        // P04: {!: []} errors — an empty operand list must never evaluate to
+        // !Null == true and authorize by negation of nothing.
+        "!" | "not" => { need(1)?; json!(!truthy(&ev(0)?)) }
         "or" | "and" => { let want = op == "or"; let mut last = Value::Null; for i in 0..a.len() { last = ev(i)?; if truthy(&last) == want { break; } } last }
         ">" | ">=" | "<" | "<=" => { need(2)?;
             let mut ok = true; let mut prev = ev(0)?;

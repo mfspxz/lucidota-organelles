@@ -11,7 +11,7 @@ pub const DEFAULT_REQUIRED_PAIRS: usize = 3;
 #[derive(Debug, PartialEq)]
 pub enum PassKind { ShortLane, Gate { pairs: usize }, Waiver { by: String } }
 #[derive(Debug, PartialEq)]
-pub enum FailReason { NoEstimateSection, NoParsableDuration, LongLaneNoGate { pairs_found: usize, waiver_section_present: bool } }
+pub enum FailReason { NoEstimateSection, NoParsableDuration, LongLaneNoGate { pairs_found: usize, waiver_section_present: bool }, DuplicateQuestionId { id: String } }
 #[derive(Debug, PartialEq)]
 pub enum Verdict { Pass(PassKind), Fail(FailReason) }
 
@@ -68,6 +68,33 @@ fn labeled<'a>(line: &'a str, labels: &[&str]) -> Option<&'a str> {
     }
     None
 }
+/// The explicit numeric id of a question line ("Q2:" / "Question 12:"), if the
+/// line is a question line at all: outer None = not a question line, inner
+/// None = a question line carrying no explicit id.
+fn question_id(line: &str) -> Option<Option<String>> {
+    let t = line.trim_start();
+    let lower = t.to_lowercase();
+    for l in ["q", "question"] {
+        if let Some(after) = lower.strip_prefix(l) {
+            let digits = after.len() - after.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+            if after[digits..].starts_with(':') { return Some(if digits == 0 { None } else { Some(after[..digits].to_string()) }); }
+        }
+    }
+    None
+}
+/// I07: the first explicit question id that appears twice in the gate section.
+/// The same question asked twice is not two questions — a duplicated id means
+/// the round's pair count is not evidence of N distinct clarifications.
+fn duplicate_question_id(lines: &[String]) -> Option<String> {
+    let mut seen: Vec<String> = vec![];
+    for line in lines {
+        if let Some(Some(id)) = question_id(line) {
+            if seen.contains(&id) { return Some(id); }
+            seen.push(id);
+        }
+    }
+    None
+}
 fn gate_pairs(lines: &[String]) -> usize {
     let (mut pairs, mut q_open) = (0, false);
     for line in lines {
@@ -94,7 +121,11 @@ pub fn evaluate(text: &str, threshold_minutes: f64, required_pairs: usize) -> Ve
     if let Some(w) = waiver_sec {
         if let Some(by) = waiver(w) { return Verdict::Pass(PassKind::Waiver { by }); }
     }
-    let pairs = find(&secs, "clarifying gate").map(|b| gate_pairs(b)).unwrap_or(0);
+    let gate_sec = find(&secs, "clarifying gate");
+    if let Some(g) = gate_sec {
+        if let Some(id) = duplicate_question_id(g) { return Verdict::Fail(FailReason::DuplicateQuestionId { id }); }
+    }
+    let pairs = gate_sec.map(|b| gate_pairs(b)).unwrap_or(0);
     if pairs >= required_pairs { return Verdict::Pass(PassKind::Gate { pairs }); }
     Verdict::Fail(FailReason::LongLaneNoGate { pairs_found: pairs, waiver_section_present: waiver_sec.is_some() })
 }

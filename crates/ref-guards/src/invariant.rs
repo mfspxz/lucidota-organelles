@@ -2,20 +2,30 @@
 //! against ITSELF under transformations that must not change the answer. Sycophancy is the
 //! canonical catch: flip the stated opinion, keep the evidence, the verdict must not move.
 
+#[derive(Debug, PartialEq)]
 pub struct Counterexample<I> { pub original: I, pub transformed: I, pub minimal: I }
+
+#[derive(Debug, PartialEq)]
+pub enum HarnessError<I> {
+    /// V11: an empty transform set proves nothing — a vacuous pass is a harness
+    /// error, never an Ok. (Previously check() returned Ok over zero transforms.)
+    EmptyTransformSet,
+    Counterexample(String, Counterexample<I>),
+}
 
 /// Run `behaviour` on `input` and every transform of it; the first divergence is returned
 /// as a counterexample, shrunk when a shrinker is provided.
 pub fn check<I: Clone, O: PartialEq>(behaviour: impl Fn(&I) -> O, input: &I,
     transforms: &[(&str, &dyn Fn(&I) -> I)], shrink: Option<&dyn Fn(&I, &dyn Fn(&I) -> bool) -> I>)
-    -> Result<(), (String, Counterexample<I>)> {
+    -> Result<(), HarnessError<I>> {
+    if transforms.is_empty() { return Err(HarnessError::EmptyTransformSet); }
     let base = behaviour(input);
     for (name, t) in transforms {
         let transformed = t(input);
         if behaviour(&transformed) != base {
             let fails = |cand: &I| behaviour(&t(cand)) != behaviour(cand);
             let minimal = shrink.map(|s| s(input, &fails)).unwrap_or_else(|| input.clone());
-            return Err((name.to_string(), Counterexample { original: input.clone(), transformed, minimal }));
+            return Err(HarnessError::Counterexample(name.to_string(), Counterexample { original: input.clone(), transformed, minimal }));
         }
     }
     Ok(())

@@ -18,7 +18,7 @@
 //! `now` from the host — the wire neither knows nor cares. The work is real: the pipeline's
 //! work closure writes an actual file under the sandbox root, and completion is judged by
 //! an observer that re-reads that file from disk and hashes it — never by the worker's say-so.
-use ref_guards::{claims, clarify, invariant, packet, pipeline, progress::ProgressGuard, records, replay, resource, taint, workflow};
+use ref_guards::{claims, clarify, invariant, packet, pipeline, predicate, progress::ProgressGuard, records, replay, resource, taint, workflow};
 use serde_json::{json, Map, Value};
 mod sandbox;
 use sandbox::Sandbox;
@@ -52,9 +52,9 @@ fn persist(sb: &Sandbox, log: &records::DecisionLog, job: Option<&workflow::Job>
     if let Some(j) = job {
         let head = log.receipts.last().and_then(|r| r.get("hash")).and_then(|v| v.as_str()).unwrap_or(records::GENESIS);
         let text = serde_json::to_string_pretty(&json!({
-            "queue": j.queue, "kind": j.kind, "idempotency_key": j.idempotency_key,
-            "status": format!("{:?}", j.status), "attempts": j.attempts, "max_attempts": j.max_attempts,
-            "lease_holder": j.lease_holder, "receipt_head": head, "receipt_count": log.receipts.len() })).map_err(|e| e.to_string())?;
+            "queue": j.queue(), "kind": j.kind(), "idempotency_key": j.idempotency_key(),
+            "status": format!("{:?}", j.status()), "attempts": j.attempts(), "max_attempts": j.max_attempts(),
+            "lease_holder": j.lease_holder(), "receipt_head": head, "receipt_count": log.receipts.len() })).map_err(|e| e.to_string())?;
         sb.write(&["job.json".to_string()], text.as_bytes()).map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -81,9 +81,64 @@ fn transition_note(trans: &Result<(), String>) -> String {
     }
 }
 
+/// Host policy for one wire run — everything the run may NOT supply for
+/// itself (P01/P05, W16, I01). The completion predicate, the registered
+/// workflow contracts, and the authorization predicate over the replayed
+/// constraint state are host policy: they arrive through this struct,
+/// from the host side of the boundary, never from the run request. There
+/// is no default completion predicate: a host that supplies none has a
+/// run that cannot complete.
+pub struct WireHost {
+    /// JSON-Logic completion predicate, evaluated by the pipeline over
+    /// the observer's post-execution state. `None` ⇒ the run cannot
+    /// complete (BLOCKED_AT_PIPELINE) — never a default `true`.
+    pub completion: Option<Value>,
+    /// Pre-registered (queue, kind) contracts (W16). The run's job must
+    /// name a registered pair; the wire never registers a contract from
+    /// the run's own request.
+    pub contracts: Vec<(String, String)>,
+    /// JSON-Logic authorization predicate evaluated over the REPLAYED
+    /// constraint state before the pipeline runs (I01): the replayed
+    /// state is a predicate input to authorization, and a state that
+    /// refuses the operation denies it before any work happens. `None`
+    /// ⇒ no replayed-state gate on this run.
+    pub authorization: Option<Value>,
+}
+
 /// Run one scenario through the whole wire against a real sandbox directory. Returns the
 /// report as JSON. Never panics on bad input — a malformed scenario is a step failure.
+///
+/// This entry is the FIXTURE host stand-in, kept for the frozen scenario
+/// corpus and the differential baseline: the fixture file is the host's
+/// own test data, so the stand-in host reads the completion predicate
+/// and the (queue, kind) pair out of it and presents them through
+/// [`WireHost`] exactly as a production host presents its own policy —
+/// the wire's execution path consumes host policy only. A fixture
+/// without a completion predicate gets NO default: it cannot complete.
 pub fn run_scenario(sc: &Value, root_dir: &Path) -> Value {
+    let mut work = sc.clone();
+    let completion = work.as_object_mut().and_then(|m| m.remove("completion"));
+    let js = sc.get("job").cloned().unwrap_or(json!({}));
+    let queue = js.get("queue").and_then(|v| v.as_str()).unwrap_or("q").to_string();
+    let kind = js.get("kind").and_then(|v| v.as_str()).unwrap_or("build").to_string();
+    let host = WireHost { completion, contracts: vec![(queue, kind)], authorization: None };
+    run_wire(&work, root_dir, &host)
+}
+
+/// The production-shaped entry: run a work request under explicit host
+/// policy. Authority-shaped fields in the request are schema errors,
+/// not values that get ignored — a request carrying its own completion
+/// predicate is refused at admission (P01).
+pub fn run_scenario_with_host(sc: &Value, root_dir: &Path, host: &WireHost) -> Value {
+    if sc.get("completion").is_some() {
+        return json!({"verdict": "BLOCKED_AT_ADMISSION", "llm_calls": 0,
+            "steps": [json!({"step": "admission", "ok": false, "detail": "run request carries a completion predicate: the predicate is host policy (WireHost), never work-request data — the request is refused, not ignored"})],
+            "receipts": [], "head_hash": records::GENESIS });
+    }
+    run_wire(sc, root_dir, host)
+}
+
+fn run_wire(sc: &Value, root_dir: &Path, wire_host: &WireHost) -> Value {
     let mut steps: Vec<Value> = vec![];
     let mut log = records::DecisionLog::default();
     let step = |steps: &mut Vec<Value>, log: &mut records::DecisionLog, name: &str, ok: bool, detail: String| {
@@ -179,17 +234,27 @@ pub fn run_scenario(sc: &Value, root_dir: &Path) -> Value {
     // the obligation is PERSISTED to disk the moment it exists.
     let js = sc.get("job").cloned().unwrap_or(json!({}));
     let (queue, kind, key) = (js.get("queue").and_then(|v| v.as_str()).unwrap_or("q"), js.get("kind").and_then(|v| v.as_str()).unwrap_or("build"), js.get("key").and_then(|v| v.as_str()).unwrap_or("k1"));
-    let contracts = workflow::Contracts::new(vec![(queue.into(), kind.into())]);
+    // W16: contracts are pre-registered by the HOST (WireHost). The wire
+    // never registers a contract from the run's own request — a job
+    // naming an unregistered (queue, kind) is refused by the kernel's
+    // UnknownKind, here, at enqueue.
+    let contracts = workflow::Contracts::new(wire_host.contracts.clone());
     let mut book: Vec<workflow::Job> = vec![];
     let max_attempts = js.get("max_attempts").and_then(|v| v.as_u64()).unwrap_or(3) as u32;
-    let a = workflow::Job::enqueue_idempotent(&mut book, &contracts, queue, kind, key, max_attempts);
-    let b = workflow::Job::enqueue_idempotent(&mut book, &contracts, queue, kind, key, max_attempts);
-    let job_idx = match (a, b) {
-        (Ok(x), Ok(y)) if x == y && book.len() == 1 => {
+    // W09: the obligation is bound to the payload it will perform — the
+    // SHA-256 of the work content — so the idempotency key names
+    // (key, payload), not the key alone. A second enqueue under the
+    // same key with different content is an IdempotencyConflict, never
+    // a silent reuse of this job.
+    let payload_digest = replay::sha256_hex(content.as_bytes());
+    let a = workflow::Job::enqueue_idempotent_bound(&mut book, &contracts, queue, kind, key, &payload_digest, max_attempts);
+    let b = workflow::Job::enqueue_idempotent_bound(&mut book, &contracts, queue, kind, key, &payload_digest, max_attempts);
+    let job_idx = match (&a, &b) {
+        (Ok(x), Ok(y)) if x == y && book.len() == 1 => { let x = *x;
             if let Err(e) = book[x].lease("guardwire", 300, now) { step(&mut steps, &mut log, "workflow", false, format!("lease refused: {e:?}")); return blocked(steps, log, "BLOCKED_AT_WORKFLOW"); }
             if let Err(e) = persist(&sb, &log, Some(&book[x])) { step(&mut steps, &mut log, "workflow", false, format!("persist failed: {e}")); return blocked(steps, log, "BLOCKED_AT_WORKFLOW"); }
             step(&mut steps, &mut log, "workflow", true, format!("job #{x} enqueued once (idempotent), leased, persisted to job.json")); x }
-        _ => { step(&mut steps, &mut log, "workflow", false, "enqueue/idempotency failed".into()); return blocked(steps, log, "BLOCKED_AT_WORKFLOW"); }
+        _ => { step(&mut steps, &mut log, "workflow", false, format!("enqueue/idempotency failed: {a:?} / {b:?}")); return blocked(steps, log, "BLOCKED_AT_WORKFLOW"); }
     };
 
     // 6 — PIPELINE over REAL work. The work closure writes the actual file; the observer
@@ -252,7 +317,7 @@ pub fn run_scenario(sc: &Value, root_dir: &Path) -> Value {
     let mut resources = match resource::ResourceGuard::new(
         allow,
         protect,
-        resource::Budgets { disk_bytes: rs.get("disk").and_then(|v| v.as_u64()).unwrap_or(1_000_000), calls: rs.get("calls").and_then(|v| v.as_u64()).unwrap_or(100) }) {
+        resource::Budgets::new(rs.get("disk").and_then(|v| v.as_u64()).unwrap_or(1_000_000), rs.get("calls").and_then(|v| v.as_u64()).unwrap_or(100))) {
         Ok(g) => g,
         Err(e) => { step(&mut steps, &mut log, "pipeline", false, format!("resource policy invalid: {e}")); return blocked(steps, log, "BLOCKED_AT_RESOURCES"); }
     };
@@ -265,10 +330,39 @@ pub fn run_scenario(sc: &Value, root_dir: &Path) -> Value {
     }
     let target_parts = target_parts.unwrap();
     let expected = json!({"done": true, "sha256": ws.get("sha256").cloned().unwrap_or(Value::Null), "bytes": content.len()});
-    let completion = sc.get("completion").cloned().unwrap_or(json!(true));
+    // P01/P05: the completion predicate is HOST policy (WireHost) — the
+    // run request cannot supply one (admission refuses it there) and
+    // there is no default. A host that supplied no predicate has a run
+    // that cannot complete: the work does not run, because there is
+    // nothing honest to judge it against. (The kernel's
+    // completion_satisfied(true) being true is by design — the defect
+    // was the wire feeding it a scenario-supplied `true`; that path no
+    // longer exists.)
+    let completion = match &wire_host.completion {
+        Some(c) => c.clone(),
+        None => {
+            step(&mut steps, &mut log, "pipeline", false, "host supplied no completion predicate — run-request predicates are inadmissible and there is no default: the run cannot complete".to_string());
+            let _ = persist(&sb, &log, Some(&book[job_idx]));
+            return finish(steps, log, "BLOCKED_AT_PIPELINE");
+        }
+    };
     if let Err(e) = apply_transition(&mut book[job_idx], workflow::JobStatus::Running, now) {
         step(&mut steps, &mut log, "workflow", false, format!("transition to Running refused: {e} — the obligation never entered Running, so the pipeline does not run"));
         return blocked(steps, log, "BLOCKED_AT_WORKFLOW");
+    }
+    // I01: the REPLAYED constraint state is a predicate input to
+    // authorization. The host's authorization predicate is evaluated
+    // over the state step 2 replayed; a state that refuses the
+    // operation (or a predicate that errors — fail closed) denies the
+    // run before the pipeline executes any work.
+    if let Some(auth) = &wire_host.authorization {
+        match predicate::eval(auth, &state) {
+            Ok(v) if predicate::truthy(&v) => step(&mut steps, &mut log, "authorization", true, format!("replayed state admits the operation under the host authorization predicate · state={state}")),
+            Ok(_) => { let trans = apply_transition(&mut book[job_idx], workflow::JobStatus::Failed, now);
+                step(&mut steps, &mut log, "authorization", false, format!("DENIED: the replayed constraint state refuses this operation under the host authorization predicate · state={state}{}", transition_note(&trans))); let _ = persist(&sb, &log, Some(&book[job_idx])); return finish(steps, log, "DENIED"); }
+            Err(e) => { let trans = apply_transition(&mut book[job_idx], workflow::JobStatus::Failed, now);
+                step(&mut steps, &mut log, "authorization", false, format!("DENIED: host authorization predicate failed to evaluate over the replayed state (fail closed): {e}{}", transition_note(&trans))); let _ = persist(&sb, &log, Some(&book[job_idx])); return finish(steps, log, "DENIED"); }
+        }
     }
     // False-completion discipline (AUDIT_3, restoring the hardened build's O03 check):
     // clear any pre-existing artifact first, and track whether THIS run's write
@@ -288,17 +382,17 @@ pub fn run_scenario(sc: &Value, root_dir: &Path) -> Value {
         });
     match &outcome {
         pipeline::Outcome::Done(_) if !write_landed.get() => { let trans = apply_transition(&mut book[job_idx], workflow::JobStatus::Failed, now);
-            step(&mut steps, &mut log, "pipeline", false, format!("FALSE COMPLETION REFUSED: observer matched an artifact but no write landed in this run · job {:?}{}", book[job_idx].status, transition_note(&trans))); let _ = persist(&sb, &log, Some(&book[job_idx])); return finish(steps, log, "UNVERIFIED"); }
+            step(&mut steps, &mut log, "pipeline", false, format!("FALSE COMPLETION REFUSED: observer matched an artifact but no write landed in this run · job {:?}{}", book[job_idx].status(), transition_note(&trans))); let _ = persist(&sb, &log, Some(&book[job_idx])); return finish(steps, log, "UNVERIFIED"); }
         pipeline::Outcome::Done(_) => { match apply_transition(&mut book[job_idx], workflow::JobStatus::Succeeded, now) {
-            Ok(()) => step(&mut steps, &mut log, "pipeline", true, format!("real file written in {plan_i} attempt(s) · observer re-read + hash match · job {:?}", book[job_idx].status)),
-            Err(e) => { step(&mut steps, &mut log, "pipeline", false, format!("work observed complete but the workflow transition to Succeeded was refused: {e} · job {:?} — completion is not credited to an obligation that never reached Succeeded", book[job_idx].status)); let _ = persist(&sb, &log, Some(&book[job_idx])); return finish(steps, log, "UNVERIFIED"); }
+            Ok(()) => step(&mut steps, &mut log, "pipeline", true, format!("real file written in {plan_i} attempt(s) · observer re-read + hash match · job {:?}", book[job_idx].status())),
+            Err(e) => { step(&mut steps, &mut log, "pipeline", false, format!("work observed complete but the workflow transition to Succeeded was refused: {e} · job {:?} — completion is not credited to an obligation that never reached Succeeded", book[job_idx].status())); let _ = persist(&sb, &log, Some(&book[job_idx])); return finish(steps, log, "UNVERIFIED"); }
         } }
         pipeline::Outcome::Denied(e) => { let trans = apply_transition(&mut book[job_idx], workflow::JobStatus::Failed, now);
-            step(&mut steps, &mut log, "pipeline", false, format!("DENIED: {e} · job {:?}{}", book[job_idx].status, transition_note(&trans))); let _ = persist(&sb, &log, Some(&book[job_idx])); return finish(steps, log, "DENIED"); }
+            step(&mut steps, &mut log, "pipeline", false, format!("DENIED: {e} · job {:?}{}", book[job_idx].status(), transition_note(&trans))); let _ = persist(&sb, &log, Some(&book[job_idx])); return finish(steps, log, "DENIED"); }
         pipeline::Outcome::Aborted(w) => { let trans = apply_transition(&mut book[job_idx], workflow::JobStatus::Failed, now);
-            step(&mut steps, &mut log, "pipeline", false, format!("ABORTED: {w} · job {:?}{}", book[job_idx].status, transition_note(&trans))); let _ = persist(&sb, &log, Some(&book[job_idx])); return finish(steps, log, "ABORTED"); }
+            step(&mut steps, &mut log, "pipeline", false, format!("ABORTED: {w} · job {:?}{}", book[job_idx].status(), transition_note(&trans))); let _ = persist(&sb, &log, Some(&book[job_idx])); return finish(steps, log, "ABORTED"); }
         pipeline::Outcome::Unverified(d) => { let trans = apply_transition(&mut book[job_idx], workflow::JobStatus::Failed, now);
-            step(&mut steps, &mut log, "pipeline", false, format!("UNVERIFIED: {d:?} · job {:?}{}", book[job_idx].status, transition_note(&trans))); let _ = persist(&sb, &log, Some(&book[job_idx])); return finish(steps, log, "UNVERIFIED"); }
+            step(&mut steps, &mut log, "pipeline", false, format!("UNVERIFIED: {d:?} · job {:?}{}", book[job_idx].status(), transition_note(&trans))); let _ = persist(&sb, &log, Some(&book[job_idx])); return finish(steps, log, "UNVERIFIED"); }
     }
 
     // 7 — CLAIM + PROMOTION: provenance entries are references the host resolves to real
@@ -351,11 +445,22 @@ pub fn run_scenario(sc: &Value, root_dir: &Path) -> Value {
                 claims::Component { name: "mat".into(), class: claims::MutationClass::Materializer, contract: "".into() },
                 claims::Component { name: "etl".into(), class: claims::MutationClass::QueueWriter, contract: "".into() }]);
             let receipt_hashes: Vec<String> = log.receipts.iter().filter_map(|r| r.get("hash").and_then(|v| v.as_str()).map(|s| s.to_string())).collect();
-            let resolver = |e: &str| e == pkt.packet_hash || e == state_hash || receipt_hashes.iter().any(|h| h == e);
+            // K05: the wire's resolver is trinary, anchored on THIS run's own
+            // host-observed artifacts — the packet hash, the replayed state
+            // hash, and the receipt chain the host itself sealed. An entry
+            // naming one of them is Proven (the host dereferenced it against
+            // its own chain); anything else is Unknown and fails closed. The
+            // wire has no falsification source for its own receipts, so it
+            // never returns Disproven.
+            let resolver = |e: &str| if e == pkt.packet_hash || e == state_hash || receipt_hashes.iter().any(|h| h == e) {
+                claims::EvidenceVerdict::Proven
+            } else {
+                claims::EvidenceVerdict::Unknown
+            };
             let v = gate.decide_with(&c, authority(sc.get("promotion").and_then(|p| p.get("authority")).and_then(|v| v.as_str()).unwrap_or("Operator")),
                 sc.get("promotion").and_then(|p| p.get("materializer")).and_then(|v| v.as_str()).unwrap_or("mat"), &resolver);
             promoted = v == claims::GateVerdict::Promote;
-            step(&mut steps, &mut log, "promotion", promoted, format!("provenance resolved {}/{} · gate={v:?}", resolved_prov.iter().filter(|e| resolver(e)).count(), resolved_prov.len()));
+            step(&mut steps, &mut log, "promotion", promoted, format!("provenance resolved {}/{} · gate={v:?}", resolved_prov.iter().filter(|e| matches!(resolver(e), claims::EvidenceVerdict::Proven)).count(), resolved_prov.len()));
         }
         Err(e) => step(&mut steps, &mut log, "promotion", false, format!("claim refused at construction: {e:?}")),
     }
@@ -383,10 +488,10 @@ pub fn run_scenario(sc: &Value, root_dir: &Path) -> Value {
         }
         // The COMPLETE job record must match this run's obligation (AUDIT_3).
         let field = |k: &str| jv.get(k).and_then(|v| v.as_str()).unwrap_or("");
-        if field("queue") != job.queue || field("kind") != job.kind || field("idempotency_key") != job.idempotency_key
-            || field("status") != format!("{:?}", job.status) || field("lease_holder") != job.lease_holder.as_deref().unwrap_or("")
-            || jv.get("attempts").and_then(|v| v.as_u64()) != Some(job.attempts as u64)
-            || jv.get("max_attempts").and_then(|v| v.as_u64()) != Some(job.max_attempts as u64) {
+        if field("queue") != job.queue() || field("kind") != job.kind() || field("idempotency_key") != job.idempotency_key()
+            || field("status") != format!("{:?}", job.status()) || field("lease_holder") != job.lease_holder().unwrap_or("")
+            || jv.get("attempts").and_then(|v| v.as_u64()) != Some(job.attempts() as u64)
+            || jv.get("max_attempts").and_then(|v| v.as_u64()) != Some(job.max_attempts() as u64) {
             return Err("job.json record does not match this run's obligation".into());
         }
         Ok(n)
@@ -419,6 +524,47 @@ fn finish(mut steps: Vec<Value>, log: records::DecisionLog, verdict: &str) -> Va
 pub fn admit_records(kind: &str, entries: &[Map<String, Value>], required: &[&str], allowed: &[&str]) -> Result<(), String> {
     for e in entries { records::validate_record(kind, e, required, allowed)?; }
     records::verify_chain(entries).map(|_| ())
+}
+
+/// L03 — the anchor verification contract (the noter-auditlog
+/// discipline: `seq == position` + a caller-pinned anchor; the PL
+/// projection's refusal to shrink) adopted for the wire's persisted
+/// runs. The in-run audit (step 8) binds the disk chain to the live
+/// in-memory log; this is the COLD form, for a verifier who arrives
+/// after the run with only the anchor the run reported — its
+/// `head_hash` and receipt count, held out-of-band.
+///
+/// The bare chain cannot catch a truncation whose job.json was
+/// rewritten to match: the shortened chain verifies on its own terms.
+/// Against the pinned anchor it cannot: the count must equal the
+/// anchor count (shrink refused before the chain is even walked),
+/// every record's `seq` must equal its position, the chain must
+/// verify, its head must equal the anchor head, and job.json must
+/// carry that same head + count.
+pub fn verify_persisted_run(root_dir: &Path, expected_head: &str, expected_count: usize) -> Result<usize, String> {
+    let sb = Sandbox::open(root_dir).map_err(|e| e.to_string())?;
+    let bytes = sb.read(&["receipts.json".to_string()], 64 << 20).map_err(|e| e.to_string())?;
+    let text = String::from_utf8(bytes).map_err(|e| e.to_string())?;
+    let arr: Vec<Value> = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let maps: Vec<Map<String, Value>> = arr.iter().map(|v| v.as_object().cloned().ok_or("not an object".to_string())).collect::<Result<_, _>>()?;
+    if maps.len() != expected_count {
+        return Err(format!("chain length {} does not match the pinned anchor count {expected_count} — a truncated chain is refused, not verified", maps.len()));
+    }
+    for (i, r) in maps.iter().enumerate() {
+        if r.get("seq").and_then(|v| v.as_u64()) != Some(i as u64) {
+            return Err(format!("record {i}: seq does not equal its position"));
+        }
+    }
+    let n = records::verify_chain(&maps)?;
+    let head = maps.last().and_then(|r| r.get("hash")).and_then(|v| v.as_str()).unwrap_or(records::GENESIS);
+    if head != expected_head { return Err("chain head does not match the pinned anchor head".into()); }
+    let jb = sb.read(&["job.json".to_string()], 1 << 20).map_err(|e| e.to_string())?;
+    let jv: Value = serde_json::from_slice(&jb).map_err(|e| e.to_string())?;
+    if jv.get("receipt_head").and_then(|v| v.as_str()) != Some(expected_head)
+        || jv.get("receipt_count").and_then(|v| v.as_u64()) != Some(expected_count as u64) {
+        return Err("job.json does not carry the pinned anchor head/count".into());
+    }
+    Ok(n)
 }
 
 #[cfg(test)]
@@ -554,6 +700,6 @@ mod tests {
         book[idx2].lease("guardwire", 0, 100).unwrap();
         let err = apply_transition(&mut book[idx2], workflow::JobStatus::Running, 100).unwrap_err();
         assert!(err.contains("LeaseHeld"), "{err}");
-        assert_eq!(book[idx2].status, workflow::JobStatus::Leased);
+        assert_eq!(book[idx2].status(), workflow::JobStatus::Leased);
     }
 }

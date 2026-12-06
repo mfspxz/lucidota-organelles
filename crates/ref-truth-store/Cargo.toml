@@ -1,0 +1,11 @@
+[package]
+name = "ref-truth-store"
+version = "0.1.0"
+edition = "2021"
+description = "Candidate organelle harvested from the recovery chat's pt-db truth-store fix (INX-012): content-hash-ID TruthStore with upsert/read round-trip."
+
+[dependencies]
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }

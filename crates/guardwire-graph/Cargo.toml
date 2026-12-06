@@ -26,13 +26,16 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 # registration so surface-mcp's generator projects seen/seen_many.
 organelle-host = { workspace = true }
 organelle-manifest = { workspace = true }
+# Execution boundaries (Sun Eater P6): Landlock path policy + seccomp-BPF
+# deny-by-default filter for the dispatcher's confined work child.
+# These are LIB dependencies, not dev-dependencies: src/confine.rs is a
+# public module of this crate and the dispatcher bin links it — as
+# dev-dependencies the lib itself could not compile (E0432).
+landlock = "0.4"
+seccompiler = "0.5"
+libc = "0.2"
 
 [dev-dependencies]
 # The byproduct projection check (tests/fence_mcp_projection.rs):
 # generate_tools/dispatch over a Host carrying the fence organelle.
 surface-mcp = { path = "../surface-mcp" }
-# Execution boundaries (Sun Eater P6): Landlock path policy + seccomp-BPF
-# deny-by-default filter for the dispatcher's confined work child.
-landlock = "0.4"
-seccompiler = "0.5"
-libc = "0.2"

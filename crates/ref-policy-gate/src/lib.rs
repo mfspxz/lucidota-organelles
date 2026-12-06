@@ -521,10 +521,9 @@ fn manifest() -> OrganelleManifest {
         name: "policy-gate".to_string(),
         codon: "pg".to_string(),
         version: "1.0.0".to_string(),
-        description:
-            "deterministic ordered hard-gate evaluator over caller-supplied policy data; \
+        description: "deterministic ordered hard-gate evaluator over caller-supplied policy data; \
              returns verdict + complete evaluation trace; ships no presets, groupings or defaults"
-                .to_string(),
+            .to_string(),
         contracts: vec![Contract {
             op: "evaluate".to_string(),
             description:
@@ -758,10 +757,9 @@ mod tests {
         // And the configuration itself cannot be left unstated:
         // policy data missing the behaviour fields does not parse.
         assert!(serde_json::from_value::<Policy>(json!({"gates": []})).is_err());
-        assert!(serde_json::from_value::<Policy>(
-            json!({"on_empty": "deny", "gates": []})
-        )
-        .is_err());
+        assert!(
+            serde_json::from_value::<Policy>(json!({"on_empty": "deny", "gates": []})).is_err()
+        );
     }
 
     #[test]
@@ -831,9 +829,15 @@ mod tests {
         assert_eq!(one(pred("n", Op::Ge, Some(json!(5)))), Passed);
         assert_eq!(one(pred("s", Op::Eq, Some(json!("cute-city")))), Passed);
         assert_eq!(one(pred("s", Op::Ne, Some(json!("cute-city")))), Failed);
-        assert_eq!(one(pred("s", Op::In, Some(json!(["x", "cute-city"])))), Passed);
+        assert_eq!(
+            one(pred("s", Op::In, Some(json!(["x", "cute-city"])))),
+            Passed
+        );
         assert_eq!(one(pred("s", Op::Contains, Some(json!("city")))), Passed);
-        assert_eq!(one(pred("tags", Op::Contains, Some(json!("cargo")))), Passed);
+        assert_eq!(
+            one(pred("tags", Op::Contains, Some(json!("cargo")))),
+            Passed
+        );
         assert_eq!(one(pred("tags", Op::Contains, Some(json!("nope")))), Failed);
         assert_eq!(one(pred("nothing", Op::Exists, None)), Passed);
         assert_eq!(one(pred("absent", Op::Exists, None)), Failed);
@@ -844,8 +848,14 @@ mod tests {
         assert_eq!(one(pred("tags", Op::Contains, Some(json!(3)))), Failed);
         // Malformed predicates are recorded, not reinterpreted.
         assert_eq!(one(pred("n", Op::Lt, None)), InvalidPredicate);
-        assert_eq!(one(pred("b", Op::IsTrue, Some(json!(true)))), InvalidPredicate);
-        assert_eq!(one(pred("s", Op::In, Some(json!("cute-city")))), InvalidPredicate);
+        assert_eq!(
+            one(pred("b", Op::IsTrue, Some(json!(true)))),
+            InvalidPredicate
+        );
+        assert_eq!(
+            one(pred("s", Op::In, Some(json!("cute-city")))),
+            InvalidPredicate
+        );
     }
 
     #[test]
@@ -897,8 +907,14 @@ mod organelle_tests {
             .output;
         assert_eq!(out["verdict"], serde_json::json!("deny"));
         assert_eq!(out["failed_gate"], serde_json::json!("QUOTA"));
-        assert_eq!(out["trace"][0]["predicates"][0]["actual"], serde_json::json!(41));
-        assert_eq!(out["trace"][0]["predicates"][0]["threshold"], serde_json::json!(40));
+        assert_eq!(
+            out["trace"][0]["predicates"][0]["actual"],
+            serde_json::json!(41)
+        );
+        assert_eq!(
+            out["trace"][0]["predicates"][0]["threshold"],
+            serde_json::json!(40)
+        );
         assert_eq!(out["trace_sha256"].as_str().unwrap().len(), 64);
     }
 

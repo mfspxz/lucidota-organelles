@@ -141,7 +141,9 @@ impl InMemoryOntology {
             },
             OntologyTerm {
                 term: "EDGE".into(),
-                definition: "A directed, valence-weighted relationship between two terms in the hypergraph.".into(),
+                definition:
+                    "A directed, valence-weighted relationship between two terms in the hypergraph."
+                        .into(),
                 parents: vec![],
                 term_type: TermType::Edge,
                 default_valence: 0,
@@ -155,28 +157,35 @@ impl InMemoryOntology {
             },
             OntologyTerm {
                 term: "TOOL".into(),
-                definition: "A capability exposed through a contract boundary, hostable by any shell.".into(),
+                definition:
+                    "A capability exposed through a contract boundary, hostable by any shell."
+                        .into(),
                 parents: vec![],
                 term_type: TermType::Tool,
                 default_valence: 0,
             },
             OntologyTerm {
                 term: "MODE".into(),
-                definition: "An operational modality governing how agents, tools, and pipelines behave.".into(),
+                definition:
+                    "An operational modality governing how agents, tools, and pipelines behave."
+                        .into(),
                 parents: vec![],
                 term_type: TermType::Mode,
                 default_valence: 0,
             },
             OntologyTerm {
                 term: "AGENT".into(),
-                definition: "An autonomous executor with bounded authority, operating under receipts.".into(),
+                definition:
+                    "An autonomous executor with bounded authority, operating under receipts."
+                        .into(),
                 parents: vec![],
                 term_type: TermType::Agent,
                 default_valence: 0,
             },
             OntologyTerm {
                 term: "SHELL".into(),
-                definition: "A deployment surface composing organelles into a runnable system.".into(),
+                definition: "A deployment surface composing organelles into a runnable system."
+                    .into(),
                 parents: vec![],
                 term_type: TermType::Shell,
                 default_valence: 0,
@@ -290,15 +299,14 @@ impl InMemoryOntology {
         ];
 
         // ── TIME children (1 term) ────────────────────────────────────
-        let times: Vec<OntologyTerm> = vec![
-            OntologyTerm {
-                term: "HYPERTIME".into(),
-                definition: "The total ordering dimension across all receipts — the canonical clock.".into(),
-                parents: vec!["TIME".into()],
-                term_type: TermType::Time,
-                default_valence: 0,
-            },
-        ];
+        let times: Vec<OntologyTerm> = vec![OntologyTerm {
+            term: "HYPERTIME".into(),
+            definition: "The total ordering dimension across all receipts — the canonical clock."
+                .into(),
+            parents: vec!["TIME".into()],
+            term_type: TermType::Time,
+            default_valence: 0,
+        }];
 
         // ── TOOL children (9 terms + MAMBA) ───────────────────────────
         let tools: Vec<OntologyTerm> = vec![
@@ -549,10 +557,7 @@ impl OntologyStore for InMemoryOntology {
     }
 
     fn by_type(&self, tt: TermType) -> Vec<&OntologyTerm> {
-        self.terms
-            .values()
-            .filter(|t| t.term_type == tt)
-            .collect()
+        self.terms.values().filter(|t| t.term_type == tt).collect()
     }
 
     fn children(&self, parent: &str) -> Vec<&OntologyTerm> {
@@ -595,7 +600,11 @@ mod tests {
     #[test]
     fn bootstrap_50() {
         let o = InMemoryOntology::bootstrap_core();
-        assert_eq!(o.all_terms().len(), 50, "must have exactly 50 bootstrapped terms");
+        assert_eq!(
+            o.all_terms().len(),
+            50,
+            "must have exactly 50 bootstrapped terms"
+        );
     }
 
     #[test]
@@ -659,7 +668,10 @@ mod tests {
         let o = InMemoryOntology::bootstrap_core();
         assert!(o.is_a("RECEIPT", "OBJECT"), "RECEIPT is-a OBJECT");
         assert!(o.is_a("SNOWBALL", "QUEUE"), "SNOWBALL is-a QUEUE");
-        assert!(o.is_a("CHRONO_LEDGER", "LEDGER"), "CHRONO_LEDGER is-a LEDGER");
+        assert!(
+            o.is_a("CHRONO_LEDGER", "LEDGER"),
+            "CHRONO_LEDGER is-a LEDGER"
+        );
         assert!(o.is_a("PERCYPHON", "SHELL"), "PERCYPHON is-a SHELL");
         assert!(o.is_a("ORACLE", "TOOL"), "ORACLE is-a TOOL");
         assert!(o.is_a("ORACLE", "GATE"), "ORACLE is-a GATE");
@@ -671,7 +683,11 @@ mod tests {
         let o = InMemoryOntology::bootstrap_core();
         let object_children = o.children("OBJECT");
         // OBJECT should have many children
-        assert!(object_children.len() >= 11, "OBJECT must have 11+ children, got {}", object_children.len());
+        assert!(
+            object_children.len() >= 11,
+            "OBJECT must have 11+ children, got {}",
+            object_children.len()
+        );
         assert!(object_children.iter().any(|t| t.term == "RECEIPT"));
         assert!(object_children.iter().any(|t| t.term == "QUEUE"));
     }
@@ -684,7 +700,11 @@ mod tests {
         assert_eq!(TernaryValence::from_int(1), TernaryValence::Proven);
         assert_eq!(TernaryValence::from_int(0), TernaryValence::Candidate);
         assert_eq!(TernaryValence::from_int(-1), TernaryValence::Tainted);
-        assert_eq!(TernaryValence::from_int(99), TernaryValence::Candidate, "out of range → Candidate");
+        assert_eq!(
+            TernaryValence::from_int(99),
+            TernaryValence::Candidate,
+            "out of range → Candidate"
+        );
     }
 
     #[test]

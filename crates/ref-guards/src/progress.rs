@@ -5,9 +5,17 @@
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Decision { Continue, Abort(&'static str) }
 
-pub struct ProgressGuard { max_attempts: u32, stall_limit: u32, attempts: u32, stalls: u32, best: f64 }
+pub struct ProgressGuard { max_attempts: u32, stall_limit: u32, attempts: u32, stalls: u32, best: f64, min_delta: f64 }
 impl ProgressGuard {
-    pub fn new(max_attempts: u32, stall_limit: u32) -> Self { Self { max_attempts, stall_limit, attempts: 0, stalls: 0, best: f64::NEG_INFINITY } }
+    pub fn new(max_attempts: u32, stall_limit: u32) -> Self { Self::with_min_delta(max_attempts, stall_limit, 0.0) }
+    /// G02: the minimum-delta policy parameter (caller-supplied, as all policy
+    /// here): an improvement smaller than `min_delta` does NOT reset the stall
+    /// counter, so epsilon improvements exhaust the stall budget instead of
+    /// dribbling under it forever. `new` keeps the legacy delta of 0.0 — any
+    /// strict improvement counts — so existing hosts are unchanged.
+    pub fn with_min_delta(max_attempts: u32, stall_limit: u32, min_delta: f64) -> Self {
+        Self { max_attempts, stall_limit, attempts: 0, stalls: 0, best: f64::NEG_INFINITY, min_delta }
+    }
     /// Gate executed before each attempt: Continue means this attempt may run.
     pub fn begin(&mut self) -> Decision {
         if self.attempts >= self.max_attempts { return Decision::Abort("attempt budget exhausted"); }
@@ -18,7 +26,8 @@ impl ProgressGuard {
     /// counter; no progress consumes it.
     pub fn record(&mut self, progress: f64) -> Decision {
         // G03: NaN/infinite readings are not progress; they consume the stall budget.
-        if progress.is_finite() && progress > self.best { self.best = progress; self.stalls = 0; } else { self.stalls += 1; }
+        // G02: an improvement below the minimum delta consumes it too.
+        if progress.is_finite() && progress > self.best && progress - self.best >= self.min_delta { self.best = progress; self.stalls = 0; } else { self.stalls += 1; }
         if self.stalls >= self.stall_limit { Decision::Abort("no measurable progress") } else { Decision::Continue }
     }
     pub fn attempts(&self) -> u32 { self.attempts }

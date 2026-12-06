@@ -108,7 +108,7 @@ impl Contract for TransferContract {
 mod tests {
     use super::*;
     use crate::vm::Vm;
-    use crate::{ExecutionContext, GasMeter, gas_costs};
+    use crate::{gas_costs, ExecutionContext, GasMeter};
 
     #[test]
     fn transfer_to_correct_recipient_passes() {

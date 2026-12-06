@@ -307,6 +307,34 @@ mod tests {
     }
 
     #[test]
+    fn a18_tag_compare_rejects_a_mismatch_at_every_position() {
+        // A18 (inspection half): both verify paths compare tags through ct_eq
+        // (packet.rs: MintGrant::verify, ControlPacket::verify_pinned) — a
+        // constant-time fold with no early exit on a mismatching byte; the
+        // only branch is on length, which is public shape for a hex tag.
+        // This case sweeps the observable half: a tag tampered at the first,
+        // middle, or last byte is rejected identically (BadHash / BadGrant),
+        // so no position is a distinguisher. The timing half of A18's named
+        // acceptance is a measurement, not a unit test — see the lane record.
+        let p = mint_under(&genesis_clause_set_digest());
+        let bytes = p.packet_hash.clone();
+        for pos in [0, bytes.len() / 2, bytes.len() - 1] {
+            let mut q = p.clone();
+            let mut b = bytes.clone().into_bytes();
+            b[pos] = if b[pos] == b'a' { b'b' } else { b'a' };
+            q.packet_hash = String::from_utf8(b).unwrap();
+            assert_eq!(q.verify(&key(), 0), Err(PacketError::BadHash), "tamper at byte {pos} must be BadHash");
+        }
+        // Grant tags take the same path.
+        let mut g = grant();
+        let mut b = g.tag.clone().into_bytes();
+        b[0] = if b[0] == b'a' { b'b' } else { b'a' };
+        g.tag = String::from_utf8(b).unwrap();
+        assert!(ControlPacket::mint(&key(), &g, "lane", "act", Effect::ReceiptWrite, AuthorityClass::Operator,
+            &digest(), None, Some(600), 0).is_err());
+    }
+
+    #[test]
     fn malformed_clause_set_is_refused_at_mint() {
         for bad in ["", "xyz", &"A".repeat(64), &"ab".repeat(31)] {
             let r = ControlPacket::mint_pinned(&key(), &grant(), "lane", "act", Effect::ReceiptWrite, AuthorityClass::Operator,

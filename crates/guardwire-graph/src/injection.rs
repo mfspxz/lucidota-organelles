@@ -265,7 +265,7 @@ fn preflight(run: &AssembledRun, resources: &ResourceGuard, p: &PreparedInjectio
     if !p.packet.effect.covers(&p.op) {
         return Err("packet effect does not cover this operation".into());
     }
-    if resources.usage().calls.saturating_add(1) > resources.budgets().calls {
+    if resources.usage().calls().saturating_add(1) > resources.budgets().calls() {
         return Err("call budget exhausted".into());
     }
     Ok(())
@@ -686,10 +686,7 @@ mod tests {
             ResourcePolicy {
                 allow: vec!["/data".to_string()],
                 protect: vec![],
-                budgets: Budgets {
-                    disk_bytes: 1 << 20,
-                    calls: 16,
-                },
+                budgets: Budgets::new(1 << 20, 16),
             },
         );
         h
@@ -1041,7 +1038,7 @@ mod tests {
         .unwrap();
         p.packet = pa.packet.clone();
         let mut guard =
-            ResourceGuard::new(vec![], vec![], Budgets { disk_bytes: 0, calls: 16 }).unwrap();
+            ResourceGuard::new(vec![], vec![], Budgets::new(0, 16)).unwrap();
         let outcome: Outcome<String> = pipeline::execute(
             &p.instruction,
             &p.op,

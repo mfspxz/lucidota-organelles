@@ -28,7 +28,10 @@ fn main() {
     let client = CfRestClient::new(account, token);
     match client.d1_query(&db, "SELECT 1 AS one", &[]) {
         Ok(r) => {
-            println!("live D1 query OK: results={}", serde_json::to_string(&r.results).unwrap());
+            println!(
+                "live D1 query OK: results={}",
+                serde_json::to_string(&r.results).unwrap()
+            );
             println!(
                 "meta: rows_read={:?} rows_written={:?} duration_ms={:?}",
                 r.meta.rows_read, r.meta.rows_written, r.meta.duration_ms

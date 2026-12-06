@@ -43,9 +43,7 @@
 //!   `OP_IF` (0xf0), `OP_ELSE` (0xf1), `OP_ENDIF` (0xf2),
 //!   `OP_VERIFY` (0xf3), `OP_RETURN` (0xf4)
 
-use crate::{
-    gas_costs, ContractError, ContractState, ExecutionContext, GasMeter,
-};
+use crate::{gas_costs, ContractError, ContractState, ExecutionContext, GasMeter};
 
 // ── OpCodes ─────────────────────────────────────────────────────────────────
 
@@ -160,11 +158,17 @@ pub enum StackValue {
 
 impl StackValue {
     pub fn as_int(&self) -> Option<i64> {
-        match self { Self::Int(n) => Some(*n), _ => None }
+        match self {
+            Self::Int(n) => Some(*n),
+            _ => None,
+        }
     }
 
     pub fn as_blob(&self) -> Option<&[u8]> {
-        match self { Self::Blob(b) => Some(b), _ => None }
+        match self {
+            Self::Blob(b) => Some(b),
+            _ => None,
+        }
     }
 
     /// Coerce to i64: direct Int, or parse 1–8 byte LE blob as i64.
@@ -191,11 +195,15 @@ impl StackValue {
 }
 
 impl From<i64> for StackValue {
-    fn from(n: i64) -> Self { Self::Int(n) }
+    fn from(n: i64) -> Self {
+        Self::Int(n)
+    }
 }
 
 impl From<Vec<u8>> for StackValue {
-    fn from(b: Vec<u8>) -> Self { Self::Blob(b) }
+    fn from(b: Vec<u8>) -> Self {
+        Self::Blob(b)
+    }
 }
 
 // ── Script ──────────────────────────────────────────────────────────────────
@@ -329,8 +337,7 @@ impl Vm {
 
         while ip < bytes.len() {
             let byte = bytes[ip];
-            let op = OpCode::try_from(byte)
-                .map_err(|_| ContractError::InvalidOpcode(byte, ip))?;
+            let op = OpCode::try_from(byte).map_err(|_| ContractError::InvalidOpcode(byte, ip))?;
 
             // Check if we're in a skipped branch (any ancestor OP_IF false).
             let executing = exec_frame.last().copied().unwrap_or(true);
@@ -339,23 +346,125 @@ impl Vm {
             // we don't execute stack operations.
             match op {
                 // Constants
-                OpCode::Op0 => { gas.consume(gas_costs::CONSTANT)?; if executing { stack.push(StackValue::Int(0)); } ip += 1; }
-                OpCode::Op1 => { gas.consume(gas_costs::CONSTANT)?; if executing { stack.push(StackValue::Int(1)); } ip += 1; }
-                OpCode::Op2 => { gas.consume(gas_costs::CONSTANT)?; if executing { stack.push(StackValue::Int(2)); } ip += 1; }
-                OpCode::Op3 => { gas.consume(gas_costs::CONSTANT)?; if executing { stack.push(StackValue::Int(3)); } ip += 1; }
-                OpCode::Op4 => { gas.consume(gas_costs::CONSTANT)?; if executing { stack.push(StackValue::Int(4)); } ip += 1; }
-                OpCode::Op5 => { gas.consume(gas_costs::CONSTANT)?; if executing { stack.push(StackValue::Int(5)); } ip += 1; }
-                OpCode::Op6 => { gas.consume(gas_costs::CONSTANT)?; if executing { stack.push(StackValue::Int(6)); } ip += 1; }
-                OpCode::Op7 => { gas.consume(gas_costs::CONSTANT)?; if executing { stack.push(StackValue::Int(7)); } ip += 1; }
-                OpCode::Op8 => { gas.consume(gas_costs::CONSTANT)?; if executing { stack.push(StackValue::Int(8)); } ip += 1; }
-                OpCode::Op9 => { gas.consume(gas_costs::CONSTANT)?; if executing { stack.push(StackValue::Int(9)); } ip += 1; }
-                OpCode::Op10 => { gas.consume(gas_costs::CONSTANT)?; if executing { stack.push(StackValue::Int(10)); } ip += 1; }
-                OpCode::Op11 => { gas.consume(gas_costs::CONSTANT)?; if executing { stack.push(StackValue::Int(11)); } ip += 1; }
-                OpCode::Op12 => { gas.consume(gas_costs::CONSTANT)?; if executing { stack.push(StackValue::Int(12)); } ip += 1; }
-                OpCode::Op13 => { gas.consume(gas_costs::CONSTANT)?; if executing { stack.push(StackValue::Int(13)); } ip += 1; }
-                OpCode::Op14 => { gas.consume(gas_costs::CONSTANT)?; if executing { stack.push(StackValue::Int(14)); } ip += 1; }
-                OpCode::Op15 => { gas.consume(gas_costs::CONSTANT)?; if executing { stack.push(StackValue::Int(15)); } ip += 1; }
-                OpCode::Op16 => { gas.consume(gas_costs::CONSTANT)?; if executing { stack.push(StackValue::Int(16)); } ip += 1; }
+                OpCode::Op0 => {
+                    gas.consume(gas_costs::CONSTANT)?;
+                    if executing {
+                        stack.push(StackValue::Int(0));
+                    }
+                    ip += 1;
+                }
+                OpCode::Op1 => {
+                    gas.consume(gas_costs::CONSTANT)?;
+                    if executing {
+                        stack.push(StackValue::Int(1));
+                    }
+                    ip += 1;
+                }
+                OpCode::Op2 => {
+                    gas.consume(gas_costs::CONSTANT)?;
+                    if executing {
+                        stack.push(StackValue::Int(2));
+                    }
+                    ip += 1;
+                }
+                OpCode::Op3 => {
+                    gas.consume(gas_costs::CONSTANT)?;
+                    if executing {
+                        stack.push(StackValue::Int(3));
+                    }
+                    ip += 1;
+                }
+                OpCode::Op4 => {
+                    gas.consume(gas_costs::CONSTANT)?;
+                    if executing {
+                        stack.push(StackValue::Int(4));
+                    }
+                    ip += 1;
+                }
+                OpCode::Op5 => {
+                    gas.consume(gas_costs::CONSTANT)?;
+                    if executing {
+                        stack.push(StackValue::Int(5));
+                    }
+                    ip += 1;
+                }
+                OpCode::Op6 => {
+                    gas.consume(gas_costs::CONSTANT)?;
+                    if executing {
+                        stack.push(StackValue::Int(6));
+                    }
+                    ip += 1;
+                }
+                OpCode::Op7 => {
+                    gas.consume(gas_costs::CONSTANT)?;
+                    if executing {
+                        stack.push(StackValue::Int(7));
+                    }
+                    ip += 1;
+                }
+                OpCode::Op8 => {
+                    gas.consume(gas_costs::CONSTANT)?;
+                    if executing {
+                        stack.push(StackValue::Int(8));
+                    }
+                    ip += 1;
+                }
+                OpCode::Op9 => {
+                    gas.consume(gas_costs::CONSTANT)?;
+                    if executing {
+                        stack.push(StackValue::Int(9));
+                    }
+                    ip += 1;
+                }
+                OpCode::Op10 => {
+                    gas.consume(gas_costs::CONSTANT)?;
+                    if executing {
+                        stack.push(StackValue::Int(10));
+                    }
+                    ip += 1;
+                }
+                OpCode::Op11 => {
+                    gas.consume(gas_costs::CONSTANT)?;
+                    if executing {
+                        stack.push(StackValue::Int(11));
+                    }
+                    ip += 1;
+                }
+                OpCode::Op12 => {
+                    gas.consume(gas_costs::CONSTANT)?;
+                    if executing {
+                        stack.push(StackValue::Int(12));
+                    }
+                    ip += 1;
+                }
+                OpCode::Op13 => {
+                    gas.consume(gas_costs::CONSTANT)?;
+                    if executing {
+                        stack.push(StackValue::Int(13));
+                    }
+                    ip += 1;
+                }
+                OpCode::Op14 => {
+                    gas.consume(gas_costs::CONSTANT)?;
+                    if executing {
+                        stack.push(StackValue::Int(14));
+                    }
+                    ip += 1;
+                }
+                OpCode::Op15 => {
+                    gas.consume(gas_costs::CONSTANT)?;
+                    if executing {
+                        stack.push(StackValue::Int(15));
+                    }
+                    ip += 1;
+                }
+                OpCode::Op16 => {
+                    gas.consume(gas_costs::CONSTANT)?;
+                    if executing {
+                        stack.push(StackValue::Int(16));
+                    }
+                    ip += 1;
+                }
 
                 OpCode::PushData => {
                     gas.consume(gas_costs::CONSTANT)?;
@@ -377,7 +486,9 @@ impl Vm {
                 OpCode::Dup => {
                     gas.consume(gas_costs::STACK)?;
                     if executing {
-                        if stack.is_empty() { return Err(ContractError::StackUnderflow { needed: 1, have: 0 }); }
+                        if stack.is_empty() {
+                            return Err(ContractError::StackUnderflow { needed: 1, have: 0 });
+                        }
                         let top = stack.last().unwrap().clone();
                         stack.push(top);
                     }
@@ -386,7 +497,12 @@ impl Vm {
                 OpCode::Swap => {
                     gas.consume(gas_costs::STACK)?;
                     if executing {
-                        if stack.len() < 2 { return Err(ContractError::StackUnderflow { needed: 2, have: stack.len() }); }
+                        if stack.len() < 2 {
+                            return Err(ContractError::StackUnderflow {
+                                needed: 2,
+                                have: stack.len(),
+                            });
+                        }
                         let len = stack.len();
                         stack.swap(len - 1, len - 2);
                     }
@@ -395,7 +511,9 @@ impl Vm {
                 OpCode::Drop => {
                     gas.consume(gas_costs::STACK)?;
                     if executing {
-                        if stack.is_empty() { return Err(ContractError::StackUnderflow { needed: 1, have: 0 }); }
+                        if stack.is_empty() {
+                            return Err(ContractError::StackUnderflow { needed: 1, have: 0 });
+                        }
                         stack.pop();
                     }
                     ip += 1;
@@ -403,7 +521,12 @@ impl Vm {
                 OpCode::Rot => {
                     gas.consume(gas_costs::STACK)?;
                     if executing {
-                        if stack.len() < 3 { return Err(ContractError::StackUnderflow { needed: 3, have: stack.len() }); }
+                        if stack.len() < 3 {
+                            return Err(ContractError::StackUnderflow {
+                                needed: 3,
+                                have: stack.len(),
+                            });
+                        }
                         let len = stack.len();
                         let a = stack.remove(len - 3);
                         stack.push(a);
@@ -413,11 +536,17 @@ impl Vm {
                 OpCode::Pick | OpCode::Roll => {
                     gas.consume(gas_costs::STACK)?;
                     if executing {
-                        if stack.is_empty() { return Err(ContractError::StackUnderflow { needed: 1, have: 0 }); }
+                        if stack.is_empty() {
+                            return Err(ContractError::StackUnderflow { needed: 1, have: 0 });
+                        }
                         let n = stack.pop().unwrap();
-                        let idx = n.as_int().ok_or_else(|| ContractError::Vm("PICK/ROLL: expected int".into()))?;
+                        let idx = n
+                            .as_int()
+                            .ok_or_else(|| ContractError::Vm("PICK/ROLL: expected int".into()))?;
                         if idx < 0 || idx as usize >= stack.len() {
-                            return Err(ContractError::Vm(format!("PICK/ROLL: index {idx} out of bounds")));
+                            return Err(ContractError::Vm(format!(
+                                "PICK/ROLL: index {idx} out of bounds"
+                            )));
                         }
                         if op == OpCode::Pick {
                             let val = stack[stack.len() - 1 - idx as usize].clone();
@@ -434,20 +563,47 @@ impl Vm {
                 OpCode::Add | OpCode::Sub | OpCode::Mul | OpCode::Div | OpCode::Mod => {
                     gas.consume(gas_costs::ARITHMETIC)?;
                     if executing {
-                        if stack.len() < 2 { return Err(ContractError::StackUnderflow { needed: 2, have: stack.len() }); }
-                        let b = stack.pop().unwrap().coerce_int().ok_or_else(|| ContractError::Vm("arithmetic: expected int".into()))?;
-                        let a = stack.pop().unwrap().coerce_int().ok_or_else(|| ContractError::Vm("arithmetic: expected int".into()))?;
+                        if stack.len() < 2 {
+                            return Err(ContractError::StackUnderflow {
+                                needed: 2,
+                                have: stack.len(),
+                            });
+                        }
+                        let b =
+                            stack.pop().unwrap().coerce_int().ok_or_else(|| {
+                                ContractError::Vm("arithmetic: expected int".into())
+                            })?;
+                        let a =
+                            stack.pop().unwrap().coerce_int().ok_or_else(|| {
+                                ContractError::Vm("arithmetic: expected int".into())
+                            })?;
                         let result = match op {
                             OpCode::Add => a.checked_add(b),
                             OpCode::Sub => a.checked_sub(b),
                             OpCode::Mul => a.checked_mul(b),
-                            OpCode::Div => if b == 0 { None } else { Some(a / b) },
-                            OpCode::Mod => if b == 0 { None } else { Some(a % b) },
+                            OpCode::Div => {
+                                if b == 0 {
+                                    None
+                                } else {
+                                    Some(a / b)
+                                }
+                            }
+                            OpCode::Mod => {
+                                if b == 0 {
+                                    None
+                                } else {
+                                    Some(a % b)
+                                }
+                            }
                             _ => unreachable!(),
                         };
                         match result {
                             Some(v) => stack.push(StackValue::Int(v)),
-                            None => return Err(ContractError::Vm("arithmetic overflow/divide by zero".into())),
+                            None => {
+                                return Err(ContractError::Vm(
+                                    "arithmetic overflow/divide by zero".into(),
+                                ))
+                            }
                         }
                     }
                     ip += 1;
@@ -457,25 +613,40 @@ impl Vm {
                 OpCode::Eq | OpCode::Neq | OpCode::Lt | OpCode::Gt | OpCode::Lte | OpCode::Gte => {
                     gas.consume(gas_costs::COMPARISON)?;
                     if executing {
-                        if stack.len() < 2 { return Err(ContractError::StackUnderflow { needed: 2, have: stack.len() }); }
+                        if stack.len() < 2 {
+                            return Err(ContractError::StackUnderflow {
+                                needed: 2,
+                                have: stack.len(),
+                            });
+                        }
                         let b = stack.pop().unwrap();
                         let a = stack.pop().unwrap();
 
                         let result = match (&a, &b) {
                             // Blob comparison for EQ/NEQ
-                            (StackValue::Blob(ba), StackValue::Blob(bb)) if op == OpCode::Eq || op == OpCode::Neq => {
+                            (StackValue::Blob(ba), StackValue::Blob(bb))
+                                if op == OpCode::Eq || op == OpCode::Neq =>
+                            {
                                 let eq = ba == bb;
-                                if op == OpCode::Eq { eq } else { !eq }
+                                if op == OpCode::Eq {
+                                    eq
+                                } else {
+                                    !eq
+                                }
                             }
                             // Integer comparison (coerce blobs to int)
                             _ => {
-                                let ai = a.coerce_int().ok_or_else(|| ContractError::Vm("comparison: expected int".into()))?;
-                                let bi = b.coerce_int().ok_or_else(|| ContractError::Vm("comparison: expected int".into()))?;
+                                let ai = a.coerce_int().ok_or_else(|| {
+                                    ContractError::Vm("comparison: expected int".into())
+                                })?;
+                                let bi = b.coerce_int().ok_or_else(|| {
+                                    ContractError::Vm("comparison: expected int".into())
+                                })?;
                                 match op {
-                                    OpCode::Eq  => ai == bi,
+                                    OpCode::Eq => ai == bi,
                                     OpCode::Neq => ai != bi,
-                                    OpCode::Lt  => ai < bi,
-                                    OpCode::Gt  => ai > bi,
+                                    OpCode::Lt => ai < bi,
+                                    OpCode::Gt => ai > bi,
                                     OpCode::Lte => ai <= bi,
                                     OpCode::Gte => ai >= bi,
                                     _ => unreachable!(),
@@ -492,18 +663,37 @@ impl Vm {
                     gas.consume(gas_costs::LOGIC)?;
                     if executing {
                         if op == OpCode::Not {
-                            if stack.is_empty() { return Err(ContractError::StackUnderflow { needed: 1, have: 0 }); }
+                            if stack.is_empty() {
+                                return Err(ContractError::StackUnderflow { needed: 1, have: 0 });
+                            }
                             let a = stack.pop().unwrap();
                             stack.push(StackValue::Int(if a.as_bool() { 0 } else { 1 }));
                         } else {
-                            if stack.len() < 2 { return Err(ContractError::StackUnderflow { needed: 2, have: stack.len() }); }
+                            if stack.len() < 2 {
+                                return Err(ContractError::StackUnderflow {
+                                    needed: 2,
+                                    have: stack.len(),
+                                });
+                            }
                             let b = stack.pop().unwrap();
                             let a = stack.pop().unwrap();
                             let result = match op {
-                                OpCode::And     => a.as_int().unwrap_or(0) & b.as_int().unwrap_or(0),
-                                OpCode::Or      => a.as_int().unwrap_or(0) | b.as_int().unwrap_or(0),
-                                OpCode::BoolAnd => if a.as_bool() && b.as_bool() { 1 } else { 0 },
-                                OpCode::BoolOr  => if a.as_bool() || b.as_bool() { 1 } else { 0 },
+                                OpCode::And => a.as_int().unwrap_or(0) & b.as_int().unwrap_or(0),
+                                OpCode::Or => a.as_int().unwrap_or(0) | b.as_int().unwrap_or(0),
+                                OpCode::BoolAnd => {
+                                    if a.as_bool() && b.as_bool() {
+                                        1
+                                    } else {
+                                        0
+                                    }
+                                }
+                                OpCode::BoolOr => {
+                                    if a.as_bool() || b.as_bool() {
+                                        1
+                                    } else {
+                                        0
+                                    }
+                                }
                                 _ => unreachable!(),
                             };
                             stack.push(StackValue::Int(result));
@@ -516,9 +706,13 @@ impl Vm {
                 OpCode::Sha256 | OpCode::Hash256 => {
                     gas.consume(gas_costs::HASH)?;
                     if executing {
-                        if stack.is_empty() { return Err(ContractError::StackUnderflow { needed: 1, have: 0 }); }
+                        if stack.is_empty() {
+                            return Err(ContractError::StackUnderflow { needed: 1, have: 0 });
+                        }
                         let data = stack.pop().unwrap();
-                        let blob = data.as_blob().ok_or_else(|| ContractError::Vm("hash: expected blob".into()))?;
+                        let blob = data
+                            .as_blob()
+                            .ok_or_else(|| ContractError::Vm("hash: expected blob".into()))?;
                         let result = if op == OpCode::Sha256 {
                             sha256_once(blob)
                         } else {
@@ -537,10 +731,19 @@ impl Vm {
                         // For the OMOTE·URA model, this is satisfied if the enclosing
                         // tx's kernel signature is valid (pre-verified by pt-coin::verify).
                         // The VM pops any unused args and pushes the kernel result.
-                        if stack.len() < 2 { return Err(ContractError::StackUnderflow { needed: 2, have: stack.len() }); }
+                        if stack.len() < 2 {
+                            return Err(ContractError::StackUnderflow {
+                                needed: 2,
+                                have: stack.len(),
+                            });
+                        }
                         stack.pop(); // pubkey
                         stack.pop(); // sig evidence
-                        stack.push(StackValue::Int(if ctx.kernel_signature_valid { 1 } else { 0 }));
+                        stack.push(StackValue::Int(if ctx.kernel_signature_valid {
+                            1
+                        } else {
+                            0
+                        }));
                     }
                     ip += 1;
                 }
@@ -549,21 +752,50 @@ impl Vm {
                     if executing {
                         // Script format: <sig1> <sig2> ... <sigM> <M> <pubkey1> ... <pubkeyN> <N> OP_CHECK_MULTISIG
                         // We pop N (top), then N pubkeys, then M, then M sigs.
-                        if stack.is_empty() { return Err(ContractError::StackUnderflow { needed: 1, have: 0 }); }
-                        let n_val = stack.pop().unwrap().as_int().ok_or_else(|| ContractError::Vm("OP_CHECK_MULTISIG: expected N".into()))?;
+                        if stack.is_empty() {
+                            return Err(ContractError::StackUnderflow { needed: 1, have: 0 });
+                        }
+                        let n_val = stack.pop().unwrap().as_int().ok_or_else(|| {
+                            ContractError::Vm("OP_CHECK_MULTISIG: expected N".into())
+                        })?;
                         let n = n_val as usize;
-                        if n == 0 { return Err(ContractError::Vm("OP_CHECK_MULTISIG: N must be >= 1".into())); }
-                        if stack.len() < n { return Err(ContractError::StackUnderflow { needed: n, have: stack.len() }); }
-                        for _ in 0..n { stack.pop(); } // pubkeys
+                        if n == 0 {
+                            return Err(ContractError::Vm(
+                                "OP_CHECK_MULTISIG: N must be >= 1".into(),
+                            ));
+                        }
+                        if stack.len() < n {
+                            return Err(ContractError::StackUnderflow {
+                                needed: n,
+                                have: stack.len(),
+                            });
+                        }
+                        for _ in 0..n {
+                            stack.pop();
+                        } // pubkeys
 
-                        if stack.is_empty() { return Err(ContractError::StackUnderflow { needed: 1, have: 0 }); }
-                        let m_val = stack.pop().unwrap().as_int().ok_or_else(|| ContractError::Vm("OP_CHECK_MULTISIG: expected M".into()))?;
+                        if stack.is_empty() {
+                            return Err(ContractError::StackUnderflow { needed: 1, have: 0 });
+                        }
+                        let m_val = stack.pop().unwrap().as_int().ok_or_else(|| {
+                            ContractError::Vm("OP_CHECK_MULTISIG: expected M".into())
+                        })?;
                         let m = m_val as usize;
                         if m > n {
-                            return Err(ContractError::ThresholdExceedsKeys { threshold: m, key_count: n });
+                            return Err(ContractError::ThresholdExceedsKeys {
+                                threshold: m,
+                                key_count: n,
+                            });
                         }
-                        if stack.len() < m { return Err(ContractError::StackUnderflow { needed: m, have: stack.len() }); }
-                        for _ in 0..m { stack.pop(); } // sigs (binary blobs)
+                        if stack.len() < m {
+                            return Err(ContractError::StackUnderflow {
+                                needed: m,
+                                have: stack.len(),
+                            });
+                        }
+                        for _ in 0..m {
+                            stack.pop();
+                        } // sigs (binary blobs)
 
                         // The actual threshold check: the kernel signature already proves
                         // knowledge of excess = (sum in blindings - sum out blindings).
@@ -571,7 +803,11 @@ impl Vm {
                         // excesses, and the aggregate kernel sig proves threshold knowledge.
                         // If the kernel sig is valid, the threshold is satisfied.
                         gas.consume(gas_costs::SIG_CHECK * m as u64)?;
-                        stack.push(StackValue::Int(if ctx.kernel_signature_valid { 1 } else { 0 }));
+                        stack.push(StackValue::Int(if ctx.kernel_signature_valid {
+                            1
+                        } else {
+                            0
+                        }));
                     }
                     ip += 1;
                 }
@@ -580,16 +816,29 @@ impl Vm {
                 OpCode::CheckLocktime => {
                     gas.consume(gas_costs::TIMELOCK)?;
                     if executing {
-                        if stack.is_empty() { return Err(ContractError::StackUnderflow { needed: 1, have: 0 }); }
-                        let locktime = stack.pop().unwrap().coerce_int().ok_or_else(|| ContractError::Vm("OP_CHECK_LOCKTIME: expected int".into()))?;
+                        if stack.is_empty() {
+                            return Err(ContractError::StackUnderflow { needed: 1, have: 0 });
+                        }
+                        let locktime = stack.pop().unwrap().coerce_int().ok_or_else(|| {
+                            ContractError::Vm("OP_CHECK_LOCKTIME: expected int".into())
+                        })?;
                         if locktime < 0 {
-                            return Err(ContractError::Vm("OP_CHECK_LOCKTIME: negative locktime".into()));
+                            return Err(ContractError::Vm(
+                                "OP_CHECK_LOCKTIME: negative locktime".into(),
+                            ));
                         }
                         let lt = locktime as u64;
                         // If locktime < 500_000_000, it's a block height; else UNIX timestamp.
-                        let current = if lt < 500_000_000 { ctx.block_height } else { ctx.block_timestamp };
+                        let current = if lt < 500_000_000 {
+                            ctx.block_height
+                        } else {
+                            ctx.block_timestamp
+                        };
                         if current < lt {
-                            return Err(ContractError::LocktimeNotSatisfied { required: lt, current });
+                            return Err(ContractError::LocktimeNotSatisfied {
+                                required: lt,
+                                current,
+                            });
                         }
                         // Push the locktime back (for chaining) — Bitcoin does this.
                         stack.push(StackValue::Int(locktime));
@@ -599,14 +848,23 @@ impl Vm {
                 OpCode::CheckSequence => {
                     gas.consume(gas_costs::TIMELOCK)?;
                     if executing {
-                        if stack.is_empty() { return Err(ContractError::StackUnderflow { needed: 1, have: 0 }); }
-                        let seq = stack.pop().unwrap().coerce_int().ok_or_else(|| ContractError::Vm("OP_CHECK_SEQUENCE: expected int".into()))?;
+                        if stack.is_empty() {
+                            return Err(ContractError::StackUnderflow { needed: 1, have: 0 });
+                        }
+                        let seq = stack.pop().unwrap().coerce_int().ok_or_else(|| {
+                            ContractError::Vm("OP_CHECK_SEQUENCE: expected int".into())
+                        })?;
                         if seq < 0 {
-                            return Err(ContractError::Vm("OP_CHECK_SEQUENCE: negative sequence".into()));
+                            return Err(ContractError::Vm(
+                                "OP_CHECK_SEQUENCE: negative sequence".into(),
+                            ));
                         }
                         let required = seq as u64;
                         if ctx.confirmations < required {
-                            return Err(ContractError::SequenceNotMature { required, elapsed: ctx.confirmations });
+                            return Err(ContractError::SequenceNotMature {
+                                required,
+                                elapsed: ctx.confirmations,
+                            });
                         }
                         stack.push(StackValue::Int(seq));
                     }
@@ -625,9 +883,13 @@ impl Vm {
                 OpCode::StateStore => {
                     gas.consume(gas_costs::STATE)?;
                     if executing {
-                        if stack.is_empty() { return Err(ContractError::StackUnderflow { needed: 1, have: 0 }); }
+                        if stack.is_empty() {
+                            return Err(ContractError::StackUnderflow { needed: 1, have: 0 });
+                        }
                         let new_data = stack.pop().unwrap();
-                        let blob = new_data.as_blob().ok_or_else(|| ContractError::Vm("OP_STATE_STORE: expected blob".into()))?;
+                        let blob = new_data.as_blob().ok_or_else(|| {
+                            ContractError::Vm("OP_STATE_STORE: expected blob".into())
+                        })?;
                         new_state = Some(ContractState {
                             owner: state.owner,
                             prior_state_hash: state.hash(),
@@ -650,7 +912,9 @@ impl Vm {
                 OpCode::If => {
                     gas.consume(gas_costs::CONTROL)?;
                     if executing {
-                        if stack.is_empty() { return Err(ContractError::StackUnderflow { needed: 1, have: 0 }); }
+                        if stack.is_empty() {
+                            return Err(ContractError::StackUnderflow { needed: 1, have: 0 });
+                        }
                         let cond = stack.pop().unwrap().as_bool();
                         exec_frame.push(cond);
                         taken_frame.push(cond);
@@ -685,7 +949,9 @@ impl Vm {
                 OpCode::Verify => {
                     gas.consume(gas_costs::CONTROL)?;
                     if executing {
-                        if stack.is_empty() { return Err(ContractError::StackUnderflow { needed: 1, have: 0 }); }
+                        if stack.is_empty() {
+                            return Err(ContractError::StackUnderflow { needed: 1, have: 0 });
+                        }
                         let top = stack.pop().unwrap();
                         if !top.as_bool() {
                             return Err(ContractError::PredicateFalse);
@@ -735,7 +1001,7 @@ fn sha256d(data: &[u8]) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ExecutionContext, GasMeter, gas_costs};
+    use crate::{gas_costs, ExecutionContext, GasMeter};
 
     fn test_ctx() -> ExecutionContext {
         ExecutionContext {
@@ -767,7 +1033,10 @@ mod tests {
     #[test]
     fn neq_fails_predicate() {
         let mut sb = ScriptBuilder::new();
-        sb.push_int(5).push_int(6).push_op(OpCode::Eq).push_op(OpCode::Verify);
+        sb.push_int(5)
+            .push_int(6)
+            .push_op(OpCode::Eq)
+            .push_op(OpCode::Verify);
         let script = sb.build();
         let mut gas = GasMeter::new(1000);
         let result = Vm::execute(&script, &test_state(), &test_ctx(), &mut gas);
@@ -778,9 +1047,13 @@ mod tests {
     fn arithmetic_chain() {
         // (10 + 5) * 3 = 45, 45 > 40 → pass
         let mut sb = ScriptBuilder::new();
-        sb.push_int(10).push_int(5).push_op(OpCode::Add)
-          .push_int(3).push_op(OpCode::Mul)
-          .push_int(40).push_op(OpCode::Gt);
+        sb.push_int(10)
+            .push_int(5)
+            .push_op(OpCode::Add)
+            .push_int(3)
+            .push_op(OpCode::Mul)
+            .push_int(40)
+            .push_op(OpCode::Gt);
         let script = sb.build();
         let mut gas = GasMeter::new(1000);
         let result = Vm::execute(&script, &test_state(), &test_ctx(), &mut gas).unwrap();
@@ -790,11 +1063,11 @@ mod tests {
     #[test]
     fn state_load_and_hash() {
         let mut sb = ScriptBuilder::new();
-        sb.push_op(OpCode::StateLoad)   // push state data
-          .push_op(OpCode::StateHash)    // push state hash
-          .push_op(OpCode::Drop)         // discard state data
-          .push_op(OpCode::Drop)         // discard hash
-          .push_int(1);                  // push 1 (true)
+        sb.push_op(OpCode::StateLoad) // push state data
+            .push_op(OpCode::StateHash) // push state hash
+            .push_op(OpCode::Drop) // discard state data
+            .push_op(OpCode::Drop) // discard hash
+            .push_int(1); // push 1 (true)
         let script = sb.build();
         let mut gas = GasMeter::new(1000);
         let result = Vm::execute(&script, &test_state(), &test_ctx(), &mut gas).unwrap();
@@ -805,14 +1078,14 @@ mod tests {
     fn state_store_transition() {
         // Load state, store new state (append byte), verify.
         let mut sb = ScriptBuilder::new();
-        sb.push_op(OpCode::StateLoad);          // [data]
-        sb.push_data(&[0x77]);                  // [data, 0x77]
-        sb.push_op(OpCode::Swap);               // [0x77, data]
-        // concat: data || 0x77
-        // For simplicity, just store [0x77] as new state
-        sb.push_op(OpCode::Drop);               // [0x77]
-        sb.push_op(OpCode::StateStore);         // store [0x77]
-        sb.push_int(1);                          // push true
+        sb.push_op(OpCode::StateLoad); // [data]
+        sb.push_data(&[0x77]); // [data, 0x77]
+        sb.push_op(OpCode::Swap); // [0x77, data]
+                                  // concat: data || 0x77
+                                  // For simplicity, just store [0x77] as new state
+        sb.push_op(OpCode::Drop); // [0x77]
+        sb.push_op(OpCode::StateStore); // store [0x77]
+        sb.push_int(1); // push true
         let script = sb.build();
         let mut gas = GasMeter::new(1000);
         let result = Vm::execute(&script, &test_state(), &test_ctx(), &mut gas).unwrap();
@@ -820,16 +1093,19 @@ mod tests {
         assert!(result.new_state.is_some());
         let ns = result.new_state.unwrap();
         assert_eq!(ns.data, vec![0x77]);
-        assert_ne!(ns.prior_state_hash, [0u8; 32], "prior state hash must chain");
+        assert_ne!(
+            ns.prior_state_hash, [0u8; 32],
+            "prior state hash must chain"
+        );
     }
 
     #[test]
     fn check_locktime_passes_when_mature() {
         let mut sb = ScriptBuilder::new();
-        sb.push_int(50)  // block height 50 — current is 100
-          .push_op(OpCode::CheckLocktime)
-          .push_op(OpCode::Drop)
-          .push_int(1);
+        sb.push_int(50) // block height 50 — current is 100
+            .push_op(OpCode::CheckLocktime)
+            .push_op(OpCode::Drop)
+            .push_int(1);
         let script = sb.build();
         let mut gas = GasMeter::new(1000);
         let result = Vm::execute(&script, &test_state(), &test_ctx(), &mut gas).unwrap();
@@ -840,23 +1116,29 @@ mod tests {
     fn check_locktime_fails_when_immature() {
         let mut sb = ScriptBuilder::new();
         sb.push_int(200) // block height 200 — current is 100
-          .push_op(OpCode::CheckLocktime);
+            .push_op(OpCode::CheckLocktime);
         let script = sb.build();
         let mut gas = GasMeter::new(1000);
         let result = Vm::execute(&script, &test_state(), &test_ctx(), &mut gas);
-        assert!(matches!(result, Err(ContractError::LocktimeNotSatisfied { required: 200, current: 100 })));
+        assert!(matches!(
+            result,
+            Err(ContractError::LocktimeNotSatisfied {
+                required: 200,
+                current: 100
+            })
+        ));
     }
 
     #[test]
     fn if_else_branching() {
         // if true: push 1; else: push 0; endif → top should be 1
         let mut sb = ScriptBuilder::new();
-        sb.push_int(1)          // true
-          .push_op(OpCode::If)
-          .push_int(1)          // if branch
-          .push_op(OpCode::Else)
-          .push_int(0)          // else branch
-          .push_op(OpCode::EndIf);
+        sb.push_int(1) // true
+            .push_op(OpCode::If)
+            .push_int(1) // if branch
+            .push_op(OpCode::Else)
+            .push_int(0) // else branch
+            .push_op(OpCode::EndIf);
         let script = sb.build();
         let mut gas = GasMeter::new(1000);
         let result = Vm::execute(&script, &test_state(), &test_ctx(), &mut gas).unwrap();

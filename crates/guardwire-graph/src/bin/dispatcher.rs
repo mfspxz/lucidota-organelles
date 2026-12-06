@@ -870,13 +870,10 @@ fn parse_host_config(raw: &Value, config_dir: &Path) -> Result<HostSettings, Str
             ResourcePolicy {
                 allow: strs("allow"),
                 protect: strs("protect"),
-                budgets: Budgets {
-                    disk_bytes: budgets
-                        .get("disk_bytes")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0),
-                    calls: budgets.get("calls").and_then(|v| v.as_u64()).unwrap_or(0),
-                },
+                budgets: Budgets::new(
+                    budgets.get("disk_bytes").and_then(|v| v.as_u64()).unwrap_or(0),
+                    budgets.get("calls").and_then(|v| v.as_u64()).unwrap_or(0),
+                ),
             },
         ));
     }

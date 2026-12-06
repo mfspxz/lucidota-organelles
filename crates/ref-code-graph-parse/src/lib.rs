@@ -93,9 +93,7 @@ impl ParseConfig {
             ));
         }
         if max_file_bytes == 0 {
-            return Err(ParseError::Config(
-                "max_file_bytes must be positive".into(),
-            ));
+            return Err(ParseError::Config("max_file_bytes must be positive".into()));
         }
         Ok(Self {
             layers,
@@ -112,8 +110,15 @@ impl ParseConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParseError {
     Config(String),
-    TooLarge { path: String, bytes: usize, max: usize },
-    Syntax { path: String, message: String },
+    TooLarge {
+        path: String,
+        bytes: usize,
+        max: usize,
+    },
+    Syntax {
+        path: String,
+        message: String,
+    },
 }
 
 impl std::fmt::Display for ParseError {
@@ -508,12 +513,9 @@ impl<'a> Collector<'a> {
                                     Some(tp) => format!("implements_trait:{tp}"),
                                     None => "implements_for".to_string(),
                                 };
-                                self.out.impl_edges.push((
-                                    id.clone(),
-                                    pred,
-                                    self_ty.clone(),
-                                    line,
-                                ));
+                                self.out
+                                    .impl_edges
+                                    .push((id.clone(), pred, self_ty.clone(), line));
                             }
                             if self.cfg.has(Layer::CallGraph) {
                                 let mut v = CallVisitor {
@@ -953,8 +955,8 @@ impl Organelle for CodeGraphParse {
                         .map_err(|e| OrganelleError::failed(e.to_string()))?;
                 let files: Vec<SourceFile> = serde_json::from_value(input["files"].clone())
                     .map_err(|e| OrganelleError::failed(format!("files: {e}")))?;
-                let graph = parse_files(&cfg, &files)
-                    .map_err(|e| OrganelleError::failed(e.to_string()))?;
+                let graph =
+                    parse_files(&cfg, &files).map_err(|e| OrganelleError::failed(e.to_string()))?;
                 serde_json::to_value(&graph)
                     .map_err(|e| OrganelleError::failed(format!("serialize: {e}")))
             }
@@ -1032,8 +1034,9 @@ pub fn compute(p: Point) -> i32 {
             .nodes
             .iter()
             .any(|n| n.kind == "external" && n.name == "unknown_external"));
-        assert!(g.assertions.iter().any(|a| a.predicate == "takes_type"
-            && a.subject.as_node() == Some(compute.id.as_str())));
+        assert!(g.assertions.iter().any(
+            |a| a.predicate == "takes_type" && a.subject.as_node() == Some(compute.id.as_str())
+        ));
         let g2 = parse_files(&cfg(), &files).unwrap();
         assert_eq!(
             serde_json::to_string(&g).unwrap(),

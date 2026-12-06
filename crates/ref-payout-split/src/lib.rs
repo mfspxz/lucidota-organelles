@@ -153,9 +153,7 @@ impl RemainderRule {
     pub fn tag(&self) -> String {
         match self {
             RemainderRule::LargestRemainder { tie_break } => match tie_break {
-                TieBreak::EarliestInTable => {
-                    "largest_remainder/earliest_in_table".to_string()
-                }
+                TieBreak::EarliestInTable => "largest_remainder/earliest_in_table".to_string(),
                 TieBreak::LowestPartyId => "largest_remainder/lowest_party_id".to_string(),
             },
             RemainderRule::EntireRemainderTo { party } => {
@@ -373,10 +371,7 @@ impl<M: PayoutMode> SplitEntry<M> {
         self.is_simulated
     }
     pub fn part_of(&self, party: &PartyId) -> Option<u64> {
-        self.parts
-            .iter()
-            .find(|(p, _)| p == party)
-            .map(|(_, c)| *c)
+        self.parts.iter().find(|(p, _)| p == party).map(|(_, c)| *c)
     }
     /// Recompute the split from the recorded gross + table + rule and
     /// check the recorded parts and flag against it.
@@ -626,8 +621,8 @@ pub mod jsonl {
         }
 
         pub fn from_json(line: &str) -> Result<SplitEntry<M>, SplitError> {
-            let rec: EntryRecord = serde_json::from_str(line)
-                .map_err(|e| SplitError::BadRecord(e.to_string()))?;
+            let rec: EntryRecord =
+                serde_json::from_str(line).map_err(|e| SplitError::BadRecord(e.to_string()))?;
             Self::from_record(rec)
         }
     }
@@ -684,8 +679,8 @@ mod surface {
     use super::*;
     use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
     use organelle_manifest::{
-        Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport,
-        Valence, MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
+        Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence,
+        MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
     };
     use serde_json::{json, Value};
     use std::sync::Arc;
@@ -783,18 +778,14 @@ mod surface {
             let weight = item["weight"].as_u64().ok_or_else(|| {
                 OrganelleError::new("rejected", "table entry weight must be a u64")
             })?;
-            entries.push((
-                PartyId::new(party).map_err(rejected)?,
-                weight,
-            ));
+            entries.push((PartyId::new(party).map_err(rejected)?, weight));
         }
         SplitTable::new(entries).map_err(rejected)
     }
 
     fn parse_rule(input: &Value) -> Result<RemainderRule, OrganelleError> {
-        let rec: RuleRecord = serde_json::from_value(input["rule"].clone()).map_err(|e| {
-            OrganelleError::new("rejected", format!("rule: {e}"))
-        })?;
+        let rec: RuleRecord = serde_json::from_value(input["rule"].clone())
+            .map_err(|e| OrganelleError::new("rejected", format!("rule: {e}")))?;
         rule_from_record(&rec).map_err(rejected)
     }
 
@@ -819,9 +810,7 @@ mod surface {
                     let rule = parse_rule(&input)?;
                     let memo = input["memo"].as_str().map(|s| s.to_string());
                     let mut ledger = SplitLedger::<Simulated>::new();
-                    let seq = ledger
-                        .append(gross, table, rule, memo)
-                        .map_err(rejected)?;
+                    let seq = ledger.append(gross, table, rule, memo).map_err(rejected)?;
                     let entry = &ledger.entries()[seq as usize];
                     Ok(json!({
                         "seq": entry.seq(),
@@ -832,10 +821,8 @@ mod surface {
                     }))
                 }
                 "verify_entry" => {
-                    let rec: super::EntryRecord =
-                        serde_json::from_value(input["entry"].clone()).map_err(|e| {
-                            OrganelleError::new("rejected", format!("entry: {e}"))
-                        })?;
+                    let rec: super::EntryRecord = serde_json::from_value(input["entry"].clone())
+                        .map_err(|e| OrganelleError::new("rejected", format!("entry: {e}")))?;
                     let entry = SplitEntry::<Simulated>::from_record(rec).map_err(rejected)?;
                     Ok(json!({
                         "valid": true,
@@ -945,7 +932,9 @@ mod tests {
         let mut ledger = SplitLedger::<Simulated>::new();
         let t = table(&[("customer", 69), ("driver", 26), ("platform", 5)]);
         ledger.append(1000, t.clone(), lr(), None).unwrap();
-        ledger.append(999, t, lr(), Some("odd".to_string())).unwrap();
+        ledger
+            .append(999, t, lr(), Some("odd".to_string()))
+            .unwrap();
         let text = ledger.to_jsonl();
         let loaded = SplitLedger::<Simulated>::from_jsonl(&text).unwrap();
         assert_eq!(loaded.entries(), ledger.entries());

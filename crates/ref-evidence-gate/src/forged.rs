@@ -6,4 +6,6 @@
 
 pub mod evidence_gate;
 
-pub use evidence_gate::{classify_claim, classify_status, gate, ClaimClass, GateVerdict, StatusClass};
+pub use evidence_gate::{
+    classify_claim, classify_status, gate, ClaimClass, GateVerdict, StatusClass,
+};

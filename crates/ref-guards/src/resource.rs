@@ -31,9 +31,21 @@ impl Op {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct Budgets { pub disk_bytes: u64, pub calls: u64 }
+pub struct Budgets { disk_bytes: u64, calls: u64 }
+impl Budgets {
+    /// R04 (v4 pattern, as Claim/Job): fields are private — a budget cannot be
+    /// mutated after construction; the values a guard enforces are exactly
+    /// the values its host constructed it with.
+    pub fn new(disk_bytes: u64, calls: u64) -> Self { Self { disk_bytes, calls } }
+    pub fn disk_bytes(&self) -> u64 { self.disk_bytes }
+    pub fn calls(&self) -> u64 { self.calls }
+}
 #[derive(Clone, Debug, Default)]
-pub struct Usage { pub disk_bytes: u64, pub calls: u64 }
+pub struct Usage { disk_bytes: u64, calls: u64 }
+impl Usage {
+    pub fn disk_bytes(&self) -> u64 { self.disk_bytes }
+    pub fn calls(&self) -> u64 { self.calls }
+}
 
 /// Lexical normalization: components, `.` dropped, `..` resolved. None if `..` escapes the
 /// root or the path is relative — unresolvable means denied, never guessed.

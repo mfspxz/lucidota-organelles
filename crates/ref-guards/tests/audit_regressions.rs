@@ -120,6 +120,28 @@ fn idempotent_enqueue_validates_contract_and_kind_on_hit() {
 }
 
 #[test]
+fn w09_bound_enqueue_refuses_same_key_different_payload() {
+    // W09: content-bound idempotency. Same key + same payload returns
+    // the existing job; same key + a different payload is a conflict
+    // error — never the silent return of the existing job (the
+    // pre-wiring behaviour on the key-only path).
+    let contracts = workflow::Contracts::new(vec![("q".into(), "a".into())]);
+    let mut book = vec![];
+    let i = workflow::Job::enqueue_idempotent_bound(&mut book, &contracts, "q", "a", "k1", "digest-A", 3).unwrap();
+    assert_eq!(workflow::Job::enqueue_idempotent_bound(&mut book, &contracts, "q", "a", "k1", "digest-A", 3), Ok(i));
+    assert_eq!(book.len(), 1);
+    assert_eq!(
+        workflow::Job::enqueue_idempotent_bound(&mut book, &contracts, "q", "a", "k1", "digest-B", 3),
+        Err(workflow::WorkflowError::IdempotencyConflict));
+    assert_eq!(book.len(), 1, "a conflict must not create or mutate a job");
+    assert_eq!(book[i].payload_digest(), "digest-A");
+    // An empty digest is refused at the bound door.
+    assert_eq!(
+        workflow::Job::enqueue_idempotent_bound(&mut book, &contracts, "q", "a", "k2", "", 3),
+        Err(workflow::WorkflowError::IdempotencyConflict));
+}
+
+#[test]
 fn combine_keeps_the_worse_sources_tag_so_attestation_survives() {
     // Audit: Operator + VerifiedTool combined to tag=None and failed host attestation.
     let root = taint::RootMint::from_secret(&[7u8; 32]);
@@ -136,7 +158,7 @@ fn resource_guard_construction_fails_closed_and_budgets_cannot_overflow() {
     assert!(resource::ResourceGuard::new(vec!["/data".into()], vec!["relative/secret".into()], resource::Budgets::default()).is_err());
     assert!(resource::ResourceGuard::new(vec!["/data".into()], vec!["/data/../../etc".into()], resource::Budgets::default()).is_err());
     // Audit: usage + bytes wrapped past u64::MAX.
-    let mut g = resource::ResourceGuard::new(vec!["/data".into()], vec![], resource::Budgets { disk_bytes: u64::MAX, calls: 10 }).unwrap();
+    let mut g = resource::ResourceGuard::new(vec!["/data".into()], vec![], resource::Budgets::new(u64::MAX, 10)).unwrap();
     let w = |bytes| resource::Op::Write { path: "/data/x".into(), bytes, digest: "d".into() };
     assert!(g.check(&w(u64::MAX)).is_ok());
     assert!(g.check(&w(1)).is_err());
@@ -191,7 +213,8 @@ fn claims_reject_blank_provenance_and_observations_can_be_defeated() {
     // Audit: vec![""] counted as receipted; supersede() rejected promotable Observations.
     assert!(matches!(claims::Claim::new(claims::ClaimState::Claim, "x", vec!["".into()], None), Err(claims::ClaimError::BlankProvenance)));
     let mut obs = claims::Claim::new(claims::ClaimState::Observation, "saw it", vec!["receipt-1".into()], None).unwrap();
-    assert!(obs.supersede("receipt-2").is_ok());
+    let anchor = |e: &str| if e == "receipt-2" { claims::EvidenceVerdict::Proven } else { claims::EvidenceVerdict::Unknown };
+    assert!(obs.supersede("receipt-2", &anchor).is_ok());
     assert!(!obs.promotable());
 }
 
@@ -202,7 +225,7 @@ fn pipeline_derives_action_class_from_the_operation() {
     // instruction facing a Write op is denied by the op's own derived class.
     use ref_guards::pipeline::{execute, Outcome};
     let root = taint::RootMint::from_secret(&[7u8; 32]);
-    let mut resources = resource::ResourceGuard::new(vec!["/data".into()], vec![], resource::Budgets { disk_bytes: 1000, calls: 10 }).unwrap();
+    let mut resources = resource::ResourceGuard::new(vec!["/data".into()], vec![], resource::Budgets::new(1000, 10)).unwrap();
     let op = resource::Op::Write { path: "/data/x".into(), bytes: 1, digest: "d".into() };
     let pkt = packet::ControlPacket::mint(&key(), &grant("z", packet::AuthorityClass::Operator), "lane", "act", packet::Effect::ReceiptWrite, packet::AuthorityClass::Operator,
         &packet::op_digest("act", packet::Effect::ReceiptWrite, &op), None, Some(600), 0).unwrap();

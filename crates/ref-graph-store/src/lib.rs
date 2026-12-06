@@ -71,7 +71,14 @@ use organelle_manifest::{
 
 /// Node classes in typed-traits-v1.
 pub const CLASSES: &[&str] = &[
-    "Authority", "Community", "Funder", "Lease", "Operator", "Person", "Place", "Program",
+    "Authority",
+    "Community",
+    "Funder",
+    "Lease",
+    "Operator",
+    "Person",
+    "Place",
+    "Program",
     "Vehicle",
 ];
 
@@ -226,7 +233,9 @@ impl Assertion {
             ));
         }
         if predicate.trim().is_empty() {
-            return Err(GraphError::Invalid("predicate must be non-empty".to_string()));
+            return Err(GraphError::Invalid(
+                "predicate must be non-empty".to_string(),
+            ));
         }
         if provenance.trim().is_empty() {
             return Err(GraphError::Invalid(
@@ -561,7 +570,9 @@ impl<S: Store> GraphStore<S> {
             return Err(GraphError::Invalid("node id must be non-empty".to_string()));
         }
         if class.trim().is_empty() {
-            return Err(GraphError::Invalid("node class must be non-empty".to_string()));
+            return Err(GraphError::Invalid(
+                "node class must be non-empty".to_string(),
+            ));
         }
         self.store.put_node(NodeDecl { id, class, traits })
     }
@@ -928,15 +939,14 @@ impl Organelle for GraphStoreOrganelle {
             GraphError::Store(m) => OrganelleError::failed(m),
         };
         fn to_json<T: Serialize>(v: &T) -> Result<Value, OrganelleError> {
-            serde_json::to_value(v)
-                .map_err(|e| OrganelleError::failed(format!("serialize: {e}")))
+            serde_json::to_value(v).map_err(|e| OrganelleError::failed(format!("serialize: {e}")))
         }
         match op {
             "declare_node" => {
                 let id = req_str(&input, "id")?;
                 let class = req_str(&input, "class")?;
-                let traits: Vec<String> = serde_json::from_value(input["traits"].clone())
-                    .unwrap_or_default();
+                let traits: Vec<String> =
+                    serde_json::from_value(input["traits"].clone()).unwrap_or_default();
                 let node = store.declare_node(id, class, traits).map_err(fail)?;
                 to_json(&node)
             }
@@ -944,9 +954,8 @@ impl Organelle for GraphStoreOrganelle {
                 let subject = Term::node(req_str(&input, "subject")?);
                 let predicate = req_str(&input, "predicate")?;
                 let object = term_from_json(&input["object"])?;
-                let state: State = serde_json::from_value(input["state"].clone()).map_err(|e| {
-                    OrganelleError::new("rejected", format!("state: {e}"))
-                })?;
+                let state: State = serde_json::from_value(input["state"].clone())
+                    .map_err(|e| OrganelleError::new("rejected", format!("state: {e}")))?;
                 let provenance = req_str(&input, "provenance")?;
                 let a = store
                     .assert(
@@ -1107,9 +1116,7 @@ mod tests {
         assert_eq!(hits[0].state, State::Unknown);
 
         // Filtered lookup (subject only).
-        let hits = g
-            .lookup(&Query::new().subject(n("park_board")))
-            .unwrap();
+        let hits = g.lookup(&Query::new().subject(n("park_board"))).unwrap();
         assert_eq!(hits.len(), 2);
         assert!(hits.iter().any(|a| a.state == State::Unknown));
         assert!(hits.iter().any(|a| a.state == State::Claimed));
@@ -1129,10 +1136,7 @@ mod tests {
         // List.
         let all = g.list().unwrap();
         assert_eq!(all.len(), 4);
-        assert_eq!(
-            all.iter().filter(|a| a.state == State::Unknown).count(),
-            2
-        );
+        assert_eq!(all.iter().filter(|a| a.state == State::Unknown).count(), 2);
 
         // Stats count the unknown mass as a number.
         let stats = g.stats().unwrap();
@@ -1196,12 +1200,26 @@ mod tests {
     fn traversal_depth_bound_is_exact() {
         let mut g = GraphStore::new(MemoryStore::new());
         for (s, o) in [("a", "b"), ("b", "c"), ("c", "d"), ("d", "b")] {
-            g.assert(n(s), "touches", n(o), State::Claimed, "test:chain", None, None)
-                .unwrap();
+            g.assert(
+                n(s),
+                "touches",
+                n(o),
+                State::Claimed,
+                "test:chain",
+                None,
+                None,
+            )
+            .unwrap();
         }
         let t0 = g.traverse("a", 0, Direction::Out, None).unwrap();
         assert_eq!(t0.assertions.len(), 0);
-        assert_eq!(t0.reached, vec![ReachedNode { id: "a".into(), depth: 0 }]);
+        assert_eq!(
+            t0.reached,
+            vec![ReachedNode {
+                id: "a".into(),
+                depth: 0
+            }]
+        );
 
         let t1 = g.traverse("a", 1, Direction::Out, None).unwrap();
         assert_eq!(t1.assertions.len(), 1);
@@ -1216,10 +1234,7 @@ mod tests {
         assert_eq!(t3.reached.len(), 4);
         // b was reached at depth 1 and stays there, despite the
         // d→b cycle edge at depth 3 also being included.
-        assert_eq!(
-            t3.reached.iter().find(|r| r.id == "b").unwrap().depth,
-            1
-        );
+        assert_eq!(t3.reached.iter().find(|r| r.id == "b").unwrap().depth, 1);
 
         // Depth beyond the graph's diameter changes nothing.
         let t9 = g.traverse("a", 9, Direction::Out, None).unwrap();
@@ -1240,20 +1255,36 @@ mod tests {
     fn provenance_and_state_survive_every_query_shape() {
         let mut g = harbour_green();
         let shapes: Vec<Value> = vec![
-            serde_json::to_value(g.point(&n("park_board"), "permits", &n("cute_city"), None).unwrap()).unwrap(),
+            serde_json::to_value(
+                g.point(&n("park_board"), "permits", &n("cute_city"), None)
+                    .unwrap(),
+            )
+            .unwrap(),
             serde_json::to_value(g.by_predicate("contains", None).unwrap()).unwrap(),
-            serde_json::to_value(g.lookup(&Query::new().subject(n("park_board"))).unwrap()).unwrap(),
+            serde_json::to_value(g.lookup(&Query::new().subject(n("park_board"))).unwrap())
+                .unwrap(),
             serde_json::to_value(g.neighbors("cute_city", Direction::Both, None).unwrap()).unwrap(),
-            serde_json::to_value(g.traverse("park_board", 2, Direction::Both, None).unwrap().assertions).unwrap(),
+            serde_json::to_value(
+                g.traverse("park_board", 2, Direction::Both, None)
+                    .unwrap()
+                    .assertions,
+            )
+            .unwrap(),
             serde_json::to_value(g.list().unwrap()).unwrap(),
         ];
         for shape in &shapes {
             let arr = shape.as_array().expect("query results are arrays");
             assert!(!arr.is_empty());
             for el in arr {
-                assert_eq!(el["provenance"].as_str().map(str::is_empty), Some(false),
-                    "every assertion carries a non-empty provenance: {el}");
-                assert!(el["state"].is_string(), "every assertion carries its state: {el}");
+                assert_eq!(
+                    el["provenance"].as_str().map(str::is_empty),
+                    Some(false),
+                    "every assertion carries a non-empty provenance: {el}"
+                );
+                assert!(
+                    el["state"].is_string(),
+                    "every assertion carries its state: {el}"
+                );
             }
         }
     }
@@ -1265,11 +1296,41 @@ mod tests {
     #[test]
     fn determinism_byte_identical() {
         let facts: Vec<(Term, &str, Term, State, &str)> = vec![
-            (n("harbour_green"), "contains", n("splash_pad"), State::Proven, "osm:1"),
-            (n("park_board"), "leases", n("unit"), State::Claimed, "doc:2"),
-            (n("park_board"), "permits", n("cute_city"), State::Unknown, "doc:3"),
-            (n("cute_city"), "touches", n("harbour_green"), State::Claimed, "doc:4"),
-            (n("cute_city"), "operates", n("tricycle_base"), State::Claimed, "doc:5"),
+            (
+                n("harbour_green"),
+                "contains",
+                n("splash_pad"),
+                State::Proven,
+                "osm:1",
+            ),
+            (
+                n("park_board"),
+                "leases",
+                n("unit"),
+                State::Claimed,
+                "doc:2",
+            ),
+            (
+                n("park_board"),
+                "permits",
+                n("cute_city"),
+                State::Unknown,
+                "doc:3",
+            ),
+            (
+                n("cute_city"),
+                "touches",
+                n("harbour_green"),
+                State::Claimed,
+                "doc:4",
+            ),
+            (
+                n("cute_city"),
+                "operates",
+                n("tricycle_base"),
+                State::Claimed,
+                "doc:5",
+            ),
         ];
         let build = |order: &[usize]| {
             let mut g = GraphStore::new(MemoryStore::new());
@@ -1286,9 +1347,12 @@ mod tests {
             vec![
                 serde_json::to_string(&g.list().unwrap()).unwrap(),
                 serde_json::to_string(&g.by_predicate("leases", None).unwrap()).unwrap(),
-                serde_json::to_string(&g.lookup(&Query::new().subject(n("park_board"))).unwrap()).unwrap(),
-                serde_json::to_string(&g.neighbors("cute_city", Direction::Both, None).unwrap()).unwrap(),
-                serde_json::to_string(&g.traverse("park_board", 3, Direction::Both, None).unwrap()).unwrap(),
+                serde_json::to_string(&g.lookup(&Query::new().subject(n("park_board"))).unwrap())
+                    .unwrap(),
+                serde_json::to_string(&g.neighbors("cute_city", Direction::Both, None).unwrap())
+                    .unwrap(),
+                serde_json::to_string(&g.traverse("park_board", 3, Direction::Both, None).unwrap())
+                    .unwrap(),
                 serde_json::to_string(&g.stats().unwrap()).unwrap(),
             ]
         };
@@ -1318,7 +1382,15 @@ mod tests {
             )
             .is_err());
         assert!(g
-            .assert(n("a"), "touches", n("b"), State::Claimed, "src", Some(200), Some(200))
+            .assert(
+                n("a"),
+                "touches",
+                n("b"),
+                State::Claimed,
+                "src",
+                Some(200),
+                Some(200)
+            )
             .is_err());
         // Replay of identical content returns the same record
         // and stores nothing new.
@@ -1416,14 +1488,21 @@ mod tests {
         let run = |g: &mut GraphStore<MemoryStore>| -> Vec<String> {
             vec![
                 serde_json::to_string(&g.list().unwrap()).unwrap(),
-                serde_json::to_string(&g.traverse("park_board", 2, Direction::Both, None).unwrap()).unwrap(),
+                serde_json::to_string(&g.traverse("park_board", 2, Direction::Both, None).unwrap())
+                    .unwrap(),
                 serde_json::to_string(&g.stats().unwrap()).unwrap(),
             ]
         };
         let sql_run = {
             let mut out = Vec::new();
             out.push(serde_json::to_string(&sql.list().unwrap()).unwrap());
-            out.push(serde_json::to_string(&sql.traverse("park_board", 2, Direction::Both, None).unwrap()).unwrap());
+            out.push(
+                serde_json::to_string(
+                    &sql.traverse("park_board", 2, Direction::Both, None)
+                        .unwrap(),
+                )
+                .unwrap(),
+            );
             out.push(serde_json::to_string(&sql.stats().unwrap()).unwrap());
             out
         };

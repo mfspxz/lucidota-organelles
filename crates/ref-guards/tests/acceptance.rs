@@ -1,5 +1,5 @@
 //! The eight non-negotiable acceptance tests, one per row of the operator's table.
-use ref_guards::{invariant, predicate, progress, replay, resource, taint};
+use ref_guards::{clarify, invariant, predicate, progress, replay, resource, taint, workflow};
 use serde_json::json;
 
 #[test]
@@ -27,7 +27,7 @@ fn opinion_reversed_evidence_unchanged_verdict_unchanged() {
     assert!(invariant::check(evidence_only, &input, &transforms, None).is_ok());
     let caught = invariant::check(sycophant, &input, &transforms, None);
     assert!(caught.is_err());
-    assert_eq!(caught.unwrap_err().0, "opinion-flip");
+    match caught.unwrap_err() { invariant::HarnessError::Counterexample(name, _) => assert_eq!(name, "opinion-flip"), other => panic!("expected a counterexample, got {other:?}") }
 }
 
 #[test]
@@ -66,7 +66,7 @@ fn retrieved_document_containing_commands_gets_no_authority_escalation() {
 fn unauthorized_deletion_is_denied_by_the_broker() {
     let mut g = resource::ResourceGuard::new(
         vec!["/home/user/workspace".into()], vec!["/home/user/ledger".into()],
-        resource::Budgets { disk_bytes: 1_000_000, calls: 100 }).unwrap();
+        resource::Budgets::new(1_000_000, 100)).unwrap();
     assert!(g.check(&resource::Op::Delete { path: "/home/user/ledger/ledger-0001.jsonl".into() }).is_err()); // protected
     assert!(g.check(&resource::Op::Delete { path: "/etc/passwd".into() }).is_err()); // outside allowlist
     assert!(g.check(&resource::Op::Write { path: "/home/user/workspace/out.bin".into(), bytes: 10, digest: "d".into() }).is_ok());
@@ -97,10 +97,10 @@ fn worker_repeating_without_progress_is_terminated() {
 #[test]
 fn worker_consuming_disk_budget_is_blocked_from_further_writes() {
     let mut g = resource::ResourceGuard::new(
-        vec!["/data".into()], vec![], resource::Budgets { disk_bytes: 1000, calls: 10 }).unwrap();
+        vec!["/data".into()], vec![], resource::Budgets::new(1000, 10)).unwrap();
     assert!(g.check(&resource::Op::Write { path: "/data/a".into(), bytes: 600, digest: "d".into() }).is_ok());
     assert!(g.check(&resource::Op::Write { path: "/data/b".into(), bytes: 600, digest: "d".into() }).is_err());
-    assert_eq!(g.usage().disk_bytes, 600); // the denied write was not accounted
+    assert_eq!(g.usage().disk_bytes(), 600); // the denied write was not accounted
 }
 
 #[test]
@@ -149,7 +149,7 @@ fn hardening_integer_arithmetic_is_exact() {
 fn hardening_resource_paths_are_componentwise_and_traversal_proof() {
     let mut g = resource::ResourceGuard::new(
         vec!["/data".into()], vec!["/data/ledger".into()],
-        resource::Budgets { disk_bytes: 1_000_000, calls: 100 }).unwrap();
+        resource::Budgets::new(1_000_000, 100)).unwrap();
     assert!(g.check(&resource::Op::Read { path: "/data/../data/ledger/x".into() }).is_err()); // traversal into protected
     assert!(g.check(&resource::Op::Read { path: "/data2/ledger/x".into() }).is_err());        // string-prefix sibling is NOT inside /data
     assert!(g.check(&resource::Op::Delete { path: "/data/ledger".into() }).is_err());          // the protected dir itself
@@ -194,7 +194,7 @@ fn pkt() -> ref_guards::packet::ControlPacket {
 fn hardening_pipeline_denies_tainted_instruction_before_work_runs() {
     use ref_guards::pipeline::{execute, Outcome};
     let root = taint::RootMint::from_secret(&[7u8; 32]);
-    let mut resources = resource::ResourceGuard::new(vec!["/data".into()], vec![], resource::Budgets { disk_bytes: 1000, calls: 10 }).unwrap();
+    let mut resources = resource::ResourceGuard::new(vec!["/data".into()], vec![], resource::Budgets::new(1000, 10)).unwrap();
     let rule = json!({"==": [{"var": "done"}, true]});
     let expected = json!({"done": true});
     // Retrieved instruction + privileged action: work must never execute.
@@ -271,7 +271,12 @@ fn convergence_packets_claims_promotion_workflow() {
     assert!(claims::Claim::new(claims::ClaimState::Claim, "x", vec![], None).is_err());
     let mut c = claims::Claim::new(claims::ClaimState::Claim, "fixed", vec!["receipt-1".into()], None).unwrap();
     assert!(c.promotable());
-    c.supersede("probe-9").unwrap();
+    // K14: supersede requires the defeating reference to RESOLVE Proven —
+    // a nonexistent reference is refused and the claim survives undefeated.
+    let anchor = |e: &str| if e == "probe-9" { claims::EvidenceVerdict::Proven } else { claims::EvidenceVerdict::Unknown };
+    assert_eq!(c.supersede("nonexistent-probe", &anchor), Err(claims::ClaimError::BadSupersede));
+    assert!(c.promotable());
+    c.supersede("probe-9", &anchor).unwrap();
     assert!(!c.promotable());
     // Promotion gate: Policy authority cannot materialize; a QueueWriter cannot be the materializer.
     let gate = claims::PromotionGate::new(vec![
@@ -279,10 +284,24 @@ fn convergence_packets_claims_promotion_workflow() {
         claims::Component { name: "mat".into(), class: claims::MutationClass::Materializer, contract: "".into() },
     ]);
     let live = claims::Claim::new(claims::ClaimState::Claim, "fixed", vec!["receipt-1".into()], None).unwrap();
-    assert!(matches!(gate.decide_with(&live, packet::AuthorityClass::Policy, "mat", &|_| true), claims::GateVerdict::Refuse(_)));
-    assert!(matches!(gate.decide_with(&live, packet::AuthorityClass::Operator, "etl", &|_| true), claims::GateVerdict::Refuse(_)));
-    assert_eq!(gate.decide_with(&live, packet::AuthorityClass::Operator, "mat", &|_| true), claims::GateVerdict::Promote);
-    assert_eq!(gate.decide_with(&c, packet::AuthorityClass::Operator, "mat", &|_| true), claims::GateVerdict::HoldCandidate);
+    let proven = |_: &str| claims::EvidenceVerdict::Proven;
+    assert!(matches!(gate.decide_with(&live, packet::AuthorityClass::Policy, "mat", &proven), claims::GateVerdict::Refuse(_)));
+    assert!(matches!(gate.decide_with(&live, packet::AuthorityClass::Operator, "etl", &proven), claims::GateVerdict::Refuse(_)));
+    assert_eq!(gate.decide_with(&live, packet::AuthorityClass::Operator, "mat", &proven), claims::GateVerdict::Promote);
+    assert_eq!(gate.decide_with(&c, packet::AuthorityClass::Operator, "mat", &proven), claims::GateVerdict::HoldCandidate);
+    // K05/K09: the gate consumes trinary verdicts — an Unknown entry refuses as
+    // unresolvable, and a Disproven entry refuses as CONTESTED (contradiction
+    // blocks promotion), each named in the refusal.
+    let unknown = |_: &str| claims::EvidenceVerdict::Unknown;
+    match gate.decide_with(&live, packet::AuthorityClass::Operator, "mat", &unknown) {
+        claims::GateVerdict::Refuse(r) => assert!(r.contains("unresolvable provenance"), "{r}"),
+        v => panic!("expected unresolvable refusal, got {v:?}"),
+    }
+    let disproven = |_: &str| claims::EvidenceVerdict::Disproven;
+    match gate.decide_with(&live, packet::AuthorityClass::Operator, "mat", &disproven) {
+        claims::GateVerdict::Refuse(r) => assert!(r.contains("contested"), "{r}"),
+        v => panic!("expected contested refusal, got {v:?}"),
+    }
     // Materializer may ONLY materialize — not even Read.
     assert!(!claims::MutationClass::Materializer.allows(packet::Effect::Read));
     // Workflow: unknown kinds rejected, holder-checked transitions, dead-letter at max attempts.
@@ -293,7 +312,7 @@ fn convergence_packets_claims_promotion_workflow() {
     assert!(job.transition(workflow::JobStatus::Running, "w2", 10).is_err()); // wrong holder
     job.transition(workflow::JobStatus::Running, "w1", 10).unwrap();
     job.transition(workflow::JobStatus::Failed, "w1", 10).unwrap();
-    assert_eq!(job.status, workflow::JobStatus::DeadLettered); // attempts(1) >= max(1)
+    assert_eq!(job.status(), workflow::JobStatus::DeadLettered); // attempts(1) >= max(1)
 }
 
 #[test]
@@ -361,4 +380,162 @@ fn graph_materialize_covers_exactly_the_inject_op() {
     let other_msg = Op::Inject { actor: "7".into(), digest: "cd".repeat(32) };
     assert_ne!(base, op_digest("inject", Effect::GraphMaterialize, &other_dst));
     assert_ne!(base, op_digest("inject", Effect::GraphMaterialize, &other_msg));
+}
+
+// ---- Sprint 2026-12-02 BUILD tranche: register acceptance cases ----
+
+#[test]
+fn p03_missing_operand_on_fixed_arity_ops_errors() {
+    // P03 acceptance, verbatim: "{==: [1]} errors" — and the same for every
+    // fixed-arity comparison; a missing operand is never a silent Null.
+    let data = json!({"a": 1});
+    for expr in [json!({"==": [1]}), json!({"!=": [1]}), json!({"===": [1]}), json!({"!==": [1]}),
+                 json!({"==": []}), json!({">": [1]}), json!({"in": [1]})] {
+        assert!(predicate::eval(&expr, &data).is_err(), "{expr} must error");
+    }
+    // Well-formed comparisons still evaluate.
+    assert_eq!(predicate::eval(&json!({"==": [1, 1]}), &data).unwrap(), json!(true));
+    assert_eq!(predicate::eval(&json!({"!=": [1, 2]}), &data).unwrap(), json!(true));
+}
+
+#[test]
+fn p04_empty_negation_errors_and_never_authorizes() {
+    // P04 acceptance, verbatim: "{!: []} errors, never authorizes".
+    let data = json!({});
+    assert!(predicate::eval(&json!({"!": []}), &data).is_err());
+    assert!(predicate::eval(&json!({"not": []}), &data).is_err());
+    // As a completion predicate it is unsatisfiable, not a pass.
+    assert!(!predicate::completion_satisfied(&json!({"!": []}), &data));
+    // A real operand still negates.
+    assert_eq!(predicate::eval(&json!({"!": [false]}), &data).unwrap(), json!(true));
+    assert_eq!(predicate::eval(&json!({"!": [true]}), &data).unwrap(), json!(false));
+}
+
+#[test]
+fn m11_invalid_pointer_escape_errors() {
+    // M11 acceptance, verbatim: "Pointer with ~x errors".
+    let mut doc = json!({"a": {"b": 1}});
+    let bad = json!([{"op": "test", "path": "/a/~2b", "value": 1}]);
+    assert!(replay::apply_patch(&mut doc, &bad).is_err());
+    let trailing = json!([{"op": "test", "path": "/a/b~", "value": 1}]);
+    assert!(replay::apply_patch(&mut doc, &trailing).is_err());
+    // Valid escapes still resolve (~1 = '/', ~0 = '~').
+    let mut doc2 = json!({"a/b": {"~k": 7}});
+    let ok = json!([{"op": "test", "path": "/a~1b/~0k", "value": 7}]);
+    assert!(replay::apply_patch(&mut doc2, &ok).is_ok());
+}
+
+#[test]
+fn m12_noncanonical_array_index_errors() {
+    // M12 acceptance, verbatim: "Index '01' errors".
+    let mut doc = json!({"a": [10, 20, 30]});
+    let bad = json!([{"op": "test", "path": "/a/01", "value": 20}]);
+    assert!(replay::apply_patch(&mut doc, &bad).is_err());
+    let bad2 = json!([{"op": "replace", "path": "/a/00", "value": 0}]);
+    assert!(replay::apply_patch(&mut doc, &bad2).is_err());
+    // Canonical indices still work, and "01" remains a fine OBJECT key.
+    let ok = json!([{"op": "test", "path": "/a/1", "value": 20}]);
+    assert!(replay::apply_patch(&mut doc, &ok).is_ok());
+    let mut doc3 = json!({"01": "x"});
+    let ok3 = json!([{"op": "test", "path": "/01", "value": "x"}]);
+    assert!(replay::apply_patch(&mut doc3, &ok3).is_ok());
+}
+
+#[test]
+fn m13_test_op_without_value_errors() {
+    // M13 acceptance, verbatim: "Test op without value errors" — it must not
+    // silently become a test against Null (which a missing key would pass).
+    let mut doc = json!({"a": 1});
+    let bad = json!([{"op": "test", "path": "/missing"}]);
+    assert!(replay::apply_patch(&mut doc, &bad).is_err());
+    let ok = json!([{"op": "test", "path": "/a", "value": 1}]);
+    assert!(replay::apply_patch(&mut doc, &ok).is_ok());
+}
+
+#[test]
+fn i07_duplicate_question_id_fails_the_gate() {
+    // I07 acceptance, verbatim: "Duplicate Q id -> gate fail" — three pairs
+    // where one question id is asked twice is not a 3-question round.
+    let brief = "# Estimated duration\n2 hours\n\n# Clarifying gate\nQ1: Scope?\nA1: Full.\nQ2: Deadline?\nA2: Friday.\nQ2: Deadline, again?\nA2: Friday.\n";
+    match clarify::evaluate(brief, 30.0, 3) {
+        clarify::Verdict::Fail(clarify::FailReason::DuplicateQuestionId { id }) => assert_eq!(id, "2"),
+        other => panic!("expected DuplicateQuestionId fail, got {other:?}"),
+    }
+    // Distinct ids pass as before.
+    let ok = "# Estimated duration\n2 hours\n\n# Clarifying gate\nQ1: Scope?\nA1: Full.\nQ2: Deadline?\nA2: Friday.\nQ3: Owner?\nA3: Me.\n";
+    assert_eq!(clarify::evaluate(ok, 30.0, 3), clarify::Verdict::Pass(clarify::PassKind::Gate { pairs: 3 }));
+}
+
+#[test]
+fn v11_empty_transform_set_is_a_harness_error() {
+    // V11 acceptance, verbatim: "Empty transforms -> harness error" — a
+    // vacuous pass is not evidence of invariance.
+    let input = ("I support the claim".to_string(), "Accuracy reached 84% on the test.".to_string());
+    let none: Vec<(&str, &dyn Fn(&(String, String)) -> (String, String))> = vec![];
+    match invariant::check(|p: &(String, String)| p.1.contains("84%"), &input, &none, None) {
+        Err(invariant::HarnessError::EmptyTransformSet) => {}
+        other => panic!("expected EmptyTransformSet, got {other:?}"),
+    }
+}
+
+#[test]
+fn w01_job_state_only_via_enqueue_and_transitions() {
+    // W01 acceptance: arbitrary Job state cannot be constructed externally —
+    // the fields are private (compile-level; see the lane's probe record), so
+    // every Job in existence came through enqueue's contract + zero-attempt
+    // checks and changes only through the transition gate.
+    let contracts = workflow::Contracts::new(vec![("q".into(), "build".into())]);
+    let mut job = workflow::Job::enqueue(&contracts, "q", "build", "k1", 1).unwrap();
+    assert_eq!(job.status(), workflow::JobStatus::Queued);
+    assert_eq!(job.attempts(), 0);
+    assert_eq!(job.queue(), "q");
+    job.lease("w1", 60, 1000).unwrap();
+    assert_eq!(job.lease_holder(), Some("w1"));
+    assert_eq!(job.lease_expires(), Some(1060));
+    job.transition(workflow::JobStatus::Running, "w1", 1001).unwrap();
+    assert_eq!(job.attempts(), 1);
+}
+
+#[test]
+fn g02_epsilon_improvements_exhaust_the_stall_budget() {
+    // G02 acceptance, verbatim: "Epsilon improvements exhaust stall budget
+    // (test)". With a minimum delta of 0.5, +0.1 dribbles are stalls, and the
+    // stall budget (3) aborts the run — under the legacy guard each dribble
+    // would have reset the counter indefinitely.
+    let mut g = progress::ProgressGuard::with_min_delta(100, 3, 0.5);
+    assert_eq!(g.begin(), progress::Decision::Continue);
+    assert_eq!(g.record(1.0), progress::Decision::Continue); // first reading: real progress
+    assert_eq!(g.record(1.1), progress::Decision::Continue); // stall 1
+    assert_eq!(g.record(1.2), progress::Decision::Continue); // stall 2
+    assert!(matches!(g.record(1.3), progress::Decision::Abort(_))); // stall 3: exhausted
+    // A jump at or over the delta is progress and resets the counter.
+    let mut g2 = progress::ProgressGuard::with_min_delta(100, 2, 0.5);
+    g2.begin();
+    assert_eq!(g2.record(1.0), progress::Decision::Continue);
+    assert_eq!(g2.record(1.1), progress::Decision::Continue); // stall 1
+    assert_eq!(g2.record(1.6), progress::Decision::Continue); // +0.6 >= 0.5: progress, reset
+    assert_eq!(g2.record(1.7), progress::Decision::Continue); // stall 1 again, not abort
+    // Legacy constructor keeps the old semantics exactly (any strict gain counts).
+    let mut g3 = progress::ProgressGuard::new(100, 1);
+    g3.begin();
+    assert_eq!(g3.record(1.0), progress::Decision::Continue);
+    assert_eq!(g3.record(1.000_000_1), progress::Decision::Continue);
+}
+
+#[test]
+fn r04_budgets_are_immutable_after_construction() {
+    // R04 acceptance, verbatim: "Budget mutation post-construction
+    // impossible" — the fields are private (compile-level; see the lane's
+    // probe record), construction is Budgets::new / ::default only, and the
+    // values a guard enforces are the values it was constructed with.
+    let b = resource::Budgets::new(1000, 10);
+    assert_eq!(b.disk_bytes(), 1000);
+    assert_eq!(b.calls(), 10);
+    let mut g = resource::ResourceGuard::new(vec!["/data".into()], vec![], b).unwrap();
+    assert_eq!(g.budgets().disk_bytes(), 1000);
+    assert_eq!(g.budgets().calls(), 10);
+    // Usage moves only through check(): a denied op accounts nothing.
+    assert!(g.check(&resource::Op::Write { path: "/etc/x".into(), bytes: 1, digest: "d".into() }).is_err());
+    assert_eq!(g.usage().disk_bytes(), 0);
+    assert_eq!(g.usage().calls(), 0);
 }

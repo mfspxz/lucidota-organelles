@@ -36,14 +36,33 @@ impl Claim {
     }
     /// In-place defeat (R-1): appended to the claim's own provenance; text preserved;
     /// a defeated claim can never promote again.
-    pub fn supersede(&mut self, by: impl Into<String>) -> Result<(), ClaimError> {
+    ///
+    /// K14: the defeating reference must RESOLVE — `resolve(by)` must return
+    /// [`EvidenceVerdict::Proven`], the same discipline the Claim Reconciler
+    /// enforces in its domain (a superseding probe must hash-match a real
+    /// artifact). A supersede naming a nonexistent or disproven reference is
+    /// refused with `BadSupersede`: the kernel no longer accepts any string
+    /// as a defeat.
+    pub fn supersede(&mut self, by: impl Into<String>, resolve: &dyn Fn(&str) -> EvidenceVerdict) -> Result<(), ClaimError> {
         let by = by.into();
         if by.trim().is_empty() || !self.promotable() { return Err(ClaimError::BadSupersede); }
+        if resolve(&by) != EvidenceVerdict::Proven { return Err(ClaimError::BadSupersede); }
         self.provenance.push(format!("superseded-by: {by}"));
         self.state = ClaimState::SupersededByBypass { by };
         Ok(())
     }
 }
+
+/// The resolver's per-entry verdict (K05): the trinary type the promotion
+/// gate consumes — Proven / Disproven / Unknown, nothing else. This is the
+/// EvidenceDesk shape: a resolver dereferences the entry against an anchor
+/// (a receipt chain, an evidence store, a journal digest set) and reports
+/// what the anchor says. Existence is not entailment and never maps to
+/// Proven by itself — that judgement is the resolver's, made against its
+/// anchor; the gate's law is only that nothing but Proven counts toward
+/// promotion, Disproven contests the claim, and Unknown fails closed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum EvidenceVerdict { Proven, Disproven, Unknown }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MutationClass { ReadOnly, ReceiptOnly, CustodyWriter, QueueWriter, CandidateWriter, AuthorityGate, Materializer, ExternalEffect }
@@ -73,15 +92,27 @@ impl PromotionGate {
         let c = self.components.iter().find(|c| c.name == component).ok_or_else(|| format!("unknown component {component}"))?;
         if c.class.allows(effect) { Ok(()) } else { Err(format!("{component} ({:?}) may not cause {effect:?}", c.class)) }
     }
-    /// The ONLY promotion decision: every provenance entry must RESOLVE through the
-    /// caller's resolver (a receipt hash in the chain, a packet hash, a state digest —
-    /// the host's resolver is also where relevance lives: an entry that resolves to an
-    /// artifact that does not support this claim must resolve false there). An
-    /// unresolvable entry is a Refuse, not a hold: the claim asserted evidence that
-    /// does not exist. There is deliberately no class-only variant.
-    pub fn decide_with(&self, claim: &Claim, authority: AuthorityClass, materializer: &str, resolve: &dyn Fn(&str) -> bool) -> GateVerdict {
+    /// The ONLY promotion decision: every provenance entry must resolve PROVEN
+    /// through the caller's trinary resolver (K05 — the resolver is an
+    /// EvidenceDesk-style dereference against an anchor: a receipt hash in the
+    /// chain, a packet hash, a state digest, a hash-matched artifact in an
+    /// evidence store; the host's resolver is also where relevance lives: an
+    /// entry whose artifact does not support this claim must not return
+    /// Proven there). A Disproven entry contests the claim (K09): promotion is
+    /// refused and the refusal names the contest. An Unknown entry is a
+    /// Refuse, not a hold: the claim asserted evidence that does not resolve.
+    /// There is deliberately no class-only variant, and no boolean variant:
+    /// the gate cannot be satisfied by a resolver that merely answers
+    /// true/false without an anchored verdict behind it.
+    pub fn decide_with(&self, claim: &Claim, authority: AuthorityClass, materializer: &str, resolve: &dyn Fn(&str) -> EvidenceVerdict) -> GateVerdict {
         if !claim.promotable() { return GateVerdict::HoldCandidate; }
-        for entry in &claim.provenance { if !resolve(entry) { return GateVerdict::Refuse(format!("unresolvable provenance: {entry}")); } }
+        for entry in &claim.provenance {
+            match resolve(entry) {
+                EvidenceVerdict::Proven => {}
+                EvidenceVerdict::Disproven => return GateVerdict::Refuse(format!("contested: provenance disproven: {entry}")),
+                EvidenceVerdict::Unknown => return GateVerdict::Refuse(format!("unresolvable provenance: {entry}")),
+            }
+        }
         if let Err(e) = self.check(materializer, Effect::GraphMaterialize) { return GateVerdict::Refuse(e); }
         if authority != AuthorityClass::Operator { return GateVerdict::Refuse(format!("materialization needs Operator authority, have {authority:?}")); }
         GateVerdict::Promote

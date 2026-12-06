@@ -34,7 +34,10 @@ fn escrow_transfer_unlocks_at_lock_height_and_chains_state() {
     // Too early on both locks.
     let mut gas = GasMeter::new(10_000);
     let early = Vm::execute(&script, &state, &ctx(150, 12, true), &mut gas);
-    println!("execute at height 150 (lock 200): {:?}", early.as_ref().map(|_| ()).map_err(|e| e.to_string()));
+    println!(
+        "execute at height 150 (lock 200): {:?}",
+        early.as_ref().map(|_| ()).map_err(|e| e.to_string())
+    );
     assert!(early.is_err(), "absolute lock must block at height 150");
 
     let mut gas = GasMeter::new(10_000);
@@ -51,7 +54,11 @@ fn escrow_transfer_unlocks_at_lock_height_and_chains_state() {
     assert!(done.passed);
     let post = done.new_state.unwrap();
     println!("post-transfer state hash: {}", hex(&post.hash()));
-    assert_eq!(post.prior_state_hash, state.hash(), "state hash must chain to genesis");
+    assert_eq!(
+        post.prior_state_hash,
+        state.hash(),
+        "state hash must chain to genesis"
+    );
     assert_eq!(post.data, bob.to_vec());
 }
 
@@ -65,7 +72,10 @@ fn multisig_wallet_executes_and_rekeys_state() {
 
     let mut gas = GasMeter::new(10_000);
     let ok = Vm::execute(&script, &state, &ctx(100, 1, true), &mut gas).unwrap();
-    println!("2-of-3 with valid kernel sig: passed={} gas_used={}", ok.passed, ok.gas_used);
+    println!(
+        "2-of-3 with valid kernel sig: passed={} gas_used={}",
+        ok.passed, ok.gas_used
+    );
     assert!(ok.passed);
     let post = ok.new_state.unwrap();
     assert_eq!(post.prior_state_hash, state.hash());
@@ -74,6 +84,9 @@ fn multisig_wallet_executes_and_rekeys_state() {
     // Same script, kernel signature invalid → the predicate must fail.
     let mut gas = GasMeter::new(10_000);
     let bad = Vm::execute(&script, &state, &ctx(100, 1, false), &mut gas);
-    println!("2-of-3 with INVALID kernel sig: {:?}", bad.as_ref().map(|_| ()).map_err(|e| e.to_string()));
+    println!(
+        "2-of-3 with INVALID kernel sig: {:?}",
+        bad.as_ref().map(|_| ()).map_err(|e| e.to_string())
+    );
     assert!(bad.is_err());
 }

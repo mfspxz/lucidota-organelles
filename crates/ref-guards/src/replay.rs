@@ -47,11 +47,30 @@ pub fn canonical_json(v: &Value) -> String {
 }
 pub fn canonical_hash(v: &Value) -> String { sha256_hex(canonical_json(v).as_bytes()) }
 fn unescape(s: &str) -> String { s.replace("~1", "/").replace("~0", "~") }
-fn idx(part: &str) -> Result<usize, String> { part.parse::<usize>().map_err(|_| "bad index".to_string()) }
+/// M11 (AUDIT_2 port): a `~` not followed by 0 or 1 is an invalid escape and
+/// errors — never silently passed through as a literal key character.
+fn check_escapes(token: &str) -> Result<(), String> {
+    let b = token.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'~' {
+            match b.get(i + 1) { Some(b'0') | Some(b'1') => i += 2, _ => return Err(format!("invalid escape in pointer token: {token}")) }
+        } else { i += 1; }
+    }
+    Ok(())
+}
+/// M12 (AUDIT_2 port): canonical array index — digits only, no leading zero on
+/// a multi-digit index ("01" errors; it is not index 1).
+fn idx(part: &str) -> Result<usize, String> {
+    if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) || (part.len() > 1 && part.starts_with('0')) {
+        return Err(format!("bad index: {part}"));
+    }
+    part.parse::<usize>().map_err(|_| "bad index".to_string())
+}
 fn ptr(path: &str) -> Result<Vec<String>, String> {
     if path.is_empty() { return Ok(vec![]); }
     match path.strip_prefix('/') {
-        Some(rest) => Ok(rest.split('/').map(unescape).collect()),
+        Some(rest) => rest.split('/').map(|t| { check_escapes(t)?; Ok(unescape(t)) }).collect(),
         None => Err(format!("invalid JSON pointer: {path}")),
     }
 }
@@ -115,7 +134,8 @@ pub fn apply_patch(doc: &mut Value, patch: &Value) -> Result<(), String> {
             "replace" => { let v = op.get("value").cloned().ok_or("missing value")?; if path.is_empty() { work = v; } else { get(&work, path)?; remove(&mut work, path)?; add(&mut work, path, v)?; } }
             "move" => { let from = op.get("from").and_then(|v| v.as_str()).ok_or("missing from")?; let v = remove(&mut work, from)?; add(&mut work, path, v)?; }
             "copy" => { let from = op.get("from").and_then(|v| v.as_str()).ok_or("missing from")?; let v = get(&work, from)?.clone(); add(&mut work, path, v)?; }
-            "test" => { let want = op.get("value").unwrap_or(&Value::Null); if get(&work, path)? != want { return Err(format!("test failed at {path}")); } }
+            // M13: a test op without a value is malformed, not a test against Null.
+            "test" => { let want = op.get("value").ok_or("missing value")?; if get(&work, path)? != want { return Err(format!("test failed at {path}")); } }
             other => return Err(format!("unknown op {other}")),
         }
     }

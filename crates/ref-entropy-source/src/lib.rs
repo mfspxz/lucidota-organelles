@@ -109,10 +109,7 @@ pub fn source_name() -> &'static str {
     {
         "/dev/urandom"
     }
-    #[cfg(not(any(
-        all(target_arch = "wasm32", target_os = "unknown"),
-        unix
-    )))]
+    #[cfg(not(any(all(target_arch = "wasm32", target_os = "unknown"), unix)))]
     {
         "unsupported"
     }
@@ -185,9 +182,10 @@ impl Organelle for EntropySource {
                     .as_u64()
                     .ok_or_else(|| OrganelleError::new("rejected", "len must be an integer"))?;
                 if len as usize > MAX_FILL_BYTES {
-                    return Err(OrganelleError::new("rejected", format!(
-                        "len {len} exceeds max {MAX_FILL_BYTES}"
-                    )));
+                    return Err(OrganelleError::new(
+                        "rejected",
+                        format!("len {len} exceeds max {MAX_FILL_BYTES}"),
+                    ));
                 }
                 let mut bytes = vec![0u8; len as usize];
                 fill_bytes(&mut bytes).map_err(|e| OrganelleError::failed(e.to_string()))?;

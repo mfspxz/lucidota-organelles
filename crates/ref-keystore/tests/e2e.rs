@@ -14,15 +14,26 @@ fn keystore_full_lifecycle_on_disk() {
     let ks = Keystore::create(pass).unwrap();
     println!("roles created: {:?}", ks.roles());
     for r in [KeyRole::Master, KeyRole::Personal, KeyRole::Void] {
-        println!("  {r:?}{} pubkey {}", r.symbol(), hex::encode(ks.pubkey(r).unwrap().to_bytes()));
+        println!(
+            "  {r:?}{} pubkey {}",
+            r.symbol(),
+            hex::encode(ks.pubkey(r).unwrap().to_bytes())
+        );
     }
 
     // Persist to a real file and reload from the bytes on disk.
     let path = std::env::temp_dir().join("pt-keystore-e2e.json");
     std::fs::write(&path, ks.to_json().unwrap()).unwrap();
     let disk_bytes = std::fs::read_to_string(&path).unwrap();
-    println!("keystore file on disk: {} ({} bytes)", path.display(), disk_bytes.len());
-    assert!(!disk_bytes.contains("treatment"), "no plaintext secrets in the file");
+    println!(
+        "keystore file on disk: {} ({} bytes)",
+        path.display(),
+        disk_bytes.len()
+    );
+    assert!(
+        !disk_bytes.contains("treatment"),
+        "no plaintext secrets in the file"
+    );
 
     let loaded = Keystore::from_json(&disk_bytes, pass).unwrap();
     loaded.unlock_check().unwrap();
@@ -33,7 +44,10 @@ fn keystore_full_lifecycle_on_disk() {
     for r in [KeyRole::Master, KeyRole::Personal, KeyRole::Void] {
         let sig = loaded.sign(r, msg).unwrap();
         loaded.pubkey(r).unwrap().verify(msg, &sig).unwrap();
-        println!("  sign+verify {r:?}: OK (sig {})", hex::encode(&sig.to_bytes()[..8]));
+        println!(
+            "  sign+verify {r:?}: OK (sig {})",
+            hex::encode(&sig.to_bytes()[..8])
+        );
     }
 
     // Wrong passphrase cannot sign.
