@@ -1,8 +1,8 @@
 //! Reference organelle: ontology-judge (codon `oj`).
 //!
 //! The fixed ontology judge (pointer resolution + typed denominator
-//! + interval endorsement) as a host organelle, wired per
-//! `~/workspace/md-only/ontology-wiring-lane-c-consumer.md`.
+//! + interval endorsement) as a host organelle, wired per the
+//!   ontology-wiring lane-C consumer plan.
 //!
 //! One op, `judge`. Authority posture, deliberate:
 //! - `mutation_class: ReadOnly` — judging mutates nothing.
