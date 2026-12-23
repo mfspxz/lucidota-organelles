@@ -50,9 +50,7 @@ fn no_digests() -> BTreeSet<[u8; 32]> {
 }
 
 fn enforcing_policy() -> GovernorPolicy {
-    let mut p = GovernorPolicy::default();
-    p.enforce_permissions = true;
-    p
+    GovernorPolicy { enforce_permissions: true, ..Default::default() }
 }
 
 fn grant(

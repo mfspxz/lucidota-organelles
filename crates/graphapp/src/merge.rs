@@ -1511,6 +1511,7 @@ impl MergeJournal {
     /// every proposal/decision body must hash to the id/digest it
     /// carries. Any mismatch is `Err(())` — a corrupted corpus is
     /// refused, not partially read.
+    #[allow(clippy::result_unit_err)]
     pub fn from_bytes(bytes: &[u8]) -> Result<MergeJournal, ()> {
         let mut r = Reader::new(bytes);
         let mut j = MergeJournal::new();
@@ -2324,7 +2325,7 @@ impl Governor {
                     self.loser_verdict(head, "stale base_version pin"),
                     Vec::new(),
                     None,
-                    p.supersedes.filter(|x| displaced_by.get(x).is_some()),
+                    p.supersedes.filter(|x| displaced_by.contains_key(x)),
                 );
                 sealed.push(self.seal(tick, d));
                 continue;
@@ -2377,7 +2378,7 @@ impl Governor {
         let mut winner_idx: Vec<usize> = Vec::new();
         let mut winner_fired: Vec<(usize, Option<PreferenceKey>)> = Vec::new();
         let mut loser_decisions: Vec<DecisionRecord> = Vec::new();
-        for (_key, idxs) in &groups {
+        for idxs in groups.values() {
             let mut best = idxs[0];
             let mut fired: Option<PreferenceKey> = None;
             for &i in &idxs[1..] {
@@ -2416,7 +2417,7 @@ impl Governor {
                         winner: candidates[best].p.proposal_id,
                     }],
                     None,
-                    c.p.supersedes.filter(|x| displaced_by.get(x).is_some()),
+                    c.p.supersedes.filter(|x| displaced_by.contains_key(x)),
                 ));
             }
             winner_fired.push((best, fired));
@@ -2454,7 +2455,7 @@ impl Governor {
                         verdict,
                         vec![Conflict::DependencyCycle { cycle }],
                         None,
-                        c.p.supersedes.filter(|x| displaced_by.get(x).is_some()),
+                        c.p.supersedes.filter(|x| displaced_by.contains_key(x)),
                     );
                     sealed.push(self.seal(tick, d));
                     continue;
@@ -2471,7 +2472,7 @@ impl Governor {
                 Verdict::Accept,
                 c.notes.clone(),
                 fired,
-                c.p.supersedes.filter(|x| displaced_by.get(x).is_some()),
+                c.p.supersedes.filter(|x| displaced_by.contains_key(x)),
             );
             sealed.push(self.seal(tick, d));
         }

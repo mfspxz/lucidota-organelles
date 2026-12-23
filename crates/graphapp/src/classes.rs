@@ -245,13 +245,11 @@ impl AccountState {
 /// * At the next `on_commit`, the un-refunded remainder of `escrow`
 ///   was delivered; it settles into `total_out`.
 ///
-/// Global conservation therefore holds **unconditionally** — drops or
-/// no drops: Σ (balance + escrow) + in-mailbox value ≡ N × ENDOWMENT
-/// + injected value at every instant, and at quiescence (mailboxes
-/// empty, escrow settled) Σ balances ≡ N × ENDOWMENT + injected value
-/// exactly. Injected value enters only through the host-privileged
-/// `Engine::inject` (counted by `Engine::injected_total`); the class
-/// itself never mints.
+/// Global conservation holds **unconditionally**: at every instant
+/// the sum of balance, escrow and in-mailbox value equals N times
+/// ENDOWMENT plus injected value, and at quiescence the sum of
+/// balances equals that total exactly. Injection is host-privileged
+/// via `Engine::inject`; the class itself never mints.
 ///
 /// Transfer generation is a deterministic function of (actor, tick,
 /// own history) via splitmix64 — identical at any thread count.
@@ -327,7 +325,7 @@ impl ActorClass for Ledger {
                     ^ env.tick().wrapping_mul(0x9E37_79B9_7F4A_7C15)
                     ^ ((state.n_tx as u64) << 1),
             );
-            if r % 3 != 0 {
+            if !r.is_multiple_of(3) {
                 let to = ((r >> 8) % self.n as u64) as u32;
                 let amount = 1 + ((r >> 20) % 50) as i64;
                 if to != id && state.balance >= amount {

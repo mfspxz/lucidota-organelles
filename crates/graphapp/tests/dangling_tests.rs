@@ -253,9 +253,9 @@ fn karate_directed() -> (u32, Vec<(u32, u32)>) {
         .map(|l| l.split_whitespace().map(|x| x.parse().unwrap()).collect())
         .collect();
     let mut directed = Vec::new();
-    for i in 0..34 {
-        for j in (i + 1)..34 {
-            if rows[i][j] >= 1 || rows[j][i] >= 1 {
+    for (i, row) in rows.iter().enumerate() {
+        for (j, _) in rows.iter().enumerate().skip(i + 1) {
+            if row[j] >= 1 || rows[j][i] >= 1 {
                 directed.push((i as u32, j as u32));
                 directed.push((j as u32, i as u32));
             }

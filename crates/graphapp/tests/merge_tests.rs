@@ -101,8 +101,7 @@ fn no_digests() -> BTreeSet<[u8; 32]> {
 #[test]
 fn t1_conflict_select() {
     let snap = GraphSnapshot::from_sc_graph(&small_graph());
-    let mut policy = GovernorPolicy::default();
-    policy.authority = vec![(7, 10), (9, 1)];
+    let policy = GovernorPolicy { authority: vec![(7, 10), (9, 1)], ..Default::default() };
     let mut gov = Governor::new(policy);
 
     // Same evidence node, same pin (head version 0), different
@@ -133,7 +132,7 @@ fn t1_conflict_select() {
     // The journal contains both proposals and both decisions.
     assert_eq!(gov.journal().proposals().len(), 2);
     assert_eq!(gov.journal().decisions().len(), 2);
-    assert!(gov.is_pending(&b.proposal_id) == false && !gov.is_applied(&b.proposal_id));
+    assert!(!gov.is_pending(&b.proposal_id) && !gov.is_applied(&b.proposal_id));
 }
 
 // ---------------------------------------------------------------------
@@ -260,10 +259,11 @@ fn permutations<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
 /// rounds, confirming round-1 acceptances between them. Returns the
 /// decision sequence as (proposal_id, verdict, preference_fired,
 /// decision digest) — the chain whose identity T3 asserts.
-fn t3_run(order: &[MergeProposal]) -> Vec<([u8; 32], Verdict, Option<PreferenceKey>, [u8; 32])> {
+type T3Decision = ([u8; 32], Verdict, Option<PreferenceKey>, [u8; 32]);
+
+fn t3_run(order: &[MergeProposal]) -> Vec<T3Decision> {
     let snap = GraphSnapshot::from_sc_graph(&small_graph());
-    let mut policy = GovernorPolicy::default();
-    policy.authority = vec![(7, 10), (9, 1), (8, 5)];
+    let policy = GovernorPolicy { authority: vec![(7, 10), (9, 1), (8, 5)], ..Default::default() };
     let mut gov = Governor::new(policy);
     for p in order {
         gov.submit(1, p.clone());
@@ -325,8 +325,7 @@ fn t3_engine_run<B: graphapp::Backend>(backend: B, swapped: bool) -> Vec<[u8; 32
         move |id| SelfCorrect::initial_state(&closure, id),
     );
     run_until_quiet(&mut eng, 100);
-    let mut policy = GovernorPolicy::default();
-    policy.authority = vec![(7, 10), (9, 1)];
+    let policy = GovernorPolicy { authority: vec![(7, 10), (9, 1)], ..Default::default() };
     let mut gov = Governor::new(policy);
     let a = correct(7, 0, 111, 0, ext_refs(1, 0xA1));
     let b = correct(9, 0, 222, 0, ext_refs(3, 0xB2));
@@ -518,8 +517,7 @@ fn t5_cycle_block() {
 
     // Under CyclePolicy::Block the same proposals are Blocked
     // instead — the policy is data, the code path is one.
-    let mut policy = GovernorPolicy::default();
-    policy.cycle_policy = CyclePolicy::Block;
+    let policy = GovernorPolicy { cycle_policy: CyclePolicy::Block, ..Default::default() };
     let mut gov2 = Governor::new(policy);
     gov2.submit(1, e1.clone());
     gov2.submit(1, e2.clone());
@@ -540,8 +538,7 @@ fn t6_rejection_corpus() {
     // One run containing a contention loser (T1 shape) and a cycle
     // rejection (T5 shape).
     let snap = GraphSnapshot::from_sc_graph(&small_graph());
-    let mut policy = GovernorPolicy::default();
-    policy.authority = vec![(7, 10), (9, 1)];
+    let policy = GovernorPolicy { authority: vec![(7, 10), (9, 1)], ..Default::default() };
     let mut gov = Governor::new(policy);
     let winner = correct(7, 0, 111, 0, ext_refs(1, 0xA1));
     let loser = correct(9, 0, 222, 0, ext_refs(3, 0xB2));
@@ -631,8 +628,7 @@ fn t7_preference_is_data() {
 
     // The two runs' policies are different data with different
     // digests, and both digests are on their decisions' records.
-    let mut policy_t1 = GovernorPolicy::default();
-    policy_t1.authority = vec![(7, 10), (9, 1)];
+    let policy_t1 = GovernorPolicy { authority: vec![(7, 10), (9, 1)], ..Default::default() };
     assert_ne!(policy_t1.digest(), gov.policy_digest());
     assert_eq!(db.policy_digest, gov.policy_digest());
 }

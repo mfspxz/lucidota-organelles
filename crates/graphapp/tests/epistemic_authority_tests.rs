@@ -96,9 +96,7 @@ fn no_digests() -> BTreeSet<[u8; 32]> {
 /// The enforcing composition: PERMISSION-01 on, everything else at
 /// the merge slice's working defaults.
 fn enforcing_policy() -> GovernorPolicy {
-    let mut p = GovernorPolicy::default();
-    p.enforce_permissions = true;
-    p
+    GovernorPolicy { enforce_permissions: true, ..Default::default() }
 }
 
 fn grant(
@@ -313,7 +311,7 @@ fn ea_t2_grant_chain_replayable() {
                 // class, subject, and context.
                 let covered = match p.grant_ref {
                     None => false,
-                    Some(id) => issued.get(&id).map_or(false, |g| {
+                    Some(id) => issued.get(&id).is_some_and(|g| {
                         g.permission_class == p.kind.permission_class()
                             && g.subject == p.proposer
                             && g.context.equivalent(&p.context)
@@ -631,10 +629,12 @@ fn permutations<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
 /// interleaved: a proposer's grant is issued just before their
 /// first proposal arrives. Returns the decision chain as
 /// (proposal_id, verdict, preference_fired, grant_checked, digest).
+type EaDecision = ([u8; 32], Verdict, Option<PreferenceKey>, Option<[u8; 32]>, [u8; 32]);
+
 fn ea_t6_run(
     order: &[MergeProposal],
     grants: &[(u32, Grant)],
-) -> Vec<([u8; 32], Verdict, Option<PreferenceKey>, Option<[u8; 32]>, [u8; 32])> {
+) -> Vec<EaDecision> {
     let snap = GraphSnapshot::from_sc_graph(&small_graph());
     let mut policy = enforcing_policy();
     policy.authority = vec![(7, 10), (9, 1), (8, 5)];

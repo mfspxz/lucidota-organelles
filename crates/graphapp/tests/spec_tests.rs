@@ -43,9 +43,9 @@ fn karate_edges() -> Vec<(u32, u32)> {
     assert_eq!(rows.len(), 34);
     assert!(rows.iter().all(|r| r.len() == 34));
     let mut edges = Vec::new();
-    for i in 0..34 {
-        for j in (i + 1)..34 {
-            if rows[i][j] >= 1 || rows[j][i] >= 1 {
+    for (i, row) in rows.iter().enumerate() {
+        for (j, _) in rows.iter().enumerate().skip(i + 1) {
+            if row[j] >= 1 || rows[j][i] >= 1 {
                 edges.push((i as u32, j as u32));
             }
         }
@@ -114,9 +114,9 @@ fn karate_pagerank_matches_reference_and_top2() {
 
     let reference = reference_pagerank(34, &out_lists(n, &directed), 0.85, ticks as usize);
     let mut max_diff = 0.0f64;
-    for i in 0..34 {
-        let got = eng.states()[i].rank as f64;
-        max_diff = max_diff.max((got - reference[i]).abs());
+    for (state, expected) in eng.states().iter().zip(reference.iter()) {
+        let got = state.rank as f64;
+        max_diff = max_diff.max((got - expected).abs());
     }
     assert!(
         max_diff < 1e-4,
@@ -170,12 +170,11 @@ fn wiki11_pagerank_matches_reference() {
     let mut eng = Engine::<_, _, 16>::new(pr, SequentialBackend, n, |_| PrState::default());
     eng.run(ticks);
     let reference = reference_pagerank(11, &out_lists(n, edges), 0.85, ticks as usize);
-    for i in 0..11 {
-        let got = eng.states()[i as usize].rank as f64;
+    for (i, (state, expected)) in eng.states().iter().zip(reference.iter()).enumerate() {
+        let got = state.rank as f64;
         assert!(
-            (got - reference[i]).abs() < 1e-4,
-            "node {i}: engine {got} vs reference {}",
-            reference[i]
+            (got - expected).abs() < 1e-4,
+            "node {i}: engine {got} vs reference {expected}"
         );
     }
     // Leaky semantics: total mass < 1 (node A's share has leaked).

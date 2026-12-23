@@ -493,7 +493,7 @@ fn p4_injection_is_counted_host_privilege() {
 
 #[derive(Clone, Copy)]
 struct Stamped {
-    value: u32,
+    _value: u32,
     stamp: Hlc,
 }
 
@@ -529,7 +529,7 @@ fn p5_receive_rule_with_real_stamp_advances_logical_past_count() {
     assert!(eng.inject(
         0,
         Stamped {
-            value: 1,
+            _value: 1,
             stamp: Hlc {
                 physical: 1,
                 logical: 99,

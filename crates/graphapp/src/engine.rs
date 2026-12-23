@@ -215,7 +215,7 @@ impl<A: ActorClass, B: Backend, const C: usize> Engine<A, B, C> {
             headers: (0..n).map(|_| MailboxHeader::new(C)).collect(),
             outboxes: (0..n).map(|_| Outbox::new()).collect(),
             scratch: Vec::new(),
-            hlcs: (0..n).map(|i| Hlc::new(i)).collect(),
+            hlcs: (0..n).map(Hlc::new).collect(),
             journal: Vec::new(),
             processed_total: 0,
             dropped_total: 0,
@@ -301,7 +301,7 @@ impl<A: ActorClass, B: Backend, const C: usize> Engine<A, B, C> {
     fn deliver_all(&mut self) {
         for s in 0..self.states.len() {
             let (scratch, outboxes) = (&mut self.scratch, &mut self.outboxes);
-            scratch.extend(outboxes[s].msgs.drain(..));
+            scratch.append(&mut outboxes[s].msgs);
             let mut msgs = std::mem::take(&mut self.scratch);
             for (dst, msg) in msgs.drain(..) {
                 if !self.deliver(dst, msg) {
