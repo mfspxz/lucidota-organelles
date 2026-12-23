@@ -26,7 +26,10 @@ fn verify_receipt_promotes_through_same_organelle() {
             )
             .unwrap();
         let receipt = out.output["receipt"].clone();
-        assert!(receipt["signature"].is_array(), "signed receipt must be returned: {out:?}");
+        assert!(
+            receipt["signature"].is_array(),
+            "signed receipt must be returned: {out:?}"
+        );
         assert!(out.output["gate_public_key"].is_array());
         receipts.push(receipt);
     }
@@ -42,5 +45,8 @@ fn verify_receipt_promotes_through_same_organelle() {
             }),
         )
         .unwrap();
-    assert_eq!(out.output["valence"], 1, "two distinct signed witnesses promote");
+    assert_eq!(
+        out.output["valence"], 1,
+        "two distinct signed witnesses promote"
+    );
 }

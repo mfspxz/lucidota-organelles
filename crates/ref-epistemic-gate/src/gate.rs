@@ -53,7 +53,9 @@ pub fn receipt_signing_payload(r: &OracleReceipt) -> Vec<u8> {
 /// the gate whose public key is `gate_public_key`? Anyone holding the
 /// gate's public key can check a receipt without trusting the bearer.
 pub fn verify_receipt_signature(receipt: &OracleReceipt, gate_public_key: &[u8; 32]) -> bool {
-    use ed25519_dalek::Verifier;
+    // verify_strict, not verify: rejects small-order keys and
+    // malleable (non-canonical S) signatures (shield audit
+    // 2026-12-23, same defect class as the paste).
     let Some(sig) = &receipt.signature else {
         return false;
     };
@@ -63,7 +65,7 @@ pub fn verify_receipt_signature(receipt: &OracleReceipt, gate_public_key: &[u8; 
     let Ok(vk) = ed25519_dalek::VerifyingKey::from_bytes(gate_public_key) else {
         return false;
     };
-    vk.verify(
+    vk.verify_strict(
         &receipt_signing_payload(receipt),
         &ed25519_dalek::Signature::from_bytes(&sig),
     )
@@ -97,7 +99,8 @@ pub struct VerificationResult {
 
 #[allow(clippy::type_complexity)] // local type shape; alias would obscure the contract at this site
 pub struct RuleEngine {
-    rules: HashMap<String, Box<dyn Fn(&[u8], &[OracleReceipt]) -> VerificationResult + Send + Sync>>,
+    rules:
+        HashMap<String, Box<dyn Fn(&[u8], &[OracleReceipt]) -> VerificationResult + Send + Sync>>,
 }
 
 impl RuleEngine {
@@ -106,7 +109,9 @@ impl RuleEngine {
             rules: HashMap::new(),
         }
     }
-    pub fn register<F: Fn(&[u8], &[OracleReceipt]) -> VerificationResult + Send + Sync + 'static>(
+    pub fn register<
+        F: Fn(&[u8], &[OracleReceipt]) -> VerificationResult + Send + Sync + 'static,
+    >(
         &mut self,
         name: &str,
         rule: F,
@@ -179,6 +184,33 @@ impl Oracle {
     /// receipts with `verify_receipt_signature`.
     pub fn public_key(&self) -> [u8; 32] {
         self.signing_key.verifying_key().to_bytes()
+    }
+    /// Mint a shield receipt under the gate's one signing identity.
+    /// PROVEN still requires a `ProofRef`; the organelle surface
+    /// refuses PROVEN entirely (quorum promotion owns that step).
+    pub fn mint_shield(
+        &self,
+        epoch: u64,
+        req: crate::shield::MintRequest,
+    ) -> Result<crate::shield::ShieldReceipt, crate::shield::ShieldError> {
+        crate::shield::mint_with_key(&self.signing_key, epoch, req)
+    }
+    /// Pinned trust root for this gate's shield receipts. Publish
+    /// out-of-band (building manifest / keystore); verifiers must
+    /// never take signer identity from the receipt itself.
+    pub fn shield_trust(
+        &self,
+        epoch: u64,
+        valid_from: u64,
+        valid_until: u64,
+    ) -> crate::shield::TrustedSigner {
+        crate::shield::TrustedSigner {
+            pubkey: self.public_key(),
+            epoch,
+            valid_from,
+            valid_until,
+            revoked: false,
+        }
     }
 }
 

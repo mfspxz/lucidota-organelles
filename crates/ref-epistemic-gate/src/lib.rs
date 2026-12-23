@@ -32,10 +32,17 @@
 //! trait surface), written for this crate; it is not harvested code.
 
 mod gate;
+pub mod shield;
 
 pub use gate::{
     receipt_signing_payload, rule_non_empty, verify_receipt_signature, Oracle, OracleError,
     OracleReceipt, RuleEngine, Valence, VerificationGate, VerificationResult,
+};
+pub use shield::{
+    commit_payload, lint_building_manifest, lint_building_manifest_json, mint_with_key, receipt_id,
+    shield_signing_payload, verify_chain, verify_shield, Building, BuildingManifest, MintRequest,
+    PolicyDecision, ProofRef, ShieldError, ShieldReceipt, ShieldStatus, TrustedSigner,
+    BUILDING_MANIFEST_SCHEMA, SHIELD_ALG, SHIELD_SCHEMA,
 };
 
 // ---------------------------------------------------------------------------
@@ -72,6 +79,39 @@ mod organelle_impl {
                             "artifact_hash_hex": {"type": "string"},
                             "agent": {"type": "string"},
                             "claim": {"type": "string"}
+                        }
+                    }),
+                    mutation_class: None,
+                    required_capability: None,
+                },
+                Contract {
+                    op: "shield_mint".to_string(),
+                    description: "mint a cutecity shield receipt under the gate identity; PROVEN refused at surface (quorum promotion owns PROVEN), capability shield.mint required".to_string(),
+                    input_schema: serde_json::json!({
+                        "type": "object",
+                        "required": ["epoch", "request"],
+                        "properties": {
+                            "epoch": {"type": "integer", "minimum": 0},
+                            "request": {"type": "object"}
+                        }
+                    }),
+                    mutation_class: None,
+                    required_capability: Some("shield.mint".to_string()),
+                },
+                Contract {
+                    op: "shield_verify".to_string(),
+                    description: "verify a shield receipt against a pinned trust root supplied by the caller; verdict is output, not error".to_string(),
+                    input_schema: serde_json::json!({
+                        "type": "object",
+                        "required": ["receipt", "trusted_pubkey_hex", "epoch", "valid_from", "valid_until", "now"],
+                        "properties": {
+                            "receipt": {"type": "object"},
+                            "trusted_pubkey_hex": {"type": "string"},
+                            "epoch": {"type": "integer", "minimum": 0},
+                            "valid_from": {"type": "integer", "minimum": 0},
+                            "valid_until": {"type": "integer", "minimum": 0},
+                            "revoked": {"type": "boolean"},
+                            "now": {"type": "integer", "minimum": 0}
                         }
                     }),
                     mutation_class: None,
@@ -129,6 +169,13 @@ mod organelle_impl {
     }
 
     fn hash32(hex_str: &str) -> Result<[u8; 32], OrganelleError> {
+        // Length checked before slicing: odd-length or non-ASCII
+        // input must error, never panic (shield audit 2026-12-23).
+        if hex_str.len() != 64 || !hex_str.is_ascii() {
+            return Err(OrganelleError::failed(
+                "artifact_hash_hex must be 64 hex chars",
+            ));
+        }
         let bytes = (0..hex_str.len())
             .step_by(2)
             .map(|i| u8::from_str_radix(&hex_str[i..i + 2], 16))
@@ -174,6 +221,46 @@ mod organelle_impl {
                             .map_err(|e| OrganelleError::failed(e.to_string()))?,
                         "gate_public_key": oracle.public_key().to_vec(),
                     }))
+                }
+                "shield_mint" => {
+                    let epoch = input["epoch"].as_u64().unwrap_or(0);
+                    let req: super::MintRequest = serde_json::from_value(input["request"].clone())
+                        .map_err(|e| OrganelleError::failed(e.to_string()))?;
+                    if req.status == super::ShieldStatus::Proven {
+                        return Err(OrganelleError::failed(
+                            "PROVEN not mintable via surface; quorum promotion owns PROVEN",
+                        ));
+                    }
+                    let receipt = oracle
+                        .mint_shield(epoch, req)
+                        .map_err(|e| OrganelleError::failed(e.to_string()))?;
+                    Ok(serde_json::json!({
+                        "receipt": serde_json::to_value(&receipt)
+                            .map_err(|e| OrganelleError::failed(e.to_string()))?,
+                        "receipt_id": super::receipt_id(&receipt),
+                        "gate_public_key": oracle.public_key().to_vec(),
+                    }))
+                }
+                "shield_verify" => {
+                    let receipt: super::ShieldReceipt =
+                        serde_json::from_value(input["receipt"].clone())
+                            .map_err(|e| OrganelleError::failed(e.to_string()))?;
+                    let pubkey = hash32(input["trusted_pubkey_hex"].as_str().unwrap_or(""))?;
+                    let trust = super::TrustedSigner {
+                        pubkey,
+                        epoch: input["epoch"].as_u64().unwrap_or(0),
+                        valid_from: input["valid_from"].as_u64().unwrap_or(0),
+                        valid_until: input["valid_until"].as_u64().unwrap_or(0),
+                        revoked: input["revoked"].as_bool().unwrap_or(false),
+                    };
+                    let now = input["now"].as_u64().unwrap_or(0);
+                    match super::verify_shield(&receipt, &trust, now) {
+                        Ok(()) => Ok(serde_json::json!({"valid": true})),
+                        Err(e) => Ok(serde_json::json!({
+                            "valid": false,
+                            "reason": e.to_string(),
+                        })),
+                    }
                 }
                 "promote" => {
                     let hash = hash32(input["artifact_hash_hex"].as_str().unwrap_or(""))?;
