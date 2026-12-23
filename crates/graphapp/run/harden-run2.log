@@ -1,0 +1,116 @@
+=== cargo test --release ===
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+warning: field `value` is never read
+   --> tests/hardening_tests.rs:496:5
+    |
+495 | struct Stamped {
+    |        ------- field in this struct
+496 |     value: u32,
+    |     ^^^^^
+    |
+    = note: `Stamped` has a derived impl for the trait `Clone`, but this is intentionally ignored during dead code analysis
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `graphapp` (test "hardening_tests") generated 1 warning
+   Compiling graphapp v0.1.0 (/home/hatch/workspace/kernel-bench/graphapp)
+    Finished `release` profile [optimized] target(s) in 1m 02s
+     Running unittests src/lib.rs (target/release/deps/graphapp-10c313b7c06db2c8)
+
+running 3 tests
+test hlc::tests::tick_is_monotone ... ok
+test hlc::tests::update_dominates_both_parents ... ok
+test sha256::tests::fips_vectors ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+
+     Running unittests src/bin/bench.rs (target/release/deps/graphapp_bench-b2ad30faf2ddfbef)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/sc_spike.rs (target/release/deps/sc_spike-57a8f5fecaaad6b3)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/dangling_tests.rs (target/release/deps/dangling_tests-55fc0063f2df0d3a)
+
+running 6 tests
+test leaky_chain3_closed_form ... ok
+test leaky_two_node_closed_form ... ok
+test redistributed_two_node_closed_form ... ok
+DIVERGENCE karate: max_abs_delta=0.000e0 l1=0.000e0 top10_overlap=10/10
+test variants_coincide_on_karate_no_dangling ... ok
+test redistributed_wiki11_matches_reference_and_conserves_mass ... ok
+DIVERGENCE synthetic(n=120, dangling=60, ticks=200): leaky_total=0.261681 redist_total=1.000000 max_abs_delta=0.012615 l1=0.738319 top10_overlap=10/10
+test divergence_on_dangling_heavy_synthetic ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+
+     Running tests/hardening_tests.rs (target/release/deps/hardening_tests-b3a68873395b10b9)
+
+running 14 tests
+test p1_counter_fold_covers_every_field ... ok
+test p1_ledger_fold_covers_every_field ... ok
+test p1_pagerank_fold_covers_every_field ... ok
+test p1_selfcorrect_fold_covers_every_field ... ok
+test p3_journal_accounts_for_construction_drops ... ok
+test p2_fabricated_chain_rejected_by_tick_sequence ... ok
+test p3_journal_accounts_for_injection_drops ... ok
+test p2_anchor_catches_truncation_and_rewrite ... ok
+test p3_journal_last_record_always_reproduces_dropped_total ... ok
+test p5_receive_rule_with_real_stamp_advances_logical_past_count ... ok
+test p4_ledger_conserves_with_drops_active ... ok
+test p4_fanin_pattern_conserves_under_overflow ... ok
+test p4_injection_is_counted_host_privilege ... ok
+P6 zero-drop: leaky_sum=0.294255 max|normalized(leaky) - redistributed| = 3.121e-8
+P6 hot graph zero-drop: max|normalized(leaky) - redistributed| = 9.102e-8
+P6 with-drops: drops=28557 max|normalized(leaky,drops) - redistributed| = 9.994e-2 (zero-drop delta on this graph was 9.102e-8)
+test p6_leaky_normalized_equals_redistributed_at_zero_drops ... ok
+
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.51s
+
+     Running tests/selfcorrect_tests.rs (target/release/deps/selfcorrect_tests-55e291618457bf79)
+
+running 4 tests
+test small_graph_exact_region ... ok
+test noop_correction_recomputes_nothing ... ok
+test correction_recomputes_only_the_cone_and_matches_oracle ... ok
+test journal_determinism_preserved_across_backends ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+
+     Running tests/spec_tests.rs (target/release/deps/spec_tests-c8fe313847c9bb37)
+
+running 9 tests
+test counter_token_circulates_the_ring ... ok
+test footprint_formula_and_header_layout ... ok
+test journal_chain_verifies_and_tamper_is_detected ... ok
+test no_same_tick_delivery ... ok
+test overflow_drops_and_counts_never_overwrites ... ok
+test wiki11_pagerank_matches_reference ... ok
+test determinism_across_backends_and_thread_counts ... ok
+test karate_pagerank_matches_reference_and_top2 ... ok
+test ledger_conservation_over_seeded_run ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s
+
+   Doc-tests graphapp
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+TEST_RC=0
+=== graphapp-bench ===
+graph: actors=100000 directed_edges=1000000 (synthetic, seed 2501)
+bytes/actor: pagerank(C=64)=332 ledger(C=64)=1648 counter(C=64)=352
+sequential             backend=sequential   ticks=50 elapsed=7.259s ticks/s=6.9 msgs/s=6888398 bytes/actor=332 dropped=0 final_digest=6ba45e094235b654
+parallel workers=1     backend=parallel-cpu ticks=50 elapsed=8.725s ticks/s=5.7 msgs/s=5730815 bytes/actor=332 dropped=0 final_digest=6ba45e094235b654
+parallel workers=4     backend=parallel-cpu ticks=50 elapsed=12.415s ticks/s=4.0 msgs/s=4027315 bytes/actor=332 dropped=0 final_digest=6ba45e094235b654
+differential: journal hash sequences identical across sequential / parallel-1 / parallel-4 at 100000 actors (54 ticks compared)
+BENCH_RC=0
+=== ALL DONE ===

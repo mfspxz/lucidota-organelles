@@ -55,6 +55,12 @@ members = [
     "crates/receipt-choke",
     "crates/workflow-organelle",
     "crates/organelle-mcp",
+    "crates/graphapp",
+    "crates/pl",
+    "crates/fabric-types",
+    "crates/fabric-quota",
+    "crates/fabric-registry",
+    "crates/fabric-dispatch",
 ]
 resolver = "2"
 

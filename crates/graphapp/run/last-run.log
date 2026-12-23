@@ -1,0 +1,53 @@
+=== cargo build --release ===
+   Compiling graphapp v0.1.0 (/home/hatch/workspace/kernel-bench/graphapp)
+    Finished `release` profile [optimized] target(s) in 20.02s
+BUILD_RC=0
+=== cargo test --release ===
+   Compiling graphapp v0.1.0 (/home/hatch/workspace/kernel-bench/graphapp)
+    Finished `release` profile [optimized] target(s) in 16.41s
+     Running unittests src/lib.rs (target/release/deps/graphapp-10c313b7c06db2c8)
+
+running 3 tests
+test hlc::tests::update_dominates_both_parents ... ok
+test hlc::tests::tick_is_monotone ... ok
+test sha256::tests::fips_vectors ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
+     Running unittests src/bin/bench.rs (target/release/deps/graphapp_bench-b2ad30faf2ddfbef)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/spec_tests.rs (target/release/deps/spec_tests-3f9bff9d8da90513)
+
+running 9 tests
+test counter_token_circulates_the_ring ... ok
+test footprint_formula_and_header_layout ... ok
+test journal_chain_verifies_and_tamper_is_detected ... ok
+test no_same_tick_delivery ... ok
+test overflow_drops_and_counts_never_overwrites ... ok
+test wiki11_pagerank_matches_reference ... ok
+test karate_pagerank_matches_reference_and_top2 ... ok
+test determinism_across_backends_and_thread_counts ... ok
+test ledger_conservation_over_seeded_run ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.39s
+
+   Doc-tests graphapp
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+TEST_RC=0
+=== graphapp-bench ===
+graph: actors=100000 directed_edges=1000000 (synthetic, seed 2501)
+bytes/actor: pagerank(C=64)=332 ledger(C=64)=1640 counter(C=64)=352
+sequential             backend=sequential   ticks=50 elapsed=10.792s ticks/s=4.6 msgs/s=4632887 bytes/actor=332 dropped=0 final_digest=06596d6506888c59
+parallel workers=1     backend=parallel-cpu ticks=50 elapsed=8.400s ticks/s=6.0 msgs/s=5952432 bytes/actor=332 dropped=0 final_digest=06596d6506888c59
+parallel workers=4     backend=parallel-cpu ticks=50 elapsed=6.102s ticks/s=8.2 msgs/s=8194640 bytes/actor=332 dropped=0 final_digest=06596d6506888c59
+differential: journal hash sequences identical across sequential / parallel-1 / parallel-4 at 100000 actors (53 ticks compared)
+BENCH_RC=0
+=== ALL DONE ===

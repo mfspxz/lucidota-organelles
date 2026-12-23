@@ -1,0 +1,113 @@
+   Compiling graphapp v0.1.0 (/home/hatch/workspace/kernel-bench/graphapp)
+warning: field `value` is never read
+   --> tests/hardening_tests.rs:496:5
+    |
+495 | struct Stamped {
+    |        ------- field in this struct
+496 |     value: u32,
+    |     ^^^^^
+    |
+    = note: `Stamped` has a derived impl for the trait `Clone`, but this is intentionally ignored during dead code analysis
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `graphapp` (test "hardening_tests") generated 1 warning
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 22.82s
+     Running unittests src/lib.rs (target/debug/deps/graphapp-3a5e902986db22de)
+
+running 3 tests
+test hlc::tests::update_dominates_both_parents ... ok
+test hlc::tests::tick_is_monotone ... ok
+test sha256::tests::fips_vectors ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.93s
+
+     Running unittests src/bin/bench.rs (target/debug/deps/graphapp_bench-5314783a6f15235f)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/sc_spike.rs (target/debug/deps/sc_spike-77d5888374e969b2)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/dangling_tests.rs (target/debug/deps/dangling_tests-6297844391d2dd86)
+
+running 6 tests
+test redistributed_two_node_closed_form ... ok
+test leaky_two_node_closed_form ... ok
+test leaky_chain3_closed_form ... ok
+test variants_coincide_on_karate_no_dangling ... ok
+test redistributed_wiki11_matches_reference_and_conserves_mass ... ok
+test divergence_on_dangling_heavy_synthetic ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.50s
+
+     Running tests/hardening_tests.rs (target/debug/deps/hardening_tests-0f62bdf273e87eb5)
+
+running 14 tests
+test p1_ledger_fold_covers_every_field ... ok
+test p1_counter_fold_covers_every_field ... ok
+test p1_pagerank_fold_covers_every_field ... ok
+test p1_selfcorrect_fold_covers_every_field ... ok
+test p2_fabricated_chain_rejected_by_tick_sequence ... ok
+test p3_journal_accounts_for_construction_drops ... ok
+test p3_journal_accounts_for_injection_drops ... ok
+test p3_journal_last_record_always_reproduces_dropped_total ... ok
+test p4_fanin_pattern_conserves_under_overflow ... ok
+test p4_injection_is_counted_host_privilege ... ok
+test p2_anchor_catches_truncation_and_rewrite ... ok
+test p5_receive_rule_with_real_stamp_advances_logical_past_count ... ok
+test p4_ledger_conserves_with_drops_active ... ok
+test p6_leaky_normalized_equals_redistributed_at_zero_drops ... ok
+
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 13.42s
+
+     Running tests/merge_tests.rs (target/debug/deps/merge_tests-34f53787ef67d185)
+
+running 9 tests
+test t1_conflict_select ... ok
+test t2_supersedes_chain ... ok
+test t5_cycle_block ... ok
+test t6_rejection_corpus ... ok
+test t7_preference_is_data ... ok
+test t8_merge_failed_returns_to_pending ... ok
+test t9_context_divergent_proposals_both_land ... ok
+test t4_oracle_equivalence ... ok
+test t3_selection_determinism ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.03s
+
+     Running tests/selfcorrect_tests.rs (target/debug/deps/selfcorrect_tests-af54c064bd86dfb2)
+
+running 4 tests
+test small_graph_exact_region ... ok
+test noop_correction_recomputes_nothing ... ok
+test correction_recomputes_only_the_cone_and_matches_oracle ... ok
+test journal_determinism_preserved_across_backends ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.46s
+
+     Running tests/spec_tests.rs (target/debug/deps/spec_tests-985a0e42c0dcf046)
+
+running 9 tests
+test counter_token_circulates_the_ring ... ok
+test footprint_formula_and_header_layout ... ok
+test journal_chain_verifies_and_tamper_is_detected ... ok
+test no_same_tick_delivery ... ok
+test overflow_drops_and_counts_never_overwrites ... ok
+test wiki11_pagerank_matches_reference ... ok
+test karate_pagerank_matches_reference_and_top2 ... ok
+test determinism_across_backends_and_thread_counts ... ok
+test ledger_conservation_over_seeded_run ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.90s
+
+   Doc-tests graphapp
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
