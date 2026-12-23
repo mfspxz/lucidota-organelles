@@ -572,7 +572,6 @@ impl DurableEffectLog {
         use std::io::Read;
         let mut file = std::fs::OpenOptions::new()
             .read(true)
-            .write(true)
             .create(true)
             .append(true)
             .open(path)
@@ -1094,6 +1093,10 @@ impl DurableEffectLog {
 
     pub fn len(&self) -> usize {
         self.inner.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.inner.len() == 0
     }
 }
 
