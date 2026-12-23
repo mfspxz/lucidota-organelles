@@ -72,7 +72,7 @@ fn assert_only_ascii_escaping_differs(
         vid
     );
     assert!(
-        rust_canon.chars().any(|c| !c.is_ascii()),
+        !rust_canon.is_ascii(),
         "{}: rust canonical has no raw non-ASCII — divergence is not the pinned escaping issue",
         vid
     );

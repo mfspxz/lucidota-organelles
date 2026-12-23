@@ -250,7 +250,7 @@ fn hex_encode(b: &[u8]) -> String {
 
 fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
     let s = s.trim();
-    if s.len() % 2 != 0 || !s.chars().all(|c| c.is_ascii_hexdigit()) {
+    if !s.len().is_multiple_of(2) || !s.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err("not hex".into());
     }
     (0..s.len())
@@ -636,7 +636,7 @@ mod tests {
             })
             .collect();
         // Recompute the whole chain; re-anchor checkpoint root too.
-        let ck_idx = evil.iter().position(|e| is_checkpoint(e)).unwrap();
+        let ck_idx = evil.iter().position(is_checkpoint).unwrap();
         let recs: Vec<Map<String, Value>> = evil
             .iter()
             .map(|e| {
@@ -676,7 +676,7 @@ mod tests {
     #[test]
     fn forged_checkpoint_sig_fails() {
         let mut entries = honest_checkpointed_chain();
-        let ck_idx = entries.iter().position(|e| is_checkpoint(e)).unwrap();
+        let ck_idx = entries.iter().position(is_checkpoint).unwrap();
         let forged = sign_checkpoint(&WRONG, "x", 0, GENESIS);
         entries[ck_idx].insert("sig".into(), json!(forged));
         let err = verify_checkpoints(&entries, &KEY).unwrap_err();
@@ -788,7 +788,7 @@ mod tests {
             })
             .collect();
         evil = chain_tail_fix(evil);
-        let ck_idx = evil.iter().position(|e| is_checkpoint(e)).unwrap();
+        let ck_idx = evil.iter().position(is_checkpoint).unwrap();
         let new_root = strf(&evil[ck_idx - 1], "hash").unwrap().to_string();
         evil[ck_idx].insert("root".into(), json!(new_root));
         let evil = chain_tail_fix(evil);
@@ -853,7 +853,7 @@ mod tests {
         let mut entries = honest_v2_chain();
         let ck_idx = entries
             .iter()
-            .position(|e| is_ed25519_checkpoint(e))
+            .position(is_ed25519_checkpoint)
             .unwrap();
         let sig = strf(&entries[ck_idx], "signature").unwrap().to_string();
         let mut chars: Vec<char> = sig.chars().collect();
@@ -875,7 +875,7 @@ mod tests {
         let mut entries = honest_v2_chain();
         let ck2_idx = entries
             .iter()
-            .rposition(|e| is_ed25519_checkpoint(e))
+            .rposition(is_ed25519_checkpoint)
             .unwrap();
         entries[ck2_idx].insert("prev_checkpoint".into(), json!(GENESIS));
         let entries = chain_tail_fix(entries);

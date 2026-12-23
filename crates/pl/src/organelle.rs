@@ -809,8 +809,7 @@ mod tests {
         for c in &m.contracts {
             let mc = c
                 .mutation_class
-                .clone()
-                .unwrap_or_else(|| m.authority.mutation_class.clone());
+                .unwrap_or(m.authority.mutation_class);
             match mc {
                 MutationClass::Write | MutationClass::ExternalEffect => {
                     assert!(

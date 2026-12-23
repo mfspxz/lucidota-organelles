@@ -54,11 +54,10 @@ pub const STATUSES: [&str; 3] = ["claimed", "established", "authorized"];
 pub const SIG_ALG: &str = "HS256";
 
 fn sig_key_path() -> std::path::PathBuf {
-    if let Ok(p) = std::env::var("PL_SIG_KEY") {
-        if !p.is_empty() {
+    if let Ok(p) = std::env::var("PL_SIG_KEY")
+        && !p.is_empty() {
             return std::path::PathBuf::from(p);
         }
-    }
     std::path::PathBuf::from("/home/hatch/workspace/keys/PL_SIG_KEY")
 }
 
@@ -134,7 +133,7 @@ fn hex(b: &[u8]) -> String {
 }
 
 fn unhex(s: &str) -> Result<Vec<u8>, String> {
-    if s.len() % 2 != 0 || !s.chars().all(|c| c.is_ascii_hexdigit()) {
+    if !s.len().is_multiple_of(2) || !s.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err("not hex".into());
     }
     (0..s.len())

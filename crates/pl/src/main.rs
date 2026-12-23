@@ -430,11 +430,10 @@ fn cmd_status(kv: &BTreeMap<String, String>, json_out: bool) -> ExitCode {
     if json_out {
         let mut arr = vec![];
         for (id, c) in &claims {
-            if let Some(f) = &filter {
-                if f != id {
+            if let Some(f) = &filter
+                && f != id {
                     continue;
                 }
-            }
             arr.push(json!({
                 "claim_id": id,
                 "implemented": c.dims["implemented"].lower(),
@@ -447,11 +446,10 @@ fn cmd_status(kv: &BTreeMap<String, String>, json_out: bool) -> ExitCode {
         return ExitCode::from(0);
     }
     for (id, c) in &claims {
-        if let Some(f) = &filter {
-            if f != id {
+        if let Some(f) = &filter
+            && f != id {
                 continue;
             }
-        }
         println!("CLAIM {}", id);
         println!("  {}", c.text.chars().take(80).collect::<String>());
         for d in model::DIMS {
@@ -484,13 +482,12 @@ fn cmd_history(kv: &BTreeMap<String, String>) -> ExitCode {
                 "assertion" => format!(
                     "{} ASSERTED: {}",
                     e.get("state").and_then(|v| v.as_str()).unwrap_or("?"),
-                    e.get("evidence").and_then(|v| v.as_str()).unwrap_or("")[..80.min(
+                    &e.get("evidence").and_then(|v| v.as_str()).unwrap_or("")[..80.min(
                         e.get("evidence")
                             .and_then(|v| v.as_str())
                             .unwrap_or("")
                             .len()
                     )]
-                        .to_string()
                 ),
                 "verification" => format!(
                     "{} {} ({}ms)",
