@@ -105,3 +105,17 @@ fn foreign_gate_receipt_is_rejected() {
         Valence::Candidate
     );
 }
+
+#[test]
+fn quorum_zero_and_replay_do_not_promote() {
+    let mut oracle = Oracle::new();
+    let hash = [9u8; 32];
+    let r = oracle.verify(&hash, "agent-a", b"claim", &[]).unwrap();
+    assert!(oracle.promote(&hash, std::slice::from_ref(&r), 0).is_err());
+    // Same witness replayed / re-issued does not manufacture quorum.
+    let r2 = oracle.verify(&hash, "agent-a", b"claim", &[]).unwrap();
+    assert_eq!(
+        oracle.promote(&hash, &[r.clone(), r, r2], 2).unwrap(),
+        Valence::Candidate
+    );
+}

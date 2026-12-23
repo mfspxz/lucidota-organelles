@@ -97,7 +97,7 @@ pub struct VerificationResult {
 
 #[allow(clippy::type_complexity)] // local type shape; alias would obscure the contract at this site
 pub struct RuleEngine {
-    rules: HashMap<String, Box<dyn Fn(&[u8], &[OracleReceipt]) -> VerificationResult>>,
+    rules: HashMap<String, Box<dyn Fn(&[u8], &[OracleReceipt]) -> VerificationResult + Send + Sync>>,
 }
 
 impl RuleEngine {
@@ -106,7 +106,7 @@ impl RuleEngine {
             rules: HashMap::new(),
         }
     }
-    pub fn register<F: Fn(&[u8], &[OracleReceipt]) -> VerificationResult + 'static>(
+    pub fn register<F: Fn(&[u8], &[OracleReceipt]) -> VerificationResult + Send + Sync + 'static>(
         &mut self,
         name: &str,
         rule: F,
@@ -231,15 +231,21 @@ impl VerificationGate for Oracle {
         // Only receipts this gate actually signed count toward the quorum.
         // Unsigned, forged, tampered, or foreign-gate receipts are rejected
         // (not counted) — before the fix, any hand-built struct counted.
+        if quorum == 0 {
+            return Err(OracleError::InsufficientEvidence);
+        }
         let pk = self.public_key();
-        let count = receipts
-            .iter()
-            .filter(|r| {
-                r.artifact_hash == *hash
-                    && r.verdict == Valence::Proven
-                    && verify_receipt_signature(r, &pk)
-            })
-            .count();
+        // Distinct witnesses: replaying one signed receipt, or many
+        // receipts from one agent, must not manufacture a quorum.
+        let mut witnesses = std::collections::HashSet::new();
+        for r in receipts.iter().filter(|r| {
+            r.artifact_hash == *hash
+                && r.verdict == Valence::Proven
+                && verify_receipt_signature(r, &pk)
+        }) {
+            witnesses.insert(r.agent.as_str());
+        }
+        let count = witnesses.len();
         Ok(if count >= quorum {
             Valence::Proven
         } else {

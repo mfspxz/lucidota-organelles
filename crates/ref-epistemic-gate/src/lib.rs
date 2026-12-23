@@ -51,7 +51,7 @@ mod organelle_impl {
         MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
     };
     use serde_json::Value;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     fn manifest() -> OrganelleManifest {
         OrganelleManifest {
@@ -86,7 +86,7 @@ mod organelle_impl {
                         "properties": {
                             "artifact_hash_hex": {"type": "string"},
                             "receipts": {"type": "array"},
-                            "quorum": {"type": "integer", "minimum": 0}
+                            "quorum": {"type": "integer", "minimum": 1}
                         }
                     }),
                     mutation_class: None,
@@ -110,11 +110,21 @@ mod organelle_impl {
 
     pub struct EpistemicGate {
         manifest: OrganelleManifest,
+        // One Oracle (one signing identity) for the life of the
+        // organelle instance: receipts issued by `verify` must verify
+        // under the same key `promote` checks. A fresh Oracle per call
+        // silently rotated the key and broke continuity (fixed
+        // 2026-12-23, OPERATION AUTOCATALYSIS). Restart continuity
+        // requires a persisted signing key supplied by the host;
+        // until that seam exists, receipts also carry the gate
+        // public key so third parties can verify them standalone.
+        oracle: Mutex<Oracle>,
     }
 
     pub fn organelle() -> Arc<dyn Organelle> {
         Arc::new(EpistemicGate {
             manifest: manifest(),
+            oracle: Mutex::new(Oracle::new()),
         })
     }
 
@@ -141,11 +151,10 @@ mod organelle_impl {
             op: &str,
             input: Value,
         ) -> Result<Value, OrganelleError> {
-            // The harvested Oracle is not Sync (its RuleEngine holds
-            // boxed closures), so the glue constructs a fresh gate per
-            // call; verify/promote are receipt-in/receipt-out and keep
-            // no cross-call state the ops depend on.
-            let mut oracle = Oracle::new();
+            let mut oracle = self
+                .oracle
+                .lock()
+                .map_err(|_| OrganelleError::failed("epistemic gate lock poisoned"))?;
             match op {
                 "verify" => {
                     let hash = hash32(input["artifact_hash_hex"].as_str().unwrap_or(""))?;
@@ -154,10 +163,16 @@ mod organelle_impl {
                     let receipt = oracle
                         .verify(&hash, agent, claim.as_bytes(), &[])
                         .map_err(|e| OrganelleError::failed(e.to_string()))?;
+                    // Full signed receipt + gate public key: dropping
+                    // the signature here made promotion impossible
+                    // through the organelle surface.
                     Ok(serde_json::json!({
                         "verdict": receipt.verdict.as_int(),
                         "absurd_tag": receipt.absurd_tag,
-                        "findings": receipt.findings
+                        "findings": receipt.findings,
+                        "receipt": serde_json::to_value(&receipt)
+                            .map_err(|e| OrganelleError::failed(e.to_string()))?,
+                        "gate_public_key": oracle.public_key().to_vec(),
                     }))
                 }
                 "promote" => {

@@ -15,10 +15,19 @@ fn verify_promote_demote_flow() {
 
     // One Proven receipt meets quorum 1, not quorum 2.
     assert_eq!(gate.promote(&hash, &[receipt], 1).unwrap(), Valence::Proven);
+    // Quorum counts distinct witnesses: replaying one receipt (the
+    // old assertion here) must NOT promote; a second agent does.
     let receipt2 = gate.verify(&hash, "tester", b"a real claim", &[]).unwrap();
     assert_eq!(
-        gate.promote(&hash, &[receipt2.clone(), receipt2], 2)
+        gate.promote(&hash, &[receipt2.clone(), receipt2.clone()], 2)
             .unwrap(),
+        Valence::Candidate
+    );
+    let receipt3 = gate
+        .verify(&hash, "tester-2", b"a real claim", &[])
+        .unwrap();
+    assert_eq!(
+        gate.promote(&hash, &[receipt2, receipt3], 2).unwrap(),
         Valence::Proven
     );
 

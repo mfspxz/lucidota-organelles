@@ -31,3 +31,4 @@ getrandom = { version = "0.2", features = ["js"] }
 
 [dev-dependencies]
 serde_json = { workspace = true }
+organelle-host = { path = "../organelle-host" }
