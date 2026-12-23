@@ -25,7 +25,7 @@ fn all_four_transports_agree() {
     let port = spawn_fixture_server();
     let url = format!("http://127.0.0.1:{port}/");
     let scenarios = build_scenarios(&url, &ledger, &outbox);
-    assert_eq!(scenarios.len(), 19);
+    assert_eq!(scenarios.len(), 23);
 
     let mut adapters: Vec<Box<dyn TransportAdapter>> = vec![
         Box::new(NativeAdapter::new(&outbox, &cas)),
@@ -52,8 +52,8 @@ fn all_four_transports_agree() {
         );
     }
     assert!(report.all_green());
-    // 19 scenarios x 4 transports = 76 assertions, all passing.
-    assert_eq!(report.total_assertions(), 76);
+    // 23 scenarios x 4 transports = 92 assertions, all passing.
+    assert_eq!(report.total_assertions(), 92);
 
     let _ = std::fs::remove_dir_all(&base);
 }

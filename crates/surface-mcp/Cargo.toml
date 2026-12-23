@@ -22,6 +22,7 @@ ref-notify = { path = "../ref-notify" }
 ref-scrape-extract = { path = "../ref-scrape-extract" }
 ref-model-call = { path = "../ref-model-call" }
 ref-file-cas = { path = "../ref-file-cas" }
+ref-ontology-judge = { path = "../ref-ontology-judge" }
 ref-common = { path = "../ref-common" }
 serde = { workspace = true }
 serde_json = { workspace = true }

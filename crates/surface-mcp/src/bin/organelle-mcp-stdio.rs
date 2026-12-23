@@ -1,6 +1,6 @@
-//! Generated MCP server stub: all 12 reference organelles over stdio.
+//! Generated MCP server stub: all 13 reference organelles over stdio.
 //! Built from manifests by surface-mcp's generator (org-005 done definition:
-//! "manifest -> MCP server stub generated; 3 organelles exposed" — 12 here,
+//! "manifest -> MCP server stub generated; 3 organelles exposed" — 13 here,
 //! which exceeds the minimum; the generator itself is transport-agnostic).
 //!
 //! P0 authority: callers authenticate with a host-issued capability grant
@@ -49,6 +49,12 @@ fn main() {
     host.register(ref_model_call::organelle()).expect("mc");
     host.register(ref_file_cas::organelle_with_dir(cas_dir))
         .expect("fc");
+    // Ontology judge: fail-closed empty-store constructor. Over
+    // stdio every claim withholds `unresolved-pointer` until a
+    // store-provisioning seam exists (no format invented here);
+    // denial semantics are live immediately — ungranted oj.judge
+    // calls are refused by the host before the judge runs.
+    host.register(ref_ontology_judge::organelle()).expect("oj");
     if let Err(e) = surface_mcp::serve_stdio(host) {
         eprintln!("mcp stdio: {e}");
         std::process::exit(1);

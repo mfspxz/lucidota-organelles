@@ -1,0 +1,26 @@
+[package]
+name = "ref-ontology-judge"
+version = "0.1.0"
+edition = "2021"
+description = "Fixed ontology judge organelle (oj): pointer resolution + typed denominator + interval endorsement, fail-closed empty evidence store by default"
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["organelle"]
+# The Organelle trait surface. Consumers that only want the pure
+# judge turn this off (default-features = false).
+organelle = ["dep:organelle-manifest", "dep:organelle-host"]
+
+[dependencies]
+organelle-manifest = { workspace = true, optional = true }
+organelle-host = { workspace = true, optional = true }
+ontology-core = { path = "../ontology-core" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+ontology-core = { path = "../ontology-core" }
+serde_json = { workspace = true }
+organelle-host = { path = "../organelle-host" }
+organelle-manifest = { path = "../organelle-manifest" }

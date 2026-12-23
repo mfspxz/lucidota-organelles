@@ -274,12 +274,12 @@ fn run_equivalence_observed(
 }
 
 // ---------------------------------------------------------------------------
-// Host factory: all 35 reference organelles, shared file dirs.
+// Host factory: all 36 reference organelles, shared file dirs.
 // ---------------------------------------------------------------------------
 
-/// Build a host with all 35 reference organelles (the original 12,
-/// Lane 9's re-derived credential + integrity-gate 6, and Lane 6's
-/// remaining 17). `outbox_dir` / `cas_dir`
+/// Build a host with all 36 reference organelles (the original 12,
+/// Lane 9's re-derived credential + integrity-gate 6, Lane 6's
+/// remaining 17, and the ontology judge `oj`). `outbox_dir` / `cas_dir`
 /// are shared across transports so file-backed outputs stay comparable.
 ///
 /// P1 lane 3: the harness declares the side-effect policy every deployment
@@ -347,7 +347,41 @@ pub fn build_host(outbox_dir: &str, cas_dir: &str) -> Arc<Host> {
     h.register(ref_replay_registry::organelle()).unwrap();
     h.register(ref_template_engine::organelle()).unwrap();
     h.register(ref_verified_context::organelle()).unwrap();
+    // Ontology judge (oj), wired per
+    // md-only/ontology-wiring-lane-c-consumer.md: provisioned with a
+    // deterministic fixture evidence store (exactly the two pointers
+    // the oj scenarios resolve), so endorsed/withheld/malformed
+    // outputs agree byte-for-byte across transports. Production
+    // surfaces register the fail-closed empty-store constructor.
+    h.register(ref_ontology_judge::organelle_with_store(Arc::new(
+        oj_fixture_store(),
+    )))
+    .unwrap();
     h
+}
+
+/// Fixture evidence for the `oj` scenarios: exactly
+/// `artifact:sha256:aaa` and `probe:late-transit-v1`, both bound to
+/// scope `city:q5`, subject `building:1`, witness `witness:kim`,
+/// expiring at 200 (the valid scenario claim is at now=100).
+fn oj_fixture_store() -> ref_ontology_judge::InMemoryEvidenceStore {
+    let mut store = ref_ontology_judge::InMemoryEvidenceStore::new();
+    for (pointer, kind) in [
+        ("artifact:sha256:aaa", "artifact"),
+        ("probe:late-transit-v1", "probe"),
+    ] {
+        store.insert(
+            pointer,
+            ref_ontology_judge::Evidence {
+                kind: kind.to_string(),
+                scope: "city:q5".to_string(),
+                subject: "building:1".to_string(),
+                witness: "witness:kim".to_string(),
+                expires: 200,
+            },
+        );
+    }
+    store
 }
 
 // ---------------------------------------------------------------------------
@@ -1440,6 +1474,33 @@ pub fn build_scenarios(fixture_url: &str, ledger_path: &str, outbox_dir: &str) -
         "bytes": fixture_len,
         "truncated": false,
     });
+    let judge_caps = caps(&["ontology.judge"]);
+    // oj valid claim: resolves against oj_fixture_store, satisfied
+    // 950 permille with e=50 permille denominator -> [902, 952].
+    let oj_claim = serde_json::json!({
+        "artifact": "artifact:sha256:aaa",
+        "probe": "probe:late-transit-v1",
+        "witness": "witness:kim",
+        "scope": "city:q5",
+        "subject": "building:1",
+        "now": 100,
+        "satisfied_permille": 950,
+        "denominator": {
+            "population": 15000,
+            "selection": "independent-access-records",
+            "start": 10,
+            "end": 90,
+            "dedup": true,
+            "excluded_strata": "non-attempters-probed",
+            "leavers_recorded": true,
+            "e_permille": 50,
+            "expiry": 200
+        }
+    });
+    let mut oj_unresolved = oj_claim.clone();
+    oj_unresolved["artifact"] = serde_json::json!("artifact:does-not-exist");
+    let mut oj_no_denominator = oj_claim.clone();
+    oj_no_denominator["denominator"] = Value::Null;
     let fc_id = organelle_manifest::sha256_hex(b"cas-content");
     let hs_digest = organelle_manifest::hash_value(&serde_json::json!("abc"));
     let outbox_owned = outbox_dir.to_string();
@@ -1664,6 +1725,49 @@ pub fn build_scenarios(fixture_url: &str, ledger_path: &str, outbox_dir: &str) -
             expect: Expectation::Exact(serde_json::json!({
                 "found": true, "id": fc_id, "content": "cas-content",
             })),
+        },
+        // oj — ontology judge: verdicts are outputs (Exact), host
+        // denial is the only refusal. Denominator null must reach
+        // the judge as Malformed, not a host schema rejection.
+        Scenario {
+            name: "oj-judge-endorsed",
+            codon: "oj",
+            op: "judge",
+            input: oj_claim.clone(),
+            capabilities: judge_caps.clone(),
+            expect: Expectation::Exact(serde_json::json!({
+                "verdict": "endorsed", "lo_permille": 902, "hi_permille": 952,
+            })),
+        },
+        Scenario {
+            name: "oj-judge-withheld",
+            codon: "oj",
+            op: "judge",
+            input: oj_unresolved,
+            capabilities: judge_caps.clone(),
+            expect: Expectation::Exact(serde_json::json!({
+                "verdict": "withheld", "reason": "unresolved-pointer",
+            })),
+        },
+        Scenario {
+            name: "oj-judge-malformed",
+            codon: "oj",
+            op: "judge",
+            input: oj_no_denominator,
+            capabilities: judge_caps,
+            expect: Expectation::Exact(serde_json::json!({
+                "verdict": "malformed", "reason": "denominator-missing",
+            })),
+        },
+        Scenario {
+            name: "oj-judge-denied",
+            codon: "oj",
+            op: "judge",
+            input: oj_claim,
+            capabilities: vec![],
+            expect: Expectation::ErrContains(
+                "missing capability \"ontology.judge\" for oj.judge".to_string(),
+            ),
         },
     ]
 }

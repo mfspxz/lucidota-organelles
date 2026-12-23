@@ -47,6 +47,7 @@ members = [
     "crates/ref-ontology-terms",
     "crates/ref-verified-context",
     "crates/ref-epistemic-gate",
+    "crates/ref-ontology-judge",
     "crates/ref-keystore",
     "crates/ref-device-discovery",
     "crates/ref-contracts-vm",

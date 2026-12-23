@@ -33,6 +33,7 @@ ref-keystore = { path = "../ref-keystore" }
 ref-model-call-live = { path = "../ref-model-call-live" }
 ref-evidence-gate = { path = "../ref-evidence-gate" }
 ref-epistemic-gate = { path = "../ref-epistemic-gate" }
+ref-ontology-judge = { path = "../ref-ontology-judge" }
 ref-contracts-vm = { path = "../ref-contracts-vm" }
 ref-breaker-quota = { path = "../ref-breaker-quota" }
 ref-cf-storage = { path = "../ref-cf-storage" }

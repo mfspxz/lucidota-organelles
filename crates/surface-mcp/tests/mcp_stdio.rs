@@ -94,7 +94,7 @@ fn initialize_and_list() {
     );
     let list = m.request("tools/list", serde_json::json!({}));
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 19, "{tools:?}"); // 4+1+1+1+2+2+2+1+1+1+1+2 across 12 organelles
+    assert_eq!(tools.len(), 20, "{tools:?}"); // 4+1+1+1+2+2+2+1+1+1+1+2+1 across 13 organelles
 }
 
 #[test]
@@ -195,4 +195,76 @@ fn kv_state_within_session() {
     let text = get["result"]["content"][0]["text"].as_str().unwrap();
     let v: serde_json::Value = serde_json::from_str(text).unwrap();
     assert_eq!(v["value"], serde_json::json!("v"));
+}
+
+fn oj_claim_args(caller: &str, grant: Option<String>) -> serde_json::Value {
+    let mut args = serde_json::json!({
+        "artifact": "artifact:sha256:aaa",
+        "probe": "probe:late-transit-v1",
+        "witness": "witness:kim",
+        "scope": "city:q5",
+        "subject": "building:1",
+        "now": 100,
+        "satisfied_permille": 950,
+        "denominator": {
+            "population": 15000,
+            "selection": "independent-access-records",
+            "start": 10,
+            "end": 90,
+            "dedup": true,
+            "excluded_strata": "non-attempters-probed",
+            "leavers_recorded": true,
+            "e_permille": 50,
+            "expiry": 200
+        },
+        "caller": caller,
+    });
+    if let Some(g) = grant {
+        args["grant"] = serde_json::json!(g);
+    }
+    args
+}
+
+#[test]
+fn oj_judge_ungranted_denied_over_stdio() {
+    let mut m = Mcp::spawn();
+    let _ = m.request("initialize", serde_json::json!({}));
+    // Grant without the ontology.judge capability -> host denial
+    // before the judge runs, not a verdict.
+    let g = grant("mcp-test", &[]);
+    let out = m.request(
+        "tools/call",
+        serde_json::json!({
+            "name": "ontology-judge.judge",
+            "arguments": oj_claim_args("mcp-test", Some(g)),
+        }),
+    );
+    assert_eq!(out["result"]["isError"], serde_json::json!(true));
+    let text = out["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("missing capability \"ontology.judge\" for oj.judge"),
+        "{text}"
+    );
+}
+
+#[test]
+fn oj_judge_granted_withheld_empty_store_over_stdio() {
+    let mut m = Mcp::spawn();
+    let _ = m.request("initialize", serde_json::json!({}));
+    // Granted, but the stdio binary registers the fail-closed
+    // empty-store judge: withheld unresolved-pointer, never an
+    // endorsement, until store provisioning exists.
+    let g = grant("mcp-test", &["ontology.judge"]);
+    let out = m.request(
+        "tools/call",
+        serde_json::json!({
+            "name": "ontology-judge.judge",
+            "arguments": oj_claim_args("mcp-test", Some(g)),
+        }),
+    );
+    assert_eq!(out["result"]["isError"], serde_json::json!(false));
+    let text = out["result"]["content"][0]["text"].as_str().unwrap();
+    let v: serde_json::Value = serde_json::from_str(text).unwrap();
+    assert_eq!(v["verdict"], serde_json::json!("withheld"));
+    assert_eq!(v["reason"], serde_json::json!("unresolved-pointer"));
 }

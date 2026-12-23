@@ -1694,6 +1694,7 @@ dependencies = [
  "ref-model-call",
  "ref-model-call-live",
  "ref-notify",
+ "ref-ontology-judge",
  "ref-ontology-terms",
  "ref-payout-split",
  "ref-policy-gate",
@@ -2474,6 +2475,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ref-ontology-judge"
+version = "0.1.0"
+dependencies = [
+ "ontology-core",
+ "organelle-host",
+ "organelle-manifest",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ref-ontology-terms"
 version = "1.0.0"
 dependencies = [
@@ -3106,6 +3118,7 @@ dependencies = [
  "ref-ledger-append",
  "ref-model-call",
  "ref-notify",
+ "ref-ontology-judge",
  "ref-scrape-extract",
  "ref-text-transform",
  "ref-time-oracle",
