@@ -1359,6 +1359,7 @@ pub fn discover_typed_manifests_dir(
 // The universal dispatcher
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::doc_lazy_continuation)] // doc list continuation formatting
 /// The universal dispatcher for typed calls.
 ///
 /// One entry point ([`TypedDispatcher::dispatch`]) for every typed
@@ -1984,7 +1985,7 @@ mod tests {
     #[test]
     fn missing_ontology_arrays_rejected_at_json() {
         let locks = LockRegistry::with_go50();
-        let mut v = serde_json::to_value(&good_v1("te")).unwrap();
+        let mut v = serde_json::to_value(good_v1("te")).unwrap();
         v.as_object_mut().unwrap().remove("ontology");
         let errs = validate_manifest_v1_json(&v, &locks).unwrap_err();
         assert!(errs.iter().any(|e| e.field == "$"), "{errs:?}");

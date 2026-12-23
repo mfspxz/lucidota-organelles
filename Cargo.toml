@@ -51,6 +51,10 @@ members = [
     "crates/ref-device-discovery",
     "crates/ref-contracts-vm",
     "crates/ref-evidence-gate",
+    "crates/ontology-core",
+    "crates/receipt-choke",
+    "crates/workflow-organelle",
+    "crates/organelle-mcp",
 ]
 resolver = "2"
 

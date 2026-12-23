@@ -153,6 +153,7 @@ fn ctx() -> CallContext {
 // ---------------------------------------------------------------------------
 
 #[test]
+#[allow(clippy::field_reassign_with_default)] // test fixture built stepwise for readability
 fn am06_execution_model_enforced_at_authorize() {
     use ExecutionModel::*;
     let (h, calls) = host_with_stub();
@@ -186,6 +187,7 @@ fn am06_execution_model_enforced_at_authorize() {
 }
 
 #[test]
+#[allow(clippy::field_reassign_with_default)] // test fixture built stepwise for readability
 fn am06_streaming_consumer_enforced_at_authorize() {
     use ExecutionModel::*;
     let (h, calls) = host_with_stub();
@@ -311,6 +313,7 @@ fn am03_surface_registry_and_pinned_route_enforcement() {
 // ---------------------------------------------------------------------------
 
 #[test]
+#[allow(clippy::field_reassign_with_default)] // test fixture built stepwise for readability
 fn am10_state_gate_over_real_kv_store() {
     let h = Host::new();
     h.register(ref_kv_store::organelle()).unwrap();

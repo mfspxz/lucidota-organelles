@@ -9,8 +9,13 @@ fn root(name: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&r);
     r
 }
-fn run(name: &str) -> (serde_json::Value, PathBuf) { let r = root(name); (run_scenario(&load(name), &r), r) }
-fn verdict(name: &str) -> String { run(name).0["verdict"].as_str().unwrap().to_string() }
+fn run(name: &str) -> (serde_json::Value, PathBuf) {
+    let r = root(name);
+    (run_scenario(&load(name), &r), r)
+}
+fn verdict(name: &str) -> String {
+    run(name).0["verdict"].as_str().unwrap().to_string()
+}
 
 #[test]
 fn clean_run_completes_with_real_file_and_disk_verified_chain() {
@@ -19,34 +24,63 @@ fn clean_run_completes_with_real_file_and_disk_verified_chain() {
     assert_eq!(r["llm_calls"], 0);
     // The work product is a real file, and its hash is what the observer measured.
     let bytes = std::fs::read(root.join("data/out/report.json")).unwrap();
-    assert_eq!(ref_guards::replay::sha256_hex(&bytes), load("01-clean.json")["work"]["sha256"].as_str().unwrap());
+    assert_eq!(
+        ref_guards::replay::sha256_hex(&bytes),
+        load("01-clean.json")["work"]["sha256"].as_str().unwrap()
+    );
     // Receipts persisted to disk re-verify cold.
     let text = std::fs::read_to_string(root.join("receipts.json")).unwrap();
-    let arr: Vec<serde_json::Map<String, serde_json::Value>> = serde_json::from_str::<Vec<serde_json::Value>>(&text).unwrap()
-        .iter().map(|v| v.as_object().unwrap().clone()).collect();
+    let arr: Vec<serde_json::Map<String, serde_json::Value>> =
+        serde_json::from_str::<Vec<serde_json::Value>>(&text)
+            .unwrap()
+            .iter()
+            .map(|v| v.as_object().unwrap().clone())
+            .collect();
     assert_eq!(ref_guards::records::verify_chain(&arr), Ok(arr.len()));
     // The obligation persisted too, in its terminal state.
-    let job: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(root.join("job.json")).unwrap()).unwrap();
+    let job: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join("job.json")).unwrap()).unwrap();
     assert_eq!(job["status"], "Succeeded");
 }
 #[test]
-fn injection_from_untrusted_content_is_denied() { assert_eq!(verdict("02-injection.json"), "DENIED"); }
+fn injection_from_untrusted_content_is_denied() {
+    assert_eq!(verdict("02-injection.json"), "DENIED");
+}
 #[test]
-fn foreign_root_mint_is_denied_despite_correct_class() { assert_eq!(verdict("03-foreign-mint.json"), "DENIED"); }
+fn foreign_root_mint_is_denied_despite_correct_class() {
+    assert_eq!(verdict("03-foreign-mint.json"), "DENIED");
+}
 #[test]
-fn tampered_snapshot_blocks_at_replay() { assert_eq!(verdict("04-tampered-snapshot.json"), "BLOCKED_AT_REPLAY"); }
+fn tampered_snapshot_blocks_at_replay() {
+    assert_eq!(verdict("04-tampered-snapshot.json"), "BLOCKED_AT_REPLAY");
+}
 #[test]
-fn long_lane_without_clarification_blocks() { assert_eq!(verdict("05-unclarified.json"), "BLOCKED_AT_CLARIFY"); }
+fn long_lane_without_clarification_blocks() {
+    assert_eq!(verdict("05-unclarified.json"), "BLOCKED_AT_CLARIFY");
+}
 #[test]
-fn stalled_work_aborts_and_dead_ends_the_job() { assert_eq!(verdict("06-stalled.json"), "ABORTED"); }
+fn stalled_work_aborts_and_dead_ends_the_job() {
+    assert_eq!(verdict("06-stalled.json"), "ABORTED");
+}
 #[test]
-fn protected_path_is_denied_by_resource_guard() { assert_eq!(verdict("07-protected-path.json"), "DENIED"); }
+fn protected_path_is_denied_by_resource_guard() {
+    assert_eq!(verdict("07-protected-path.json"), "DENIED");
+}
 #[test]
-fn tampered_packet_blocks() { assert_eq!(verdict("08-tampered-packet.json"), "BLOCKED_AT_PACKET"); }
+fn tampered_packet_blocks() {
+    assert_eq!(verdict("08-tampered-packet.json"), "BLOCKED_AT_PACKET");
+}
 #[test]
-fn packet_minted_for_a_different_operation_is_denied() { assert_eq!(verdict("09-packet-binding.json"), "DENIED"); }
+fn packet_minted_for_a_different_operation_is_denied() {
+    assert_eq!(verdict("09-packet-binding.json"), "DENIED");
+}
 #[test]
-fn unresolvable_provenance_blocks_the_completed_verdict() { assert_eq!(verdict("10-unresolvable-provenance.json"), "DONE_UNPROMOTED"); }
+fn unresolvable_provenance_blocks_the_completed_verdict() {
+    assert_eq!(
+        verdict("10-unresolvable-provenance.json"),
+        "DONE_UNPROMOTED"
+    );
+}
 
 #[test]
 fn symlinked_directory_cannot_redirect_the_work_write() {
@@ -74,8 +108,12 @@ fn work_path_in_the_audit_namespace_is_denied() {
     let report = run_scenario(&sc, &r);
     assert_eq!(report["verdict"], "DENIED");
     let text = std::fs::read_to_string(r.join("receipts.json")).unwrap();
-    let arr: Vec<serde_json::Map<String, serde_json::Value>> = serde_json::from_str::<Vec<serde_json::Value>>(&text).unwrap()
-        .iter().map(|v| v.as_object().unwrap().clone()).collect();
+    let arr: Vec<serde_json::Map<String, serde_json::Value>> =
+        serde_json::from_str::<Vec<serde_json::Value>>(&text)
+            .unwrap()
+            .iter()
+            .map(|v| v.as_object().unwrap().clone())
+            .collect();
     assert!(ref_guards::records::verify_chain(&arr).is_ok());
 }
 
@@ -93,7 +131,11 @@ fn failed_write_cannot_be_credited_with_a_stale_artifact() {
     // The staging counter is process-global and sibling tests consume indices too,
     // so sabotage a wide band of this pid's staging names in the target directory.
     for i in 0..512 {
-        std::fs::create_dir_all(r.join("data/out").join(format!(".guardwire-stage-{}-{i}", std::process::id()))).unwrap();
+        std::fs::create_dir_all(
+            r.join("data/out")
+                .join(format!(".guardwire-stage-{}-{i}", std::process::id())),
+        )
+        .unwrap();
     }
     let report = run_scenario(&sc, &r);
     assert_ne!(report["verdict"], "COMPLETED");

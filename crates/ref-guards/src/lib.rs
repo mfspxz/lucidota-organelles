@@ -11,15 +11,15 @@
 //! [`packet`] (authority, RFC-050), [`claims`] (claims + spine, RFC-000/020),
 //! [`workflow`] (obligations, RFC-060), [`clarify`] (clarify-gate), [`records`]
 //! (canon + proof-ledger + failclosed). Full mapping: KERNEL.md.
-pub mod predicate;
-pub mod replay;
-pub mod taint;
-pub mod invariant;
-pub mod progress;
-pub mod resource;
-pub mod pipeline;
-pub mod packet;
 pub mod claims;
-pub mod workflow;
 pub mod clarify;
+pub mod invariant;
+pub mod packet;
+pub mod pipeline;
+pub mod predicate;
+pub mod progress;
 pub mod records;
+pub mod replay;
+pub mod resource;
+pub mod taint;
+pub mod workflow;

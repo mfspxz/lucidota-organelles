@@ -1,0 +1,11 @@
+[package]
+name = "organelle-mcp"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "cute-city-core integrated 2026-12-23"
+
+[dependencies]
+ontology-core = { path = "../ontology-core" }
+receipt-choke = { path = "../receipt-choke" }
+workflow-organelle = { path = "../workflow-organelle" }

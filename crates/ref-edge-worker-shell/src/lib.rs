@@ -984,7 +984,7 @@ fn manifest() -> OrganelleManifest {
                         "path": {"type": "string"}
                     }
                 }),
-                mutation_class: read.clone(),
+                mutation_class: read,
                 required_capability: None,
             },
             Contract {
@@ -998,7 +998,7 @@ fn manifest() -> OrganelleManifest {
                         "b": {"type": "string"}
                     }
                 }),
-                mutation_class: read.clone(),
+                mutation_class: read,
                 required_capability: Some("edge.shell".to_string()),
             },
             Contract {
@@ -1012,7 +1012,7 @@ fn manifest() -> OrganelleManifest {
                         "status": {"type": "integer"}
                     }
                 }),
-                mutation_class: read.clone(),
+                mutation_class: read,
                 required_capability: None,
             },
             Contract {

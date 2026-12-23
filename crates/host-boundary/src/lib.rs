@@ -161,8 +161,14 @@ impl std::fmt::Display for RegistryError {
             RegistryError::DuplicatePrincipal(n) => write!(f, "principal already registered: {n}"),
             RegistryError::InvalidPrincipalName => write!(f, "principal name must not be empty"),
             RegistryError::PrincipalRevoked(n) => write!(f, "principal revoked: {n}"),
-            RegistryError::CapabilityEscalation { principal, requested } => {
-                write!(f, "capabilities {requested:?} exceed {principal}'s registered ceiling")
+            RegistryError::CapabilityEscalation {
+                principal,
+                requested,
+            } => {
+                write!(
+                    f,
+                    "capabilities {requested:?} exceed {principal}'s registered ceiling"
+                )
             }
             RegistryError::GrantRevoked => write!(f, "grant revoked"),
             RegistryError::Grant(kind) => write!(f, "grant refused: {kind:?}"),
@@ -307,7 +313,9 @@ impl PrincipalRegistry {
         let record = self.issuance_record(id)?;
         let caps = Self::check_ceiling(record, caps)?;
         Ok(match &record.audience {
-            Some(aud) => self.authority.issue_scoped(id.as_str(), aud, caps, ttl_secs),
+            Some(aud) => self
+                .authority
+                .issue_scoped(id.as_str(), aud, caps, ttl_secs),
             None => self.authority.issue(id.as_str(), caps, ttl_secs),
         })
     }
@@ -530,11 +538,19 @@ impl HostConfig {
         promotion_capability: CapabilityRef,
     ) -> Result<Self, HostError> {
         let raw = std::env::var(var).map_err(|_| HostError::MissingEnvKey(var.to_string()))?;
-        let bytes = hex::decode(raw.trim()).map_err(|_| HostError::MalformedEnvKey(var.to_string()))?;
+        let bytes =
+            hex::decode(raw.trim()).map_err(|_| HostError::MalformedEnvKey(var.to_string()))?;
         let key: [u8; 32] = bytes
             .try_into()
             .map_err(|_| HostError::MalformedEnvKey(var.to_string()))?;
-        Self::with_key(key, key_id, operator, principals, resource_policy, promotion_capability)
+        Self::with_key(
+            key,
+            key_id,
+            operator,
+            principals,
+            resource_policy,
+            promotion_capability,
+        )
     }
 
     /// Construct from the estate keystore: the grant key is derived from a
@@ -557,7 +573,14 @@ impl HostConfig {
         hasher.update(GRANT_KEY_DERIVATION_MSG);
         hasher.update(signature.to_bytes());
         let key: [u8; 32] = hasher.finalize().into();
-        Self::with_key(key, key_id, operator, principals, resource_policy, promotion_capability)
+        Self::with_key(
+            key,
+            key_id,
+            operator,
+            principals,
+            resource_policy,
+            promotion_capability,
+        )
     }
 
     pub fn registry(&self) -> &PrincipalRegistry {
@@ -784,10 +807,7 @@ mod tests {
             ResourcePolicyRef("m".to_string()),
             CapabilityRef("c".to_string()),
         );
-        assert_eq!(
-            err.unwrap_err().to_string(),
-            "unknown principal: ghost"
-        );
+        assert_eq!(err.unwrap_err().to_string(), "unknown principal: ghost");
     }
 
     #[test]
@@ -889,10 +909,26 @@ mod tests {
             .collect();
         assert_eq!(
             keys,
-            vec!["brief_markdown", "claim_text", "constraint_log", "operation"]
+            vec![
+                "brief_markdown",
+                "claim_text",
+                "constraint_log",
+                "operation"
+            ]
         );
-        for forbidden in ["secret", "host_secret", "operator", "authority", "grant", "promotion_capability", "resource_policy"] {
-            assert!(!keys.contains(&forbidden), "field {forbidden} leaked into ScenarioWork");
+        for forbidden in [
+            "secret",
+            "host_secret",
+            "operator",
+            "authority",
+            "grant",
+            "promotion_capability",
+            "resource_policy",
+        ] {
+            assert!(
+                !keys.contains(&forbidden),
+                "field {forbidden} leaked into ScenarioWork"
+            );
         }
         // Authority-shaped fields in run data are schema errors, not values.
         for smuggled in [

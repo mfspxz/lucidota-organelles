@@ -284,6 +284,12 @@ impl ScriptBuilder {
     }
 }
 
+impl Default for ScriptBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 // ── VM ──────────────────────────────────────────────────────────────────────
 
 /// The stack-based VM interpreter. Executes a script against a contract state
@@ -1001,7 +1007,7 @@ fn sha256d(data: &[u8]) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{gas_costs, ExecutionContext, GasMeter};
+    use crate::{ExecutionContext, GasMeter};
 
     fn test_ctx() -> ExecutionContext {
         ExecutionContext {

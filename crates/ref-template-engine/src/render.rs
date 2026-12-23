@@ -481,15 +481,12 @@ fn compare(a: &Value, b: &Value, op: BinOp) -> bool {
             _ => None,
         },
     };
-    match (ord, op) {
-        (Some(std::cmp::Ordering::Less), BinOp::Lt) => true,
-        (Some(std::cmp::Ordering::Less), BinOp::Le) => true,
-        (Some(std::cmp::Ordering::Equal), BinOp::Le) => true,
-        (Some(std::cmp::Ordering::Equal), BinOp::Ge) => true,
-        (Some(std::cmp::Ordering::Greater), BinOp::Gt) => true,
-        (Some(std::cmp::Ordering::Greater), BinOp::Ge) => true,
-        _ => false,
-    }
+    matches!(
+        (ord, op),
+        (Some(std::cmp::Ordering::Less), BinOp::Lt | BinOp::Le)
+            | (Some(std::cmp::Ordering::Equal), BinOp::Le | BinOp::Ge)
+            | (Some(std::cmp::Ordering::Greater), BinOp::Gt | BinOp::Ge)
+    )
 }
 
 fn arith(a: &Value, b: &Value, op: BinOp) -> Result<Value, String> {
@@ -533,7 +530,7 @@ fn apply_filter(base: &Value, name: &str, args: &[Value]) -> Result<Value, Strin
             _ => 0,
         })),
         "join" => {
-            let sep = args.get(0).map(|v| v.render()).unwrap_or_default();
+            let sep = args.first().map(|v| v.render()).unwrap_or_default();
             match base {
                 Value::List(items) => Ok(Value::Str(
                     items
@@ -546,7 +543,7 @@ fn apply_filter(base: &Value, name: &str, args: &[Value]) -> Result<Value, Strin
             }
         }
         "replace" => {
-            let old = args.get(0).map(|v| v.render()).unwrap_or_default();
+            let old = args.first().map(|v| v.render()).unwrap_or_default();
             let new = args.get(1).map(|v| v.render()).unwrap_or_default();
             Ok(Value::Str(base.render().replace(&old, &new)))
         }
@@ -556,7 +553,7 @@ fn apply_filter(base: &Value, name: &str, args: &[Value]) -> Result<Value, Strin
         "trim" => Ok(Value::Str(base.render().trim().to_string())),
         "default" => {
             if matches!(base, Value::Undefined) {
-                Ok(args.get(0).cloned().unwrap_or(Value::Undefined))
+                Ok(args.first().cloned().unwrap_or(Value::Undefined))
             } else {
                 Ok(base.clone())
             }
@@ -568,7 +565,7 @@ fn apply_filter(base: &Value, name: &str, args: &[Value]) -> Result<Value, Strin
 fn apply_method(base: &Value, name: &str, args: &[Value]) -> Result<Value, String> {
     match name {
         "get" => {
-            let key = args.get(0).map(|v| v.render()).unwrap_or_default();
+            let key = args.first().map(|v| v.render()).unwrap_or_default();
             let v = base.get_key(&key);
             if v.is_defined() {
                 Ok(v)
@@ -592,7 +589,7 @@ fn apply_method(base: &Value, name: &str, args: &[Value]) -> Result<Value, Strin
             _ => Ok(Value::List(Vec::new())),
         },
         "replace" => {
-            let old = args.get(0).map(|v| v.render()).unwrap_or_default();
+            let old = args.first().map(|v| v.render()).unwrap_or_default();
             let new = args.get(1).map(|v| v.render()).unwrap_or_default();
             Ok(Value::Str(base.render().replace(&old, &new)))
         }

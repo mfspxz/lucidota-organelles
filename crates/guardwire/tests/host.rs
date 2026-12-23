@@ -50,7 +50,10 @@ fn p01_no_host_predicate_cannot_complete_and_no_work_runs() {
     let r = root("p01-none");
     let report = run_scenario_with_host(&sc, &r, &host);
     assert_eq!(report["verdict"], "BLOCKED_AT_PIPELINE");
-    assert!(!r.join("data/out/report.json").exists(), "work must not run without a host predicate");
+    assert!(
+        !r.join("data/out/report.json").exists(),
+        "work must not run without a host predicate"
+    );
     // The fixture path has no default either: a scenario file without a
     // completion predicate no longer rides a default `true`.
     let r2 = root("p01-fixture-none");
@@ -65,8 +68,15 @@ fn w16_unregistered_queue_is_blocked_registered_completes() {
     host.contracts = vec![("other".into(), "kind".into())];
     let report = run_scenario_with_host(&sc, &root("w16-unregistered"), &host);
     assert_eq!(report["verdict"], "BLOCKED_AT_WORKFLOW");
-    let detail = report["steps"].as_array().unwrap().iter()
-        .find(|s| s["step"] == "workflow").unwrap()["detail"].as_str().unwrap().to_string();
+    let detail = report["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["step"] == "workflow")
+        .unwrap()["detail"]
+        .as_str()
+        .unwrap()
+        .to_string();
     assert!(detail.contains("UnknownKind"), "{detail}");
     // The registered pair completes (control).
     let (sc2, host2) = split("01-clean.json");
@@ -82,7 +92,10 @@ fn i01_replayed_state_is_a_predicate_input_to_authorization() {
     let r = root("i01-denied");
     let report = run_scenario_with_host(&sc, &r, &host);
     assert_eq!(report["verdict"], "DENIED");
-    assert!(!r.join("data/out/report.json").exists(), "denied by replayed state: no work may land");
+    assert!(
+        !r.join("data/out/report.json").exists(),
+        "denied by replayed state: no work may land"
+    );
     // The state as replayed (quota 9) admits the operation (control).
     let (sc2, mut host2) = split("01-clean.json");
     host2.authorization = Some(json!({"==": [{"var": "quota"}, 9]}));
@@ -109,15 +122,36 @@ fn l03_truncated_chain_fails_anchor_verification() {
     let text = std::fs::read_to_string(r.join("receipts.json")).unwrap();
     let arr: Vec<Value> = serde_json::from_str(&text).unwrap();
     let short: Vec<Value> = arr.iter().take(2).cloned().collect();
-    let short_maps: Vec<serde_json::Map<String, Value>> = short.iter().map(|v| v.as_object().unwrap().clone()).collect();
-    assert!(ref_guards::records::verify_chain(&short_maps).is_ok(), "the truncated chain verifies on its own terms");
-    let short_head = short_maps.last().unwrap()["hash"].as_str().unwrap().to_string();
-    std::fs::write(r.join("receipts.json"), serde_json::to_string_pretty(&short).unwrap()).unwrap();
-    let mut job: Value = serde_json::from_str(&std::fs::read_to_string(r.join("job.json")).unwrap()).unwrap();
+    let short_maps: Vec<serde_json::Map<String, Value>> = short
+        .iter()
+        .map(|v| v.as_object().unwrap().clone())
+        .collect();
+    assert!(
+        ref_guards::records::verify_chain(&short_maps).is_ok(),
+        "the truncated chain verifies on its own terms"
+    );
+    let short_head = short_maps.last().unwrap()["hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    std::fs::write(
+        r.join("receipts.json"),
+        serde_json::to_string_pretty(&short).unwrap(),
+    )
+    .unwrap();
+    let mut job: Value =
+        serde_json::from_str(&std::fs::read_to_string(r.join("job.json")).unwrap()).unwrap();
     job["receipt_head"] = json!(short_head);
     job["receipt_count"] = json!(2);
-    std::fs::write(r.join("job.json"), serde_json::to_string_pretty(&job).unwrap()).unwrap();
+    std::fs::write(
+        r.join("job.json"),
+        serde_json::to_string_pretty(&job).unwrap(),
+    )
+    .unwrap();
     // Against the pinned anchor the truncation is refused.
     let err = verify_persisted_run(&r, &head, count).unwrap_err();
-    assert!(err.contains("does not match the pinned anchor count"), "{err}");
+    assert!(
+        err.contains("does not match the pinned anchor count"),
+        "{err}"
+    );
 }

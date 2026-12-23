@@ -123,7 +123,7 @@ fn lex(src: &str) -> Vec<Tok> {
 
 /// Implements Jinja whitespace behaviour: explicit `-` trims, plus
 /// `trim_blocks` / `lstrip_blocks` for `{% %}` and `{# #}` tags.
-fn apply_trims(toks: &mut Vec<Tok>, trims: &[(bool, bool)]) {
+fn apply_trims(toks: &mut [Tok], trims: &[(bool, bool)]) {
     for idx in 0..toks.len() {
         let is_block = matches!(toks[idx], Tok::Tag(_) | Tok::Comment);
         let (tl, tr) = trims[idx];
@@ -565,6 +565,7 @@ impl ExprParser {
         self.parse_postfix()
     }
 
+    #[allow(clippy::type_complexity)] // local type shape; alias would obscure the contract at this site
     fn parse_args(&mut self) -> Result<(Vec<Expr>, Vec<(String, Expr)>), String> {
         // Assumes '(' already consumed; consumes through ')'.
         let mut args = Vec::new();
@@ -731,7 +732,7 @@ pub fn parse_template(src: &str) -> Result<Vec<Node>, String> {
 }
 
 fn tag_head(tag: &str) -> &str {
-    tag.trim_start().split_whitespace().next().unwrap_or("")
+    tag.split_whitespace().next().unwrap_or("")
 }
 
 /// Returns (nodes, stop_tag) where stop_tag is the raw tag text that ended

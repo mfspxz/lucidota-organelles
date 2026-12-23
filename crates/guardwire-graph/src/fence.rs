@@ -389,9 +389,8 @@ impl FenceIndex {
             }
             tx.commit().map_err(px)?;
         }
-        std::fs::rename(&tmp_path, &self.db_path).map_err(|e| {
-            ReceiptError::Projection(format!("fence index rename into place: {e}"))
-        })?;
+        std::fs::rename(&tmp_path, &self.db_path)
+            .map_err(|e| ReceiptError::Projection(format!("fence index rename into place: {e}")))?;
         Ok(())
     }
 }
@@ -560,10 +559,8 @@ mod tests {
 
     fn temp_ledger(name: &str) -> PathBuf {
         let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!(
-            "guardwire-fence-{}-{name}-{n}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("guardwire-fence-{}-{name}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir.join("ledger.jsonl")
     }
@@ -655,13 +652,21 @@ mod tests {
         let ds: Vec<String> = (0..4).map(digest).collect();
         let sink = sink_with_digests("stale", &ds);
         assert!(sink.seen(&ds[0]).unwrap()); // builds the projection
-        // Append a new intent AFTER the projection was built: the
-        // next lookup must reconcile to the moved head, not answer
-        // from the stale index.
+                                             // Append a new intent AFTER the projection was built: the
+                                             // next lookup must reconcile to the moved head, not answer
+                                             // from the stale index.
         let packet = minted_packet();
         let late = digest(77);
         sink.record_publication_intent(
-            "run-late", "worker", "merge", &packet, None, None, "test", Some(&late), None,
+            "run-late",
+            "worker",
+            "merge",
+            &packet,
+            None,
+            None,
+            "test",
+            Some(&late),
+            None,
         )
         .unwrap();
         assert!(sink.seen(&late).unwrap());
@@ -689,7 +694,10 @@ mod tests {
             single.contains("SEARCH") && single.contains("fence_digests"),
             "single plan: {single}"
         );
-        assert!(!single.contains("SCAN fence_digests"), "single plan: {single}");
+        assert!(
+            !single.contains("SCAN fence_digests"),
+            "single plan: {single}"
+        );
         let bulk = index.explain_seen_many(256).unwrap().join("\n");
         assert!(
             bulk.contains("SEARCH") && bulk.contains("fence_digests"),

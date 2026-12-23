@@ -443,7 +443,6 @@ mod native {
             .read_to_end(&mut body)
             .map_err(|e| TransportError::Network(format!("read body: {e}")))?;
         let truncated = body.len() as u64 > cap;
-        let mut body = body;
         if truncated {
             body.truncate(req.max_bytes);
         }
@@ -476,6 +475,7 @@ mod native {
 
     /// Fetch a response head for a streaming send: status +
     /// headers as data, plus the owned body reader.
+    #[allow(clippy::type_complexity)] // local type shape; alias would obscure the contract at this site
     fn send_head(
         req: &HttpsRequest,
     ) -> Result<(u16, Vec<(String, String)>, ureq::BodyReader<'static>), TransportError> {
@@ -1391,7 +1391,7 @@ mod organelle_tests {
 
     #[test]
     fn manifest_validates() {
-        let m = serde_json::to_value(&manifest()).unwrap();
+        let m = serde_json::to_value(manifest()).unwrap();
         assert!(organelle_manifest::validate_manifest_json(&m).is_ok());
     }
 

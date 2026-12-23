@@ -306,6 +306,7 @@ pub struct BrokerReceipt {
     pub at_unix_ms: u64,
 }
 
+#[allow(clippy::too_many_arguments)] // internal API; parameter struct would churn every caller for no safety gain
 fn receipt_id(
     seq: u64,
     caller: &str,
@@ -429,7 +430,7 @@ impl CredentialBackend for MemoryBackend {
     fn known_refs(&self) -> Vec<CredentialRef> {
         let entries = self.entries.lock().expect("memory backend lock");
         let mut refs: Vec<CredentialRef> = entries.keys().cloned().collect();
-        refs.sort_by(|a, b| a.to_string().cmp(&b.to_string()));
+        refs.sort_by_key(|a| a.to_string());
         refs
     }
 }
@@ -559,6 +560,7 @@ impl<B: CredentialBackend, T: HttpsTransport> Broker<B, T> {
         self.receipts.lock().expect("receipt lock").clone()
     }
 
+    #[allow(clippy::too_many_arguments)] // internal API; parameter struct would churn every caller for no safety gain
     fn record(
         &self,
         caller: &str,
@@ -848,7 +850,7 @@ impl<B: CredentialBackend, T: HttpsTransport> Broker<B, T> {
         reference: &CredentialRef,
         presented: &[u8],
     ) -> Result<(bool, BrokerReceipt), BrokerError> {
-        let resolved = self.backend.resolve(reference).map_err(|e| {
+        let resolved = self.backend.resolve(reference).inspect_err(|_e| {
             self.record(
                 caller,
                 &reference.name,
@@ -858,7 +860,6 @@ impl<B: CredentialBackend, T: HttpsTransport> Broker<B, T> {
                 "",
                 "error:resolve",
             );
-            e
         })?;
         let stored = resolved.value.expose().as_bytes();
         let mut diff: usize = stored.len() ^ presented.len();
@@ -1727,7 +1728,7 @@ mod organelle_tests {
 
     #[test]
     fn manifest_validates() {
-        let m = serde_json::to_value(&manifest()).unwrap();
+        let m = serde_json::to_value(manifest()).unwrap();
         assert!(organelle_manifest::validate_manifest_json(&m).is_ok());
     }
 

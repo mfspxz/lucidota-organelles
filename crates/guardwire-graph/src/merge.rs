@@ -38,9 +38,7 @@
 //! what Proof Ledger ingestion (task 2.6, design §3) appends — this
 //! module stops at sealing the records; the PL append is 2.6's.
 
-use graphapp::merge::{
-    EvidenceClass, EvidenceRef, Governor, MergeProposal, Verdict as GovVerdict,
-};
+use graphapp::merge::{EvidenceClass, EvidenceRef, Governor, MergeProposal, Verdict as GovVerdict};
 use graphapp::sha256::sha256;
 use graphapp::util::hex32;
 use graphapp::ScMsg;
@@ -218,8 +216,7 @@ pub fn resolve_evidence(
             EvidenceClass::External => match store.get(&r.digest) {
                 None => (
                     Verdict::Unknown,
-                    "no artifact under the cited digest — the evidence does not exist"
-                        .to_string(),
+                    "no artifact under the cited digest — the evidence does not exist".to_string(),
                 ),
                 Some(a) => {
                     let actual = sha256(&a.bytes);
@@ -472,6 +469,7 @@ pub struct Materialized {
 /// `Promote` does `mark_applied` run and `application_message` get
 /// computed. Every refusal leaves the Governor untouched: the proposal
 /// stays in-flight, decided but not applied.
+#[allow(clippy::too_many_arguments)] // internal API; parameter struct would churn every caller for no safety gain
 pub fn materialize(
     run: &AssembledRun,
     governor: &mut Governor,
@@ -562,10 +560,7 @@ pub fn materialize(
     //    task 2.6 appends to Proof Ledger (see module docs).
     let mut record = Map::new();
     record.insert("kind".into(), json!(MATERIALIZE_RECORD_KIND));
-    record.insert(
-        "proposal_id".into(),
-        json!(hex32(&proposal.proposal_id)),
-    );
+    record.insert("proposal_id".into(), json!(hex32(&proposal.proposal_id)));
     record.insert("decision_digest".into(), json!(decision_digest));
     record.insert("packet_hash".into(), json!(packet.packet_hash));
     record.insert("evidence_verdict".into(), json!("Proven"));
@@ -615,9 +610,7 @@ pub fn materialize(
 mod tests {
     use super::*;
     use crate::{admit_run_request, AssemblyOptions, Host, ResourcePolicy};
-    use graphapp::merge::{
-        GraphSnapshot, MergeKind, ProposalPayload, PropositionContext,
-    };
+    use graphapp::merge::{GraphSnapshot, MergeKind, ProposalPayload, PropositionContext};
     use graphapp::selfcorrect::ScGraph;
     use host_boundary::{CapabilityRef, PrincipalSpec, ResourcePolicyRef};
     use ref_guards::packet::AuthorityClass;
@@ -697,12 +690,7 @@ mod tests {
         g
     }
 
-    fn correct(
-        proposer: u32,
-        target: u32,
-        value: i64,
-        refs: Vec<EvidenceRef>,
-    ) -> MergeProposal {
+    fn correct(proposer: u32, target: u32, value: i64, refs: Vec<EvidenceRef>) -> MergeProposal {
         MergeProposal::new(
             proposer,
             MergeKind::CorrectEvidence,
@@ -738,7 +726,11 @@ mod tests {
         let decisions = gov.select(1, &snap, journal_digests);
         assert_eq!(decisions.len(), proposals.len());
         for d in &decisions {
-            assert_eq!(d.verdict, GovVerdict::Accept, "fixture proposal must be accepted");
+            assert_eq!(
+                d.verdict,
+                GovVerdict::Accept,
+                "fixture proposal must be accepted"
+            );
         }
         gov
     }
@@ -769,12 +761,21 @@ mod tests {
         let run = assembled_run(&h);
         // The ref pins a digest; the store holds nothing under it.
         let p = correct(7, 0, 111, vec![ext(sha256(b"ghost artifact"))]);
-        let mut gov = accepted_governor(&[p.clone()], &no_digests());
+        let mut gov = accepted_governor(std::slice::from_ref(&p), &no_digests());
         let packet = materialization_packet(&run, &p, None).unwrap();
         let store = EvidenceStore::new();
-        let err = materialize(&run, &mut gov, &p, "worker-7", &store, &no_digests(), &packet, 2)
-            .err()
-            .unwrap();
+        let err = materialize(
+            &run,
+            &mut gov,
+            &p,
+            "worker-7",
+            &store,
+            &no_digests(),
+            &packet,
+            2,
+        )
+        .err()
+        .unwrap();
         match err {
             MaterializeError::EvidenceNotProven(r) => {
                 assert_eq!(r.verdict, Verdict::Unknown);
@@ -796,11 +797,20 @@ mod tests {
         // The only evidence is issued by the proposer themselves.
         let digest = store.register("worker-7", b"trust me".to_vec());
         let p = correct(7, 0, 111, vec![ext(digest)]);
-        let mut gov = accepted_governor(&[p.clone()], &no_digests());
+        let mut gov = accepted_governor(std::slice::from_ref(&p), &no_digests());
         let packet = materialization_packet(&run, &p, None).unwrap();
-        let err = materialize(&run, &mut gov, &p, "worker-7", &store, &no_digests(), &packet, 2)
-            .err()
-            .unwrap();
+        let err = materialize(
+            &run,
+            &mut gov,
+            &p,
+            "worker-7",
+            &store,
+            &no_digests(),
+            &packet,
+            2,
+        )
+        .err()
+        .unwrap();
         match err {
             MaterializeError::EvidenceNotProven(r) => {
                 assert_eq!(r.verdict, Verdict::Unknown);
@@ -824,10 +834,19 @@ mod tests {
         let mut store = EvidenceStore::new();
         let digest = store.register("lab-notebook", b"observed value 111 at node 0".to_vec());
         let p = correct(7, 0, 111, vec![ext(digest)]);
-        let mut gov = accepted_governor(&[p.clone()], &no_digests());
+        let mut gov = accepted_governor(std::slice::from_ref(&p), &no_digests());
         let packet = materialization_packet(&run, &p, None).unwrap();
-        let m = materialize(&run, &mut gov, &p, "worker-7", &store, &no_digests(), &packet, 2)
-            .unwrap();
+        let m = materialize(
+            &run,
+            &mut gov,
+            &p,
+            "worker-7",
+            &store,
+            &no_digests(),
+            &packet,
+            2,
+        )
+        .unwrap();
         assert!(gov.is_applied(&p.proposal_id));
         assert!(matches!(m.message, Some(ScMsg::Correct { new_value: 111 })));
         assert!(m.resolution.proven());
@@ -846,8 +865,7 @@ mod tests {
         assert_eq!(records::verify_chain(&chain), Ok(2));
         let exported = graphapp::kernel_export::export_decision_chain(gov.journal()).unwrap();
         assert!(exported.iter().any(|r| {
-            r.get("decision_digest").and_then(|v| v.as_str())
-                == Some(m.decision_digest.as_str())
+            r.get("decision_digest").and_then(|v| v.as_str()) == Some(m.decision_digest.as_str())
         }));
         assert_eq!(
             graphapp::kernel_export::verify_decision_chain(&exported),
@@ -875,23 +893,45 @@ mod tests {
         let mut store = EvidenceStore::new();
         let digest = store.register("lab-notebook", b"observed value 111 at node 0".to_vec());
         let p = correct(7, 0, 111, vec![ext(digest)]);
-        let mut gov = accepted_governor(&[p.clone()], &no_digests());
+        let mut gov = accepted_governor(std::slice::from_ref(&p), &no_digests());
         // The packet is genuine (host A's key) and the evidence resolves
         // Proven — the ONLY thing wrong with it is its clause set.
         let packet = materialization_packet(&run_a, &p, None).unwrap();
         assert_eq!(packet.clause_set, packet::genesis_clause_set_digest());
-        let err = materialize(&run_b, &mut gov, &p, "worker-7", &store, &no_digests(), &packet, 2)
-            .err()
-            .unwrap();
+        let err = materialize(
+            &run_b,
+            &mut gov,
+            &p,
+            "worker-7",
+            &store,
+            &no_digests(),
+            &packet,
+            2,
+        )
+        .err()
+        .unwrap();
         assert!(
-            matches!(err, MaterializeError::Packet(PacketError::ClauseSetMismatch)),
+            matches!(
+                err,
+                MaterializeError::Packet(PacketError::ClauseSetMismatch)
+            ),
             "rotation must surface as the distinct mismatch error, got {err:?}"
         );
         assert!(!gov.is_applied(&p.proposal_id));
         // And the same packet still materializes under the un-rotated host.
-        let mut gov2 = accepted_governor(&[p.clone()], &no_digests());
+        let mut gov2 = accepted_governor(std::slice::from_ref(&p), &no_digests());
         let packet = materialization_packet(&run_a, &p, None).unwrap();
-        assert!(materialize(&run_a, &mut gov2, &p, "worker-7", &store, &no_digests(), &packet, 2).is_ok());
+        assert!(materialize(
+            &run_a,
+            &mut gov2,
+            &p,
+            "worker-7",
+            &store,
+            &no_digests(),
+            &packet,
+            2
+        )
+        .is_ok());
         assert!(gov2.is_applied(&p.proposal_id));
     }
 
@@ -909,9 +949,18 @@ mod tests {
         let mut gov = accepted_governor(&[a.clone(), b.clone()], &no_digests());
         let packet_a = materialization_packet(&run, &a, None).unwrap();
         // A's packet presented for B: binding mismatch, B untouched.
-        let err = materialize(&run, &mut gov, &b, "worker-7", &store, &no_digests(), &packet_a, 2)
-            .err()
-            .unwrap();
+        let err = materialize(
+            &run,
+            &mut gov,
+            &b,
+            "worker-7",
+            &store,
+            &no_digests(),
+            &packet_a,
+            2,
+        )
+        .err()
+        .unwrap();
         assert!(
             matches!(err, MaterializeError::PacketBindingMismatch),
             "expected PacketBindingMismatch, got {err:?}"
@@ -920,7 +969,17 @@ mod tests {
         // Control: B's own packet materializes B.
         let packet_b = materialization_packet(&run, &b, None).unwrap();
         assert_ne!(packet_a.op_digest, packet_b.op_digest);
-        materialize(&run, &mut gov, &b, "worker-7", &store, &no_digests(), &packet_b, 2).unwrap();
+        materialize(
+            &run,
+            &mut gov,
+            &b,
+            "worker-7",
+            &store,
+            &no_digests(),
+            &packet_b,
+            2,
+        )
+        .unwrap();
         assert!(gov.is_applied(&b.proposal_id));
     }
 
@@ -935,11 +994,20 @@ mod tests {
         let claimed = sha256(b"the real observation");
         store.insert_claimed(claimed, "lab-notebook", b"a different observation".to_vec());
         let p = correct(7, 0, 111, vec![ext(claimed)]);
-        let mut gov = accepted_governor(&[p.clone()], &no_digests());
+        let mut gov = accepted_governor(std::slice::from_ref(&p), &no_digests());
         let packet = materialization_packet(&run, &p, None).unwrap();
-        let err = materialize(&run, &mut gov, &p, "worker-7", &store, &no_digests(), &packet, 2)
-            .err()
-            .unwrap();
+        let err = materialize(
+            &run,
+            &mut gov,
+            &p,
+            "worker-7",
+            &store,
+            &no_digests(),
+            &packet,
+            2,
+        )
+        .err()
+        .unwrap();
         match err {
             MaterializeError::EvidenceNotProven(r) => assert_eq!(r.verdict, Verdict::Disproven),
             other => panic!("expected EvidenceNotProven(Disproven), got {other:?}"),
@@ -952,12 +1020,21 @@ mod tests {
         let h = host();
         let run = assembled_run(&h);
         let p = correct(7, 0, 111, vec![]);
-        let mut gov = accepted_governor(&[p.clone()], &no_digests());
+        let mut gov = accepted_governor(std::slice::from_ref(&p), &no_digests());
         let packet = materialization_packet(&run, &p, None).unwrap();
         let store = EvidenceStore::new();
-        let err = materialize(&run, &mut gov, &p, "worker-7", &store, &no_digests(), &packet, 2)
-            .err()
-            .unwrap();
+        let err = materialize(
+            &run,
+            &mut gov,
+            &p,
+            "worker-7",
+            &store,
+            &no_digests(),
+            &packet,
+            2,
+        )
+        .err()
+        .unwrap();
         match err {
             MaterializeError::EvidenceNotProven(r) => {
                 assert_eq!(r.verdict, Verdict::Unknown);
@@ -984,7 +1061,7 @@ mod tests {
         );
         let mut digests = BTreeSet::new();
         digests.insert(digest);
-        let mut gov = accepted_governor(&[p.clone()], &digests);
+        let mut gov = accepted_governor(std::slice::from_ref(&p), &digests);
         let packet = materialization_packet(&run, &p, None).unwrap();
         let store = EvidenceStore::new();
         let m = materialize(&run, &mut gov, &p, "worker-7", &store, &digests, &packet, 2).unwrap();
@@ -1021,17 +1098,28 @@ mod tests {
         );
         let mut selection_digests = BTreeSet::new();
         selection_digests.insert(digest);
-        let mut gov = accepted_governor(&[p.clone()], &selection_digests);
+        let mut gov = accepted_governor(std::slice::from_ref(&p), &selection_digests);
         let packet = materialization_packet(&run, &p, None).unwrap();
-        let err = materialize(&run, &mut gov, &p, "worker-7", &store, &no_digests(), &packet, 2)
-            .err()
-            .unwrap();
+        let err = materialize(
+            &run,
+            &mut gov,
+            &p,
+            "worker-7",
+            &store,
+            &no_digests(),
+            &packet,
+            2,
+        )
+        .err()
+        .unwrap();
         match err {
             MaterializeError::EvidenceNotProven(r) => {
                 assert_eq!(r.verdict, Verdict::Unknown);
                 assert_eq!(r.items[0].verdict, Verdict::Unknown);
                 assert!(
-                    r.items[0].note.contains("no digest of the trusted engine journal"),
+                    r.items[0]
+                        .note
+                        .contains("no digest of the trusted engine journal"),
                     "refusal must name the non-entailment: {}",
                     r.items[0].note
                 );
@@ -1048,7 +1136,7 @@ mod tests {
         let mut store = EvidenceStore::new();
         let digest = store.register("lab-notebook", b"evidence".to_vec());
         let p = correct(7, 0, 111, vec![ext(digest)]);
-        let mut gov = accepted_governor(&[p.clone()], &no_digests());
+        let mut gov = accepted_governor(std::slice::from_ref(&p), &no_digests());
 
         // A packet for the run's own file-write op: valid packet,
         // wrong effect for materialization.
@@ -1061,9 +1149,18 @@ mod tests {
                 None,
             )
             .unwrap();
-        let err = materialize(&run, &mut gov, &p, "worker-7", &store, &no_digests(), &write_packet, 2)
-            .err()
-            .unwrap();
+        let err = materialize(
+            &run,
+            &mut gov,
+            &p,
+            "worker-7",
+            &store,
+            &no_digests(),
+            &write_packet,
+            2,
+        )
+        .err()
+        .unwrap();
         assert!(
             matches!(err, MaterializeError::WrongEffect(Effect::ReceiptWrite)),
             "got {err:?}"
@@ -1074,9 +1171,18 @@ mod tests {
         let foreign = host_with_key([9u8; 32]);
         let foreign_run = assembled_run(&foreign);
         let foreign_packet = materialization_packet(&foreign_run, &p, None).unwrap();
-        let err = materialize(&run, &mut gov, &p, "worker-7", &store, &no_digests(), &foreign_packet, 2)
-            .err()
-            .unwrap();
+        let err = materialize(
+            &run,
+            &mut gov,
+            &p,
+            "worker-7",
+            &store,
+            &no_digests(),
+            &foreign_packet,
+            2,
+        )
+        .err()
+        .unwrap();
         assert!(
             matches!(err, MaterializeError::Packet(PacketError::BadHash)),
             "got {err:?}"

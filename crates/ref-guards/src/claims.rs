@@ -6,31 +6,80 @@
 use crate::packet::{AuthorityClass, Effect};
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum ClaimState { Claim, Observation, Inference, Hypothesis, Suggestion, Candidate, SupersededByBypass { by: String } }
+pub enum ClaimState {
+    Claim,
+    Observation,
+    Inference,
+    Hypothesis,
+    Suggestion,
+    Candidate,
+    SupersededByBypass { by: String },
+}
 
 #[derive(Clone, Debug, PartialEq)]
 /// Fields are PRIVATE: a claim's state and provenance change only through new() and
 /// supersede(), so the construction invariants (receipted, non-blank provenance) cannot
 /// be bypassed by struct literals or later mutation.
-pub struct Claim { state: ClaimState, text: String, provenance: Vec<String>, confidence: Option<f64> }
+pub struct Claim {
+    state: ClaimState,
+    text: String,
+    provenance: Vec<String>,
+    confidence: Option<f64>,
+}
 #[derive(Debug, PartialEq)]
-pub enum ClaimError { UnreceiptedClaim, BadConfidence, BadSupersede, BlankProvenance, BlankText }
+pub enum ClaimError {
+    UnreceiptedClaim,
+    BadConfidence,
+    BadSupersede,
+    BlankProvenance,
+    BlankText,
+}
 impl Claim {
-    pub fn new(state: ClaimState, text: impl Into<String>, provenance: Vec<String>, confidence: Option<f64>) -> Result<Self, ClaimError> {
+    pub fn new(
+        state: ClaimState,
+        text: impl Into<String>,
+        provenance: Vec<String>,
+        confidence: Option<f64>,
+    ) -> Result<Self, ClaimError> {
         let text = text.into();
-        if text.trim().is_empty() { return Err(ClaimError::BlankText); } // K17
-        if state == ClaimState::Claim && provenance.is_empty() { return Err(ClaimError::UnreceiptedClaim); }
-        if provenance.iter().any(|e| e.trim().is_empty()) { return Err(ClaimError::BlankProvenance); }
-        if let Some(c) = confidence { if !(0.0..=1.0).contains(&c) { return Err(ClaimError::BadConfidence); } }
-        Ok(Self { state, text, provenance, confidence })
+        if text.trim().is_empty() {
+            return Err(ClaimError::BlankText);
+        } // K17
+        if state == ClaimState::Claim && provenance.is_empty() {
+            return Err(ClaimError::UnreceiptedClaim);
+        }
+        if provenance.iter().any(|e| e.trim().is_empty()) {
+            return Err(ClaimError::BlankProvenance);
+        }
+        if let Some(c) = confidence {
+            if !(0.0..=1.0).contains(&c) {
+                return Err(ClaimError::BadConfidence);
+            }
+        }
+        Ok(Self {
+            state,
+            text,
+            provenance,
+            confidence,
+        })
     }
-    pub fn state(&self) -> &ClaimState { &self.state }
-    pub fn text(&self) -> &str { &self.text }
-    pub fn provenance(&self) -> &[String] { &self.provenance }
-    pub fn confidence(&self) -> Option<f64> { self.confidence }
+    pub fn state(&self) -> &ClaimState {
+        &self.state
+    }
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+    pub fn provenance(&self) -> &[String] {
+        &self.provenance
+    }
+    pub fn confidence(&self) -> Option<f64> {
+        self.confidence
+    }
     pub fn promotable(&self) -> bool {
         match self.state {
-            ClaimState::Claim | ClaimState::Observation | ClaimState::Inference => !self.provenance.is_empty(),
+            ClaimState::Claim | ClaimState::Observation | ClaimState::Inference => {
+                !self.provenance.is_empty()
+            }
             _ => false, // Hypothesis/Suggestion/Candidate never promote bare; Superseded never, ever.
         }
     }
@@ -43,10 +92,18 @@ impl Claim {
     /// artifact). A supersede naming a nonexistent or disproven reference is
     /// refused with `BadSupersede`: the kernel no longer accepts any string
     /// as a defeat.
-    pub fn supersede(&mut self, by: impl Into<String>, resolve: &dyn Fn(&str) -> EvidenceVerdict) -> Result<(), ClaimError> {
+    pub fn supersede(
+        &mut self,
+        by: impl Into<String>,
+        resolve: &dyn Fn(&str) -> EvidenceVerdict,
+    ) -> Result<(), ClaimError> {
         let by = by.into();
-        if by.trim().is_empty() || !self.promotable() { return Err(ClaimError::BadSupersede); }
-        if resolve(&by) != EvidenceVerdict::Proven { return Err(ClaimError::BadSupersede); }
+        if by.trim().is_empty() || !self.promotable() {
+            return Err(ClaimError::BadSupersede);
+        }
+        if resolve(&by) != EvidenceVerdict::Proven {
+            return Err(ClaimError::BadSupersede);
+        }
         self.provenance.push(format!("superseded-by: {by}"));
         self.state = ClaimState::SupersededByBypass { by };
         Ok(())
@@ -62,10 +119,23 @@ impl Claim {
 /// anchor; the gate's law is only that nothing but Proven counts toward
 /// promotion, Disproven contests the claim, and Unknown fails closed.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum EvidenceVerdict { Proven, Disproven, Unknown }
+pub enum EvidenceVerdict {
+    Proven,
+    Disproven,
+    Unknown,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum MutationClass { ReadOnly, ReceiptOnly, CustodyWriter, QueueWriter, CandidateWriter, AuthorityGate, Materializer, ExternalEffect }
+pub enum MutationClass {
+    ReadOnly,
+    ReceiptOnly,
+    CustodyWriter,
+    QueueWriter,
+    CandidateWriter,
+    AuthorityGate,
+    Materializer,
+    ExternalEffect,
+}
 impl MutationClass {
     /// Default-deny effect matrix, exactly as spine.rs declares it — Materializer may ONLY
     /// materialize (not even Read); ExternalEffect may not Read either.
@@ -73,24 +143,51 @@ impl MutationClass {
         use Effect::*;
         match self {
             MutationClass::ReadOnly => e == Read,
-            MutationClass::ReceiptOnly | MutationClass::CustodyWriter => matches!(e, Read | ReceiptWrite),
+            MutationClass::ReceiptOnly | MutationClass::CustodyWriter => {
+                matches!(e, Read | ReceiptWrite)
+            }
             MutationClass::QueueWriter => matches!(e, Read | Enqueue),
-            MutationClass::CandidateWriter | MutationClass::AuthorityGate => matches!(e, Read | GraphCandidate),
+            MutationClass::CandidateWriter | MutationClass::AuthorityGate => {
+                matches!(e, Read | GraphCandidate)
+            }
             MutationClass::Materializer => e == GraphMaterialize,
             MutationClass::ExternalEffect => matches!(e, ExternalMessage | Destructive),
         }
     }
 }
 
-pub struct Component { pub name: String, pub class: MutationClass, pub contract: String }
+pub struct Component {
+    pub name: String,
+    pub class: MutationClass,
+    pub contract: String,
+}
 #[derive(Debug, PartialEq)]
-pub enum GateVerdict { Promote, HoldCandidate, Refuse(String) }
-pub struct PromotionGate { components: Vec<Component> }
+pub enum GateVerdict {
+    Promote,
+    HoldCandidate,
+    Refuse(String),
+}
+pub struct PromotionGate {
+    components: Vec<Component>,
+}
 impl PromotionGate {
-    pub fn new(components: Vec<Component>) -> Self { Self { components } }
+    pub fn new(components: Vec<Component>) -> Self {
+        Self { components }
+    }
     pub fn check(&self, component: &str, effect: Effect) -> Result<(), String> {
-        let c = self.components.iter().find(|c| c.name == component).ok_or_else(|| format!("unknown component {component}"))?;
-        if c.class.allows(effect) { Ok(()) } else { Err(format!("{component} ({:?}) may not cause {effect:?}", c.class)) }
+        let c = self
+            .components
+            .iter()
+            .find(|c| c.name == component)
+            .ok_or_else(|| format!("unknown component {component}"))?;
+        if c.class.allows(effect) {
+            Ok(())
+        } else {
+            Err(format!(
+                "{component} ({:?}) may not cause {effect:?}",
+                c.class
+            ))
+        }
     }
     /// The ONLY promotion decision: every provenance entry must resolve PROVEN
     /// through the caller's trinary resolver (K05 — the resolver is an
@@ -104,17 +201,35 @@ impl PromotionGate {
     /// There is deliberately no class-only variant, and no boolean variant:
     /// the gate cannot be satisfied by a resolver that merely answers
     /// true/false without an anchored verdict behind it.
-    pub fn decide_with(&self, claim: &Claim, authority: AuthorityClass, materializer: &str, resolve: &dyn Fn(&str) -> EvidenceVerdict) -> GateVerdict {
-        if !claim.promotable() { return GateVerdict::HoldCandidate; }
+    pub fn decide_with(
+        &self,
+        claim: &Claim,
+        authority: AuthorityClass,
+        materializer: &str,
+        resolve: &dyn Fn(&str) -> EvidenceVerdict,
+    ) -> GateVerdict {
+        if !claim.promotable() {
+            return GateVerdict::HoldCandidate;
+        }
         for entry in &claim.provenance {
             match resolve(entry) {
                 EvidenceVerdict::Proven => {}
-                EvidenceVerdict::Disproven => return GateVerdict::Refuse(format!("contested: provenance disproven: {entry}")),
-                EvidenceVerdict::Unknown => return GateVerdict::Refuse(format!("unresolvable provenance: {entry}")),
+                EvidenceVerdict::Disproven => {
+                    return GateVerdict::Refuse(format!("contested: provenance disproven: {entry}"))
+                }
+                EvidenceVerdict::Unknown => {
+                    return GateVerdict::Refuse(format!("unresolvable provenance: {entry}"))
+                }
             }
         }
-        if let Err(e) = self.check(materializer, Effect::GraphMaterialize) { return GateVerdict::Refuse(e); }
-        if authority != AuthorityClass::Operator { return GateVerdict::Refuse(format!("materialization needs Operator authority, have {authority:?}")); }
+        if let Err(e) = self.check(materializer, Effect::GraphMaterialize) {
+            return GateVerdict::Refuse(e);
+        }
+        if authority != AuthorityClass::Operator {
+            return GateVerdict::Refuse(format!(
+                "materialization needs Operator authority, have {authority:?}"
+            ));
+        }
         GateVerdict::Promote
     }
 }

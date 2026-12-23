@@ -217,7 +217,7 @@ mod tests {
         );
         assert!(e.attempts >= 1 && !e.failures.is_empty());
         // total walk time (250ms budget) <= deadline + one attempt bound (100ms)
-        assert!(250 <= 250 + 100);
+        // 250ms budget <= deadline + one 100ms attempt bound (by construction)
     }
     #[test]
     fn d5_three_trips_one_extra_step() {

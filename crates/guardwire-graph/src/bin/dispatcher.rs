@@ -224,7 +224,7 @@
 //! (config, admission, I/O) before any governed outcome existed.
 
 use fabric_dispatch::idem::{
-    DurableEffectLog, EffectKind, EffectReceipt, IdempotentOutcome, IdempotencyLog,
+    DurableEffectLog, EffectKind, EffectReceipt, IdempotencyLog, IdempotentOutcome,
 };
 use fabric_types::TaskId;
 use graphapp::journal::{JournalAnchor, JournalRecord};
@@ -235,19 +235,21 @@ use graphapp::merge::{
 };
 use graphapp::selfcorrect::{oracle_values, run_until_quiet, ScGraph, SelfCorrect};
 use graphapp::{Engine, ScMsg, SequentialBackend};
-use guardwire_graph::injection::{
-    execute_prepared, prepare_injection, InjectionOutcome, Provenance,
-};
-use guardwire_graph::merge::{materialize, materialization_packet, EvidenceStore, MaterializeError};
 use guardwire_graph::confine::{apply_execution_boundary, BoundarySpec};
 use guardwire_graph::hooks::{
     apply_post_output, AccessOutcome, HookChain, PostOutcome, PreOutcome, ResolvedHook,
 };
+use guardwire_graph::injection::{
+    execute_prepared, prepare_injection, InjectionOutcome, Provenance,
+};
+use guardwire_graph::merge::{
+    materialization_packet, materialize, EvidenceStore, MaterializeError,
+};
 use guardwire_graph::toolerr::ToolError;
 use guardwire_graph::worklease::{
-    cancel_token_path, evaluate_cancel, list_supervision_records, mint_claim_credential,
-    pid_alive, verify_claim_commitment, write_cancel_token, write_supervision_record,
-    CancelVerdict, SupervisionRecord, WorkLeasePolicy, WorkLeases,
+    cancel_token_path, evaluate_cancel, list_supervision_records, mint_claim_credential, pid_alive,
+    verify_claim_commitment, write_cancel_token, write_supervision_record, CancelVerdict,
+    SupervisionRecord, WorkLeasePolicy, WorkLeases,
 };
 use guardwire_graph::{
     admit_run_request, AssembledRun, AssemblyOptions, Host, PublicationState, ReceiptSink,
@@ -464,7 +466,9 @@ fn parse_clause_set(
     };
     if let Some(d) = cs.get("digest").and_then(|v| v.as_str()) {
         if !valid_clause_set_digest(d) {
-            return Err(format!("host config: clause_set.digest {d:?} is not a SHA-256 digest"));
+            return Err(format!(
+                "host config: clause_set.digest {d:?} is not a SHA-256 digest"
+            ));
         }
         // P7: a bare digest pins set IDENTITY only; it loads no
         // evaluable predicates (P1B deficiency 1). Production
@@ -490,7 +494,10 @@ fn parse_clause_set(
             .get("clause_set_digest")
             .and_then(|v| v.as_str())
             .ok_or_else(|| {
-                format!("host config: {} carries no clause_set_digest", path.display())
+                format!(
+                    "host config: {} carries no clause_set_digest",
+                    path.display()
+                )
             })?;
         if !valid_clause_set_digest(d) {
             return Err(format!(
@@ -523,11 +530,13 @@ fn parse_clause_set(
                 path.display()
             ));
         }
-        let preds: Value = serde_json::from_slice(&pred_bytes).map_err(|e| {
-            format!("host config: parsing {}: {e}", pred_path.display())
-        })?;
+        let preds: Value = serde_json::from_slice(&pred_bytes)
+            .map_err(|e| format!("host config: parsing {}: {e}", pred_path.display()))?;
         let obj = preds.as_object().ok_or_else(|| {
-            format!("host config: {} is not a constraint object", pred_path.display())
+            format!(
+                "host config: {} is not a constraint object",
+                pred_path.display()
+            )
         })?;
         let mut out = Vec::with_capacity(obj.len());
         for (id, c) in obj {
@@ -615,9 +624,12 @@ impl PolicySurface {
     /// `require` constraints.
     fn fields(self) -> &'static [&'static str] {
         match self {
-            PolicySurface::Request => {
-                &["brief_markdown", "constraint_log", "operation", "claim_text"]
-            }
+            PolicySurface::Request => &[
+                "brief_markdown",
+                "constraint_log",
+                "operation",
+                "claim_text",
+            ],
             PolicySurface::Packet => &[
                 "lane",
                 "action",
@@ -729,12 +741,10 @@ fn parse_governor_policy(raw: &Value, production: bool) -> Result<GovernorCfg, S
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     if production && !enforce {
-        return Err(
-            "host config: production posture requires governor_policy.\
+        return Err("host config: production posture requires governor_policy.\
              enforce_permissions: true — the PERMISSION-01 authority gate may \
              not be off in a production composition (Sun Eater P7 audit)"
-                .to_string(),
-        );
+            .to_string());
     }
     let mut grants = Vec::new();
     if let Some(arr) = sec.get("grants") {
@@ -771,11 +781,9 @@ fn parse_governor_policy(raw: &Value, production: bool) -> Result<GovernorCfg, S
                 Some(v) => match v.get("target").and_then(|t| t.as_u64()) {
                     Some(t) => GrantScope::Target(t as u32),
                     None => {
-                        return Err(
-                            "host config: governor_policy.grants[].scope must be \
+                        return Err("host config: governor_policy.grants[].scope must be \
                              \"context_wide\" or {\"target\": n}"
-                                .to_string(),
-                        )
+                            .to_string())
                     }
                 },
             };
@@ -815,11 +823,9 @@ fn parse_host_config(raw: &Value, config_dir: &Path) -> Result<HostSettings, Str
     let production = match raw.get("posture").and_then(|v| v.as_str()) {
         None | Some("production") => true,
         Some("development") => false,
-        Some(other) => {
-            return Err(format!(
-                "host config: posture {other:?} not recognized (want \"production\" | \"development\")"
-            ))
-        }
+        Some(other) => return Err(format!(
+            "host config: posture {other:?} not recognized (want \"production\" | \"development\")"
+        )),
     };
     let mut principals = Vec::new();
     for p in raw
@@ -871,7 +877,10 @@ fn parse_host_config(raw: &Value, config_dir: &Path) -> Result<HostSettings, Str
                 allow: strs("allow"),
                 protect: strs("protect"),
                 budgets: Budgets::new(
-                    budgets.get("disk_bytes").and_then(|v| v.as_u64()).unwrap_or(0),
+                    budgets
+                        .get("disk_bytes")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
                     budgets.get("calls").and_then(|v| v.as_u64()).unwrap_or(0),
                 ),
             },
@@ -888,7 +897,11 @@ fn parse_host_config(raw: &Value, config_dir: &Path) -> Result<HostSettings, Str
         Some("Policy") => AuthorityClass::Policy,
         Some("System") => AuthorityClass::System,
         Some("ModelDraft") => AuthorityClass::ModelDraft,
-        other => return Err(format!("host config: assembly.max_class {other:?} not recognized")),
+        other => {
+            return Err(format!(
+                "host config: assembly.max_class {other:?} not recognized"
+            ))
+        }
     };
     let u64f = |k: &str, d: u64| asm.get(k).and_then(|v| v.as_u64()).unwrap_or(d);
     let (clause_set_digest, predicates) = parse_clause_set(raw, config_dir, production)?;
@@ -1139,8 +1152,7 @@ fn parse_args() -> Result<Args, String> {
 /// Read a 32-byte host key from a 64-hex file (the dogfood host-key
 /// discipline: mode 600, delivered by path, value never printed).
 fn read_ckpt_key(path: &str) -> Result<[u8; 32], String> {
-    let t = std::fs::read_to_string(path)
-        .map_err(|_| "checkpoint key unavailable".to_string())?;
+    let t = std::fs::read_to_string(path).map_err(|_| "checkpoint key unavailable".to_string())?;
     let t = t.trim();
     if t.len() != 64 || !t.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err("checkpoint key malformed (want 64 hex chars)".into());
@@ -1187,9 +1199,11 @@ fn parse_sc_msg(raw: &Value) -> Result<ScMsg, String> {
             .ok_or("injection.message.Correct.new_value must be an integer")?;
         return Ok(ScMsg::Correct { new_value });
     }
-    Err("injection.message: only {\"Correct\": {\"new_value\": N}} is supported \
+    Err(
+        "injection.message: only {\"Correct\": {\"new_value\": N}} is supported \
          (Update is actor-to-actor traffic, not a host injection)"
-        .to_string())
+            .to_string(),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1441,9 +1455,18 @@ fn supervise_mode(args: &Args, cfg: BoundaryCfg) -> ExitCode {
     let sig = status.signal().unwrap_or(0);
     let elapsed = start.elapsed();
     let cause = match (sig, watchdog) {
-        (31, _) => "seccomp kill (SIGSYS): the work attempted a syscall outside the confined surface".to_string(),
-        (24, _) => format!("RLIMIT_CPU exceeded (SIGXCPU): cpu limit {}s", cfg.cpu_seconds),
-        (9, true) => format!("wall-clock watchdog (SIGKILL): wall limit {}s", cfg.wall_seconds),
+        (31, _) => {
+            "seccomp kill (SIGSYS): the work attempted a syscall outside the confined surface"
+                .to_string()
+        }
+        (24, _) => format!(
+            "RLIMIT_CPU exceeded (SIGXCPU): cpu limit {}s",
+            cfg.cpu_seconds
+        ),
+        (9, true) => format!(
+            "wall-clock watchdog (SIGKILL): wall limit {}s",
+            cfg.wall_seconds
+        ),
         // RLIMIT_CPU with soft == hard sends SIGXCPU at the soft
         // limit and SIGKILL at the hard limit in the same second; a
         // non-watchdog SIGKILL landing at the cpu limit is the hard
@@ -1471,12 +1494,16 @@ fn supervise_mode(args: &Args, cfg: BoundaryCfg) -> ExitCode {
             cfg.cpu_seconds, cfg.wall_seconds
         );
         let run_id = format!("boundary-child-{pid}");
-        if let Err(e) = sink.record_pipeline_outcome(&run_id, &principal, "BoundaryViolation", &detail) {
+        if let Err(e) =
+            sink.record_pipeline_outcome(&run_id, &principal, "BoundaryViolation", &detail)
+        {
             eprintln!("dispatcher supervisor: recording boundary violation: {e}");
             return ExitCode::from(1);
         }
         println!("execution boundary: child {pid} terminated: {cause}");
-        println!("execution boundary: BoundaryViolation receipted in the proof ledger (run {run_id})");
+        println!(
+            "execution boundary: BoundaryViolation receipted in the proof ledger (run {run_id})"
+        );
     }
     ExitCode::from(2)
 }
@@ -1591,16 +1618,18 @@ fn work_cfg(args: &Args) -> Result<WorkCfg, String> {
     let production = match raw.get("posture").and_then(|v| v.as_str()) {
         None | Some("production") => true,
         Some("development") => false,
-        Some(other) => {
-            return Err(format!(
-                "host config: posture {other:?} not recognized (want \"production\" | \"development\")"
-            ))
-        }
+        Some(other) => return Err(format!(
+            "host config: posture {other:?} not recognized (want \"production\" | \"development\")"
+        )),
     };
     let principal = args
         .principal
         .clone()
-        .or_else(|| raw.get("principal").and_then(|v| v.as_str()).map(str::to_string))
+        .or_else(|| {
+            raw.get("principal")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        })
         .unwrap_or_else(|| "supervisor".to_string());
     // Principal binding: when the config carries a principal
     // registry, the acting principal must be in it — a lease
@@ -1810,24 +1839,20 @@ fn workrun_mode(args: &Args) -> ExitCode {
     // work_cancel_key) the claim stays uncredentialed, the
     // legacy shape.
     let credential = match &key {
-        Some(k) => match mint_claim_credential(
-            k,
-            &claimant,
-            &work_id,
-            &claim.lease_id,
-            claim.attempt,
-        ) {
-            Ok(c) => Some(c),
-            Err(e) => {
-                eprintln!("dispatcher workrun: {e}");
-                let _ = store.retire(
-                    &claim.lease_id,
-                    &claimant,
-                    "claim credential minting failed",
-                );
-                return ExitCode::from(1);
+        Some(k) => {
+            match mint_claim_credential(k, &claimant, &work_id, &claim.lease_id, claim.attempt) {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    eprintln!("dispatcher workrun: {e}");
+                    let _ = store.retire(
+                        &claim.lease_id,
+                        &claimant,
+                        "claim credential minting failed",
+                    );
+                    return ExitCode::from(1);
+                }
             }
-        },
+        }
         None => None,
     };
     println!(
@@ -1897,7 +1922,13 @@ fn workrun_mode(args: &Args) -> ExitCode {
             Ok(Some(s)) => break s,
             Ok(None) => {
                 if cancel_seen_at.is_none() {
-                    match evaluate_cancel(&cdir, &work_id, &claim.lease_id, &cfg.principal, key.as_ref()) {
+                    match evaluate_cancel(
+                        &cdir,
+                        &work_id,
+                        &claim.lease_id,
+                        &cfg.principal,
+                        key.as_ref(),
+                    ) {
                         (CancelVerdict::Authorized, _) => {
                             cancel_seen_at = Some(std::time::Instant::now());
                             println!(
@@ -1919,9 +1950,7 @@ fn workrun_mode(args: &Args) -> ExitCode {
                                     &work_id,
                                     &cfg.principal,
                                     "Denied",
-                                    &format!(
-                                        "cancel token rejected by the supervisor: {why}"
-                                    ),
+                                    &format!("cancel token rejected by the supervisor: {why}"),
                                 );
                             }
                         }
@@ -2063,9 +2092,7 @@ fn workrun_mode(args: &Args) -> ExitCode {
         &lease_state,
         &detail,
     ) {
-        eprintln!(
-            "dispatcher workrun: TERMINATION NOT VERIFIED — recording failed: {e}"
-        );
+        eprintln!("dispatcher workrun: TERMINATION NOT VERIFIED — recording failed: {e}");
         return ExitCode::from(1);
     }
     // Consume the cancel token: the Proof Ledger now carries the
@@ -2250,12 +2277,8 @@ fn work_child_mode(args: &Args) -> ExitCode {
                 let detail = format!("worker refused at startup: {why}");
                 if let Some(l) = &args.ledger {
                     let sink = ReceiptSink::new(l);
-                    let _ = sink.record_pipeline_outcome(
-                        &work_id,
-                        &cfg.principal,
-                        "Denied",
-                        &detail,
-                    );
+                    let _ =
+                        sink.record_pipeline_outcome(&work_id, &cfg.principal, "Denied", &detail);
                 }
                 eprintln!("dispatcher work child: {detail}");
                 return ExitCode::from(1);
@@ -2290,7 +2313,9 @@ fn work_child_mode(args: &Args) -> ExitCode {
         if !paused {
             if let Some(pm) = pause_ms {
                 if elapsed >= std::time::Duration::from_millis(1_000) {
-                    println!("work child {work_id}: fault injection — stalling {pm}ms (no heartbeats)");
+                    println!(
+                        "work child {work_id}: fault injection — stalling {pm}ms (no heartbeats)"
+                    );
                     std::thread::sleep(std::time::Duration::from_millis(pm));
                     paused = true;
                     continue;
@@ -2695,7 +2720,9 @@ fn probe_mode(args: &Args) -> ExitCode {
             Ok(rep) => {
                 boundary_note = format!(
                     "landlock abi {} {} / seccomp {} syscalls / rlimit_cpu {}s",
-                    rep.landlock_abi, rep.landlock_status, rep.seccomp_allowed_syscalls,
+                    rep.landlock_abi,
+                    rep.landlock_status,
+                    rep.seccomp_allowed_syscalls,
                     rep.rlimit_cpu_seconds
                 );
                 println!("probe: execution boundary applied: {boundary_note}");
@@ -2707,7 +2734,10 @@ fn probe_mode(args: &Args) -> ExitCode {
         }
     }
     let sink = ReceiptSink::new(ledger_path);
-    let principal = args.principal.clone().unwrap_or_else(|| cfg.principal.clone());
+    let principal = args
+        .principal
+        .clone()
+        .unwrap_or_else(|| cfg.principal.clone());
     let run_id = format!("probe-{kind}-{}", std::process::id());
     let record = |outcome: &str, detail: &str| {
         if let Err(e) = sink.record_pipeline_outcome(&run_id, &principal, outcome, detail) {
@@ -2723,9 +2753,8 @@ fn probe_mode(args: &Args) -> ExitCode {
                 acc ^= i.wrapping_add(0x2545F4914F6CDD1D);
                 acc = acc.rotate_left(7).wrapping_mul(0x100000001b3);
             }
-            let detail = format!(
-                "probe compute completed; boundary: {boundary_note}; checksum {acc:016x}"
-            );
+            let detail =
+                format!("probe compute completed; boundary: {boundary_note}; checksum {acc:016x}");
             println!("probe compute: COMPLETED ({detail})");
             if record("Done", &detail) {
                 ExitCode::from(0)
@@ -3065,7 +3094,10 @@ fn reconcile_mode(args: &Args) -> ExitCode {
         let text = match std::fs::read_to_string(effects_path) {
             Ok(t) => t,
             Err(e) => {
-                eprintln!("dispatcher reconcile: reading {}: {e}", effects_path.display());
+                eprintln!(
+                    "dispatcher reconcile: reading {}: {e}",
+                    effects_path.display()
+                );
                 return ExitCode::from(1);
             }
         };
@@ -3109,7 +3141,7 @@ fn reconcile_mode(args: &Args) -> ExitCode {
         let fx = i
             .effect_key
             .as_deref()
-            .and_then(|k| effect_state_of(k))
+            .and_then(effect_state_of)
             .unwrap_or("ABSENT");
         let class = match &i.consumed_by {
             Some(o) => format!("CONSUMED by outcome {o}"),
@@ -3319,17 +3351,24 @@ fn reconcile_mode(args: &Args) -> ExitCode {
                     // (the detail carries it), so one dead
                     // attempt's Unverified cannot suppress
                     // another attempt's.
-                    let already = sink.entries().map(|es| {
-                        es.iter().any(|e| {
-                            e.get("kind").and_then(|v| v.as_str()) == Some("pipeline_outcome")
-                                && e.get("run_id").and_then(|v| v.as_str()) == Some(wid)
-                                && e.get("outcome").and_then(|v| v.as_str()) == Some("Unverified")
-                                && e.get("detail").and_then(|v| v.as_str())
-                                    .map(|d| d.contains("supervisor lost")
-                                        && d.contains(rec.lease_id.as_str()))
-                                    .unwrap_or(false)
+                    let already = sink
+                        .entries()
+                        .map(|es| {
+                            es.iter().any(|e| {
+                                e.get("kind").and_then(|v| v.as_str()) == Some("pipeline_outcome")
+                                    && e.get("run_id").and_then(|v| v.as_str()) == Some(wid)
+                                    && e.get("outcome").and_then(|v| v.as_str())
+                                        == Some("Unverified")
+                                    && e.get("detail")
+                                        .and_then(|v| v.as_str())
+                                        .map(|d| {
+                                            d.contains("supervisor lost")
+                                                && d.contains(rec.lease_id.as_str())
+                                        })
+                                        .unwrap_or(false)
+                            })
                         })
-                    }).unwrap_or(false);
+                        .unwrap_or(false);
                     if !already {
                         let detail = format!(
                             "supervisor lost (pid {} dead); worker pid {} still alive, \
@@ -3341,7 +3380,12 @@ fn reconcile_mode(args: &Args) -> ExitCode {
                              worker is gone (witness = reconcile)",
                             rec.supervisor_pid, rec.worker_pid, rec.lease_id
                         );
-                        let _ = sink.record_pipeline_outcome(wid, &wcfg.principal, "Unverified", &detail);
+                        let _ = sink.record_pipeline_outcome(
+                            wid,
+                            &wcfg.principal,
+                            "Unverified",
+                            &detail,
+                        );
                     }
                     orphans += 1;
                     println!(
@@ -3375,8 +3419,14 @@ fn reconcile_mode(args: &Args) -> ExitCode {
                     rec.supervisor_pid, rec.worker_pid, rec.lease_id
                 );
                 if let Err(e) = sink.record_termination_verified(
-                    wid, &wcfg.principal, &rec.lease_id,
-                    "supervisor-lost-reconciled", &death, false, "superseded", &detail,
+                    wid,
+                    &wcfg.principal,
+                    &rec.lease_id,
+                    "supervisor-lost-reconciled",
+                    &death,
+                    false,
+                    "superseded",
+                    &detail,
                 ) {
                     eprintln!("dispatcher reconcile: recording termination for {wid}: {e}");
                     return ExitCode::from(1);
@@ -3407,8 +3457,14 @@ fn reconcile_mode(args: &Args) -> ExitCode {
                     if worker_alive { "alive" } else { "gone" }
                 );
                 if let Err(e) = sink.record_termination_verified(
-                    wid, &wcfg.principal, &rec.lease_id,
-                    "supervisor-lost-reconciled", &death, true, "done", &detail,
+                    wid,
+                    &wcfg.principal,
+                    &rec.lease_id,
+                    "supervisor-lost-reconciled",
+                    &death,
+                    true,
+                    "done",
+                    &detail,
                 ) {
                     eprintln!("dispatcher reconcile: recording termination for {wid}: {e}");
                     return ExitCode::from(1);
@@ -3430,17 +3486,23 @@ fn reconcile_mode(args: &Args) -> ExitCode {
                 // as the superseded branch: with records preserved
                 // per attempt, a per-work dedupe would let one
                 // attempt's Unverified suppress another's.
-                let already = sink.entries().map(|es| {
-                    es.iter().any(|e| {
-                        e.get("kind").and_then(|v| v.as_str()) == Some("pipeline_outcome")
-                            && e.get("run_id").and_then(|v| v.as_str()) == Some(wid)
-                            && e.get("outcome").and_then(|v| v.as_str()) == Some("Unverified")
-                            && e.get("detail").and_then(|v| v.as_str())
-                                .map(|d| d.contains("supervisor lost")
-                                    && d.contains(rec.lease_id.as_str()))
-                                .unwrap_or(false)
+                let already = sink
+                    .entries()
+                    .map(|es| {
+                        es.iter().any(|e| {
+                            e.get("kind").and_then(|v| v.as_str()) == Some("pipeline_outcome")
+                                && e.get("run_id").and_then(|v| v.as_str()) == Some(wid)
+                                && e.get("outcome").and_then(|v| v.as_str()) == Some("Unverified")
+                                && e.get("detail")
+                                    .and_then(|v| v.as_str())
+                                    .map(|d| {
+                                        d.contains("supervisor lost")
+                                            && d.contains(rec.lease_id.as_str())
+                                    })
+                                    .unwrap_or(false)
+                        })
                     })
-                }).unwrap_or(false);
+                    .unwrap_or(false);
                 if !already {
                     let detail = format!(
                         "supervisor lost (pid {} dead); worker pid {} still alive, \
@@ -3452,7 +3514,8 @@ fn reconcile_mode(args: &Args) -> ExitCode {
                          worker is gone (witness = reconcile)",
                         rec.supervisor_pid, rec.worker_pid, rec.lease_id
                     );
-                    let _ = sink.record_pipeline_outcome(wid, &wcfg.principal, "Unverified", &detail);
+                    let _ =
+                        sink.record_pipeline_outcome(wid, &wcfg.principal, "Unverified", &detail);
                 }
                 orphans += 1;
                 println!(
@@ -3472,7 +3535,11 @@ fn reconcile_mode(args: &Args) -> ExitCode {
             if state_name == "leased"
                 && item.lease.as_ref().map(|l| l.lease_id.as_str()) == Some(rec.lease_id.as_str())
             {
-                match store.retire(&rec.lease_id, &rec.claimant, "supervisor and worker dead at reconcile") {
+                match store.retire(
+                    &rec.lease_id,
+                    &rec.claimant,
+                    "supervisor and worker dead at reconcile",
+                ) {
                     Ok(_) => {}
                     Err(ref_lease_queue::QueueError::LeaseExpired(..)) => {
                         let _ = store.reap();
@@ -3501,8 +3568,14 @@ fn reconcile_mode(args: &Args) -> ExitCode {
                 rec.supervisor_pid, rec.worker_pid, rec.claimant
             );
             if let Err(e) = sink.record_termination_verified(
-                wid, &wcfg.principal, &rec.lease_id,
-                "supervisor-lost-reconciled", &death, effect_published, &lease_state, &detail,
+                wid,
+                &wcfg.principal,
+                &rec.lease_id,
+                "supervisor-lost-reconciled",
+                &death,
+                effect_published,
+                &lease_state,
+                &detail,
             ) {
                 eprintln!("dispatcher reconcile: recording termination for {wid}: {e}");
                 return ExitCode::from(1);
@@ -3552,7 +3625,10 @@ fn reconcile_mode(args: &Args) -> ExitCode {
             std::fs::write(out_dir.join("reconciliation.json"), format!("{t}\n"))
                 .map_err(|e| e.to_string())
         }) {
-            Ok(()) => println!("reconciliation report: {}", out_dir.join("reconciliation.json").display()),
+            Ok(()) => println!(
+                "reconciliation report: {}",
+                out_dir.join("reconciliation.json").display()
+            ),
             Err(e) => {
                 eprintln!("dispatcher reconcile: writing report: {e}");
                 return ExitCode::from(1);
@@ -3659,7 +3735,14 @@ fn run_mode(args: &Args) -> ExitCode {
         }
         (None, _) => None,
     };
-    rep.set("posture", json!(if cfg.production { "production" } else { "development" }));
+    rep.set(
+        "posture",
+        json!(if cfg.production {
+            "production"
+        } else {
+            "development"
+        }),
+    );
     let host = match build_host(&cfg) {
         Ok(h) => h,
         Err(e) => {
@@ -3667,11 +3750,16 @@ fn run_mode(args: &Args) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let principal_name = args.principal.clone().unwrap_or_else(|| cfg.principal.clone());
+    let principal_name = args
+        .principal
+        .clone()
+        .unwrap_or_else(|| cfg.principal.clone());
     let principal = match host.config().registry().principal(&principal_name) {
         Some(p) => p,
         None => {
-            eprintln!("dispatcher: principal {principal_name} is not registered in the host config");
+            eprintln!(
+                "dispatcher: principal {principal_name} is not registered in the host config"
+            );
             return ExitCode::from(1);
         }
     };
@@ -3789,7 +3877,10 @@ fn run_mode(args: &Args) -> ExitCode {
         rep.set("verdict", json!("DENIED"));
         rep.set("governor_applied", json!(false));
         rep.set("policy_violation", json!(detail));
-        rep.set("error", ToolError::governed_denial(&detail).agent_projection());
+        rep.set(
+            "error",
+            ToolError::governed_denial(&detail).agent_projection(),
+        );
         if let Err(e) = sink.record_pipeline_outcome(&run_id, &principal_name, "Denied", &detail) {
             eprintln!("dispatcher: recording policy denial: {e}");
             return ExitCode::from(1);
@@ -3855,8 +3946,13 @@ fn run_mode(args: &Args) -> ExitCode {
             rep.set("verdict", json!("DENIED"));
             rep.set("governor_applied", json!(false));
             rep.set("hook_violation", json!(detail));
-            rep.set("error", ToolError::governed_denial(&detail).agent_projection());
-            if let Err(e) = sink.record_pipeline_outcome(&run_id, &principal_name, "Denied", &detail) {
+            rep.set(
+                "error",
+                ToolError::governed_denial(&detail).agent_projection(),
+            );
+            if let Err(e) =
+                sink.record_pipeline_outcome(&run_id, &principal_name, "Denied", &detail)
+            {
                 eprintln!("dispatcher: recording hook denial: {e}");
                 return ExitCode::from(1);
             }
@@ -3888,11 +3984,7 @@ fn run_mode(args: &Args) -> ExitCode {
     };
     rep.set(
         "admission_record_hash",
-        admitted
-            .record
-            .get("hash")
-            .cloned()
-            .unwrap_or(Value::Null),
+        admitted.record.get("hash").cloned().unwrap_or(Value::Null),
     );
 
     if let Err(e) = sink.record_admission(&run_id, &principal_name, &admitted.record) {
@@ -3905,7 +3997,12 @@ fn run_mode(args: &Args) -> ExitCode {
         Ok(r) => r,
         Err(e) => {
             eprintln!("dispatcher: ASSEMBLY REFUSED: {e}");
-            let _ = sink.record_pipeline_outcome(&run_id, &principal_name, "Denied", &format!("assembly: {e}"));
+            let _ = sink.record_pipeline_outcome(
+                &run_id,
+                &principal_name,
+                "Denied",
+                &format!("assembly: {e}"),
+            );
             return ExitCode::from(2);
         }
     };
@@ -3935,7 +4032,10 @@ fn run_mode(args: &Args) -> ExitCode {
         eprintln!("dispatcher: DENIED: {detail}");
         rep.set("verdict", json!("DENIED"));
         rep.set("governor_applied", json!(false));
-        rep.set("error", ToolError::governed_denial(detail).agent_projection());
+        rep.set(
+            "error",
+            ToolError::governed_denial(detail).agent_projection(),
+        );
         let _ = sink.record_pipeline_outcome(&run_id, &principal_name, "Denied", detail);
         println!("--- run report ---");
         for (k, v) in &rep.map {
@@ -3950,10 +4050,37 @@ fn run_mode(args: &Args) -> ExitCode {
 
     let mut run = assembled;
     let mut code = match seam.as_str() {
-        "injection" => run_injection(args, &mut rep, &sink, &run_id, &principal_name, &mut run, effects_path, out_dir, &cfg.predicates, cfg.production, run_lease.as_ref()),
-        "merge" => run_merge(args, &mut rep, &sink, &run_id, &principal_name, &run, effects_path, out_dir, &cfg.predicates, cfg.production, &cfg.governor, run_lease.as_ref()),
+        "injection" => run_injection(
+            args,
+            &mut rep,
+            &sink,
+            &run_id,
+            &principal_name,
+            &mut run,
+            effects_path,
+            out_dir,
+            &cfg.predicates,
+            cfg.production,
+            run_lease.as_ref(),
+        ),
+        "merge" => run_merge(
+            args,
+            &mut rep,
+            &sink,
+            &run_id,
+            &principal_name,
+            &run,
+            effects_path,
+            out_dir,
+            &cfg.predicates,
+            cfg.production,
+            &cfg.governor,
+            run_lease.as_ref(),
+        ),
         other => {
-            eprintln!("dispatcher: constraint_log.seam {other:?} not recognized (want injection | merge)");
+            eprintln!(
+                "dispatcher: constraint_log.seam {other:?} not recognized (want injection | merge)"
+            );
             let _ = sink.record_pipeline_outcome(
                 &run_id,
                 &principal_name,
@@ -4006,7 +4133,10 @@ fn run_mode(args: &Args) -> ExitCode {
             PostOutcome::Failed { hook, detail } => {
                 eprintln!("dispatcher: POST HOOK FAILED (fail-closed): {detail}");
                 rep.set("post_hook_failure", json!({"hook": hook, "detail": detail}));
-                rep.set("error", ToolError::governed_denial(&detail).agent_projection());
+                rep.set(
+                    "error",
+                    ToolError::governed_denial(&detail).agent_projection(),
+                );
                 code = ExitCode::from(1);
             }
         }
@@ -4085,7 +4215,11 @@ fn run_injection(
         }
     };
     let dst = spec.get("dst").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-    let msg = match spec.get("message").ok_or("injection.message missing".to_string()).and_then(parse_sc_msg) {
+    let msg = match spec
+        .get("message")
+        .ok_or("injection.message missing".to_string())
+        .and_then(parse_sc_msg)
+    {
         Ok(m) => m,
         Err(e) => {
             eprintln!("dispatcher: {e}");
@@ -4162,9 +4296,11 @@ fn run_injection(
     // P1B: the minted packet is evaluated against the pinned set
     // (K004 class: it must carry `clause_set`) before its mint is
     // receipted and before the pipeline can produce any effect.
-    if let Some(detail) =
-        evaluate_policy(policy, PolicySurface::Packet, &packet_to_json(&prepared.packet))
-    {
+    if let Some(detail) = evaluate_policy(
+        policy,
+        PolicySurface::Packet,
+        &packet_to_json(&prepared.packet),
+    ) {
         eprintln!("dispatcher: POLICY DENIED: {detail}");
         rep.set("verdict", json!("DENIED"));
         rep.set("governor_applied", json!(false));
@@ -4262,7 +4398,9 @@ fn run_injection(
             rep.set("engine_injected_total", json!(0));
             let detail = "lease store already holds this effect key as Done — published \
                           by an earlier lease holder; engine untouched, no second effect";
-            if let Err(e) = sink.record_pipeline_outcome(run_id, principal, "AlreadyPerformed", detail) {
+            if let Err(e) =
+                sink.record_pipeline_outcome(run_id, principal, "AlreadyPerformed", detail)
+            {
                 eprintln!("dispatcher: recording outcome: {e}");
                 return ExitCode::from(1);
             }
@@ -4299,7 +4437,10 @@ fn run_injection(
             let detail = format!(
                 "lease fence refused before effect: heartbeat: {hb}; \
                  publication attempt: {} — a stale holder's late publication is refused",
-                pub_attempt.err().map(|e| e.to_string()).unwrap_or_else(|| "ACCEPTED (unexpected)".to_string())
+                pub_attempt
+                    .err()
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "ACCEPTED (unexpected)".to_string())
             );
             eprintln!("dispatcher: {detail}");
             rep.set("verdict", json!("DENIED"));
@@ -4353,7 +4494,17 @@ fn run_injection(
     // Settle generously after the pipeline's own settle: the seam runs
     // its fixed settle, then we take the graph to its true fixed point
     // and check it against the from-scratch oracle.
-    let outcome = execute_prepared(run, &mut engine, &mut effects, &task, &prepared, msg, 16, 3, 3);
+    let outcome = execute_prepared(
+        run,
+        &mut engine,
+        &mut effects,
+        &task,
+        &prepared,
+        msg,
+        16,
+        3,
+        3,
+    );
     let outcome = match outcome {
         Ok(o) => o,
         Err(e) => {
@@ -4361,7 +4512,12 @@ fn run_injection(
             if let Some((store, lease_id)) = &lease_hold {
                 run_lease_retire(store, lease_id, principal, &format!("seam error: {e}"));
             }
-            let _ = sink.record_pipeline_outcome(run_id, principal, "Unverified", &format!("seam error: {e}"));
+            let _ = sink.record_pipeline_outcome(
+                run_id,
+                principal,
+                "Unverified",
+                &format!("seam error: {e}"),
+            );
             rep.set("verdict", json!("UNVERIFIED"));
             return ExitCode::from(3);
         }
@@ -4440,7 +4596,9 @@ fn run_injection(
                 );
                 eprintln!("dispatcher: {detail}");
                 rep.set("verdict", json!("UNVERIFIED"));
-                if let Err(e2) = sink.record_pipeline_outcome(run_id, principal, "Unverified", &detail) {
+                if let Err(e2) =
+                    sink.record_pipeline_outcome(run_id, principal, "Unverified", &detail)
+                {
                     eprintln!("dispatcher: recording outcome: {e2}");
                     return ExitCode::from(1);
                 }
@@ -4476,7 +4634,10 @@ fn run_injection(
         rep.set(
             "anchor_audit",
             json!(match audited {
-                Ok(n) => format!("PASS ({n} records against anchor {}…)", hex::encode(&anchor.head_digest[..4])),
+                Ok(n) => format!(
+                    "PASS ({n} records against anchor {}…)",
+                    hex::encode(&anchor.head_digest[..4])
+                ),
                 Err(e) => format!("FAIL ({e})"),
             }),
         );
@@ -4531,15 +4692,14 @@ fn operation_identity(
     let (operation_id, issued) = match constraint_log.get("operation_id") {
         None => (intent_digest.to_string(), false),
         Some(v) => {
-            let s = v.as_str().ok_or_else(|| {
-                "constraint_log.operation_id must be a string".to_string()
-            })?;
+            let s = v
+                .as_str()
+                .ok_or_else(|| "constraint_log.operation_id must be a string".to_string())?;
             if s.is_empty() || s.len() > 128 {
-                return Err(
-                    "constraint_log.operation_id must be 1..=128 characters".to_string(),
-                );
+                return Err("constraint_log.operation_id must be 1..=128 characters".to_string());
             }
-            if !s.chars()
+            if !s
+                .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
             {
                 return Err(
@@ -4564,6 +4724,7 @@ fn operation_identity(
 }
 
 /// The outcome of engaging the lease discipline for one seam run.
+#[allow(clippy::large_enum_variant)] // boxing would churn match sites; variant size accepted on this path
 enum RunLeaseClaim {
     /// No lease engagement (legacy run, exactly as before).
     NotEngaged,
@@ -4681,7 +4842,6 @@ fn run_lease_retire(store: &WorkLeases, lease_id: &str, principal: &str, reason:
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 fn run_merge(
     args: &Args,
     rep: &mut Reporter,
@@ -4703,7 +4863,10 @@ fn run_merge(
             return ExitCode::from(1);
         }
     };
-    let proposer_id = spec.get("proposer_id").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let proposer_id = spec
+        .get("proposer_id")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u32;
     let proposer_name = spec
         .get("proposer_name")
         .and_then(|v| v.as_str())
@@ -4808,8 +4971,10 @@ fn run_merge(
     // GovernorPolicy::default(), whose enforce_permissions is
     // false: the gate silently never ran in the production
     // composition.)
-    let mut gov_policy = GovernorPolicy::default();
-    gov_policy.enforce_permissions = governor_cfg.enforce_permissions;
+    let gov_policy = GovernorPolicy {
+        enforce_permissions: governor_cfg.enforce_permissions,
+        ..GovernorPolicy::default()
+    };
     let mut governor = Governor::new(gov_policy);
     rep.set(
         "governor_enforce_permissions",
@@ -4915,7 +5080,10 @@ fn run_merge(
         if let Some(detail) = evaluate_policy(policy, PolicySurface::Packet, &raw_packet) {
             eprintln!("dispatcher: POLICY DENIED: {detail}");
             rep.set("verdict", json!("DENIED"));
-            rep.set("governor_applied", json!(governor.is_applied(&proposal.proposal_id)));
+            rep.set(
+                "governor_applied",
+                json!(governor.is_applied(&proposal.proposal_id)),
+            );
             rep.set("policy_violation", json!(detail));
             if let Err(e2) = sink.record_pipeline_outcome(run_id, principal, "Denied", &detail) {
                 eprintln!("dispatcher: recording policy denial: {e2}");
@@ -4960,11 +5128,10 @@ fn run_merge(
             return ExitCode::from(2);
         }
         if let Some(pout) = &args.packet_out {
-            let text = serde_json::to_string_pretty(&packet_to_json(&p))
-                .map_err(|e| e.to_string());
-            match text.and_then(|t| {
-                std::fs::write(pout, format!("{t}\n")).map_err(|e| e.to_string())
-            }) {
+            let text = serde_json::to_string_pretty(&packet_to_json(&p)).map_err(|e| e.to_string());
+            match text
+                .and_then(|t| std::fs::write(pout, format!("{t}\n")).map_err(|e| e.to_string()))
+            {
                 Ok(()) => rep.set("packet_out", json!(pout.display().to_string())),
                 Err(e) => {
                     eprintln!("dispatcher: writing packet file: {e}");
@@ -4974,7 +5141,14 @@ fn run_merge(
         }
         (p, false)
     };
-    rep.set("packet_source", json!(if presented { "presented (file)" } else { "minted" }));
+    rep.set(
+        "packet_source",
+        json!(if presented {
+            "presented (file)"
+        } else {
+            "minted"
+        }),
+    );
     rep.set("packet_clause_set", json!(packet.clause_set));
     rep.set("packet_hash", json!(packet.packet_hash));
 
@@ -5017,7 +5191,10 @@ fn run_merge(
     if let Some(detail) = evaluate_policy(policy, PolicySurface::Packet, &packet_to_json(&packet)) {
         eprintln!("dispatcher: POLICY DENIED: {detail}");
         rep.set("verdict", json!("DENIED"));
-        rep.set("governor_applied", json!(governor.is_applied(&proposal.proposal_id)));
+        rep.set(
+            "governor_applied",
+            json!(governor.is_applied(&proposal.proposal_id)),
+        );
         rep.set("policy_violation", json!(detail));
         if let Err(e2) = sink.record_pipeline_outcome(run_id, principal, "Denied", &detail) {
             eprintln!("dispatcher: recording policy denial: {e2}");
@@ -5046,8 +5223,7 @@ fn run_merge(
                 "governor_applied",
                 json!(governor.is_applied(&proposal.proposal_id)),
             );
-            if let Err(e2) = sink.record_pipeline_outcome(run_id, principal, "Denied", &detail)
-            {
+            if let Err(e2) = sink.record_pipeline_outcome(run_id, principal, "Denied", &detail) {
                 eprintln!("dispatcher: recording denial: {e2}");
                 return ExitCode::from(1);
             }
@@ -5075,9 +5251,13 @@ fn run_merge(
                 );
                 eprintln!("dispatcher: {detail}");
                 rep.set("verdict", json!("DENIED"));
-                rep.set("governor_applied", json!(governor.is_applied(&proposal.proposal_id)));
+                rep.set(
+                    "governor_applied",
+                    json!(governor.is_applied(&proposal.proposal_id)),
+                );
                 rep.set("engine_injected_total", json!(0));
-                if let Err(e2) = sink.record_pipeline_outcome(run_id, principal, "Denied", &detail) {
+                if let Err(e2) = sink.record_pipeline_outcome(run_id, principal, "Denied", &detail)
+                {
                     eprintln!("dispatcher: recording denial: {e2}");
                     return ExitCode::from(1);
                 }
@@ -5106,9 +5286,14 @@ fn run_merge(
             );
             eprintln!("dispatcher: {detail}");
             rep.set("verdict", json!("ALREADY_PERFORMED"));
-            rep.set("governor_applied", json!(governor.is_applied(&proposal.proposal_id)));
+            rep.set(
+                "governor_applied",
+                json!(governor.is_applied(&proposal.proposal_id)),
+            );
             rep.set("engine_injected_total", json!(0));
-            if let Err(e2) = sink.record_pipeline_outcome(run_id, principal, "AlreadyPerformed", &detail) {
+            if let Err(e2) =
+                sink.record_pipeline_outcome(run_id, principal, "AlreadyPerformed", &detail)
+            {
                 eprintln!("dispatcher: recording fence refusal: {e2}");
                 return ExitCode::from(1);
             }
@@ -5143,9 +5328,14 @@ fn run_merge(
             );
             eprintln!("dispatcher: {detail}");
             rep.set("verdict", json!("ALREADY_PERFORMED"));
-            rep.set("governor_applied", json!(governor.is_applied(&proposal.proposal_id)));
+            rep.set(
+                "governor_applied",
+                json!(governor.is_applied(&proposal.proposal_id)),
+            );
             rep.set("engine_injected_total", json!(0));
-            if let Err(e2) = sink.record_pipeline_outcome(run_id, principal, "AlreadyPerformed", &detail) {
+            if let Err(e2) =
+                sink.record_pipeline_outcome(run_id, principal, "AlreadyPerformed", &detail)
+            {
                 eprintln!("dispatcher: recording fence refusal: {e2}");
                 return ExitCode::from(1);
             }
@@ -5198,9 +5388,14 @@ fn run_merge(
                 .to_string();
             eprintln!("dispatcher: {detail}");
             rep.set("verdict", json!("ALREADY_PERFORMED"));
-            rep.set("governor_applied", json!(governor.is_applied(&proposal.proposal_id)));
+            rep.set(
+                "governor_applied",
+                json!(governor.is_applied(&proposal.proposal_id)),
+            );
             rep.set("engine_injected_total", json!(0));
-            if let Err(e2) = sink.record_pipeline_outcome(run_id, principal, "AlreadyPerformed", &detail) {
+            if let Err(e2) =
+                sink.record_pipeline_outcome(run_id, principal, "AlreadyPerformed", &detail)
+            {
                 eprintln!("dispatcher: recording fence refusal: {e2}");
                 return ExitCode::from(1);
             }
@@ -5208,7 +5403,10 @@ fn run_merge(
         }
         Ok(RunLeaseClaim::Denied(why)) => {
             rep.set("verdict", json!("DENIED"));
-            rep.set("governor_applied", json!(governor.is_applied(&proposal.proposal_id)));
+            rep.set(
+                "governor_applied",
+                json!(governor.is_applied(&proposal.proposal_id)),
+            );
             rep.set("engine_injected_total", json!(0));
             if let Err(e2) = sink.record_pipeline_outcome(run_id, principal, "Denied", &why) {
                 eprintln!("dispatcher: recording denial: {e2}");
@@ -5233,7 +5431,10 @@ fn run_merge(
             let detail = format!(
                 "lease fence refused before effect: heartbeat: {hb}; \
                  publication attempt: {} — a stale holder's late publication is refused",
-                pub_attempt.err().map(|e| e.to_string()).unwrap_or_else(|| "ACCEPTED (unexpected)".to_string())
+                pub_attempt
+                    .err()
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "ACCEPTED (unexpected)".to_string())
             );
             eprintln!("dispatcher: {detail}");
             rep.set("verdict", json!("DENIED"));
@@ -5254,9 +5455,7 @@ fn run_merge(
         principal,
         "merge",
         &packet,
-        lease_hold
-            .is_some()
-            .then_some(identity.effect_key.as_str()),
+        lease_hold.is_some().then_some(identity.effect_key.as_str()),
         intent_decision_digest.as_deref(),
         if presented { "presented" } else { "minted" },
         Some(&identity.identity_digest),
@@ -5325,7 +5524,10 @@ fn run_merge(
                 rep.set("effect_result_digest", json!(r.result_digest));
                 rep.set("effect_state", json!("PROVEN (destination)"));
                 rep.set("verdict", json!("ALREADY_PERFORMED"));
-                rep.set("governor_applied", json!(governor.is_applied(&proposal.proposal_id)));
+                rep.set(
+                    "governor_applied",
+                    json!(governor.is_applied(&proposal.proposal_id)),
+                );
                 rep.set("engine_injected_total", json!(0));
                 let detail = "destination effect log already holds this operation as \
                               PROVEN — published by an earlier lease generation; no \
@@ -5345,7 +5547,9 @@ fn run_merge(
                         );
                         eprintln!("dispatcher: {detail2}");
                         rep.set("verdict", json!("UNVERIFIED"));
-                        if let Err(e2) = sink.record_pipeline_outcome(run_id, principal, "Unverified", &detail2) {
+                        if let Err(e2) =
+                            sink.record_pipeline_outcome(run_id, principal, "Unverified", &detail2)
+                        {
                             eprintln!("dispatcher: recording outcome: {e2}");
                             return ExitCode::from(1);
                         }
@@ -5353,7 +5557,9 @@ fn run_merge(
                     }
                     rep.set("lease_published", json!(true));
                 }
-                if let Err(e2) = sink.record_pipeline_outcome(run_id, principal, "AlreadyPerformed", detail) {
+                if let Err(e2) =
+                    sink.record_pipeline_outcome(run_id, principal, "AlreadyPerformed", detail)
+                {
                     eprintln!("dispatcher: recording fence refusal: {e2}");
                     return ExitCode::from(1);
                 }
@@ -5376,7 +5582,9 @@ fn run_merge(
                 if let Some((store, lease_id)) = &lease_hold {
                     run_lease_retire(store, lease_id, principal, "ReservedUnknown");
                 }
-                if let Err(e2) = sink.record_pipeline_outcome(run_id, principal, "Unverified", &detail) {
+                if let Err(e2) =
+                    sink.record_pipeline_outcome(run_id, principal, "Unverified", &detail)
+                {
                     eprintln!("dispatcher: recording outcome: {e2}");
                     return ExitCode::from(1);
                 }
@@ -5393,9 +5601,16 @@ fn run_merge(
                 rep.set("verdict", json!("UNVERIFIED"));
                 rep.set("engine_injected_total", json!(0));
                 if let Some((store, lease_id)) = &lease_hold {
-                    run_lease_retire(store, lease_id, principal, "destination refused reservation");
+                    run_lease_retire(
+                        store,
+                        lease_id,
+                        principal,
+                        "destination refused reservation",
+                    );
                 }
-                if let Err(e2) = sink.record_pipeline_outcome(run_id, principal, "Unverified", &detail) {
+                if let Err(e2) =
+                    sink.record_pipeline_outcome(run_id, principal, "Unverified", &detail)
+                {
                     eprintln!("dispatcher: recording outcome: {e2}");
                     return ExitCode::from(1);
                 }
@@ -5404,7 +5619,16 @@ fn run_merge(
         }
     }
 
-    match materialize(run, &mut governor, &proposal, &proposer_name, &store, &journal_digests, &packet, 2) {
+    match materialize(
+        run,
+        &mut governor,
+        &proposal,
+        &proposer_name,
+        &store,
+        &journal_digests,
+        &packet,
+        2,
+    ) {
         Ok(m) => {
             rep.set("decision_digest", json!(m.decision_digest));
             rep.set("evidence_verdict", json!("Proven"));
@@ -5486,10 +5710,17 @@ fn run_merge(
                     }
                 }
                 if confirm_failure.is_none() {
-                    if let Err(e) = commit_journal(sink, run_id, principal, &engine, out_dir, rep, policy) {
+                    if let Err(e) =
+                        commit_journal(sink, run_id, principal, &engine, out_dir, rep, policy)
+                    {
                         eprintln!("dispatcher: {e}");
                         if let Some((store, lease_id)) = &lease_hold {
-                            run_lease_retire(store, lease_id, principal, "journal commitment failed after delivery");
+                            run_lease_retire(
+                                store,
+                                lease_id,
+                                principal,
+                                "journal commitment failed after delivery",
+                            );
                         }
                         return ExitCode::from(1);
                     }
@@ -5526,14 +5757,12 @@ fn run_merge(
                                 )),
                             ),
                             Err(e) => {
-                                confirm_failure = Some(format!(
-                                    "destination REFUSED the merge confirmation: {e}"
-                                ))
+                                confirm_failure =
+                                    Some(format!("destination REFUSED the merge confirmation: {e}"))
                             }
                         },
                         Err(e) => {
-                            confirm_failure =
-                                Some(format!("building the destination receipt: {e}"))
+                            confirm_failure = Some(format!("building the destination receipt: {e}"))
                         }
                     }
                 }
@@ -5545,7 +5774,11 @@ fn run_merge(
             // accepted. A refusal demotes the run to Unverified:
             // the delivery happened but no live holder may claim
             // it. A non-completed verdict retires the lease.
-            let mut outcome_word = if verdict == "COMPLETED" { "Done" } else { "Unverified" };
+            let mut outcome_word = if verdict == "COMPLETED" {
+                "Done"
+            } else {
+                "Unverified"
+            };
             let mut detail = detail;
             if let Some(failure) = &confirm_failure {
                 // Publication cluster P0 #2: the destination itself
@@ -5562,7 +5795,12 @@ fn run_merge(
                 );
                 rep.set("verdict", json!(verdict));
                 if let Some((store, lease_id)) = &lease_hold {
-                    run_lease_retire(store, lease_id, principal, "destination refused confirmation");
+                    run_lease_retire(
+                        store,
+                        lease_id,
+                        principal,
+                        "destination refused confirmation",
+                    );
                 }
             } else if let Some((store, lease_id)) = &lease_hold {
                 if verdict == "COMPLETED" {
@@ -5640,7 +5878,10 @@ fn run_merge(
                 run_lease_retire(store, lease_id, principal, &detail);
             }
             rep.set("verdict", json!(verdict));
-            rep.set("governor_applied", json!(governor.is_applied(&proposal.proposal_id)));
+            rep.set(
+                "governor_applied",
+                json!(governor.is_applied(&proposal.proposal_id)),
+            );
             if let Err(e2) = sink.record_pipeline_outcome(run_id, principal, "Denied", &detail) {
                 eprintln!("dispatcher: recording denial: {e2}");
                 return ExitCode::from(1);

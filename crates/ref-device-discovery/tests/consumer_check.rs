@@ -63,11 +63,17 @@ fn consumer_reads_verifies_and_enumerates_advertisement_file() {
         "advertised cores must match the host's real parallelism"
     );
     assert!(cpu.capabilities["ram_bytes"].as_u64().unwrap() > 1 << 30);
-    assert_eq!(cpu.capabilities["arch"].as_str().unwrap(), std::env::consts::ARCH);
+    assert_eq!(
+        cpu.capabilities["arch"].as_str().unwrap(),
+        std::env::consts::ARCH
+    );
 
     // Accelerators: the file's list and the verified view agree, and
     // on this VM both are honestly empty.
-    assert_eq!(verified.accelerators.len(), file_json["accelerators"].as_array().unwrap().len());
+    assert_eq!(
+        verified.accelerators.len(),
+        file_json["accelerators"].as_array().unwrap().len()
+    );
 
     // A consumer who tampers with the file is caught by the signature.
     let mut tampered = file_json.clone();

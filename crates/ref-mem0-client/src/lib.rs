@@ -644,7 +644,7 @@ fn body_excerpt(body: &[u8]) -> String {
     let text = String::from_utf8_lossy(body);
     let mut out: String = text.chars().take(512).collect();
     if text.chars().count() > 512 {
-        out.push_str("…");
+        out.push('…');
     }
     out
 }
@@ -1725,9 +1725,7 @@ mod tests {
 
     #[test]
     fn v1_search_sends_scope_top_level_and_parses_results() {
-        let body = format!(
-            r#"{{"results":[{{"id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","memory":"Zack prefers terse replies with receipts.","user_id":"zack","score":0.91}}]}}"#
-        );
+        let body = r#"{"results":[{"id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","memory":"Zack prefers terse replies with receipts.","user_id":"zack","score":0.91}]}"#.to_string();
         let client = client_with(v1_config(), StubTransport::respond(200, &body));
         let records = client
             .search(&SearchRequest::new("preferences", Scope::user("zack")))
@@ -2150,7 +2148,7 @@ mod tests {
     #[cfg(feature = "organelle")]
     #[test]
     fn manifest_validates() {
-        let m = serde_json::to_value(&manifest()).unwrap();
+        let m = serde_json::to_value(manifest()).unwrap();
         assert!(organelle_manifest::validate_manifest_json(&m).is_ok());
     }
 

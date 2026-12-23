@@ -122,11 +122,12 @@ struct Server {
     log: PathBuf,
 }
 
+#[allow(clippy::zombie_processes)] // ownership moves to Server; call sites kill+wait, deadline path kill+waits
 fn start_server(tag: &str, base: &Path) -> Server {
     let port_file = base.join(format!("port-{tag}.txt"));
     let log = base.join(format!("requests-{tag}.log"));
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixture_server.py");
-    let child = Command::new("python3")
+    let mut child = Command::new("python3")
         .arg(&script)
         .arg(&port_file)
         .arg(&log)
@@ -141,7 +142,11 @@ fn start_server(tag: &str, base: &Path) -> Server {
                 return Server { child, port, log };
             }
         }
-        assert!(Instant::now() < deadline, "fixture server port file never appeared");
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("fixture server port file never appeared");
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -234,7 +239,10 @@ fn cs_cf_storage() {
     let r = bus_call(&host, &["cf.kv.read"], "cs", "kv_get", input.clone());
     record(&mut calls, "cs", "kv_get", &input, &r);
     let (_, reason, _) = r.expect_err("unconfigured shell must fail honestly");
-    assert!(reason.contains("not configured"), "shell failure names its cause: {reason}");
+    assert!(
+        reason.contains("not configured"),
+        "shell failure names its cause: {reason}"
+    );
 
     // Provisioned: organelle_with_client against the fixture CF API.
     let (host2, base2, log2) = provisioned_host("cs-prov");
@@ -257,13 +265,21 @@ fn cs_cf_storage() {
     record(&mut calls, "cs", "kv_get", &input, &r);
     let (out, _) = r.expect("kv_get through the bus");
     assert_eq!(out["found"], json!(true), "kv_get found: {out}");
-    assert_eq!(out["value_text"], json!("hello-lane6"), "kv_get value: {out}");
+    assert_eq!(
+        out["value_text"],
+        json!("hello-lane6"),
+        "kv_get value: {out}"
+    );
 
     let input = json!({"binding": "ns1", "key": "absent"});
     let r = bus_call(&host2, &["cf.kv.read"], "cs", "kv_get", input.clone());
     record(&mut calls, "cs", "kv_get", &input, &r);
     let (out, _) = r.expect("kv_get miss returns data");
-    assert_eq!(out["found"], json!(false), "kv_get miss is found:false: {out}");
+    assert_eq!(
+        out["found"],
+        json!(false),
+        "kv_get miss is found:false: {out}"
+    );
 
     // Negative (host-level): write without cf.kv.write is Denied.
     let input = json!({"binding": "ns1", "key": "greeting", "value_text": "x"});
@@ -273,7 +289,13 @@ fn cs_cf_storage() {
     assert_eq!(verdict, "Denied");
 
     let _ = srv.child.kill();
-    finish("cs", logs, json!({"server_log": srv.log.to_string_lossy()}), calls);
+    let _ = srv.child.wait();
+    finish(
+        "cs",
+        logs,
+        json!({"server_log": srv.log.to_string_lossy()}),
+        calls,
+    );
 }
 
 // ---------------------------------------------------------------------
@@ -288,7 +310,10 @@ fn cg_code_graph_parse() {
     let r = bus_call(&host, &[], "cg", "enclosing_functions", input.clone());
     record(&mut calls, "cg", "enclosing_functions", &input, &r);
     let (out, _) = r.expect("enclosing_functions through the bus");
-    assert!(contains(&out, "\"a\""), "range inside fn a resolves to a: {out}");
+    assert!(
+        contains(&out, "\"a\""),
+        "range inside fn a resolves to a: {out}"
+    );
 
     // Negative: parse with an empty layer set is rejected by the
     // crate's own config contract (no defaults, empty is invalid).
@@ -296,7 +321,10 @@ fn cg_code_graph_parse() {
                         "cross_file_resolution": false}, "files": []});
     let r = bus_call(&host, &[], "cg", "parse", input.clone());
     record(&mut calls, "cg", "parse", &input, &r);
-    assert!(r.is_err(), "empty-layer parse config must be refused: {r:?}");
+    assert!(
+        r.is_err(),
+        "empty-layer parse config must be refused: {r:?}"
+    );
 
     finish("cg", vec![log], json!({}), calls);
 }
@@ -329,10 +357,19 @@ fn dd_device_discovery() {
     // Negative: advertise on the default shell has no signer — denied
     // by the crate itself (organelle_with_signer is the provisioned form).
     let input = json!({"path": "/nonexistent/advertisement.json"});
-    let r = bus_call(&host, &["device.advertise"], "dd", "advertise", input.clone());
+    let r = bus_call(
+        &host,
+        &["device.advertise"],
+        "dd",
+        "advertise",
+        input.clone(),
+    );
     record(&mut calls, "dd", "advertise", &input, &r);
     let (_, reason, _) = r.expect_err("advertise without signer must be denied");
-    assert!(reason.contains("no signing keystore"), "denial names its cause: {reason}");
+    assert!(
+        reason.contains("no signing keystore"),
+        "denial names its cause: {reason}"
+    );
 
     finish("dd", vec![log], json!({}), calls);
 }
@@ -359,7 +396,11 @@ fn ew_edge_worker_shell() {
     let r = bus_call(&host, &[], "ew", "match_route", input.clone());
     record(&mut calls, "ew", "match_route", &input, &r);
     let (out, _) = r.expect("match_route method mismatch returns data");
-    assert_eq!(out["matched"], json!(false), "DELETE does not match GET route: {out}");
+    assert_eq!(
+        out["matched"],
+        json!(false),
+        "DELETE does not match GET route: {out}"
+    );
     assert!(contains(&out, "GET"), "allowed methods are reported: {out}");
 
     let input = json!({"a": "s3cret", "b": "s3cret"});
@@ -401,7 +442,10 @@ fn es_entropy_source() {
     let r = bus_call(&host, &[], "es", "fill", input.clone());
     record(&mut calls, "es", "fill", &input, &r);
     let (verdict, reason, _) = r.expect_err("oversized fill must be refused");
-    assert!(reason.contains("maximum"), "refusal names the bound: {verdict} {reason}");
+    assert!(
+        reason.contains("maximum"),
+        "refusal names the bound: {verdict} {reason}"
+    );
 
     finish("es", vec![log], json!({}), calls);
 }
@@ -461,8 +505,7 @@ fn gd_gtfs_rt_decode() {
     let (host, _base, log) = fixture_host("gd");
     let mut calls = Vec::new();
 
-    let fx = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../ref-gtfs-rt-decode/tests/fixtures");
+    let fx = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ref-gtfs-rt-decode/tests/fixtures");
     let pb = std::fs::read(fx.join("mbta-vehicles.pb")).expect("crate fixture .pb");
     let expected: Value =
         serde_json::from_slice(&std::fs::read(fx.join("mbta-vehicles.vehicles.json")).unwrap())
@@ -484,7 +527,10 @@ fn gd_gtfs_rt_decode() {
     let r = bus_call(&host, &[], "gd", "decode_alerts", input.clone());
     record(&mut calls, "gd", "decode_alerts", &input, &r);
     let (verdict, reason, _) = r.expect_err("bad hex must be rejected");
-    assert!(reason.contains("bytes_hex"), "rejection names the field: {verdict} {reason}");
+    assert!(
+        reason.contains("bytes_hex"),
+        "rejection names the field: {verdict} {reason}"
+    );
 
     finish("gd", vec![log], json!({}), calls);
 }
@@ -514,7 +560,13 @@ fn ht_https_transport() {
     assert!(r.is_err(), "off-allowlist egress must be refused: {r:?}");
 
     let _ = srv.child.kill();
-    finish("ht", vec![log], json!({"server_log": srv.log.to_string_lossy()}), calls);
+    let _ = srv.child.wait();
+    finish(
+        "ht",
+        vec![log],
+        json!({"server_log": srv.log.to_string_lossy()}),
+        calls,
+    );
 }
 
 // ---------------------------------------------------------------------
@@ -531,7 +583,10 @@ fn lq_lease_queue() {
     let r = bus_call(&host, &cap, "lq", "enqueue", input.clone());
     record(&mut calls, "lq", "enqueue", &input, &r);
     let (_, reason, _) = r.expect_err("enqueue before configure must be refused");
-    assert!(reason.contains("not configured"), "refusal names its cause: {reason}");
+    assert!(
+        reason.contains("not configured"),
+        "refusal names its cause: {reason}"
+    );
 
     let input = json!({"config": {
         "lease_duration_ms": 60000, "max_attempts": 3,
@@ -585,7 +640,10 @@ fn m0_mem0_client() {
     let r = bus_call(&host, &[], "m0", "list", input.clone());
     record(&mut calls, "m0", "list", &input, &r);
     let (_, reason, _) = r.expect_err("unconfigured shell must fail honestly");
-    assert!(reason.contains("not configured"), "shell failure names its cause: {reason}");
+    assert!(
+        reason.contains("not configured"),
+        "shell failure names its cause: {reason}"
+    );
 
     // Provisioned: organelle_with_client against the fixture Mem0 API.
     let (host2, base2, log2) = provisioned_host("m0-prov");
@@ -621,7 +679,10 @@ fn m0_mem0_client() {
     let r = bus_call(&host2, &["mem0.write"], "m0", "add", input.clone());
     record(&mut calls, "m0", "add", &input, &r);
     let (out, _) = r.expect("add through the bus");
-    assert!(contains(&out, "PENDING"), "add outcome is honestly PENDING: {out}");
+    assert!(
+        contains(&out, "PENDING"),
+        "add outcome is honestly PENDING: {out}"
+    );
 
     // Negative (host-level): add without mem0.write is Denied.
     let r = bus_call(&host2, &[], "m0", "add", input.clone());
@@ -630,7 +691,13 @@ fn m0_mem0_client() {
     assert_eq!(verdict, "Denied");
 
     let _ = srv.child.kill();
-    finish("m0", logs, json!({"server_log": srv.log.to_string_lossy()}), calls);
+    let _ = srv.child.wait();
+    finish(
+        "m0",
+        logs,
+        json!({"server_log": srv.log.to_string_lossy()}),
+        calls,
+    );
 }
 
 // ---------------------------------------------------------------------
@@ -645,7 +712,11 @@ fn ot_ontology_terms() {
     let r = bus_call(&host, &[], "ot", "count", input.clone());
     record(&mut calls, "ot", "count", &input, &r);
     let (out, _) = r.expect("count through the bus");
-    assert_eq!(out["terms"], json!(50), "bootstrap core loads 50 terms: {out}");
+    assert_eq!(
+        out["terms"],
+        json!(50),
+        "bootstrap core loads 50 terms: {out}"
+    );
 
     let input = json!({"term": "TRIPARTOKEN"});
     let r = bus_call(&host, &[], "ot", "resolve", input.clone());
@@ -693,7 +764,11 @@ fn ps_payout_split() {
     let r = bus_call(&host, &[], "ps", "split", input.clone());
     record(&mut calls, "ps", "split", &input, &r);
     let (out, _) = r.expect("split through the bus");
-    assert_eq!(out["parts_sum"], json!(1000), "parts sum to the gross: {out}");
+    assert_eq!(
+        out["parts_sum"],
+        json!(1000),
+        "parts sum to the gross: {out}"
+    );
     let entry = out["entry"].clone();
 
     let input = json!({"entry": entry});
@@ -740,7 +815,11 @@ fn pg_policy_gate() {
     record(&mut calls, "pg", "evaluate", &input, &r);
     let (out, _) = r.expect("evaluate over quota returns a verdict");
     assert_eq!(out["verdict"], json!("deny"), "over quota denies: {out}");
-    assert_eq!(out["failed_gate"], json!("QUOTA"), "failed gate named: {out}");
+    assert_eq!(
+        out["failed_gate"],
+        json!("QUOTA"),
+        "failed gate named: {out}"
+    );
 
     // Negative: a policy missing its behaviour fields is rejected.
     let input = json!({"policy": {"gates": []}, "inputs": {}});
@@ -765,13 +844,21 @@ fn rr_replay_registry() {
     let r = bus_call(&host, &cap, "rr", "present", input.clone());
     record(&mut calls, "rr", "present", &input, &r);
     let (out, _) = r.expect("first present through the bus");
-    assert_eq!(out["verdict"], json!("first"), "first presentation is first: {out}");
+    assert_eq!(
+        out["verdict"],
+        json!("first"),
+        "first presentation is first: {out}"
+    );
 
     let input = json!({"seal": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1", "now_ms": 2000});
     let r = bus_call(&host, &cap, "rr", "present", input.clone());
     record(&mut calls, "rr", "present", &input, &r);
     let (out, _) = r.expect("replay present through the bus");
-    assert_eq!(out["verdict"], json!("replay"), "second presentation is replay: {out}");
+    assert_eq!(
+        out["verdict"],
+        json!("replay"),
+        "second presentation is replay: {out}"
+    );
 
     let input = json!({"seal": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"});
     let r = bus_call(&host, &[], "rr", "check", input.clone());
@@ -829,7 +916,11 @@ fn vc_verified_context() {
     // the evidence gate produces the verdict, the keystore signs it.
     let ks = ref_keystore::Keystore::create_with_params(
         "lane6-fixture-passphrase",
-        ref_keystore::KdfParams { m_cost_kib: 4096, t_cost: 1, p_cost: 1 },
+        ref_keystore::KdfParams {
+            m_cost_kib: 4096,
+            t_cost: 1,
+            p_cost: 1,
+        },
     )
     .unwrap();
     let verdict = ref_evidence_gate::gate(
@@ -838,8 +929,8 @@ fn vc_verified_context() {
         true,
     );
     assert!(verdict.admitted);
-    let signed = ref_verified_context::sign_verdict(&ks, ref_keystore::KeyRole::Master, &verdict)
-        .unwrap();
+    let signed =
+        ref_verified_context::sign_verdict(&ks, ref_keystore::KeyRole::Master, &verdict).unwrap();
 
     let input = json!({"signed_verdict": serde_json::to_value(&signed).unwrap()});
     let r = bus_call(&host, &[], "vc", "verify_signed_verdict", input.clone());
@@ -849,11 +940,8 @@ fn vc_verified_context() {
 
     // Negative: a verdict altered after signing (admitted flipped on a
     // blocked claim) must not verify — valid:false is the output.
-    let blocked = ref_evidence_gate::gate(
-        "the whole system is 100% production ready",
-        "PASS",
-        true,
-    );
+    let blocked =
+        ref_evidence_gate::gate("the whole system is 100% production ready", "PASS", true);
     assert!(!blocked.admitted);
     let mut forged =
         ref_verified_context::sign_verdict(&ks, ref_keystore::KeyRole::Master, &blocked).unwrap();
@@ -864,7 +952,11 @@ fn vc_verified_context() {
     let r = bus_call(&host, &[], "vc", "verify_signed_verdict", input.clone());
     record(&mut calls, "vc", "verify_signed_verdict", &input, &r);
     let (out, _) = r.expect("tampered packet returns a verdict");
-    assert_eq!(out["valid"], json!(false), "tampered verdict refused: {out}");
+    assert_eq!(
+        out["valid"],
+        json!(false),
+        "tampered verdict refused: {out}"
+    );
 
     finish("vc", vec![log], json!({}), calls);
 }

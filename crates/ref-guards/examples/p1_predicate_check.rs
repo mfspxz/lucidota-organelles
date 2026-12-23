@@ -21,7 +21,9 @@ fn truthy(v: &Value) -> bool {
 }
 
 fn main() {
-    let path = std::env::args().nth(1).expect("usage: p1_predicate_check <predicates.json>");
+    let path = std::env::args()
+        .nth(1)
+        .expect("usage: p1_predicate_check <predicates.json>");
     let preds: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     let mut fails = 0;
     for (id, c) in preds.as_object().unwrap() {
@@ -29,7 +31,8 @@ fn main() {
         let target = c["target"].as_str().unwrap();
         let pred = &c["predicate"];
         // Conforming input: required fields present; forbidden absent.
-        let conforming = json!({"state_digest":"aa","prev_digest":"bb","digest":"cc","clause_set":"dd"});
+        let conforming =
+            json!({"state_digest":"aa","prev_digest":"bb","digest":"cc","clause_set":"dd"});
         // Violating input for THIS constraint: drop the required
         // field, or plant the forbidden one.
         let violating = if kind == "require" {
@@ -46,7 +49,11 @@ fn main() {
         let (ok_c, ok_v) = match (rc, rv) {
             (Ok(a), Ok(b)) => {
                 let (ta, tb) = (truthy(&a), truthy(&b));
-                if kind == "require" { (ta, !tb) } else { (!ta, tb) }
+                if kind == "require" {
+                    (ta, !tb)
+                } else {
+                    (!ta, tb)
+                }
             }
             (e1, e2) => {
                 println!("{id} {kind} {target}: EVAL ERROR conforming={e1:?} violating={e2:?}");
@@ -54,7 +61,9 @@ fn main() {
             }
         };
         println!("{id} {kind} {target}: conforming_ok={ok_c} violating_caught={ok_v}");
-        if !(ok_c && ok_v) { fails += 1; }
+        if !(ok_c && ok_v) {
+            fails += 1;
+        }
     }
     println!("predicate checks failed: {fails}");
     std::process::exit(if fails == 0 { 0 } else { 1 });

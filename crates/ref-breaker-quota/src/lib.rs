@@ -1160,7 +1160,7 @@ fn manifest() -> OrganelleManifest {
                         }
                     }
                 }),
-                mutation_class: write.clone(),
+                mutation_class: write,
                 required_capability: cap.clone(),
             },
             Contract {
@@ -1177,49 +1177,49 @@ fn manifest() -> OrganelleManifest {
                         }
                     }
                 }),
-                mutation_class: write.clone(),
+                mutation_class: write,
                 required_capability: cap.clone(),
             },
             Contract {
                 op: "admit".to_string(),
                 description: "admit {name, now_ms} -> {admission: allowed|allowed_probe|denied, retry_at_ms?, reason?}; performs the open -> half-open transition when the cooldown has elapsed".to_string(),
                 input_schema: obj(&["name", "now_ms"], vec![prop("name", "string")]),
-                mutation_class: write.clone(),
+                mutation_class: write,
                 required_capability: cap.clone(),
             },
             Contract {
                 op: "record_success".to_string(),
                 description: "record_success {name, now_ms} — report a successful call to the named breaker".to_string(),
                 input_schema: obj(&["name", "now_ms"], vec![prop("name", "string")]),
-                mutation_class: write.clone(),
+                mutation_class: write,
                 required_capability: cap.clone(),
             },
             Contract {
                 op: "record_failure".to_string(),
                 description: "record_failure {name, now_ms, jitter_ms?} — report a failed call; jitter_ms is the caller's sampled cooldown jitter (signed), an input so replays reproduce live timing".to_string(),
                 input_schema: obj(&["name", "now_ms"], vec![prop("name", "string"), prop("jitter_ms", "integer")]),
-                mutation_class: write.clone(),
+                mutation_class: write,
                 required_capability: cap.clone(),
             },
             Contract {
                 op: "try_consume".to_string(),
                 description: "try_consume {name, now_ms, units} -> {granted, used, remaining, retry_at_ms?, window_start_ms?, window_end_ms?}; all-or-nothing, atomic check-and-consume".to_string(),
                 input_schema: obj(&["name", "now_ms", "units"], vec![prop("name", "string"), prop("units", "integer")]),
-                mutation_class: write.clone(),
+                mutation_class: write,
                 required_capability: cap.clone(),
             },
             Contract {
                 op: "available".to_string(),
                 description: "available {name, now_ms} -> {available}; a peek — records nothing".to_string(),
                 input_schema: obj(&["name", "now_ms"], vec![prop("name", "string")]),
-                mutation_class: read.clone(),
+                mutation_class: read,
                 required_capability: None,
             },
             Contract {
                 op: "state".to_string(),
                 description: "state {name?, now_ms} -> breaker/quota snapshots for the named subject, or for every configured subject when name is omitted".to_string(),
                 input_schema: obj(&["now_ms"], vec![prop("name", "string")]),
-                mutation_class: read.clone(),
+                mutation_class: read,
                 required_capability: None,
             },
             Contract {
@@ -1922,7 +1922,7 @@ mod tests {
     #[cfg(feature = "organelle")]
     #[test]
     fn manifest_validates() {
-        let m = serde_json::to_value(&manifest()).unwrap();
+        let m = serde_json::to_value(manifest()).unwrap();
         assert!(organelle_manifest::validate_manifest_json(&m).is_ok());
     }
 

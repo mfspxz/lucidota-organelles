@@ -37,6 +37,7 @@ pub use hostile::{
 // ---------------------------------------------------------------------------
 
 /// What "passing" means for one scenario on one transport.
+#[allow(clippy::type_complexity)] // local type shape; alias would obscure the contract at this site
 pub enum Expectation {
     /// Canonical output equals this on every transport; cross-transport
     /// byte-equality is additionally enforced (diff = fail).
@@ -939,6 +940,12 @@ impl TypedUnixAdapter {
     }
 }
 
+impl Default for TypedUnixAdapter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl TransportAdapter for TypedUnixAdapter {
     fn name(&self) -> &'static str {
         "typed-unix_socket"
@@ -1050,6 +1057,12 @@ impl TypedMcpAdapter {
         } else {
             serde_json::from_str(text).map_err(|e| format!("output parse: {e}"))
         }
+    }
+}
+
+impl Default for TypedMcpAdapter {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -1167,6 +1180,12 @@ impl TypedRestAdapter {
                 e["reason"].as_str().unwrap_or("?")
             ))
         }
+    }
+}
+
+impl Default for TypedRestAdapter {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -1358,18 +1377,16 @@ pub fn spawn_fixture_server() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("fixture bind");
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
-        for conn in listener.incoming() {
-            if let Ok(mut s) = conn {
-                let mut buf = [0u8; 4096];
-                let _ = s.read(&mut buf);
-                let body = FIXTURE_HTML.as_bytes();
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = s.write_all(resp.as_bytes());
-                let _ = s.write_all(body);
-            }
+        for mut s in listener.incoming().flatten() {
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            let body = FIXTURE_HTML.as_bytes();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = s.write_all(resp.as_bytes());
+            let _ = s.write_all(body);
         }
     });
     // Let it bind before callers connect.

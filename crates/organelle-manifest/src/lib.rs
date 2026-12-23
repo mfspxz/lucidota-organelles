@@ -799,7 +799,7 @@ pub fn validate_manifest_json(v: &Value) -> Result<OrganelleManifest, Vec<Manife
                 .or(m.authority.required_capability.as_deref());
             if eff_mc != MutationClass::ReadOnly && eff_cap.is_none() {
                 errs.push(ManifestError::new(
-                    format!("{p}"),
+                    p.to_string(),
                     "non-ReadOnly contract must declare required_capability (fail-closed)",
                 ));
             }

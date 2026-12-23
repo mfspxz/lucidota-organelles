@@ -7,7 +7,9 @@
 //! exclusive flock on the root — a second Guardwire run on the same root is refused.
 //! `receipts.json` / `job.json` and staging names are reserved: work paths can never
 //! address the audit namespace.
-use rustix::fs::{flock, mkdirat, open, openat, renameat, unlinkat, AtFlags, FlockOperation, Mode, OFlags};
+use rustix::fs::{
+    flock, mkdirat, open, openat, renameat, unlinkat, AtFlags, FlockOperation, Mode, OFlags,
+};
 use rustix::io::{dup, Errno};
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -15,7 +17,10 @@ use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const DIRECTORY: OFlags = OFlags::RDONLY.union(OFlags::DIRECTORY).union(OFlags::NOFOLLOW).union(OFlags::CLOEXEC);
+const DIRECTORY: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
 const STAGING_PREFIX: &str = ".guardwire-stage-";
 static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
 
@@ -25,8 +30,15 @@ impl Sandbox {
     pub(crate) fn open(root: &Path) -> io::Result<Self> {
         std::fs::create_dir_all(root)?;
         let name = root.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-        let parent = root.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        let parent_fd = open(parent, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?;
+        let parent = root
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let parent_fd = open(
+            parent,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
         let fd = openat(&parent_fd, name, DIRECTORY, Mode::empty())?;
         flock(&fd, FlockOperation::NonBlockingLockExclusive)?;
         Ok(Self(fd))
@@ -38,7 +50,8 @@ impl Sandbox {
         let parts = ref_guards::resource::normalize(path)?;
         let first = parts.first()?;
         if matches!(first.as_str(), "job.json" | "receipts.json")
-            || parts.iter().any(|p| p.starts_with(STAGING_PREFIX)) {
+            || parts.iter().any(|p| p.starts_with(STAGING_PREFIX))
+        {
             return None;
         }
         Some(parts)
@@ -62,8 +75,13 @@ impl Sandbox {
     pub(crate) fn write(&self, parts: &[String], data: &[u8]) -> io::Result<()> {
         let (name, parents) = parts.split_last().ok_or(io::ErrorKind::InvalidInput)?;
         let dir = self.directory(parents, true)?;
-        let stage = format!("{STAGING_PREFIX}{}-{}", std::process::id(), NEXT_STAGE.fetch_add(1, Ordering::Relaxed));
-        let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let stage = format!(
+            "{STAGING_PREFIX}{}-{}",
+            std::process::id(),
+            NEXT_STAGE.fetch_add(1, Ordering::Relaxed)
+        );
+        let flags =
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let fd = openat(&dir, stage.as_str(), flags, Mode::RUSR | Mode::WUSR)?;
         let result = (|| {
             let mut file = File::from(fd);
@@ -98,7 +116,8 @@ impl Sandbox {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let mut contents = Vec::new();
-        file.take((max_bytes as u64).saturating_add(1)).read_to_end(&mut contents)?;
+        file.take((max_bytes as u64).saturating_add(1))
+            .read_to_end(&mut contents)?;
         if contents.len() > max_bytes {
             return Err(io::ErrorKind::InvalidData.into());
         }

@@ -60,7 +60,7 @@ fn do_request(
     max_bytes: usize,
 ) -> Result<HttpResponse, HttpError> {
     let (host, port, path) = parse_url(url)?;
-    let timeout = Duration::from_millis(timeout_ms.max(1).min(30_000));
+    let timeout = Duration::from_millis(timeout_ms.clamp(1, 30_000));
     let addr = format!("{host}:{port}")
         .to_socket_addrs()
         .map_err(|e| HttpError(format!("dns: {e}")))?
@@ -313,7 +313,7 @@ mod tests {
             let _ = s.read(&mut buf);
             let body = vec![b'a'; 5000];
             let resp =
-                format!("HTTP/1.1 200 OK\r\nContent-Length: 5000\r\nConnection: close\r\n\r\n");
+                "HTTP/1.1 200 OK\r\nContent-Length: 5000\r\nConnection: close\r\n\r\n".to_string();
             let _ = s.write_all(resp.as_bytes());
             let _ = s.write_all(&body);
         });

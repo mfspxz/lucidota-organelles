@@ -20,7 +20,7 @@ use organelle_manifest::{
 };
 use serde_json::Value;
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -89,15 +89,15 @@ fn tmpdir(tag: &str) -> PathBuf {
     p
 }
 
-fn cleanup(p: &PathBuf) {
+fn cleanup(p: &Path) {
     let _ = std::fs::remove_dir_all(p);
 }
 
 /// Host with the write root blessed and the receipt log attached at
 /// `<dir>/receipts.log`. Returns the host and the log path.
-fn persistent_host(dir: &PathBuf) -> (Arc<Host>, PathBuf) {
+fn persistent_host(dir: &Path) -> (Arc<Host>, PathBuf) {
     let h = Host::new();
-    h.set_write_roots(vec![dir.clone()]).unwrap();
+    h.set_write_roots(vec![dir.to_path_buf()]).unwrap();
     let log = dir.join("receipts.log");
     h.enable_receipt_log(log.to_str().unwrap()).unwrap();
     (h, log)
@@ -130,7 +130,7 @@ fn persistence_survives_restart() {
     } // host dropped: the "restart"
     {
         let h = Host::new();
-        h.set_write_roots(vec![dir.clone()]).unwrap();
+        h.set_write_roots(vec![dir.to_path_buf()]).unwrap();
         let outcome = h
             .enable_receipt_log(log_s.to_str().unwrap())
             .expect("recovery must succeed");
@@ -225,7 +225,7 @@ fn concurrent_writes_no_loss_no_dupes() {
     // Restart and prove: every returned id present, no duplicates, chain green.
     {
         let h = Host::new();
-        h.set_write_roots(vec![dir.clone()]).unwrap();
+        h.set_write_roots(vec![dir.to_path_buf()]).unwrap();
         let outcome = h.enable_receipt_log(log_s.to_str().unwrap()).unwrap();
         let total = 1 + THREADS * PER_THREAD; // registration + invocations
         assert_eq!(outcome, RecoveryOutcome::Loaded { count: total });
@@ -283,7 +283,7 @@ fn torn_tail_truncated_on_recovery() {
     drop(f);
     {
         let h = Host::new();
-        h.set_write_roots(vec![dir.clone()]).unwrap();
+        h.set_write_roots(vec![dir.to_path_buf()]).unwrap();
         let outcome = h.enable_receipt_log(log_s.to_str().unwrap()).unwrap();
         match outcome {
             RecoveryOutcome::Repaired {
@@ -347,7 +347,7 @@ fn corrupt_record_fails_closed() {
     std::fs::write(&log_s, &raw).unwrap();
     {
         let h = Host::new();
-        h.set_write_roots(vec![dir.clone()]).unwrap();
+        h.set_write_roots(vec![dir.to_path_buf()]).unwrap();
         let err = h.enable_receipt_log(log_s.to_str().unwrap()).unwrap_err();
         assert!(
             err.contains("refusing to load"),
@@ -441,7 +441,7 @@ fn crash_mid_invocation_no_phantom_receipt() {
     assert!(!acked_id.is_empty());
     // "Restart": a fresh host recovers the same log.
     let h = Host::new();
-    h.set_write_roots(vec![dir.clone()]).unwrap();
+    h.set_write_roots(vec![dir.to_path_buf()]).unwrap();
     let outcome = h
         .enable_receipt_log(dir.join("receipts.log").to_str().unwrap())
         .expect("recovery after crash");
@@ -469,7 +469,7 @@ fn enable_requires_approved_write_root() {
         .unwrap_err();
     assert!(err.contains("no approved write roots"), "got: {err}");
     // Path escaping the approved root: denied.
-    h.set_write_roots(vec![dir.clone()]).unwrap();
+    h.set_write_roots(vec![dir.to_path_buf()]).unwrap();
     let err = h
         .enable_receipt_log("/tmp/org-persist-outside.log")
         .unwrap_err();
@@ -500,7 +500,7 @@ fn enable_on_mismatched_log_fails_closed() {
     let dir = tmpdir("mismatch");
     let log = dir.join("receipts.log");
     let a = Host::new();
-    a.set_write_roots(vec![dir.clone()]).unwrap();
+    a.set_write_roots(vec![dir.to_path_buf()]).unwrap();
     a.enable_receipt_log(log.to_str().unwrap()).unwrap();
     a.register(Arc::new(Echo {
         manifest: manifest("ma"),
@@ -509,7 +509,7 @@ fn enable_on_mismatched_log_fails_closed() {
     a.call(&ctx(), "ma", "echo", serde_json::json!({})).unwrap();
     drop(a);
     let b = Host::new();
-    b.set_write_roots(vec![dir.clone()]).unwrap();
+    b.set_write_roots(vec![dir.to_path_buf()]).unwrap();
     b.register(Arc::new(Echo {
         manifest: manifest("mb"),
     }))

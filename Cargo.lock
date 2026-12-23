@@ -1358,6 +1358,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
+name = "ontology-core"
+version = "0.1.0"
+
+[[package]]
 name = "opaque-debug"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1444,6 +1448,15 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "organelle-mcp"
+version = "0.1.0"
+dependencies = [
+ "ontology-core",
+ "receipt-choke",
+ "workflow-organelle",
 ]
 
 [[package]]
@@ -1680,6 +1693,13 @@ name = "rand_core"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
+
+[[package]]
+name = "receipt-choke"
+version = "0.1.0"
+dependencies = [
+ "ontology-core",
+]
 
 [[package]]
 name = "ref-breaker-quota"
@@ -3306,6 +3326,14 @@ dependencies = [
  "js-sys",
  "wasm-bindgen",
  "web-sys",
+]
+
+[[package]]
+name = "workflow-organelle"
+version = "0.1.0"
+dependencies = [
+ "ontology-core",
+ "receipt-choke",
 ]
 
 [[package]]

@@ -119,6 +119,7 @@ impl ReceiptLog {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(path)
             .map_err(|e| format!("receipt log open {}: {e}", path.display()))?;
         let recovery = scan_and_repair(&file, path)?;
@@ -416,6 +417,7 @@ impl EffectStateLog {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(path)
             .map_err(|e| format!("effect log open {}: {e}", path.display()))?;
         let mut bytes = Vec::new();

@@ -97,7 +97,7 @@ impl KdfParams {
         }
     }
 
-    fn to_params(&self) -> Result<Params, KeystoreError> {
+    fn to_params(self) -> Result<Params, KeystoreError> {
         Params::new(self.m_cost_kib, self.t_cost, self.p_cost, Some(32))
             .map_err(|_| KeystoreError::Kdf)
     }

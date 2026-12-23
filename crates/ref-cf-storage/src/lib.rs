@@ -381,6 +381,7 @@ impl CfRestClient {
     /// One HTTP round trip.  Any status comes back as an outcome;
     /// classification is the caller's step (KV/R2 reads treat 404 as
     /// data, envelope endpoints do not).
+    #[allow(clippy::type_complexity)] // local type shape; alias would obscure the contract at this site
     fn round_trip(
         &self,
         method: Method,
@@ -2036,7 +2037,7 @@ mod organelle_tests {
 
     #[test]
     fn manifest_validates() {
-        let m = serde_json::to_value(&manifest()).unwrap();
+        let m = serde_json::to_value(manifest()).unwrap();
         assert!(organelle_manifest::validate_manifest_json(&m).is_ok());
     }
 

@@ -1308,10 +1308,7 @@ struct SseScan {
 impl SseScan {
     fn feed(&mut self, chunk: &[u8]) {
         self.buf.extend_from_slice(chunk);
-        loop {
-            let Some(end) = event_end(&self.buf) else {
-                break;
-            };
+        while let Some(end) = event_end(&self.buf) {
             let event: Vec<u8> = self.buf.drain(..end).collect();
             self.events += 1;
             if self.model.is_none() {
@@ -1421,6 +1418,7 @@ struct WalkPlan<'a> {
 }
 
 /// How one recorded attempt outcome steers the walk.
+#[allow(clippy::large_enum_variant)] // boxing would churn match sites; variant size accepted on this path
 enum Flow {
     /// Move to the next walk entry.
     Continue,
@@ -2042,6 +2040,7 @@ where
     /// are written for every attempt outcome, before the walk
     /// moves on — a crash mid-walk still leaves the attempts
     /// that happened on the record.
+    #[allow(clippy::too_many_arguments)] // internal API; parameter struct would churn every caller for no safety gain
     fn emit_receipt(
         &self,
         req: &ChatRequest,
@@ -2233,7 +2232,7 @@ fn drain_sync(
 ) -> (Vec<u8>, bool) {
     let mut body = Vec::new();
     let mut truncated = false;
-    while let Some(item) = chunks.next() {
+    for item in &mut *chunks {
         match item {
             Ok(bytes) => {
                 let room = cap.saturating_sub(body.len());
@@ -2570,6 +2569,7 @@ where
 
 /// Parse a 2xx body as an OpenAI chat completion.  Returns
 /// (content, content_from_reasoning, served model, usage, raw).
+#[allow(clippy::type_complexity)] // local type shape; alias would obscure the contract at this site
 fn parse_completion(
     body: &[u8],
 ) -> Result<(String, bool, Option<String>, Option<Usage>, Value), String> {
@@ -2823,6 +2823,7 @@ mod tests {
     use ref_https_transport::{HttpsResponse, TransportError};
     use std::sync::Mutex;
 
+    #[allow(clippy::type_complexity)] // handler fn-pointer shape; alias would obscure test contract
     #[derive(Clone)]
     pub(crate) struct ScriptedTransport {
         requests: Arc<Mutex<Vec<HttpsRequest>>>,
@@ -3935,7 +3936,7 @@ mod organelle_tests {
 
     #[test]
     fn manifest_validates() {
-        let m = serde_json::to_value(&manifest()).unwrap();
+        let m = serde_json::to_value(manifest()).unwrap();
         assert!(organelle_manifest::validate_manifest_json(&m).is_ok());
     }
 
@@ -4026,6 +4027,7 @@ mod organelle_tests {
         chunks: Vec<Result<Vec<u8>, TransportError>>,
     }
 
+    #[allow(clippy::type_complexity)] // handler fn-pointer shape; alias would obscure test contract
     #[derive(Clone)]
     pub(crate) struct ScriptedStreamTransport {
         requests: Arc<std::sync::Mutex<Vec<HttpsRequest>>>,

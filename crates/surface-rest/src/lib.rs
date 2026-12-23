@@ -476,7 +476,7 @@ fn route_request(host: &Arc<Host>, req: HttpRequest, mut stream: TcpStream) {
             );
         }
         ("GET", "/openapi.json") => {
-            respond(&mut stream, 200, &openapi_json(&host));
+            respond(&mut stream, 200, &openapi_json(host));
         }
         ("GET", "/api/receipts") => {
             let limit: usize = query_param(&req.query, "limit")
@@ -842,7 +842,7 @@ mod tests {
         );
         let (status, body) = get(srv.port(), "/api/receipts?limit=5");
         assert!(status.contains("200"), "{status}");
-        assert!(body["receipts"].as_array().unwrap().len() >= 1);
+        assert!(!body["receipts"].as_array().unwrap().is_empty());
         srv.shutdown();
     }
 

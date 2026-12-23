@@ -1,0 +1,11 @@
+[package]
+name = "workflow-organelle"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "cute-city-core integrated 2026-12-23"
+
+# No features: DSSE stub exporter is cfg(test)-only, no feature escape hatch.
+[dependencies]
+ontology-core = { path = "../ontology-core" }
+receipt-choke = { path = "../receipt-choke" }

@@ -1035,7 +1035,7 @@ impl Host {
     /// codon + new version = versioned entry (org-012). Same codon +
     /// same version, or codon owned by a different name = error.
     pub fn register(&self, organelle: Arc<dyn Organelle>) -> Result<(), Vec<ManifestError>> {
-        let manifest_value = serde_json::to_value(&organelle.manifest()).map_err(|e| {
+        let manifest_value = serde_json::to_value(organelle.manifest()).map_err(|e| {
             vec![ManifestError {
                 field: "$".to_string(),
                 message: format!("manifest not serializable: {e}"),
@@ -2390,6 +2390,7 @@ impl Host {
 }
 
 // Internal gate type: distinguishes Denied from Rejected (schema failure).
+#[allow(clippy::large_enum_variant)] // boxing would churn match sites; variant size accepted on this path
 enum Gate2 {
     Go {
         manifest: OrganelleManifest,

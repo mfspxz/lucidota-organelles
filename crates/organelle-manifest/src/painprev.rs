@@ -53,7 +53,12 @@ pub struct GuardViolation {
 }
 
 impl GuardViolation {
-    fn new(class_id: &'static str, kind_name: &'static str, field: impl Into<String>, message: impl Into<String>) -> Self {
+    fn new(
+        class_id: &'static str,
+        kind_name: &'static str,
+        field: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
         GuardViolation {
             class_id,
             kind_name,
@@ -146,13 +151,29 @@ fn walk_schema(
     ) {
         for (k, sub) in props {
             if let Some(v) = map.get(k) {
-                walk_schema(sub, v, &format!("{path}.{k}"), class_id, kind_name, domain_class, errs);
+                walk_schema(
+                    sub,
+                    v,
+                    &format!("{path}.{k}"),
+                    class_id,
+                    kind_name,
+                    domain_class,
+                    errs,
+                );
             }
         }
     }
     if let (Some(items), Some(arr)) = (obj.get("items"), input.as_array()) {
         for (i, v) in arr.iter().enumerate() {
-            walk_schema(items, v, &format!("{path}[{i}]"), class_id, kind_name, domain_class, errs);
+            walk_schema(
+                items,
+                v,
+                &format!("{path}[{i}]"),
+                class_id,
+                kind_name,
+                domain_class,
+                errs,
+            );
         }
     }
     if let Some(enm) = obj.get("enum").and_then(|v| v.as_array()) {
@@ -237,7 +258,15 @@ fn walk_schema(
 /// type, and the found type — never an untyped callee exception.
 pub fn check_args_typed(schema: &Value, input: &Value) -> Result<(), Vec<GuardViolation>> {
     let mut errs = Vec::new();
-    walk_schema(schema, input, "$", "AM-01", KIND_BAD_INPUT_VALUE, "AM-05", &mut errs);
+    walk_schema(
+        schema,
+        input,
+        "$",
+        "AM-01",
+        KIND_BAD_INPUT_VALUE,
+        "AM-05",
+        &mut errs,
+    );
     if errs.is_empty() {
         Ok(())
     } else {
@@ -251,7 +280,15 @@ pub fn check_args_typed(schema: &Value, input: &Value) -> Result<(), Vec<GuardVi
 /// checker; this is the half the taxonomy found missing entirely.
 pub fn check_output_typed(schema: &Value, output: &Value) -> Result<(), Vec<GuardViolation>> {
     let mut errs = Vec::new();
-    walk_schema(schema, output, "$", "AM-04", KIND_BAD_OUTPUT_VALUE, "AM-04", &mut errs);
+    walk_schema(
+        schema,
+        output,
+        "$",
+        "AM-04",
+        KIND_BAD_OUTPUT_VALUE,
+        "AM-04",
+        &mut errs,
+    );
     if errs.is_empty() {
         Ok(())
     } else {
@@ -335,7 +372,9 @@ impl SurfaceRegistry {
                 "AM-03",
                 KIND_FATAL,
                 tool,
-                format!("no registered API surface for pinned version {pinned_version} (fail-closed)"),
+                format!(
+                    "no registered API surface for pinned version {pinned_version} (fail-closed)"
+                ),
             )]);
         };
         let errs: Vec<GuardViolation> = called
@@ -389,9 +428,7 @@ pub fn check_execution_model(
             "AM-06",
             KIND_FATAL,
             "execution_model",
-            format!(
-                "execution-model mismatch: {caller:?} consumer cannot drive a {callee:?} tool"
-            ),
+            format!("execution-model mismatch: {caller:?} consumer cannot drive a {callee:?} tool"),
         )),
     }
 }
@@ -636,8 +673,7 @@ pub fn check_payload_import_surface(
     trees: &[&Path],
     script_path: &Path,
 ) -> Result<(), Vec<GuardViolation>> {
-    let installed = installed_modules_from_trees(trees, script_path)
-        .map_err(|v| vec![v])?;
+    let installed = installed_modules_from_trees(trees, script_path).map_err(|v| vec![v])?;
     check_import_surface(source, allowlist, &installed)
 }
 
@@ -837,10 +873,16 @@ mod tests {
         let mut reg = SurfaceRegistry::new();
         reg.register_surface("search", "1", ["query", "legacy_filter"]);
         reg.register_surface("search", "2", ["query"]);
-        let errs = reg.check_pin("search", "2", &["query", "legacy_filter"]).unwrap_err();
+        let errs = reg
+            .check_pin("search", "2", &["query", "legacy_filter"])
+            .unwrap_err();
         assert_eq!(errs.len(), 1);
-        assert!(errs[0].message.contains("legacy_filter") || errs[0].field.contains("legacy_filter"));
-        assert!(reg.check_pin("search", "1", &["query", "legacy_filter"]).is_ok());
+        assert!(
+            errs[0].message.contains("legacy_filter") || errs[0].field.contains("legacy_filter")
+        );
+        assert!(reg
+            .check_pin("search", "1", &["query", "legacy_filter"])
+            .is_ok());
         // Unregistered pin fails closed.
         assert!(reg.check_pin("search", "3", &["query"]).is_err());
     }
@@ -870,7 +912,8 @@ mod tests {
         assert!(check_import_surface("import json\n", &allow, &installed).is_ok());
         let errs = check_import_surface("import os\n", &allow, &installed).unwrap_err();
         assert!(errs[0].message.contains("allowlist"));
-        let errs = check_import_surface("from ghostlib import run\n", &allow, &installed).unwrap_err();
+        let errs =
+            check_import_surface("from ghostlib import run\n", &allow, &installed).unwrap_err();
         assert!(errs[0].message.contains("absent"));
     }
 
@@ -888,17 +931,10 @@ mod tests {
         use std::fs;
         // Unique per test: the suite runs tests in parallel threads of
         // one process, so a shared fixture dir would race on cleanup.
-        let base = std::env::temp_dir().join(format!(
-            "am09-adapter-tree-{}-{}",
-            std::process::id(),
-            tag
-        ));
+        let base =
+            std::env::temp_dir().join(format!("am09-adapter-tree-{}-{}", std::process::id(), tag));
         let _ = fs::remove_dir_all(&base);
-        for d in [
-            "app/pkg",
-            "app/data",
-            "lib/site-packages/requests",
-        ] {
+        for d in ["app/pkg", "app/data", "lib/site-packages/requests"] {
             fs::create_dir_all(base.join(d)).unwrap();
         }
         for (p, body) in [
@@ -930,8 +966,7 @@ mod tests {
         assert_eq!(installed, expected);
         // Script-directory rule (b): helper is found via the script's own
         // directory even when the app tree is not itself an allowlist entry.
-        let installed_lib_only =
-            installed_modules_from_trees(&[lib.as_path()], &script).unwrap();
+        let installed_lib_only = installed_modules_from_trees(&[lib.as_path()], &script).unwrap();
         assert!(installed_lib_only.contains("helper"));
         assert!(installed_lib_only.contains("requests"));
         let _ = std::fs::remove_dir_all(&base);
@@ -957,20 +992,16 @@ mod tests {
         )
         .is_ok());
         // Undeclared import: refused naming the module + the allowlist.
-        let errs = check_payload_import_surface("import os\n", &allow, &trees, &script)
-            .unwrap_err();
+        let errs =
+            check_payload_import_surface("import os\n", &allow, &trees, &script).unwrap_err();
         assert_eq!(errs[0].class_id, "AM-09");
         assert_eq!(errs[0].field, "os");
         assert!(errs[0].message.contains("allowlist"));
         // Allowlisted but absent from the delivered trees: refused
         // naming the absence — the in-run ImportError, pre-empted.
-        let errs = check_payload_import_surface(
-            "from ghostlib import run\n",
-            &allow,
-            &trees,
-            &script,
-        )
-        .unwrap_err();
+        let errs =
+            check_payload_import_surface("from ghostlib import run\n", &allow, &trees, &script)
+                .unwrap_err();
         assert_eq!(errs[0].field, "ghostlib");
         assert!(errs[0].message.contains("absent"));
         let _ = std::fs::remove_dir_all(&base);
@@ -981,13 +1012,9 @@ mod tests {
         let missing = std::env::temp_dir().join("am09-adapter-no-such-tree");
         let script = missing.join("payload.py");
         let allow: BTreeSet<String> = ["json"].iter().map(|s| s.to_string()).collect();
-        let errs = check_payload_import_surface(
-            "import json\n",
-            &allow,
-            &[missing.as_path()],
-            &script,
-        )
-        .unwrap_err();
+        let errs =
+            check_payload_import_surface("import json\n", &allow, &[missing.as_path()], &script)
+                .unwrap_err();
         assert_eq!(errs[0].class_id, "AM-09");
         assert!(errs[0].message.contains("cannot be read"));
     }
@@ -1014,7 +1041,10 @@ mod tests {
             vec!["b".to_string()]
         );
         let observed = json!({"a": 1, "c": 3});
-        assert_eq!(dropped_arguments(&supplied, &observed), vec!["b".to_string()]);
+        assert_eq!(
+            dropped_arguments(&supplied, &observed),
+            vec!["b".to_string()]
+        );
         assert!(check_arg_preservation(&supplied, &supplied).is_ok());
     }
 

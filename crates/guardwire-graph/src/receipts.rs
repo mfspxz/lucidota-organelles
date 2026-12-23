@@ -208,7 +208,14 @@ fn admission_table(kind: &str) -> Option<(&'static [&'static str], &'static [&'s
             ],
         ),
         KIND_CANCELLATION_REQUEST => (
-            &["kind", "run_id", "principal", "actor", "work_id", "lease_id"],
+            &[
+                "kind",
+                "run_id",
+                "principal",
+                "actor",
+                "work_id",
+                "lease_id",
+            ],
             &[
                 "kind",
                 "run_id",
@@ -337,13 +344,11 @@ fn verify_admission(entries: &[Map<String, Value>]) -> Result<(), ReceiptError> 
                 .copied()
                 .filter(|f| !MINT_H06_FIELDS.contains(f))
                 .collect();
-            records::validate_record(kind, &stripped, &base_required, allowed).map_err(|err| {
-                ReceiptError::VerifyAdmission(format!("line {line}: {err}"))
-            })?;
+            records::validate_record(kind, &stripped, &base_required, allowed)
+                .map_err(|err| ReceiptError::VerifyAdmission(format!("line {line}: {err}")))?;
         } else {
-            records::validate_record(kind, &stripped, required, allowed).map_err(|err| {
-                ReceiptError::VerifyAdmission(format!("line {line}: {err}"))
-            })?;
+            records::validate_record(kind, &stripped, required, allowed)
+                .map_err(|err| ReceiptError::VerifyAdmission(format!("line {line}: {err}")))?;
         }
     }
     Ok(())
@@ -424,7 +429,10 @@ impl std::fmt::Display for ReceiptError {
                 "mint receipt missing: no packet_mint receipt for packet {packet_hash} \
                  in the canonical chain — fail closed (P2)"
             ),
-            ReceiptError::MintReceiptMalformed { packet_hash, reason } => write!(
+            ReceiptError::MintReceiptMalformed {
+                packet_hash,
+                reason,
+            } => write!(
                 f,
                 "mint receipt malformed for packet {packet_hash}: {reason} — fail closed (P2)"
             ),
@@ -799,7 +807,9 @@ impl ReceiptSink {
             .and_then(|v| v.as_u64())
             .ok_or_else(|| malformed("required field issued_at missing or not an integer"))?;
         if rec.get("completed_at").and_then(|v| v.as_u64()).is_none() {
-            return Err(malformed("required field completed_at missing or not an integer"));
+            return Err(malformed(
+                "required field completed_at missing or not an integer",
+            ));
         }
         // P2 battery case (b): `policy_version` is one of the five
         // H-06 fields and is required here in its own right. The
@@ -825,10 +835,26 @@ impl ReceiptSink {
             ("effect", format!("{:?}", packet.effect), effect),
             ("lane", packet.lane.clone(), lane),
             ("action", packet.action.clone(), action),
-            ("authorized_by", format!("{:?}", packet.authorized_by), authorized_by),
-            ("authorized_by_id", packet.authorized_by_id.clone(), authorized_by_id),
-            ("approver_did", packet.authorized_by_id.clone(), approver_did),
-            ("policy_version", packet.clause_set.clone(), minted_under.clone()),
+            (
+                "authorized_by",
+                format!("{:?}", packet.authorized_by),
+                authorized_by,
+            ),
+            (
+                "authorized_by_id",
+                packet.authorized_by_id.clone(),
+                authorized_by_id,
+            ),
+            (
+                "approver_did",
+                packet.authorized_by_id.clone(),
+                approver_did,
+            ),
+            (
+                "policy_version",
+                packet.clause_set.clone(),
+                minted_under.clone(),
+            ),
         ];
         for (field, expected, found) in binds {
             if found != expected {
@@ -857,10 +883,11 @@ impl ReceiptSink {
         }
         // The chain carrying the receipt must itself verify: a receipt
         // whose fields were tampered with after append fails here.
-        self.verify().map_err(|e| ReceiptError::MintReceiptMalformed {
-            packet_hash: packet.packet_hash.clone(),
-            reason: format!("chain verification failed: {e}"),
-        })?;
+        self.verify()
+            .map_err(|e| ReceiptError::MintReceiptMalformed {
+                packet_hash: packet.packet_hash.clone(),
+                reason: format!("chain verification failed: {e}"),
+            })?;
         Ok(())
     }
 
@@ -900,10 +927,7 @@ impl ReceiptSink {
         if let Some(h) = head {
             m.insert("ledger_head".into(), Value::String(h));
         }
-        m.insert(
-            "ledger_count".into(),
-            Value::Number((count as u64).into()),
-        );
+        m.insert("ledger_count".into(), Value::Number((count as u64).into()));
         self.append_admitted(m)
     }
 
@@ -965,10 +989,7 @@ impl ReceiptSink {
             "packet_hash".into(),
             Value::String(packet.packet_hash.clone()),
         );
-        m.insert(
-            "op_digest".into(),
-            Value::String(packet.op_digest.clone()),
-        );
+        m.insert("op_digest".into(), Value::String(packet.op_digest.clone()));
         if let Some(k) = effect_key {
             m.insert("effect_key".into(), Value::String(k.into()));
         }
@@ -981,10 +1002,7 @@ impl ReceiptSink {
         if let Some(d) = decision_digest {
             m.insert("decision_digest".into(), Value::String(d.into()));
         }
-        m.insert(
-            "packet_source".into(),
-            Value::String(packet_source.into()),
-        );
+        m.insert("packet_source".into(), Value::String(packet_source.into()));
         self.append_admitted(m)
     }
 
@@ -1065,10 +1083,7 @@ impl ReceiptSink {
         m.insert("lease_id".into(), Value::String(lease_id.into()));
         m.insert("cause".into(), Value::String(cause.into()));
         m.insert("death".into(), Value::String(death.into()));
-        m.insert(
-            "effect_published".into(),
-            Value::Bool(effect_published),
-        );
+        m.insert("effect_published".into(), Value::Bool(effect_published));
         m.insert("lease_state".into(), Value::String(lease_state.into()));
         m.insert("detail".into(), Value::String(detail.into()));
         self.append_admitted(m)
@@ -1095,10 +1110,7 @@ impl ReceiptSink {
                     .and_then(|v| v.as_str())
                     .unwrap_or(pl::ledger::GENESIS)
                     .to_string();
-                return Ok(Some(ReceiptRef {
-                    hash,
-                    count: i + 1,
-                }));
+                return Ok(Some(ReceiptRef { hash, count: i + 1 }));
             }
         }
         Ok(None)
@@ -1127,13 +1139,12 @@ impl ReceiptSink {
         lock_path.push(".termination-once.lock");
         let f = std::fs::OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(PathBuf::from(lock_path))
             .map_err(|e| {
-                ReceiptError::Ledger(LedgerError::Io(format!(
-                    "termination-once lock open: {e}"
-                )))
+                ReceiptError::Ledger(LedgerError::Io(format!("termination-once lock open: {e}")))
             })?;
         if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
             return Err(ReceiptError::Ledger(LedgerError::Io(format!(
@@ -1249,9 +1260,7 @@ impl ReceiptSink {
     /// Priority 3, restart reconciliation). Read-only: the chain is
     /// the truth, this only classifies it. See [`IntentReport`] and
     /// [`PublicationReconciliation`].
-    pub fn publication_reconciliation(
-        &self,
-    ) -> Result<PublicationReconciliation, ReceiptError> {
+    pub fn publication_reconciliation(&self) -> Result<PublicationReconciliation, ReceiptError> {
         let entries = self.entries()?;
         let kind_of = |e: &Map<String, Value>| -> String {
             e.get("kind")
@@ -1269,9 +1278,7 @@ impl ReceiptSink {
         let outcome_after = |pos: usize, run_id: &str| -> Option<String> {
             entries[pos..]
                 .iter()
-                .find(|e| {
-                    kind_of(e) == KIND_PIPELINE_OUTCOME && run_of(e) == run_id
-                })
+                .find(|e| kind_of(e) == KIND_PIPELINE_OUTCOME && run_of(e) == run_id)
                 .and_then(|e| {
                     e.get("outcome")
                         .and_then(|v| v.as_str())
@@ -1279,9 +1286,9 @@ impl ReceiptSink {
                 })
         };
         let anchored_after = |pos: usize, run_id: &str| -> bool {
-            entries[pos..].iter().any(|e| {
-                kind_of(e) == KIND_JOURNAL_ANCHOR && run_of(e) == run_id
-            })
+            entries[pos..]
+                .iter()
+                .any(|e| kind_of(e) == KIND_JOURNAL_ANCHOR && run_of(e) == run_id)
         };
         let mut intents = Vec::new();
         for (pos, e) in entries.iter().enumerate() {
@@ -1299,8 +1306,7 @@ impl ReceiptSink {
             // under that newer intent.
             let superseded = entries[pos + 1..].iter().enumerate().any(|(j, le)| {
                 kind_of(le) == KIND_PUBLICATION_INTENT
-                    && le.get("op_digest").and_then(|v| v.as_str())
-                        == Some(op_digest.as_str())
+                    && le.get("op_digest").and_then(|v| v.as_str()) == Some(op_digest.as_str())
                     && outcome_after(pos + 1 + j, &run_of(le)).as_deref() == Some("Done")
             });
             intents.push(IntentReport {
@@ -1349,12 +1355,11 @@ impl ReceiptSink {
                 continue;
             }
             let run_id = run_of(e);
-            let has_intent = entries[..pos].iter().any(|le| {
-                kind_of(le) == KIND_PUBLICATION_INTENT && run_of(le) == run_id
-            });
+            let has_intent = entries[..pos]
+                .iter()
+                .any(|le| kind_of(le) == KIND_PUBLICATION_INTENT && run_of(le) == run_id);
             if !has_intent {
-                publications_without_intent
-                    .push((run_id.to_string(), "Done".to_string()));
+                publications_without_intent.push((run_id.to_string(), "Done".to_string()));
             }
         }
         Ok(PublicationReconciliation {
@@ -1588,8 +1593,7 @@ impl ReceiptSink {
                 .get(k)
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| ReceiptError::AnchorRecord(format!("anchor missing {k}")))?;
-            let bytes = hex::decode(s)
-                .map_err(|e| ReceiptError::BadDigest(format!("{k}: {e}")))?;
+            let bytes = hex::decode(s).map_err(|e| ReceiptError::BadDigest(format!("{k}: {e}")))?;
             bytes
                 .try_into()
                 .map_err(|_| ReceiptError::BadDigest(format!("{k}: not 32 bytes")))
@@ -1598,7 +1602,9 @@ impl ReceiptSink {
             records: rec
                 .get("anchor_records")
                 .and_then(|v| v.as_u64())
-                .ok_or_else(|| ReceiptError::AnchorRecord("anchor missing anchor_records".into()))?,
+                .ok_or_else(|| {
+                    ReceiptError::AnchorRecord("anchor missing anchor_records".into())
+                })?,
             head_digest: digest("anchor_head_digest")?,
             head_state_digest: digest("anchor_head_state_digest")?,
         })
@@ -1622,19 +1628,12 @@ impl ReceiptSink {
     /// atomic write. With `run_id`, the view is filtered to that run's
     /// receipts; the records themselves are the ledger's, unmodified.
     /// The view is regenerable and is never read back as input.
-    pub fn export_receipts(
-        &self,
-        out: &Path,
-        run_id: Option<&str>,
-    ) -> Result<usize, ReceiptError> {
+    pub fn export_receipts(&self, out: &Path, run_id: Option<&str>) -> Result<usize, ReceiptError> {
         let entries = self.entries()?;
         pl::ledger::verify_chain(&entries).map_err(ReceiptError::from)?;
         let view: Vec<Value> = entries
             .iter()
-            .filter(|e| {
-                run_id.is_none()
-                    || e.get("run_id").and_then(|v| v.as_str()) == run_id
-            })
+            .filter(|e| run_id.is_none() || e.get("run_id").and_then(|v| v.as_str()) == run_id)
             .map(|e| Value::Object(e.clone()))
             .collect();
         let count = view.len();
@@ -1736,7 +1735,10 @@ mod tests {
         // Prev-hash continuity across the run boundary: run-2's first
         // receipt links run-1's head — per-run genesis is dead (L05).
         let boundary = &entries[count1];
-        assert_eq!(boundary.get("run_id").and_then(|v| v.as_str()), Some("run-2"));
+        assert_eq!(
+            boundary.get("run_id").and_then(|v| v.as_str()),
+            Some("run-2")
+        );
         assert_eq!(
             boundary.get("prev_hash").and_then(|v| v.as_str()),
             head1.as_deref()
@@ -1747,7 +1749,10 @@ mod tests {
             .all(|e| e.get("run_id").and_then(|v| v.as_str()) == Some("run-1")));
         // The audit verdict names the head + count it verified.
         let verdict = &entries[count1 - 1];
-        assert_eq!(verdict.get("kind").and_then(|v| v.as_str()), Some(KIND_AUDIT_VERDICT));
+        assert_eq!(
+            verdict.get("kind").and_then(|v| v.as_str()),
+            Some(KIND_AUDIT_VERDICT)
+        );
         assert_eq!(
             verdict.get("verified_records").and_then(|v| v.as_u64()),
             Some(3)
@@ -1770,12 +1775,9 @@ mod tests {
 
     fn engine_with_journal() -> Vec<JournalRecord> {
         let mut engine: graphapp::Engine<Counter, graphapp::SequentialBackend, 16> =
-            graphapp::Engine::new(
-                Counter { n: 2 },
-                graphapp::SequentialBackend,
-                2,
-                |_| CounterState::default(),
-            );
+            graphapp::Engine::new(Counter { n: 2 }, graphapp::SequentialBackend, 2, |_| {
+                CounterState::default()
+            });
         assert!(engine.inject(0, Ping(1)));
         engine.run(4);
         engine.journal().to_vec()
@@ -1792,8 +1794,11 @@ mod tests {
                 (journal[i - 1].digest, journal[i - 1].state_digest)
             };
             journal[i].prev_digest = prev_digest;
-            journal[i].state_digest =
-                JournalRecord::compute_state_digest(&prev_state, journal[i].state_fold, journal[i].tick);
+            journal[i].state_digest = JournalRecord::compute_state_digest(
+                &prev_state,
+                journal[i].state_fold,
+                journal[i].tick,
+            );
             journal[i].digest = journal[i].compute_digest();
         }
     }
@@ -1804,7 +1809,8 @@ mod tests {
         let journal = engine_with_journal();
         assert!(journal.len() > 3);
         let anchor = JournalAnchor::of(&journal).unwrap();
-        sink.record_journal_anchor("run-1", "worker", &anchor).unwrap();
+        sink.record_journal_anchor("run-1", "worker", &anchor)
+            .unwrap();
 
         // The honest journal audits clean against the committed anchor.
         assert!(sink.audit_journal("run-1", &journal).is_ok());
@@ -1876,7 +1882,10 @@ mod tests {
         assert_eq!(sink.verify().unwrap(), 3);
         assert_eq!(entries[0]["hash"].as_str().unwrap(), acknowledged[0]);
         assert_eq!(entries[1]["hash"].as_str().unwrap(), acknowledged[1]);
-        assert_eq!(entries[2].get("kind").and_then(|v| v.as_str()), Some("repair"));
+        assert_eq!(
+            entries[2].get("kind").and_then(|v| v.as_str()),
+            Some("repair")
+        );
     }
 
     // -- (d) export view ----------------------------------------------------
@@ -1891,15 +1900,13 @@ mod tests {
 
         let n = sink.export_receipts(&out, None).unwrap();
         assert_eq!(n, 8);
-        let first: Value =
-            serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        let first: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
         assert_eq!(first.as_array().unwrap().len(), 8);
 
         // Per-run view: only that run's receipts, still ledger records.
         let out1 = dir.join("receipts-run-1.json");
         assert_eq!(sink.export_receipts(&out1, Some("run-1")).unwrap(), 4);
-        let view1: Value =
-            serde_json::from_str(&std::fs::read_to_string(&out1).unwrap()).unwrap();
+        let view1: Value = serde_json::from_str(&std::fs::read_to_string(&out1).unwrap()).unwrap();
         assert!(view1
             .as_array()
             .unwrap()
@@ -2071,8 +2078,7 @@ mod tests {
             "issued_at",
             "completed_at",
         ] {
-            let mut lines: Vec<String> =
-                pristine.lines().map(|s| s.to_string()).collect();
+            let mut lines: Vec<String> = pristine.lines().map(|s| s.to_string()).collect();
             let mut rec: Value = serde_json::from_str(&lines[1]).unwrap();
             match field {
                 "issued_at" | "completed_at" => {

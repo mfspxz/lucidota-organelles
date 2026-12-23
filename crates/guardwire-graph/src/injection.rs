@@ -45,7 +45,7 @@
 
 use crate::AssembledRun;
 use fabric_dispatch::idem::{
-    DurableEffectLog, EffectKind, EffectReceipt, IdempotentOutcome, IdempotencyLog,
+    DurableEffectLog, EffectKind, EffectReceipt, IdempotencyLog, IdempotentOutcome,
 };
 use fabric_types::TaskId;
 use graphapp::journal::{verify_against_anchor, verify_chain, JournalAnchor};
@@ -126,7 +126,10 @@ pub enum InjectionOutcome {
     /// `delivered` is the engine's own accounting of the injection:
     /// false means the destination mailbox overflowed and the drop was
     /// counted — a receipted non-delivery, not a silent success.
-    Confirmed { receipt: EffectReceipt, delivered: bool },
+    Confirmed {
+        receipt: EffectReceipt,
+        delivered: bool,
+    },
     /// This exact effect was already performed and confirmed earlier.
     /// The engine was not touched.
     AlreadyPerformed(EffectReceipt),
@@ -219,9 +222,7 @@ pub fn prepare_injection(
     .map_err(InjectionError::Mint)?;
     let text = format!("inject actor {dst} msg {msg_digest}");
     let instruction = match provenance {
-        Provenance::Operator => {
-            Tainted::from_operator(text, origin, &run.root.operator())
-        }
+        Provenance::Operator => Tainted::from_operator(text, origin, &run.root.operator()),
         Provenance::VerifiedTool => Tainted::from_tool(text, origin, &run.root.tool()),
         Provenance::Retrieved => Tainted::from_retrieved(text, origin),
         Provenance::Untrusted => Tainted::from_untrusted(text, origin),
@@ -247,7 +248,11 @@ pub fn prepare_injection(
 /// usage/budgets): everything that can deny this op BEFORE the work
 /// closure runs. Running it before the reservation means a denial
 /// never strands an effect key in ReservedUnknown.
-fn preflight(run: &AssembledRun, resources: &ResourceGuard, p: &PreparedInjection) -> Result<(), String> {
+fn preflight(
+    run: &AssembledRun,
+    resources: &ResourceGuard,
+    p: &PreparedInjection,
+) -> Result<(), String> {
     let action = p.op.class();
     taint::authorize(&p.instruction, action)?;
     if action != ActionClass::Read && !run.root.attest(&p.instruction) {
@@ -297,6 +302,7 @@ fn projection<A: ActorClass, B: Backend, const C: usize>(engine: &Engine<A, B, C
 /// half: [`execute_injection`] is prepare + this function, and tests
 /// drive this function directly when they need to present a prepared
 /// (e.g. deliberately mis-bound) packet.
+#[allow(clippy::too_many_arguments)] // internal API; parameter struct would churn every caller for no safety gain
 pub fn execute_prepared<A, B, const C: usize>(
     run: &mut AssembledRun,
     engine: &mut Engine<A, B, C>,
@@ -442,14 +448,12 @@ where
         &prepared.packet,
         &run.packet_key,
         run.now,
-        || {
-            match slot.take() {
-                Some(m) => {
-                    let delivered = engine_cell.borrow_mut().inject(dst, m);
-                    (1.0, Some(delivered))
-                }
-                None => (0.0, None),
+        || match slot.take() {
+            Some(m) => {
+                let delivered = engine_cell.borrow_mut().inject(dst, m);
+                (1.0, Some(delivered))
             }
+            None => (0.0, None),
         },
         &completion,
         &expected,
@@ -709,12 +713,9 @@ mod tests {
     }
 
     fn engine() -> Engine<Counter, graphapp::SequentialBackend, 16> {
-        Engine::new(
-            Counter { n: 2 },
-            graphapp::SequentialBackend,
-            2,
-            |_| CounterState::default(),
-        )
+        Engine::new(Counter { n: 2 }, graphapp::SequentialBackend, 2, |_| {
+            CounterState::default()
+        })
     }
 
     fn temp_log(tag: &str) -> std::path::PathBuf {
@@ -765,9 +766,15 @@ mod tests {
             assert_eq!(eng.injected_total(), 0);
             assert_eq!(eng.journal().len(), 1);
             // And the denial stranded no reservation: the key is still FirstTime.
-            let prepared =
-                prepare_injection(&run, 0, &digest_of(7), prov, "content://retrieved-page", 300)
-                    .unwrap();
+            let prepared = prepare_injection(
+                &run,
+                0,
+                &digest_of(7),
+                prov,
+                "content://retrieved-page",
+                300,
+            )
+            .unwrap();
             assert_eq!(fx.check(&prepared.key), IdempotentOutcome::FirstTime);
             std::fs::remove_file(&path).ok();
         }
@@ -814,9 +821,15 @@ mod tests {
         let head = hex::encode(eng.journal().last().unwrap().digest);
         assert_eq!(receipt.result_digest, head);
         // Exactly one confirmed effect in the log, under the derived key.
-        let prepared =
-            prepare_injection(&run, 0, &digest_of(7), Provenance::Operator, "operator console", 300)
-                .unwrap();
+        let prepared = prepare_injection(
+            &run,
+            0,
+            &digest_of(7),
+            Provenance::Operator,
+            "operator console",
+            300,
+        )
+        .unwrap();
         assert_eq!(
             fx.check(&prepared.key),
             IdempotentOutcome::AlreadyPerformed(receipt)
@@ -838,7 +851,10 @@ mod tests {
             3,
         )
         .unwrap();
-        assert!(matches!(out2, InjectionOutcome::AlreadyPerformed(_)), "{out2:?}");
+        assert!(
+            matches!(out2, InjectionOutcome::AlreadyPerformed(_)),
+            "{out2:?}"
+        );
         assert_eq!(eng.injected_total(), 1);
         std::fs::remove_file(&path).ok();
     }
@@ -887,7 +903,10 @@ mod tests {
         .unwrap();
         match out {
             InjectionOutcome::Denied(why) => {
-                assert!(why.contains("ClauseSetMismatch"), "denial must name the mismatch: {why}")
+                assert!(
+                    why.contains("ClauseSetMismatch"),
+                    "denial must name the mismatch: {why}"
+                )
             }
             other => panic!("expected Denied(ClauseSetMismatch), got {other:?}"),
         }
@@ -949,7 +968,13 @@ mod tests {
         {
             let mut fx = DurableEffectLog::open(&path).unwrap();
             let out = fx
-                .reserve(prepared.key.clone(), INJECTION_EFFECT, task.clone(), 1, 1_000)
+                .reserve(
+                    prepared.key.clone(),
+                    INJECTION_EFFECT,
+                    task.clone(),
+                    1,
+                    1_000,
+                )
                 .unwrap();
             assert_eq!(out, IdempotentOutcome::FirstTime);
         }
@@ -963,9 +988,22 @@ mod tests {
         // A retry of the same injection is refused as ReservedUnknown
         // and does NOT touch the engine.
         let mut eng = engine();
-        let out = execute_prepared(&mut run, &mut eng, &mut fx, &task, &prepared, Ping(7), 1, 3, 3)
-            .unwrap();
-        assert!(matches!(out, InjectionOutcome::ReservedUnknown { .. }), "{out:?}");
+        let out = execute_prepared(
+            &mut run,
+            &mut eng,
+            &mut fx,
+            &task,
+            &prepared,
+            Ping(7),
+            1,
+            3,
+            3,
+        )
+        .unwrap();
+        assert!(
+            matches!(out, InjectionOutcome::ReservedUnknown { .. }),
+            "{out:?}"
+        );
         assert_eq!(eng.injected_total(), 0);
         // Reconciliation: the caller confirms with the journal head they
         // observed as evidence. No re-performance is involved.
@@ -977,9 +1015,22 @@ mod tests {
         );
         // The executor now reports AlreadyPerformed — still without
         // touching the engine.
-        let out = execute_prepared(&mut run, &mut eng, &mut fx, &task, &prepared, Ping(7), 1, 3, 3)
-            .unwrap();
-        assert!(matches!(out, InjectionOutcome::AlreadyPerformed(_)), "{out:?}");
+        let out = execute_prepared(
+            &mut run,
+            &mut eng,
+            &mut fx,
+            &task,
+            &prepared,
+            Ping(7),
+            1,
+            3,
+            3,
+        )
+        .unwrap();
+        assert!(
+            matches!(out, InjectionOutcome::AlreadyPerformed(_)),
+            "{out:?}"
+        );
         assert_eq!(eng.injected_total(), 0);
         std::fs::remove_file(&path).ok();
     }
@@ -1016,7 +1067,8 @@ mod tests {
             let mut eng = engine();
             let path = temp_log("xfer");
             let mut fx = DurableEffectLog::open(&path).unwrap();
-            let out = execute_prepared(&mut run, &mut eng, &mut fx, &task, &p, Ping(7), 1, 3, 3).unwrap();
+            let out =
+                execute_prepared(&mut run, &mut eng, &mut fx, &task, &p, Ping(7), 1, 3, 3).unwrap();
             assert!(
                 matches!(out, InjectionOutcome::Denied(_)),
                 "transferred packet must be denied, got {out:?}"
@@ -1037,8 +1089,7 @@ mod tests {
         )
         .unwrap();
         p.packet = pa.packet.clone();
-        let mut guard =
-            ResourceGuard::new(vec![], vec![], Budgets::new(0, 16)).unwrap();
+        let mut guard = ResourceGuard::new(vec![], vec![], Budgets::new(0, 16)).unwrap();
         let outcome: Outcome<String> = pipeline::execute(
             &p.instruction,
             &p.op,
@@ -1048,19 +1099,24 @@ mod tests {
             &p.packet,
             &run.packet_key,
             run.now,
-            || -> (f64, Option<String>) { panic!("work closure must not run for a transferred packet") },
+            || -> (f64, Option<String>) {
+                panic!("work closure must not run for a transferred packet")
+            },
             &json!(true),
             &Value::Null,
             || Value::Null,
         );
         match outcome {
             Outcome::Denied(e) => assert!(e.contains("not bound"), "denial: {e}"),
-            other => panic!("expected Denied, got {:?}", match other {
-                Outcome::Done(v) => format!("Done({v})"),
-                Outcome::Aborted(w) => format!("Aborted({w})"),
-                Outcome::Unverified(d) => format!("Unverified({d:?})"),
-                Outcome::Denied(e) => format!("Denied({e})"),
-            }),
+            other => panic!(
+                "expected Denied, got {:?}",
+                match other {
+                    Outcome::Done(v) => format!("Done({v})"),
+                    Outcome::Aborted(w) => format!("Aborted({w})"),
+                    Outcome::Unverified(d) => format!("Unverified({d:?})"),
+                    Outcome::Denied(e) => format!("Denied({e})"),
+                }
+            ),
         }
     }
 

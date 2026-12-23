@@ -51,7 +51,13 @@ fn digest(i: usize) -> String {
     format!("{i:064x}")
 }
 
-fn tools_call(host: &Host, tools: &[surface_mcp::McpTool], id: u64, name: &str, args: Value) -> Value {
+fn tools_call(
+    host: &Host,
+    tools: &[surface_mcp::McpTool],
+    id: u64,
+    name: &str,
+    args: Value,
+) -> Value {
     let msg = json!({
         "jsonrpc": "2.0", "id": id, "method": "tools/call",
         "params": {"name": name, "arguments": args},

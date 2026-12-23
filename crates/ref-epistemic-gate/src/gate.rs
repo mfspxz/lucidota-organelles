@@ -95,6 +95,7 @@ pub struct VerificationResult {
     pub detail: String,
 }
 
+#[allow(clippy::type_complexity)] // local type shape; alias would obscure the contract at this site
 pub struct RuleEngine {
     rules: HashMap<String, Box<dyn Fn(&[u8], &[OracleReceipt]) -> VerificationResult>>,
 }

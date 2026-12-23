@@ -239,6 +239,7 @@ fn am01_type_substitution_rejected_pre_execution() {
 // ---------------------------------------------------------------------------
 
 #[test]
+#[allow(clippy::field_reassign_with_default)] // test fixture built stepwise for readability
 fn am02_unimplemented_surface_preflight() {
     let (h, calls) = host_with_stub();
     let mut ann = ContractAnnotations::default();
@@ -269,6 +270,7 @@ fn am02_unimplemented_surface_preflight() {
 // ---------------------------------------------------------------------------
 
 #[test]
+#[allow(clippy::field_reassign_with_default)] // test fixture built stepwise for readability
 fn am04_output_schema_mutants_never_consumed() {
     let (h, _calls) = host_with_stub();
     let mut ann = ContractAnnotations::default();
@@ -386,6 +388,7 @@ fn am05_value_domain_enforcement() {
 // ---------------------------------------------------------------------------
 
 #[test]
+#[allow(clippy::field_reassign_with_default)] // test fixture built stepwise for readability
 fn am06_execution_model_composition_and_execution() {
     use ExecutionModel::*;
     assert!(painprev::check_execution_model(Sync, Async, false).is_err());
@@ -415,6 +418,7 @@ fn am06_execution_model_composition_and_execution() {
 // ---------------------------------------------------------------------------
 
 #[test]
+#[allow(clippy::field_reassign_with_default)] // test fixture built stepwise for readability
 fn am07_empty_result_typed_outcome() {
     let (h, _calls) = host_with_stub();
     let mut ann = ContractAnnotations::default();
@@ -533,6 +537,7 @@ fn am10_state_contract_and_restart_conformance() {
 // ---------------------------------------------------------------------------
 
 #[test]
+#[allow(clippy::field_reassign_with_default)] // test fixture built stepwise for readability
 fn am11_consumption_acknowledgement() {
     let (h, _calls) = host_with_stub();
     let mut ann = ContractAnnotations::default();

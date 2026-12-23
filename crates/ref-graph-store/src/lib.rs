@@ -518,6 +518,7 @@ impl<S: Store> GraphStore<S> {
     /// Assert a triple.  Returns the stored assertion (with its
     /// content-hash id).  Re-asserting identical content is a
     /// replay and returns the existing record.
+    #[allow(clippy::too_many_arguments)] // internal API; parameter struct would churn every caller for no safety gain
     pub fn assert(
         &mut self,
         subject: Term,
@@ -791,49 +792,49 @@ fn manifest() -> OrganelleManifest {
                 op: "declare_node".to_string(),
                 description: "declare_node {id, class, traits} -> the node declaration; class and traits use the typed-traits-v1 vocabulary".to_string(),
                 input_schema: obj(&["id", "class"], vec![prop("id", "string"), prop("class", "string"), ("traits".to_string(), serde_json::json!({"type": "array", "items": {"type": "string"}}))]),
-                mutation_class: write.clone(),
+                mutation_class: write,
                 required_capability: Some("graph.store".to_string()),
             },
             Contract {
                 op: "assert".to_string(),
                 description: "assert {subject, predicate, object, state, provenance, valid_from_ms?, valid_to_ms?} -> the stored assertion with its content-hash id; provenance is required and non-empty; re-asserting identical content is a replay".to_string(),
                 input_schema: obj(&["subject", "predicate", "object", "state", "provenance"], vec![prop("subject", "string"), prop("predicate", "string"), ("object".to_string(), term_schema.clone()), ("state".to_string(), serde_json::json!({"enum": ["proven", "claimed", "unknown"]})), prop("provenance", "string"), prop("valid_from_ms", "integer"), prop("valid_to_ms", "integer")]),
-                mutation_class: write.clone(),
+                mutation_class: write,
                 required_capability: Some("graph.store".to_string()),
             },
             Contract {
                 op: "get".to_string(),
                 description: "get {id} -> the assertion or null".to_string(),
                 input_schema: obj(&["id"], vec![prop("id", "string")]),
-                mutation_class: read.clone(),
+                mutation_class: read,
                 required_capability: None,
             },
             Contract {
                 op: "lookup".to_string(),
                 description: "lookup {subject?, predicate?, object?, at_ms?} -> assertions matching every stated field (point lookup / predicate scan), each with state and provenance, sorted by id".to_string(),
                 input_schema: obj(&[], vec![prop("subject", "string"), prop("predicate", "string"), ("object".to_string(), term_schema.clone()), prop("at_ms", "integer")]),
-                mutation_class: read.clone(),
+                mutation_class: read,
                 required_capability: None,
             },
             Contract {
                 op: "neighbors".to_string(),
                 description: "neighbors {node, direction?, at_ms?} -> one-hop assertions touching the node (direction out|in|both, default both)".to_string(),
                 input_schema: obj(&["node"], vec![prop("node", "string"), ("direction".to_string(), serde_json::json!({"enum": ["out", "in", "both"]})), prop("at_ms", "integer")]),
-                mutation_class: read.clone(),
+                mutation_class: read,
                 required_capability: None,
             },
             Contract {
                 op: "traverse".to_string(),
                 description: "traverse {start, max_depth, direction?, at_ms?} -> {assertions, reached:[{id, depth}]}: bounded multi-hop traversal over node-to-node assertions; the depth bound is exact; every assertion carries state and provenance".to_string(),
                 input_schema: obj(&["start", "max_depth"], vec![prop("start", "string"), prop("max_depth", "integer"), ("direction".to_string(), serde_json::json!({"enum": ["out", "in", "both"]})), prop("at_ms", "integer")]),
-                mutation_class: read.clone(),
+                mutation_class: read,
                 required_capability: None,
             },
             Contract {
                 op: "stats".to_string(),
                 description: "stats {} -> {assertions, nodes, by_state}: counts with the unknown mass as a number".to_string(),
                 input_schema: serde_json::json!({"type": "object"}),
-                mutation_class: read.clone(),
+                mutation_class: read,
                 required_capability: None,
             },
             Contract {

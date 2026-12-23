@@ -29,11 +29,7 @@ fn bus_call(
     op: &str,
     input: Value,
 ) -> Result<Value, (CallVerdict, String)> {
-    let grant = host.issue_grant(
-        "lane9",
-        caps.iter().map(|s| s.to_string()).collect(),
-        300,
-    );
+    let grant = host.issue_grant("lane9", caps.iter().map(|s| s.to_string()).collect(), 300);
     host.call_with_grant(&grant, Some("lane9"), Transport::Native, codon, op, input)
         .map(|ok| ok.output)
         .map_err(|e| (e.verdict, e.reason))
@@ -94,7 +90,11 @@ fn epistemic_gate_verify_and_promote() {
         }),
     )
     .expect("eg/verify non-empty claim must succeed");
-    assert_eq!(proven["verdict"], json!(1), "non-empty claim -> Proven (+1)");
+    assert_eq!(
+        proven["verdict"],
+        json!(1),
+        "non-empty claim -> Proven (+1)"
+    );
 
     let tainted = bus_call(
         &host,
@@ -134,8 +134,8 @@ fn contracts_vm_gas_costs_only_surface() {
     let (outbox, cas) = scratch("cv");
     let host = build_host(&outbox, &cas);
 
-    let table = bus_call(&host, &[], "cv", "gas_costs", json!({}))
-        .expect("cv/gas_costs must succeed");
+    let table =
+        bus_call(&host, &[], "cv", "gas_costs", json!({})).expect("cv/gas_costs must succeed");
     assert!(
         table["default_limit"].as_u64().unwrap_or(0) > 0,
         "gas table must carry a positive default_limit, got {table}"

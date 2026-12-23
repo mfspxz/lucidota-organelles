@@ -285,11 +285,7 @@ fn probe_accelerators() -> (Vec<ComputeDevice>, Vec<ProbeResult>) {
     record("device_node", "/dev/dri/renderD*".into(), render);
 
     let rocm_smi = on_path("rocm-smi");
-    record(
-        "tool_on_path",
-        "rocm-smi".into(),
-        rocm_smi.is_some(),
-    );
+    record("tool_on_path", "rocm-smi".into(), rocm_smi.is_some());
     record(
         "tool_on_path",
         "hipconfig".into(),
@@ -634,9 +630,8 @@ impl Organelle for DeviceDiscovery {
         match op {
             "discover" => {
                 let report = discover();
-                serde_json::to_value(&report).map_err(|e| {
-                    OrganelleError::failed(format!("serialize discovery report: {e}"))
-                })
+                serde_json::to_value(&report)
+                    .map_err(|e| OrganelleError::failed(format!("serialize discovery report: {e}")))
             }
             "request_device" => {
                 let kind_s = input["kind"].as_str().unwrap_or("");
@@ -648,9 +643,8 @@ impl Organelle for DeviceDiscovery {
                 })?;
                 let report = discover();
                 let device = select_device(&report, kind)?;
-                serde_json::to_value(&device).map_err(|e| {
-                    OrganelleError::failed(format!("serialize device: {e}"))
-                })
+                serde_json::to_value(&device)
+                    .map_err(|e| OrganelleError::failed(format!("serialize device: {e}")))
             }
             "advertise" => {
                 let (keystore, role) = self.signer.as_ref().ok_or_else(|| {
@@ -658,9 +652,14 @@ impl Organelle for DeviceDiscovery {
                         "no signing keystore configured (construct via organelle_with_signer)",
                     )
                 })?;
-                let path = input["path"].as_str().filter(|s| !s.is_empty())
+                let path = input["path"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
                     .ok_or_else(|| {
-                        OrganelleError::new("invalid_input", "advertise requires a non-empty \"path\"")
+                        OrganelleError::new(
+                            "invalid_input",
+                            "advertise requires a non-empty \"path\"",
+                        )
                     })?;
                 let signed = write_advertisement(std::path::Path::new(path), keystore, *role)?;
                 Ok(serde_json::json!({
@@ -776,10 +775,7 @@ mod tests {
         } else {
             h.register(organelle()).unwrap();
         }
-        let ctx = CallContext::new(
-            "test",
-            caps.iter().map(|s| s.to_string()).collect(),
-        );
+        let ctx = CallContext::new("test", caps.iter().map(|s| s.to_string()).collect());
         (h, ctx)
     }
 
@@ -792,7 +788,12 @@ mod tests {
             .output;
         assert_eq!(out["devices"].as_array().unwrap().len(), 1);
         let cpu = h
-            .call(&ctx, "dd", "request_device", serde_json::json!({"kind": "cpu"}))
+            .call(
+                &ctx,
+                "dd",
+                "request_device",
+                serde_json::json!({"kind": "cpu"}),
+            )
             .unwrap()
             .output;
         assert_eq!(cpu["id"], "cpu-0");
@@ -808,7 +809,8 @@ mod tests {
             match r {
                 Ok(rec) => panic!("gpu request must not succeed: {rec:?}"),
                 Err(e) => assert!(
-                    format!("{e:?}").contains("device_unavailable") || e.verdict == organelle_host::CallVerdict::Failed,
+                    format!("{e:?}").contains("device_unavailable")
+                        || e.verdict == organelle_host::CallVerdict::Failed,
                     "unexpected error shape: {e:?}"
                 ),
             }
@@ -847,8 +849,8 @@ mod tests {
     fn sign_and_verify_roundtrip_and_tamper_detection() {
         let ks = Keystore::create("test-passphrase").unwrap();
         let report = discover();
-        let signed = sign_advertisement(&build_advertisement(&report), &ks, KeyRole::Master)
-            .unwrap();
+        let signed =
+            sign_advertisement(&build_advertisement(&report), &ks, KeyRole::Master).unwrap();
         let verified = verify_advertisement(&signed).unwrap();
         assert_eq!(verified.devices.len(), 1);
         assert_eq!(verified.signer_role, "master");

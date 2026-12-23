@@ -1175,49 +1175,49 @@ fn manifest() -> OrganelleManifest {
                         }
                     }}
                 }),
-                mutation_class: write.clone(),
+                mutation_class: write,
                 required_capability: Some("lease.queue".to_string()),
             },
             Contract {
                 op: "enqueue".to_string(),
                 description: "enqueue {id, payload, idempotency_key?, now_ms} -> {outcome: enqueued|duplicate, ...}; a replayed idempotency key creates nothing".to_string(),
                 input_schema: obj(&["id", "payload", "now_ms"], vec![prop("id", "string"), prop("idempotency_key", "string"), ("payload".to_string(), serde_json::json!({}))]),
-                mutation_class: write.clone(),
+                mutation_class: write,
                 required_capability: Some("lease.queue".to_string()),
             },
             Contract {
                 op: "claim".to_string(),
                 description: "claim {claimant, now_ms} -> claim object or null; re-attaches the claimant's own live lease (resumed: true) before claiming anything new; expired leases are reaped first".to_string(),
                 input_schema: obj(&["claimant", "now_ms"], vec![prop("claimant", "string")]),
-                mutation_class: write.clone(),
+                mutation_class: write,
                 required_capability: Some("lease.queue".to_string()),
             },
             Contract {
                 op: "resume".to_string(),
                 description: "resume {claimant, now_ms} -> the claimant's live claim or null; never claims a new item".to_string(),
                 input_schema: obj(&["claimant", "now_ms"], vec![prop("claimant", "string")]),
-                mutation_class: write.clone(),
+                mutation_class: write,
                 required_capability: Some("lease.queue".to_string()),
             },
             Contract {
                 op: "heartbeat".to_string(),
                 description: "heartbeat {lease_id, claimant, now_ms} -> the lease, extended to now_ms + lease_duration_ms; holder only, live lease only".to_string(),
                 input_schema: obj(&["lease_id", "claimant", "now_ms"], vec![prop("lease_id", "string"), prop("claimant", "string")]),
-                mutation_class: write.clone(),
+                mutation_class: write,
                 required_capability: Some("lease.queue".to_string()),
             },
             Contract {
                 op: "complete".to_string(),
                 description: "complete {lease_id, claimant, result, now_ms} -> the done item; a completion after lease expiry is rejected".to_string(),
                 input_schema: obj(&["lease_id", "claimant", "now_ms"], vec![prop("lease_id", "string"), prop("claimant", "string")]),
-                mutation_class: write.clone(),
+                mutation_class: write,
                 required_capability: Some("lease.queue".to_string()),
             },
             Contract {
                 op: "fail".to_string(),
                 description: "fail {lease_id, claimant, reason, now_ms} -> retry_scheduled {available_at_ms} or exhausted {action}, per the configured backoff and attempt cap".to_string(),
                 input_schema: obj(&["lease_id", "claimant", "now_ms"], vec![prop("lease_id", "string"), prop("claimant", "string"), prop("reason", "string")]),
-                mutation_class: write.clone(),
+                mutation_class: write,
                 required_capability: Some("lease.queue".to_string()),
             },
             Contract {
@@ -1231,21 +1231,21 @@ fn manifest() -> OrganelleManifest {
                 op: "get".to_string(),
                 description: "get {id} -> the item or null".to_string(),
                 input_schema: serde_json::json!({"type": "object", "required": ["id"], "properties": {"id": {"type": "string"}}}),
-                mutation_class: read.clone(),
+                mutation_class: read,
                 required_capability: None,
             },
             Contract {
                 op: "list".to_string(),
                 description: "list {state?} -> all items in FIFO order, optionally filtered by state".to_string(),
                 input_schema: serde_json::json!({"type": "object", "properties": {"state": {"type": "string"}}}),
-                mutation_class: read.clone(),
+                mutation_class: read,
                 required_capability: None,
             },
             Contract {
                 op: "stats".to_string(),
                 description: "stats {} -> item counts by state".to_string(),
                 input_schema: serde_json::json!({"type": "object"}),
-                mutation_class: read.clone(),
+                mutation_class: read,
                 required_capability: None,
             },
             Contract {
@@ -2163,7 +2163,7 @@ mod organelle_tests {
 
     #[test]
     fn manifest_validates() {
-        let m = serde_json::to_value(&manifest()).unwrap();
+        let m = serde_json::to_value(manifest()).unwrap();
         assert!(organelle_manifest::validate_manifest_json(&m).is_ok());
     }
 

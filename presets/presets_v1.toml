@@ -1,0 +1,33 @@
+# Data-only dial rows. Validated by workflow-organelle::parse_presets_toml.
+# Floors tighten, never loosen. require_quarantine/forbid_self_promote cannot be false.
+schema_version = 1
+require_quarantine = true
+forbid_self_promote = true
+
+[[preset]]
+id = "scout.recon"
+zoom = "L0_estate"
+dial = [70, 10, 20]
+max_depth = 1
+max_calls = 4
+
+[[preset]]
+id = "forge.hammer"
+zoom = "L1_organelle"
+dial = [15, 65, 20]
+max_depth = 3
+max_calls = 12
+
+[[preset]]
+id = "distill.ratchet"
+zoom = "L1_organelle"
+dial = [10, 15, 75]
+max_depth = 2
+max_calls = 6
+
+[[preset]]
+id = "audit.crypto_gate"
+zoom = "L2_kernel"
+dial = [15, 25, 60]
+max_depth = 1
+max_calls = 4

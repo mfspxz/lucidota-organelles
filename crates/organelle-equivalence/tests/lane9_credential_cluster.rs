@@ -37,11 +37,7 @@ fn bus_call(
     op: &str,
     input: Value,
 ) -> Result<Value, (CallVerdict, String)> {
-    let grant = host.issue_grant(
-        caller,
-        caps.iter().map(|s| s.to_string()).collect(),
-        300,
-    );
+    let grant = host.issue_grant(caller, caps.iter().map(|s| s.to_string()).collect(), 300);
     host.call_with_grant(&grant, Some(caller), Transport::Native, codon, op, input)
         .map(|ok| ok.output)
         .map_err(|e| (e.verdict, e.reason))
@@ -77,8 +73,15 @@ fn broker_fail_closed_shell_receipts_through_bus() {
         matches!(denied, Err((CallVerdict::Denied, _))),
         "cb/receipts without cred.broker must be Denied, got {denied:?}"
     );
-    let out = bus_call(&host, "lane9", &["cred.broker"], "cb", "receipts", json!({}))
-        .expect("cb/receipts with cap must succeed");
+    let out = bus_call(
+        &host,
+        "lane9",
+        &["cred.broker"],
+        "cb",
+        "receipts",
+        json!({}),
+    )
+    .expect("cb/receipts with cap must succeed");
     assert_eq!(out["total"], json!(0));
     assert_eq!(out["receipts"], json!([]));
 }
@@ -144,8 +147,8 @@ fn broker_provisioned_grant_cycle_through_bus() {
         .to_string();
     assert!(handle.starts_with("grant_"), "handle shape: {handle}");
 
-    let receipts = bus_call(&host, "lane9", caps, "cb", "receipts", json!({}))
-        .expect("receipts must succeed");
+    let receipts =
+        bus_call(&host, "lane9", caps, "cb", "receipts", json!({})).expect("receipts must succeed");
     seen.push_str(&receipts.to_string());
     assert!(
         receipts["total"].as_u64().unwrap_or(0) >= 3,
@@ -306,11 +309,10 @@ fn model_call_live_fail_closed_then_fixture_lane() {
     let caller = ModelCaller::host(config, NoCredentials, NoGuard, NoopSink)
         .expect("fixture caller must construct");
     let host2 = Host::new();
-    host2
-        .set_egress_policy(
-            organelle_host::EgressPolicy::allowlist(&["127.0.0.1", "localhost"])
-                .expect("egress allowlist parses"),
-        );
+    host2.set_egress_policy(
+        organelle_host::EgressPolicy::allowlist(&["127.0.0.1", "localhost"])
+            .expect("egress allowlist parses"),
+    );
     host2
         .register(ref_model_call_live::organelle_with_caller(Arc::new(caller)))
         .unwrap();

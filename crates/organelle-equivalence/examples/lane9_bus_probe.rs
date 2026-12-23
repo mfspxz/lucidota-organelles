@@ -21,19 +21,20 @@ use std::sync::Arc;
 
 const SECRET: &str = "lane9-fixture-secret-7f3a";
 
-fn call(
-    host: &Host,
-    caps: &[&str],
-    codon: &str,
-    op: &str,
-    input: Value,
-) -> Value {
+fn call(host: &Host, caps: &[&str], codon: &str, op: &str, input: Value) -> Value {
     let grant = host.issue_grant(
         "lane9-probe",
         caps.iter().map(|s| s.to_string()).collect(),
         300,
     );
-    match host.call_with_grant(&grant, Some("lane9-probe"), Transport::Native, codon, op, input) {
+    match host.call_with_grant(
+        &grant,
+        Some("lane9-probe"),
+        Transport::Native,
+        codon,
+        op,
+        input,
+    ) {
         Ok(ok) => json!({
             "receipt_id": ok.receipt_id,
             "verdict": "ok",
@@ -67,10 +68,7 @@ fn main() {
     let cas = out.join("cas");
     std::fs::create_dir_all(&outbox).unwrap();
     std::fs::create_dir_all(&cas).unwrap();
-    let host_a = build_host(
-        outbox.to_str().unwrap(),
-        cas.to_str().unwrap(),
-    );
+    let host_a = build_host(outbox.to_str().unwrap(), cas.to_str().unwrap());
     host_a
         .enable_receipt_log(out.join("a-receipts.orl1").to_str().unwrap())
         .expect("host A receipt log");
@@ -172,10 +170,9 @@ fn main() {
     host_b
         .set_write_roots(vec![out.clone()])
         .expect("host B write roots");
-    host_b
-        .set_egress_policy(
-            organelle_host::EgressPolicy::allowlist(&["127.0.0.1", "localhost"]).unwrap(),
-        );
+    host_b.set_egress_policy(
+        organelle_host::EgressPolicy::allowlist(&["127.0.0.1", "localhost"]).unwrap(),
+    );
     host_b
         .enable_receipt_log(out.join("b-receipts.orl1").to_str().unwrap())
         .expect("host B receipt log");
@@ -189,14 +186,26 @@ fn main() {
         "b",
         "cb",
         "verify",
-        call(&host_b, bcaps, "cb", "verify", json!({"ref": ref_json, "presented": SECRET})),
+        call(
+            &host_b,
+            bcaps,
+            "cb",
+            "verify",
+            json!({"ref": ref_json, "presented": SECRET}),
+        ),
     );
     record(
         &mut results,
         "b",
         "cb",
         "verify",
-        call(&host_b, bcaps, "cb", "verify", json!({"ref": ref_json, "presented": "not-the-secret"})),
+        call(
+            &host_b,
+            bcaps,
+            "cb",
+            "verify",
+            json!({"ref": ref_json, "presented": "not-the-secret"}),
+        ),
     );
     let granted = call(
         &host_b,
@@ -205,7 +214,10 @@ fn main() {
         "grant",
         json!({"ref": ref_json, "scope_hosts": ["127.0.0.1"], "ttl_secs": 60, "max_uses": 1}),
     );
-    let handle = granted["output"]["handle"]["id"].as_str().unwrap_or("").to_string();
+    let handle = granted["output"]["handle"]["id"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
     record(&mut results, "b", "cb", "grant", granted);
     record(
         &mut results,
@@ -286,10 +298,9 @@ fn main() {
     host_c
         .set_write_roots(vec![out.clone()])
         .expect("host C write roots");
-    host_c
-        .set_egress_policy(
-            organelle_host::EgressPolicy::allowlist(&["127.0.0.1", "localhost"]).unwrap(),
-        );
+    host_c.set_egress_policy(
+        organelle_host::EgressPolicy::allowlist(&["127.0.0.1", "localhost"]).unwrap(),
+    );
     host_c
         .enable_receipt_log(out.join("c-receipts.orl1").to_str().unwrap())
         .expect("host C receipt log");
@@ -305,13 +316,17 @@ fn main() {
     );
     record(&mut results, "c", "ml", "chat", ml_live.clone());
     let _ = provider.kill();
+    let _ = provider.wait();
 
     // ---- Evidence -> statistics adapter records --------------------
     // The locked rule: transport success alone never proves a task.
     // ProvenOk requires gate verdicts as its basis.
     let http_status = ml_live["output"]["http_status"].as_i64().unwrap_or(0);
     let ev_admitted = ev_pos["output"]["admitted"].as_bool().unwrap_or(false);
-    let ev_blocked = ev_neg["output"]["admitted"].as_bool().map(|a| !a).unwrap_or(false);
+    let ev_blocked = ev_neg["output"]["admitted"]
+        .as_bool()
+        .map(|a| !a)
+        .unwrap_or(false);
     let eg_verdict = eg_pos["output"]["verdict"].as_i64().unwrap_or(0);
     let stats = vec![
         json!({

@@ -257,9 +257,9 @@ impl WorkLeases {
     /// lease id and the claimant — a principal identity, recorded
     /// in the lease record itself by the queue at claim time.
     pub fn holder(&self, work_id: &str) -> Result<Option<(String, String)>, QueueError> {
-        Ok(self.get(work_id)?.and_then(|i| {
-            i.lease.map(|l| (l.lease_id, l.claimant))
-        }))
+        Ok(self
+            .get(work_id)?
+            .and_then(|i| i.lease.map(|l| (l.lease_id, l.claimant))))
     }
 }
 
@@ -271,16 +271,16 @@ impl WorkLeases {
 // ---------------------------------------------------------------------
 
 fn write_durable(dir: &Path, tmp_name: &str, dst: &Path, bytes: &[u8]) -> Result<(), String> {
-    std::fs::create_dir_all(dir)
-        .map_err(|e| format!("creating dir {}: {e}", dir.display()))?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("creating dir {}: {e}", dir.display()))?;
     let tmp = dir.join(tmp_name);
     {
         use std::io::Write;
-        let mut f = std::fs::File::create(&tmp)
-            .map_err(|e| format!("writing {}: {e}", tmp.display()))?;
+        let mut f =
+            std::fs::File::create(&tmp).map_err(|e| format!("writing {}: {e}", tmp.display()))?;
         f.write_all(bytes)
             .map_err(|e| format!("writing {}: {e}", tmp.display()))?;
-        f.sync_all().map_err(|e| format!("fsync {}: {e}", tmp.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("fsync {}: {e}", tmp.display()))?;
     }
     std::fs::rename(&tmp, dst).map_err(|e| format!("publishing {}: {e}", dst.display()))?;
     if let Ok(d) = std::fs::File::open(dir) {
@@ -417,7 +417,10 @@ pub fn evaluate_cancel(
             lease_id: f("lease_id")?,
             principal: f("principal").unwrap_or_default(),
             reason: f("reason").unwrap_or_default(),
-            auth: v.get("auth").and_then(|x| x.as_str()).map(|x| x.to_string()),
+            auth: v
+                .get("auth")
+                .and_then(|x| x.as_str())
+                .map(|x| x.to_string()),
         })
     })();
     let token = match parsed {
@@ -622,10 +625,7 @@ pub fn supervision_archive_path(dir: &Path, work_id: &str, lease_id: &str) -> Pa
 
 /// Write a supervision record durably (same discipline as the
 /// cancel tokens).
-pub fn write_supervision_record(
-    dir: &Path,
-    rec: &SupervisionRecord,
-) -> Result<PathBuf, String> {
+pub fn write_supervision_record(dir: &Path, rec: &SupervisionRecord) -> Result<PathBuf, String> {
     let mut body = serde_json::json!({
         "work_id": rec.work_id,
         "lease_id": rec.lease_id,

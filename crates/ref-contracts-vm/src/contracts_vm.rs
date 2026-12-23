@@ -159,8 +159,8 @@ impl ContractState {
     pub fn hash(&self) -> Hash256 {
         use sha2::{Digest, Sha256};
         let mut h = Sha256::new();
-        h.update(&self.owner);
-        h.update(&self.prior_state_hash);
+        h.update(self.owner);
+        h.update(self.prior_state_hash);
         h.update(&self.data);
         let out = h.finalize();
         let mut hash = [0u8; 32];

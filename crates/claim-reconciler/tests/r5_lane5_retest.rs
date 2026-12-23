@@ -31,7 +31,7 @@
 //! in the P9 receipt, not hidden here.
 
 use claim_reconciler::organelle;
-use organelle_host::{Host, Organelle};
+use organelle_host::Host;
 use organelle_manifest::{sha256_hex, Transport};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -565,7 +565,7 @@ fn r5_held_symlink_escape_at_open_denied() {
     let evil = link.join("evil.jsonl").to_string_lossy().into_owned();
     assert!(!evil.contains(".."));
 
-    let err = h
+    let _err = h
         .call_with_grant(
             &og,
             Some("operator"),
@@ -646,7 +646,7 @@ fn r5_held_stranger_cannot_close_foreign_grant() {
         .unwrap()
         .to_string();
 
-    let err = h
+    let _err = h
         .call_with_grant(
             &ag,
             Some("mallory"),

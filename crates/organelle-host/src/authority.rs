@@ -114,6 +114,13 @@ fn random_bytes(n: usize) -> std::io::Result<Vec<u8>> {
     Ok(buf)
 }
 
+impl Default for GrantAuthority {
+    /// Fresh CSPRNG key, same fail-closed semantics as `new()`.
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl GrantAuthority {
     /// Create with an explicit 256-bit key (operator-provided, e.g. from a
     /// secrets manager or env). The operator owns key distribution and

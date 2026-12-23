@@ -55,8 +55,7 @@ use host_boundary::{
 use ref_guards::{
     packet::{self, AuthorityClass, ControlPacket, Effect, MintGrant, PacketError, PacketKey},
     progress::ProgressGuard,
-    records,
-    replay,
+    records, replay,
     resource::{Budgets, Op, ResourceGuard},
     taint::{RootMint, Tainted},
 };
@@ -160,10 +159,17 @@ pub fn admit_run_request(raw: &Value) -> Result<AdmittedWork, AdmissionError> {
     );
     record.insert(
         "claim_sha256".into(),
-        Value::String(replay::canonical_hash(&Value::String(work.claim_text.clone()))),
+        Value::String(replay::canonical_hash(&Value::String(
+            work.claim_text.clone(),
+        ))),
     );
-    records::validate_record(OP_RECORD_KIND, &record, OP_RECORD_REQUIRED, OP_RECORD_ALLOWED)
-        .map_err(AdmissionError::Record)?;
+    records::validate_record(
+        OP_RECORD_KIND,
+        &record,
+        OP_RECORD_REQUIRED,
+        OP_RECORD_ALLOWED,
+    )
+    .map_err(AdmissionError::Record)?;
     let record = records::seal(record, None);
     Ok(AdmittedWork { work, record })
 }
@@ -239,7 +245,10 @@ impl std::fmt::Display for AssemblyError {
                 write!(f, "promotion capability names revoked principal: {n}")
             }
             AssemblyError::PromotionCapabilityNotHeld(n) => {
-                write!(f, "principal {n} holds no promotion capability in its ceiling")
+                write!(
+                    f,
+                    "principal {n} holds no promotion capability in its ceiling"
+                )
             }
             AssemblyError::UnknownResourcePolicy(r) => {
                 write!(f, "no host policy registered under ref: {r}")
@@ -460,7 +469,14 @@ impl Host {
         let key: [u8; 32] = bytes
             .try_into()
             .map_err(|_| HostError::MalformedEnvKey(var.to_string()))?;
-        Self::with_key(key, key_id, operator, principals, resource_policy, promotion_capability)
+        Self::with_key(
+            key,
+            key_id,
+            operator,
+            principals,
+            resource_policy,
+            promotion_capability,
+        )
     }
 
     pub fn config(&self) -> &HostConfig {
@@ -738,7 +754,10 @@ mod tests {
         // A registered principal, revoked after registration, fails too.
         let mut h = host();
         let worker = h.config().registry().principal("worker").unwrap();
-        h.config_mut().registry_mut().revoke_principal(&worker).unwrap();
+        h.config_mut()
+            .registry_mut()
+            .revoke_principal(&worker)
+            .unwrap();
         assert_eq!(
             h.assemble(&admitted, &worker, &opts()).err().unwrap(),
             AssemblyError::PrincipalRevoked("worker".to_string())
@@ -833,12 +852,20 @@ mod tests {
         keys.sort_unstable();
         assert_eq!(
             keys,
-            vec!["brief_markdown", "claim_text", "constraint_log", "operation"]
+            vec![
+                "brief_markdown",
+                "claim_text",
+                "constraint_log",
+                "operation"
+            ]
         );
         // The admission record carries digests of the run-side text, never
         // the text itself and never an authority value.
         for (k, v) in &admitted.record {
-            assert!(OP_RECORD_ALLOWED.contains(&k.as_str()), "field {k} outside allowlist");
+            assert!(
+                OP_RECORD_ALLOWED.contains(&k.as_str()),
+                "field {k} outside allowlist"
+            );
             assert_ne!(v.as_str(), Some("write the report"));
         }
     }
@@ -875,7 +902,13 @@ mod tests {
         let ra = ha.assemble(&admitted, &wa, &opts()).unwrap();
         let rb = hb.assemble(&admitted, &wb, &opts()).unwrap();
         let pa = ra
-            .mint_packet("graph", "write", Effect::ReceiptWrite, AuthorityClass::Operator, None)
+            .mint_packet(
+                "graph",
+                "write",
+                Effect::ReceiptWrite,
+                AuthorityClass::Operator,
+                None,
+            )
             .unwrap();
         assert!(pa.verify(&ra.packet_key, ra.now).is_ok());
         assert!(pa.verify(&rb.packet_key, rb.now).is_err());
@@ -890,7 +923,13 @@ mod tests {
         let worker = h.config().registry().principal("worker").unwrap();
         let run = h.assemble(&admitted, &worker, &opts()).unwrap();
         let packet = run
-            .mint_packet("graph", "write", Effect::ReceiptWrite, AuthorityClass::Operator, None)
+            .mint_packet(
+                "graph",
+                "write",
+                Effect::ReceiptWrite,
+                AuthorityClass::Operator,
+                None,
+            )
             .unwrap();
         let expected = serde_json::json!({"written": "/data/out/report.json"});
         let AssembledRun {
@@ -916,12 +955,16 @@ mod tests {
             &expected,
             || expected.clone(),
         );
-        assert!(matches!(outcome, Outcome::Done(_)), "outcome: {:?}", match &outcome {
-            Outcome::Done(v) => format!("Done({v})"),
-            Outcome::Denied(e) => format!("Denied({e})"),
-            Outcome::Aborted(e) => format!("Aborted({e})"),
-            Outcome::Unverified(d) => format!("Unverified({d:?})"),
-        });
+        assert!(
+            matches!(outcome, Outcome::Done(_)),
+            "outcome: {:?}",
+            match &outcome {
+                Outcome::Done(v) => format!("Done({v})"),
+                Outcome::Denied(e) => format!("Denied({e})"),
+                Outcome::Aborted(e) => format!("Aborted({e})"),
+                Outcome::Unverified(d) => format!("Unverified({d:?})"),
+            }
+        );
     }
 
     // -- (3.6) policy-version pinning at the composition boundary ----------
@@ -936,18 +979,33 @@ mod tests {
         let run = h.assemble(&admitted, &worker, &opts()).unwrap();
         assert_eq!(run.clause_set, packet::genesis_clause_set_digest());
         let p = run
-            .mint_packet("graph", "write", Effect::ReceiptWrite, AuthorityClass::Operator, None)
+            .mint_packet(
+                "graph",
+                "write",
+                Effect::ReceiptWrite,
+                AuthorityClass::Operator,
+                None,
+            )
             .unwrap();
         assert_eq!(p.clause_set, packet::genesis_clause_set_digest());
 
         // Rotated host: the run and its packets bind the new set.
-        let next = packet::clause_set_digest(b"{\"base\":{\"constraints\":[]},\"log\":[[{\"op\":\"add\"}]]}\n", packet::EMPTY_PREDICATES_JSON);
+        let next = packet::clause_set_digest(
+            b"{\"base\":{\"constraints\":[]},\"log\":[[{\"op\":\"add\"}]]}\n",
+            packet::EMPTY_PREDICATES_JSON,
+        );
         let mut h2 = host();
         h2.set_clause_set_digest(&next).unwrap();
         let worker2 = h2.config().registry().principal("worker").unwrap();
         let run2 = h2.assemble(&admitted, &worker2, &opts()).unwrap();
         let p2 = run2
-            .mint_packet("graph", "write", Effect::ReceiptWrite, AuthorityClass::Operator, None)
+            .mint_packet(
+                "graph",
+                "write",
+                Effect::ReceiptWrite,
+                AuthorityClass::Operator,
+                None,
+            )
             .unwrap();
         assert_eq!(p2.clause_set, next);
         assert_eq!(
@@ -976,15 +1034,14 @@ mod tests {
         let worker = h.config().registry().principal("worker").unwrap();
         let run = h.assemble(&admitted, &worker, &opts()).unwrap();
         let mut engine: graphapp::Engine<Counter, graphapp::SequentialBackend, 16> =
-            graphapp::Engine::new(
-                Counter { n: 2 },
-                graphapp::SequentialBackend,
-                2,
-                |_| graphapp::classes::CounterState::default(),
-            );
+            graphapp::Engine::new(Counter { n: 2 }, graphapp::SequentialBackend, 2, |_| {
+                graphapp::classes::CounterState::default()
+            });
         assert!(engine.inject(0, Ping(1)));
         engine.run(1);
-        let anchor = run.pin_genesis_anchor(&engine).expect("journal non-empty after a tick");
+        let anchor = run
+            .pin_genesis_anchor(&engine)
+            .expect("journal non-empty after a tick");
         graphapp::journal::verify_against_anchor(engine.journal(), &anchor)
             .expect("journal verifies against its own pinned anchor");
     }

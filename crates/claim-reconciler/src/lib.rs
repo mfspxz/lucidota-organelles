@@ -1156,7 +1156,7 @@ impl ClaimReconciler {
             }));
             match kind {
                 KIND_CLAIM_SUPERSEDED => {
-                    if terminal_seq.map_or(true, |t| e.seq > t) {
+                    if terminal_seq.is_none_or(|t| e.seq > t) {
                         status = STATUS_SUPERSEDED_BY_BYPASS.to_string();
                         terminal_seq = Some(e.seq);
                         superseded_by = json!({
@@ -1169,7 +1169,7 @@ impl ClaimReconciler {
                     }
                 }
                 KIND_CLASS_CLOSURE_GRANTED => {
-                    if terminal_seq.map_or(true, |t| e.seq > t) {
+                    if terminal_seq.is_none_or(|t| e.seq > t) {
                         status = STATUS_CLASS_CLOSED.to_string();
                         terminal_seq = Some(e.seq);
                         class_closure = json!({
@@ -1247,10 +1247,10 @@ impl ClaimReconciler {
         let mut terminal: Option<(&str, u64)> = None;
         for e in events_for_claim(entries, claim_id) {
             let kind = e.entry["kind"].as_str().unwrap_or("");
-            if kind == KIND_CLAIM_SUPERSEDED || kind == KIND_CLASS_CLOSURE_GRANTED {
-                if terminal.map_or(true, |(_, t)| e.seq > t) {
-                    terminal = Some((kind, e.seq));
-                }
+            if (kind == KIND_CLAIM_SUPERSEDED || kind == KIND_CLASS_CLOSURE_GRANTED)
+                && terminal.is_none_or(|(_, t)| e.seq > t)
+            {
+                terminal = Some((kind, e.seq));
             }
         }
         if let Some((kind, _)) = terminal {

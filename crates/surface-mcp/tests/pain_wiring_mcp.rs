@@ -25,6 +25,7 @@ use organelle_manifest::{
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 
+#[allow(clippy::doc_lazy_continuation)] // doc list continuation formatting
 /// Fixture organelle with two ops:
 /// - `relay`: its contract genuinely declares a `caller` DATA
 ///   property (an argument the envelope strip would eat).
@@ -100,7 +101,13 @@ impl Organelle for Relay {
     }
 }
 
-fn setup() -> (Arc<Host>, Vec<surface_mcp::McpTool>, Arc<Mutex<Vec<Value>>>, String) {
+#[allow(clippy::type_complexity)] // local type shape; alias would obscure the contract at this site
+fn setup() -> (
+    Arc<Host>,
+    Vec<surface_mcp::McpTool>,
+    Arc<Mutex<Vec<Value>>>,
+    String,
+) {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let h = Host::new();
     h.register(Arc::new(Relay { seen: seen.clone() })).unwrap();
