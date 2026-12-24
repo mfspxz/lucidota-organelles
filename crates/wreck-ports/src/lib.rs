@@ -371,7 +371,7 @@ impl Organelle for PortsOrganelle {
                         .cloned()
                         .ok_or_else(|| format!("no commit on fork {fork:?}"))?;
                     let view = w.git.diff_view(&change_id, &scope, &path, &w.base, &head)?;
-                    Ok(to_json(&view).map_err(|e| e.to_string())?)
+                    to_json(&view).map_err(|e| e.to_string())
                 })
             }
             "workspace_merge" => {
