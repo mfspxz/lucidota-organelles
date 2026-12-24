@@ -82,8 +82,7 @@ impl DispatchEnvelope {
     /// declaration order, maps are not used), so the digest is stable across
     /// processes and machines. Used for idempotency and receipt linkage.
     pub fn envelope_digest(&self) -> String {
-        let bytes =
-            serde_json::to_vec(self).expect("DispatchEnvelope serialization cannot fail");
+        let bytes = serde_json::to_vec(self).expect("DispatchEnvelope serialization cannot fail");
         let mut hasher = Sha256::new();
         hasher.update(bytes);
         format!("sha256:{:x}", hasher.finalize())
@@ -96,15 +95,22 @@ mod tests {
     use fabric_types::{Scope, TaskClass, TaskId};
 
     fn contract() -> TaskContract {
-        TaskContract::builder(TaskId::new("T061").unwrap(), TaskClass::Implement, "build it")
-            .spec_revision("master-spec v2026-10-09")
-            .inputs(vec!["in".to_string()])
-            .outputs(vec!["out".to_string()])
-            .scope(Scope::new(vec!["crates/fabric-dispatch".to_string()]).unwrap())
-            .acceptance(vec![fabric_types::AcceptancePredicate::new("p1", "works", true).unwrap()])
-            .verifiers(vec!["cargo-test".to_string()])
-            .build()
-            .unwrap()
+        TaskContract::builder(
+            TaskId::new("T061").unwrap(),
+            TaskClass::Implement,
+            "build it",
+        )
+        .spec_revision("master-spec v2026-10-09")
+        .inputs(vec!["in".to_string()])
+        .outputs(vec!["out".to_string()])
+        .scope(Scope::new(vec!["crates/fabric-dispatch".to_string()]).unwrap())
+        .acceptance(vec![fabric_types::AcceptancePredicate::new(
+            "p1", "works", true,
+        )
+        .unwrap()])
+        .verifiers(vec!["cargo-test".to_string()])
+        .build()
+        .unwrap()
     }
 
     fn envelope() -> DispatchEnvelope {

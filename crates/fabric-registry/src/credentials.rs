@@ -97,8 +97,11 @@ fn redact_prefixed(text: &str, prefix: &str) -> String {
     let mut res = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(i) = rest.find(prefix) {
-        let boundary_ok =
-            i == 0 || !rest[..i].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric());
+        let boundary_ok = i == 0
+            || !rest[..i]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
         if !boundary_ok {
             let end = i + prefix.len();
             res.push_str(&rest[..end]);
@@ -119,9 +122,7 @@ fn redact_prefixed(text: &str, prefix: &str) -> String {
     res
 }
 
-const SENSITIVE_KEYS: [&str; 6] = [
-    "api_key", "apikey", "token", "secret", "password", "bearer",
-];
+const SENSITIVE_KEYS: [&str; 6] = ["api_key", "apikey", "token", "secret", "password", "bearer"];
 
 /// Replace `key [: =] value` with `key [REDACTED]` for key-like names.
 /// Handles optional whitespace and single/double-quoted values.
@@ -189,7 +190,9 @@ mod tests {
     fn handle_debug_and_display_are_redacted() {
         let mut r = CredentialResolver::new();
         r.register_reference("custom.deepseek").unwrap();
-        let h = r.resolve(&SecretRef::new("custom.deepseek").unwrap()).unwrap();
+        let h = r
+            .resolve(&SecretRef::new("custom.deepseek").unwrap())
+            .unwrap();
         assert_eq!(format!("{h:?}"), "CredentialHandle(redacted)");
         assert_eq!(h.to_string(), "CredentialHandle(redacted)");
         assert!(!format!("{h:?}").contains("deepseek"));
@@ -218,10 +221,7 @@ mod tests {
             redact_text("auth=hsurr:abc123XYZ rest"),
             "auth=hsurr:[REDACTED] rest"
         );
-        assert_eq!(
-            redact_text("key sk-abcdef1234567890"),
-            "key sk-[REDACTED]"
-        );
+        assert_eq!(redact_text("key sk-abcdef1234567890"), "key sk-[REDACTED]");
     }
 
     #[test]
@@ -232,10 +232,7 @@ mod tests {
             redact_text("password = \"s3cr3t!\""),
             "password = [REDACTED]"
         );
-        assert_eq!(
-            redact_text("bearer_token=xyz"),
-            "bearer_token=[REDACTED]"
-        );
+        assert_eq!(redact_text("bearer_token=xyz"), "bearer_token=[REDACTED]");
     }
 
     #[test]

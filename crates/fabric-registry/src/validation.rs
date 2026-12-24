@@ -84,7 +84,9 @@ mod tests {
     #[test]
     fn accepts_a_well_formed_declaration() {
         let registry = EndpointRegistry::new();
-        assert!(validate_endpoint(&endpoint("ep-1"), &CapabilityCatalog::standard(), &registry).is_ok());
+        assert!(
+            validate_endpoint(&endpoint("ep-1"), &CapabilityCatalog::standard(), &registry).is_ok()
+        );
     }
 
     #[test]
@@ -100,9 +102,12 @@ mod tests {
     fn rejects_missing_capabilities() {
         let mut ep = endpoint("ep-2");
         ep.capabilities.clear();
-        let err =
-            validate_endpoint(&ep, &CapabilityCatalog::standard(), &EndpointRegistry::new())
-                .unwrap_err();
+        let err = validate_endpoint(
+            &ep,
+            &CapabilityCatalog::standard(),
+            &EndpointRegistry::new(),
+        )
+        .unwrap_err();
         assert!(matches!(err, FabricError::InvalidInput { .. }));
     }
 
@@ -110,9 +115,12 @@ mod tests {
     fn rejects_unknown_capability() {
         let mut ep = endpoint("ep-3");
         ep.capabilities.push("teleportation".to_string());
-        let err =
-            validate_endpoint(&ep, &CapabilityCatalog::standard(), &EndpointRegistry::new())
-                .unwrap_err();
+        let err = validate_endpoint(
+            &ep,
+            &CapabilityCatalog::standard(),
+            &EndpointRegistry::new(),
+        )
+        .unwrap_err();
         assert!(matches!(err, FabricError::InvalidInput { .. }));
         assert!(err.to_string().contains("teleportation"));
     }
@@ -126,8 +134,12 @@ mod tests {
                 output_tokens: output,
             };
             assert!(
-                validate_endpoint(&ep, &CapabilityCatalog::standard(), &EndpointRegistry::new())
-                    .is_err(),
+                validate_endpoint(
+                    &ep,
+                    &CapabilityCatalog::standard(),
+                    &EndpointRegistry::new()
+                )
+                .is_err(),
                 "input={input} output={output}"
             );
         }

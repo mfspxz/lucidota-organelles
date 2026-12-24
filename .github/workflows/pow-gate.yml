@@ -4,6 +4,8 @@ name: pow-gate
 # `clippy -- -D warnings` currently fails on pre-existing warnings in
 # non-spine crates (57 unique warning locations measured 2026-12-23).
 on: [push, pull_request]
+env:
+  CARGO_NET_OFFLINE: "false"
 jobs:
   proof:
     runs-on: ubuntu-latest
@@ -12,4 +14,5 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      - run: cargo fetch --locked
       - run: ./proof-cute-city.sh

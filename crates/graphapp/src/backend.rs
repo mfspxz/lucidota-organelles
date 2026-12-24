@@ -194,9 +194,9 @@ impl Backend for ParallelBackend {
                 .zip(work.drop_returns.chunks_mut(chunk));
             for (idx, (((((st, mb), hd), ob), hl), dr)) in zipped.enumerate() {
                 let start = (idx * chunk) as u32;
-                handles.push(s.spawn(move || {
-                    process_range(class, tick, start, st, mb, hd, ob, hl, dr)
-                }));
+                handles.push(
+                    s.spawn(move || process_range(class, tick, start, st, mb, hd, ob, hl, dr)),
+                );
             }
             handles.into_iter().map(|h| h.join().unwrap()).sum()
         })

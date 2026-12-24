@@ -96,7 +96,10 @@ fn no_digests() -> BTreeSet<[u8; 32]> {
 /// The enforcing composition: PERMISSION-01 on, everything else at
 /// the merge slice's working defaults.
 fn enforcing_policy() -> GovernorPolicy {
-    GovernorPolicy { enforce_permissions: true, ..Default::default() }
+    GovernorPolicy {
+        enforce_permissions: true,
+        ..Default::default()
+    }
 }
 
 fn grant(
@@ -106,7 +109,9 @@ fn grant(
     context: PropositionContext,
     issued_at: u64,
 ) -> Grant {
-    Grant::new(subject, class, scope, context, ISSUER, issued_at, None, None)
+    Grant::new(
+        subject, class, scope, context, ISSUER, issued_at, None, None,
+    )
 }
 
 fn correct(
@@ -161,7 +166,13 @@ fn ea_t1_ungranted_class_refused() {
     let mut gov = Governor::new(enforcing_policy());
     let ctx = PropositionContext::default();
 
-    let qe = grant(9, PermissionClass::QueryExpansion, GrantScope::ContextWide, ctx, 1);
+    let qe = grant(
+        9,
+        PermissionClass::QueryExpansion,
+        GrantScope::ContextWide,
+        ctx,
+        1,
+    );
     let expired = Grant::new(
         5,
         PermissionClass::LogicalInference,
@@ -172,7 +183,13 @@ fn ea_t1_ungranted_class_refused() {
         Some(2), // in force for ticks 1..2 only
         None,
     );
-    let good = grant(7, PermissionClass::LogicalInference, GrantScope::ContextWide, ctx, 1);
+    let good = grant(
+        7,
+        PermissionClass::LogicalInference,
+        GrantScope::ContextWide,
+        ctx,
+        1,
+    );
     gov.issue_grant(1, qe.clone());
     gov.issue_grant(1, expired.clone());
     gov.issue_grant(1, good.clone());
@@ -192,7 +209,11 @@ fn ea_t1_ungranted_class_refused() {
     gov.submit(2, p_qe.clone());
     gov.submit(3, p_exp.clone());
     let decisions = gov.select(3, &snap, &no_digests());
-    assert_eq!(decisions.len(), 3, "all three are decided by the gate, before any other pass");
+    assert_eq!(
+        decisions.len(),
+        3,
+        "all three are decided by the gate, before any other pass"
+    );
 
     for (p, checked) in [
         (&p_none, None),
@@ -236,8 +257,20 @@ fn ea_t2_grant_chain_replayable() {
     let snap = GraphSnapshot::from_sc_graph(&small_graph());
     let mut gov = Governor::new(enforcing_policy());
     let ctx = PropositionContext::default();
-    let li = grant(7, PermissionClass::LogicalInference, GrantScope::ContextWide, ctx, 1);
-    let cp = grant(8, PermissionClass::CanonicalPromotion, GrantScope::ContextWide, ctx, 1);
+    let li = grant(
+        7,
+        PermissionClass::LogicalInference,
+        GrantScope::ContextWide,
+        ctx,
+        1,
+    );
+    let cp = grant(
+        8,
+        PermissionClass::CanonicalPromotion,
+        GrantScope::ContextWide,
+        ctx,
+        1,
+    );
     gov.issue_grant(1, li.clone());
     gov.issue_grant(1, cp.clone());
 
@@ -363,10 +396,26 @@ fn ea_t3_meet_inheritance() {
     // node 3 is a conclusion fed only by node 1.
     let snap = GraphSnapshot {
         nodes: vec![
-            NodeSnapshot { value: 10, version: 0, deps: vec![] },
-            NodeSnapshot { value: 20, version: 0, deps: vec![] },
-            NodeSnapshot { value: 0, version: 0, deps: vec![0, 1] },
-            NodeSnapshot { value: 0, version: 0, deps: vec![1] },
+            NodeSnapshot {
+                value: 10,
+                version: 0,
+                deps: vec![],
+            },
+            NodeSnapshot {
+                value: 20,
+                version: 0,
+                deps: vec![],
+            },
+            NodeSnapshot {
+                value: 0,
+                version: 0,
+                deps: vec![0, 1],
+            },
+            NodeSnapshot {
+                value: 0,
+                version: 0,
+                deps: vec![1],
+            },
         ],
     };
     let mut gov = Governor::new(enforcing_policy());
@@ -380,12 +429,30 @@ fn ea_t3_meet_inheritance() {
         (1, PermissionClass::LogicalInference),
         (1, PermissionClass::CanonicalPromotion),
     ] {
-        gov.issue_grant(1, Grant::new(42, class, GrantScope::Target(node), ctx, ISSUER, 1, None, None));
+        gov.issue_grant(
+            1,
+            Grant::new(
+                42,
+                class,
+                GrantScope::Target(node),
+                ctx,
+                ISSUER,
+                1,
+                None,
+                None,
+            ),
+        );
     }
     // The promoter's own authority is impeccable: a context-wide
     // CanonicalPromotion grant. Meet-inheritance must refuse anyway
     // — the restriction lives in the material, not the proposer.
-    let promoter = grant(7, PermissionClass::CanonicalPromotion, GrantScope::ContextWide, ctx, 1);
+    let promoter = grant(
+        7,
+        PermissionClass::CanonicalPromotion,
+        GrantScope::ContextWide,
+        ctx,
+        1,
+    );
     gov.issue_grant(1, promoter.clone());
 
     let promote = |target: u32| {
@@ -422,7 +489,10 @@ fn ea_t3_meet_inheritance() {
     // passes it and it is evaluated on its merits — in this slice
     // its merits end at the Part-3 kind gate, a different rule from
     // a different layer. The permission layer is what was on trial.
-    let d = gov.journal().decision_for(&over_e2_only.proposal_id).unwrap();
+    let d = gov
+        .journal()
+        .decision_for(&over_e2_only.proposal_id)
+        .unwrap();
     match &d.verdict {
         Verdict::Reject { rule, .. } => assert_eq!(
             rule, "kind-not-admitted",
@@ -442,7 +512,13 @@ fn ea_t4_revocation_epoch() {
     let snap = GraphSnapshot::from_sc_graph(&small_graph());
     let mut gov = Governor::new(enforcing_policy());
     // Issued at tick N=10.
-    let g = grant(7, PermissionClass::LogicalInference, GrantScope::ContextWide, PropositionContext::default(), 10);
+    let g = grant(
+        7,
+        PermissionClass::LogicalInference,
+        GrantScope::ContextWide,
+        PropositionContext::default(),
+        10,
+    );
     gov.issue_grant(10, g.clone());
     assert!(gov.grant_live(&g.grant_id));
 
@@ -450,7 +526,11 @@ fn ea_t4_revocation_epoch() {
     let a = correct(7, 0, 111, 0, ext_refs(1, 0xA1)).with_grant_ref(Some(g.grant_id));
     gov.submit(11, a.clone());
     let ds = gov.select(11, &snap, &no_digests());
-    assert_eq!(ds[0].verdict, Verdict::Accept, "the grant covers the exercise at N+1");
+    assert_eq!(
+        ds[0].verdict,
+        Verdict::Accept,
+        "the grant covers the exercise at N+1"
+    );
 
     // Revoked at N+2.
     gov.revoke_grant(12, &g.grant_id);
@@ -462,7 +542,10 @@ fn ea_t4_revocation_epoch() {
     let ds = gov.select(13, &snap, &no_digests());
     assert_eq!(ds.len(), 1);
     let reason = assert_permission_refused(&gov, &b);
-    assert!(reason.contains("revoked"), "the refusal names the revocation: {reason}");
+    assert!(
+        reason.contains("revoked"),
+        "the refusal names the revocation: {reason}"
+    );
 
     // The N+1 decision stands: revocation is prospective, history
     // is not rewritten (the as-of rule).
@@ -485,8 +568,20 @@ fn ea_t5_no_silent_widening() {
     policy.effect_wired_targets = vec![3];
     let mut gov = Governor::new(policy);
     let ctx = PropositionContext::default();
-    let li = grant(7, PermissionClass::LogicalInference, GrantScope::ContextWide, ctx, 1);
-    let ec = grant(7, PermissionClass::Execution, GrantScope::ContextWide, ctx, 1);
+    let li = grant(
+        7,
+        PermissionClass::LogicalInference,
+        GrantScope::ContextWide,
+        ctx,
+        1,
+    );
+    let ec = grant(
+        7,
+        PermissionClass::Execution,
+        GrantScope::ContextWide,
+        ctx,
+        1,
+    );
     gov.issue_grant(1, li.clone());
     gov.issue_grant(1, ec.clone());
 
@@ -523,7 +618,10 @@ fn ea_t5_no_silent_widening() {
         .iter()
         .filter(|e| matches!(e, MergeEvent::MergeApplied { .. }))
         .count();
-    assert_eq!(sink_fires, 0, "no application, so the effect sink count stays at zero");
+    assert_eq!(
+        sink_fires, 0,
+        "no application, so the effect sink count stays at zero"
+    );
     assert!(!gov.is_applied(&widening.proposal_id));
 
     // The honest path: declare Execution, hold an Execution grant —
@@ -551,7 +649,18 @@ fn ea_t6_fixture() -> (Vec<MergeProposal>, Vec<(u32, Grant)>) {
     let ctx = PropositionContext::default();
     let grants: Vec<(u32, Grant)> = [7u32, 9, 8]
         .iter()
-        .map(|&s| (s, grant(s, PermissionClass::LogicalInference, GrantScope::ContextWide, ctx, 1)))
+        .map(|&s| {
+            (
+                s,
+                grant(
+                    s,
+                    PermissionClass::LogicalInference,
+                    GrantScope::ContextWide,
+                    ctx,
+                    1,
+                ),
+            )
+        })
         .collect();
     let g = |s: u32| grants.iter().find(|(x, _)| *x == s).unwrap().1.grant_id;
 
@@ -574,7 +683,9 @@ fn ea_t6_fixture() -> (Vec<MergeProposal>, Vec<(u32, Grant)>) {
         MergeKind::EditDependencies,
         4,
         ctx,
-        ProposalPayload::EditDeps { new_deps: vec![2, 3] },
+        ProposalPayload::EditDeps {
+            new_deps: vec![2, 3],
+        },
         0,
         None,
         ext_refs(1, 0x44),
@@ -597,7 +708,10 @@ fn ea_t6_fixture() -> (Vec<MergeProposal>, Vec<(u32, Grant)>) {
         8,
         MergeKind::CorrectEvidence,
         1,
-        PropositionContext { time_window: 9, ..Default::default() },
+        PropositionContext {
+            time_window: 9,
+            ..Default::default()
+        },
         ProposalPayload::SetValue { new_value: 400 },
         0,
         None,
@@ -629,12 +743,15 @@ fn permutations<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
 /// interleaved: a proposer's grant is issued just before their
 /// first proposal arrives. Returns the decision chain as
 /// (proposal_id, verdict, preference_fired, grant_checked, digest).
-type EaDecision = ([u8; 32], Verdict, Option<PreferenceKey>, Option<[u8; 32]>, [u8; 32]);
+type EaDecision = (
+    [u8; 32],
+    Verdict,
+    Option<PreferenceKey>,
+    Option<[u8; 32]>,
+    [u8; 32],
+);
 
-fn ea_t6_run(
-    order: &[MergeProposal],
-    grants: &[(u32, Grant)],
-) -> Vec<EaDecision> {
+fn ea_t6_run(order: &[MergeProposal], grants: &[(u32, Grant)]) -> Vec<EaDecision> {
     let snap = GraphSnapshot::from_sc_graph(&small_graph());
     let mut policy = enforcing_policy();
     policy.authority = vec![(7, 10), (9, 1), (8, 5)];
@@ -681,11 +798,15 @@ fn ea_t6_determinism_under_grants() {
         *id == p6.proposal_id
             && matches!(v, Verdict::Reject { rule, .. } if rule == "PERMISSION-01")
     }));
-    assert!(reference.iter().any(|(_, v, _, _, _)| *v == Verdict::Accept));
     assert!(reference
         .iter()
-        .all(|(id, _, _, checked, _)| *checked
-            == props.iter().find(|p| p.proposal_id == *id).unwrap().grant_ref));
+        .any(|(_, v, _, _, _)| *v == Verdict::Accept));
+    assert!(reference.iter().all(|(id, _, _, checked, _)| *checked
+        == props
+            .iter()
+            .find(|p| p.proposal_id == *id)
+            .unwrap()
+            .grant_ref));
     for perm in &perms[1..] {
         assert_eq!(
             ea_t6_run(perm, &grants),
@@ -705,7 +826,10 @@ fn ea_t6_determinism_under_grants() {
         ea_t6_engine_run(ParallelBackend::new(4), true),
     ];
     for run in &engine_runs[1..] {
-        assert_eq!(run, &engine_runs[0], "engine journal digests identical across backends and arrival orders");
+        assert_eq!(
+            run, &engine_runs[0],
+            "engine journal digests identical across backends and arrival orders"
+        );
     }
 }
 
@@ -714,19 +838,29 @@ fn ea_t6_determinism_under_grants() {
 fn ea_t6_engine_run<B: graphapp::Backend>(backend: B, swapped: bool) -> Vec<[u8; 32]> {
     let g = small_graph();
     let closure = g.clone();
-    let mut eng = Engine::<SelfCorrect, B, 16>::new(
-        SelfCorrect::new(g.clone()),
-        backend,
-        5,
-        move |id| SelfCorrect::initial_state(&closure, id),
-    );
+    let mut eng =
+        Engine::<SelfCorrect, B, 16>::new(SelfCorrect::new(g.clone()), backend, 5, move |id| {
+            SelfCorrect::initial_state(&closure, id)
+        });
     run_until_quiet(&mut eng, 100);
     let mut policy = enforcing_policy();
     policy.authority = vec![(7, 10), (9, 1)];
     let mut gov = Governor::new(policy);
     let ctx = PropositionContext::default();
-    let g7 = grant(7, PermissionClass::LogicalInference, GrantScope::ContextWide, ctx, 1);
-    let g9 = grant(9, PermissionClass::LogicalInference, GrantScope::ContextWide, ctx, 1);
+    let g7 = grant(
+        7,
+        PermissionClass::LogicalInference,
+        GrantScope::ContextWide,
+        ctx,
+        1,
+    );
+    let g9 = grant(
+        9,
+        PermissionClass::LogicalInference,
+        GrantScope::ContextWide,
+        ctx,
+        1,
+    );
     gov.issue_grant(eng.tick_count(), g7.clone());
     gov.issue_grant(eng.tick_count(), g9.clone());
     let a = correct(7, 0, 111, 0, ext_refs(1, 0xA1)).with_grant_ref(Some(g7.grant_id));
@@ -751,7 +885,11 @@ fn ea_t6_engine_run<B: graphapp::Backend>(backend: B, swapped: bool) -> Vec<[u8;
         }
     }
     run_until_quiet(&mut eng, 100);
-    assert_eq!(eng.states()[0].value, 111, "authority winner lands on every backend/order");
+    assert_eq!(
+        eng.states()[0].value,
+        111,
+        "authority winner lands on every backend/order"
+    );
     eng.journal().iter().map(|r| r.digest).collect()
 }
 
@@ -763,10 +901,22 @@ fn ea_t6_engine_run<B: graphapp::Backend>(backend: B, swapped: bool) -> Vec<[u8;
 fn ea_t7_context_equivalence() {
     let snap = GraphSnapshot::from_sc_graph(&small_graph());
     let mut gov = Governor::new(enforcing_policy());
-    let w1 = PropositionContext { time_window: 1, ..Default::default() };
-    let w2 = PropositionContext { time_window: 2, ..Default::default() };
+    let w1 = PropositionContext {
+        time_window: 1,
+        ..Default::default()
+    };
+    let w2 = PropositionContext {
+        time_window: 2,
+        ..Default::default()
+    };
     // A grant issued for (W1, S, A) — Addendum-1 context identity.
-    let g = grant(7, PermissionClass::LogicalInference, GrantScope::ContextWide, w1, 1);
+    let g = grant(
+        7,
+        PermissionClass::LogicalInference,
+        GrantScope::ContextWide,
+        w1,
+        1,
+    );
     gov.issue_grant(1, g.clone());
 
     // Presented for a target in (W2, S, A): a different context is

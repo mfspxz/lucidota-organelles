@@ -306,15 +306,19 @@ mod tests {
     use super::*;
 
     fn full_builder() -> Builder {
-        TaskContract::builder(TaskId::new("T001").unwrap(), TaskClass::Implement, "do the thing")
-            .spec_revision("master-spec v2026-10-09")
-            .inputs(vec!["master-spec".to_string()])
-            .outputs(vec!["T001.implementation".to_string()])
-            .scope(Scope::new(vec!["crates/fabric-types".to_string()]).unwrap())
-            .acceptance(vec![
-                AcceptancePredicate::new("p1", "it works", true).unwrap()
-            ])
-            .verifiers(vec!["cargo-test".to_string()])
+        TaskContract::builder(
+            TaskId::new("T001").unwrap(),
+            TaskClass::Implement,
+            "do the thing",
+        )
+        .spec_revision("master-spec v2026-10-09")
+        .inputs(vec!["master-spec".to_string()])
+        .outputs(vec!["T001.implementation".to_string()])
+        .scope(Scope::new(vec!["crates/fabric-types".to_string()]).unwrap())
+        .acceptance(vec![
+            AcceptancePredicate::new("p1", "it works", true).unwrap()
+        ])
+        .verifiers(vec!["cargo-test".to_string()])
     }
 
     #[test]
@@ -357,7 +361,10 @@ mod tests {
         // T004 does not require it; T017's validator rejects its absence.
         let c = full_builder().build().unwrap();
         assert_eq!(c.failure_path, None);
-        let c2 = full_builder().failure_path("quarantine and notify").build().unwrap();
+        let c2 = full_builder()
+            .failure_path("quarantine and notify")
+            .build()
+            .unwrap();
         assert_eq!(c2.failure_path.as_deref(), Some("quarantine and notify"));
     }
 

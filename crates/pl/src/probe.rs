@@ -73,14 +73,15 @@ fn proxy_for(url: &str) -> Option<ureq::Proxy> {
         .ok()
         .filter(|v| !v.is_empty())?;
     if let Ok(no) = std::env::var("no_proxy").or_else(|_| std::env::var("NO_PROXY"))
-        && let Some(host) = host_of(url) {
-            for pat in no.split(',') {
-                let pat = pat.trim().trim_start_matches('.');
-                if !pat.is_empty() && (host == pat || host.ends_with(&format!(".{}", pat))) {
-                    return None;
-                }
+        && let Some(host) = host_of(url)
+    {
+        for pat in no.split(',') {
+            let pat = pat.trim().trim_start_matches('.');
+            if !pat.is_empty() && (host == pat || host.ends_with(&format!(".{}", pat))) {
+                return None;
             }
         }
+    }
     ureq::Proxy::new(&val).ok()
 }
 
@@ -470,15 +471,16 @@ pub fn execute(d: &ProbeDef) -> ProbeOutcome {
                 Ok(md) => {
                     let size = md.len();
                     if let Some(min) = min_size
-                        && size < *min {
-                            return ProbeOutcome {
-                                result: "fail",
-                                exit_code: 1,
-                                stdout_digest: sha(&size.to_string()),
-                                stderr_digest: sha(&format!("size {} < min {}", size, min)),
-                                duration_ms: dur(),
-                            };
-                        }
+                        && size < *min
+                    {
+                        return ProbeOutcome {
+                            result: "fail",
+                            exit_code: 1,
+                            stdout_digest: sha(&size.to_string()),
+                            stderr_digest: sha(&format!("size {} < min {}", size, min)),
+                            duration_ms: dur(),
+                        };
+                    }
                     if let Some(want) = expect_hash {
                         match std::fs::read(path) {
                             Err(e) => ProbeOutcome {
@@ -539,9 +541,10 @@ pub fn execute(d: &ProbeDef) -> ProbeOutcome {
             let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
             let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
             if let Some(payload) = send
-                && let Err(e) = stream.write_all(payload.as_bytes()) {
-                    return err(format!("write: {}", e));
-                }
+                && let Err(e) = stream.write_all(payload.as_bytes())
+            {
+                return err(format!("write: {}", e));
+            }
             // Shut down the write half so the peer knows the request is
             // complete (peers that read-to-EOF need this).
             let _ = stream.shutdown(std::net::Shutdown::Write);

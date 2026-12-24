@@ -66,9 +66,7 @@ impl MetricsRegistry {
     }
 
     fn key_stats(&mut self, class: TaskClass, endpoint: &EndpointId) -> &mut KeyStats {
-        self.stats
-            .entry((class, endpoint.clone()))
-            .or_default()
+        self.stats.entry((class, endpoint.clone())).or_default()
     }
 
     /// Record a dispatch: one attempt left the queue after `wait_ms`.

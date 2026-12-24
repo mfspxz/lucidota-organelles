@@ -382,16 +382,20 @@ mod tests {
             ),
             Err(ContractError::SyntheticCannotBeAuthorized)
         );
-        assert!(validate_binding(
-            binding(EvidenceClass::ExhibitAnchor, EpistemicState::Authorized),
-            false
-        )
-        .is_ok());
-        assert!(validate_binding(
-            binding(EvidenceClass::FieldProbe, EpistemicState::Claimed),
-            true
-        )
-        .is_ok());
+        assert!(
+            validate_binding(
+                binding(EvidenceClass::ExhibitAnchor, EpistemicState::Authorized),
+                false
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_binding(
+                binding(EvidenceClass::FieldProbe, EpistemicState::Claimed),
+                true
+            )
+            .is_ok()
+        );
     }
     #[test]
     fn fieldprobe_never_promotes() {
@@ -537,11 +541,13 @@ mod lane1_regressions {
     }
     #[test]
     fn fieldprobe_authorized_and_merge_rollback_rejected() {
-        assert!(validate_binding(
-            b(EvidenceClass::FieldProbe, EpistemicState::Authorized, 1),
-            false
-        )
-        .is_err());
+        assert!(
+            validate_binding(
+                b(EvidenceClass::FieldProbe, EpistemicState::Authorized, 1),
+                false
+            )
+            .is_err()
+        );
         let ex = b(EvidenceClass::ExhibitAnchor, EpistemicState::Established, 5);
         let mut inc = b(EvidenceClass::ExhibitAnchor, EpistemicState::Established, 1);
         inc.prev_hash = ex.payload_hash;

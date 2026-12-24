@@ -17,7 +17,10 @@ pub enum FabricError {
 
     /// An illegal task state transition was attempted.
     #[error("illegal state transition {from} -> {to}")]
-    IllegalTransition { from: &'static str, to: &'static str },
+    IllegalTransition {
+        from: &'static str,
+        to: &'static str,
+    },
 
     /// Policy denied the action.
     #[error("policy denied: {0}")]

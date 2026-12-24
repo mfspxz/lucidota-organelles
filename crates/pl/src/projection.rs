@@ -6,7 +6,7 @@
 //!
 //! `derive_ops` is pure: it reads the doc, never mutates it.
 
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::path::Path;
 
 pub const SCHEMA: u64 = 1;
@@ -1344,10 +1344,12 @@ mod tests {
         assert_eq!(doc["_meta"]["ledger_hash"], json!("h1"));
         assert_eq!(doc["_meta"]["ledger_records"], json!(1));
         assert_eq!(doc["_meta"]["built_at"], json!("2026-10-09T00:00:00Z"));
-        assert!(doc["_meta"]["builder"]
-            .as_str()
-            .unwrap()
-            .starts_with("pl project v"));
+        assert!(
+            doc["_meta"]["builder"]
+                .as_str()
+                .unwrap()
+                .starts_with("pl project v")
+        );
         assert_eq!(doc["schema"], json!(1));
         // Per-record isolation contract: `_meta.errors` is always present,
         // empty on clean input (differential parity with projection.py).
@@ -1376,10 +1378,12 @@ mod tests {
         assert_eq!(errs.len(), 1);
         assert_eq!(errs[0]["record"], json!(0));
         assert_eq!(errs[0]["id"], json!(null));
-        assert!(errs[0]["error"]
-            .as_str()
-            .unwrap()
-            .contains("claim missing id"));
+        assert!(
+            errs[0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("claim missing id")
+        );
     }
 
     // Late-claim merge (parity with projection.py): a claim arriving after

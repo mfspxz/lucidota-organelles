@@ -124,8 +124,8 @@ fn read_urandom32() -> Result<[u8; 32]> {
 
 fn load_signing_key() -> Result<SigningKey> {
     let kp = key_path();
-    let raw = std::fs::read_to_string(&kp)
-        .with_context(|| format!("reading key {}", kp.display()))?;
+    let raw =
+        std::fs::read_to_string(&kp).with_context(|| format!("reading key {}", kp.display()))?;
     let bytes = hex_decode(&raw)?;
     if bytes.len() != 32 {
         anyhow::bail!("key {} is {} bytes, want 32", kp.display(), bytes.len());
@@ -136,11 +136,9 @@ fn load_signing_key() -> Result<SigningKey> {
 }
 
 fn load_verify_key(path: Option<&str>) -> Result<VerifyingKey> {
-    let p = path
-        .map(PathBuf::from)
-        .unwrap_or_else(pubkey_path);
-    let raw = std::fs::read_to_string(&p)
-        .with_context(|| format!("reading pubkey {}", p.display()))?;
+    let p = path.map(PathBuf::from).unwrap_or_else(pubkey_path);
+    let raw =
+        std::fs::read_to_string(&p).with_context(|| format!("reading pubkey {}", p.display()))?;
     let bytes = hex_decode(&raw)?;
     if bytes.len() != 32 {
         anyhow::bail!("pubkey {} is {} bytes, want 32", p.display(), bytes.len());
@@ -247,8 +245,7 @@ pub fn guarded_append(manifest: &Path, record_json: &str) -> anyhow::Result<()> 
 
 /// Sign a file's exact bytes. Writes `<file>.sig`, appends the manifest.
 pub fn sign_file(path: &str, desc: &str) -> Result<SignRecord> {
-    let bytes =
-        std::fs::read(path).with_context(|| format!("reading artifact {}", path))?;
+    let bytes = std::fs::read(path).with_context(|| format!("reading artifact {}", path))?;
     let sk = load_signing_key()?;
     let vk = sk.verifying_key();
     let kid = key_id(&vk);
@@ -283,13 +280,11 @@ pub fn sign_file(path: &str, desc: &str) -> Result<SignRecord> {
 
 /// Verify `<file>` against `<file>.sig` (or an explicit sig path).
 pub fn verify_file(path: &str, sig_path: Option<&str>, pubkey: Option<&str>) -> Result<()> {
-    let bytes =
-        std::fs::read(path).with_context(|| format!("reading artifact {}", path))?;
+    let bytes = std::fs::read(path).with_context(|| format!("reading artifact {}", path))?;
     let sp = sig_path
         .map(|s| s.to_string())
         .unwrap_or_else(|| format!("{}.sig", path));
-    let line = std::fs::read_to_string(&sp)
-        .with_context(|| format!("reading sig {}", sp))?;
+    let line = std::fs::read_to_string(&sp).with_context(|| format!("reading sig {}", sp))?;
     let parts: Vec<&str> = line.trim().split(':').collect();
     if parts.len() != 3 || parts[0] != SIG_VERSION {
         anyhow::bail!("sig {}: bad format (want wsig1:<key_id>:<sig_hex>)", sp);
@@ -339,7 +334,12 @@ mod tests {
 
     #[test]
     fn sig_line_format() {
-        let line = format!("{}:{}:{}\n", SIG_VERSION, "abcdef0123456789", "00".repeat(64));
+        let line = format!(
+            "{}:{}:{}\n",
+            SIG_VERSION,
+            "abcdef0123456789",
+            "00".repeat(64)
+        );
         let parts: Vec<&str> = line.trim().split(':').collect();
         assert_eq!(parts, vec!["wsig1", "abcdef0123456789", &"00".repeat(64)]);
     }
@@ -354,8 +354,10 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let dir = std::env::temp_dir()
-            .join(format!("wsign_guard_test_{tag}_{}_{nanos}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "wsign_guard_test_{tag}_{}_{nanos}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }

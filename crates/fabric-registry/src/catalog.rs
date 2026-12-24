@@ -122,8 +122,7 @@ mod tests {
 
     #[test]
     fn duplicates_collapse() {
-        let cat =
-            CapabilityCatalog::new(vec!["coding".to_string(), "coding".to_string()]).unwrap();
+        let cat = CapabilityCatalog::new(vec!["coding".to_string(), "coding".to_string()]).unwrap();
         assert_eq!(cat.len(), 1);
     }
 }

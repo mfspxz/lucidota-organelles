@@ -67,11 +67,7 @@ impl JitterRng {
 /// - None: always 0.
 /// - Linear: `base_delay_ms * failed_attempt`.
 /// - Exponential: `base_delay_ms * 2^(failed_attempt-1)`, saturating.
-pub fn backoff_delay_ms(
-    policy: &RetryPolicy,
-    failed_attempt: u32,
-    jitter: &mut JitterRng,
-) -> u64 {
+pub fn backoff_delay_ms(policy: &RetryPolicy, failed_attempt: u32, jitter: &mut JitterRng) -> u64 {
     let base = policy.base_delay_ms;
     let nominal = match policy.backoff {
         BackoffKind::None => 0,
@@ -175,8 +171,17 @@ mod tests {
         let p = policy();
         let mut budget = 10u32;
         let mut j = JitterRng::new(42);
-        match should_retry(&p, 1, &mut budget, &FabricError::Timeout("t".into()), &mut j) {
-            RetryDecision::Retry { delay_ms, next_attempt } => {
+        match should_retry(
+            &p,
+            1,
+            &mut budget,
+            &FabricError::Timeout("t".into()),
+            &mut j,
+        ) {
+            RetryDecision::Retry {
+                delay_ms,
+                next_attempt,
+            } => {
                 assert_eq!(next_attempt, 2);
                 assert!(delay_ms <= 100); // full jitter within [0, 100]
             }
@@ -191,18 +196,30 @@ mod tests {
         let mut j = JitterRng::new(1);
         let mut b = 10u32;
         assert_eq!(
-            should_retry(&p, 1, &mut b, &FabricError::PolicyDenied("x".into()), &mut j),
-            RetryDecision::GiveUp { reason: "NON_RETRYABLE" }
+            should_retry(
+                &p,
+                1,
+                &mut b,
+                &FabricError::PolicyDenied("x".into()),
+                &mut j
+            ),
+            RetryDecision::GiveUp {
+                reason: "NON_RETRYABLE"
+            }
         );
         let mut b = 10u32;
         assert_eq!(
             should_retry(&p, 3, &mut b, &FabricError::Timeout("x".into()), &mut j),
-            RetryDecision::GiveUp { reason: "MAX_ATTEMPTS" }
+            RetryDecision::GiveUp {
+                reason: "MAX_ATTEMPTS"
+            }
         );
         let mut b = 0u32;
         assert_eq!(
             should_retry(&p, 1, &mut b, &FabricError::Timeout("x".into()), &mut j),
-            RetryDecision::GiveUp { reason: "RETRY_BUDGET_EXHAUSTED" }
+            RetryDecision::GiveUp {
+                reason: "RETRY_BUDGET_EXHAUSTED"
+            }
         );
     }
 

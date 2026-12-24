@@ -823,9 +823,11 @@ fn parse_host_config(raw: &Value, config_dir: &Path) -> Result<HostSettings, Str
     let production = match raw.get("posture").and_then(|v| v.as_str()) {
         None | Some("production") => true,
         Some("development") => false,
-        Some(other) => return Err(format!(
+        Some(other) => {
+            return Err(format!(
             "host config: posture {other:?} not recognized (want \"production\" | \"development\")"
-        )),
+        ))
+        }
     };
     let mut principals = Vec::new();
     for p in raw
@@ -1618,9 +1620,11 @@ fn work_cfg(args: &Args) -> Result<WorkCfg, String> {
     let production = match raw.get("posture").and_then(|v| v.as_str()) {
         None | Some("production") => true,
         Some("development") => false,
-        Some(other) => return Err(format!(
+        Some(other) => {
+            return Err(format!(
             "host config: posture {other:?} not recognized (want \"production\" | \"development\")"
-        )),
+        ))
+        }
     };
     let principal = args
         .principal

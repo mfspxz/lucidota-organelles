@@ -50,16 +50,14 @@ pub mod util;
 
 pub use backend::{Backend, ParallelBackend, SequentialBackend};
 pub use engine::{ActorClass, Engine, Env, Mailbox, MailboxHeader, Outbox};
-pub use merge::{
-    application_message, Conflict, DecisionRecord, EvidenceClass, EvidenceRef, Governor,
-    GovernorPolicy, Grant, GrantScope, GraphSnapshot, LoserDisposition, MergeEvent, MergeJournal,
-    MergeKind, MergeProposal, NodeSnapshot, PermissionClass, PreferenceKey, ProposalPayload,
-    PropositionContext, Verdict, CyclePolicy, HOST_PROPOSER,
-};
+pub use hlc::Hlc;
+pub use journal::{verify_against_anchor, verify_chain, AnchorError, JournalAnchor, JournalRecord};
 #[cfg(feature = "governed")]
 pub use merge::kernel_export;
-pub use selfcorrect::{CorrectionReport, ScGraph, ScMsg, ScState, SelfCorrect};
-pub use hlc::Hlc;
-pub use journal::{
-    verify_against_anchor, verify_chain, AnchorError, JournalAnchor, JournalRecord,
+pub use merge::{
+    application_message, Conflict, CyclePolicy, DecisionRecord, EvidenceClass, EvidenceRef,
+    Governor, GovernorPolicy, Grant, GrantScope, GraphSnapshot, LoserDisposition, MergeEvent,
+    MergeJournal, MergeKind, MergeProposal, NodeSnapshot, PermissionClass, PreferenceKey,
+    ProposalPayload, PropositionContext, Verdict, HOST_PROPOSER,
 };
+pub use selfcorrect::{CorrectionReport, ScGraph, ScMsg, ScState, SelfCorrect};

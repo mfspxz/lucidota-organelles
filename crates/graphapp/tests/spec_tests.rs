@@ -34,11 +34,7 @@ fn karate_edges() -> Vec<(u32, u32)> {
     let rows: Vec<Vec<i64>> = text
         .lines()
         .filter(|l| !l.trim().is_empty())
-        .map(|l| {
-            l.split_whitespace()
-                .map(|x| x.parse().unwrap())
-                .collect()
-        })
+        .map(|l| l.split_whitespace().map(|x| x.parse().unwrap()).collect())
         .collect();
     assert_eq!(rows.len(), 34);
     assert!(rows.iter().all(|r| r.len() == 34));
@@ -342,7 +338,10 @@ fn ledger_conservation_over_seeded_run() {
     // Every processed message was a credit: sum of n_tx == processed.
     let credits: u64 = eng.states().iter().map(|s| s.n_tx as u64).sum();
     assert_eq!(credits, eng.processed_total());
-    assert!(credits > 4_000, "the run must actually move money: {credits}");
+    assert!(
+        credits > 4_000,
+        "the run must actually move money: {credits}"
+    );
     assert!(eng.states().iter().all(|s| s.n_tx > 0));
 }
 

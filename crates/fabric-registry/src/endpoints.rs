@@ -82,8 +82,7 @@ impl EndpointRegistry {
 
     /// Only enabled endpoints, in deterministic (ID-sorted) order.
     pub fn enabled(&self) -> Vec<&Endpoint> {
-        let mut out: Vec<&Endpoint> =
-            self.endpoints.values().filter(|e| e.enabled).collect();
+        let mut out: Vec<&Endpoint> = self.endpoints.values().filter(|e| e.enabled).collect();
         out.sort_by(|a, b| a.id.cmp(&b.id));
         out
     }

@@ -4,7 +4,7 @@
 //! from proof-ledger/projection.py) via subprocess and compare at the
 //! `serde_json::Value` level after normalizing `_meta.builder`/`built_at`.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -137,10 +137,12 @@ fn t009_1_fixture_differential() {
     let rs_doc: Value = serde_json::from_str(&std::fs::read_to_string(&rs_out).unwrap()).unwrap();
     // builder identity MUST differ
     assert_ne!(py_doc["_meta"]["builder"], rs_doc["_meta"]["builder"]);
-    assert!(rs_doc["_meta"]["builder"]
-        .as_str()
-        .unwrap()
-        .starts_with("pl project v"));
+    assert!(
+        rs_doc["_meta"]["builder"]
+            .as_str()
+            .unwrap()
+            .starts_with("pl project v")
+    );
     assert_value_equal(&py_doc, &rs_doc, "fixture");
 
     // spot-check the interesting derived state
@@ -252,8 +254,8 @@ fn t009_2_real_ledger_differential() {
 #[test]
 fn t009_3_no_torn_reads() {
     use pl::projection;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     let d = tmpdir("t3");
     let real = crate_dir().join("tests/fixtures/ledger.jsonl");

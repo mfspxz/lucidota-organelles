@@ -90,7 +90,13 @@ mod tests {
             node: 2,
         };
         a.update(b, 5);
-        assert!(a > Hlc { physical: 5, logical: 1, node: 1 });
+        assert!(
+            a > Hlc {
+                physical: 5,
+                logical: 1,
+                node: 1
+            }
+        );
         assert!(a.logical > b.logical);
         // A stamp from the future pulls physical forward.
         let c = Hlc {

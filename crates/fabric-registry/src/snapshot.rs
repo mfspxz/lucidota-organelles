@@ -22,11 +22,7 @@ pub struct RegistrySnapshot {
 impl RegistrySnapshot {
     /// Capture a snapshot. Endpoints are sorted by ID (not trusting the
     /// registry's order); the digest covers the version and the endpoint set.
-    pub fn capture(
-        registry: &EndpointRegistry,
-        version: u64,
-        captured_millis: UnixMillis,
-    ) -> Self {
+    pub fn capture(registry: &EndpointRegistry, version: u64, captured_millis: UnixMillis) -> Self {
         let mut endpoints: Vec<Endpoint> = registry.all().into_iter().cloned().collect();
         endpoints.sort_by(|a, b| a.id.cmp(&b.id));
         let digest = digest_for(version, &endpoints);
@@ -64,11 +60,7 @@ impl RegistrySnapshot {
     }
 
     #[cfg(test)]
-    pub fn for_test(
-        version: u64,
-        captured_millis: UnixMillis,
-        endpoints: Vec<Endpoint>,
-    ) -> Self {
+    pub fn for_test(version: u64, captured_millis: UnixMillis, endpoints: Vec<Endpoint>) -> Self {
         let digest = digest_for(version, &endpoints);
         Self {
             version,
@@ -140,8 +132,7 @@ mod tests {
     fn digest_covers_version_and_endpoint_set() {
         let base = RegistrySnapshot::for_test(7, 0, vec![endpoint("ep-a")]);
         let other_version = RegistrySnapshot::for_test(8, 0, vec![endpoint("ep-a")]);
-        let other_set =
-            RegistrySnapshot::for_test(7, 0, vec![endpoint("ep-a"), endpoint("ep-b")]);
+        let other_set = RegistrySnapshot::for_test(7, 0, vec![endpoint("ep-a"), endpoint("ep-b")]);
         assert_ne!(base.digest(), other_version.digest());
         assert_ne!(base.digest(), other_set.digest());
     }

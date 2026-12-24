@@ -63,11 +63,7 @@ impl HedgePolicy {
 /// Explicit eligibility check: hedging fires only when the policy enables it,
 /// the task's class is allow-listed, and the caller confirms quota headroom.
 /// Unknown task classes are never eligible.
-pub fn hedge_eligible(
-    policy: &HedgePolicy,
-    contract: &TaskContract,
-    quota_ok: bool,
-) -> bool {
+pub fn hedge_eligible(policy: &HedgePolicy, contract: &TaskContract, quota_ok: bool) -> bool {
     policy.enabled
         && quota_ok
         && policy.max_duplicates >= 1
@@ -173,7 +169,11 @@ mod tests {
         assert!(hedge_eligible(&p, &ok, true));
         assert!(!hedge_eligible(&p, &ok, false)); // no quota headroom
         assert!(!hedge_eligible(&p, &contract_with(TaskClass::Review), true)); // class not listed
-        assert!(!hedge_eligible(&p, &contract_with(TaskClass::Unknown("X".into())), true));
+        assert!(!hedge_eligible(
+            &p,
+            &contract_with(TaskClass::Unknown("X".into())),
+            true
+        ));
         assert!(!hedge_eligible(&HedgePolicy::disabled(), &ok, true));
     }
 

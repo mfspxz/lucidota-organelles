@@ -9,7 +9,9 @@ static N: AtomicU64 = AtomicU64::new(0);
 fn tmp_ledger() -> String {
     let id = N.fetch_add(1, Ordering::SeqCst);
     let p = format!("/tmp/rt-ledger-{}-{}.jsonl", std::process::id(), id);
-    unsafe { std::env::set_var("PL_LEDGER", &p); }
+    unsafe {
+        std::env::set_var("PL_LEDGER", &p);
+    }
     let _ = std::fs::remove_file(&p);
     p
 }
@@ -54,10 +56,7 @@ fn rt_sweep_001_chain_rewriteable() {
         ledger::verify_chain(&evil).is_ok(),
         "expected rewrite to verify (this is the vuln)"
     );
-    assert_eq!(
-        evil[1].get("data").and_then(|v| v.as_str()),
-        Some("PWNED")
-    );
+    assert_eq!(evil[1].get("data").and_then(|v| v.as_str()), Some("PWNED"));
     println!("RT-SWEEP-001 CONFIRMED: unkeyed history rewritten, verify_chain passes");
 }
 
@@ -68,7 +67,16 @@ fn rt_env_forgery_without_key() {
     let wrong = [0x22u8; 32];
     let mut p = Map::new();
     p.insert("claim".into(), json!("x"));
-    let env = envelope::wrap_with(&key, "luci", "c1", "claimed", p, "GENESIS", "2026-10-09T00:00:00Z").unwrap();
+    let env = envelope::wrap_with(
+        &key,
+        "luci",
+        "c1",
+        "claimed",
+        p,
+        "GENESIS",
+        "2026-10-09T00:00:00Z",
+    )
+    .unwrap();
 
     let mut evil = env.clone();
     let sig_input = {
@@ -77,7 +85,10 @@ fn rt_env_forgery_without_key() {
         m.remove("sig");
         canon::canonical(&Value::Object(m)).unwrap()
     };
-    evil.insert("sig".into(), json!(envelope::sign_bytes(&wrong, &sig_input)));
+    evil.insert(
+        "sig".into(),
+        json!(envelope::sign_bytes(&wrong, &sig_input)),
+    );
     let mut no_seal = evil.clone();
     no_seal.remove("seal");
     let seal = canon::hash_record(&Value::Object(no_seal)).unwrap();
@@ -93,10 +104,30 @@ fn rt_fuzz_envelope_verifier() {
     let key = [0x33u8; 32];
     let mut p = Map::new();
     p.insert("k".into(), json!("v"));
-    let good = envelope::wrap_with(&key, "luci", "c1", "claimed", p, "GENESIS", "2026-10-09T00:00:00Z").unwrap();
+    let good = envelope::wrap_with(
+        &key,
+        "luci",
+        "c1",
+        "claimed",
+        p,
+        "GENESIS",
+        "2026-10-09T00:00:00Z",
+    )
+    .unwrap();
 
     let mut cases: Vec<Map<String, Value>> = vec![Map::new()];
-    for f in ["env", "ts", "actor", "claim_id", "status", "payload", "payload_hash", "prev_hash", "sig", "seal"] {
+    for f in [
+        "env",
+        "ts",
+        "actor",
+        "claim_id",
+        "status",
+        "payload",
+        "payload_hash",
+        "prev_hash",
+        "sig",
+        "seal",
+    ] {
         let mut m = good.clone();
         m.remove(f);
         cases.push(m);
@@ -118,7 +149,9 @@ fn rt_fuzz_envelope_verifier() {
         m.insert(f.into(), v);
         cases.push(m);
     }
-    for s in ["", "HS256", "HS256:", ":abc", "XX:00", "HS256:zz", "HS256:00", "hs256:00"] {
+    for s in [
+        "", "HS256", "HS256:", ":abc", "XX:00", "HS256:zz", "HS256:00", "hs256:00",
+    ] {
         let mut m = good.clone();
         m.insert("sig".into(), json!(s));
         cases.push(m);
@@ -140,8 +173,20 @@ fn rt_fuzz_envelope_verifier() {
         }
         let mut pm = Map::new();
         pm.insert("deep".into(), deep);
-        let e = envelope::wrap_with(&key, "luci", "c1", "claimed", pm, "GENESIS", "2026-10-09T00:00:00Z").unwrap();
-        assert!(envelope::verify_with(&key, &e).is_ok(), "deep nest should verify");
+        let e = envelope::wrap_with(
+            &key,
+            "luci",
+            "c1",
+            "claimed",
+            pm,
+            "GENESIS",
+            "2026-10-09T00:00:00Z",
+        )
+        .unwrap();
+        assert!(
+            envelope::verify_with(&key, &e).is_ok(),
+            "deep nest should verify"
+        );
     }
 
     let mut ok_count = 0;
@@ -163,16 +208,31 @@ fn rt_fuzz_envelope_verifier() {
 /// Key material must never appear in error strings.
 #[test]
 fn rt_hmac_key_not_leaked_in_errors() {
-    unsafe { std::env::set_var("PL_SIG_KEY", "/tmp/nonexistent-key-xyz-rt"); }
+    unsafe {
+        std::env::set_var("PL_SIG_KEY", "/tmp/nonexistent-key-xyz-rt");
+    }
     let mut p = Map::new();
     p.insert("k".into(), json!("v"));
     let e1 = envelope::wrap("luci", "c1", "claimed", p.clone(), "GENESIS", "t");
     assert!(e1.is_err());
     let msg = e1.unwrap_err();
-    assert!(!msg.contains("nonexistent-key"), "error leaks path? {:?}", msg);
+    assert!(
+        !msg.contains("nonexistent-key"),
+        "error leaks path? {:?}",
+        msg
+    );
     // 64-hex-char key material must not appear
-    let hexruns: Vec<&str> = msg.split(|c: char| !c.is_ascii_hexdigit()).filter(|s| s.len() >= 64).collect();
-    assert!(hexruns.is_empty(), "possible key material in error: {:?}", msg);
+    let hexruns: Vec<&str> = msg
+        .split(|c: char| !c.is_ascii_hexdigit())
+        .filter(|s| s.len() >= 64)
+        .collect();
+    assert!(
+        hexruns.is_empty(),
+        "possible key material in error: {:?}",
+        msg
+    );
     println!("key-unavailable error clean: {:?}", msg);
-    unsafe { std::env::remove_var("PL_SIG_KEY"); }
+    unsafe {
+        std::env::remove_var("PL_SIG_KEY");
+    }
 }

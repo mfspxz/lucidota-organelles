@@ -75,7 +75,11 @@ mod tests {
     use super::*;
 
     fn limit(kind: LimitKind, max: Option<u64>, window_ms: Option<u64>) -> QuotaLimit {
-        QuotaLimit { kind, max, window_ms }
+        QuotaLimit {
+            kind,
+            max,
+            window_ms,
+        }
     }
 
     #[test]

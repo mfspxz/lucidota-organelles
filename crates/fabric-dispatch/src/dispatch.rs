@@ -160,10 +160,11 @@ pub fn plan_dispatch(
 ) -> DispatchPlan {
     let mut ordered = candidates;
     ordered.sort_by(|a, b| {
-        a.endpoint
-            .as_str()
-            .cmp(b.endpoint.as_str())
-            .then_with(|| a.envelope.envelope_digest().cmp(&b.envelope.envelope_digest()))
+        a.endpoint.as_str().cmp(b.endpoint.as_str()).then_with(|| {
+            a.envelope
+                .envelope_digest()
+                .cmp(&b.envelope.envelope_digest())
+        })
     });
 
     let mut plan = DispatchPlan::default();

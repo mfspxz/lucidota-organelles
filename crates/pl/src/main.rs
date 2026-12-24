@@ -2,12 +2,12 @@
 //! Evidence protocol, not a status tracker. Exit codes:
 //! 0 success/verified, 1 verification failed, 2 usage, 3 integrity failure,
 //! 4 schema/evidence failure, 5 probe execution error.
-use pl::{audit, bundle, envelope, ledger, model, probe, projection, time};
 #[cfg(not(target_arch = "wasm32"))]
 use pl::wsign;
+use pl::{audit, bundle, envelope, ledger, model, probe, projection, time};
 
 use clap::{Parser, Subcommand};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::process::ExitCode;
 
@@ -94,7 +94,10 @@ fn init_tracing() {
 
 fn kv_map(args: &[String]) -> BTreeMap<String, String> {
     args.iter()
-        .filter_map(|a| a.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())))
+        .filter_map(|a| {
+            a.split_once('=')
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+        })
         .collect()
 }
 
@@ -431,9 +434,10 @@ fn cmd_status(kv: &BTreeMap<String, String>, json_out: bool) -> ExitCode {
         let mut arr = vec![];
         for (id, c) in &claims {
             if let Some(f) = &filter
-                && f != id {
-                    continue;
-                }
+                && f != id
+            {
+                continue;
+            }
             arr.push(json!({
                 "claim_id": id,
                 "implemented": c.dims["implemented"].lower(),
@@ -447,9 +451,10 @@ fn cmd_status(kv: &BTreeMap<String, String>, json_out: bool) -> ExitCode {
     }
     for (id, c) in &claims {
         if let Some(f) = &filter
-            && f != id {
-                continue;
-            }
+            && f != id
+        {
+            continue;
+        }
         println!("CLAIM {}", id);
         println!("  {}", c.text.chars().take(80).collect::<String>());
         for d in model::DIMS {
@@ -848,10 +853,7 @@ fn cmd_project(kv: &BTreeMap<String, String>) -> ExitCode {
             // Wave-40 pl-010-cli-flags: the library keeps its work-order
             // defaults (loud fallback, incremental); the CLI exposes the
             // override as k=v flags, matching this subcommand's grammar.
-            let opts = match (
-                kv_flag(kv, "no_full_fallback"),
-                kv_flag(kv, "force_full"),
-            ) {
+            let opts = match (kv_flag(kv, "no_full_fallback"), kv_flag(kv, "force_full")) {
                 (Ok(no_full_fallback), Ok(force_full)) => projection::BuildOptions {
                     no_full_fallback,
                     force_full,
@@ -925,7 +927,9 @@ fn cmd_project(kv: &BTreeMap<String, String>) -> ExitCode {
             }
         }
         _ => {
-            eprintln!("project op=build|check [ledger=PATH] [out=PATH] [dump_patches=PATH] [no_full_fallback=0|1] [force_full=0|1]");
+            eprintln!(
+                "project op=build|check [ledger=PATH] [out=PATH] [dump_patches=PATH] [no_full_fallback=0|1] [force_full=0|1]"
+            );
             ExitCode::from(2)
         }
     }

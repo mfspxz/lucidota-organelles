@@ -15,7 +15,7 @@
 
 use graphapp::merge::{
     Governor, GovernorPolicy, GraphSnapshot, MergeKind, MergeProposal, NodeSnapshot,
-    PropositionContext, ProposalPayload, HOST_PROPOSER,
+    ProposalPayload, PropositionContext, HOST_PROPOSER,
 };
 use graphapp::selfcorrect::{run_correction_scenario, SCENARIO_SEED};
 use graphapp::util::hex32;
@@ -34,8 +34,16 @@ fn main() {
     // node 0 (one wins, one is rebased), a third lands on node 1.
     let snap = GraphSnapshot {
         nodes: vec![
-            NodeSnapshot { value: 0, version: 0, deps: vec![] },
-            NodeSnapshot { value: 0, version: 0, deps: vec![] },
+            NodeSnapshot {
+                value: 0,
+                version: 0,
+                deps: vec![],
+            },
+            NodeSnapshot {
+                value: 0,
+                version: 0,
+                deps: vec![],
+            },
         ],
     };
     let mut gov = Governor::new(GovernorPolicy::default());

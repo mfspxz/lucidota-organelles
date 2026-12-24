@@ -145,7 +145,9 @@ mod tests {
         // need 1 token at 10/s -> 100ms
         assert_eq!(
             b.try_acquire(1, 0),
-            Admission::Denied { retry_after_ms: 100 }
+            Admission::Denied {
+                retry_after_ms: 100
+            }
         );
     }
 
@@ -157,10 +159,7 @@ mod tests {
         assert_eq!(b.available(500), 0);
         // Backwards request with empty bucket is denied (deterministic),
         // and the bucket recovers on forward time.
-        assert!(matches!(
-            b.try_acquire(10, 500),
-            Admission::Denied { .. }
-        ));
+        assert!(matches!(b.try_acquire(10, 500), Admission::Denied { .. }));
         assert_eq!(b.try_acquire(10, 2000), Admission::Granted);
     }
 
@@ -189,7 +188,9 @@ mod tests {
         assert_eq!(b.try_acquire(600, 0), Admission::Granted);
         assert_eq!(
             b.try_acquire(1, 0),
-            Admission::Denied { retry_after_ms: 100 }
+            Admission::Denied {
+                retry_after_ms: 100
+            }
         );
     }
 

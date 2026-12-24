@@ -54,10 +54,7 @@ fn reference_leaky(n: usize, out: &[Vec<u32>], damping: f64, iters: usize) -> Ve
 fn reference_redistributed(n: usize, out: &[Vec<u32>], damping: f64, iters: usize) -> Vec<f64> {
     let mut rank = vec![1.0 / n as f64; n];
     for _ in 0..iters {
-        let dangling_mass: f64 = (0..n)
-            .filter(|&i| out[i].is_empty())
-            .map(|i| rank[i])
-            .sum();
+        let dangling_mass: f64 = (0..n).filter(|&i| out[i].is_empty()).map(|i| rank[i]).sum();
         let mut pending = vec![dangling_mass / n as f64; n];
         for i in 0..n {
             if !out[i].is_empty() {
@@ -130,7 +127,11 @@ fn leaky_two_node_closed_form() {
     //   total = 0.21375          (0.78625 of the mass has leaked)
     let edges = [(0u32, 1u32)];
     let ranks = run_pagerank::<8>(2, &edges, DanglingMode::Leaky, 300);
-    assert!((ranks[0] as f64 - 0.075).abs() < 1e-5, "rank0 = {}", ranks[0]);
+    assert!(
+        (ranks[0] as f64 - 0.075).abs() < 1e-5,
+        "rank0 = {}",
+        ranks[0]
+    );
     assert!(
         (ranks[1] as f64 - 0.13875).abs() < 1e-5,
         "rank1 = {}",
@@ -191,7 +192,10 @@ fn redistributed_two_node_closed_form() {
         ranks[1]
     );
     let total: f64 = ranks.iter().map(|r| *r as f64).sum();
-    assert!((total - 1.0).abs() < 1e-5, "mass conserved: total = {total}");
+    assert!(
+        (total - 1.0).abs() < 1e-5,
+        "mass conserved: total = {total}"
+    );
 }
 
 /// The 11-page web from Wikipedia's PageRank article (A=0 .. K=10);
@@ -233,12 +237,18 @@ fn redistributed_wiki11_matches_reference_and_conserves_mass() {
         );
     }
     let total: f64 = ranks.iter().map(|r| *r as f64).sum();
-    assert!((total - 1.0).abs() < 1e-3, "mass conserved: total = {total}");
+    assert!(
+        (total - 1.0).abs() < 1e-3,
+        "mass conserved: total = {total}"
+    );
     // The leaky run of the same graph (spec_tests pins it separately)
     // must end strictly below: the leak is the whole point of the fork.
     let leaky = run_pagerank::<16>(11, &edges, DanglingMode::Leaky, 300);
     let leaky_total: f64 = leaky.iter().map(|r| *r as f64).sum();
-    assert!(leaky_total < total - 0.01, "leaky {leaky_total} vs redist {total}");
+    assert!(
+        leaky_total < total - 0.01,
+        "leaky {leaky_total} vs redist {total}"
+    );
 }
 
 // ---------------------------------------------------------------------
@@ -276,7 +286,10 @@ fn variants_coincide_on_karate_no_dangling() {
     println!(
         "DIVERGENCE karate: max_abs_delta={max_delta:.3e} l1={l1:.3e} top10_overlap={overlap}/10"
     );
-    assert!(max_delta < 1e-6, "no dangling nodes => no divergence: {max_delta:e}");
+    assert!(
+        max_delta < 1e-6,
+        "no dangling nodes => no divergence: {max_delta:e}"
+    );
     assert_eq!(overlap, 10);
 }
 

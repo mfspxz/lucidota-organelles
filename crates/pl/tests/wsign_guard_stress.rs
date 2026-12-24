@@ -51,9 +51,8 @@ fn concurrent_pl_sign_processes_no_gluing() {
         let bin = pl_bin();
         let key = key_path.clone();
         let man = manifest.clone();
-        let arts: Vec<PathBuf> = artifacts
-            [t * SIGNS_PER_THREAD..(t + 1) * SIGNS_PER_THREAD]
-            .to_vec();
+        let arts: Vec<PathBuf> =
+            artifacts[t * SIGNS_PER_THREAD..(t + 1) * SIGNS_PER_THREAD].to_vec();
         handles.push(std::thread::spawn(move || {
             for (j, a) in arts.iter().enumerate() {
                 let out = Command::new(&bin)

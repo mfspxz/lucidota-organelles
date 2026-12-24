@@ -75,7 +75,10 @@ impl IdempotencyKey {
                 reason: "length must be 1..=256".to_string(),
             });
         }
-        if !s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':')) {
+        if !s
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
+        {
             return Err(fabric_types::FabricError::InvalidInput {
                 field: "idempotency_key",
                 reason: "charset is [A-Za-z0-9-_.:]".to_string(),
@@ -227,7 +230,11 @@ impl IdempotencyLog {
         effect: EffectKind,
         attempt: u32,
     ) -> Result<IdempotencyKey> {
-        IdempotencyKey::new(format!("idem:{}:{}:{attempt}", effect.name(), envelope_digest))
+        IdempotencyKey::new(format!(
+            "idem:{}:{}:{attempt}",
+            effect.name(),
+            envelope_digest
+        ))
     }
 
     /// Check whether the effect was already performed.
@@ -238,11 +245,9 @@ impl IdempotencyLog {
     pub fn check(&self, key: &IdempotencyKey) -> IdempotentOutcome {
         match self.entries.get(key) {
             Some(EffectState::Proven(r)) => IdempotentOutcome::AlreadyPerformed(r.clone()),
-            Some(EffectState::Unknown { reserved_ms }) => {
-                IdempotentOutcome::ReservedUnknown {
-                    reserved_ms: *reserved_ms,
-                }
-            }
+            Some(EffectState::Unknown { reserved_ms }) => IdempotentOutcome::ReservedUnknown {
+                reserved_ms: *reserved_ms,
+            },
             None => IdempotentOutcome::FirstTime,
         }
     }
@@ -261,25 +266,17 @@ impl IdempotencyLog {
     /// Re-reserving an UNKNOWN key is an idempotent no-op returning
     /// `ReservedUnknown` (the original reservation stands); reserving a
     /// PROVEN key returns `AlreadyPerformed`. Reservation never overwrites.
-    pub fn reserve(
-        &mut self,
-        key: IdempotencyKey,
-        reserved_ms: u64,
-    ) -> Result<IdempotentOutcome> {
+    pub fn reserve(&mut self, key: IdempotencyKey, reserved_ms: u64) -> Result<IdempotentOutcome> {
         match self.entries.get(&key) {
             None => {
                 self.entries
                     .insert(key, EffectState::Unknown { reserved_ms });
                 Ok(IdempotentOutcome::FirstTime)
             }
-            Some(EffectState::Unknown { reserved_ms }) => Ok(
-                IdempotentOutcome::ReservedUnknown {
-                    reserved_ms: *reserved_ms,
-                },
-            ),
-            Some(EffectState::Proven(r)) => {
-                Ok(IdempotentOutcome::AlreadyPerformed(r.clone()))
-            }
+            Some(EffectState::Unknown { reserved_ms }) => Ok(IdempotentOutcome::ReservedUnknown {
+                reserved_ms: *reserved_ms,
+            }),
+            Some(EffectState::Proven(r)) => Ok(IdempotentOutcome::AlreadyPerformed(r.clone())),
         }
     }
 
@@ -575,10 +572,12 @@ impl DurableEffectLog {
             .create(true)
             .append(true)
             .open(path)
-            .map_err(|e| fabric_types::FabricError::TransportFailure(format!(
-                "effect log open {}: {e}",
-                path.display()
-            )))?;
+            .map_err(|e| {
+                fabric_types::FabricError::TransportFailure(format!(
+                    "effect log open {}: {e}",
+                    path.display()
+                ))
+            })?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes).map_err(|e| {
             fabric_types::FabricError::TransportFailure(format!(
@@ -602,16 +601,13 @@ impl DurableEffectLog {
                     // anywhere else is corruption: fail closed and
                     // leave the file untouched, never truncate away
                     // the valid records that follow it.
-                    let is_torn_tail =
-                        offset >= bytes.len() && !line.ends_with(b"\n");
+                    let is_torn_tail = offset >= bytes.len() && !line.ends_with(b"\n");
                     if is_torn_tail {
                         break;
                     }
                     return Err(fabric_types::FabricError::InvalidInput {
                         field: "effect_log",
-                        reason: format!(
-                            "non-UTF8 effect record at byte {line_start}"
-                        ),
+                        reason: format!("non-UTF8 effect record at byte {line_start}"),
                     });
                 }
             };
@@ -626,16 +622,13 @@ impl DurableEffectLog {
                     // mid-write): truncate it. A newline-terminated line
                     // that still fails to parse is a COMPLETE record that
                     // is corrupt — fail closed, wherever it sits.
-                    let is_torn_tail =
-                        offset >= bytes.len() && !line.ends_with(b"\n");
+                    let is_torn_tail = offset >= bytes.len() && !line.ends_with(b"\n");
                     if is_torn_tail {
                         break;
                     }
                     return Err(fabric_types::FabricError::InvalidInput {
                         field: "effect_log",
-                        reason: format!(
-                            "unparseable effect record at byte {line_start}"
-                        ),
+                        reason: format!("unparseable effect record at byte {line_start}"),
                     });
                 }
             };
@@ -654,9 +647,7 @@ impl DurableEffectLog {
                         IdempotentOutcome::AlreadyPerformed(_) => {
                             return Err(fabric_types::FabricError::InvalidInput {
                                 field: "effect_log",
-                                reason: format!(
-                                    "reserve replay for already-proven key {key}"
-                                ),
+                                reason: format!("reserve replay for already-proven key {key}"),
                             });
                         }
                         _ => {
@@ -666,7 +657,9 @@ impl DurableEffectLog {
                     }
                 }
                 EffectRecord::Confirm {
-                    receipt, generation, ..
+                    receipt,
+                    generation,
+                    ..
                 } => {
                     let key = receipt.key.clone();
                     inner.confirm(receipt)?;
@@ -705,12 +698,11 @@ impl DurableEffectLog {
     /// writer's refresh-decide-append section.
     fn append_record(&mut self, rec: &EffectRecord) -> Result<()> {
         use std::io::Write;
-        let mut line = serde_json::to_vec(rec).map_err(|e| {
-            fabric_types::FabricError::InvalidInput {
+        let mut line =
+            serde_json::to_vec(rec).map_err(|e| fabric_types::FabricError::InvalidInput {
                 field: "effect_log",
                 reason: format!("serialize effect record: {e}"),
-            }
-        })?;
+            })?;
         line.push(b'\n');
         self.file.write_all(&line).map_err(|e| {
             fabric_types::FabricError::TransportFailure(format!(
@@ -737,12 +729,16 @@ impl DurableEffectLog {
     /// at open.
     fn refresh(&mut self) -> Result<()> {
         use std::io::{Read, Seek, SeekFrom};
-        let len = self.file.metadata().map_err(|e| {
-            fabric_types::FabricError::TransportFailure(format!(
-                "effect log stat {}: {e}",
-                self.path.display()
-            ))
-        })?.len();
+        let len = self
+            .file
+            .metadata()
+            .map_err(|e| {
+                fabric_types::FabricError::TransportFailure(format!(
+                    "effect log stat {}: {e}",
+                    self.path.display()
+                ))
+            })?
+            .len();
         if len < self.seen_len {
             return Err(fabric_types::FabricError::InvalidInput {
                 field: "effect_log",
@@ -757,12 +753,14 @@ impl DurableEffectLog {
         if len == self.seen_len {
             return Ok(());
         }
-        self.file.seek(SeekFrom::Start(self.seen_len)).map_err(|e| {
-            fabric_types::FabricError::TransportFailure(format!(
-                "effect log seek {}: {e}",
-                self.path.display()
-            ))
-        })?;
+        self.file
+            .seek(SeekFrom::Start(self.seen_len))
+            .map_err(|e| {
+                fabric_types::FabricError::TransportFailure(format!(
+                    "effect log seek {}: {e}",
+                    self.path.display()
+                ))
+            })?;
         let mut buf = vec![0u8; (len - self.seen_len) as usize];
         self.file.read_exact(&mut buf).map_err(|e| {
             fabric_types::FabricError::TransportFailure(format!(
@@ -812,7 +810,9 @@ impl DurableEffectLog {
                     }
                 },
                 EffectRecord::Confirm {
-                    receipt, generation, ..
+                    receipt,
+                    generation,
+                    ..
                 } => {
                     let key = receipt.key.clone();
                     self.inner.confirm(receipt)?;
@@ -965,19 +965,11 @@ impl DurableEffectLog {
     /// available, its provider-side id). Durably appended + fsync'd before
     /// the in-memory transition. Refuses unreserved keys and conflicting
     /// digests, exactly like [`IdempotencyLog::confirm`].
-    pub fn confirm(
-        &mut self,
-        receipt: EffectReceipt,
-        provider_id: Option<String>,
-    ) -> Result<()> {
+    pub fn confirm(&mut self, receipt: EffectReceipt, provider_id: Option<String>) -> Result<()> {
         self.write_section(|me| me.confirm_body(receipt, provider_id))
     }
 
-    fn confirm_body(
-        &mut self,
-        receipt: EffectReceipt,
-        provider_id: Option<String>,
-    ) -> Result<()> {
+    fn confirm_body(&mut self, receipt: EffectReceipt, provider_id: Option<String>) -> Result<()> {
         // Validate first, write only on a transition (or idempotent no-op
         // that needs no record).
         match self.inner.check(&receipt.key) {
@@ -1168,7 +1160,10 @@ mod tests {
     fn reserved_unknown_is_neither_first_time_nor_performed() {
         let mut log = IdempotencyLog::new();
         let k = key("post:1");
-        assert_eq!(log.reserve(k.clone(), 1000).unwrap(), IdempotentOutcome::FirstTime);
+        assert_eq!(
+            log.reserve(k.clone(), 1000).unwrap(),
+            IdempotentOutcome::FirstTime
+        );
         // Second reserve does NOT re-arm the effect: still UNKNOWN.
         assert_eq!(
             log.reserve(k.clone(), 1001).unwrap(),
@@ -1201,10 +1196,7 @@ mod tests {
         // REQUIRED P0 test: an external operation succeeds immediately
         // before a simulated crash; after restart the system must
         // reconcile, never blindly repeat.
-        let dir = std::env::temp_dir().join(format!(
-            "lucidota-effect-log-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("lucidota-effect-log-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("effects.jsonl");
         let k = key("ext:send-123");
@@ -1262,10 +1254,7 @@ mod tests {
 
     #[test]
     fn durable_torn_tail_is_truncated_on_reopen() {
-        let dir = std::env::temp_dir().join(format!(
-            "lucidota-effect-torn-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("lucidota-effect-torn-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("effects.jsonl");
         {
@@ -1282,7 +1271,10 @@ mod tests {
         // Simulate crash mid-append: partial JSON, no trailing newline.
         {
             use std::io::Write;
-            let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
             f.write_all(b"{\"op\":\"reserve\",\"key\":\"tor").unwrap();
             f.sync_all().unwrap();
         }
@@ -1303,10 +1295,8 @@ mod tests {
         // closed and the file must stay byte-identical — truncating
         // here would silently discard every valid record after the
         // bad line.
-        let dir = std::env::temp_dir().join(format!(
-            "lucidota-effect-midbad-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("lucidota-effect-midbad-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("effects.jsonl");
         let line1 = serde_json::to_string(&EffectRecord::Reserve {
@@ -1346,10 +1336,8 @@ mod tests {
         // The legitimate torn tail: non-UTF-8 bytes as the FINAL
         // line with no trailing newline (crash mid-append) still
         // truncate to the valid prefix on reopen.
-        let dir = std::env::temp_dir().join(format!(
-            "lucidota-effect-tornutf8-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("lucidota-effect-tornutf8-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("effects.jsonl");
         {
@@ -1365,7 +1353,10 @@ mod tests {
         }
         {
             use std::io::Write;
-            let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
             f.write_all(b"\xff\xfe partial").unwrap();
             f.sync_all().unwrap();
         }

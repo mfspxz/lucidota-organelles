@@ -140,7 +140,10 @@ mod tests {
             (TaskClass::Implement, 100.0),
             (TaskClass::Adversarial, 1.0),
         ]));
-        let pending = vec![(TaskClass::Implement, 10_000), (TaskClass::Adversarial, 10_000)];
+        let pending = vec![
+            (TaskClass::Implement, 10_000),
+            (TaskClass::Adversarial, 10_000),
+        ];
         // within 101 picks the 1%-weight class must appear at least once
         let mut seen = false;
         for _ in 0..101 {

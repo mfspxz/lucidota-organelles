@@ -26,11 +26,7 @@ fn pl_bin() -> PathBuf {
 }
 
 fn tmpdir(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!(
-        "pl-ckpt-ed-test-{}-{}",
-        tag,
-        std::process::id()
-    ));
+    let d = std::env::temp_dir().join(format!("pl-ckpt-ed-test-{}-{}", tag, std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
@@ -99,11 +95,7 @@ fn build_ledger(dir: &Path) -> PathBuf {
         &[("PL_CHECKPOINT_KEY_HEX", &seed_hex())],
     );
     assert!(o.status.success(), "signed checkpoint: {}", stderr(&o));
-    assert!(
-        stdout(&o).contains("signed Ed25519"),
-        "{}",
-        stdout(&o)
-    );
+    assert!(stdout(&o).contains("signed Ed25519"), "{}", stdout(&o));
     ledger
 }
 
@@ -179,10 +171,7 @@ fn tampered_signature_detected_by_independent_verifier() {
     let mut lines: Vec<String> = text.lines().map(|s| s.to_string()).collect();
     let last = lines.len() - 1;
     let mut rec: Map<String, Value> = serde_json::from_str(&lines[last]).unwrap();
-    assert_eq!(
-        rec.get("kind").and_then(|v| v.as_str()),
-        Some("checkpoint")
-    );
+    assert_eq!(rec.get("kind").and_then(|v| v.as_str()), Some("checkpoint"));
     let sig = rec
         .get("signature")
         .and_then(|v| v.as_str())
@@ -191,10 +180,7 @@ fn tampered_signature_detected_by_independent_verifier() {
     let mut chars: Vec<char> = sig.chars().collect();
     let n = chars.len() - 1;
     chars[n] = if chars[n] == '0' { '1' } else { '0' };
-    rec.insert(
-        "signature".into(),
-        Value::String(chars.iter().collect()),
-    );
+    rec.insert("signature".into(), Value::String(chars.iter().collect()));
     rec.remove("hash");
     let h = pl::canon::hash_record(&Value::Object(rec.clone())).unwrap();
     rec.insert("hash".into(), Value::String(h));
@@ -204,11 +190,7 @@ fn tampered_signature_detected_by_independent_verifier() {
     let pk = pubkey_hex();
     let o = run_verifier(&copy, Some(&pk));
     assert!(!o.status.success(), "tampered copy must fail audit");
-    assert!(
-        stderr(&o).contains("signature invalid"),
-        "{}",
-        stderr(&o)
-    );
+    assert!(stderr(&o).contains("signature invalid"), "{}", stderr(&o));
 }
 
 #[test]

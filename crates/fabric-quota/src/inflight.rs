@@ -168,7 +168,10 @@ mod tests {
     fn zero_cap_denies_immediately() {
         let mut t = InFlightTracker::new(None);
         t.set_endpoint_limit(ep("a"), 0);
-        assert_eq!(t.try_start(&ep("a")), Err(DenyReason::Endpoint { limit: 0 }));
+        assert_eq!(
+            t.try_start(&ep("a")),
+            Err(DenyReason::Endpoint { limit: 0 })
+        );
     }
 
     #[test]

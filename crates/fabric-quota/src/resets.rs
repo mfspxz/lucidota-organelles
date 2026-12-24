@@ -50,11 +50,7 @@ impl ResetTracker {
     }
 
     /// Configure a fixed reset cadence. `window_ms` must be positive.
-    pub fn configure_fixed_window(
-        &mut self,
-        window_ms: u64,
-        anchor_ms: UnixMillis,
-    ) -> Result<()> {
+    pub fn configure_fixed_window(&mut self, window_ms: u64, anchor_ms: UnixMillis) -> Result<()> {
         if window_ms == 0 {
             return Err(FabricError::InvalidInput {
                 field: "window_ms",

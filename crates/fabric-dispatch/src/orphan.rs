@@ -63,8 +63,7 @@ pub trait DurableState {
     fn put_attempt(&mut self, record: &AttemptRecord) -> Result<()>;
     /// Atomic compare-and-swap: store `record` only if the stored version
     /// equals `expected_version`. `record.version` must be `expected_version + 1`.
-    fn compare_and_swap(&mut self, record: &AttemptRecord, expected_version: u64)
-        -> Result<bool>;
+    fn compare_and_swap(&mut self, record: &AttemptRecord, expected_version: u64) -> Result<bool>;
     /// Every record currently in RUNNING state, for restart scans.
     fn running_attempts(&self) -> Vec<AttemptRecord>;
 }
@@ -94,10 +93,7 @@ pub enum RecoveryAction {
 ///    (`lease_holder` empty, `lease_expires_ms` 0); dispatch will lease it.
 ///
 /// If the CAS loses a race, the attempt settled without us: `AlreadySettled`.
-pub fn recover_orphans(
-    store: &mut dyn DurableState,
-    now_ms: u64,
-) -> Result<Vec<RecoveryAction>> {
+pub fn recover_orphans(store: &mut dyn DurableState, now_ms: u64) -> Result<Vec<RecoveryAction>> {
     let mut actions = Vec::new();
     for record in store.running_attempts() {
         if !record.lease_expired(now_ms) {
@@ -155,7 +151,8 @@ mod tests {
             self.map.get(&(task_id.clone(), attempt)).cloned()
         }
         fn put_attempt(&mut self, record: &AttemptRecord) -> Result<()> {
-            self.map.insert((record.task_id.clone(), record.attempt), record.clone());
+            self.map
+                .insert((record.task_id.clone(), record.attempt), record.clone());
             Ok(())
         }
         fn compare_and_swap(
@@ -165,7 +162,10 @@ mod tests {
         ) -> Result<bool> {
             let key = (record.task_id.clone(), record.attempt);
             match self.map.get(&key) {
-                Some(cur) if cur.version == expected_version && record.version == expected_version + 1 => {
+                Some(cur)
+                    if cur.version == expected_version
+                        && record.version == expected_version + 1 =>
+                {
                     self.map.insert(key, record.clone());
                     Ok(true)
                 }

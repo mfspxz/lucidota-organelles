@@ -11,7 +11,7 @@
 //! serve_stdio (line-delimited); do not add a second framing mode.
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
-use workflow_organelle::{evaluate_preset, preset_by_id, DebtLedger, RunMetrics, Verdict};
+use workflow_organelle::{DebtLedger, RunMetrics, Verdict, evaluate_preset, preset_by_id};
 
 // ---------- minimal strict JSON value ----------
 #[derive(Debug, Clone, PartialEq)]

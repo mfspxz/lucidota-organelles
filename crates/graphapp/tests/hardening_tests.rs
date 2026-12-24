@@ -10,8 +10,8 @@ use graphapp::classes::{
 };
 use graphapp::selfcorrect::{ScGraph, SelfCorrect};
 use graphapp::{
-    verify_against_anchor, verify_chain, ActorClass, AnchorError, Engine, Env, Hlc,
-    JournalAnchor, JournalRecord, Outbox, SequentialBackend,
+    verify_against_anchor, verify_chain, ActorClass, AnchorError, Engine, Env, Hlc, JournalAnchor,
+    JournalRecord, Outbox, SequentialBackend,
 };
 use std::sync::atomic::Ordering;
 
@@ -65,13 +65,7 @@ fn p1_pagerank_fold_covers_every_field() {
     };
     let f0 = class.state_fold(&base);
     for (field, state) in [
-        (
-            "rank",
-            PrState {
-                rank: 0.6,
-                ..base
-            },
-        ),
+        ("rank", PrState { rank: 0.6, ..base }),
         (
             "pending",
             PrState {
@@ -186,9 +180,8 @@ fn p1_selfcorrect_fold_covers_every_field() {
 
 fn genuine_journal() -> Vec<JournalRecord> {
     let class = Ledger::new(16);
-    let mut eng = Engine::<_, _, 64>::new(class, SequentialBackend, 16, |_| {
-        AccountState::endowed()
-    });
+    let mut eng =
+        Engine::<_, _, 64>::new(class, SequentialBackend, 16, |_| AccountState::endowed());
     eng.run(10);
     eng.journal().to_vec()
 }
@@ -258,7 +251,11 @@ fn p2_anchor_catches_truncation_and_rewrite() {
         pd = r.digest;
         ps = r.state_digest;
     }
-    assert_eq!(verify_chain(&rewritten), Ok(10), "unkeyed bound, documented");
+    assert_eq!(
+        verify_chain(&rewritten),
+        Ok(10),
+        "unkeyed bound, documented"
+    );
     assert_eq!(
         verify_against_anchor(&rewritten, &anchor),
         Err(AnchorError::HeadMismatch)
@@ -266,9 +263,8 @@ fn p2_anchor_catches_truncation_and_rewrite() {
 
     // An anchor from a different run matches nothing here.
     let class = Ledger::new(16);
-    let mut other = Engine::<_, _, 64>::new(class, SequentialBackend, 16, |_| {
-        AccountState::endowed()
-    });
+    let mut other =
+        Engine::<_, _, 64>::new(class, SequentialBackend, 16, |_| AccountState::endowed());
     other.run(4);
     let foreign = JournalAnchor::of(other.journal()).unwrap();
     assert!(verify_against_anchor(&real, &foreign).is_err());
@@ -340,9 +336,7 @@ fn p3_journal_accounts_for_construction_drops() {
 #[test]
 fn p3_journal_last_record_always_reproduces_dropped_total() {
     let class = Ledger::new(32);
-    let mut eng = Engine::<_, _, 1>::new(class, SequentialBackend, 32, |_| {
-        AccountState::endowed()
-    });
+    let mut eng = Engine::<_, _, 1>::new(class, SequentialBackend, 32, |_| AccountState::endowed());
     eng.run(25);
     assert_eq!(
         eng.journal().last().unwrap().dropped,
@@ -361,9 +355,7 @@ fn p4_ledger_conserves_with_drops_active() {
     // the workload shape the shipped suite could never reach at C=64.
     let n = 32u32;
     let class = Ledger::new(n);
-    let mut eng = Engine::<_, _, 1>::new(class, SequentialBackend, n, |_| {
-        AccountState::endowed()
-    });
+    let mut eng = Engine::<_, _, 1>::new(class, SequentialBackend, n, |_| AccountState::endowed());
     eng.run(60);
     assert!(
         eng.dropped_total() > 0,
@@ -433,9 +425,8 @@ impl ActorClass for FanInEscrow {
 
 #[test]
 fn p4_fanin_pattern_conserves_under_overflow() {
-    let mut eng = Engine::<_, _, 4>::new(FanInEscrow, SequentialBackend, 16, |_| {
-        FanState::default()
-    });
+    let mut eng =
+        Engine::<_, _, 4>::new(FanInEscrow, SequentialBackend, 16, |_| FanState::default());
     // Six sending ticks, then drain.
     let mut idle = 0;
     loop {
@@ -466,9 +457,7 @@ fn p4_fanin_pattern_conserves_under_overflow() {
 #[test]
 fn p4_injection_is_counted_host_privilege() {
     let class = Ledger::new(2);
-    let mut eng = Engine::<_, _, 64>::new(class, SequentialBackend, 2, |_| {
-        AccountState::endowed()
-    });
+    let mut eng = Engine::<_, _, 64>::new(class, SequentialBackend, 2, |_| AccountState::endowed());
     eng.class().generating.store(false, Ordering::Relaxed);
     assert!(eng.inject(
         0,
@@ -507,7 +496,14 @@ impl ActorClass for StampChat {
     type State = StampState;
     type Msg = Stamped;
     fn on_init(&self, _id: u32, _s: &mut StampState, _e: &Env, _o: &mut Outbox<Stamped>) {}
-    fn on_message(&self, _id: u32, s: &mut StampState, _m: Stamped, _e: &Env, _o: &mut Outbox<Stamped>) {
+    fn on_message(
+        &self,
+        _id: u32,
+        s: &mut StampState,
+        _m: Stamped,
+        _e: &Env,
+        _o: &mut Outbox<Stamped>,
+    ) {
         s.count += 1;
     }
     fn on_commit(&self, _id: u32, _s: &mut StampState, _e: &Env, _o: &mut Outbox<Stamped>) {}
@@ -521,9 +517,8 @@ impl ActorClass for StampChat {
 
 #[test]
 fn p5_receive_rule_with_real_stamp_advances_logical_past_count() {
-    let mut eng = Engine::<_, _, 8>::new(StampChat, SequentialBackend, 2, |_| {
-        StampState::default()
-    });
+    let mut eng =
+        Engine::<_, _, 8>::new(StampChat, SequentialBackend, 2, |_| StampState::default());
     // One message carrying a real stamp: physical 1 (the tick it will
     // be processed in), logical 99, from node 7.
     assert!(eng.inject(
@@ -574,10 +569,7 @@ fn dangling_heavy_edges() -> (u32, Vec<(u32, u32)>) {
     (n, edges)
 }
 
-fn run_pagerank<const C: usize>(
-    mode: DanglingMode,
-    ticks: u64,
-) -> (Vec<f64>, u64) {
+fn run_pagerank<const C: usize>(mode: DanglingMode, ticks: u64) -> (Vec<f64>, u64) {
     let (n, edges) = dangling_heavy_edges();
     run_pagerank_on::<C>(n, &edges, mode, ticks)
 }
@@ -648,15 +640,17 @@ fn p6_leaky_normalized_equals_redistributed_at_zero_drops() {
     for i in 0..60u32 {
         hot.push((i, 119));
     }
-    let (hot_leaky, hot_leaky_drops) =
-        run_pagerank_on::<256>(n, &hot, DanglingMode::Leaky, 500);
+    let (hot_leaky, hot_leaky_drops) = run_pagerank_on::<256>(n, &hot, DanglingMode::Leaky, 500);
     let (hot_redist, hot_redist_drops) =
         run_pagerank_on::<256>(n, &hot, DanglingMode::Redistribute, 500);
     assert_eq!(hot_leaky_drops, 0);
     assert_eq!(hot_redist_drops, 0);
     let d_zero_hot = max_abs_delta(&normalized(&hot_leaky), &hot_redist);
     println!("P6 hot graph zero-drop: max|normalized(leaky) - redistributed| = {d_zero_hot:.3e}");
-    assert!(d_zero_hot < 1e-3, "equivalence failed on hot graph: {d_zero_hot:e}");
+    assert!(
+        d_zero_hot < 1e-3,
+        "equivalence failed on hot graph: {d_zero_hot:e}"
+    );
 
     let (leaky_d, drops_d) = run_pagerank_on::<4>(n, &hot, DanglingMode::Leaky, 500);
     assert!(drops_d > 0, "with-drops configuration must actually drop");

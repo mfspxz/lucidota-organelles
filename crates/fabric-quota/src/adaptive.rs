@@ -95,8 +95,7 @@ impl AdaptiveThrottle {
 
     fn refill(&mut self, now: UnixMillis) {
         let dt_secs = now.saturating_sub(self.last_ms) as f64 / 1000.0;
-        self.tokens = (self.tokens + dt_secs * self.current_rate)
-            .min(self.current_rate.max(1.0));
+        self.tokens = (self.tokens + dt_secs * self.current_rate).min(self.current_rate.max(1.0));
         self.last_ms = now;
     }
 
@@ -115,8 +114,8 @@ impl AdaptiveThrottle {
     /// A dispatch hit a quota error: multiplicative decrease, floored at min.
     /// The success streak resets — recovery must be re-earned.
     pub fn on_quota_error(&mut self) {
-        self.current_rate = (self.current_rate * self.config.decrease_factor)
-            .max(self.config.min_rate_per_sec);
+        self.current_rate =
+            (self.current_rate * self.config.decrease_factor).max(self.config.min_rate_per_sec);
         self.tokens = self.tokens.min(self.current_rate.max(1.0));
         self.consecutive_successes = 0;
     }
@@ -126,8 +125,7 @@ impl AdaptiveThrottle {
     pub fn on_latency_sample(&mut self, latency_ms: f64) {
         if latency_ms > self.config.latency_threshold_ms {
             let gentle = (1.0 + self.config.decrease_factor) / 2.0;
-            self.current_rate =
-                (self.current_rate * gentle).max(self.config.min_rate_per_sec);
+            self.current_rate = (self.current_rate * gentle).max(self.config.min_rate_per_sec);
             self.consecutive_successes = 0;
         }
     }
@@ -180,7 +178,7 @@ mod tests {
     fn recovery_is_gradual_not_instant() {
         let mut t = AdaptiveThrottle::new(config(), 0).unwrap();
         t.on_quota_error(); // 10 -> 5
-        // one success is not enough (window = 3)
+                            // one success is not enough (window = 3)
         t.on_success();
         assert_eq!(t.current_rate(), 5.0);
         t.on_success();

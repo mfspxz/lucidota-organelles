@@ -118,10 +118,13 @@ mod tests {
     #[test]
     fn check_fits_accepts_within_window() {
         let e = endpoint(1000, 500);
-        assert!(check_fits(&e, &UsageEstimate {
-            input_tokens: 1000,
-            output_tokens: 500
-        })
+        assert!(check_fits(
+            &e,
+            &UsageEstimate {
+                input_tokens: 1000,
+                output_tokens: 500
+            }
+        )
         .is_ok());
     }
 

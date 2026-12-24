@@ -149,7 +149,14 @@ impl ActorClass for PageRank {
         self.emit_contributions(id, state.rank, out);
     }
 
-    fn on_message(&self, _id: u32, state: &mut PrState, msg: f32, _env: &Env, _out: &mut Outbox<f32>) {
+    fn on_message(
+        &self,
+        _id: u32,
+        state: &mut PrState,
+        msg: f32,
+        _env: &Env,
+        _out: &mut Outbox<f32>,
+    ) {
         state.pending += msg;
     }
 
@@ -273,7 +280,13 @@ impl ActorClass for Ledger {
     type State = AccountState;
     type Msg = Transfer;
 
-    fn on_init(&self, _id: u32, _state: &mut AccountState, _env: &Env, _out: &mut Outbox<Transfer>) {
+    fn on_init(
+        &self,
+        _id: u32,
+        _state: &mut AccountState,
+        _env: &Env,
+        _out: &mut Outbox<Transfer>,
+    ) {
     }
 
     fn on_message(
@@ -290,13 +303,7 @@ impl ActorClass for Ledger {
         state.hlc_last = msg.hlc;
     }
 
-    fn on_dropped(
-        &self,
-        _id: u32,
-        state: &mut AccountState,
-        msg: Transfer,
-        _env: &Env,
-    ) {
+    fn on_dropped(&self, _id: u32, state: &mut AccountState, msg: Transfer, _env: &Env) {
         // The transfer never left the sender: refund escrow to the
         // spendable balance. Runs at the start of the phase, before
         // this tick's settle in `on_commit`, so `escrow` still holds
@@ -305,13 +312,7 @@ impl ActorClass for Ledger {
         state.balance += msg.amount;
     }
 
-    fn on_commit(
-        &self,
-        id: u32,
-        state: &mut AccountState,
-        env: &Env,
-        out: &mut Outbox<Transfer>,
-    ) {
+    fn on_commit(&self, id: u32, state: &mut AccountState, env: &Env, out: &mut Outbox<Transfer>) {
         // Settle the previous emission: drops were already refunded
         // via `on_dropped`, so the remaining escrow was delivered.
         state.total_out += state.escrow;

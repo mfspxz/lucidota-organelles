@@ -111,7 +111,14 @@ mod tests {
 
     #[test]
     fn eligible_when_all_requirements_met() {
-        let e = endpoint("ep-a", &["coding", "review"], true, 8000, 2000, QualityTier::High);
+        let e = endpoint(
+            "ep-a",
+            &["coding", "review"],
+            true,
+            8000,
+            2000,
+            QualityTier::High,
+        );
         assert!(endpoint_eligible(&req(), &e));
     }
 
@@ -163,12 +170,26 @@ mod tests {
     fn match_endpoints_is_deterministic_and_sorted() {
         let mut reg = EndpointRegistry::new();
         for id in ["ep-c", "ep-a", "ep-b"] {
-            reg.register(endpoint(id, &["coding"], true, 8000, 2000, QualityTier::High))
-                .unwrap();
+            reg.register(endpoint(
+                id,
+                &["coding"],
+                true,
+                8000,
+                2000,
+                QualityTier::High,
+            ))
+            .unwrap();
         }
         // a low-tier endpoint is registered but must not match a Standard req
-        reg.register(endpoint("ep-0", &["coding"], true, 8000, 2000, QualityTier::Low))
-            .unwrap();
+        reg.register(endpoint(
+            "ep-0",
+            &["coding"],
+            true,
+            8000,
+            2000,
+            QualityTier::Low,
+        ))
+        .unwrap();
         let first = match_endpoints(&req(), &reg);
         let second = match_endpoints(&req(), &reg);
         assert_eq!(first, second);

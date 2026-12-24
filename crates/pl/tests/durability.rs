@@ -70,8 +70,7 @@ fn concurrent_processes_append_atomically() {
     let _guard = LEDGER_LOCK.lock().unwrap();
     // Same guarantee across processes, via the CLI binary under test.
     let path = fresh_ledger("procs");
-    let bin = std::env::var("PL_TEST_BIN")
-        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_pl").to_string());
+    let bin = std::env::var("PL_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_pl").to_string());
     let mut children = vec![];
     for t in 0..4 {
         let bin = bin.clone();

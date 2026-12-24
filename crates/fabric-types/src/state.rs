@@ -92,7 +92,9 @@ mod tests {
         assert!(TaskState::Proposed.transition(TaskState::Running).is_err());
         // backwards out of terminal
         assert!(TaskState::Succeeded.transition(TaskState::Ready).is_err());
-        assert!(TaskState::Cancelled.transition(TaskState::Proposed).is_err());
+        assert!(TaskState::Cancelled
+            .transition(TaskState::Proposed)
+            .is_err());
         // self transitions are not listed
         assert!(TaskState::Ready.transition(TaskState::Ready).is_err());
     }

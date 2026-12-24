@@ -165,11 +165,7 @@ impl ReservationBook {
 
     /// Reconcile after completion: release the reservation and report
     /// reserved-vs-actual so the caller can record true usage.
-    pub fn reconcile(
-        &mut self,
-        id: u64,
-        actual: &CostEstimate,
-    ) -> Result<ReservationDelta> {
+    pub fn reconcile(&mut self, id: u64, actual: &CostEstimate) -> Result<ReservationDelta> {
         let reservation = self.active.remove(&id).ok_or(FabricError::InvalidInput {
             field: "reservation_id",
             reason: format!("unknown reservation {id}"),
@@ -231,7 +227,14 @@ mod tests {
         fn full(max: u64) -> Self {
             let mut m = HashMap::new();
             for kind in LimitSet::all_kinds() {
-                m.insert(kind, QuotaLimit { kind, max: Some(max), window_ms: None });
+                m.insert(
+                    kind,
+                    QuotaLimit {
+                        kind,
+                        max: Some(max),
+                        window_ms: None,
+                    },
+                );
             }
             Self(m)
         }
@@ -246,7 +249,14 @@ mod tests {
                 } else {
                     10_000
                 };
-                m.insert(kind, QuotaLimit { kind, max: Some(max), window_ms: None });
+                m.insert(
+                    kind,
+                    QuotaLimit {
+                        kind,
+                        max: Some(max),
+                        window_ms: None,
+                    },
+                );
             }
             Self(m)
         }

@@ -17,13 +17,22 @@ fn correction_recomputes_only_the_cone_and_matches_oracle() {
     let r = run_correction_scenario(SequentialBackend, SCENARIO_SEED);
 
     assert_eq!(r.dropped, 0, "no message may drop in the scenario");
-    assert!(r.total_conclusions >= 1_000, "scenario must have >= 1,000 conclusions");
+    assert!(
+        r.total_conclusions >= 1_000,
+        "scenario must have >= 1,000 conclusions"
+    );
     // Build: every conclusion computes exactly once.
     assert_eq!(r.build_recompute_events, r.total_conclusions as u64);
     // The correction actually propagated somewhere...
-    assert!(r.recomputed_nodes > 0, "correction must recompute something");
+    assert!(
+        r.recomputed_nodes > 0,
+        "correction must recompute something"
+    );
     // ...but only inside the target's downstream cone...
-    assert_eq!(r.outside_cone_recomputed, 0, "recompute leaked outside the cone");
+    assert_eq!(
+        r.outside_cone_recomputed, 0,
+        "recompute leaked outside the cone"
+    );
     assert!(r.recomputed_nodes <= r.cone_conclusions);
     // ...and the cone is a proper subset of the graph: the region
     // claim is meaningless if everything recomputed.
@@ -68,7 +77,10 @@ fn noop_correction_recomputes_nothing() {
 
     let counters_after: Vec<u64> = eng.states().iter().map(|s| s.recomputes).collect();
     let values_after: Vec<i64> = eng.states().iter().map(|s| s.value).collect();
-    assert_eq!(counters, counters_after, "a no-op correction recomputed something");
+    assert_eq!(
+        counters, counters_after,
+        "a no-op correction recomputed something"
+    );
     assert_eq!(values, values_after);
 }
 
@@ -96,7 +108,11 @@ fn small_graph_exact_region() {
     );
     run_until_quiet(&mut eng, 100);
     let before: Vec<u64> = eng.states().iter().map(|s| s.recomputes).collect();
-    assert_eq!(before, vec![0, 0, 1, 1, 1], "build computes each conclusion once");
+    assert_eq!(
+        before,
+        vec![0, 0, 1, 1, 1],
+        "build computes each conclusion once"
+    );
 
     assert!(eng.inject(0, ScMsg::Correct { new_value: 99 }));
     run_until_quiet(&mut eng, 100);

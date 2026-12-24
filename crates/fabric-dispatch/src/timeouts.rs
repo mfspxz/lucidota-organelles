@@ -139,21 +139,20 @@ mod tests {
 
     #[tokio::test]
     async fn enforce_passes_fast_future() {
-        let r = enforce(TimeoutStage::Connect, 1000, async { Ok::<_, FabricError>(42) }).await;
+        let r = enforce(TimeoutStage::Connect, 1000, async {
+            Ok::<_, FabricError>(42)
+        })
+        .await;
         assert_eq!(r.unwrap(), 42);
     }
 
     #[tokio::test]
     async fn enforce_times_out_pending_future() {
         // Real (short) durations: no test-util feature needed.
-        let r = enforce(
-            TimeoutStage::TotalResponse,
-            50,
-            async {
-                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-                Ok::<_, FabricError>(())
-            },
-        )
+        let r = enforce(TimeoutStage::TotalResponse, 50, async {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            Ok::<_, FabricError>(())
+        })
         .await;
         match r {
             Err(FabricError::Timeout(msg)) => assert!(msg.contains("total-response")),
@@ -163,11 +162,9 @@ mod tests {
 
     #[tokio::test]
     async fn enforce_passes_inner_errors_through() {
-        let r: std::result::Result<(), FabricError> = enforce(
-            TimeoutStage::Task,
-            1000,
-            async { Err(FabricError::TransportFailure("boom".to_string())) },
-        )
+        let r: std::result::Result<(), FabricError> = enforce(TimeoutStage::Task, 1000, async {
+            Err(FabricError::TransportFailure("boom".to_string()))
+        })
         .await;
         assert!(matches!(r, Err(FabricError::TransportFailure(_))));
     }

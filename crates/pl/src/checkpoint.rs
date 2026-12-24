@@ -56,9 +56,9 @@
 //! operator-held wsig key, and never written into any artifact.
 
 use crate::envelope;
-use crate::ledger::{LedgerError, GENESIS};
+use crate::ledger::{GENESIS, LedgerError};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
@@ -79,8 +79,7 @@ pub fn key_path() -> Option<PathBuf> {
 /// Read the configured checkpoint key. Errors are deliberately generic:
 /// key material and key paths never appear in error strings.
 pub fn read_key() -> Result<[u8; 32], String> {
-    let path = key_path()
-        .ok_or_else(|| "checkpoint: no checkpoint key configured".to_string())?;
+    let path = key_path().ok_or_else(|| "checkpoint: no checkpoint key configured".to_string())?;
     let t = std::fs::read_to_string(path)
         .map_err(|_| "checkpoint: checkpoint key unavailable".to_string())?;
     let t = t.trim();
@@ -192,8 +191,7 @@ pub fn verify_checkpoints(
                  but sits after {i} records in this chain (stale or spliced checkpoint)"
             )));
         }
-        let root = strf(e, "root")
-            .ok_or_else(|| fail("checkpoint missing root".into()))?;
+        let root = strf(e, "root").ok_or_else(|| fail("checkpoint missing root".into()))?;
         let expected_root = if i == 0 {
             GENESIS.to_string()
         } else {
@@ -271,8 +269,9 @@ pub fn ed_key_configured() -> bool {
 pub fn read_ed_key() -> Result<SigningKey, String> {
     let raw = std::env::var(CKPT_ED_KEY_ENV)
         .map_err(|_| "checkpoint: no Ed25519 checkpoint key configured".to_string())?;
-    let bytes = hex_decode(&raw)
-        .map_err(|_| "checkpoint: Ed25519 checkpoint key malformed (want 64 hex chars)".to_string())?;
+    let bytes = hex_decode(&raw).map_err(|_| {
+        "checkpoint: Ed25519 checkpoint key malformed (want 64 hex chars)".to_string()
+    })?;
     if bytes.len() != 32 {
         return Err("checkpoint: Ed25519 checkpoint key malformed (want 64 hex chars)".into());
     }
@@ -380,7 +379,9 @@ fn is_ed25519_checkpoint(e: &Map<String, Value>) -> bool {
 
 /// Whether the chain carries any Ed25519 (v2) checkpoint.
 pub fn has_ed25519_checkpoints(entries: &[Map<String, Value>]) -> bool {
-    entries.iter().any(|e| is_checkpoint(e) && is_ed25519_checkpoint(e))
+    entries
+        .iter()
+        .any(|e| is_checkpoint(e) && is_ed25519_checkpoint(e))
 }
 
 /// Line numbers (1-based) of checkpoints carrying no authentication
@@ -392,7 +393,9 @@ pub fn unsigned_checkpoint_lines(entries: &[Map<String, Value>]) -> Vec<usize> {
             continue;
         }
         let mac_signed = e.get("signed").and_then(|v| v.as_bool()) == Some(true)
-            && strf(e, "sig").map(|s| s.starts_with("HS256:")).unwrap_or(false);
+            && strf(e, "sig")
+                .map(|s| s.starts_with("HS256:"))
+                .unwrap_or(false);
         if !mac_signed {
             out.push(i + 1);
         }
@@ -446,9 +449,8 @@ pub fn verify_checkpoints_v2(
                         .into(),
                 )
             })?;
-            let kid = strf(e, "signer_key_id").ok_or_else(|| {
-                fail("checkpoint missing signer_key_id".into())
-            })?;
+            let kid = strf(e, "signer_key_id")
+                .ok_or_else(|| fail("checkpoint missing signer_key_id".into()))?;
             let expected_kid = ed_key_id(vk);
             if kid != expected_kid {
                 return Err(fail(format!(
@@ -467,8 +469,7 @@ pub fn verify_checkpoints_v2(
                      truncated checkpoint)"
                 )));
             }
-            let root = strf(e, "root")
-                .ok_or_else(|| fail("checkpoint missing root".into()))?;
+            let root = strf(e, "root").ok_or_else(|| fail("checkpoint missing root".into()))?;
             let expected_root = if i == 0 {
                 GENESIS.to_string()
             } else {
@@ -483,18 +484,16 @@ pub fn verify_checkpoints_v2(
                         .into(),
                 ));
             }
-            let prev_field = strf(e, "prev_checkpoint").ok_or_else(|| {
-                fail("checkpoint missing prev_checkpoint link".into())
-            })?;
+            let prev_field = strf(e, "prev_checkpoint")
+                .ok_or_else(|| fail("checkpoint missing prev_checkpoint link".into()))?;
             if prev_field != prev_ck {
                 return Err(fail(format!(
                     "checkpoint prev_checkpoint link broken: checkpoint names \
                      {prev_field} but the previous checkpoint in this chain is {prev_ck}"
                 )));
             }
-            let sig_hex = strf(e, "signature").ok_or_else(|| {
-                fail("checkpoint missing signature".into())
-            })?;
+            let sig_hex =
+                strf(e, "signature").ok_or_else(|| fail("checkpoint missing signature".into()))?;
             let sig_bytes = hex_decode(sig_hex)
                 .map_err(|_| fail("checkpoint signature malformed (want 128 hex chars)".into()))?;
             if sig_bytes.len() != 64 {
@@ -509,10 +508,14 @@ pub fn verify_checkpoints_v2(
                 checkpoint_message_v2(root, records, &prev_ck, kid).as_bytes(),
                 &sig,
             )
-            .map_err(|_| fail("checkpoint signature invalid (Ed25519 verification failed)".into()))?;
+            .map_err(|_| {
+                fail("checkpoint signature invalid (Ed25519 verification failed)".into())
+            })?;
             rep.authenticated += 1;
         } else if e.get("signed").and_then(|v| v.as_bool()) == Some(true)
-            && strf(e, "sig").map(|s| s.starts_with("HS256:")).unwrap_or(false)
+            && strf(e, "sig")
+                .map(|s| s.starts_with("HS256:"))
+                .unwrap_or(false)
         {
             rep.mac_signed += 1;
         } else {
@@ -629,7 +632,9 @@ mod tests {
             .iter()
             .map(|e| {
                 let mut m = e.clone();
-                if strf(&m, "kind") == Some("claim") && m.get("seq").and_then(|v| v.as_i64()) == Some(1) {
+                if strf(&m, "kind") == Some("claim")
+                    && m.get("seq").and_then(|v| v.as_i64()) == Some(1)
+                {
                     m.insert("seq".into(), json!(999));
                 }
                 m
@@ -688,7 +693,10 @@ mod tests {
         let base = chain(vec![rec("claim", 0)]);
         let mut m = Map::new();
         m.insert("kind".into(), json!("checkpoint"));
-        m.insert("root".into(), json!(strf(base.last().unwrap(), "hash").unwrap()));
+        m.insert(
+            "root".into(),
+            json!(strf(base.last().unwrap(), "hash").unwrap()),
+        );
         m.insert("signed".into(), json!(false));
         let mut all = base;
         all.push(m);
@@ -851,18 +859,12 @@ mod tests {
     #[test]
     fn v2_forged_signature_fails() {
         let mut entries = honest_v2_chain();
-        let ck_idx = entries
-            .iter()
-            .position(is_ed25519_checkpoint)
-            .unwrap();
+        let ck_idx = entries.iter().position(is_ed25519_checkpoint).unwrap();
         let sig = strf(&entries[ck_idx], "signature").unwrap().to_string();
         let mut chars: Vec<char> = sig.chars().collect();
         let last = chars.len() - 1;
         chars[last] = if chars[last] == '0' { '1' } else { '0' };
-        entries[ck_idx].insert(
-            "signature".into(),
-            json!(chars.iter().collect::<String>()),
-        );
+        entries[ck_idx].insert("signature".into(), json!(chars.iter().collect::<String>()));
         let entries = chain_tail_fix(entries);
         ledger::verify_chain(&entries).unwrap();
         let vk = ed().verifying_key();
@@ -873,10 +875,7 @@ mod tests {
     #[test]
     fn v2_broken_prev_checkpoint_link_fails() {
         let mut entries = honest_v2_chain();
-        let ck2_idx = entries
-            .iter()
-            .rposition(is_ed25519_checkpoint)
-            .unwrap();
+        let ck2_idx = entries.iter().rposition(is_ed25519_checkpoint).unwrap();
         entries[ck2_idx].insert("prev_checkpoint".into(), json!(GENESIS));
         let entries = chain_tail_fix(entries);
         ledger::verify_chain(&entries).unwrap();

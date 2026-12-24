@@ -4,6 +4,7 @@ on:
   pull_request:
 env:
   CARGO_TERM_COLOR: always
+  CARGO_NET_OFFLINE: "false"
 jobs:
   test:
     runs-on: ubuntu-latest

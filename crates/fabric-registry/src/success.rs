@@ -136,7 +136,10 @@ mod tests {
             .unwrap();
         t.record_verified_outcome(&ep(), TaskClass::Review, false, &evidence("sha256:bb"))
             .unwrap();
-        assert_eq!(t.success_rate(&ep(), TaskClass::Implement).unwrap().rate, 1.0);
+        assert_eq!(
+            t.success_rate(&ep(), TaskClass::Implement).unwrap().rate,
+            1.0
+        );
         assert_eq!(t.success_rate(&ep(), TaskClass::Review).unwrap().rate, 0.0);
     }
 

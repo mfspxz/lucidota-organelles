@@ -101,7 +101,10 @@ fn no_digests() -> BTreeSet<[u8; 32]> {
 #[test]
 fn t1_conflict_select() {
     let snap = GraphSnapshot::from_sc_graph(&small_graph());
-    let policy = GovernorPolicy { authority: vec![(7, 10), (9, 1)], ..Default::default() };
+    let policy = GovernorPolicy {
+        authority: vec![(7, 10), (9, 1)],
+        ..Default::default()
+    };
     let mut gov = Governor::new(policy);
 
     // Same evidence node, same pin (head version 0), different
@@ -116,7 +119,11 @@ fn t1_conflict_select() {
 
     let da = gov.journal().decision_for(&a.proposal_id).unwrap();
     let db = gov.journal().decision_for(&b.proposal_id).unwrap();
-    assert_eq!(da.verdict, Verdict::Accept, "higher authority wins under the default preference");
+    assert_eq!(
+        da.verdict,
+        Verdict::Accept,
+        "higher authority wins under the default preference"
+    );
     assert_eq!(da.preference_fired, Some(PreferenceKey::Authority));
     assert_eq!(
         db.verdict,
@@ -125,7 +132,9 @@ fn t1_conflict_select() {
     );
     assert_eq!(
         db.conflicts,
-        vec![Conflict::TargetContention { winner: a.proposal_id }],
+        vec![Conflict::TargetContention {
+            winner: a.proposal_id
+        }],
         "the loser's conflict names the winner"
     );
 
@@ -204,7 +213,9 @@ fn t3_proposals() -> Vec<MergeProposal> {
         MergeKind::EditDependencies,
         4,
         PropositionContext::default(),
-        ProposalPayload::EditDeps { new_deps: vec![2, 3] },
+        ProposalPayload::EditDeps {
+            new_deps: vec![2, 3],
+        },
         0,
         None,
         ext_refs(1, 0x44),
@@ -263,7 +274,10 @@ type T3Decision = ([u8; 32], Verdict, Option<PreferenceKey>, [u8; 32]);
 
 fn t3_run(order: &[MergeProposal]) -> Vec<T3Decision> {
     let snap = GraphSnapshot::from_sc_graph(&small_graph());
-    let policy = GovernorPolicy { authority: vec![(7, 10), (9, 1), (8, 5)], ..Default::default() };
+    let policy = GovernorPolicy {
+        authority: vec![(7, 10), (9, 1), (8, 5)],
+        ..Default::default()
+    };
     let mut gov = Governor::new(policy);
     for p in order {
         gov.submit(1, p.clone());
@@ -272,7 +286,12 @@ fn t3_run(order: &[MergeProposal]) -> Vec<T3Decision> {
     for round in 1..=2u64 {
         let decisions = gov.select(round, &snap, &no_digests());
         for d in &decisions {
-            seq.push((d.proposal_id, d.verdict.clone(), d.preference_fired, d.digest));
+            seq.push((
+                d.proposal_id,
+                d.verdict.clone(),
+                d.preference_fired,
+                d.digest,
+            ));
             if d.verdict == Verdict::Accept {
                 gov.mark_applied(round, &d.proposal_id);
             }
@@ -307,7 +326,10 @@ fn t3_selection_determinism() {
         t3_engine_run(ParallelBackend::new(4), true),
     ];
     for run in &engine_runs[1..] {
-        assert_eq!(run, &engine_runs[0], "engine journal digests identical across backends and arrival orders");
+        assert_eq!(
+            run, &engine_runs[0],
+            "engine journal digests identical across backends and arrival orders"
+        );
     }
 }
 
@@ -318,14 +340,15 @@ fn t3_selection_determinism() {
 fn t3_engine_run<B: graphapp::Backend>(backend: B, swapped: bool) -> Vec<[u8; 32]> {
     let g = small_graph();
     let closure = g.clone();
-    let mut eng = Engine::<SelfCorrect, B, 16>::new(
-        SelfCorrect::new(g.clone()),
-        backend,
-        5,
-        move |id| SelfCorrect::initial_state(&closure, id),
-    );
+    let mut eng =
+        Engine::<SelfCorrect, B, 16>::new(SelfCorrect::new(g.clone()), backend, 5, move |id| {
+            SelfCorrect::initial_state(&closure, id)
+        });
     run_until_quiet(&mut eng, 100);
-    let policy = GovernorPolicy { authority: vec![(7, 10), (9, 1)], ..Default::default() };
+    let policy = GovernorPolicy {
+        authority: vec![(7, 10), (9, 1)],
+        ..Default::default()
+    };
     let mut gov = Governor::new(policy);
     let a = correct(7, 0, 111, 0, ext_refs(1, 0xA1));
     let b = correct(9, 0, 222, 0, ext_refs(3, 0xB2));
@@ -350,7 +373,8 @@ fn t3_engine_run<B: graphapp::Backend>(backend: B, swapped: bool) -> Vec<[u8; 32
     }
     run_until_quiet(&mut eng, 100);
     assert_eq!(
-        eng.states()[0].value, 111,
+        eng.states()[0].value,
+        111,
         "authority winner lands on every backend/order"
     );
     eng.journal().iter().map(|r| r.digest).collect()
@@ -366,12 +390,10 @@ fn t4_run<B: graphapp::Backend>(backend: B) -> (Vec<i64>, Vec<[u8; 32]>, usize, 
     let (target, _cone) = median_cone_evidence(&graph);
     let cone = graph.downstream_cone(target);
     let closure = graph.clone();
-    let mut eng = Engine::<SelfCorrect, B, 16>::new(
-        SelfCorrect::new(graph.clone()),
-        backend,
-        n,
-        move |id| SelfCorrect::initial_state(&closure, id),
-    );
+    let mut eng =
+        Engine::<SelfCorrect, B, 16>::new(SelfCorrect::new(graph.clone()), backend, n, move |id| {
+            SelfCorrect::initial_state(&closure, id)
+        });
     run_until_quiet(&mut eng, 10_000);
     let counters_before: Vec<u64> = eng.states().iter().map(|s| s.recomputes).collect();
     let old_value = eng.states()[target as usize].value;
@@ -419,7 +441,11 @@ fn t4_run<B: graphapp::Backend>(backend: B) -> (Vec<i64>, Vec<[u8; 32]>, usize, 
     }
     let oracle = oracle_values(&graph, &[(target, new_value)]);
     let values: Vec<i64> = eng.states().iter().map(|s| s.value).collect();
-    let mismatches = values.iter().zip(oracle.iter()).filter(|(a, b)| a != b).count();
+    let mismatches = values
+        .iter()
+        .zip(oracle.iter())
+        .filter(|(a, b)| a != b)
+        .count();
     (
         values,
         eng.journal().iter().map(|r| r.digest).collect(),
@@ -431,15 +457,20 @@ fn t4_run<B: graphapp::Backend>(backend: B) -> (Vec<i64>, Vec<[u8; 32]>, usize, 
 #[test]
 fn t4_oracle_equivalence() {
     let (values, digests_seq, mismatches, outside) = t4_run(SequentialBackend);
-    assert_eq!(mismatches, 0, "governed path must equal the from-scratch oracle at all 1,480 nodes");
+    assert_eq!(
+        mismatches, 0,
+        "governed path must equal the from-scratch oracle at all 1,480 nodes"
+    );
     assert_eq!(outside, 0, "governance must not widen the recompute cone");
     assert_eq!(values.len(), 1_480);
 
-    let (values_par, digests_par, mismatches_par, _) =
-        t4_run(ParallelBackend::new(4));
+    let (values_par, digests_par, mismatches_par, _) = t4_run(ParallelBackend::new(4));
     assert_eq!(mismatches_par, 0);
     assert_eq!(values, values_par);
-    assert_eq!(digests_seq, digests_par, "journal determinism with governance in the loop");
+    assert_eq!(
+        digests_seq, digests_par,
+        "journal determinism with governance in the loop"
+    );
 }
 
 // ---------------------------------------------------------------------
@@ -517,15 +548,29 @@ fn t5_cycle_block() {
 
     // Under CyclePolicy::Block the same proposals are Blocked
     // instead — the policy is data, the code path is one.
-    let policy = GovernorPolicy { cycle_policy: CyclePolicy::Block, ..Default::default() };
+    let policy = GovernorPolicy {
+        cycle_policy: CyclePolicy::Block,
+        ..Default::default()
+    };
     let mut gov2 = Governor::new(policy);
     gov2.submit(1, e1.clone());
     gov2.submit(1, e2.clone());
-    gov2.select(1, &GraphSnapshot::from_sc_graph(&small_graph()), &no_digests());
+    gov2.select(
+        1,
+        &GraphSnapshot::from_sc_graph(&small_graph()),
+        &no_digests(),
+    );
     for e in [&e1, &e2] {
         let d = gov2.journal().decision_for(&e.proposal_id).unwrap();
-        assert!(matches!(d.verdict, Verdict::Blocked { .. }), "got {:?}", d.verdict);
-        assert!(gov2.is_pending(&e.proposal_id), "blocked is non-terminal: still pending");
+        assert!(
+            matches!(d.verdict, Verdict::Blocked { .. }),
+            "got {:?}",
+            d.verdict
+        );
+        assert!(
+            gov2.is_pending(&e.proposal_id),
+            "blocked is non-terminal: still pending"
+        );
     }
 }
 
@@ -538,7 +583,10 @@ fn t6_rejection_corpus() {
     // One run containing a contention loser (T1 shape) and a cycle
     // rejection (T5 shape).
     let snap = GraphSnapshot::from_sc_graph(&small_graph());
-    let policy = GovernorPolicy { authority: vec![(7, 10), (9, 1)], ..Default::default() };
+    let policy = GovernorPolicy {
+        authority: vec![(7, 10), (9, 1)],
+        ..Default::default()
+    };
     let mut gov = Governor::new(policy);
     let winner = correct(7, 0, 111, 0, ext_refs(1, 0xA1));
     let loser = correct(9, 0, 222, 0, ext_refs(3, 0xB2));
@@ -555,20 +603,34 @@ fn t6_rejection_corpus() {
     assert_eq!(reader.head_digest(), gov.journal().head_digest());
 
     let corpus = reader.losing_corpus();
-    assert_eq!(corpus.len(), 2, "exactly the two losing proposals form the corpus");
+    assert_eq!(
+        corpus.len(),
+        2,
+        "exactly the two losing proposals form the corpus"
+    );
 
     let (lp, ld) = corpus
         .iter()
         .find(|(p, _)| p.proposal_id == loser.proposal_id)
         .expect("contention loser is in the corpus");
-    assert_eq!(lp.encode(), loser.encode(), "proposal bytes round-trip exactly");
+    assert_eq!(
+        lp.encode(),
+        loser.encode(),
+        "proposal bytes round-trip exactly"
+    );
     assert_eq!(ld.verdict, Verdict::NeedsRebase { onto: 1 });
     assert_eq!(
         ld.conflicts,
-        vec![Conflict::TargetContention { winner: winner.proposal_id }],
+        vec![Conflict::TargetContention {
+            winner: winner.proposal_id
+        }],
         "reason retrievable: contention, winner named"
     );
-    assert_eq!(ld.policy_digest, gov.policy_digest(), "the policy the decision ran under is on the record");
+    assert_eq!(
+        ld.policy_digest,
+        gov.policy_digest(),
+        "the policy the decision ran under is on the record"
+    );
 
     let (cp, cd) = corpus
         .iter()
@@ -576,10 +638,15 @@ fn t6_rejection_corpus() {
         .expect("cycle rejection is in the corpus");
     assert_eq!(cp.encode(), cyc.encode());
     assert!(matches!(cd.verdict, Verdict::Reject { .. }));
-    assert!(cd.conflicts.iter().any(|c| matches!(c, Conflict::DependencyCycle { .. })));
+    assert!(cd
+        .conflicts
+        .iter()
+        .any(|c| matches!(c, Conflict::DependencyCycle { .. })));
 
     // And the winner is NOT in the losing corpus.
-    assert!(corpus.iter().all(|(p, _)| p.proposal_id != winner.proposal_id));
+    assert!(corpus
+        .iter()
+        .all(|(p, _)| p.proposal_id != winner.proposal_id));
 }
 
 // ---------------------------------------------------------------------
@@ -623,12 +690,17 @@ fn t7_preference_is_data() {
     assert_eq!(da.verdict, Verdict::NeedsRebase { onto: 1 });
     assert_eq!(
         da.conflicts,
-        vec![Conflict::TargetContention { winner: b.proposal_id }]
+        vec![Conflict::TargetContention {
+            winner: b.proposal_id
+        }]
     );
 
     // The two runs' policies are different data with different
     // digests, and both digests are on their decisions' records.
-    let policy_t1 = GovernorPolicy { authority: vec![(7, 10), (9, 1)], ..Default::default() };
+    let policy_t1 = GovernorPolicy {
+        authority: vec![(7, 10), (9, 1)],
+        ..Default::default()
+    };
     assert_ne!(policy_t1.digest(), gov.policy_digest());
     assert_eq!(db.policy_digest, gov.policy_digest());
 }
@@ -659,7 +731,11 @@ fn t8_merge_failed_returns_to_pending() {
 
     let d2 = gov.select(3, &snap, &no_digests());
     assert_eq!(d2.len(), 1);
-    assert_eq!(d2[0].verdict, Verdict::Accept, "a failed merge is re-evaluated and re-selected");
+    assert_eq!(
+        d2[0].verdict,
+        Verdict::Accept,
+        "a failed merge is re-evaluated and re-selected"
+    );
 }
 
 // ---------------------------------------------------------------------
@@ -676,7 +752,10 @@ fn t9_context_divergent_proposals_both_land() {
         7,
         MergeKind::CorrectEvidence,
         0,
-        PropositionContext { time_window: 1, ..Default::default() },
+        PropositionContext {
+            time_window: 1,
+            ..Default::default()
+        },
         ProposalPayload::SetValue { new_value: 111 },
         0,
         None,
@@ -687,7 +766,10 @@ fn t9_context_divergent_proposals_both_land() {
         9,
         MergeKind::CorrectEvidence,
         0,
-        PropositionContext { time_window: 2, ..Default::default() },
+        PropositionContext {
+            time_window: 2,
+            ..Default::default()
+        },
         ProposalPayload::SetValue { new_value: 222 },
         0,
         None,
@@ -707,7 +789,9 @@ fn t9_context_divergent_proposals_both_land() {
         );
         assert_eq!(
             d.conflicts,
-            vec![Conflict::ContextDivergent { rival: other.proposal_id }],
+            vec![Conflict::ContextDivergent {
+                rival: other.proposal_id
+            }],
             "the divergence is recorded on the decision, never silently merged"
         );
     }

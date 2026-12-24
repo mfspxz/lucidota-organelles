@@ -8,7 +8,7 @@
 //! dir, never the shared /tmp when it is full.
 
 use pl::projection::{self, BuildMode, BuildOptions};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
@@ -26,7 +26,8 @@ struct TmpDir {
 
 impl TmpDir {
     fn new(tag: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("pl-incr-test-{}-{}", tag, std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("pl-incr-test-{}-{}", tag, std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
         TmpDir { path }

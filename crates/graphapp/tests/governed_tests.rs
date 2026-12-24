@@ -14,7 +14,7 @@
 use graphapp::kernel_export::{decision_claim, export_decision_chain, verify_decision_chain};
 use graphapp::merge::{
     Governor, GovernorPolicy, GraphSnapshot, MergeKind, MergeProposal, NodeSnapshot,
-    PropositionContext, ProposalPayload, Verdict, HOST_PROPOSER,
+    ProposalPayload, PropositionContext, Verdict, HOST_PROPOSER,
 };
 use graphapp::util::hex32;
 use ref_guards::claims::ClaimState;
@@ -23,8 +23,16 @@ use std::collections::BTreeSet;
 fn snap() -> GraphSnapshot {
     GraphSnapshot {
         nodes: vec![
-            NodeSnapshot { value: 0, version: 0, deps: vec![] },
-            NodeSnapshot { value: 0, version: 0, deps: vec![] },
+            NodeSnapshot {
+                value: 0,
+                version: 0,
+                deps: vec![],
+            },
+            NodeSnapshot {
+                value: 0,
+                version: 0,
+                deps: vec![],
+            },
         ],
     }
 }
@@ -73,7 +81,10 @@ fn exported_chain_verifies_under_kernel_records_law() {
         assert_eq!(entry["policy_digest"], hex32(&d.policy_digest));
         assert_eq!(entry["tick"], 1);
     }
-    let verdicts: Vec<&str> = chain.iter().map(|e| e["verdict"].as_str().unwrap()).collect();
+    let verdicts: Vec<&str> = chain
+        .iter()
+        .map(|e| e["verdict"].as_str().unwrap())
+        .collect();
     assert!(verdicts.contains(&"Accept") && verdicts.contains(&"NeedsRebase"));
 }
 
@@ -127,7 +138,10 @@ fn claims_law_governs_exported_decisions() {
         }
         other => panic!("superseded decision must land in SupersededByBypass, got {other:?}"),
     }
-    assert!(!claim_a.promotable(), "a defeated claim never promotes again");
+    assert!(
+        !claim_a.promotable(),
+        "a defeated claim never promotes again"
+    );
     assert!(
         claim_a
             .provenance()
@@ -143,7 +157,10 @@ fn tampered_export_fails_kernel_verification() {
     let mut chain = export_decision_chain(gov.journal()).unwrap();
     chain[0]["tick"] = serde_json::json!(999);
     let err = verify_decision_chain(&chain).unwrap_err();
-    assert!(err.contains("hash mismatch"), "kernel chain law names the break: {err}");
+    assert!(
+        err.contains("hash mismatch"),
+        "kernel chain law names the break: {err}"
+    );
 }
 
 #[test]
@@ -168,5 +185,8 @@ fn smuggled_field_fails_admission_even_when_resealed() {
     // passes) — it is the admission law that refuses it.
     assert!(ref_guards::records::verify_chain(&chain).is_ok());
     let err = verify_decision_chain(&chain).unwrap_err();
-    assert!(err.contains("not allowed"), "admission names the field: {err}");
+    assert!(
+        err.contains("not allowed"),
+        "admission names the field: {err}"
+    );
 }

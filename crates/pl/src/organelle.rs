@@ -26,10 +26,10 @@
 
 use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
 use organelle_manifest::{
-    Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence,
-    MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
+    Authority, Contract, MANIFEST_SCHEMA_VERSION, MutationClass, OrganelleManifest,
+    RECEIPT_ALGORITHM, ReceiptPolicy, Transport, Valence,
 };
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -643,7 +643,7 @@ fn run_audit(ctx: &Ctx, host: &dyn HostRef, mode: &str) -> Result<Value, Organel
         _ => {
             return Err(OrganelleError::failed(
                 "mode must be integrity|semantics|evidence|full|reprobe".to_string(),
-            ))
+            ));
         }
     }
     Ok(json!({
@@ -761,7 +761,7 @@ fn op_envelope(ctx: &Ctx, host: &dyn HostRef, input: &Value) -> Result<Value, Or
                         return Err(OrganelleError::failed(format!(
                             "line {}: not a JSON object",
                             i + 1
-                        )))
+                        )));
                     }
                 }
             }
@@ -943,11 +943,7 @@ impl Organelle for Pl {
             "history" => op_history(&ctx, &input),
             "audit" => run_audit(&ctx, host, &{
                 let m = opt_str(&input, "mode");
-                if m.is_empty() {
-                    "full".to_string()
-                } else {
-                    m
-                }
+                if m.is_empty() { "full".to_string() } else { m }
             }),
             "audit_reprobe" => run_audit(&ctx, host, "reprobe"),
             "export" => Ok(json!(load(&ctx)?)),
@@ -1033,14 +1029,15 @@ mod tests {
         );
         assert_eq!(r["claimed"], true);
         // I7: dup id + different text rejected
-        assert!(host
-            .call(
+        assert!(
+            host.call(
                 &ctx,
                 "pl",
                 "claim",
                 json!({"id": "ORG-1", "text": "different"})
             )
-            .is_err());
+            .is_err()
+        );
         // idempotent same-text re-claim ok
         let r = call(
             "claim",
@@ -1057,14 +1054,15 @@ mod tests {
         );
         assert_eq!(r["asserted"], true);
         // I4: orphan assertion rejected
-        assert!(host
-            .call(
+        assert!(
+            host.call(
                 &ctx,
                 "pl",
                 "assert",
                 json!({"id": "NOPE", "state": "implemented", "evidence": "x"})
             )
-            .is_err());
+            .is_err()
+        );
 
         // verify: File probe is deterministic (path exists, no subprocess)
         let r = call("verify", json!({"id": "ORG-1", "state": "implemented"}));
@@ -1072,11 +1070,12 @@ mod tests {
 
         // reads
         let s = call("status", json!({}));
-        assert!(s
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|c| c["claim_id"] == "ORG-1"));
+        assert!(
+            s.as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["claim_id"] == "ORG-1")
+        );
         let h = call("history", json!({"id": "ORG-1"}));
         assert!(h.as_array().unwrap().len() >= 3);
         let e = call("export", json!({}));

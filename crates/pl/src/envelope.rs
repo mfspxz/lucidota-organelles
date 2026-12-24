@@ -55,9 +55,10 @@ pub const SIG_ALG: &str = "HS256";
 
 fn sig_key_path() -> std::path::PathBuf {
     if let Ok(p) = std::env::var("PL_SIG_KEY")
-        && !p.is_empty() {
-            return std::path::PathBuf::from(p);
-        }
+        && !p.is_empty()
+    {
+        return std::path::PathBuf::from(p);
+    }
     std::path::PathBuf::from("/home/hatch/workspace/keys/PL_SIG_KEY")
 }
 
@@ -299,7 +300,8 @@ pub fn verify_with(key: &[u8], env: &Map<String, Value>) -> Result<(), String> {
             .ok_or_else(|| format!("envelope: missing field {:?}", k))
     };
     let get_str = |k: &str| {
-        get(k)?.as_str()
+        get(k)?
+            .as_str()
             .ok_or_else(|| format!("envelope: field {:?} must be a string", k))
     };
     if get("env")?.as_str() != Some(ENV_VERSION) {
@@ -668,16 +670,19 @@ mod tests {
         .unwrap();
         e.insert("seal".into(), json!(seal));
         let err = verify_with(&TEST_KEY, &e).unwrap_err();
-        assert!(
-            err.contains("visible identity"),
-            "unexpected: {}",
-            err
-        );
+        assert!(err.contains("visible identity"), "unexpected: {}", err);
     }
 
     #[test]
     fn malformed_prev_hash_rejected_at_wrap() {
-        for bad in ["", "not-a-hash", "GENESI", "genesis", &"00".repeat(63), &"zz".repeat(32)] {
+        for bad in [
+            "",
+            "not-a-hash",
+            "GENESI",
+            "genesis",
+            &"00".repeat(63),
+            &"zz".repeat(32),
+        ] {
             assert!(
                 wrap_with(&TEST_KEY, "luci", "c1", "claimed", payload(), bad, "t").is_err(),
                 "prev_hash {bad:?} must be rejected at mint"

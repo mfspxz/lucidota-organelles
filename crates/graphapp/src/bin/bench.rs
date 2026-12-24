@@ -86,12 +86,9 @@ fn main() {
     );
 
     // Footprints of the other two example classes (small instances).
-    let ledger = Engine::<_, _, 64>::new(
-        Ledger::new(4),
-        SequentialBackend,
-        4,
-        |_| AccountState::endowed(),
-    );
+    let ledger = Engine::<_, _, 64>::new(Ledger::new(4), SequentialBackend, 4, |_| {
+        AccountState::endowed()
+    });
     println!(
         "bytes/actor: pagerank(C=64)={} ledger(C=64)={} counter(C=64)={}",
         {

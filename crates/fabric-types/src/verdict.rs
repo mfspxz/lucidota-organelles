@@ -69,7 +69,10 @@ mod tests {
 
     #[test]
     fn serializes_as_names() {
-        assert_eq!(serde_json::to_string(&Verdict::Inconclusive).unwrap(), "\"INCONCLUSIVE\"");
+        assert_eq!(
+            serde_json::to_string(&Verdict::Inconclusive).unwrap(),
+            "\"INCONCLUSIVE\""
+        );
         assert_eq!(
             serde_json::to_string(&FailureKind::QuotaExhausted).unwrap(),
             "\"QUOTA_EXHAUSTED\""

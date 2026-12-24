@@ -205,7 +205,14 @@ mod tests {
             Some(0.003),
         ));
         log.record(UsageRecord::failure(ep("a"), 3000, "timeout", Some(5000)));
-        log.record(UsageRecord::success(ep("b"), 4000, Some(10), Some(5), None, None));
+        log.record(UsageRecord::success(
+            ep("b"),
+            4000,
+            Some(10),
+            Some(5),
+            None,
+            None,
+        ));
 
         let t = log.totals(&ep("a"));
         assert_eq!(t.requests, 3);
@@ -245,7 +252,14 @@ mod tests {
     #[test]
     fn endpoints_are_isolated() {
         let mut log = UsageLog::new();
-        log.record(UsageRecord::success(ep("a"), 0, Some(1), Some(1), None, None));
+        log.record(UsageRecord::success(
+            ep("a"),
+            0,
+            Some(1),
+            Some(1),
+            None,
+            None,
+        ));
         let t = log.totals(&ep("b"));
         assert_eq!(t.requests, 0);
         assert_eq!(log.for_endpoint(&ep("a")).count(), 1);

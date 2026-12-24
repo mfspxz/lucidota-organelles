@@ -162,7 +162,11 @@ impl<'a> Ctx<'a> {
         match schema {
             serde_json::Value::Bool(true) => {}
             serde_json::Value::Bool(false) => {
-                fail(errors, "false-schema", "instance rejected by `false` schema".to_string());
+                fail(
+                    errors,
+                    "false-schema",
+                    "instance rejected by `false` schema".to_string(),
+                );
             }
             serde_json::Value::Object(map) => {
                 // $ref first (siblings apply too, per 2020-12).
@@ -205,7 +209,10 @@ impl<'a> Ctx<'a> {
                 self.check_combinators(map, instance, path, errors);
                 if let Some(cond) = map.get("if") {
                     let mut tmp = Vec::new();
-                    let mut sub = Ctx { root: self.root, depth: self.depth + 1 };
+                    let mut sub = Ctx {
+                        root: self.root,
+                        depth: self.depth + 1,
+                    };
                     sub.validate_schema(cond, instance, path, &mut tmp);
                     let branch = if tmp.is_empty() { "then" } else { "else" };
                     if let Some(b) = map.get(branch) {
@@ -214,14 +221,25 @@ impl<'a> Ctx<'a> {
                 }
                 if let Some(n) = map.get("not") {
                     let mut tmp = Vec::new();
-                    let mut sub = Ctx { root: self.root, depth: self.depth + 1 };
+                    let mut sub = Ctx {
+                        root: self.root,
+                        depth: self.depth + 1,
+                    };
                     sub.validate_schema(n, instance, path, &mut tmp);
                     if tmp.is_empty() {
-                        fail(errors, "not", "instance matches forbidden `not` schema".to_string());
+                        fail(
+                            errors,
+                            "not",
+                            "instance matches forbidden `not` schema".to_string(),
+                        );
                     }
                 }
             }
-            _ => fail(errors, "$schema", "schema must be object or boolean".to_string()),
+            _ => fail(
+                errors,
+                "$schema",
+                "schema must be object or boolean".to_string(),
+            ),
         }
     }
 
@@ -300,7 +318,8 @@ impl<'a> Ctx<'a> {
                         keyword: "additionalProperties".to_string(),
                         message: format!("additional property `{k}` not allowed"),
                     }),
-                    Some(sub @ serde_json::Value::Object(_)) | Some(sub @ serde_json::Value::Bool(_)) => {
+                    Some(sub @ serde_json::Value::Object(_))
+                    | Some(sub @ serde_json::Value::Bool(_)) => {
                         self.validate_schema(sub, v, &child, errors)
                     }
                     _ => {}
@@ -309,7 +328,11 @@ impl<'a> Ctx<'a> {
         }
         for (k, limit) in [("minProperties", true), ("maxProperties", false)] {
             if let Some(n) = map.get(k).and_then(|v| v.as_u64()) {
-                let bad = if limit { (obj.len() as u64) < n } else { (obj.len() as u64) > n };
+                let bad = if limit {
+                    (obj.len() as u64) < n
+                } else {
+                    (obj.len() as u64) > n
+                };
                 if bad {
                     errors.push(ValidationError {
                         path: path.to_string(),
@@ -348,7 +371,11 @@ impl<'a> Ctx<'a> {
         }
         for (k, is_min) in [("minItems", true), ("maxItems", false)] {
             if let Some(n) = map.get(k).and_then(|v| v.as_u64()) {
-                let bad = if is_min { (arr.len() as u64) < n } else { (arr.len() as u64) > n };
+                let bad = if is_min {
+                    (arr.len() as u64) < n
+                } else {
+                    (arr.len() as u64) > n
+                };
                 if bad {
                     errors.push(ValidationError {
                         path: path.to_string(),
@@ -428,15 +455,30 @@ impl<'a> Ctx<'a> {
             check(errors, "maximum", f <= m, format!("{f} > maximum {m}"));
         }
         if let Some(m) = map.get("exclusiveMinimum").and_then(|v| v.as_f64()) {
-            check(errors, "exclusiveMinimum", f > m, format!("{f} <= exclusiveMinimum {m}"));
+            check(
+                errors,
+                "exclusiveMinimum",
+                f > m,
+                format!("{f} <= exclusiveMinimum {m}"),
+            );
         }
         if let Some(m) = map.get("exclusiveMaximum").and_then(|v| v.as_f64()) {
-            check(errors, "exclusiveMaximum", f < m, format!("{f} >= exclusiveMaximum {m}"));
+            check(
+                errors,
+                "exclusiveMaximum",
+                f < m,
+                format!("{f} >= exclusiveMaximum {m}"),
+            );
         }
         if let Some(m) = map.get("multipleOf").and_then(|v| v.as_f64()) {
             if m != 0.0 {
                 let q = f / m;
-                check(errors, "multipleOf", (q - q.round()).abs() < 1e-9, format!("{f} not a multiple of {m}"));
+                check(
+                    errors,
+                    "multipleOf",
+                    (q - q.round()).abs() < 1e-9,
+                    format!("{f} not a multiple of {m}"),
+                );
             }
         }
     }
@@ -642,7 +684,11 @@ impl SimplePattern {
             };
             atoms.push((atom, quant));
         }
-        Some(Self { atoms, anchored_start, anchored_end })
+        Some(Self {
+            atoms,
+            anchored_start,
+            anchored_end,
+        })
     }
 
     fn matches_anywhere(&self, text: &str) -> bool {
@@ -762,7 +808,9 @@ mod tests {
         let errs = v.validate(&json!({})).unwrap_err();
         assert!(errs.iter().any(|e| e.keyword == "required"));
         let errs = v.validate(&json!({"name": 42})).unwrap_err();
-        assert!(errs.iter().any(|e| e.keyword == "type" && e.path == "$.name"));
+        assert!(errs
+            .iter()
+            .any(|e| e.keyword == "type" && e.path == "$.name"));
     }
 
     #[test]
@@ -837,8 +885,12 @@ mod tests {
 
     #[test]
     fn boolean_schemas() {
-        assert!(schema(json!(true)).validate(&json!({"anything": 1})).is_ok());
-        assert!(schema(json!(false)).validate(&json!({"anything": 1})).is_err());
+        assert!(schema(json!(true))
+            .validate(&json!({"anything": 1}))
+            .is_ok());
+        assert!(schema(json!(false))
+            .validate(&json!({"anything": 1}))
+            .is_err());
     }
 
     #[test]

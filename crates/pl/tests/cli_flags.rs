@@ -6,7 +6,7 @@
 //! temp dir; `PL_LEDGER` is pointed at a scratch path so no test can ever
 //! touch the production ledger.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -15,8 +15,7 @@ fn pl_bin() -> PathBuf {
 }
 
 fn tmpdir(tag: &str) -> PathBuf {
-    let d =
-        std::env::temp_dir().join(format!("pl-flags-test-{}-{}", tag, std::process::id()));
+    let d = std::env::temp_dir().join(format!("pl-flags-test-{}-{}", tag, std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
@@ -61,8 +60,7 @@ fn build(dir: &Path, ledger: &Path, out: &Path, extra: &[&str]) -> Output {
 
 /// Tamper the checkpoint tip so the continuity check fails.
 fn tamper_tip(out: &Path) {
-    let mut doc: Value =
-        serde_json::from_str(&std::fs::read_to_string(out).unwrap()).unwrap();
+    let mut doc: Value = serde_json::from_str(&std::fs::read_to_string(out).unwrap()).unwrap();
     doc["_meta"]["ledger_hash"] = json!("tampered-tip-000000000000");
     std::fs::write(out, serde_json::to_string(&doc).unwrap()).unwrap();
 }
@@ -157,7 +155,11 @@ fn t010_3_bad_flag_value_is_usage_error() {
         );
     }
     // accepted spellings
-    for good in ["no_full_fallback=0", "force_full=false", "no_full_fallback=NO"] {
+    for good in [
+        "no_full_fallback=0",
+        "force_full=false",
+        "no_full_fallback=NO",
+    ] {
         let st = build(&d, &lp, &out, &[good]);
         assert!(
             st.status.success(),

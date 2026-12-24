@@ -112,21 +112,14 @@ impl StatsTable {
     }
 
     /// Borrow the stats for a pair, if any samples exist.
-    pub fn get(
-        &self,
-        endpoint: &EndpointId,
-        class: &TaskClass,
-    ) -> Option<&RollingStats> {
+    pub fn get(&self, endpoint: &EndpointId, class: &TaskClass) -> Option<&RollingStats> {
         self.table.get(&(endpoint.clone(), class.clone()))
     }
 
     /// All pairs with samples, in deterministic (endpoint, class-name) order.
     pub fn pairs(&self) -> Vec<(&EndpointId, &TaskClass)> {
-        let mut out: Vec<(&EndpointId, &TaskClass)> = self
-            .table
-            .keys()
-            .map(|(e, c)| (e, c))
-            .collect();
+        let mut out: Vec<(&EndpointId, &TaskClass)> =
+            self.table.keys().map(|(e, c)| (e, c)).collect();
         out.sort_by(|a, b| a.0.cmp(b.0).then(a.1.name().cmp(b.1.name())));
         out
     }
@@ -193,9 +186,14 @@ mod tests {
         t.record(id("ep-a"), TaskClass::Implement, 10.0, true);
         t.record(id("ep-a"), TaskClass::Review, 50.0, false);
         t.record(id("ep-b"), TaskClass::Implement, 12.0, true);
-        assert_eq!(t.get(&id("ep-a"), &TaskClass::Implement).unwrap().mean(), Some(10.0));
         assert_eq!(
-            t.get(&id("ep-a"), &TaskClass::Review).unwrap().completion_rate(),
+            t.get(&id("ep-a"), &TaskClass::Implement).unwrap().mean(),
+            Some(10.0)
+        );
+        assert_eq!(
+            t.get(&id("ep-a"), &TaskClass::Review)
+                .unwrap()
+                .completion_rate(),
             Some(0.0)
         );
         assert!(t.get(&id("ep-b"), &TaskClass::Review).is_none());

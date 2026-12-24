@@ -477,9 +477,9 @@ impl MergeKind {
     /// site (spec §4.1).
     pub fn permission_class(&self) -> PermissionClass {
         match self {
-            MergeKind::CorrectEvidence
-            | MergeKind::SetConclusion
-            | MergeKind::EditDependencies => PermissionClass::LogicalInference,
+            MergeKind::CorrectEvidence | MergeKind::SetConclusion | MergeKind::EditDependencies => {
+                PermissionClass::LogicalInference
+            }
             MergeKind::PromoteOpinion => PermissionClass::CanonicalPromotion,
         }
     }
@@ -647,7 +647,11 @@ impl MergeProposal {
         mut evidence_refs: Vec<EvidenceRef>,
         mut depends_on: Vec<[u8; 32]>,
     ) -> MergeProposal {
-        evidence_refs.sort_by(|a, b| a.digest.cmp(&b.digest).then(a.class.tag().cmp(&b.class.tag())));
+        evidence_refs.sort_by(|a, b| {
+            a.digest
+                .cmp(&b.digest)
+                .then(a.class.tag().cmp(&b.class.tag()))
+        });
         evidence_refs.dedup();
         depends_on.sort();
         depends_on.dedup();
@@ -851,12 +855,8 @@ impl Conflict {
                 }
                 Conflict::DependencyCycle { cycle }
             }
-            4 => Conflict::PolicyViolation {
-                rule: r.string()?,
-            },
-            5 => Conflict::ContextDivergent {
-                rival: r.digest()?,
-            },
+            4 => Conflict::PolicyViolation { rule: r.string()? },
+            5 => Conflict::ContextDivergent { rival: r.digest()? },
             _ => return Err(()),
         })
     }
@@ -1474,7 +1474,10 @@ impl MergeJournal {
     }
     /// The latest decision for one proposal, if any.
     pub fn decision_for(&self, id: &[u8; 32]) -> Option<&DecisionRecord> {
-        self.decisions().into_iter().rev().find(|d| &d.proposal_id == id)
+        self.decisions()
+            .into_iter()
+            .rev()
+            .find(|d| &d.proposal_id == id)
     }
     /// The Subtle Knife corpus proper: every proposal whose latest
     /// decision is not `Accept`, with its full bytes and its
@@ -1747,7 +1750,7 @@ impl Governor {
             preference_fired,
             displaced,
             policy_digest: self.policy_digest,
-            parent: None,       // set by seal()
+            parent: None,        // set by seal()
             grant_checked: None, // set by seal()
             digest: [0u8; 32],
         }
@@ -1759,7 +1762,9 @@ impl Governor {
         match self.policy.loser_disposition {
             LoserDisposition::NeedsRebase => Verdict::NeedsRebase { onto },
             LoserDisposition::Reject => Verdict::Reject {
-                reason: format!("losing correction ({what}) rejected under the policy's loser disposition"),
+                reason: format!(
+                    "losing correction ({what}) rejected under the policy's loser disposition"
+                ),
                 rule: "loser-disposition".to_string(),
             },
         }
@@ -1789,7 +1794,11 @@ impl Governor {
                 }
             };
             if x != y {
-                return if x > y { (a, Some(*key)) } else { (b, Some(*key)) };
+                return if x > y {
+                    (a, Some(*key))
+                } else {
+                    (b, Some(*key))
+                };
             }
         }
         if a.proposal_id <= b.proposal_id {
@@ -1861,9 +1870,7 @@ impl Governor {
             );
         }
         let Some(grant) = self.grants.get(&grant_id) else {
-            return Err(
-                "grant_ref names no grant issued in this journal".to_string(),
-            );
+            return Err("grant_ref names no grant issued in this journal".to_string());
         };
         if grant.permission_class != exercised {
             return Err(format!(
@@ -2173,9 +2180,7 @@ impl Governor {
             }
         }
         let gone = |id: &[u8; 32]| {
-            refused.contains(id)
-                || displaced_by.contains_key(id)
-                || race_losers.contains_key(id)
+            refused.contains(id) || displaced_by.contains_key(id) || race_losers.contains_key(id)
         };
 
         // -- Individual gates --------------------------------------
@@ -2237,7 +2242,10 @@ impl Governor {
             // Well-formedness: payload must match kind; target must
             // exist.
             let malformed: Option<String> = match (&p.kind, &p.payload) {
-                (MergeKind::CorrectEvidence | MergeKind::SetConclusion, ProposalPayload::SetValue { .. }) => None,
+                (
+                    MergeKind::CorrectEvidence | MergeKind::SetConclusion,
+                    ProposalPayload::SetValue { .. },
+                ) => None,
                 (MergeKind::EditDependencies, ProposalPayload::EditDeps { .. }) => None,
                 _ => Some("payload-kind-mismatch".to_string()),
             }
@@ -2273,10 +2281,9 @@ impl Governor {
             // verified against the trusted journal; external refs
             // are pinned but unverifiable — RT-A2-002, stated not
             // solved.
-            let bad_ref = p
-                .evidence_refs
-                .iter()
-                .find(|e| e.class == EvidenceClass::JournalInternal && !journal_digests.contains(&e.digest));
+            let bad_ref = p.evidence_refs.iter().find(|e| {
+                e.class == EvidenceClass::JournalInternal && !journal_digests.contains(&e.digest)
+            });
             if bad_ref.is_some() {
                 let d = self.decision(
                     tick,
@@ -2351,7 +2358,9 @@ impl Governor {
                     }
                     let (a, b) = (&candidates[i].p, &candidates[j].p);
                     if a.target == b.target && !a.context.equivalent(&b.context) {
-                        notes[i].push(Conflict::ContextDivergent { rival: b.proposal_id });
+                        notes[i].push(Conflict::ContextDivergent {
+                            rival: b.proposal_id,
+                        });
                     }
                 }
             }
@@ -2428,8 +2437,7 @@ impl Governor {
         // canonical order, against a working topology: an edit that
         // closes a cycle is refused per the cycle policy, naming
         // the cycle; value-write winners are accepted directly.
-        let mut working_deps: Vec<Vec<u32>> =
-            snap.nodes.iter().map(|n| n.deps.clone()).collect();
+        let mut working_deps: Vec<Vec<u32>> = snap.nodes.iter().map(|n| n.deps.clone()).collect();
         let mut ordered_winners = winner_idx.clone();
         ordered_winners.sort_by_key(|&i| candidates[i].p.canonical_key());
         for &i in &ordered_winners {
@@ -2577,7 +2585,9 @@ fn find_cycle_through(deps: &[Vec<u32>], start: u32) -> Option<Vec<u32>> {
 pub fn application_message(p: &MergeProposal) -> Option<ScMsg> {
     match (&p.kind, &p.payload) {
         (MergeKind::CorrectEvidence, ProposalPayload::SetValue { new_value }) => {
-            Some(ScMsg::Correct { new_value: *new_value })
+            Some(ScMsg::Correct {
+                new_value: *new_value,
+            })
         }
         _ => None,
     }
@@ -2612,16 +2622,36 @@ pub mod kernel_export {
     pub const DECISION_KIND: &str = "decision";
     /// Fields an exported decision must carry, non-empty (§56 admission).
     pub const DECISION_REQUIRED: &[&str] = &[
-        "kind", "proposal_id", "tick", "verdict", "policy_digest", "decision_digest",
+        "kind",
+        "proposal_id",
+        "tick",
+        "verdict",
+        "policy_digest",
+        "decision_digest",
     ];
     /// Every field an exported decision may carry — the allowlist.
     /// Anything else is rejected at admission, since unknown fields
     /// can smuggle semantics into a governing record.
     pub const DECISION_ALLOWED: &[&str] = &[
-        "kind", "proposal_id", "tick", "verdict", "reject_reason", "reject_rule",
-        "blocked_by", "rebase_onto", "superseded_by", "conflicts_count",
-        "conflicts_digest", "preference_fired", "displaced", "policy_digest",
-        "parent", "grant_checked", "decision_digest", "prev_hash", "hash",
+        "kind",
+        "proposal_id",
+        "tick",
+        "verdict",
+        "reject_reason",
+        "reject_rule",
+        "blocked_by",
+        "rebase_onto",
+        "superseded_by",
+        "conflicts_count",
+        "conflicts_digest",
+        "preference_fired",
+        "displaced",
+        "policy_digest",
+        "parent",
+        "grant_checked",
+        "decision_digest",
+        "prev_hash",
+        "hash",
     ];
 
     fn opt_hex(d: &Option<[u8; 32]>) -> Value {
@@ -2807,8 +2837,11 @@ pub mod kernel_export {
     /// journal — a defeat attributed to a proposal the journal never
     /// decided is refused, not exported.
     pub fn decision_claims(journal: &MergeJournal) -> Result<Vec<Claim>, ClaimError> {
-        let decided: std::collections::BTreeSet<String> =
-            journal.decisions().iter().map(|d| hex32(&d.proposal_id)).collect();
+        let decided: std::collections::BTreeSet<String> = journal
+            .decisions()
+            .iter()
+            .map(|d| hex32(&d.proposal_id))
+            .collect();
         let resolve = |entry: &str| {
             if decided.contains(entry) {
                 EvidenceVerdict::Proven
@@ -2816,7 +2849,11 @@ pub mod kernel_export {
                 EvidenceVerdict::Unknown
             }
         };
-        journal.decisions().iter().map(|d| decision_claim_with(d, &resolve)).collect()
+        journal
+            .decisions()
+            .iter()
+            .map(|d| decision_claim_with(d, &resolve))
+            .collect()
     }
 
     impl Governor {

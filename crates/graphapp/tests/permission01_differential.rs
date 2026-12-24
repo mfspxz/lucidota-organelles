@@ -10,8 +10,8 @@
 
 use graphapp::merge::{
     EvidenceClass, EvidenceRef, Governor, GovernorPolicy, Grant, GrantScope, GraphSnapshot,
-    MergeKind, MergeProposal, NodeSnapshot, PermissionClass, ProposalPayload,
-    PropositionContext, Verdict,
+    MergeKind, MergeProposal, NodeSnapshot, PermissionClass, ProposalPayload, PropositionContext,
+    Verdict,
 };
 use graphapp::selfcorrect::ScGraph;
 use graphapp::sha256::sha256;
@@ -50,7 +50,10 @@ fn no_digests() -> BTreeSet<[u8; 32]> {
 }
 
 fn enforcing_policy() -> GovernorPolicy {
-    GovernorPolicy { enforce_permissions: true, ..Default::default() }
+    GovernorPolicy {
+        enforce_permissions: true,
+        ..Default::default()
+    }
 }
 
 fn grant(
@@ -60,7 +63,9 @@ fn grant(
     context: PropositionContext,
     issued_at: u64,
 ) -> Grant {
-    Grant::new(subject, class, scope, context, ISSUER, issued_at, None, None)
+    Grant::new(
+        subject, class, scope, context, ISSUER, issued_at, None, None,
+    )
 }
 
 fn correct(
@@ -120,7 +125,13 @@ fn governor_a() -> Governor {
     let mut gov = Governor::new(policy);
     let ctx = PropositionContext::default();
 
-    let qe = grant(9, PermissionClass::QueryExpansion, GrantScope::ContextWide, ctx, 1);
+    let qe = grant(
+        9,
+        PermissionClass::QueryExpansion,
+        GrantScope::ContextWide,
+        ctx,
+        1,
+    );
     let expired = Grant::new(
         5,
         PermissionClass::LogicalInference,
@@ -131,8 +142,20 @@ fn governor_a() -> Governor {
         Some(2),
         None,
     );
-    let good = grant(7, PermissionClass::LogicalInference, GrantScope::ContextWide, ctx, 1);
-    let cp = grant(8, PermissionClass::CanonicalPromotion, GrantScope::ContextWide, ctx, 1);
+    let good = grant(
+        7,
+        PermissionClass::LogicalInference,
+        GrantScope::ContextWide,
+        ctx,
+        1,
+    );
+    let cp = grant(
+        8,
+        PermissionClass::CanonicalPromotion,
+        GrantScope::ContextWide,
+        ctx,
+        1,
+    );
     gov.issue_grant(1, qe.clone());
     gov.issue_grant(1, expired.clone());
     gov.issue_grant(1, good.clone());
@@ -171,9 +194,21 @@ fn governor_a() -> Governor {
 
     // Context equivalence: grant for window 1, proposal in window 2
     // refused; same grant in window 1 accepted.
-    let w1 = PropositionContext { time_window: 1, ..Default::default() };
-    let w2 = PropositionContext { time_window: 2, ..Default::default() };
-    let gw = grant(7, PermissionClass::LogicalInference, GrantScope::ContextWide, w1, 1);
+    let w1 = PropositionContext {
+        time_window: 1,
+        ..Default::default()
+    };
+    let w2 = PropositionContext {
+        time_window: 2,
+        ..Default::default()
+    };
+    let gw = grant(
+        7,
+        PermissionClass::LogicalInference,
+        GrantScope::ContextWide,
+        w1,
+        1,
+    );
     gov.issue_grant(7, gw.clone());
     let wrong = MergeProposal::new(
         7,
@@ -204,7 +239,13 @@ fn governor_a() -> Governor {
     drain(&mut gov, &snap, 8);
 
     // Supersession pair, both granted.
-    let g8 = grant(8, PermissionClass::LogicalInference, GrantScope::ContextWide, ctx, 1);
+    let g8 = grant(
+        8,
+        PermissionClass::LogicalInference,
+        GrantScope::ContextWide,
+        ctx,
+        1,
+    );
     gov.issue_grant(9, g8.clone());
     let s1 = correct(7, 0, 100, 0, ext_refs(1, 0x11)).with_grant_ref(Some(good.grant_id));
     let s2 = MergeProposal::new(
@@ -275,10 +316,14 @@ fn governor_a() -> Governor {
     // (Blocked proposals still report is_pending: a Blocked
     // decision is sealed but the proposal stays live for
     // unblocking. The assertion is on sealed decisions existing.)
-    let d2 = gov.journal().decision_for(&c2.proposal_id).expect("c2 decided");
+    let d2 = gov
+        .journal()
+        .decision_for(&c2.proposal_id)
+        .expect("c2 decided");
     assert!(
         matches!(&d2.verdict, Verdict::Reject { rule, .. } if rule == "PERMISSION-01"),
-        "c2 refused at PERMISSION-01, got {:?}", d2.verdict
+        "c2 refused at PERMISSION-01, got {:?}",
+        d2.verdict
     );
     for (name, p) in [("c1", &c1), ("c3", &c3)] {
         let d = gov
@@ -287,7 +332,8 @@ fn governor_a() -> Governor {
             .unwrap_or_else(|| panic!("{name} has a sealed decision"));
         assert!(
             matches!(d.verdict, Verdict::Blocked { .. }),
-            "{name} is Blocked by the refused dep, got {:?}", d.verdict
+            "{name} is Blocked by the refused dep, got {:?}",
+            d.verdict
         );
     }
     gov
@@ -301,8 +347,20 @@ fn governor_b() -> Governor {
     policy.effect_wired_targets = vec![3];
     let mut gov = Governor::new(policy);
     let ctx = PropositionContext::default();
-    let li = grant(7, PermissionClass::LogicalInference, GrantScope::ContextWide, ctx, 1);
-    let ec = grant(7, PermissionClass::Execution, GrantScope::ContextWide, ctx, 1);
+    let li = grant(
+        7,
+        PermissionClass::LogicalInference,
+        GrantScope::ContextWide,
+        ctx,
+        1,
+    );
+    let ec = grant(
+        7,
+        PermissionClass::Execution,
+        GrantScope::ContextWide,
+        ctx,
+        1,
+    );
     gov.issue_grant(1, li.clone());
     gov.issue_grant(1, ec.clone());
     let base = MergeProposal::new(
@@ -331,10 +389,26 @@ fn governor_b() -> Governor {
 fn governor_c() -> Governor {
     let snap = GraphSnapshot {
         nodes: vec![
-            NodeSnapshot { value: 10, version: 0, deps: vec![] },
-            NodeSnapshot { value: 20, version: 0, deps: vec![] },
-            NodeSnapshot { value: 0, version: 0, deps: vec![0, 1] },
-            NodeSnapshot { value: 0, version: 0, deps: vec![1] },
+            NodeSnapshot {
+                value: 10,
+                version: 0,
+                deps: vec![],
+            },
+            NodeSnapshot {
+                value: 20,
+                version: 0,
+                deps: vec![],
+            },
+            NodeSnapshot {
+                value: 0,
+                version: 0,
+                deps: vec![0, 1],
+            },
+            NodeSnapshot {
+                value: 0,
+                version: 0,
+                deps: vec![1],
+            },
         ],
     };
     let mut gov = Governor::new(enforcing_policy());
@@ -344,9 +418,27 @@ fn governor_c() -> Governor {
         (1, PermissionClass::LogicalInference),
         (1, PermissionClass::CanonicalPromotion),
     ] {
-        gov.issue_grant(1, Grant::new(42, class, GrantScope::Target(node), ctx, ISSUER, 1, None, None));
+        gov.issue_grant(
+            1,
+            Grant::new(
+                42,
+                class,
+                GrantScope::Target(node),
+                ctx,
+                ISSUER,
+                1,
+                None,
+                None,
+            ),
+        );
     }
-    let promoter = grant(7, PermissionClass::CanonicalPromotion, GrantScope::ContextWide, ctx, 1);
+    let promoter = grant(
+        7,
+        PermissionClass::CanonicalPromotion,
+        GrantScope::ContextWide,
+        ctx,
+        1,
+    );
     gov.issue_grant(1, promoter.clone());
     let promote = |target: u32| {
         MergeProposal::new(

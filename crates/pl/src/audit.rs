@@ -165,12 +165,14 @@ pub fn semantics(entries: &[Map<String, Value>], rep: &mut Report) {
                             rep.fail(format!("semantics: line {} invalid result {:?}", ln, r));
                         }
                         if let Some((pln, pr)) = last_result.get(&key)
-                            && pr == "pass" && r != "pass" {
-                                rep.warn(format!(
-                                    "semantics: line {} REGRESSION — {}:{} was pass at line {}, now {}",
-                                    ln, cid, dim, pln, r
-                                ));
-                            }
+                            && pr == "pass"
+                            && r != "pass"
+                        {
+                            rep.warn(format!(
+                                "semantics: line {} REGRESSION — {}:{} was pass at line {}, now {}",
+                                ln, cid, dim, pln, r
+                            ));
+                        }
                         last_result.insert(key, (ln, r));
                     }
                     // I5: VERIFIED must come from a verification event — structural,

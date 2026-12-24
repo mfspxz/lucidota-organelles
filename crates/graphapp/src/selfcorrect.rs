@@ -80,7 +80,10 @@ pub fn conclude(cache: &[Option<(i64, u64)>]) -> i64 {
     let mut acc: u64 = 0x243F_6A88_85A3_08D3;
     for (i, slot) in cache.iter().enumerate() {
         let (v, _) = slot.expect("conclude called only when every slot has reported");
-        acc = mix(acc, (v as u64) ^ (i as u64).wrapping_mul(0x2545_F491_4F6C_DD1D));
+        acc = mix(
+            acc,
+            (v as u64) ^ (i as u64).wrapping_mul(0x2545_F491_4F6C_DD1D),
+        );
     }
     (acc % CONCLUDE_MOD) as i64
 }
@@ -265,7 +268,11 @@ impl ActorClass for SelfCorrect {
         out: &mut Outbox<ScMsg>,
     ) {
         match msg {
-            ScMsg::Update { value, version, slot } => {
+            ScMsg::Update {
+                value,
+                version,
+                slot,
+            } => {
                 let s = slot as usize;
                 if s < state.cache.len() {
                     state.cache[s] = Some((value, version));
@@ -406,9 +413,19 @@ pub fn build_scenario(seed: u64) -> ScGraph {
             let id = layer_start(l) + j;
             layer[id as usize] = l;
             let mut chosen: Vec<u32> = Vec::with_capacity(DEPS_PER_NODE);
-            chosen.push(pick(&mut rng, layer_start(l - 1), layer_end(l - 1), &chosen));
+            chosen.push(pick(
+                &mut rng,
+                layer_start(l - 1),
+                layer_end(l - 1),
+                &chosen,
+            ));
             if l >= 2 {
-                chosen.push(pick(&mut rng, layer_start(l - 2), layer_end(l - 1), &chosen));
+                chosen.push(pick(
+                    &mut rng,
+                    layer_start(l - 2),
+                    layer_end(l - 1),
+                    &chosen,
+                ));
             } else {
                 chosen.push(pick(&mut rng, 0, EVIDENCE_NODES, &chosen));
             }
@@ -528,12 +545,10 @@ pub fn run_correction_scenario<B: Backend>(backend: B, seed: u64) -> CorrectionR
     let cone = graph.downstream_cone(target);
 
     let closure_graph = graph.clone();
-    let mut eng = Engine::<SelfCorrect, B, 16>::new(
-        SelfCorrect::new(graph.clone()),
-        backend,
-        n,
-        move |id| SelfCorrect::initial_state(&closure_graph, id),
-    );
+    let mut eng =
+        Engine::<SelfCorrect, B, 16>::new(SelfCorrect::new(graph.clone()), backend, n, move |id| {
+            SelfCorrect::initial_state(&closure_graph, id)
+        });
 
     // Phase 1: build to the fixed point.
     let build_ticks = run_until_quiet(&mut eng, 10_000);
@@ -544,7 +559,10 @@ pub fn run_correction_scenario<B: Backend>(backend: B, seed: u64) -> CorrectionR
     // Phase 2: one evidence correction, then settle again.
     let new_value = old_value + CORRECTION_DELTA;
     let delivered = eng.inject(target, ScMsg::Correct { new_value });
-    assert!(delivered, "correction must not drop: evidence mailbox is empty at quiescence");
+    assert!(
+        delivered,
+        "correction must not drop: evidence mailbox is empty at quiescence"
+    );
     let settle_ticks = run_until_quiet(&mut eng, 10_000);
 
     // Measurements.
