@@ -34,8 +34,10 @@
 mod judge;
 
 pub use judge::{
-    epistemic_state, fixed_judge, Claim, Denominator, Evidence, EvidenceResolver,
-    InMemoryEvidenceStore, Verdict, THRESHOLD_PERMILLE,
+    combine_v2, derive_e, epistemic_state, fixed_judge, independence, interval_v2, judge_v2,
+    normalize_id, Claim, ClaimBinding, CombinedVerdict, Denominator, DenominatorV2, DerivedVerdict,
+    EMode, ESource, Evidence, EvidenceResolver, InMemoryEvidenceStore, ProvenanceGraph, Stratum,
+    Verdict, THRESHOLD_PERMILLE,
 };
 
 // ---------------------------------------------------------------------------
