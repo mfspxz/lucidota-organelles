@@ -22,6 +22,18 @@ fn fresh_ledger(name: &str) -> String {
     unsafe {
         std::env::set_var("PL_LEDGER", &p);
     }
+    // Hermetic envelope authority key: CI has no ~/workspace/keys.
+    // Test-only fixed key, never a production secret.
+    let mut kp = std::env::temp_dir();
+    kp.push(format!("pl-durability-{}-PL_SIG_KEY.test", std::process::id()));
+    std::fs::write(
+        &kp,
+        "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    )
+    .unwrap();
+    unsafe {
+        std::env::set_var("PL_SIG_KEY", &kp);
+    }
     p.to_string_lossy().to_string()
 }
 
