@@ -187,7 +187,7 @@ fn initialize_and_list() {
     );
     let list = m.request("tools/list", serde_json::json!({}));
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 20, "{tools:?}"); // 4+1+1+1+2+2+2+1+1+1+1+2+1 across 13 organelles
+    assert_eq!(tools.len(), 22, "{tools:?}"); // Mcp13 + judge_v2 + npc_line
 }
 
 #[test]
