@@ -1260,7 +1260,7 @@ mod native_tests {
         let waker =
             std::task::Waker::from(std::sync::Arc::new(ThreadWaker(std::thread::current())));
         let mut cx = Context::from_waker(&waker);
-        let mut fut = Box::pin(fut);
+        let mut fut = std::pin::pin!(fut);
         loop {
             match fut.as_mut().poll(&mut cx) {
                 Poll::Ready(v) => return v,

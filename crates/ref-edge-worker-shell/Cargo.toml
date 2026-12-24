@@ -47,3 +47,8 @@ worker = { version = "0.8", optional = true }
 # the workers-rs glue is enabled.
 wasm-bindgen = "0.2"
 js-sys = "0.3"
+
+# ref-cf-storage is used only on wasm32 (cfg-gated bindings);
+# on native targets cargo reports it unused.
+[lints.cargo]
+unused_dependencies = "allow"
