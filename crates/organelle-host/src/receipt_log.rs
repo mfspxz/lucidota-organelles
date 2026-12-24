@@ -36,7 +36,33 @@ use crate::Receipt;
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+
+/// Patch 0009 (lane5 PROVEN #2): exclusive non-blocking flock on a
+/// log file, held for the log's lifetime via a cloned fd (so the
+/// cfg-gated `__test_break` file swap cannot release it). A second
+/// writer — another bin, or a second open in this process — is
+/// refused at open instead of interleaving appends / truncating a
+/// peer's torn tail. flock is per open-file-description and is
+/// released by the kernel on process death, so crash recovery is
+/// unaffected. Local filesystem assumed: flock over NFS is
+/// best-effort and deployment must not share logs over NFS.
+fn lock_exclusive(file: &File, path: &Path, kind: &str) -> Result<File, String> {
+    let lock = file
+        .try_clone()
+        .map_err(|e| format!("{kind} log lock clone {}: {e}", path.display()))?;
+    let rc = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        let e = std::io::Error::last_os_error();
+        return Err(format!(
+            "{kind} log {} is already locked by another writer ({e}): \
+             refusing second writer",
+            path.display()
+        ));
+    }
+    Ok(lock)
+}
 
 /// Magic prefix of every log record. Versioned so a future format change
 /// fails loudly instead of misparsing.
@@ -106,6 +132,8 @@ impl ReceiptAnchor {
 /// `write_all` calls followed by `sync_all`; recovery truncates torn tails.
 pub struct ReceiptLog {
     file: File,
+    /// Held flock (patch 0009); dropping the log releases it.
+    _lock: File,
     /// Canonical absolute path of the log file (resolved under an approved
     /// write root by the caller).
     pub path: PathBuf,
@@ -122,9 +150,13 @@ impl ReceiptLog {
             .truncate(false)
             .open(path)
             .map_err(|e| format!("receipt log open {}: {e}", path.display()))?;
+        // Lock BEFORE recovery repair: a refused second writer must
+        // not truncate the live writer's torn tail.
+        let lock = lock_exclusive(&file, path, "receipt")?;
         let recovery = scan_and_repair(&file, path)?;
         let mut log = ReceiptLog {
             file,
+            _lock: lock,
             path: path.to_path_buf(),
         };
         log.file
@@ -138,6 +170,7 @@ impl ReceiptLog {
     /// /dev/full, so the next append fails with ENOSPC. Lets tests prove
     /// the host fails closed (poisons itself) instead of serving receipts
     /// that are not durable. Not for production use.
+    #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     pub fn __test_break(&mut self) {
         if let Ok(broken) = OpenOptions::new().write(true).open("/dev/full") {
@@ -403,6 +436,8 @@ struct EffectFileReceipt {
 /// record fails closed.
 pub struct EffectStateLog {
     file: File,
+    /// Held flock (patch 0009); dropping the log releases it.
+    _lock: File,
     pub path: PathBuf,
     states: std::collections::HashMap<String, HostEffectState>,
 }
@@ -416,6 +451,8 @@ impl EffectStateLog {
             .truncate(false)
             .open(path)
             .map_err(|e| format!("effect log open {}: {e}", path.display()))?;
+        // Lock BEFORE read/repair (patch 0009), as ReceiptLog::open.
+        let lock = lock_exclusive(&file, path, "effect")?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)
             .map_err(|e| format!("effect log read {}: {e}", path.display()))?;
@@ -534,6 +571,7 @@ impl EffectStateLog {
             .map_err(|e| format!("effect log seek {}: {e}", path.display()))?;
         Ok(Self {
             file,
+            _lock: lock,
             path: path.to_path_buf(),
             states,
         })
@@ -615,6 +653,19 @@ impl EffectStateLog {
         self.states.get(key)
     }
 
+    /// Largest trailing `:{seq}` among recovered `host:` effect keys
+    /// (patch 0009): the host seeds its per-process effect counter
+    /// past this on attach, so even a boot-nonce repeat cannot
+    /// regenerate a recovered key. Foreign keys are ignored.
+    pub fn max_host_seq(&self) -> u64 {
+        self.states
+            .keys()
+            .filter(|k| k.starts_with("host:"))
+            .filter_map(|k| k.rsplit(':').next()?.parse::<u64>().ok())
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Keys still UNKNOWN (reserved, never confirmed): effects that may
     /// have happened without a durable outcome. Startup reconciliation
     /// surface — these must be reconciled, never blindly re-executed.
@@ -643,6 +694,8 @@ impl EffectStateLog {
 
     /// Test hook: break the log so the next append fails, mirroring
     /// `ReceiptLog::__test_break`.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
     pub fn __test_break(&mut self) {
         if let Ok(broken) = OpenOptions::new().write(true).open("/dev/full") {
             self.file = broken;
@@ -882,6 +935,19 @@ mod effect_state_tests {
     }
 
     #[test]
+    fn second_writer_refused_while_first_holds_lock() {
+        // Patch 0009: flock held for log lifetime; concurrent second
+        // open (same process here, another bin in production) fails.
+        let path = tmp_path("lock");
+        let _ = std::fs::remove_file(&path);
+        let log = EffectStateLog::open(&path).unwrap();
+        assert!(EffectStateLog::open(&path).is_err());
+        drop(log);
+        let _log2 = EffectStateLog::open(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn reads_dispatch_schema_records() {
         // The dispatch writer's records carry extra fields (effect kind,
         // task id, attempt, full receipt object); the host reader must
@@ -1032,6 +1098,18 @@ mod receipt_log_tests {
             out.push(r);
         }
         out
+    }
+
+    #[test]
+    fn second_writer_refused_while_first_holds_lock() {
+        // Patch 0009 flock, receipt side.
+        let path = tmp_path("lock");
+        let _ = std::fs::remove_file(&path);
+        let (log, _) = ReceiptLog::open(&path).unwrap();
+        assert!(ReceiptLog::open(&path).is_err());
+        drop(log);
+        let (_log2, _) = ReceiptLog::open(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

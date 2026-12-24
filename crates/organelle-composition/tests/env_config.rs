@@ -15,6 +15,8 @@ fn base() -> HashMap<String, String> {
             "/tmp/root/effects.log".into(),
         ),
         ("ORGANELLE_EGRESS_ALLOWLIST".into(), "none".into()),
+        ("NOTIFY_OUTBOX".into(), "/tmp/root/outbox".into()),
+        ("FILE_CAS_DIR".into(), "/tmp/root/cas".into()),
     ])
 }
 
@@ -58,6 +60,8 @@ fn bad_profile_and_missing_required_refused() {
         "ORGANELLE_RECEIPT_LOG",
         "ORGANELLE_EFFECT_LOG",
         "ORGANELLE_EGRESS_ALLOWLIST",
+        "NOTIFY_OUTBOX",
+        "FILE_CAS_DIR",
     ] {
         let mut m = base();
         m.remove(key);
@@ -77,4 +81,25 @@ fn egress_empty_is_not_none_and_grant_malformed_fatal() {
     m.insert("ORGANELLE_GRANT_KEY".into(), "ab".repeat(32));
     let env = parse(&m, Some(Profile::Full36)).unwrap();
     assert!(!env.grant_key_was_random);
+}
+
+#[test]
+fn egress_none_only_as_sole_literal() {
+    // Patch 0009: none,evil.com and None must fail closed, never
+    // become exact-host allowlist entries.
+    for bad in [
+        "none,evil.com",
+        "None",
+        "NONE",
+        "evil.com,none",
+        " none , evil.com",
+    ] {
+        let mut m = base();
+        m.insert("ORGANELLE_EGRESS_ALLOWLIST".into(), bad.into());
+        assert!(parse(&m, Some(Profile::Full36)).is_err(), "{bad}");
+    }
+    let mut m = base();
+    m.insert("ORGANELLE_EGRESS_ALLOWLIST".into(), "evil.com".into());
+    let env = parse(&m, Some(Profile::Full36)).unwrap();
+    assert_eq!(env.config.egress_allowlist, ["evil.com"]);
 }

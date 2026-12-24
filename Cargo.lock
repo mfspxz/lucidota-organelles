@@ -1765,6 +1765,8 @@ version = "1.0.0"
 dependencies = [
  "hex",
  "hmac 0.12.1",
+ "libc",
+ "organelle-host",
  "organelle-manifest",
  "ref-kv-store",
  "serde",

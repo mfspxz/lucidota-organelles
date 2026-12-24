@@ -188,6 +188,7 @@ fn crash_in_handle_leaves_unknown_marker_and_no_invocation_receipt() {
     // queue — not silently dropped, not re-executed.
     let log = EffectStateLog::open(&effects).unwrap();
     assert_eq!(log.unknown_keys().len(), 1);
+    drop(log); // patch 0009 flock: second writer refused while held
     let h2 = Host::new();
     h2.set_write_roots(vec![dir.clone()]).unwrap();
     let recovered = h2.enable_effect_log(effects.to_str().unwrap()).unwrap();
@@ -220,5 +221,53 @@ fn reserve_failure_refuses_before_handle() {
     let last = h.last_receipt().expect("refusal receipt");
     assert_eq!(last.verdict, CallVerdict::Failed);
     assert_eq!(last.codon, "pe");
+    cleanup(&dir);
+}
+
+/// Patch 0009 regression (lane5 PROVEN #1): first same codon/op
+/// call after restart must NOT regenerate the pre-restart effect
+/// key. Pre-fix, trace counter and effect_seq both restarted, so
+/// host2's first pe:echo call collided with host1's PROVEN key and
+/// was refused as already-PROVEN.
+#[test]
+fn restart_first_call_does_not_collide_with_proven_key() {
+    let dir = tmpdir("restart-key");
+    let effects;
+    let key1;
+    {
+        let (h, log) = wired_host(&dir);
+        effects = log;
+        let calls = Arc::new(AtomicUsize::new(0));
+        h.register(Arc::new(Echo {
+            manifest: manifest("pe", "echo"),
+            calls,
+        }))
+        .unwrap();
+        h.call(&ctx(), "pe", "echo", serde_json::json!({ "i": 1 }))
+            .unwrap();
+        assert!(h.unknown_effect_keys().is_empty());
+    }
+    {
+        let log = EffectStateLog::open(&effects).unwrap();
+        assert_eq!(log.proven_keys().len(), 1);
+        key1 = log.proven_keys()[0].clone();
+    }
+    // Restart: fresh Host (fresh counters), same logs, same first call.
+    let (h2, _) = wired_host(&dir);
+    let calls2 = Arc::new(AtomicUsize::new(0));
+    h2.register(Arc::new(Echo {
+        manifest: manifest("pe", "echo"),
+        calls: calls2.clone(),
+    }))
+    .unwrap();
+    h2.call(&ctx(), "pe", "echo", serde_json::json!({ "i": 1 }))
+        .expect("restart first call must not collide with proven key");
+    assert_eq!(calls2.load(Ordering::SeqCst), 1);
+    assert!(h2.unknown_effect_keys().is_empty());
+    drop(h2);
+    let log = EffectStateLog::open(&effects).unwrap();
+    let keys = log.proven_keys();
+    assert_eq!(keys.len(), 2, "two distinct proven effects: {keys:?}");
+    assert!(keys.contains(&key1));
     cleanup(&dir);
 }

@@ -346,7 +346,8 @@ pub struct EnvConfig {
 /// compatibility), reported via `profile_was_defaulted` for logging.
 /// Optional: `ORGANELLE_ALLOW_UNRECONCILED_EFFECTS=1`,
 /// `ORGANELLE_GRANT_KEY` (64 hex; absent = random + flag, malformed
-/// = fatal). `NOTIFY_OUTBOX`/`FILE_CAS_DIR` via organelle defaults.
+/// = fatal). `NOTIFY_OUTBOX`/`FILE_CAS_DIR` required (patch 0010:
+/// no silent temp-dir defaults in production).
 pub fn production_config_from_env(default_profile: Option<Profile>) -> Result<EnvConfig, String> {
     production_config_from_map(default_profile, &|name| std::env::var(name).ok())
 }
@@ -386,20 +387,41 @@ pub fn production_config_from_map(
         return Err("ORGANELLE_WRITE_ROOTS must name at least one root".into());
     }
     let egress_raw = required("ORGANELLE_EGRESS_ALLOWLIST")?;
-    let egress_allowlist: Vec<String> = if egress_raw.trim() == "none" {
+    // Patch 0009 (lane5 PROVEN #6): `none` is deny-all ONLY as the
+    // sole literal. `none,evil.com` previously installed an exact
+    // host named "none" plus evil.com, and `None` silently became
+    // an exact host — deny-all intent lost. Any none-like token in
+    // any other shape is a config error, fail-closed.
+    let egress_tokens: Vec<String> = egress_raw
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let egress_allowlist: Vec<String> = if egress_tokens == ["none"] {
         Vec::new()
+    } else if egress_tokens.iter().any(|t| t.eq_ignore_ascii_case("none")) {
+        return Err(
+            "ORGANELLE_EGRESS_ALLOWLIST: none is deny-all only as the sole literal none".into(),
+        );
     } else {
-        egress_raw
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect()
+        egress_tokens
     };
-    if egress_raw.trim() != "none" && egress_allowlist.is_empty() {
+    if egress_allowlist.is_empty() && egress_raw.trim() != "none" {
         return Err(
             "ORGANELLE_EGRESS_ALLOWLIST must be comma-separated patterns or the literal none"
                 .into(),
         );
+    }
+    // Patch 0009: NOTIFY_OUTBOX / FILE_CAS_DIR are required explicit
+    // config in production — no silent temp-dir defaults (the
+    // organelle library defaults remain for non-production use).
+    let outbox_dir = required("NOTIFY_OUTBOX")?;
+    if outbox_dir.trim().is_empty() {
+        return Err("NOTIFY_OUTBOX must name a directory".into());
+    }
+    let cas_dir = required("FILE_CAS_DIR")?;
+    if cas_dir.trim().is_empty() {
+        return Err("FILE_CAS_DIR must name a directory".into());
     }
     let (grant_key, grant_key_was_random) = match get("ORGANELLE_GRANT_KEY") {
         None => (None, true),
@@ -418,8 +440,8 @@ pub fn production_config_from_map(
         config: ProductionConfig {
             grant_key,
             profile,
-            outbox_dir: ref_notify::default_outbox(),
-            cas_dir: ref_file_cas::default_dir(),
+            outbox_dir,
+            cas_dir,
             write_roots,
             egress_allowlist,
             receipt_log_path: PathBuf::from(required("ORGANELLE_RECEIPT_LOG")?),

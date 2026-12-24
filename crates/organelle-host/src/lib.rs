@@ -528,6 +528,13 @@ struct HostInner {
     /// combined with codon/op/trace it makes each reservation unique
     /// even when trace ids are reused.
     effect_seq: u64,
+    /// Patch 0009 (lane5 PROVEN #1): random per-Host boot nonce in
+    /// every effect key. Trace counter and effect_seq both restart
+    /// at fixed values, so without this the first same codon/op
+    /// call after a restart regenerated the identical key —
+    /// spurious already-PROVEN refusal, or UNKNOWN conflation
+    /// under allow-unreconciled.
+    boot_id: String,
     /// Sole issuer/verifier of capability grants (P0: unforgeable authority).
     authority: authority::GrantAuthority,
     /// Approved filesystem write roots, canonicalized at set time.
@@ -614,6 +621,29 @@ pub struct Host {
     inner: RwLock<HostInner>,
 }
 
+/// Random boot nonce (patch 0009): 8 bytes from /dev/urandom, hex.
+/// Entropy failure must not silently degrade to a predictable key:
+/// fall back to pid + nanosecond clock + a process counter, which
+/// still differs across restarts in practice, and never to a
+/// constant.
+fn boot_nonce() -> String {
+    use std::io::Read;
+    let mut buf = [0u8; 8];
+    if std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut buf))
+        .is_ok()
+    {
+        return buf.iter().map(|b| format!("{b:02x}")).collect();
+    }
+    static CTR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = CTR.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("fb{:08x}{:016x}{:04x}", std::process::id(), nanos, n)
+}
+
 impl Host {
     fn with_authority(authority: authority::GrantAuthority) -> Arc<Self> {
         Arc::new(Host {
@@ -631,6 +661,7 @@ impl Host {
                 receipt_log: None,
                 effect_log: None,
                 effect_seq: 0,
+                boot_id: boot_nonce(),
                 authority,
                 write_roots: Vec::new(),
                 caller_write_roots: HashMap::new(),
@@ -806,20 +837,22 @@ impl Host {
     /// Returns what recovery found. After this returns `Ok`, every
     /// emission is fsync'd before its id is returned.
     pub fn enable_receipt_log(&self, raw: &str) -> Result<RecoveryOutcome, String> {
-        let path = {
-            let inner = self.inner.read().unwrap();
-            policy::resolve_write_path(&inner.write_roots, raw)?
-        };
+        // Patch 0009 (lane5 PROVEN #4): check BEFORE open, under the
+        // write lock held across check+resolve+open+attach. A refused
+        // second attach must not create/truncate/repair any file, and
+        // two racing attaches cannot both pass the check. Startup-only
+        // path; blocking emissions briefly is the honest trade.
+        let mut inner = self.inner.write().unwrap();
+        if inner.receipt_log.is_some() {
+            return Err("receipt log already enabled".to_string());
+        }
+        let path = policy::resolve_write_path(&inner.write_roots, raw)?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("receipt log: cannot create parent dir: {e}"))?;
         }
         let (mut log, recovery) = receipt_log::ReceiptLog::open(&path)?;
         {
-            let mut inner = self.inner.write().unwrap();
-            if inner.receipt_log.is_some() {
-                return Err("receipt log already enabled".to_string());
-            }
             match (&recovery.receipts[..], &inner.receipts[..]) {
                 ([], []) => {
                     inner.receipt_log = Some(log);
@@ -856,6 +889,7 @@ impl Host {
     /// Test hook: break the attached receipt log so the next emission's
     /// append fails. The host must then refuse to serve (fail-closed)
     /// instead of handing out receipt ids that are not durable.
+    #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     pub fn __test_break_receipt_log(&self) {
         if let Some(log) = self.inner.write().unwrap().receipt_log.as_mut() {
@@ -885,20 +919,22 @@ impl Host {
     /// queue; the caller decides whether serving may start with them
     /// outstanding. This method does not reconcile or re-execute them.
     pub fn enable_effect_log(&self, raw: &str) -> Result<Vec<String>, String> {
-        let path = {
-            let inner = self.inner.read().unwrap();
-            policy::resolve_write_path(&inner.write_roots, raw)?
-        };
+        // Patch 0009: check-before-open under the write lock, as
+        // enable_receipt_log. Also seed effect_seq past every
+        // recovered host key (defense in depth behind the boot
+        // nonce: a nonce repeat still cannot regenerate a key).
+        let mut inner = self.inner.write().unwrap();
+        if inner.effect_log.is_some() {
+            return Err("effect log already enabled".to_string());
+        }
+        let path = policy::resolve_write_path(&inner.write_roots, raw)?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("effect log: cannot create parent dir: {e}"))?;
         }
         let log = receipt_log::EffectStateLog::open(&path)?;
         let unknown = log.unknown_keys();
-        let mut inner = self.inner.write().unwrap();
-        if inner.effect_log.is_some() {
-            return Err("effect log already enabled".to_string());
-        }
+        inner.effect_seq = inner.effect_seq.max(log.max_host_seq());
         inner.effect_log = Some(log);
         Ok(unknown)
     }
@@ -929,6 +965,7 @@ impl Host {
     /// Test hook: break the attached effect log so the next reserve
     /// append fails. The invocation must then be refused BEFORE the
     /// handler runs (fail-closed), never executed unreserved.
+    #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     pub fn __test_break_effect_log(&self) {
         if let Some(log) = self.inner.write().unwrap().effect_log.as_mut() {
@@ -957,8 +994,8 @@ impl Host {
         }
         inner.effect_seq += 1;
         let key = format!(
-            "host:{}:{}:{}:{}",
-            binding.codon, binding.op, ctx.trace_id, inner.effect_seq
+            "host:{}:{}:{}:{}:{}",
+            inner.boot_id, binding.codon, binding.op, ctx.trace_id, inner.effect_seq
         );
         let reserved_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
