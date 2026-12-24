@@ -48,10 +48,15 @@ pub fn ledger_path() -> String {
 /// Invalid line -> hard failure (I3: no silent corruption).
 /// A non-empty file whose final line is not newline-terminated is reported
 /// as TRUNCATED, not silently accepted.
-#[tracing::instrument(name = "ledger.read_strict", fields(path = %ledger_path()), err)]
 pub fn read_strict() -> Result<Vec<Map<String, Value>>, LedgerError> {
-    let path = ledger_path();
-    let raw = match fs::read(&path) {
+    read_strict_at(&ledger_path())
+}
+
+/// Path-explicit strict read (lane3e): production composition threads an
+/// operator-approved ledger path; no env/default fallback on this path.
+#[tracing::instrument(name = "ledger.read_strict_at", fields(path = %path), err)]
+pub fn read_strict_at(path: &str) -> Result<Vec<Map<String, Value>>, LedgerError> {
+    let raw = match fs::read(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
         Err(e) => return Err(LedgerError::Io(e.to_string())),
@@ -134,8 +139,14 @@ fn unlock(_f: &std::fs::File) -> std::io::Result<()> {
 
 /// Append with exclusive lock, chain link, fsync. All-or-nothing.
 #[tracing::instrument(name = "ledger.append", skip(e), fields(kind = e.get("kind").and_then(|v| v.as_str()).unwrap_or("?")), err)]
-pub fn append(mut e: Map<String, Value>) -> Result<(), LedgerError> {
-    let path = ledger_path();
+pub fn append(e: Map<String, Value>) -> Result<(), LedgerError> {
+    append_at(&ledger_path(), e)
+}
+
+/// Path-explicit append (lane3e): same lock/chain/fsync discipline,
+/// caller-supplied path only.
+pub fn append_at(path: &str, mut e: Map<String, Value>) -> Result<(), LedgerError> {
+    let path = path.to_string();
     let mut f = OpenOptions::new()
         .create(true)
         .read(true)
@@ -158,10 +169,7 @@ pub fn append(mut e: Map<String, Value>) -> Result<(), LedgerError> {
             // reader (parse_line: JSON object with a supported schema)
             // — never extend a chain that read_strict would refuse to
             // read.
-            let m = parse_line(t).map_err(|msg| LedgerError::Corrupt {
-                line: count,
-                msg,
-            })?;
+            let m = parse_line(t).map_err(|msg| LedgerError::Corrupt { line: count, msg })?;
             if let Some(h) = m.get("hash").and_then(|v| v.as_str()) {
                 prev = h.to_string();
             }
@@ -248,7 +256,12 @@ fn parse_line(line: &str) -> Result<Map<String, Value>, String> {
 /// appended describing exactly what was removed (line, byte count,
 /// sha256 of the removed bytes).
 pub fn repair() -> Result<RepairReport, LedgerError> {
-    let path = ledger_path();
+    repair_at(&ledger_path())
+}
+
+/// Path-explicit repair (lane3e).
+pub fn repair_at(path: &str) -> Result<RepairReport, LedgerError> {
+    let path = path.to_string();
     let raw = fs::read(&path).map_err(|e| LedgerError::Io(e.to_string()))?;
     // Byte offset where each line starts.
     let mut starts: Vec<usize> = vec![0];
@@ -370,7 +383,7 @@ pub fn repair() -> Result<RepairReport, LedgerError> {
         "kept_records".into(),
         Value::Number((report.kept_records as i64).into()),
     );
-    append(m)?;
+    append_at(&path, m)?;
     Ok(report)
 }
 

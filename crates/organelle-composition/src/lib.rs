@@ -25,13 +25,17 @@ use organelle_host::{EgressPolicy, Host};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// Which registration set the host carries. The 23-codon delta between
+/// Which registration set the host carries. The 24-codon delta between
 /// the profiles is exactly the lane-6/lane-9 set that was previously
 /// reachable only through the equivalence harness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Profile {
-    /// All 36 reference organelles (12 original + lane-9 6 + lane-6 17
-    /// + ontology judge). Parity with the equivalence harness set.
+    /// All 37 organelles (12 original + lane-9 6 + lane-6 17
+    /// + claim-reconciler + ontology judge). Profile name/env `full36`
+    /// retained for compatibility; the declared codon set is authority.
+    /// `pl` is deliberately NOT registered yet: it is not membrane-bound
+    /// until organelle_with_ledger + probe approval land and are verified
+    /// (lane3d/lane3e).
     Full36,
     /// The 13 organelles the MCP stdio bin shipped with (12 original +
     /// ontology judge).
@@ -44,20 +48,21 @@ pub const MCP13_CODONS: [&str; 13] = [
 ];
 
 /// Codons registered by [`Profile::Full36`], in registration order.
-pub const FULL36_CODONS: [&str; 36] = [
+pub const FULL36_CODONS: [&str; 37] = [
     "kv", "hf", "tt", "jv", "hs", "to", "gp", "la", "nt", "se", "mc", "fc", // original 12
     "ks", "cb", "ml", "ev", "eg", "cv", // lane-9 credential + integrity-gate shells
     "bq", "cs", "cg", "dd", "ew", "es", "gs", "gd", "ht", "lq", "m0", "ot", "ps", "pg", "rr", "tj",
     "vc", // lane-6 remaining 17
+    "cr", // claim-reconciler: membrane-bound (per-operator write roots)
     "oj",
 ];
 
 /// The declared profile delta: codons Full36 registers that Mcp13 does
 /// not. The codon-set equality test pins
 /// `registered(Full36) - registered(Mcp13) == FULL_ONLY_CODONS`.
-pub const FULL_ONLY_CODONS: [&str; 23] = [
+pub const FULL_ONLY_CODONS: [&str; 24] = [
     "ks", "cb", "ml", "ev", "eg", "cv", "bq", "cs", "cg", "dd", "ew", "es", "gs", "gd", "ht", "lq",
-    "m0", "ot", "ps", "pg", "rr", "tj", "vc",
+    "m0", "ot", "ps", "pg", "rr", "tj", "vc", "cr",
 ];
 
 /// The declared codon set for a profile, in registration order.
@@ -298,6 +303,9 @@ fn register_profile(
         reg!("rr", ref_replay_registry::organelle());
         reg!("tj", ref_template_engine::organelle());
         reg!("vc", ref_verified_context::organelle());
+        // Claim reconciler: membrane-bound already (open-store approves
+        // path under caller write roots, grant tokens, Candidate valence).
+        reg!("cr", claim_reconciler::organelle());
     }
     // Ontology judge last in both profiles. Production: empty or
     // provisioned store. Fixture only via build_fixture_host.
@@ -339,9 +347,7 @@ pub struct EnvConfig {
 /// Optional: `ORGANELLE_ALLOW_UNRECONCILED_EFFECTS=1`,
 /// `ORGANELLE_GRANT_KEY` (64 hex; absent = random + flag, malformed
 /// = fatal). `NOTIFY_OUTBOX`/`FILE_CAS_DIR` via organelle defaults.
-pub fn production_config_from_env(
-    default_profile: Option<Profile>,
-) -> Result<EnvConfig, String> {
+pub fn production_config_from_env(default_profile: Option<Profile>) -> Result<EnvConfig, String> {
     production_config_from_map(default_profile, &|name| std::env::var(name).ok())
 }
 
@@ -351,9 +357,8 @@ pub fn production_config_from_map(
     default_profile: Option<Profile>,
     get: &dyn Fn(&str) -> Option<String>,
 ) -> Result<EnvConfig, String> {
-    let required = |name: &str| {
-        get(name).ok_or_else(|| format!("{name} is required (no silent default)"))
-    };
+    let required =
+        |name: &str| get(name).ok_or_else(|| format!("{name} is required (no silent default)"));
     let (profile, profile_was_defaulted) = match get("ORGANELLE_PROFILE") {
         Some(v) => (
             match v.as_str() {

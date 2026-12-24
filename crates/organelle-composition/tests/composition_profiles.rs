@@ -63,7 +63,7 @@ fn mcp13_codon_set_matches_declared() {
 }
 
 #[test]
-fn full36_codon_set_matches_declared_and_delta_is_the_declared_23() {
+fn full36_codon_set_matches_declared_and_delta_is_the_declared_24() {
     let dir_full = tmpdir("full36");
     let dir_mcp = tmpdir("delta-mcp13");
     let full = build_production_host(config(&dir_full, Profile::Full36)).unwrap();

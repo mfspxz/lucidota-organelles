@@ -31,6 +31,7 @@ use organelle_manifest::{
 };
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::{audit, bundle, checkpoint, envelope, ledger, model, probe, projection, time};
@@ -63,7 +64,9 @@ fn opt_str(input: &Value, key: &str) -> String {
 fn req_str(input: &Value, key: &str) -> Result<String, OrganelleError> {
     let s = opt_str(input, key);
     if s.is_empty() {
-        return Err(OrganelleError::failed(format!("missing required input: {key}")));
+        return Err(OrganelleError::failed(format!(
+            "missing required input: {key}"
+        )));
     }
     Ok(s)
 }
@@ -198,14 +201,24 @@ pub fn manifest() -> OrganelleManifest {
         "deep binding check: re-execute every verification probe (explicit opt-in, deterministic probes only)",
         obj_schema(json!({}), &[]),
     );
-    push(ro(), "export", "dump all ledger entries as a JSON array", obj_schema(json!({}), &[]));
+    push(
+        ro(),
+        "export",
+        "dump all ledger entries as a JSON array",
+        obj_schema(json!({}), &[]),
+    );
     push(
         ro(),
         "inspect",
         "all records for a claim id, as JSON",
         obj_schema(json!({"id": {"type": "string"}}), &["id"]),
     );
-    push(wr(), "checkpoint", "append a chain-root checkpoint record", obj_schema(json!({}), &[]));
+    push(
+        wr(),
+        "checkpoint",
+        "append a chain-root checkpoint record",
+        obj_schema(json!({}), &[]),
+    );
     push(
         ro(),
         "envelope",
@@ -218,7 +231,12 @@ pub fn manifest() -> OrganelleManifest {
             &["sub"],
         ),
     );
-    push(wr(), "repair", "amputate a truncated tail and append the repair record", obj_schema(json!({}), &[]));
+    push(
+        wr(),
+        "repair",
+        "amputate a truncated tail and append the repair record",
+        obj_schema(json!({}), &[]),
+    );
     push(
         wr(),
         "bundle",
@@ -268,15 +286,86 @@ pub fn manifest() -> OrganelleManifest {
 
 pub struct Pl {
     manifest: OrganelleManifest,
+    /// Explicit ledger path (gated production mode). `None` = legacy
+    /// standalone mode: `PL_LEDGER` env / compiled-in default, no host
+    /// approval. Production composition must use
+    /// [`organelle_with_ledger`] and must not register the legacy form.
+    ledger_path: Option<PathBuf>,
 }
 
+/// Legacy standalone organelle (CLI/tests): env/default ledger path,
+/// probes unapproved. NOT for production registration (lane3d: pl is
+/// not membrane-bound in this form).
 pub fn organelle() -> Arc<dyn Organelle> {
-    Arc::new(Pl { manifest: manifest() })
+    Arc::new(Pl {
+        manifest: manifest(),
+        ledger_path: None,
+    })
 }
 
-fn load() -> Result<Vec<Map<String, Value>>, OrganelleError> {
-    ledger::read_strict()
+/// Gated production organelle (lane3e): explicit ledger path threaded
+/// through every op. Each `handle()` first asks the host to approve
+/// the ledger path under its write roots and uses the canonical
+/// returned path; Http probes require `approve_egress`; Command/Shell
+/// subprocess probes are denied (no host approval primitive exists);
+/// File/Contract/UnixSocket probe paths and per-call file paths must
+/// resolve under an approved write root. Env/default ledger fallback
+/// is unreachable in this mode.
+pub fn organelle_with_ledger(path: impl Into<PathBuf>) -> Arc<dyn Organelle> {
+    Arc::new(Pl {
+        manifest: manifest(),
+        ledger_path: Some(path.into()),
+    })
+}
+
+/// Per-call resolved ledger context.
+struct Ctx {
+    ledger: String,
+    gated: bool,
+}
+
+fn load(ctx: &Ctx) -> Result<Vec<Map<String, Value>>, OrganelleError> {
+    ledger::read_strict_at(&ctx.ledger)
         .map_err(|e| OrganelleError::failed(format!("ledger read: {e}")))
+}
+
+fn append(ctx: &Ctx, m: Map<String, Value>) -> Result<(), OrganelleError> {
+    ledger::append_at(&ctx.ledger, m).map_err(|e| OrganelleError::failed(format!("append: {e}")))
+}
+
+/// Gated-mode path confinement: approve under host write roots and
+/// return the canonical path that must be used (never re-derive).
+fn approve_path(ctx: &Ctx, host: &dyn HostRef, raw: &str) -> Result<String, OrganelleError> {
+    if !ctx.gated {
+        return Ok(raw.to_string());
+    }
+    let canon = host.approve_write_path(raw)?;
+    canon
+        .to_str()
+        .map(|s| s.to_string())
+        .ok_or_else(|| OrganelleError::denied("approved path is not UTF-8"))
+}
+
+/// Gated-mode probe approval, checked BEFORE any execution.
+fn approve_probe(
+    ctx: &Ctx,
+    host: &dyn HostRef,
+    def: &probe::ProbeDef,
+) -> Result<(), OrganelleError> {
+    if !ctx.gated {
+        return Ok(());
+    }
+    match def {
+        probe::ProbeDef::Http { url, .. } => host.approve_egress(url),
+        probe::ProbeDef::Command { .. } | probe::ProbeDef::Shell { .. } => {
+            Err(OrganelleError::denied(
+                "subprocess probes are denied in gated pl mode: no host approval primitive",
+            ))
+        }
+        probe::ProbeDef::File { path, .. }
+        | probe::ProbeDef::Contract { path, .. }
+        | probe::ProbeDef::UnixSocket { path, .. } => approve_path(ctx, host, path).map(|_| ()),
+    }
 }
 
 fn read_gates(entries: &[Map<String, Value>], rep: &mut audit::Report) {
@@ -301,9 +390,9 @@ fn probe_from_input(input: &Value) -> Result<probe::ProbeDef, OrganelleError> {
     probe::from_kv(&kv).map_err(OrganelleError::failed)
 }
 
-fn op_claim(input: &Value) -> Result<Value, OrganelleError> {
+fn op_claim(ctx: &Ctx, input: &Value) -> Result<Value, OrganelleError> {
     let id = req_str(input, "id")?;
-    let entries = load()?;
+    let entries = load(ctx)?;
     for e in &entries {
         if e.get("kind").and_then(|v| v.as_str()) == Some("claim")
             && e.get("id").and_then(|v| v.as_str()) == Some(id.as_str())
@@ -326,11 +415,11 @@ fn op_claim(input: &Value) -> Result<Value, OrganelleError> {
     if let Some(t) = input.get("tags") {
         m.insert("tags".into(), t.clone());
     }
-    ledger::append(m).map_err(|e| OrganelleError::failed(format!("append: {e}")))?;
+    append(ctx, m)?;
     Ok(json!({"id": id, "claimed": true}))
 }
 
-fn op_assert(input: &Value) -> Result<Value, OrganelleError> {
+fn op_assert(ctx: &Ctx, input: &Value) -> Result<Value, OrganelleError> {
     let id = req_str(input, "id")?;
     let state = req_str(input, "state")?;
     let evidence = req_str(input, "evidence")?;
@@ -340,7 +429,7 @@ fn op_assert(input: &Value) -> Result<Value, OrganelleError> {
             model::DIMS
         )));
     }
-    let entries = load()?;
+    let entries = load(ctx)?;
     let known = entries.iter().any(|e| {
         e.get("kind").and_then(|v| v.as_str()) == Some("claim")
             && e.get("id").and_then(|v| v.as_str()) == Some(id.as_str())
@@ -362,21 +451,25 @@ fn op_assert(input: &Value) -> Result<Value, OrganelleError> {
     if let Some(t) = input.get("target") {
         m.insert("target".into(), t.clone());
     }
-    ledger::append(m).map_err(|e| OrganelleError::failed(format!("append: {e}")))?;
+    append(ctx, m)?;
     Ok(json!({"claim_id": id, "state": state, "asserted": true}))
 }
 
-fn op_verify(input: &Value) -> Result<Value, OrganelleError> {
+fn op_verify(ctx: &Ctx, host: &dyn HostRef, input: &Value) -> Result<Value, OrganelleError> {
     let id = req_str(input, "id")?;
     let state = opt_str(input, "state");
-    let state = if state.is_empty() { "proven".to_string() } else { state };
+    let state = if state.is_empty() {
+        "proven".to_string()
+    } else {
+        state
+    };
     if !model::DIMS.contains(&state.as_str()) {
         return Err(OrganelleError::failed(format!(
             "state must be one of {:?}",
             model::DIMS
         )));
     }
-    let entries = load()?;
+    let entries = load(ctx)?;
     // never probe a corrupt ledger
     ledger::verify_chain(&entries)
         .map_err(|e| OrganelleError::failed(format!("refusing to probe: {e}")))?;
@@ -414,6 +507,7 @@ fn op_verify(input: &Value) -> Result<Value, OrganelleError> {
             "no probe contract for {id}:{state} — assert with probe_kind first"
         )));
     };
+    approve_probe(ctx, host, &def)?;
     let observed_at = time::now_iso();
     let outcome = probe::execute(&def);
     let mut m = Map::new();
@@ -431,7 +525,7 @@ fn op_verify(input: &Value) -> Result<Value, OrganelleError> {
     }
     m.insert("observed_at".into(), json!(observed_at));
     m.insert("run_id".into(), json!(run_id()));
-    ledger::append(m).map_err(|e| OrganelleError::failed(format!("append: {e}")))?;
+    append(ctx, m)?;
     Ok(json!({
         "claim_id": id,
         "state": state,
@@ -441,10 +535,9 @@ fn op_verify(input: &Value) -> Result<Value, OrganelleError> {
     }))
 }
 
-fn op_status(input: &Value) -> Result<Value, OrganelleError> {
-    let entries = load()?;
-    ledger::verify_chain(&entries)
-        .map_err(|e| OrganelleError::failed(format!("chain: {e}")))?;
+fn op_status(ctx: &Ctx, input: &Value) -> Result<Value, OrganelleError> {
+    let entries = load(ctx)?;
+    ledger::verify_chain(&entries).map_err(|e| OrganelleError::failed(format!("chain: {e}")))?;
     // evidence boundary: a ledger that fails audit must NOT fold claims
     let mut rep = audit::Report::default();
     read_gates(&entries, &mut rep);
@@ -473,9 +566,9 @@ fn op_status(input: &Value) -> Result<Value, OrganelleError> {
     Ok(json!(arr))
 }
 
-fn op_history(input: &Value) -> Result<Value, OrganelleError> {
+fn op_history(ctx: &Ctx, input: &Value) -> Result<Value, OrganelleError> {
     let id = req_str(input, "id")?;
-    let entries = load()?;
+    let entries = load(ctx)?;
     let mut arr = vec![];
     for e in &entries {
         let mine = e.get("id").and_then(|v| v.as_str()) == Some(id.as_str())
@@ -486,7 +579,11 @@ fn op_history(input: &Value) -> Result<Value, OrganelleError> {
         let kind = e.get("kind").and_then(|v| v.as_str()).unwrap_or("?");
         let at = e.get("recorded_at").and_then(|v| v.as_str()).unwrap_or("?");
         let detail = match kind {
-            "claim" => e.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            "claim" => e
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
             "assertion" => format!(
                 "{} ASSERTED: {}",
                 e.get("state").and_then(|v| v.as_str()).unwrap_or("?"),
@@ -508,8 +605,8 @@ fn op_history(input: &Value) -> Result<Value, OrganelleError> {
     Ok(json!(arr))
 }
 
-fn run_audit(mode: &str) -> Result<Value, OrganelleError> {
-    let entries = load()?;
+fn run_audit(ctx: &Ctx, host: &dyn HostRef, mode: &str) -> Result<Value, OrganelleError> {
+    let entries = load(ctx)?;
     let mut rep = audit::Report::default();
     match mode {
         "integrity" => audit::integrity(&entries, &mut rep),
@@ -521,6 +618,20 @@ fn run_audit(mode: &str) -> Result<Value, OrganelleError> {
             }
         }
         "reprobe" => {
+            // Gated: approve every stored probe BEFORE audit::reprobe
+            // executes any of them (egress/subprocess gate).
+            if ctx.gated {
+                for e in &entries {
+                    if e.get("kind").and_then(|v| v.as_str()) == Some("verification") {
+                        if let Some(p) = e.get("probe") {
+                            let def = probe::parse(p).map_err(|m| {
+                                OrganelleError::failed(format!("stored probe invalid: {m}"))
+                            })?;
+                            approve_probe(ctx, host, &def)?;
+                        }
+                    }
+                }
+            }
             read_gates(&entries, &mut rep);
             if rep.ok() {
                 audit::evidence(&entries, &mut rep);
@@ -544,9 +655,9 @@ fn run_audit(mode: &str) -> Result<Value, OrganelleError> {
     }))
 }
 
-fn op_inspect(input: &Value) -> Result<Value, OrganelleError> {
+fn op_inspect(ctx: &Ctx, input: &Value) -> Result<Value, OrganelleError> {
     let id = req_str(input, "id")?;
-    let entries = load()?;
+    let entries = load(ctx)?;
     let mut arr = vec![];
     for e in &entries {
         let mine = e.get("id").and_then(|v| v.as_str()) == Some(id.as_str())
@@ -561,10 +672,14 @@ fn op_inspect(input: &Value) -> Result<Value, OrganelleError> {
     Ok(json!(arr))
 }
 
-fn op_checkpoint() -> Result<Value, OrganelleError> {
-    let entries = load()?;
-    ledger::verify_chain(&entries)
-        .map_err(|e| OrganelleError::failed(format!("chain: {e}")))?;
+fn op_checkpoint(ctx: &Ctx) -> Result<Value, OrganelleError> {
+    if ctx.gated && (checkpoint::ed_key_configured() || checkpoint::key_path().is_some()) {
+        return Err(OrganelleError::denied(
+            "signed checkpoint via env key is denied in gated pl mode: key path is not host-approved config",
+        ));
+    }
+    let entries = load(ctx)?;
+    ledger::verify_chain(&entries).map_err(|e| OrganelleError::failed(format!("chain: {e}")))?;
     let root = entries
         .last()
         .and_then(|e| e.get("hash"))
@@ -579,7 +694,7 @@ fn op_checkpoint() -> Result<Value, OrganelleError> {
         let kid = checkpoint::ed_key_id(&sk.verifying_key());
         let records = entries.len();
         let m = checkpoint::build_signed_record_v2(&sk, &entries);
-        ledger::append(m).map_err(|e| OrganelleError::failed(format!("append: {e}")))?;
+        append(ctx, m)?;
         return Ok(json!({"root": root, "signed": true, "records": records,
                          "sig_alg": "ed25519", "signer_key_id": kid}));
     }
@@ -590,7 +705,7 @@ fn op_checkpoint() -> Result<Value, OrganelleError> {
         let key = checkpoint::read_key().map_err(OrganelleError::failed)?;
         let records = entries.len();
         let m = checkpoint::build_signed_record(&key, &entries);
-        ledger::append(m).map_err(|e| OrganelleError::failed(format!("append: {e}")))?;
+        append(ctx, m)?;
         return Ok(json!({"root": root, "signed": true, "records": records}));
     }
     let mut m = Map::new();
@@ -602,11 +717,11 @@ fn op_checkpoint() -> Result<Value, OrganelleError> {
         "note".into(),
         json!("unsigned checkpoint; set PL_CHECKPOINT_KEY_HEX (Ed25519) or PL_CKPT_KEY (HS256) for a signed checkpoint"),
     );
-    ledger::append(m).map_err(|e| OrganelleError::failed(format!("append: {e}")))?;
+    append(ctx, m)?;
     Ok(json!({"root": root, "signed": false}))
 }
 
-fn op_envelope(input: &Value) -> Result<Value, OrganelleError> {
+fn op_envelope(ctx: &Ctx, host: &dyn HostRef, input: &Value) -> Result<Value, OrganelleError> {
     let sub = req_str(input, "sub")?;
     match sub.as_str() {
         "wrap" => {
@@ -617,7 +732,9 @@ fn op_envelope(input: &Value) -> Result<Value, OrganelleError> {
                 .get("payload")
                 .and_then(|v| v.as_object())
                 .cloned()
-                .ok_or_else(|| OrganelleError::failed("payload must be a JSON object".to_string()))?;
+                .ok_or_else(|| {
+                    OrganelleError::failed("payload must be a JSON object".to_string())
+                })?;
             let prev = opt_str(input, "prev");
             let prev = if prev.is_empty() {
                 envelope::GENESIS.to_string()
@@ -629,7 +746,7 @@ fn op_envelope(input: &Value) -> Result<Value, OrganelleError> {
             Ok(Value::Object(env))
         }
         "verify" => {
-            let file = req_str(input, "file")?;
+            let file = approve_path(ctx, host, &req_str(input, "file")?)?;
             let text = std::fs::read_to_string(&file)
                 .map_err(|e| OrganelleError::failed(format!("read {file}: {e}")))?;
             let mut envs = Vec::new();
@@ -652,12 +769,15 @@ fn op_envelope(input: &Value) -> Result<Value, OrganelleError> {
                 .map_err(|e| OrganelleError::failed(format!("envelope chain: {e}")))?;
             Ok(json!({"ok": true, "envelopes": envs.len()}))
         }
-        _ => Err(OrganelleError::failed("sub must be wrap|verify".to_string())),
+        _ => Err(OrganelleError::failed(
+            "sub must be wrap|verify".to_string(),
+        )),
     }
 }
 
-fn op_repair() -> Result<Value, OrganelleError> {
-    let r = ledger::repair().map_err(|e| OrganelleError::failed(format!("repair: {e}")))?;
+fn op_repair(ctx: &Ctx) -> Result<Value, OrganelleError> {
+    let r = ledger::repair_at(&ctx.ledger)
+        .map_err(|e| OrganelleError::failed(format!("repair: {e}")))?;
     Ok(json!({
         "truncated_at_line": r.truncated_at_line,
         "removed_bytes": r.removed_bytes,
@@ -668,13 +788,13 @@ fn op_repair() -> Result<Value, OrganelleError> {
     }))
 }
 
-fn op_bundle(input: &Value) -> Result<Value, OrganelleError> {
+fn op_bundle(ctx: &Ctx, host: &dyn HostRef, input: &Value) -> Result<Value, OrganelleError> {
     let sub = req_str(input, "sub")?;
     match sub.as_str() {
         "create" => {
             let id = req_str(input, "id")?;
-            let out = req_str(input, "out")?;
-            let entries = load()?;
+            let out = approve_path(ctx, host, &req_str(input, "out")?)?;
+            let entries = load(ctx)?;
             let b = bundle::create(&entries, &id)
                 .map_err(|e| OrganelleError::failed(format!("bundle create: {e}")))?;
             std::fs::write(&out, serde_json::to_string_pretty(&b).unwrap())
@@ -687,7 +807,7 @@ fn op_bundle(input: &Value) -> Result<Value, OrganelleError> {
             }))
         }
         "verify" => {
-            let file = req_str(input, "file")?;
+            let file = approve_path(ctx, host, &req_str(input, "file")?)?;
             let text = std::fs::read_to_string(&file)
                 .map_err(|e| OrganelleError::failed(format!("read {file}: {e}")))?;
             let v: Value = serde_json::from_str(&text)
@@ -701,19 +821,40 @@ fn op_bundle(input: &Value) -> Result<Value, OrganelleError> {
                 "overall": vd.overall,
             }))
         }
-        _ => Err(OrganelleError::failed("sub must be create|verify".to_string())),
+        _ => Err(OrganelleError::failed(
+            "sub must be create|verify".to_string(),
+        )),
     }
 }
 
-fn op_project(input: &Value) -> Result<Value, OrganelleError> {
+fn op_project(ctx: &Ctx, host: &dyn HostRef, input: &Value) -> Result<Value, OrganelleError> {
     let sub = req_str(input, "sub")?;
-    let ledger = opt_str(input, "ledger");
-    let ledger = if ledger.is_empty() { "ledger.jsonl".to_string() } else { ledger };
-    let out = opt_str(input, "out");
-    let out = if out.is_empty() { "projection.json".to_string() } else { out };
+    let ledger_in = opt_str(input, "ledger");
+    // Gated: default to the approved ledger; any explicit path must
+    // still resolve under an approved write root.
+    let ledger = if ledger_in.is_empty() {
+        if ctx.gated {
+            ctx.ledger.clone()
+        } else {
+            "ledger.jsonl".to_string()
+        }
+    } else {
+        approve_path(ctx, host, &ledger_in)?
+    };
+    let out_in = opt_str(input, "out");
+    let out = if out_in.is_empty() {
+        approve_path(ctx, host, "projection.json")?
+    } else {
+        approve_path(ctx, host, &out_in)?
+    };
     match sub.as_str() {
         "build" => {
-            let dump = opt_str(input, "dump_patches");
+            let dump_in = opt_str(input, "dump_patches");
+            let dump = if dump_in.is_empty() {
+                String::new()
+            } else {
+                approve_path(ctx, host, &dump_in)?
+            };
             let opts = projection::BuildOptions {
                 no_full_fallback: input
                     .get("no_full_fallback")
@@ -728,7 +869,11 @@ fn op_project(input: &Value) -> Result<Value, OrganelleError> {
                 std::path::Path::new(&ledger),
                 std::path::Path::new(&out),
                 &time::now_iso(),
-                if dump.is_empty() { None } else { Some(std::path::Path::new(&dump)) },
+                if dump.is_empty() {
+                    None
+                } else {
+                    Some(std::path::Path::new(&dump))
+                },
                 &opts,
             )
             .map_err(|e| OrganelleError::failed(format!("project build: {e}")))?;
@@ -742,14 +887,17 @@ fn op_project(input: &Value) -> Result<Value, OrganelleError> {
             }))
         }
         "check" => {
-            let outcome = projection::check(std::path::Path::new(&ledger), std::path::Path::new(&out))
-                .map_err(|e| OrganelleError::failed(format!("project check: {e}")))?;
+            let outcome =
+                projection::check(std::path::Path::new(&ledger), std::path::Path::new(&out))
+                    .map_err(|e| OrganelleError::failed(format!("project check: {e}")))?;
             Ok(json!({
                 "exit_code": outcome.status.exit_code(),
                 "report": outcome.report,
             }))
         }
-        _ => Err(OrganelleError::failed("sub must be build|check".to_string())),
+        _ => Err(OrganelleError::failed(
+            "sub must be build|check".to_string(),
+        )),
     }
 }
 
@@ -760,29 +908,55 @@ impl Organelle for Pl {
 
     fn handle(
         &self,
-        _ctx: &CallContext,
-        _host: &dyn HostRef,
+        _call: &CallContext,
+        host: &dyn HostRef,
         op: &str,
         input: Value,
     ) -> Result<Value, OrganelleError> {
+        // Gated mode: host approves the explicit ledger path under its
+        // write roots on EVERY call; the canonical returned path is
+        // the only ledger this invocation may touch.
+        let ctx = match &self.ledger_path {
+            Some(path) => {
+                let raw = path
+                    .to_str()
+                    .ok_or_else(|| OrganelleError::denied("pl ledger path is not UTF-8"))?;
+                let canon = host.approve_write_path(raw)?;
+                Ctx {
+                    ledger: canon
+                        .to_str()
+                        .ok_or_else(|| OrganelleError::denied("approved ledger path is not UTF-8"))?
+                        .to_string(),
+                    gated: true,
+                }
+            }
+            None => Ctx {
+                ledger: ledger::ledger_path(),
+                gated: false,
+            },
+        };
         match op {
-            "claim" => op_claim(&input),
-            "assert" => op_assert(&input),
-            "verify" => op_verify(&input),
-            "status" => op_status(&input),
-            "history" => op_history(&input),
-            "audit" => run_audit(&{
+            "claim" => op_claim(&ctx, &input),
+            "assert" => op_assert(&ctx, &input),
+            "verify" => op_verify(&ctx, host, &input),
+            "status" => op_status(&ctx, &input),
+            "history" => op_history(&ctx, &input),
+            "audit" => run_audit(&ctx, host, &{
                 let m = opt_str(&input, "mode");
-                if m.is_empty() { "full".to_string() } else { m }
+                if m.is_empty() {
+                    "full".to_string()
+                } else {
+                    m
+                }
             }),
-            "audit_reprobe" => run_audit("reprobe"),
-            "export" => Ok(json!(load()?)),
-            "inspect" => op_inspect(&input),
-            "checkpoint" => op_checkpoint(),
-            "envelope" => op_envelope(&input),
-            "repair" => op_repair(),
-            "bundle" => op_bundle(&input),
-            "project" => op_project(&input),
+            "audit_reprobe" => run_audit(&ctx, host, "reprobe"),
+            "export" => Ok(json!(load(&ctx)?)),
+            "inspect" => op_inspect(&ctx, &input),
+            "checkpoint" => op_checkpoint(&ctx),
+            "envelope" => op_envelope(&ctx, host, &input),
+            "repair" => op_repair(&ctx),
+            "bundle" => op_bundle(&ctx, host, &input),
+            "project" => op_project(&ctx, host, &input),
             _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
         }
     }
@@ -807,9 +981,7 @@ mod tests {
         assert_eq!(m.codon, "pl");
         // Write/ExternalEffect ops must carry a capability gate
         for c in &m.contracts {
-            let mc = c
-                .mutation_class
-                .unwrap_or(m.authority.mutation_class);
+            let mc = c.mutation_class.unwrap_or(m.authority.mutation_class);
             match mc {
                 MutationClass::Write | MutationClass::ExternalEffect => {
                     assert!(
@@ -827,7 +999,10 @@ mod tests {
     fn rust_manifest_matches_static_json() {
         let from_rust = serde_json::to_value(manifest()).unwrap();
         let from_file = manifest_json();
-        assert_eq!(from_rust, from_file, "Rust manifest() and organelles/*.json must agree");
+        assert_eq!(
+            from_rust, from_file,
+            "Rust manifest() and organelles/*.json must agree"
+        );
     }
 
     /// Full lifecycle through the host: claim -> assert (with file-probe
@@ -843,19 +1018,34 @@ mod tests {
         unsafe { std::env::set_var("PL_LEDGER", &ledger_p) };
 
         let host = Host::new();
-        host.register(organelle()).expect("registration must succeed");
-        let ctx = CallContext::new("organelle-test", vec!["pl.write".to_string(), "pl.probe".to_string()]);
+        host.register(organelle())
+            .expect("registration must succeed");
+        let ctx = CallContext::new(
+            "organelle-test",
+            vec!["pl.write".to_string(), "pl.probe".to_string()],
+        );
         let call = |op: &str, input: Value| host.call(&ctx, "pl", op, input).expect(op).output;
 
         // claim -> assert with a deterministic File-probe contract
-        let r = call("claim", json!({"id": "ORG-1", "subject": "organelle", "text": "pl is an organelle"}));
+        let r = call(
+            "claim",
+            json!({"id": "ORG-1", "subject": "organelle", "text": "pl is an organelle"}),
+        );
         assert_eq!(r["claimed"], true);
         // I7: dup id + different text rejected
         assert!(host
-            .call(&ctx, "pl", "claim", json!({"id": "ORG-1", "text": "different"}))
+            .call(
+                &ctx,
+                "pl",
+                "claim",
+                json!({"id": "ORG-1", "text": "different"})
+            )
             .is_err());
         // idempotent same-text re-claim ok
-        let r = call("claim", json!({"id": "ORG-1", "text": "pl is an organelle"}));
+        let r = call(
+            "claim",
+            json!({"id": "ORG-1", "text": "pl is an organelle"}),
+        );
         assert_eq!(r["duplicate"], true);
 
         let probe_target = dir.join("probe-target.txt");
@@ -868,8 +1058,12 @@ mod tests {
         assert_eq!(r["asserted"], true);
         // I4: orphan assertion rejected
         assert!(host
-            .call(&ctx, "pl", "assert",
-                  json!({"id": "NOPE", "state": "implemented", "evidence": "x"}))
+            .call(
+                &ctx,
+                "pl",
+                "assert",
+                json!({"id": "NOPE", "state": "implemented", "evidence": "x"})
+            )
             .is_err());
 
         // verify: File probe is deterministic (path exists, no subprocess)
@@ -878,7 +1072,11 @@ mod tests {
 
         // reads
         let s = call("status", json!({}));
-        assert!(s.as_array().unwrap().iter().any(|c| c["claim_id"] == "ORG-1"));
+        assert!(s
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["claim_id"] == "ORG-1"));
         let h = call("history", json!({"id": "ORG-1"}));
         assert!(h.as_array().unwrap().len() >= 3);
         let e = call("export", json!({}));
@@ -899,7 +1097,10 @@ mod tests {
         assert!(env.get("manifest_hash").is_some() || env.get("payload").is_some());
         let env_file = dir.join("env.jsonl");
         std::fs::write(&env_file, serde_json::to_string(&env).unwrap() + "\n").unwrap();
-        let r = call("envelope", json!({"sub": "verify", "file": env_file.to_str().unwrap()}));
+        let r = call(
+            "envelope",
+            json!({"sub": "verify", "file": env_file.to_str().unwrap()}),
+        );
         assert_eq!(r["ok"], true);
 
         // bundle create + verify
@@ -909,7 +1110,10 @@ mod tests {
             json!({"sub": "create", "id": "ORG-1", "out": bundle_file.to_str().unwrap()}),
         );
         assert!(r["bundle_hash"].is_string());
-        let r = call("bundle", json!({"sub": "verify", "file": bundle_file.to_str().unwrap()}));
+        let r = call(
+            "bundle",
+            json!({"sub": "verify", "file": bundle_file.to_str().unwrap()}),
+        );
         assert_eq!(r["ok"], true);
 
         // project build + check against this ledger
@@ -936,7 +1140,10 @@ mod tests {
         // repair: truncate the tail, then repair must amputate it
         use std::io::Write as _;
         {
-            let mut f = std::fs::OpenOptions::new().append(true).open(&ledger_p).unwrap();
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&ledger_p)
+                .unwrap();
             f.write_all(b"{\"kind\": \"claim\", \"broken\": ").unwrap();
         }
         let r = call("repair", json!({}));
@@ -953,6 +1160,79 @@ mod tests {
         let n = host.verify_chain().expect("receipt chain must verify");
         assert!(n >= 15, "register + calls = >=15 receipts, got {n}");
 
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Gated mode (lane3e): explicit ledger under an approved root
+    /// works with no PL_LEDGER; ledger outside roots is denied on
+    /// every call; Http probe egress denied by default policy;
+    /// Command subprocess probe denied outright.
+    #[test]
+    fn gated_ledger_and_probe_approval() {
+        let dir = std::env::temp_dir().join(format!("pl-gated-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ledger_p = dir.join("ledger.jsonl");
+        let host = Host::new();
+        host.set_write_roots(vec![dir.clone()]).unwrap();
+        // Egress defaults deny-all.
+        host.register(organelle_with_ledger(ledger_p.clone()))
+            .expect("gated registration");
+        let ctx = CallContext::new(
+            "organelle-test",
+            vec!["pl.write".to_string(), "pl.probe".to_string()],
+        );
+        let r = host
+            .call(&ctx, "pl", "claim", json!({"id": "G-1", "text": "gated"}))
+            .expect("claim under approved root")
+            .output;
+        assert_eq!(r["claimed"], true);
+        assert!(
+            ledger_p.exists(),
+            "explicit ledger written, no env fallback"
+        );
+        // Http probe: egress denied before execution.
+        host.call(
+            &ctx,
+            "pl",
+            "assert",
+            json!({"id": "G-1", "state": "proven", "evidence": "x",
+                   "probe_kind": "http", "probe_url": "http://example.com/health"}),
+        )
+        .expect("assert records contract");
+        assert!(
+            host.call(
+                &ctx,
+                "pl",
+                "verify",
+                json!({"id": "G-1", "state": "proven"})
+            )
+            .is_err(),
+            "http probe must be egress-denied in gated mode"
+        );
+        // Command probe: subprocess denied outright.
+        assert!(
+            host.call(
+                &ctx,
+                "pl",
+                "verify",
+                json!({"id": "G-1", "state": "proven",
+                       "probe_kind": "command", "probe_exec": "true"}),
+            )
+            .is_err(),
+            "command probe must be denied in gated mode"
+        );
+        // Ledger outside approved roots: every call denied.
+        let host2 = Host::new();
+        host2.set_write_roots(vec![dir.clone()]).unwrap();
+        host2
+            .register(organelle_with_ledger("/etc/pl-ledger.jsonl"))
+            .expect("registration itself is inert");
+        assert!(
+            host2
+                .call(&ctx, "pl", "claim", json!({"id": "G-2", "text": "escape"}))
+                .is_err(),
+            "ledger outside write roots must be denied"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }
