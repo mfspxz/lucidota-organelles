@@ -241,6 +241,37 @@ pub const CKPT_ED_PUBKEY_ENV: &str = "PL_CHECKPOINT_PUBKEY";
 pub const CKPT_ED_DOMAIN: &str = "pl-checkpoint-ed25519/1";
 /// `sig_alg` marker stamped on v2 checkpoint records.
 pub const SIG_ALG_ED25519: &str = "ed25519";
+/// Domain tag for the v3 checkpoint preimage (row 284): v2 fields
+/// plus the genesis-bound ledger identity.
+pub const CKPT_ED_DOMAIN_V3: &str = "pl-checkpoint-ed25519-v3/1";
+
+/// Genesis-bound ledger identity: SHA-256 over the first record's
+/// chain hash (GENESIS for an empty ledger). Two ledgers with
+/// different genesis records have different identities even when a
+/// later root/records pair coincides; identical genesis = same
+/// ledger origin by definition.
+pub fn ledger_id_of(entries: &[Map<String, Value>]) -> String {
+    let genesis = entries
+        .first()
+        .and_then(|e| strf(e, "hash"))
+        .unwrap_or(GENESIS);
+    hex_encode(&Sha256::digest(
+        format!("pl-ledger-id/1\n{genesis}").as_bytes(),
+    ))
+}
+
+/// The canonical preimage a v3 checkpoint signature covers.
+pub fn checkpoint_message_v3(
+    root: &str,
+    records: u64,
+    prev_checkpoint_hash: &str,
+    signer_key_id: &str,
+    ledger_id: &str,
+) -> String {
+    format!(
+        "{CKPT_ED_DOMAIN_V3}\n{root}\n{records}\n{prev_checkpoint_hash}\n{signer_key_id}\n{ledger_id}"
+    )
+}
 
 fn hex_encode(b: &[u8]) -> String {
     b.iter().map(|x| format!("{:02x}", x)).collect()
@@ -372,6 +403,47 @@ pub fn build_signed_record_v2(
     m
 }
 
+/// Build an Ed25519-signed v3 checkpoint: v2 shape plus
+/// `checkpoint_version: 3` and `ledger_id`, signature over
+/// [`checkpoint_message_v3`]. Cross-ledger transplant fails even
+/// when root/records/prev coincide. v2 records remain verifiable
+/// read-only (reported legacy); no history is rewritten.
+pub fn build_signed_record_v3(
+    sk: &SigningKey,
+    entries: &[Map<String, Value>],
+) -> Map<String, Value> {
+    let root = entries
+        .last()
+        .and_then(|e| strf(e, "hash"))
+        .unwrap_or(GENESIS)
+        .to_string();
+    let records = entries.len() as u64;
+    let vk = sk.verifying_key();
+    let kid = ed_key_id(&vk);
+    let prev_ck = prev_checkpoint_hash(entries);
+    let ledger_id = ledger_id_of(entries);
+    let sig = sk.sign(
+        checkpoint_message_v3(&root, records, &prev_ck, &kid, &ledger_id).as_bytes(),
+    );
+    let mut m = Map::new();
+    m.insert("kind".into(), json!("checkpoint"));
+    m.insert("checkpoint_version".into(), json!(3));
+    m.insert("ledger_id".into(), json!(ledger_id));
+    m.insert("root".into(), json!(root));
+    m.insert("records".into(), json!(records));
+    m.insert("algorithm".into(), json!("sha256"));
+    m.insert("signed".into(), json!(true));
+    m.insert("sig_alg".into(), json!(SIG_ALG_ED25519));
+    m.insert("signer_key_id".into(), json!(kid));
+    m.insert("signature".into(), json!(hex_encode(&sig.to_bytes())));
+    m.insert("prev_checkpoint".into(), json!(prev_ck));
+    m.insert(
+        "note".into(),
+        json!("signed checkpoint (Ed25519 v3, ledger-bound); row 284"),
+    );
+    m
+}
+
 fn is_ed25519_checkpoint(e: &Map<String, Value>) -> bool {
     strf(e, "sig_alg") == Some(SIG_ALG_ED25519)
         || (e.contains_key("signature") && e.contains_key("signer_key_id"))
@@ -411,6 +483,9 @@ pub fn unsigned_checkpoint_lines(entries: &[Map<String, Value>]) -> Vec<usize> {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct CheckpointAuthReport {
     pub authenticated: usize,
+    /// Authenticated v2 checkpoints (no ledger identity bound) —
+    /// legacy, reported distinctly from v3.
+    pub legacy_v2: usize,
     pub mac_signed: usize,
     pub unsigned: Vec<usize>,
 }
@@ -504,11 +579,23 @@ pub fn verify_checkpoints_v2(
             let mut sb = [0u8; 64];
             sb.copy_from_slice(&sig_bytes);
             let sig = Signature::from_bytes(&sb);
-            vk.verify(
-                checkpoint_message_v2(root, records, &prev_ck, kid).as_bytes(),
-                &sig,
-            )
-            .map_err(|_| {
+            let version = e.get("checkpoint_version").and_then(|v| v.as_u64());
+            let message = if version == Some(3) {
+                let claimed = strf(e, "ledger_id")
+                    .ok_or_else(|| fail("v3 checkpoint missing ledger_id".into()))?;
+                let actual = ledger_id_of(entries);
+                if claimed != actual {
+                    return Err(fail(format!(
+                        "checkpoint ledger_id mismatch: checkpoint binds ledger \
+                         {claimed} but this chain is {actual} (cross-ledger transplant)"
+                    )));
+                }
+                checkpoint_message_v3(root, records, &prev_ck, kid, claimed)
+            } else {
+                rep.legacy_v2 += 1;
+                checkpoint_message_v2(root, records, &prev_ck, kid)
+            };
+            vk.verify(message.as_bytes(), &sig).map_err(|_| {
                 fail("checkpoint signature invalid (Ed25519 verification failed)".into())
             })?;
             rep.authenticated += 1;
@@ -924,5 +1011,33 @@ mod tests {
         let rep2 = verify_checkpoints_v2(&stamped, None).unwrap();
         assert_eq!(rep2.unsigned, vec![3]);
         assert_eq!(rep2.authenticated, 0);
+    }
+
+    #[test]
+    fn v3_binds_ledger_identity_and_v2_stays_legacy_verifiable() {
+        let sk = ed();
+        let vk = sk.verifying_key();
+        let base = chain(vec![rec("claim", 0), rec("claim", 1)]);
+        // v3 honest: authenticates, not legacy.
+        let ck3 = build_signed_record_v3(&sk, &base);
+        let mut all = base.clone();
+        all.push(ck3);
+        let all = chain_tail_fix(all);
+        let rep = verify_checkpoints_v2(&all, Some(&vk)).unwrap();
+        assert_eq!(rep.authenticated, 1);
+        assert_eq!(rep.legacy_v2, 0);
+        // Cross-ledger transplant: same root/records/prev, different
+        // genesis identity -> rejected by ledger_id.
+        let mut evil = all.clone();
+        evil[0].insert("hash".into(), json!("f".repeat(64)));
+        assert!(verify_checkpoints_v2(&evil, Some(&vk)).is_err());
+        // v2 legacy: still verifies, reported legacy.
+        let ck2 = build_signed_record_v2(&sk, &base);
+        let mut all2 = base;
+        all2.push(ck2);
+        let all2 = chain_tail_fix(all2);
+        let rep2 = verify_checkpoints_v2(&all2, Some(&vk)).unwrap();
+        assert_eq!(rep2.authenticated, 1);
+        assert_eq!(rep2.legacy_v2, 1);
     }
 }

@@ -31,7 +31,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{mpsc, Arc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// OpenAPI 3.0 generated from the host's routed manifests.
 ///
@@ -176,60 +176,146 @@ struct HttpRequest {
     body: Vec<u8>,
 }
 
-fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .map_err(|e| e.to_string())?;
+/// Total per-request read deadline (head + body). Per-read timeouts
+/// alone let a drip-feed client hold a connection forever (slowloris);
+/// the whole request must arrive inside this budget.
+const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
+const MAX_HEAD_BYTES: usize = 65_536;
+const MAX_BODY_BYTES: usize = 8_388_608;
+
+/// Framing failure: (HTTP status, reason). Strict framing (row 12):
+/// duplicate Content-Length/Authorization, invalid Content-Length,
+/// any Transfer-Encoding (chunked included), folded or malformed
+/// header lines, and short bodies are 400; oversize bodies are 413
+/// (rejected, never silently truncated); deadline expiry is 408.
+type FramingError = (u16, String);
+
+fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, FramingError> {
+    read_request_with_deadline(stream, REQUEST_DEADLINE)
+}
+
+fn read_request_with_deadline(
+    stream: &mut TcpStream,
+    budget: Duration,
+) -> Result<HttpRequest, FramingError> {
+    let deadline = Instant::now() + budget;
+    // Arm the socket timeout to whatever budget remains before every
+    // read, so the total — not each read — is bounded.
+    let arm = |stream: &TcpStream| -> Result<(), FramingError> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err((408, "request deadline exceeded".to_string()));
+        }
+        stream
+            .set_read_timeout(Some(remaining))
+            .map_err(|e| (400, e.to_string()))
+    };
     let mut head = Vec::new();
     let mut one = [0u8; 1];
     loop {
-        if head.len() > 65536 {
-            return Err("header too large".to_string());
+        if head.len() > MAX_HEAD_BYTES {
+            return Err((431, "header too large".to_string()));
         }
+        arm(stream)?;
         match stream.read(&mut one) {
-            Ok(0) => return Err("eof".to_string()),
+            Ok(0) => return Err((400, "eof".to_string())),
             Ok(_) => {
                 head.push(one[0]);
                 if head.len() >= 4 && &head[head.len() - 4..] == b"\r\n\r\n" {
                     break;
                 }
             }
-            Err(e) => return Err(format!("read: {e}")),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                return Err((408, "request deadline exceeded".to_string()));
+            }
+            Err(e) => return Err((400, format!("read: {e}"))),
         }
     }
     let head_str = String::from_utf8_lossy(&head);
     let mut lines = head_str.lines();
-    let request_line = lines.next().ok_or("empty request")?;
+    let request_line = lines.next().ok_or((400, "empty request".to_string()))?;
     let mut parts = request_line.split_whitespace();
-    let method = parts.next().ok_or("no method")?.to_string();
-    let target = parts.next().ok_or("no target")?.to_string();
+    let method = parts
+        .next()
+        .ok_or((400, "no method".to_string()))?
+        .to_string();
+    let target = parts
+        .next()
+        .ok_or((400, "no target".to_string()))?
+        .to_string();
+    match parts.next() {
+        Some("HTTP/1.1") | Some("HTTP/1.0") => {}
+        _ => return Err((400, "bad http version".to_string())),
+    }
+    if parts.next().is_some() {
+        return Err((400, "malformed request line".to_string()));
+    }
     let (path, query) = match target.find('?') {
         Some(i) => (target[..i].to_string(), target[i + 1..].to_string()),
         None => (target, String::new()),
     };
-    let mut content_length = 0usize;
+    let mut content_length: Option<usize> = None;
     let mut authorization: Option<String> = None;
     for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse().unwrap_or(0);
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with(' ') || line.starts_with('\t') {
+            return Err((400, "folded header line".to_string()));
+        }
+        let Some((k, v)) = line.split_once(':') else {
+            return Err((400, "malformed header line".to_string()));
+        };
+        let (k, v) = (k.trim(), v.trim());
+        if k.eq_ignore_ascii_case("content-length") {
+            if content_length.is_some() {
+                return Err((400, "duplicate content-length".to_string()));
             }
-            if k.trim().eq_ignore_ascii_case("authorization") {
-                authorization = Some(v.trim().to_string());
+            // Digits only: no sign, no whitespace inside, no junk.
+            if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+                return Err((400, "invalid content-length".to_string()));
             }
+            content_length = Some(
+                v.parse::<usize>()
+                    .map_err(|_| (400, "invalid content-length".to_string()))?,
+            );
+        } else if k.eq_ignore_ascii_case("authorization") {
+            if authorization.is_some() {
+                return Err((400, "duplicate authorization".to_string()));
+            }
+            authorization = Some(v.to_string());
+        } else if k.eq_ignore_ascii_case("transfer-encoding") {
+            // Chunked (or any TE) is not implemented; reject rather
+            // than ignore, so TE+CL smuggling has no second parser
+            // to disagree with.
+            return Err((400, "transfer-encoding not supported".to_string()));
         }
     }
-    let content_length = content_length.min(8_388_608);
+    let content_length = content_length.unwrap_or(0);
+    if content_length > MAX_BODY_BYTES {
+        return Err((413, "body too large".to_string()));
+    }
     let mut body = vec![0u8; content_length];
     let mut read = 0;
     while read < content_length {
+        arm(stream)?;
         match stream.read(&mut body[read..]) {
-            Ok(0) => break,
+            Ok(0) => {
+                return Err((400, format!("short body: {read} of {content_length} bytes")));
+            }
             Ok(n) => read += n,
-            Err(e) => return Err(format!("read body: {e}")),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                return Err((408, "request deadline exceeded".to_string()));
+            }
+            Err(e) => return Err((400, format!("read body: {e}"))),
         }
     }
-    body.truncate(read);
     Ok(HttpRequest {
         method,
         path,
@@ -246,6 +332,9 @@ fn respond(stream: &mut TcpStream, status: u16, body: &Value) {
         400 => "Bad Request",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        413 => "Payload Too Large",
+        431 => "Request Header Fields Too Large",
         _ => "Error",
     };
     let resp = format!(
@@ -266,15 +355,38 @@ fn query_param(query: &str, key: &str) -> Option<String> {
     })
 }
 
+/// Graceful close after a framing refusal: the client may already have
+/// sent body bytes we refused to read; closing with unread data makes
+/// the kernel RST and can destroy the refusal response in flight.
+/// Half-close our side, drain briefly, then drop.
+fn drain_and_close(stream: &mut TcpStream) {
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let mut buf = [0u8; 8192];
+    let mut drained = 0usize;
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                drained += n;
+                if drained > 65_536 {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 fn handle_conn(host: Arc<Host>, mut stream: TcpStream) {
     let req = match read_request(&mut stream) {
         Ok(r) => r,
-        Err(_) => {
+        Err((status, _)) => {
             respond(
                 &mut stream,
-                400,
+                status,
                 &serde_json::json!({"ok": false, "error": "bad request"}),
             );
+            drain_and_close(&mut stream);
             return;
         }
     };
@@ -526,12 +638,13 @@ fn route_request(host: &Arc<Host>, req: HttpRequest, mut stream: TcpStream) {
 fn handle_conn_typed(dispatcher: Arc<TypedDispatcher>, mut stream: TcpStream) {
     let req = match read_request(&mut stream) {
         Ok(r) => r,
-        Err(_) => {
+        Err((status, _)) => {
             respond(
                 &mut stream,
-                400,
+                status,
                 &serde_json::json!({"ok": false, "error": "bad request"}),
             );
+            drain_and_close(&mut stream);
             return;
         }
     };
@@ -1268,5 +1381,125 @@ mod tests {
         let req = schema["required"].as_array().unwrap();
         assert!(req.iter().any(|r| r == "caller"), "{schema}");
         assert!(req.iter().any(|r| r == "input"), "{schema}");
+    }
+
+    // -- Row 12: strict framing ----------------------------------------
+
+    #[test]
+    fn framing_duplicate_content_length_rejected() {
+        let h = host();
+        let srv = spawn(h.clone(), 0).unwrap();
+        let receipts_before = h.receipts().len();
+        let (status, body) = raw(
+            srv.port(),
+            "POST /api/organelle/call HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        );
+        assert!(status.contains("400"), "{status}");
+        assert_eq!(body["ok"], serde_json::json!(false));
+        assert_eq!(h.receipts().len(), receipts_before, "no side effect on framing refusal");
+        srv.shutdown();
+    }
+
+    #[test]
+    fn framing_duplicate_authorization_rejected() {
+        let h = host();
+        let srv = spawn(h.clone(), 0).unwrap();
+        let g = grant_for(&h, "t", &[]);
+        let (status, _) = raw(
+            srv.port(),
+            &format!(
+                "GET /api/organelles HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {g}\r\nAuthorization: Bearer {g}\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert!(status.contains("400"), "{status}");
+        srv.shutdown();
+    }
+
+    #[test]
+    fn framing_invalid_content_length_rejected() {
+        let srv = spawn(host(), 0).unwrap();
+        for bad in ["abc", "-1", "+2", "2.0", ""] {
+            let (status, _) = raw(
+                srv.port(),
+                &format!(
+                    "POST /api/organelle/call HTTP/1.1\r\nHost: x\r\nContent-Length: {bad}\r\nConnection: close\r\n\r\n{{}}"
+                ),
+            );
+            assert!(status.contains("400"), "CL {bad:?}: {status}");
+        }
+        srv.shutdown();
+    }
+
+    #[test]
+    fn framing_oversize_body_rejected_413_not_truncated() {
+        let srv = spawn(host(), 0).unwrap();
+        // Declared oversize, body never sent: must refuse up front.
+        let (status, _) = raw(
+            srv.port(),
+            &format!(
+                "POST /api/organelle/call HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                MAX_BODY_BYTES + 1
+            ),
+        );
+        assert!(status.contains("413"), "{status}");
+        srv.shutdown();
+    }
+
+    #[test]
+    fn framing_chunked_transfer_encoding_rejected() {
+        let srv = spawn(host(), 0).unwrap();
+        let (status, _) = raw(
+            srv.port(),
+            "POST /api/organelle/call HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+        );
+        assert!(status.contains("400"), "{status}");
+        // TE alongside CL (smuggling shape) also refused.
+        let (status, _) = raw(
+            srv.port(),
+            "POST /api/organelle/call HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{}",
+        );
+        assert!(status.contains("400"), "{status}");
+        srv.shutdown();
+    }
+
+    #[test]
+    fn framing_short_body_rejected() {
+        let srv = spawn(host(), 0).unwrap();
+        let mut s = TcpStream::connect(format!("127.0.0.1:{}", srv.port())).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.write_all(
+            b"POST /api/organelle/call HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\nConnection: close\r\n\r\n{}",
+        )
+        .unwrap();
+        s.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).unwrap();
+        let text = String::from_utf8_lossy(&buf);
+        assert!(text.contains("400"), "{text}");
+        srv.shutdown();
+    }
+
+    #[test]
+    fn framing_total_deadline_bounds_drip_feed() {
+        // Partial head, then silence: the total budget (here 300ms),
+        // not a per-read timeout, must cut the connection.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_request_with_deadline(&mut stream, Duration::from_millis(300))
+                .map(|_| ())
+                .unwrap_err()
+        });
+        let mut s = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+        s.write_all(b"GET /api/organelles HTTP/1.1\r\nHost: x")
+            .unwrap();
+        let started = Instant::now();
+        let (status, _) = server.join().unwrap();
+        assert_eq!(status, 408);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "deadline not enforced"
+        );
     }
 }

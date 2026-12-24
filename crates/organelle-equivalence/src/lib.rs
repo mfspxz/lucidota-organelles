@@ -1245,6 +1245,13 @@ impl TransportAdapter for TypedRestAdapter {
 /// (minus `produced_at`) ARE part of the payload: they must match
 /// across paths. A receipt with no typed outcome (untyped calls,
 /// refusals) carries null truth/provenance.
+fn canonical_caps(caps: &[String]) -> Vec<String> {
+    let mut v: Vec<String> = caps.to_vec();
+    v.sort();
+    v.dedup();
+    v
+}
+
 pub fn receipt_payload(r: &organelle_host::Receipt) -> Value {
     let (truth, provenance) = match &r.typed_outcome {
         Some(t) => {
@@ -1266,8 +1273,10 @@ pub fn receipt_payload(r: &organelle_host::Receipt) -> Value {
         "output_hash": r.output_hash,
         // F6-H10: the granted caps are part of the domain outcome —
         // stripping them made cross-transport capability differences
-        // invisible to the typed matrix.
-        "granted_capabilities": r.granted_capabilities,
+        // invisible to the typed matrix. Row 10: canonical sort+dedup —
+        // cap ORDER is transport presentation, cap SET is domain truth:
+        // reordering must compare equal, changing the set must not.
+        "granted_capabilities": canonical_caps(&r.granted_capabilities),
         "truth": truth,
         "provenance": provenance,
     })

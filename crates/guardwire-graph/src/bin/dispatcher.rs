@@ -288,6 +288,111 @@ fn dogfood_graph() -> ScGraph {
     g
 }
 
+/// Row 65: parse the host config's `graph` object into a typed,
+/// bounds-checked substrate. Shape: {n, is_evidence[], evidence_value[],
+/// layer[], deps[][]}; every array length == n, deps in range, no
+/// self-deps, n in 1..=1024 (config-injection bounds).
+fn parse_graph_config(raw: &Value) -> Result<Option<ScGraph>, String> {
+    let Some(g) = raw.get("graph") else {
+        return Ok(None);
+    };
+    let err = |m: &str| format!("host config graph: {m}");
+    let n = g
+        .get("n")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| err("n must be an integer"))? as usize;
+    if n == 0 || n > 1024 {
+        return Err(err("n must be in 1..=1024"));
+    }
+    let bools = |k: &str| -> Result<Vec<bool>, String> {
+        let a = g
+            .get(k)
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| err(&format!("{k} must be an array")))?;
+        if a.len() != n {
+            return Err(err(&format!("{k} length != n")));
+        }
+        a.iter()
+            .map(|v| {
+                v.as_bool()
+                    .ok_or_else(|| err(&format!("{k} entries must be bool")))
+            })
+            .collect()
+    };
+    let i64s = |k: &str| -> Result<Vec<i64>, String> {
+        let a = g
+            .get(k)
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| err(&format!("{k} must be an array")))?;
+        if a.len() != n {
+            return Err(err(&format!("{k} length != n")));
+        }
+        a.iter()
+            .map(|v| {
+                v.as_i64()
+                    .ok_or_else(|| err(&format!("{k} entries must be integers")))
+            })
+            .collect()
+    };
+    let deps_raw = g
+        .get("deps")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| err("deps must be an array"))?;
+    if deps_raw.len() != n {
+        return Err(err("deps length != n"));
+    }
+    let mut deps: Vec<Vec<u32>> = Vec::with_capacity(n);
+    for (i, d) in deps_raw.iter().enumerate() {
+        let a = d
+            .as_array()
+            .ok_or_else(|| err("deps entries must be arrays"))?;
+        if a.len() > n {
+            return Err(err("deps fan-in exceeds n"));
+        }
+        let mut row = Vec::with_capacity(a.len());
+        for v in a {
+            let j = v.as_u64().ok_or_else(|| err("dep must be an integer"))? as usize;
+            if j >= n || j == i {
+                return Err(err("dep out of range or self-dep"));
+            }
+            row.push(j as u32);
+        }
+        deps.push(row);
+    }
+    let mut graph = ScGraph {
+        n: n as u32,
+        is_evidence: bools("is_evidence")?,
+        evidence_value: i64s("evidence_value")?,
+        layer: i64s("layer")?
+            .into_iter()
+            .map(|v| v.max(0) as u32)
+            .collect(),
+        deps,
+        dependents: Vec::new(),
+    };
+    graph.finalize();
+    Ok(Some(graph))
+}
+
+/// Row 65 selection law: config graph wins; dogfood only behind an
+/// explicit `--fixture` in development posture; otherwise refuse by
+/// name. Returns (graph, source identity for the run report).
+fn select_graph(
+    configured: Option<&ScGraph>,
+    fixture: bool,
+    production: bool,
+) -> Result<(ScGraph, String), String> {
+    if let Some(g) = configured {
+        let digest = sha256_hex(format!("{g:?}").as_bytes());
+        return Ok((g.clone(), format!("host-config:{digest}")));
+    }
+    if fixture && !production {
+        return Ok((dogfood_graph(), "fixture:dogfood".to_string()));
+    }
+    Err("no substrate graph configured: host config must state `graph`          (the dogfood fixture runs only with --fixture under development posture)"
+        .to_string())
+}
+
 type DogfoodEngine = Engine<SelfCorrect, SequentialBackend, 16>;
 
 fn settled_engine(graph: &ScGraph) -> DogfoodEngine {
@@ -363,6 +468,11 @@ struct HostSettings {
     /// claim before the publication intent, publication = lease
     /// completion. Absent here, the seams run exactly as before.
     work_lease: Option<WorkLeasePolicy>,
+    /// Row 65: host-configured substrate graph (`graph` object).
+    /// Absent + no explicit `--fixture` (development only) => the
+    /// injection/merge seams refuse; the dogfood fixture is never
+    /// silently the production substrate.
+    graph: Option<ScGraph>,
 }
 
 /// The host config's `execution_boundary` values (Sun Eater P6).
@@ -893,6 +1003,7 @@ fn parse_host_config(raw: &Value, config_dir: &Path) -> Result<HostSettings, Str
     // workrun/cancel modes apply (see `work_cfg`), shared so the
     // two paths can never disagree about what the host stated.
     let work_lease = parse_work_lease_policy(raw)?;
+    let graph = parse_graph_config(raw)?;
     let asm = raw.get("assembly").cloned().unwrap_or(Value::Null);
     let max_class = match asm.get("max_class").and_then(|v| v.as_str()) {
         Some("Operator") => AuthorityClass::Operator,
@@ -965,6 +1076,7 @@ fn parse_host_config(raw: &Value, config_dir: &Path) -> Result<HostSettings, Str
         predicates,
         hooks,
         work_lease,
+        graph,
     })
 }
 
@@ -1082,6 +1194,8 @@ struct Args {
     /// P10: the work ignores cancel tokens (`workrun`, proof of the
     /// kill fallback). Stated as `--stubborn true`.
     stubborn: bool,
+    /// Row 65: explicit dogfood-fixture selection (development only).
+    fixture: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -1109,9 +1223,15 @@ fn parse_args() -> Result<Args, String> {
         duration_ms: None,
         reason: None,
         stubborn: false,
+        fixture: false,
     };
     let mut i = 2;
     while i < argv.len() {
+        if argv[i] == "--fixture" {
+            a.fixture = true;
+            i += 1;
+            continue;
+        }
         let (flag, val) = (argv[i].as_str(), argv.get(i + 1).cloned());
         let need = |f: &str| val.clone().ok_or_else(|| format!("{f} needs a value"));
         match flag {
@@ -4065,6 +4185,7 @@ fn run_mode(args: &Args) -> ExitCode {
             out_dir,
             &cfg.predicates,
             cfg.production,
+            cfg.graph.as_ref(),
             run_lease.as_ref(),
         ),
         "merge" => run_merge(
@@ -4079,6 +4200,7 @@ fn run_mode(args: &Args) -> ExitCode {
             &cfg.predicates,
             cfg.production,
             &cfg.governor,
+            cfg.graph.as_ref(),
             run_lease.as_ref(),
         ),
         other => {
@@ -4209,6 +4331,7 @@ fn run_injection(
     out_dir: &Path,
     policy: &[CompiledConstraint],
     production: bool,
+    configured_graph: Option<&ScGraph>,
     lease_cfg: Option<&RunLeaseCfg>,
 ) -> ExitCode {
     let spec = match run.work.constraint_log.get("injection") {
@@ -4245,7 +4368,14 @@ fn run_injection(
     rep.set("destination", json!(dst));
     rep.set("message", json!(format!("{msg:?}")));
 
-    let graph = dogfood_graph();
+    let (graph, graph_source) = match select_graph(configured_graph, args.fixture, production) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("dispatcher: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    rep.set("graph_source", json!(graph_source));
     let mut engine = settled_engine(&graph);
     let pre_values: Vec<i64> = engine.states().iter().map(|s| s.value).collect();
 
@@ -4858,6 +4988,7 @@ fn run_merge(
     policy: &[CompiledConstraint],
     production: bool,
     governor_cfg: &GovernorCfg,
+    configured_graph: Option<&ScGraph>,
     lease_cfg: Option<&RunLeaseCfg>,
 ) -> ExitCode {
     let spec = match run.work.constraint_log.get("merge") {
@@ -4963,7 +5094,14 @@ fn run_merge(
         }
     }
 
-    let graph = dogfood_graph();
+    let (graph, graph_source) = match select_graph(configured_graph, args.fixture, production) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("dispatcher: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    rep.set("graph_source", json!(graph_source));
     let snapshot = GraphSnapshot::from_sc_graph(&graph);
     // The Governor's policy is host policy data (Sun Eater P7
     // audit): the PERMISSION-01 gate enforces when the host config's
@@ -5662,7 +5800,10 @@ fn run_merge(
             let has_message = m.message.is_some();
             if let Some(msg) = m.message {
                 let mut engine = settled_engine(&graph);
-                let delivered = engine.inject(target, msg);
+                // Row 63 typed seam exception: materialization delivery
+                // injects directly (its gates ran in materialize());
+                // this is the only raw-injection exit, greppable by name.
+                let delivered = engine.inject(target, msg.into_raw_injection_exception());
                 run_until_quiet(&mut engine, 10_000);
                 let oracle = oracle_values(&graph, &[(target, new_value)]);
                 let finals: Vec<i64> = engine.states().iter().map(|s| s.value).collect();
@@ -5895,5 +6036,40 @@ fn run_merge(
             rep.set("engine_injected_total", json!(0));
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod row65_tests {
+    use super::*;
+
+    #[test]
+    fn absent_graph_refused_fixture_dev_only_config_wins() {
+        // Negative control: no config, no fixture -> named refusal.
+        assert!(select_graph(None, false, false).is_err());
+        // Fixture never in production, even when explicitly asked.
+        assert!(select_graph(None, true, true).is_err());
+        let (g, src) = select_graph(None, true, false).unwrap();
+        assert_eq!(g.n, 5);
+        assert_eq!(src, "fixture:dogfood");
+        // Config graph wins over fixture and names its digest.
+        let cfg = parse_graph_config(&json!({"graph": {
+            "n": 2, "is_evidence": [true, false], "evidence_value": [7, 0],
+            "layer": [0, 1], "deps": [[], [0]]}}))
+        .unwrap()
+        .unwrap();
+        let (g, src) = select_graph(Some(&cfg), true, true).unwrap();
+        assert_eq!(g.n, 2);
+        assert!(src.starts_with("host-config:"));
+        // Malformed config graphs refused at parse.
+        assert!(parse_graph_config(&json!({"graph": {
+            "n": 2, "is_evidence": [true], "evidence_value": [7, 0],
+            "layer": [0, 1], "deps": [[], [0]]}}))
+        .is_err());
+        assert!(parse_graph_config(&json!({"graph": {
+            "n": 1, "is_evidence": [true], "evidence_value": [7],
+            "layer": [0], "deps": [[0]]}}))
+        .is_err());
+        assert!(parse_graph_config(&json!({})).unwrap().is_none());
     }
 }

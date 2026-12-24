@@ -965,7 +965,9 @@ fn manifest() -> OrganelleManifest {
             serde_json::json!({"type": "integer", "minimum": 1, "maximum": 67108864}),
         );
         base.insert("allow_http".into(), serde_json::json!({"type": "boolean"}));
-        serde_json::Value::Object(base)
+        // Row 7: a flat property map is not a schema — wrap it so the
+        // checker actually enforces these declarations.
+        serde_json::json!({"type": "object", "properties": serde_json::Value::Object(base)})
     };
     let mut execute_props = serde_json::Map::new();
     execute_props.insert("ref".into(), ref_schema.clone());

@@ -188,9 +188,22 @@ fn initialize_and_list() {
         init["result"]["serverInfo"]["name"],
         serde_json::json!("parkwreck-organelle-host")
     );
-    let list = m.request("tools/list", serde_json::json!({}));
+    // Row 11 scoped discovery: unauthenticated list is refused, never
+    // the full registry.
+    let unauth = m.request("tools/list", serde_json::json!({}));
+    assert!(unauth.get("error").is_some(), "{unauth}");
+    assert!(unauth.get("result").is_none());
+    // A grant with no capabilities sees only capability-free tools:
+    // strictly fewer than the 22-tool full surface, and no kv.write tool.
+    let g = grant("mcp-test", &[]);
+    let list = m.request("tools/list", serde_json::json!({"grant": g}));
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 22, "{tools:?}"); // Mcp13 + judge_v2 + npc_line
+    assert!(!tools.is_empty(), "{tools:?}");
+    assert!(tools.len() < 22, "scoped list must shrink: {tools:?}");
+    assert!(
+        tools.iter().all(|t| t["name"] != "kv-store.put"),
+        "kv.write tool leaked to cap-less grant: {tools:?}"
+    );
 }
 
 #[test]

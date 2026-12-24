@@ -126,3 +126,116 @@ pub fn verified_context(
         confirmations,
     })
 }
+
+// ---------------------------------------------------------------------------
+// Domain-separated bound verdicts (Wave 2 row 30)
+//
+// Legacy `sign_verdict` signs verdict bytes only: no purpose, epoch,
+// freshness, caller, operation, or state digest — a valid signature
+// replays across contexts. The bound form signs a domain-separated,
+// length-prefixed payload binding all of those; verification checks
+// the expected context and expiry BEFORE parsing the verdict.
+// Legacy functions remain for existing consumers; new callers use
+// the bound form. Signer enrollment pinning is rows 5/47/295.
+// ---------------------------------------------------------------------------
+
+pub const BOUND_DOMAIN: &str = "lucidota/verified-context/v1";
+
+/// Context a bound verdict is issued for. Every field is inside the
+/// signature; changing any of them invalidates it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerdictBinding {
+    pub purpose: String,
+    pub epoch: u64,
+    pub issued_at: u64,
+    pub expires_at: u64,
+    pub caller: String,
+    pub operation: String,
+    /// Hex digest of the state the verdict was issued against.
+    pub state_digest: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedVerdictBound {
+    pub binding: VerdictBinding,
+    pub verdict_json: String,
+    pub signer_role: KeyRole,
+    pub signer_pubkey: String,
+    pub signature: String,
+}
+
+fn bound_payload(binding: &VerdictBinding, role: KeyRole, verdict_json: &str) -> Vec<u8> {
+    fn field(out: &mut Vec<u8>, bytes: &[u8]) {
+        out.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+        out.extend_from_slice(bytes);
+    }
+    let mut out = Vec::new();
+    field(&mut out, BOUND_DOMAIN.as_bytes());
+    field(&mut out, binding.purpose.as_bytes());
+    field(&mut out, &binding.epoch.to_be_bytes());
+    field(&mut out, &binding.issued_at.to_be_bytes());
+    field(&mut out, &binding.expires_at.to_be_bytes());
+    field(&mut out, binding.caller.as_bytes());
+    field(&mut out, binding.operation.as_bytes());
+    field(&mut out, binding.state_digest.as_bytes());
+    field(&mut out, format!("{role:?}").as_bytes());
+    field(&mut out, verdict_json.as_bytes());
+    out
+}
+
+pub fn sign_verdict_bound(
+    ks: &Keystore,
+    role: KeyRole,
+    binding: VerdictBinding,
+    verdict: &GateVerdict,
+) -> Result<SignedVerdictBound, ComposeError> {
+    if binding.expires_at <= binding.issued_at {
+        return Err(ComposeError::Serde(
+            "binding expires_at must exceed issued_at".into(),
+        ));
+    }
+    let verdict_json =
+        serde_json::to_string(verdict).map_err(|e| ComposeError::Serde(e.to_string()))?;
+    let sig = ks.sign(role, &bound_payload(&binding, role, &verdict_json))?;
+    Ok(SignedVerdictBound {
+        binding,
+        verdict_json,
+        signer_role: role,
+        signer_pubkey: hex::encode(ks.pubkey(role)?.to_bytes()),
+        signature: hex::encode(sig.to_bytes()),
+    })
+}
+
+/// Verify a bound verdict for exactly `expected` context at `now`.
+/// Wrong purpose/caller/operation/state/epoch, expiry, or a tampered
+/// binding field all refuse before the verdict is parsed.
+pub fn verify_signed_verdict_bound(
+    sv: &SignedVerdictBound,
+    expected: &VerdictBinding,
+    now: u64,
+) -> Result<GateVerdict, ComposeError> {
+    if &sv.binding != expected {
+        return Err(ComposeError::SignatureInvalid);
+    }
+    if now < sv.binding.issued_at || now >= sv.binding.expires_at {
+        return Err(ComposeError::SignatureInvalid);
+    }
+    let pk_bytes: [u8; 32] = hex::decode(&sv.signer_pubkey)
+        .map_err(|e| ComposeError::BadHex(e.to_string()))?
+        .as_slice()
+        .try_into()
+        .map_err(|_| ComposeError::BadKeyMaterial)?;
+    let sig_bytes: [u8; 64] = hex::decode(&sv.signature)
+        .map_err(|e| ComposeError::BadHex(e.to_string()))?
+        .as_slice()
+        .try_into()
+        .map_err(|_| ComposeError::BadKeyMaterial)?;
+    let vk = VerifyingKey::from_bytes(&pk_bytes).map_err(|_| ComposeError::BadKeyMaterial)?;
+    let sig = Signature::from_bytes(&sig_bytes);
+    vk.verify(
+        &bound_payload(&sv.binding, sv.signer_role, &sv.verdict_json),
+        &sig,
+    )
+    .map_err(|_| ComposeError::SignatureInvalid)?;
+    serde_json::from_str(&sv.verdict_json).map_err(|e| ComposeError::Serde(e.to_string()))
+}

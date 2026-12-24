@@ -137,3 +137,51 @@ fn contracts_kernel_flag_earned_by_real_signature() {
         "VM must refuse when the flag was not earned"
     );
 }
+
+#[test]
+fn row30_bound_verdict_replay_across_context_refused() {
+    use ref_verified_context::{
+        sign_verdict_bound, verify_signed_verdict_bound, VerdictBinding,
+    };
+    let ks = fast_keystore();
+    let verdict = gate("golden path regression gate passes on the proof kernel", "VERIFIED", true);
+    let binding = VerdictBinding {
+        purpose: "release-gate".into(),
+        epoch: 7,
+        issued_at: 1_000,
+        expires_at: 2_000,
+        caller: "dispatcher".into(),
+        operation: "promote".into(),
+        state_digest: "ab".repeat(32),
+    };
+    let signed = sign_verdict_bound(&ks, KeyRole::Master, binding.clone(), &verdict).unwrap();
+    // Round-trip in the exact context.
+    assert_eq!(
+        verify_signed_verdict_bound(&signed, &binding, 1_500).unwrap(),
+        verdict
+    );
+    // Negative controls: same valid signature, wrong operation / caller /
+    // purpose / state / epoch — all refused.
+    for mutate in [
+        |b: &mut VerdictBinding| b.operation = "delete".into(),
+        |b: &mut VerdictBinding| b.caller = "mallory".into(),
+        |b: &mut VerdictBinding| b.purpose = "other".into(),
+        |b: &mut VerdictBinding| b.state_digest = "cd".repeat(32),
+        |b: &mut VerdictBinding| b.epoch = 8,
+    ] {
+        let mut wrong = binding.clone();
+        mutate(&mut wrong);
+        assert!(verify_signed_verdict_bound(&signed, &wrong, 1_500).is_err());
+    }
+    // Expired and not-yet-valid refused.
+    assert!(verify_signed_verdict_bound(&signed, &binding, 2_000).is_err());
+    assert!(verify_signed_verdict_bound(&signed, &binding, 999).is_err());
+    // Tampered binding field inside the packet (role/binding forgery):
+    // signature no longer covers the presented payload.
+    let mut tampered = signed.clone();
+    tampered.binding.operation = "delete".into();
+    assert!(verify_signed_verdict_bound(&tampered, &tampered.binding.clone(), 1_500).is_err());
+    let mut role_tampered = signed.clone();
+    role_tampered.signer_role = KeyRole::Personal;
+    assert!(verify_signed_verdict_bound(&role_tampered, &binding, 1_500).is_err());
+}

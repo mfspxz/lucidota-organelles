@@ -21,6 +21,7 @@ pub mod ids;
 pub mod provider;
 pub mod receipt;
 pub mod state;
+pub mod unverified;
 pub mod verdict;
 
 pub use artifact::ArtifactRef;
@@ -32,4 +33,5 @@ pub use ids::{SpecId, TaskId};
 pub use provider::{EndpointId, ModelId, ProviderId, SecretRef};
 pub use receipt::EvidenceReceipt;
 pub use state::TaskState;
+pub use unverified::Unverified;
 pub use verdict::{FailureKind, Verdict};

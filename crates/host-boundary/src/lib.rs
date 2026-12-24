@@ -152,6 +152,12 @@ pub enum RegistryError {
     /// A cryptographically verified token whose payload could not be read
     /// back — should be impossible; fail closed anyway.
     MalformedToken,
+    /// Delegation would widen authority (capability, audience or
+    /// lifetime beyond the parent grant) — ceilings only narrow.
+    DelegationWidening(String),
+    /// A delegated grant whose parent chain is revoked, inactive or
+    /// too deep at verification time.
+    DelegationChainBroken(String),
 }
 
 impl std::fmt::Display for RegistryError {
@@ -173,6 +179,10 @@ impl std::fmt::Display for RegistryError {
             RegistryError::GrantRevoked => write!(f, "grant revoked"),
             RegistryError::Grant(kind) => write!(f, "grant refused: {kind:?}"),
             RegistryError::MalformedToken => write!(f, "verified grant payload unreadable"),
+            RegistryError::DelegationWidening(w) => write!(f, "delegation widens authority: {w}"),
+            RegistryError::DelegationChainBroken(w) => {
+                write!(f, "delegation chain broken: {w}")
+            }
         }
     }
 }
@@ -198,6 +208,12 @@ pub struct PrincipalRegistry {
     /// for replay, but has no revocation list; this set is where host
     /// grant revocation lives.
     revoked_jtis: HashSet<String>,
+    /// Row 61 delegation edges: child grant jti -> (parent grant jti,
+    /// parent principal). Checked on every verification of a delegated
+    /// grant, so revoking a parent grant or principal kills the whole
+    /// subtree. In-memory like the rest of the registry; persistence
+    /// across restart remains rows 18/64 work.
+    delegations: HashMap<String, (String, String)>,
 }
 
 /// Debug shows shape only — never the authority's key material
@@ -217,6 +233,7 @@ impl PrincipalRegistry {
             authority,
             principals: HashMap::new(),
             revoked_jtis: HashSet::new(),
+            delegations: HashMap::new(),
         }
     }
 
@@ -355,12 +372,113 @@ impl PrincipalRegistry {
         if record.status == PrincipalStatus::Revoked {
             return Err(RegistryError::PrincipalRevoked(verified.caller.clone()));
         }
+        // Ceiling re-checked at verify time, not only at issuance.
+        Self::check_ceiling(record, &verified.capabilities)?;
+        self.check_delegation_chain(&jti)?;
         Ok(verified)
+    }
+
+    /// Walk a delegated grant's parent chain (row 61): every parent
+    /// grant must be unrevoked and every parent principal still
+    /// registered and active. Depth-bounded and cycle-safe.
+    fn check_delegation_chain(&self, jti: &str) -> Result<(), RegistryError> {
+        let mut current = jti.to_string();
+        let mut seen: HashSet<String> = HashSet::new();
+        for _ in 0..8 {
+            let Some((parent_jti, parent_principal)) = self.delegations.get(&current) else {
+                return Ok(());
+            };
+            if !seen.insert(current.clone()) {
+                return Err(RegistryError::DelegationChainBroken(
+                    "cycle in delegation chain".to_string(),
+                ));
+            }
+            if self.revoked_jtis.contains(parent_jti) {
+                return Err(RegistryError::DelegationChainBroken(format!(
+                    "parent grant of {current} revoked"
+                )));
+            }
+            match self.principals.get(parent_principal) {
+                Some(r) if r.status == PrincipalStatus::Active => {}
+                _ => {
+                    return Err(RegistryError::DelegationChainBroken(format!(
+                        "parent principal {parent_principal} inactive or unknown"
+                    )))
+                }
+            }
+            current = parent_jti.clone();
+        }
+        Err(RegistryError::DelegationChainBroken(
+            "delegation chain deeper than 8".to_string(),
+        ))
+    }
+
+    /// Delegate a narrowed grant from a verified parent grant to a
+    /// registered child principal (row 61). Ceilings only narrow:
+    /// child capabilities must fit inside both the parent grant's
+    /// capabilities and the child's registered ceiling, the child
+    /// lifetime must not exceed the parent's remaining lifetime, and
+    /// the audience must not widen. The edge is recorded so parent
+    /// revocation kills the child at verification time.
+    pub fn delegate(
+        &mut self,
+        parent_token: &str,
+        child: &PrincipalId,
+        caps: &[String],
+        ttl_secs: u64,
+    ) -> Result<String, RegistryError> {
+        let parent = self.verify_grant(parent_token)?;
+        let parent_jti = token_jti(parent_token).ok_or(RegistryError::MalformedToken)?;
+        let parent_exp = token_exp(parent_token).ok_or(RegistryError::MalformedToken)?;
+        let now = HostClock.now();
+        if ttl_secs > parent_exp.saturating_sub(now) {
+            return Err(RegistryError::DelegationWidening(
+                "child lifetime exceeds parent remaining lifetime".to_string(),
+            ));
+        }
+        let over: Vec<String> = caps
+            .iter()
+            .filter(|c| !parent.capabilities.contains(c))
+            .cloned()
+            .collect();
+        if !over.is_empty() {
+            return Err(RegistryError::DelegationWidening(format!(
+                "capabilities {over:?} not held by parent grant"
+            )));
+        }
+        let record = self.issuance_record(child)?.clone();
+        let caps = Self::check_ceiling(&record, caps)?;
+        let audience = match (&parent.audience, &record.audience) {
+            (Some(p), Some(c)) if p != c => {
+                return Err(RegistryError::DelegationWidening(format!(
+                    "audience {c} widens parent audience {p}"
+                )))
+            }
+            (Some(p), _) => Some(p.clone()),
+            (None, c) => c.clone(),
+        };
+        let token = match &audience {
+            Some(aud) => self
+                .authority
+                .issue_scoped(child.as_str(), aud, caps, ttl_secs),
+            None => self.authority.issue(child.as_str(), caps, ttl_secs),
+        };
+        let child_jti = token_jti(&token).ok_or(RegistryError::MalformedToken)?;
+        self.delegations
+            .insert(child_jti, (parent_jti, parent.caller));
+        Ok(token)
     }
 }
 
 /// Extract the jti from a grant token's payload. Callers must only trust
 /// the result for tokens that have passed GrantAuthority verification.
+fn token_exp(token: &str) -> Option<u64> {
+    let (payload_hex, _) = token.split_once('.')?;
+    let payload_bytes = hex::decode(payload_hex).ok()?;
+    let payload: serde_json::Value = serde_json::from_slice(&payload_bytes).ok()?;
+    payload.get("exp")?.as_u64()
+}
+
 fn token_jti(token: &str) -> Option<String> {
     let (payload_hex, _) = token.split_once('.')?;
     let payload_bytes = hex::decode(payload_hex).ok()?;
@@ -605,6 +723,17 @@ impl HostConfig {
     pub fn verify_grant(&mut self, token: &str) -> Result<VerifiedGrant, RegistryError> {
         self.registry.verify_grant(token)
     }
+
+    /// Delegate a narrowed grant (delegates to the registry).
+    pub fn delegate(
+        &mut self,
+        parent_token: &str,
+        child: &PrincipalId,
+        caps: &[String],
+        ttl_secs: u64,
+    ) -> Result<String, RegistryError> {
+        self.registry.delegate(parent_token, child, caps, ttl_secs)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -795,6 +924,72 @@ mod tests {
             .unwrap();
         let verified = cfg.verify_grant(&token).unwrap();
         assert_eq!(verified.audience.as_deref(), Some("gw"));
+    }
+
+    /// Row 61: delegation narrows only; parent revocation kills child.
+    #[test]
+    fn delegation_narrows_and_parent_revocation_kills_child() {
+        let mut cfg = config();
+        let operator = cfg.registry().principal("operator").unwrap();
+        let worker = cfg.registry().principal("worker").unwrap();
+        let parent = cfg
+            .issue_grant(
+                &operator,
+                &["ledger.write".to_string(), "promote".to_string()],
+                300,
+            )
+            .unwrap();
+        // Narrowed child verifies with only the delegated capability.
+        let child = cfg
+            .delegate(&parent, &worker, &["ledger.write".to_string()], 60)
+            .unwrap();
+        let verified = cfg.verify_grant(&child).unwrap();
+        assert_eq!(verified.caller, "worker");
+        assert_eq!(verified.capabilities, vec!["ledger.write".to_string()]);
+        // Widening attempts refuse: capability parent lacks, lifetime
+        // beyond parent, capability beyond child ceiling.
+        assert!(matches!(
+            cfg.delegate(&parent, &worker, &["packet.mint".to_string()], 60),
+            Err(RegistryError::DelegationWidening(_))
+        ));
+        assert!(matches!(
+            cfg.delegate(&parent, &worker, &["ledger.write".to_string()], 10_000),
+            Err(RegistryError::DelegationWidening(_))
+        ));
+        assert!(matches!(
+            cfg.delegate(&parent, &worker, &["promote".to_string()], 60),
+            Err(RegistryError::CapabilityEscalation { .. })
+        ));
+        // Revoking the parent grant breaks the child's chain.
+        let parent_jti = token_jti(&parent).unwrap();
+        cfg.registry_mut().revoke_grant(&parent_jti);
+        assert!(matches!(
+            cfg.verify_grant(&child),
+            Err(RegistryError::DelegationChainBroken(_))
+        ));
+    }
+
+    #[test]
+    fn delegation_parent_principal_revocation_kills_child() {
+        let mut cfg = config();
+        let operator = cfg.registry().principal("operator").unwrap();
+        let worker = cfg.registry().principal("worker").unwrap();
+        let parent = cfg
+            .issue_grant(&operator, &["ledger.write".to_string()], 300)
+            .unwrap();
+        let child = cfg
+            .delegate(&parent, &worker, &["ledger.write".to_string()], 60)
+            .unwrap();
+        assert!(cfg.verify_grant(&child).is_ok());
+        cfg.registry_mut().revoke_principal(&operator).unwrap();
+        assert!(matches!(
+            cfg.verify_grant(&child),
+            Err(RegistryError::DelegationChainBroken(_))
+        ));
+        // Forged/unknown parent token cannot delegate at all.
+        assert!(cfg
+            .delegate("00.00", &worker, &["ledger.write".to_string()], 60)
+            .is_err());
     }
 
     #[test]

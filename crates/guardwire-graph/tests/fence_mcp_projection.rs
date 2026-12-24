@@ -108,10 +108,13 @@ fn fence_ops_project_through_generate_tools_and_agree_with_direct_calls() {
         .any(|t| t.name == "publication-fence.seen_many"));
 
     // tools/list over the wire shape carries both, generated.
+    // Row 11: list is grant-scoped (fence ops require no capability).
+    let list_grant = host.issue_grant("agent", vec![], 300);
     let list = surface_mcp::dispatch(
         &host,
         &tools,
-        &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list",
+                "params": {"grant": list_grant}}),
     )
     .unwrap();
     let listed = list["result"]["tools"].as_array().unwrap();

@@ -15,8 +15,8 @@
 //!   safety is modulo the OS/storage stack honoring fsync — see
 //!   docs/VERIFIER.md).
 //! - A torn trailing record (crash mid-append) is detected on recovery
-//!   and truncated: the log keeps its longest valid prefix. This is a
-//!   crash artifact, repaired openly, never silently.
+//!   quarantined to `<log>.quarantine`, and truncated: the log keeps
+//!   its longest valid prefix. This is a crash artifact, repaired openly, never silently.
 //! - A fully-written record that fails to parse or fails integrity
 //!   (id mismatch, broken prev link, non-monotonic seq) is CORRUPTION,
 //!   not a crash artifact: recovery fails closed and the host refuses to
@@ -562,6 +562,9 @@ impl EffectStateLog {
             good_end = offset;
         }
         if good_end < bytes.len() {
+            // Preserve torn bytes before truncating (row 3); if the
+            // quarantine write fails, refuse to open with tail intact.
+            quarantine_torn(path, good_end as u64, &bytes[good_end..])?;
             file.set_len(good_end as u64)
                 .map_err(|e| format!("effect log truncate {}: {e}", path.display()))?;
             file.sync_all()
@@ -722,11 +725,9 @@ fn scan_and_repair(file: &File, path: &Path) -> Result<Recovery, String> {
             Ok(()) => {}
             Err(Tracked::Eof { partial }) => {
                 if partial > 0 {
-                    // Torn magic: crash mid-append. Truncate to the last
-                    // good record boundary.
-                    let before = file_len(file, path)?;
-                    truncate_to(file, path, record_start)?;
-                    let dropped = before - record_start;
+                    // Torn magic: crash mid-append. Quarantine the torn
+                    // bytes, then truncate to the last good boundary.
+                    let dropped = repair_torn_tail(file, path, record_start)?;
                     return Ok(Recovery {
                         outcome: RecoveryOutcome::Repaired {
                             count: receipts.len(),
@@ -751,9 +752,7 @@ fn scan_and_repair(file: &File, path: &Path) -> Result<Recovery, String> {
         match read_exact_tracked(&mut f, &mut lenb, &mut pos) {
             Ok(()) => {}
             Err(Tracked::Eof { .. }) => {
-                let before = file_len(file, path)?;
-                truncate_to(file, path, record_start)?;
-                let dropped = before - record_start;
+                let dropped = repair_torn_tail(file, path, record_start)?;
                 return Ok(Recovery {
                     outcome: RecoveryOutcome::Repaired {
                         count: receipts.len(),
@@ -777,10 +776,9 @@ fn scan_and_repair(file: &File, path: &Path) -> Result<Recovery, String> {
         match read_exact_tracked(&mut f, &mut body, &mut pos) {
             Ok(()) => {}
             Err(Tracked::Eof { .. }) => {
-                // Torn body: the classic crash-mid-append. Truncate.
-                let before = file_len(file, path)?;
-                truncate_to(file, path, record_start)?;
-                let dropped = before - record_start;
+                // Torn body: the classic crash-mid-append. Quarantine
+                // the torn bytes, then truncate.
+                let dropped = repair_torn_tail(file, path, record_start)?;
                 return Ok(Recovery {
                     outcome: RecoveryOutcome::Repaired {
                         count: receipts.len(),
@@ -863,6 +861,51 @@ fn read_exact_tracked(f: &mut &File, buf: &mut [u8], pos: &mut u64) -> Result<()
         }
     }
     Ok(())
+}
+
+/// Preserve torn-tail bytes before truncation (row 3): appends a framed
+/// record (`ORLQ1 offset=<n> len=<n>\n` + raw bytes + `\n`) to
+/// `<log>.quarantine`, fsync'd (file + parent dir). Forensic evidence
+/// is never destroyed by repair; if quarantine cannot be written the
+/// caller must NOT truncate — fail closed with the tail intact.
+fn quarantine_torn(path: &Path, offset: u64, bytes: &[u8]) -> Result<(), String> {
+    let qpath = path.with_extension(
+        path.extension()
+            .map(|e| format!("{}.quarantine", e.to_string_lossy()))
+            .unwrap_or_else(|| "quarantine".to_string()),
+    );
+    let mut q = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&qpath)
+        .map_err(|e| format!("quarantine open {}: {e}", qpath.display()))?;
+    q.write_all(format!("ORLQ1 offset={offset} len={}\n", bytes.len()).as_bytes())
+        .and_then(|()| q.write_all(bytes))
+        .and_then(|()| q.write_all(b"\n"))
+        .map_err(|e| format!("quarantine write {}: {e}", qpath.display()))?;
+    q.sync_all()
+        .map_err(|e| format!("quarantine fsync {}: {e}", qpath.display()))?;
+    if let Some(parent) = qpath.parent() {
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
+}
+
+/// Quarantine the torn suffix starting at `record_start`, then
+/// truncate to the last good boundary. Returns dropped byte count.
+fn repair_torn_tail(file: &File, path: &Path, record_start: u64) -> Result<u64, String> {
+    let before = file_len(file, path)?;
+    let mut suffix = Vec::new();
+    let mut f = file;
+    f.seek(SeekFrom::Start(record_start))
+        .map_err(|e| format!("receipt log seek {}: {e}", path.display()))?;
+    f.read_to_end(&mut suffix)
+        .map_err(|e| format!("receipt log read torn tail {}: {e}", path.display()))?;
+    quarantine_torn(path, record_start, &suffix)?;
+    truncate_to(file, path, record_start)?;
+    Ok(before - record_start)
 }
 
 fn truncate_to(file: &File, path: &Path, len: u64) -> Result<(), String> {
@@ -994,6 +1037,43 @@ mod effect_state_tests {
             Some(&HostEffectState::Unknown { reserved_ms: 7 })
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn torn_tail_quarantined_before_truncate() {
+        // Row 3, effect-log twin: torn final line preserved framed in
+        // `<log>.quarantine` before truncation.
+        let path = tmp_path("tornq");
+        let qpath = path.with_extension("jsonl.quarantine");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&qpath);
+        {
+            let mut log = EffectStateLog::open(&path).unwrap();
+            log.reserve("tornq:1", 7).unwrap();
+        }
+        let good = std::fs::read(&path).unwrap();
+        let torn: &[u8] = b"{\"op\":\"reserve\",\"key\":\"tor";
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            f.write_all(torn).unwrap();
+            f.sync_all().unwrap();
+        }
+        let log = EffectStateLog::open(&path).unwrap();
+        assert_eq!(
+            log.state("tornq:1"),
+            Some(&HostEffectState::Unknown { reserved_ms: 7 })
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), good);
+        let q = std::fs::read(&qpath).unwrap();
+        let header = format!("ORLQ1 offset={} len={}\n", good.len(), torn.len());
+        assert!(q.starts_with(header.as_bytes()));
+        assert_eq!(&q[header.len()..header.len() + torn.len()], torn);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&qpath);
     }
 
     #[test]
@@ -1147,6 +1227,52 @@ mod receipt_log_tests {
         let (_, recovery) = ReceiptLog::open(&path).unwrap();
         assert_eq!(recovery.outcome, RecoveryOutcome::Loaded { count: 1 });
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn torn_tail_quarantined_before_truncate() {
+        // Row 3: torn bytes are forensic evidence — preserved framed in
+        // `<log>.quarantine` before truncation, never destroyed.
+        let path = tmp_path("tornq");
+        let qpath = path.with_extension("orl1.quarantine");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&qpath);
+        let good_len;
+        {
+            let (mut log, _) = ReceiptLog::open(&path).unwrap();
+            log.append(&receipt_with_body_len(1, "GENESIS", 512))
+                .unwrap();
+            good_len = std::fs::metadata(&path).unwrap().len();
+        }
+        let torn: &[u8] = b"ORL1\x40\x00\x00\x00\x00\x00\x00\x00partial-body-never-finished";
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            f.write_all(torn).unwrap();
+            f.sync_all().unwrap();
+        }
+        let (_, recovery) = ReceiptLog::open(&path).unwrap();
+        assert_eq!(
+            recovery.outcome,
+            RecoveryOutcome::Repaired {
+                count: 1,
+                dropped_tail_bytes: torn.len() as u64
+            }
+        );
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), good_len);
+        let q = std::fs::read(&qpath).unwrap();
+        let header = format!("ORLQ1 offset={good_len} len={}\n", torn.len());
+        assert!(
+            q.starts_with(header.as_bytes()),
+            "quarantine header: {:?}",
+            String::from_utf8_lossy(&q)
+        );
+        assert_eq!(&q[header.len()..header.len() + torn.len()], torn);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&qpath);
     }
 
     #[test]

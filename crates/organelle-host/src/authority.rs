@@ -18,7 +18,10 @@
 //! Fail-closed properties:
 //! - no grant, malformed grant, bad signature, expired grant -> denial.
 //! - a grant presented under a different caller identity -> denial.
-//! - a single-use grant presented twice -> denial (replay cache in the host).
+//! - a single-use grant presented twice -> denial. The replay cache is a
+//!   [`ReplayStore`]: in-memory by default, or [`FileReplayStore`] (durable,
+//!   flock + fsync-before-ack, row-18 seen-seal semantics) so a spent
+//!   single-use grant stays spent across host restarts under a stable key.
 //! - the grant key is 256 bits from the OS CSPRNG, generated per `Host`;
 //!   grants do not survive host restarts, and a host that cannot obtain
 //!   randomness refuses to exist rather than minting forgeable grants.
@@ -28,7 +31,8 @@ use organelle_manifest::{canonical_json, unix_now};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 
 /// Token wire format version.
 const GRANT_VERSION: u32 = 1;
@@ -58,6 +62,14 @@ struct GrantPayload {
     /// verifiable: a missing `aud` verifies as unscoped.
     #[serde(default)]
     aud: Option<String>,
+    /// Key epoch this grant was minted under. `#[serde(default)]` = epoch 0
+    /// for pre-epoch tokens. Verification accepts the authority's current
+    /// epoch and the immediately previous one only. WHO holds keys, when
+    /// epochs advance, and how a previous key is retired is operator
+    /// custody (row 5, Zack gate) — this field only makes the boundary
+    /// enforceable once custody decides.
+    #[serde(default)]
+    epoch: u64,
 }
 
 /// What a verified grant confers on the presenter.
@@ -79,6 +91,10 @@ pub enum GrantErrorKind {
     InvalidSignature,
     Expired,
     Replayed,
+    WrongEpoch,
+    /// The durable replay store could not retire the jti; fail closed
+    /// rather than accept a grant whose single-use cannot be recorded.
+    ReplayStoreUnavailable,
 }
 
 #[derive(Debug, Clone)]
@@ -93,6 +109,8 @@ impl std::fmt::Display for GrantError {
             GrantErrorKind::InvalidSignature => "grant signature invalid",
             GrantErrorKind::Expired => "grant expired",
             GrantErrorKind::Replayed => "grant already used (replay)",
+            GrantErrorKind::WrongEpoch => "grant key epoch not accepted",
+            GrantErrorKind::ReplayStoreUnavailable => "replay store unavailable",
         };
         write!(f, "{s}")
     }
@@ -100,11 +118,120 @@ impl std::fmt::Display for GrantError {
 
 impl std::error::Error for GrantError {}
 
-/// Per-host grant state: the HMAC key and the single-use replay cache
-/// (`jti` -> `exp`; expired entries are pruned on every verification).
+/// Single-use retirement store (row 18 seen-seal semantics): `retire`
+/// atomically records `jti` and reports whether this presentation is the
+/// first. `Ok(true)` = first presentation, `Ok(false)` = replay,
+/// `Err` = could not record (verification fails closed).
+pub trait ReplayStore: Send + Sync {
+    fn retire(&mut self, jti: &str, exp: u64, now: u64) -> std::io::Result<bool>;
+}
+
+/// Process-memory store: the pre-existing behaviour. A restart forgets
+/// spent jtis, so pair it only with a fresh per-boot key (`new()`), where
+/// restart invalidates every grant anyway.
+#[derive(Default)]
+pub struct MemoryReplayStore {
+    used: HashMap<String, u64>,
+}
+
+impl ReplayStore for MemoryReplayStore {
+    fn retire(&mut self, jti: &str, exp: u64, now: u64) -> std::io::Result<bool> {
+        self.used.retain(|_, e| *e > now);
+        if self.used.contains_key(jti) {
+            return Ok(false);
+        }
+        self.used.insert(jti.to_string(), exp);
+        Ok(true)
+    }
+}
+
+/// Durable store: append-only `jti exp` lines, exclusive flock held across
+/// read-check-append, `sync_all` before ack. A spent single-use grant
+/// stays spent across restarts (and across processes sharing the file).
+/// A malformed/torn line fails closed (`Err`) rather than being skipped:
+/// skipping could resurrect a spent jti.
+pub struct FileReplayStore {
+    path: PathBuf,
+}
+
+impl FileReplayStore {
+    pub fn open(path: impl Into<PathBuf>) -> std::io::Result<Self> {
+        let path = path.into();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)?;
+        f.sync_all()?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::File::open(parent)?.sync_all()?;
+            }
+        }
+        Ok(Self { path })
+    }
+}
+
+impl ReplayStore for FileReplayStore {
+    fn retire(&mut self, jti: &str, exp: u64, now: u64) -> std::io::Result<bool> {
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(&self.path)?;
+        f.lock()?;
+        let result = (|| {
+            f.seek(SeekFrom::Start(0))?;
+            let mut contents = String::new();
+            f.read_to_string(&mut contents)?;
+            for line in contents.lines() {
+                if line.is_empty() {
+                    continue;
+                }
+                let mut parts = line.split_whitespace();
+                let (seen_jti, seen_exp) = match (parts.next(), parts.next(), parts.next()) {
+                    (Some(j), Some(e), None) => (j, e),
+                    _ => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "replay store: malformed line",
+                        ))
+                    }
+                };
+                let seen_exp: u64 = seen_exp.parse().map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "replay store: malformed expiry",
+                    )
+                })?;
+                if seen_jti == jti && seen_exp > now {
+                    return Ok(false);
+                }
+            }
+            writeln!(f, "{jti} {exp}")?;
+            f.sync_all()?;
+            Ok(true)
+        })();
+        let _ = f.unlock();
+        result
+    }
+}
+
+impl AsRef<Path> for FileReplayStore {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
+}
+
+/// Per-host grant state: the HMAC key, its epoch, and the single-use
+/// replay store.
 pub struct GrantAuthority {
     key: [u8; 32],
-    used: HashMap<String, u64>,
+    epoch: u64,
+    replay: Box<dyn ReplayStore>,
 }
 
 fn random_bytes(n: usize) -> std::io::Result<Vec<u8>> {
@@ -126,10 +253,25 @@ impl GrantAuthority {
     /// secrets manager or env). The operator owns key distribution and
     /// rotation; grants minted under a stable key survive host restarts.
     pub fn with_key(key: [u8; 32]) -> Self {
-        GrantAuthority {
-            key,
-            used: HashMap::new(),
-        }
+        Self::with_key_epoch_and_replay_store(key, 0, Box::new(MemoryReplayStore::default()))
+    }
+
+    /// Stable key + durable replay store: single-use grants stay spent
+    /// across restarts. This is the production composition when grants
+    /// must survive a host restart under an operator-held key.
+    pub fn with_key_and_replay_store(key: [u8; 32], replay: Box<dyn ReplayStore>) -> Self {
+        Self::with_key_epoch_and_replay_store(key, 0, replay)
+    }
+
+    /// Full form: operator key, its epoch, and the replay store. Epoch
+    /// advancement / key custody is the operator's (row 5 gate); verify
+    /// accepts this epoch and the previous one only.
+    pub fn with_key_epoch_and_replay_store(
+        key: [u8; 32],
+        epoch: u64,
+        replay: Box<dyn ReplayStore>,
+    ) -> Self {
+        GrantAuthority { key, epoch, replay }
     }
 
     /// Create with a fresh 256-bit key from the OS CSPRNG. Fail-closed: if
@@ -144,7 +286,8 @@ impl GrantAuthority {
         key.copy_from_slice(&bytes);
         GrantAuthority {
             key,
-            used: HashMap::new(),
+            epoch: 0,
+            replay: Box::new(MemoryReplayStore::default()),
         }
     }
 
@@ -173,6 +316,7 @@ impl GrantAuthority {
             jti,
             single_use,
             aud: aud.map(|a| a.to_string()),
+            epoch: self.epoch,
         };
         let payload_hex = hex::encode(canonical_json(&serde_json::to_value(&payload).unwrap()));
         let tag = self.sign(&payload_hex);
@@ -251,15 +395,29 @@ impl GrantAuthority {
             });
         }
 
+        // Epoch window: current and immediately previous only.
+        if payload.epoch != self.epoch
+            && !(self.epoch > 0 && payload.epoch == self.epoch - 1)
+        {
+            return Err(GrantError {
+                kind: GrantErrorKind::WrongEpoch,
+            });
+        }
+
         if payload.single_use {
-            // Prune expired entries so the cache stays bounded.
-            self.used.retain(|_, exp| *exp > now);
-            if self.used.contains_key(&payload.jti) {
-                return Err(GrantError {
-                    kind: GrantErrorKind::Replayed,
-                });
+            match self.replay.retire(&payload.jti, payload.exp, now) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(GrantError {
+                        kind: GrantErrorKind::Replayed,
+                    })
+                }
+                Err(_) => {
+                    return Err(GrantError {
+                        kind: GrantErrorKind::ReplayStoreUnavailable,
+                    })
+                }
             }
-            self.used.insert(payload.jti.clone(), payload.exp);
         }
 
         Ok(VerifiedGrant {
@@ -410,6 +568,89 @@ mod tests {
         assert_eq!(
             b.verify(&g).unwrap_err().kind,
             GrantErrorKind::InvalidSignature
+        );
+    }
+
+    fn temp_replay_path(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "grant-replay-{tag}-{}-{}.log",
+            std::process::id(),
+            hex::encode(random_bytes(6).unwrap())
+        ))
+    }
+
+    #[test]
+    fn single_use_stays_spent_across_restart_with_durable_store() {
+        // Row 1 defect: restart with with_key re-accepted a spent grant.
+        let path = temp_replay_path("restart");
+        let key = [7u8; 32];
+        let grant = {
+            let mut a = GrantAuthority::with_key_and_replay_store(
+                key,
+                Box::new(FileReplayStore::open(&path).unwrap()),
+            );
+            let g = a.issue_single_use("alice", vec!["kv.write".to_string()], 300);
+            assert!(a.verify(&g).is_ok());
+            g
+            // authority dropped == host restart
+        };
+        let mut b = GrantAuthority::with_key_and_replay_store(
+            key,
+            Box::new(FileReplayStore::open(&path).unwrap()),
+        );
+        assert_eq!(
+            b.verify(&grant).unwrap_err().kind,
+            GrantErrorKind::Replayed,
+            "spent single-use grant must not re-accept after restart"
+        );
+        // Negative control: multi-use grant still verifies after restart.
+        let multi = b.issue("alice", vec!["kv.read".to_string()], 300);
+        assert!(b.verify(&multi).is_ok());
+        assert!(b.verify(&multi).is_ok());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn epoch_window_accepts_current_and_previous_only() {
+        let key = [9u8; 32];
+        let old = GrantAuthority::with_key_epoch_and_replay_store(
+            key,
+            1,
+            Box::new(MemoryReplayStore::default()),
+        )
+        .issue("alice", vec![], 300);
+        let mut cur = GrantAuthority::with_key_epoch_and_replay_store(
+            key,
+            2,
+            Box::new(MemoryReplayStore::default()),
+        );
+        assert!(cur.verify(&old).is_ok(), "previous epoch accepted");
+        let ancient = GrantAuthority::with_key_epoch_and_replay_store(
+            key,
+            0,
+            Box::new(MemoryReplayStore::default()),
+        )
+        .issue("alice", vec![], 300);
+        assert_eq!(
+            cur.verify(&ancient).unwrap_err().kind,
+            GrantErrorKind::WrongEpoch
+        );
+    }
+
+    #[test]
+    fn replay_store_failure_fails_closed() {
+        struct BrokenStore;
+        impl ReplayStore for BrokenStore {
+            fn retire(&mut self, _: &str, _: u64, _: u64) -> std::io::Result<bool> {
+                Err(std::io::Error::other("disk gone"))
+            }
+        }
+        let mut a =
+            GrantAuthority::with_key_and_replay_store([3u8; 32], Box::new(BrokenStore));
+        let g = a.issue_single_use("alice", vec![], 300);
+        assert_eq!(
+            a.verify(&g).unwrap_err().kind,
+            GrantErrorKind::ReplayStoreUnavailable
         );
     }
 }

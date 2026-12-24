@@ -298,6 +298,78 @@ impl std::error::Error for PolicyError {}
 /// `BTreeMap` order, gates and predicates in the caller's order,
 /// and the trace hash is taken over serde_json's canonical
 /// (sorted-key) serialization.
+// ---------------------------------------------------------------------
+// Signed policy revisions (row 14): admission vs simulation.
+//
+// `evaluate` above is simulation: the caller supplies policy AND inputs,
+// so its Allow authorizes nothing. The admission entry point is
+// `evaluate_signed`: the policy arrives as a `SignedPolicyRevision`
+// HMAC-signed under an operator key the caller does not hold (key
+// custody = row 5, Zack gate; this crate only verifies), with the
+// revision digest pinned so receipts can name exactly what was judged.
+// A caller who edits a threshold to obtain Allow breaks the signature
+// and gets an error, never an Allow. Inputs remain caller-supplied
+// data — binding them to authoritative sources is the host's job
+// (rows 8/281); what this closes is caller-edited policy.
+/// An operator-signed policy revision: policy + epoch + HMAC tag over
+/// the canonical JSON of `{epoch, policy}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SignedPolicyRevision {
+    pub epoch: u64,
+    pub policy: Policy,
+    /// HMAC-SHA256 hex tag under the operator policy key.
+    pub tag: String,
+}
+
+impl SignedPolicyRevision {
+    fn canonical(epoch: u64, policy: &Policy) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({"epoch": epoch, "policy": policy}))
+            .expect("policy serializes")
+    }
+
+    /// Sign a revision. Operator-side only: whoever holds `key` is the
+    /// policy authority. Hosts/admission paths must never call this
+    /// with a caller-influenced policy.
+    pub fn sign(key: &[u8; 32], epoch: u64, policy: Policy) -> Self {
+        use hmac::{Hmac, Mac};
+        let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts any key length");
+        mac.update(&Self::canonical(epoch, &policy));
+        Self {
+            epoch,
+            policy,
+            tag: hex::encode(mac.finalize().into_bytes()),
+        }
+    }
+
+    /// sha256 hex digest of the canonical revision — pin this in receipts.
+    pub fn digest(&self) -> String {
+        hex::encode(Sha256::digest(Self::canonical(self.epoch, &self.policy)))
+    }
+
+    pub fn verify(&self, key: &[u8; 32]) -> Result<(), PolicyError> {
+        use hmac::{Hmac, Mac};
+        let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts any key length");
+        mac.update(&Self::canonical(self.epoch, &self.policy));
+        let tag = hex::decode(&self.tag)
+            .map_err(|_| PolicyError("signed policy: malformed tag".to_string()))?;
+        mac.verify_slice(&tag)
+            .map_err(|_| PolicyError("signed policy: signature invalid".to_string()))
+    }
+}
+
+/// Admission evaluation: verify the operator signature first; an
+/// unsigned or caller-edited policy is an error, never an Allow.
+/// Returns the evaluation plus the pinned revision digest for receipts.
+pub fn evaluate_signed(
+    key: &[u8; 32],
+    revision: &SignedPolicyRevision,
+    inputs: &Inputs,
+) -> Result<(Evaluation, String), PolicyError> {
+    revision.verify(key)?;
+    let digest = revision.digest();
+    Ok((evaluate(&revision.policy, inputs)?, digest))
+}
+
 pub fn evaluate(policy: &Policy, inputs: &Inputs) -> Result<Evaluation, PolicyError> {
     if policy.gates.is_empty() {
         return match policy.on_empty {
@@ -669,6 +741,33 @@ mod tests {
                 predicates: vec![pred("seal_ok", Op::IsTrue, None)],
             },
         ])
+    }
+
+    #[test]
+    fn signed_revision_admission_and_tamper_denial() {
+        // Row 14: admission path. Operator signs; caller cannot edit.
+        let key = [5u8; 32];
+        let rev = SignedPolicyRevision::sign(&key, 1, three_gate_policy());
+        let i = inputs(&[
+            ("authenticated", json!(true)),
+            ("quota_used", json!(41)),
+            ("quota_window_open", json!(true)),
+            ("seal_ok", json!(true)),
+        ]);
+        let (ev, digest) = evaluate_signed(&key, &rev, &i).unwrap();
+        assert_eq!(ev.verdict, Verdict::Deny); // 41 > 40, honestly denied
+        assert_eq!(digest, rev.digest());
+        // Negative control: caller loosens the threshold to obtain Allow.
+        let mut forged = rev.clone();
+        forged.policy.gates[1].predicates[0].threshold = Some(json!(9999));
+        assert!(
+            evaluate_signed(&key, &forged, &i).is_err(),
+            "caller-edited policy must error, never Allow"
+        );
+        // Wrong operator key also refused.
+        assert!(evaluate_signed(&[6u8; 32], &rev, &i).is_err());
+        // Digest changes with any policy mutation (receipt pinning).
+        assert_ne!(forged.digest(), rev.digest());
     }
 
     #[test]

@@ -61,9 +61,13 @@ pub const KIND_CANCELLATION_REQUEST: &str = "cancellation_request";
 /// is never recorded — absence of this record means UNKNOWN.
 pub const KIND_TERMINATION_VERIFIED: &str = "termination_verified";
 
-/// The `actor` PL stamps on composition receipts (PL defaults it when
-/// absent; the composition states it explicitly instead).
-pub const RECEIPT_ACTOR: &str = "guardwire-graph";
+/// Legacy `actor` value on composition receipts written before row 64:
+/// a hardcoded composition name, not the verified principal. New
+/// receipts carry `actor == principal` (the admission packet's
+/// principal, with `run_id` naming the run); verify accepts the legacy
+/// value only as a migration epoch marker on governed kinds, never as
+/// authority for a new record.
+pub const LEGACY_RECEIPT_ACTOR: &str = "guardwire-graph";
 
 /// §56 admission table for composition receipts: kind → (required, allowed)
 /// over the composition-authored fields. PL inserts its own fields
@@ -287,13 +291,15 @@ const MINT_H06_FIELDS: [&str; 5] = [
 /// production verify authenticated it. Verify now re-admits every
 /// record it validates:
 ///
-/// * a record whose kind the admission table governs must carry the
-///   composition's actor and, PL's inserted fields stripped, satisfy
-///   the table — unknown field, missing required field, or a partial
-///   H-06 set on a mint receipt is a verify failure naming the line;
-/// * a record stamped with the composition's actor under a kind the
-///   table does NOT govern could never have been written through
-///   `append_admitted` — refused;
+/// * a record whose kind the admission table governs must carry
+///   `actor == principal` (row 64; the legacy hardcoded actor is
+///   accepted only as a migration epoch marker) and, PL's inserted
+///   fields stripped, satisfy the table — unknown field, missing
+///   required field, actor/principal mismatch, or a partial H-06 set
+///   on a mint receipt is a verify failure naming the line;
+/// * a composition-shaped record (legacy actor, or actor == principal)
+///   under a kind the table does NOT govern could never have been
+///   written through `append_admitted` — refused;
 /// * PL's own records (checkpoints, repairs, PL-native kinds) are
 ///   not composition-authored: the hash chain and, for checkpoints,
 ///   the P4 host-key MAC govern them, so admission skips them.
@@ -307,20 +313,28 @@ fn verify_admission(entries: &[Map<String, Value>]) -> Result<(), ReceiptError> 
     for (i, e) in entries.iter().enumerate() {
         let line = i + 1;
         let kind = e.get("kind").and_then(|v| v.as_str());
+        let actor = e.get("actor").and_then(|v| v.as_str());
+        let principal = e.get("principal").and_then(|v| v.as_str());
         let Some((required, allowed)) = kind.and_then(admission_table) else {
-            if e.get("actor").and_then(|v| v.as_str()) == Some(RECEIPT_ACTOR) {
+            let composition_shaped = actor == Some(LEGACY_RECEIPT_ACTOR)
+                || (actor.is_some() && actor == principal && actor != Some(""));
+            if composition_shaped {
                 return Err(ReceiptError::VerifyAdmission(format!(
-                    "line {line}: composition actor {RECEIPT_ACTOR} on ungoverned kind \
+                    "line {line}: composition actor {actor:?} on ungoverned kind \
                      {kind:?} — no write path admits it"
                 )));
             }
             continue;
         };
         let kind = kind.unwrap();
-        if e.get("actor").and_then(|v| v.as_str()) != Some(RECEIPT_ACTOR) {
+        // Row 64: actor is the verified principal, not a constant. The
+        // legacy constant survives only as a migration epoch marker.
+        let actor_bound = actor == Some(LEGACY_RECEIPT_ACTOR)
+            || (actor.is_some() && actor == principal && actor != Some(""));
+        if !actor_bound {
             return Err(ReceiptError::VerifyAdmission(format!(
-                "line {line} ({kind}): actor is not {RECEIPT_ACTOR} — \
-                 not a composition-authored record"
+                "line {line} ({kind}): actor {actor:?} does not bind to \
+                 principal {principal:?} — forged or mismatched actor"
             )));
         }
         let mut stripped = e.clone();
@@ -615,7 +629,7 @@ impl ReceiptSink {
         m.insert("kind".into(), Value::String(kind.into()));
         m.insert("run_id".into(), Value::String(run_id.into()));
         m.insert("principal".into(), Value::String(principal.into()));
-        m.insert("actor".into(), Value::String(RECEIPT_ACTOR.into()));
+        m.insert("actor".into(), Value::String(principal.into()));
         m
     }
 
@@ -2146,7 +2160,7 @@ mod tests {
         legacy.insert("kind".into(), Value::String(KIND_PIPELINE_OUTCOME.into()));
         legacy.insert("run_id".into(), Value::String("run-0".into()));
         legacy.insert("principal".into(), Value::String("worker".into()));
-        legacy.insert("actor".into(), Value::String(RECEIPT_ACTOR.into()));
+        legacy.insert("actor".into(), Value::String(LEGACY_RECEIPT_ACTOR.into()));
         legacy.insert("outcome".into(), Value::String("Done".into()));
         legacy.insert("schema".into(), Value::Number(1.into()));
         legacy.insert(
@@ -2175,6 +2189,41 @@ mod tests {
             Some(pl::ledger::SCHEMA)
         );
         assert_eq!(sink.verify().unwrap(), 2);
+    }
+
+    #[test]
+    fn row64_new_receipts_carry_principal_as_actor() {
+        let sink = ReceiptSink::new(temp_ledger("row64-actor"));
+        sink.record_pipeline_outcome("run-9", "alice-principal", "Done", "x")
+            .unwrap();
+        let entries = sink.entries().unwrap();
+        assert_eq!(entries[0]["actor"].as_str(), Some("alice-principal"));
+        assert_eq!(entries[0]["principal"].as_str(), Some("alice-principal"));
+        assert_eq!(sink.verify().unwrap(), 1);
+    }
+
+    #[test]
+    fn row64_forged_actor_mismatch_and_ungoverned_kind_rejected() {
+        // Negative control 1: governed kind, actor != principal (and not
+        // the legacy epoch marker) — a forged actor string.
+        let path = temp_ledger("row64-forged");
+        let mut forged = ReceiptSink::base("run-1", "worker", KIND_PIPELINE_OUTCOME);
+        forged.insert("actor".into(), Value::String("mallory".into()));
+        forged.insert("outcome".into(), Value::String("Done".into()));
+        write_raw_chain(&path, &[forged]);
+        let sink = ReceiptSink::new(path);
+        let err = sink.verify().expect_err("forged actor must fail verify");
+        assert!(err.to_string().contains("does not bind"), "{err}");
+
+        // Negative control 2: composition-shaped record (actor ==
+        // principal) under an ungoverned kind.
+        let path = temp_ledger("row64-ungoverned");
+        let mut rogue = ReceiptSink::base("run-1", "worker", "rogue_kind");
+        rogue.insert("outcome".into(), Value::String("Done".into()));
+        write_raw_chain(&path, &[rogue]);
+        let sink = ReceiptSink::new(path);
+        let err = sink.verify().expect_err("ungoverned kind must fail verify");
+        assert!(err.to_string().contains("ungoverned kind"), "{err}");
     }
 
     // -- P2: the strict mint-receipt gate, adversarial battery ------------

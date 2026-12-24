@@ -30,6 +30,10 @@ pub struct McpTool {
     pub input_schema: Value,
     pub codon: String,
     pub op: String,
+    /// Capability a grant must carry for this tool to be discoverable
+    /// (row 11 scoped discovery) and callable. `None` = no capability
+    /// required; still only listed to a verified grant holder.
+    pub required_capability: Option<String>,
     /// C3 annotations projection (requirements + behavior) for this
     /// tool, surfaced under `_meta` in `tools/list`. `None` unless
     /// the tool was generated with verified annotations
@@ -88,6 +92,7 @@ pub fn generate_tools(host: &Host) -> Vec<McpTool> {
                 input_schema: with_envelope_fields(&c.input_schema),
                 codon: m.codon.clone(),
                 op: c.op.clone(),
+                required_capability: m.authority_for(&c.op).1.map(|s| s.to_string()),
                 meta: None,
             });
         }
@@ -167,6 +172,7 @@ pub fn generate_tools_typed(dispatcher: &TypedDispatcher) -> Vec<McpTool> {
                 input_schema: schema,
                 codon: m.base.codon.clone(),
                 op: c.op.clone(),
+                required_capability: m.base.authority_for(&c.op).1.map(|s| s.to_string()),
                 meta: None,
             });
         }
@@ -250,6 +256,42 @@ fn forward_arguments(
     }
 }
 
+/// Row 11 — scoped discovery. `tools/list` is grant-filtered: the
+/// caller presents its host-issued grant as `params.grant`; the host
+/// verifies it (signature, expiry, replay) and only tools whose
+/// `required_capability` is conferred by that grant (or which require
+/// none) are projected — name, schema and `_meta` alike. A missing,
+/// forged or expired grant is an error, never the full registry:
+/// unauthenticated enumeration of the surface is the defect this
+/// closes. Caller-supplied `capabilities`/`caller` params are ignored;
+/// scope comes from the verified grant alone. An audience-scoped
+/// grant additionally sees only its own codon. Note: verifying a
+/// single-use grant here consumes it (host replay semantics) —
+/// discovery grants should be ordinary grants.
+fn scoped_tools_list(host: &Host, tools: &[McpTool], params: &Value) -> Result<Value, String> {
+    let grant = params
+        .get("grant")
+        .and_then(|g| g.as_str())
+        .filter(|g| !g.is_empty())
+        .ok_or_else(|| "tools/list requires a valid grant".to_string())?;
+    let verified = host
+        .verify_grant(grant)
+        .map_err(|e| format!("tools/list grant refused: {e}"))?;
+    let visible: Vec<Value> = tools
+        .iter()
+        .filter(|t| match &verified.audience {
+            Some(codon) => &t.codon == codon,
+            None => true,
+        })
+        .filter(|t| match &t.required_capability {
+            None => true,
+            Some(cap) => verified.capabilities.iter().any(|c| c == cap),
+        })
+        .map(tool_json)
+        .collect();
+    Ok(serde_json::json!({ "tools": visible }))
+}
+
 /// Dispatch one JSON-RPC message against the host. Returns `None` for
 /// notifications (no `id`) — the caller sends no response. Pure w.r.t. the
 /// wire: `serve_stdio` is just this function over stdin/stdout, and the
@@ -267,12 +309,10 @@ pub fn dispatch(host: &Host, tools: &[McpTool], msg: &Value) -> Option<Value> {
                 "serverInfo": {"name": "parkwreck-organelle-host", "version": "1.0.0"},
             }),
         ),
-        "tools/list" => rpc_result(
-            &id,
-            serde_json::json!({
-                "tools": tools.iter().map(tool_json).collect::<Vec<_>>(),
-            }),
-        ),
+        "tools/list" => match scoped_tools_list(host, tools, &params) {
+            Ok(result) => rpc_result(&id, result),
+            Err(e) => rpc_error(&id, -32001, e),
+        },
         "tools/call" => {
             let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
             let args = params
@@ -389,12 +429,10 @@ pub fn dispatch_typed(
                 "serverInfo": {"name": "parkwreck-organelle-host", "version": "1.0.0"},
             }),
         ),
-        "tools/list" => rpc_result(
-            &id,
-            serde_json::json!({
-                "tools": tools.iter().map(tool_json).collect::<Vec<_>>(),
-            }),
-        ),
+        "tools/list" => match scoped_tools_list(dispatcher.host(), tools, &params) {
+            Ok(result) => rpc_result(&id, result),
+            Err(e) => rpc_error(&id, -32001, e),
+        },
         "tools/call" => {
             let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
             let args = params
@@ -603,10 +641,11 @@ mod tests {
         let get = tools.iter().find(|t| t.name == "kv-store.get").unwrap();
         assert!(get.meta.is_none(), "unannotated op carries no meta");
         // The tools/list wire shape carries _meta for the annotated tool.
+        let list_grant = h.issue_grant("test", vec!["kv.write".to_string()], 300);
         let resp = dispatch(
             &h,
             &tools,
-            &serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
+            &serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {"grant": list_grant}}),
         )
         .unwrap();
         let listed = resp["result"]["tools"].as_array().unwrap();
@@ -853,8 +892,9 @@ mod tests {
     fn typed_tools_list_via_dispatch() {
         let d = typed_dispatcher();
         let tools = generate_tools_typed(&d);
+        let list_grant = d.host().issue_grant("test", vec![], 300);
         let msg = serde_json::json!({
-            "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {},
+            "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {"grant": list_grant},
         });
         let resp = dispatch_typed(&d, &tools, &msg).expect("response");
         let listed = resp["result"]["tools"].as_array().unwrap();
@@ -1030,5 +1070,116 @@ mod tests {
             resp["result"]["truth"]["status"],
             serde_json::json!("proven")
         );
+    }
+
+    /// Row 11 exit test — scoped discovery, two roles, 7 assertions.
+    /// Role A holds kv.write only, role B ledger.write only, same host.
+    #[test]
+    fn scoped_tools_list_two_role_seven_assertions() {
+        use std::collections::BTreeSet;
+        let h = Host::new();
+        h.register(ref_kv_store::organelle()).unwrap();
+        h.register(ref_ledger_append::organelle()).unwrap();
+        h.register(ref_text_transform::organelle()).unwrap();
+        let tools = generate_tools(&h);
+        let list = |params: Value| -> Value {
+            dispatch(
+                &h,
+                &tools,
+                &serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": params}),
+            )
+            .unwrap()
+        };
+        let names = |resp: &Value| -> BTreeSet<String> {
+            resp["result"]["tools"]
+                .as_array()
+                .expect("tools array")
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let grant_a = h.issue_grant("alice", vec!["kv.write".to_string()], 300);
+        let grant_b = h.issue_grant("bob", vec!["ledger.write".to_string()], 300);
+        let expected = |cap: &str| -> BTreeSet<String> {
+            tools
+                .iter()
+                .filter(|t| match &t.required_capability {
+                    None => true,
+                    Some(c) => c == cap,
+                })
+                .map(|t| t.name.clone())
+                .collect()
+        };
+        // 1. Exact set equality per role; X/Y tools disjoint.
+        let a = names(&list(serde_json::json!({"grant": grant_a})));
+        let b = names(&list(serde_json::json!({"grant": grant_b})));
+        assert_eq!(a, expected("kv.write"));
+        assert_eq!(b, expected("ledger.write"));
+        assert!(a.contains("kv-store.put") && !a.contains("ledger-append.append"));
+        assert!(b.contains("ledger-append.append") && !b.contains("kv-store.put"));
+        // 2. No grant / forged / expired: error, never the full set.
+        for params in [
+            serde_json::json!({}),
+            serde_json::json!({"grant": ""}),
+            serde_json::json!({"grant": "00.00"}),
+            serde_json::json!({"grant": h.issue_grant("alice", vec!["kv.write".to_string()], 0)}),
+        ] {
+            let resp = list(params);
+            assert!(resp.get("error").is_some(), "must refuse: {resp}");
+            assert!(resp.get("result").is_none());
+        }
+        // 3. Guessing a hidden tool name under grant A: refusal, denial
+        //    receipt emitted, zero effect (no ledger file written).
+        let resp = dispatch(
+            &h,
+            &tools,
+            &serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "ledger-append.append", "arguments": {
+                    "grant": grant_a, "caller": "alice",
+                    "entry": {"x": 1}, "ledger_path": "/tmp/lane5-must-not-exist.jsonl"}}}),
+        )
+        .unwrap();
+        assert_eq!(resp["result"]["isError"], serde_json::json!(true));
+        let rid = resp["result"]["receipt"].as_str().expect("denial receipt");
+        assert_eq!(
+            h.receipt_by_id(rid).unwrap().verdict,
+            organelle_host::CallVerdict::Denied
+        );
+        assert!(!std::path::Path::new("/tmp/lane5-must-not-exist.jsonl").exists());
+        // 4. Grant invalidated between list and call: a single-use grant
+        //    consumed once is refused on replay for both list and call.
+        //    (No revocation registry exists yet — rows 18/61; expiry and
+        //    replay are the invalidation mechanisms at HEAD.)
+        let single = h.issue_single_use_grant("alice", vec!["kv.write".to_string()], 300);
+        let (err1, _) = tools_call(
+            &h,
+            &tools,
+            3,
+            "kv-store.put",
+            serde_json::json!({"grant": single, "caller": "alice", "key": "k", "value": 1}),
+        );
+        assert!(!err1);
+        assert!(list(serde_json::json!({"grant": single}))
+            .get("error")
+            .is_some());
+        // 5. Caller-supplied capabilities/caller params never widen scope.
+        let widened = names(&list(serde_json::json!({
+            "grant": grant_a, "caller": "bob",
+            "capabilities": ["ledger.write", "admin.*"]})));
+        assert_eq!(widened, a);
+        // 6. Interleaved sessions A/B: no cross-session leakage.
+        for _ in 0..3 {
+            assert_eq!(names(&list(serde_json::json!({"grant": grant_a}))), a);
+            assert_eq!(names(&list(serde_json::json!({"grant": grant_b}))), b);
+        }
+        // 7. Scoped projection is strictly smaller than the full registry.
+        let scoped_bytes = serde_json::to_string(&list(serde_json::json!({"grant": grant_a})))
+            .unwrap()
+            .len();
+        let full_bytes: usize = tools
+            .iter()
+            .map(|t| serde_json::to_string(&tool_json(t)).unwrap().len())
+            .sum();
+        assert!(scoped_bytes < full_bytes, "{scoped_bytes} !< {full_bytes}");
     }
 }

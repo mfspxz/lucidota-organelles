@@ -98,6 +98,69 @@ fn normalize_seal(seal: &str) -> Result<String, RegistryError> {
     }
 }
 
+/// Scope a seal is bound to (row 18): protocol domain, caller,
+/// purpose, and the artifact digest the seal was minted over.
+/// No `Default` — every field is stated by the caller, and empty
+/// fields are refused, so an unscoped presentation cannot be
+/// dressed as a scoped one. Identical seal bytes under different
+/// scopes are different registrations; the same seal under the
+/// same scope is a replay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealScope {
+    pub domain: String,
+    pub caller: String,
+    pub purpose: String,
+    pub artifact_digest: String,
+}
+
+impl SealScope {
+    pub fn new(
+        domain: &str,
+        caller: &str,
+        purpose: &str,
+        artifact_digest: &str,
+    ) -> Result<Self, RegistryError> {
+        for (name, v) in [
+            ("domain", domain),
+            ("caller", caller),
+            ("purpose", purpose),
+            ("artifact_digest", artifact_digest),
+        ] {
+            if v.trim().is_empty() {
+                return Err(RegistryError::InvalidSeal(format!(
+                    "seal scope {name} must be non-empty"
+                )));
+            }
+        }
+        Ok(Self {
+            domain: domain.to_string(),
+            caller: caller.to_string(),
+            purpose: purpose.to_string(),
+            artifact_digest: artifact_digest.to_string(),
+        })
+    }
+
+    /// The bound registry key: sha256 over length-prefixed scope
+    /// fields + the normalized seal (length prefixes make field
+    /// boundaries unforgeable by concatenation).
+    pub fn bound_key(&self, seal: &str) -> Result<String, RegistryError> {
+        let seal = normalize_seal(seal)?;
+        let mut h = Sha256::new();
+        h.update(b"ref-replay-registry/seal-scope/1");
+        for field in [
+            &self.domain,
+            &self.caller,
+            &self.purpose,
+            &self.artifact_digest,
+            &seal,
+        ] {
+            h.update((field.len() as u64).to_be_bytes());
+            h.update(field.as_bytes());
+        }
+        Ok(hex::encode(h.finalize()))
+    }
+}
+
 // ---------------------------------------------------------------------
 // Core types.
 // ---------------------------------------------------------------------
@@ -374,6 +437,21 @@ impl<S: Store> Registry<S> {
         Ok(Verdict::Replay { record })
     }
 
+    /// Present a seal bound to `scope` (row 18): the registry
+    /// key is [`SealScope::bound_key`], so the same seal bytes
+    /// under a different domain/caller/purpose/artifact are a
+    /// distinct first presentation, and only the identical
+    /// scope replays. [`Registry::present`] remains the legacy
+    /// unscoped path for existing consumers.
+    pub fn present_scoped(
+        &mut self,
+        scope: &SealScope,
+        seal: &str,
+        now_ms: i64,
+    ) -> Result<Verdict, RegistryError> {
+        self.present(&scope.bound_key(seal)?, now_ms)
+    }
+
     /// Look up a seal without presenting it: the registration
     /// if held, `None` if not. Registers nothing, counts
     /// nothing.
@@ -470,6 +548,18 @@ impl<S: Store> SharedRegistry<S> {
             .present(seal, now_ms)
     }
 
+    pub fn present_scoped(
+        &self,
+        scope: &SealScope,
+        seal: &str,
+        now_ms: i64,
+    ) -> Result<Verdict, RegistryError> {
+        self.inner
+            .lock()
+            .expect("registry lock")
+            .present_scoped(scope, seal, now_ms)
+    }
+
     pub fn check(&self, seal: &str) -> Result<Option<Registration>, RegistryError> {
         self.inner.lock().expect("registry lock").check(seal)
     }
@@ -525,7 +615,7 @@ fn manifest() -> OrganelleManifest {
             Contract {
                 op: "present".to_string(),
                 description: "present {seal, now_ms} -> {verdict: first|replay, record}: registers a new seal or detects a replay; the record carries first_seen_ms and the presentation count; now_ms is a required caller input (the registry reads no clock); a new seal at capacity errors as saturated".to_string(),
-                input_schema: obj(&["seal", "now_ms"], vec![prop("seal", "string"), prop("now_ms", "integer")]),
+                input_schema: obj(&["seal", "now_ms"], vec![prop("seal", "string"), prop("now_ms", "integer"), prop("domain", "string"), prop("caller", "string"), prop("purpose", "string"), prop("artifact_digest", "string")]),
                 mutation_class: write,
                 required_capability: Some("replay.registry".to_string()),
             },
@@ -647,7 +737,24 @@ impl Organelle for ReplayRegistryOrganelle {
             "present" => {
                 let seal = req_str(&input, "seal")?;
                 let now_ms = req_i64(&input, "now_ms")?;
-                match self.inner.present(&seal, now_ms) {
+                // Row 18: any scope field present => all four required,
+                // bound presentation; none => legacy unscoped.
+                let scoped = ["domain", "caller", "purpose", "artifact_digest"]
+                    .iter()
+                    .any(|f| input.get(f).is_some());
+                let verdict = if scoped {
+                    let scope = SealScope::new(
+                        &req_str(&input, "domain")?,
+                        &req_str(&input, "caller")?,
+                        &req_str(&input, "purpose")?,
+                        &req_str(&input, "artifact_digest")?,
+                    )
+                    .map_err(|e| OrganelleError::new("rejected", e.to_string()))?;
+                    self.inner.present_scoped(&scope, &seal, now_ms)
+                } else {
+                    self.inner.present(&seal, now_ms)
+                };
+                match verdict {
                     Ok(verdict) => to_json(&verdict),
                     Err(e) => fail(e),
                 }
@@ -1041,5 +1148,25 @@ mod tests {
         assert_eq!(out["capacity"], 10_000);
         // now_ms is a required input — no clock is read instead.
         assert!(call(&ctx, "present", serde_json::json!({"seal": s})).is_err());
+    }
+
+    #[test]
+    fn scoped_seal_binds_domain_caller_purpose_artifact() {
+        let mut r = registry(Retention::unbounded());
+        let s = seal("same-bytes");
+        let a = SealScope::new("exchange", "alice", "redeem", "digest-1").unwrap();
+        let b = SealScope::new("mcp", "alice", "redeem", "digest-1").unwrap();
+        let c = SealScope::new("exchange", "bob", "redeem", "digest-1").unwrap();
+        // Same seal bytes, different scope: each is First.
+        assert!(r.present_scoped(&a, &s, 1).unwrap().is_first());
+        assert!(r.present_scoped(&b, &s, 2).unwrap().is_first());
+        assert!(r.present_scoped(&c, &s, 3).unwrap().is_first());
+        // Identical scope: Replay.
+        assert!(r.present_scoped(&a, &s, 4).unwrap().is_replay());
+        // Negative: empty scope field refused; unscoped present of
+        // the raw seal is a distinct registration, never a scoped hit.
+        assert!(SealScope::new("", "alice", "redeem", "d").is_err());
+        assert!(SealScope::new("exchange", " ", "redeem", "d").is_err());
+        assert!(r.present(&s, 5).unwrap().is_first());
     }
 }

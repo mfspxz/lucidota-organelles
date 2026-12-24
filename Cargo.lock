@@ -1905,6 +1905,7 @@ dependencies = [
  "jiff",
  "organelle-host",
  "organelle-manifest",
+ "pl",
  "proptest",
  "rand 0.10.4",
  "rstest",
@@ -2565,6 +2566,7 @@ name = "ref-policy-gate"
 version = "1.0.0"
 dependencies = [
  "hex",
+ "hmac 0.12.1",
  "organelle-host",
  "organelle-manifest",
  "serde",

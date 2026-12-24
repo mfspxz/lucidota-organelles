@@ -112,8 +112,13 @@ fn acceptance_register_once_appears_everywhere_and_agrees() {
     assert!(tools.iter().any(|t| t.name == "typed-commit.commit"));
     assert!(tools.iter().any(|t| t.name == "typed-commit.get"));
     assert!(tools.iter().any(|t| t.name == "typed-commit.verify"));
+    // Row 11: tools/list is grant-scoped; tc.commit is capability-gated.
+    let list_grant = d
+        .host()
+        .issue_grant("acceptance", vec!["tc.commit".to_string()], 300);
     let list_msg = serde_json::json!({
-        "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {},
+        "jsonrpc": "2.0", "id": 1, "method": "tools/list",
+        "params": {"grant": list_grant},
     });
     let list_resp = surface_mcp::dispatch_typed(&d, &tools, &list_msg).expect("tools/list");
     let listed = list_resp["result"]["tools"].as_array().unwrap();

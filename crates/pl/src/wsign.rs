@@ -6,14 +6,14 @@
 //!
 //! Scheme (documented, minimal, auditable):
 //! - Primitive: Ed25519 (ed25519-dalek). Private key = 32-byte seed, hex,
-//!   mode 600 at `$WSIG_KEY` or `~/workspace/keys/WSIG_KEY`. Public key =
-//!   32-byte verifying key, hex, published at
-//!   `~/workspace/proof-ledger/WSIG_PUBKEY` so anyone (Zackary) can verify.
+//!   mode 600 at `$WSIG_KEY` (REQUIRED, no default — wave-2 row 47 killed
+//!   the hardcoded home/workspace paths; unconfigured = fail loud).
+//!   Public key = 32-byte verifying key, hex, at `$WSIG_PUBKEY`.
 //! - Detached signature file `<artifact>.sig`, one line:
 //!   `wsig1:<key_id>:<sig_hex>` where key_id = first 16 hex of
 //!   SHA-256(public key bytes) and sig_hex = Ed25519 signature over the
 //!   artifact's exact bytes.
-//! - Manifest: `~/workspace/proof-ledger/signatures/manifest.jsonl`, one
+//! - Manifest: `$WSIG_MANIFEST` (required, no default), one
 //!   JSON object per line: {v, ts, key_id, artifact, sha256, sig, desc}.
 //!   Appends go through [`guarded_append`]: flock + newline check +
 //!   single write + fsync + read-back verify, mirroring
@@ -30,36 +30,67 @@ use std::path::{Path, PathBuf};
 
 pub const SIG_VERSION: &str = "wsig1";
 
-fn home() -> PathBuf {
-    PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/home/hatch".to_string()))
+/// Configured wsign paths. All three env vars are REQUIRED and must be
+/// non-empty; there are no hardcoded defaults (Android Phase-0 blocker).
+/// Resolution fails loud naming every missing variable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WsignPaths {
+    pub key: PathBuf,
+    pub pubkey: PathBuf,
+    pub manifest: PathBuf,
 }
 
-/// Private key path. `$WSIG_KEY` overrides the default. Value never leaves
-/// this machine in chat, logs, or git — only the path is documented.
-pub fn key_path() -> PathBuf {
-    std::env::var("WSIG_KEY")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| home().join("workspace/keys/WSIG_KEY"))
+impl WsignPaths {
+    pub fn from_vars(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let mut missing = Vec::new();
+        let mut take = |name: &str| match get(name) {
+            Some(v) if !v.trim().is_empty() => PathBuf::from(v),
+            _ => {
+                missing.push(name.to_string());
+                PathBuf::new()
+            }
+        };
+        let paths = WsignPaths {
+            key: take("WSIG_KEY"),
+            pubkey: take("WSIG_PUBKEY"),
+            manifest: take("WSIG_MANIFEST"),
+        };
+        if missing.is_empty() {
+            Ok(paths)
+        } else {
+            anyhow::bail!(
+                "wsign not configured: {} must be set (no hardcoded defaults)",
+                missing.join(", ")
+            )
+        }
+    }
+
+    pub fn from_env() -> Result<Self> {
+        Self::from_vars(|name| std::env::var(name).ok())
+    }
 }
 
-/// Published verifying key (hex). Anyone may read this. `$WSIG_PUBKEY`
-/// overrides the default (F-6 follow-up, 2026-11-24: keygen with an
-/// overridden `$WSIG_KEY` previously wrote the scratch pubkey over the
-/// real WSIG_PUBKEY unconditionally — the override makes keygen safe to
-/// run against scratch keys; mirrors the `$WSIG_KEY` / `$WSIG_MANIFEST`
-/// pattern).
-pub fn pubkey_path() -> PathBuf {
-    std::env::var("WSIG_PUBKEY")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| home().join("workspace/proof-ledger/WSIG_PUBKEY"))
+fn env_path(name: &str) -> Result<PathBuf> {
+    match std::env::var(name) {
+        Ok(v) if !v.trim().is_empty() => Ok(PathBuf::from(v)),
+        _ => anyhow::bail!("wsign not configured: {name} must be set (no hardcoded defaults)"),
+    }
 }
 
-/// Manifest path. `$WSIG_MANIFEST` overrides the default (tests point it
-/// at a scratch manifest; mirrors the `$WSIG_KEY` / `PL_LEDGER` pattern).
-pub fn manifest_path() -> PathBuf {
-    std::env::var("WSIG_MANIFEST")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| home().join("workspace/proof-ledger/signatures/manifest.jsonl"))
+/// Private key path from `$WSIG_KEY`. Value never leaves this machine in
+/// chat, logs, or git — only the path is documented.
+pub fn key_path() -> Result<PathBuf> {
+    env_path("WSIG_KEY")
+}
+
+/// Published verifying key (hex) from `$WSIG_PUBKEY`.
+pub fn pubkey_path() -> Result<PathBuf> {
+    env_path("WSIG_PUBKEY")
+}
+
+/// Manifest path from `$WSIG_MANIFEST`.
+pub fn manifest_path() -> Result<PathBuf> {
+    env_path("WSIG_MANIFEST")
 }
 
 pub fn key_id(vk: &VerifyingKey) -> String {
@@ -85,7 +116,7 @@ fn hex_decode(s: &str) -> Result<Vec<u8>> {
 /// Generate a fresh Ed25519 keypair. Refuses to overwrite an existing key —
 /// rotation is Zackary's explicit action (secret freeze), never automatic.
 pub fn keygen() -> Result<String> {
-    let kp = key_path();
+    let kp = key_path()?;
     if kp.exists() {
         anyhow::bail!(
             "key already exists at {} — refusing to overwrite (rotation is Zackary's call)",
@@ -104,7 +135,7 @@ pub fn keygen() -> Result<String> {
     }
     let sk = SigningKey::from_bytes(&seed);
     let vk = sk.verifying_key();
-    std::fs::write(pubkey_path(), hex_encode(vk.as_bytes()))?;
+    std::fs::write(pubkey_path()?, hex_encode(vk.as_bytes()))?;
     Ok(key_id(&vk))
 }
 
@@ -123,7 +154,7 @@ fn read_urandom32() -> Result<[u8; 32]> {
 }
 
 fn load_signing_key() -> Result<SigningKey> {
-    let kp = key_path();
+    let kp = key_path()?;
     let raw =
         std::fs::read_to_string(&kp).with_context(|| format!("reading key {}", kp.display()))?;
     let bytes = hex_decode(&raw)?;
@@ -136,7 +167,7 @@ fn load_signing_key() -> Result<SigningKey> {
 }
 
 fn load_verify_key(path: Option<&str>) -> Result<VerifyingKey> {
-    let p = path.map(PathBuf::from).unwrap_or_else(pubkey_path);
+    let p = match path { Some(p) => PathBuf::from(p), None => pubkey_path()? };
     let raw =
         std::fs::read_to_string(&p).with_context(|| format!("reading pubkey {}", p.display()))?;
     let bytes = hex_decode(&raw)?;
@@ -256,7 +287,7 @@ pub fn sign_file(path: &str, desc: &str) -> Result<SignRecord> {
     let sig_line = format!("{}:{}:{}\n", SIG_VERSION, kid, sig_hex);
     std::fs::write(format!("{}.sig", path), &sig_line)?;
 
-    let mp = manifest_path();
+    let mp = manifest_path()?;
     if let Some(p) = mp.parent() {
         std::fs::create_dir_all(p)?;
     }
@@ -330,6 +361,26 @@ mod tests {
         let kid = key_id(&vk);
         assert_eq!(kid.len(), 16);
         assert!(kid.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn paths_require_all_env_no_defaults() {
+        // Negative control (row 47): unconfigured fails loud, naming vars.
+        let err = WsignPaths::from_vars(|_| None).unwrap_err().to_string();
+        assert!(err.contains("WSIG_KEY"), "{err}");
+        assert!(err.contains("WSIG_PUBKEY"), "{err}");
+        assert!(err.contains("WSIG_MANIFEST"), "{err}");
+        // Empty counts as missing.
+        assert!(WsignPaths::from_vars(|n| Some(if n == "WSIG_KEY" {
+            "  ".into()
+        } else {
+            "/x".into()
+        }))
+        .is_err());
+        let ok = WsignPaths::from_vars(|n| Some(format!("/cfg/{n}"))).unwrap();
+        assert_eq!(ok.key, PathBuf::from("/cfg/WSIG_KEY"));
+        assert_eq!(ok.pubkey, PathBuf::from("/cfg/WSIG_PUBKEY"));
+        assert_eq!(ok.manifest, PathBuf::from("/cfg/WSIG_MANIFEST"));
     }
 
     #[test]

@@ -40,7 +40,10 @@ use std::sync::{
 };
 
 mod authority;
-pub use authority::{GrantAuthority, GrantError, GrantErrorKind, VerifiedGrant};
+pub use authority::{
+    FileReplayStore, GrantAuthority, GrantError, GrantErrorKind, MemoryReplayStore, ReplayStore,
+    VerifiedGrant,
+};
 mod policy;
 pub use policy::{EgressPolicy, HostPattern};
 mod receipt_log;
@@ -1655,21 +1658,51 @@ impl Host {
                 });
             }
         };
+        let mut panic_payload: Option<Box<dyn std::any::Any + Send>> = None;
         let (mut verdict, mut output_hash, mut valence, mut note, mut result): (
             CallVerdict,
             String,
             Valence,
             Option<String>,
             Result<Value, CallError>,
-        ) = match rc.organelle.handle(ctx, self, &binding.op, input.clone()) {
-            Ok(output) => (
+        ) = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rc.organelle.handle(ctx, self, &binding.op, input.clone())
+        })) {
+            // Row 2 receipt-omission sweep, adjudicated against
+            // M40-E2: a panic mid-effect means outcome UNKNOWN, never
+            // Failed/Disproven, and the panic must propagate. When an
+            // effect-reserve UNKNOWN marker exists it carries the
+            // truth (no receipt, no confirm); when none exists, one
+            // Candidate-valence receipt is emitted before resuming
+            // the unwind, so no exit path is silent.
+            Err(payload) => {
+                let msg = payload
+                    .downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "non-string panic payload".to_string());
+                let reason = format!("handler panicked: {msg}");
+                panic_payload = Some(payload);
+                (
+                    CallVerdict::Failed,
+                    "failed:panic".to_string(),
+                    Valence::Candidate,
+                    Some(reason.clone()),
+                    Err(CallError {
+                        verdict: CallVerdict::Failed,
+                        reason,
+                        receipt_id: String::new(),
+                    }),
+                )
+            }
+            Ok(Ok(output)) => (
                 CallVerdict::Ok,
                 hash_value(&output),
                 rc.manifest.authority.declared_valence,
                 None,
                 Ok(output),
             ),
-            Err(e) => (
+            Ok(Err(e)) => (
                 CallVerdict::Failed,
                 format!("failed:{}", e.code),
                 Valence::Disproven,
@@ -1773,7 +1806,16 @@ impl Host {
         if verdict == CallVerdict::Ok {
             receipt.typed_outcome = typed_outcome;
         }
-        let receipt_id = self.emit_receipt(receipt);
+        let receipt_id = if panic_payload.is_some() && effect_key.is_some() {
+            // UNKNOWN marker carries the truth; a receipt here would
+            // falsely resolve the effect. Propagate below.
+            String::new()
+        } else {
+            self.emit_receipt(receipt)
+        };
+        if let Some(payload) = panic_payload {
+            std::panic::resume_unwind(payload);
+        }
         // M40-E2 confirm-after-receipt: bind the effect state to the
         // durable receipt id. If confirm cannot be made durable, the
         // UNKNOWN marker remains (the honest state) and a successful

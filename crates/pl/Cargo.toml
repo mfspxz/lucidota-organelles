@@ -41,7 +41,14 @@ fs2 = "0.4.3"
 organelle-host = { path = "../organelle-host" }
 organelle-manifest = { path = "../organelle-manifest" }
 
+[features]
+# Row 48: the legacy ungated organelle() (env/default ledger, unapproved
+# probes) exists only behind this feature. Production composition uses
+# organelle_with_ledger and must never enable it.
+legacy-ungated = []
+
 [dev-dependencies]
+pl = { path = ".", features = ["legacy-ungated"] }
 assert_cmd = "2.2.2"
 criterion = "0.8.2"
 insta = "1.49.0"

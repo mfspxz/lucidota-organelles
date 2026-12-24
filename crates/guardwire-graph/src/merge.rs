@@ -190,81 +190,103 @@ impl EvidenceResolution {
 /// not by the proposer: `Proven` iff the digest names a record of the
 /// trusted engine journal (`journal_digests`, the set selection was
 /// given), `Unknown` otherwise.
-pub fn resolve_evidence(
-    proposal: &MergeProposal,
+/// The ONE per-item resolution rule (row 63 dedup): hash-match or
+/// refusal, self-attestation refused — the claim-reconciler probe
+/// discipline as a pure function, so the differential corpus below
+/// pins exactly this code and no second copy can drift from it.
+/// `resolve_evidence` is iteration + aggregation over this.
+pub fn resolve_item(
+    r: &EvidenceRef,
     proposer: &str,
     store: &EvidenceStore,
     journal_digests: &BTreeSet<[u8; 32]>,
-) -> EvidenceResolution {
-    let mut items: Vec<EvidenceItem> = Vec::with_capacity(proposal.evidence_refs.len());
-    for r in &proposal.evidence_refs {
-        let (verdict, note) = match r.class {
-            EvidenceClass::JournalInternal => {
-                if journal_digests.contains(&r.digest) {
-                    (
-                        Verdict::Proven,
-                        "names a record of the trusted engine journal".to_string(),
-                    )
-                } else {
-                    (
-                        Verdict::Unknown,
-                        "journal-internal ref names no digest of the trusted engine journal"
-                            .to_string(),
-                    )
-                }
-            }
-            EvidenceClass::External => match store.get(&r.digest) {
-                None => (
+) -> (Verdict, String) {
+    match r.class {
+        EvidenceClass::JournalInternal => {
+            if journal_digests.contains(&r.digest) {
+                (
+                    Verdict::Proven,
+                    "names a record of the trusted engine journal".to_string(),
+                )
+            } else {
+                (
                     Verdict::Unknown,
-                    "no artifact under the cited digest — the evidence does not exist".to_string(),
-                ),
-                Some(a) => {
-                    let actual = sha256(&a.bytes);
-                    if actual != r.digest {
-                        (
-                            Verdict::Disproven,
-                            format!(
-                                "artifact under the cited digest hashes to {} — the citation is false",
-                                hex32(&actual)
-                            ),
-                        )
-                    } else if a.issuer == proposer {
-                        (
+                    "journal-internal ref names no digest of the trusted engine journal"
+                        .to_string(),
+                )
+            }
+        }
+        EvidenceClass::External => match store.get(&r.digest) {
+            None => (
+                Verdict::Unknown,
+                "no artifact under the cited digest — the evidence does not exist".to_string(),
+            ),
+            Some(a) => {
+                let actual = sha256(&a.bytes);
+                if actual != r.digest {
+                    (
+                        Verdict::Disproven,
+                        format!(
+                            "artifact under the cited digest hashes to {} — the citation is false",
+                            hex32(&actual)
+                        ),
+                    )
+                } else if a.issuer == proposer {
+                    (
                             Verdict::Unknown,
                             format!(
                                 "self-attested evidence refused: issuer {proposer} is the proposer (K10)"
                             ),
                         )
-                    } else {
-                        (
+                } else {
+                    (
                             Verdict::Proven,
                             format!(
                                 "artifact hash-matches; issuer {} is independent of proposer {proposer}",
                                 a.issuer
                             ),
                         )
-                    }
                 }
-            },
-        };
-        items.push(EvidenceItem {
-            reference: *r,
-            verdict,
-            note,
-        });
+            }
+        },
     }
-    let claim_laundering_suspect = items.is_empty();
-    let verdict = if items.iter().any(|i| i.verdict == Verdict::Disproven) {
+}
+
+/// Aggregate per-item verdicts: contradiction beats support, Proven
+/// requires every item Proven, empty is Unknown (laundering-suspect
+/// is the caller's flag on emptiness).
+pub fn aggregate_verdicts(items: &[EvidenceItem]) -> Verdict {
+    if items.iter().any(|i| i.verdict == Verdict::Disproven) {
         Verdict::Disproven
     } else if !items.is_empty() && items.iter().all(|i| i.verdict == Verdict::Proven) {
         Verdict::Proven
     } else {
         Verdict::Unknown
-    };
+    }
+}
+
+pub fn resolve_evidence(
+    proposal: &MergeProposal,
+    proposer: &str,
+    store: &EvidenceStore,
+    journal_digests: &BTreeSet<[u8; 32]>,
+) -> EvidenceResolution {
+    let items: Vec<EvidenceItem> = proposal
+        .evidence_refs
+        .iter()
+        .map(|r| {
+            let (verdict, note) = resolve_item(r, proposer, store, journal_digests);
+            EvidenceItem {
+                reference: *r,
+                verdict,
+                note,
+            }
+        })
+        .collect();
     EvidenceResolution {
+        verdict: aggregate_verdicts(&items),
+        claim_laundering_suspect: items.is_empty(),
         items,
-        verdict,
-        claim_laundering_suspect,
     }
 }
 
@@ -448,12 +470,35 @@ impl std::fmt::Display for MaterializeError {
 
 impl std::error::Error for MaterializeError {}
 
+/// The application message, as a typed exception to the injection
+/// seam (row 63): `execute_injection` is the ONE guarded entry for
+/// world-changing injections, but materialization delivery in the
+/// dispatcher still injects directly. That split is now explicit and
+/// unforgeable: only [`materialize`] — behind Accept + Proven
+/// evidence + bound packet + promotion gate — can construct this,
+/// and extracting the raw message requires the greppable
+/// [`Self::into_raw_injection_exception`]. A caller holding a bare
+/// `ScMsg` it built itself cannot present it as materialized.
+#[derive(Debug)]
+pub struct MaterializedMessage(ScMsg);
+
+impl MaterializedMessage {
+    pub fn peek(&self) -> &ScMsg {
+        &self.0
+    }
+    /// Loud exit: deliver outside `execute_injection`. Every call
+    /// site is a named seam exception, auditable by grep.
+    pub fn into_raw_injection_exception(self) -> ScMsg {
+        self.0
+    }
+}
+
 /// A materialization that took effect: the substrate message the
 /// proposal applies as (where the substrate has one), the sealed
 /// receipt record, and the evidence resolution the decision rested on.
 #[derive(Debug)]
 pub struct Materialized {
-    pub message: Option<ScMsg>,
+    pub message: Option<MaterializedMessage>,
     pub record: Map<String, Value>,
     pub resolution: EvidenceResolution,
     pub decision_digest: String,
@@ -599,7 +644,7 @@ pub fn materialize(
     let record = records::seal(record, head.as_deref());
 
     Ok(Materialized {
-        message,
+        message: message.map(MaterializedMessage),
         record,
         resolution,
         decision_digest,
@@ -739,6 +784,58 @@ mod tests {
         BTreeSet::new()
     }
 
+    /// Row 63 differential corpus: the resolver rule, case by case.
+    /// This table IS the claim-reconciler discipline (hash-match or
+    /// refusal, self-attestation refused, existence never proves);
+    /// any second resolver implementation must reproduce it exactly.
+    #[test]
+    fn resolver_differential_corpus() {
+        let mut store = EvidenceStore::new();
+        let good = store.register("lab", b"real evidence".to_vec());
+        let selfd = store.register("worker-7", b"my own homework".to_vec());
+        let forged = sha256(b"claimed bytes");
+        store.insert_claimed(forged, "lab", b"different bytes".to_vec());
+        let journal: BTreeSet<[u8; 32]> = [sha256(b"journal record")].into_iter().collect();
+        let cases: Vec<(EvidenceRef, Verdict)> = vec![
+            (ext(good), Verdict::Proven),
+            (ext(selfd), Verdict::Unknown),    // K10 self-attested
+            (ext(forged), Verdict::Disproven), // hash mismatch = false citation
+            (ext(sha256(b"absent")), Verdict::Unknown),
+            (
+                EvidenceRef {
+                    digest: sha256(b"journal record"),
+                    class: EvidenceClass::JournalInternal,
+                },
+                Verdict::Proven,
+            ),
+            (
+                EvidenceRef {
+                    digest: sha256(b"not in journal"),
+                    class: EvidenceClass::JournalInternal,
+                },
+                Verdict::Unknown,
+            ),
+        ];
+        for (r, want) in &cases {
+            let (got, _note) = resolve_item(r, "worker-7", &store, &journal);
+            assert_eq!(got, *want, "case {r:?}");
+        }
+        // Aggregation: empty=Unknown+laundering, mixed Proven+Unknown
+        // =Unknown, any Disproven wins, all-Proven=Proven.
+        let agg = |refs: Vec<EvidenceRef>| {
+            resolve_evidence(&correct(7, 0, 1, refs), "worker-7", &store, &journal)
+        };
+        let empty = agg(vec![]);
+        assert_eq!(empty.verdict, Verdict::Unknown);
+        assert!(empty.claim_laundering_suspect);
+        assert_eq!(agg(vec![ext(good), ext(selfd)]).verdict, Verdict::Unknown);
+        assert_eq!(
+            agg(vec![ext(good), ext(forged)]).verdict,
+            Verdict::Disproven
+        );
+        assert_eq!(agg(vec![ext(good)]).verdict, Verdict::Proven);
+    }
+
     // -- the claim itself ----------------------------------------------
 
     #[test]
@@ -848,7 +945,10 @@ mod tests {
         )
         .unwrap();
         assert!(gov.is_applied(&p.proposal_id));
-        assert!(matches!(m.message, Some(ScMsg::Correct { new_value: 111 })));
+        assert!(matches!(
+            m.message.as_ref().map(|m| m.peek()),
+            Some(ScMsg::Correct { new_value: 111 })
+        ));
         assert!(m.resolution.proven());
 
         // The DecisionRecord digest is in the run's receipt chain: the

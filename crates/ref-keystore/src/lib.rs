@@ -3,8 +3,8 @@
 //! Encrypted key-at-rest for the LUCIDOTA chain, harvested BY COPY
 //! from pt-keystore (`~/workspace/full-send/projects/pt-crypto-infra/
 //! app/pt-keystore/src/lib.rs`, 551 lines, kept byte-identical as
-//! `keystore.rs`; `willow.rs` kept byte-identical under
-//! `keystore/willow.rs`). The project tree keeps its own code; this
+//! `keystore.rs`; `willow.rs` under `keystore/willow.rs`, diverged
+//! 2026-12-24 for row 5 trust-root pinning). The project tree keeps its own code; this
 //! crate is the composable organelle form. `src/lib.rs` (this file)
 //! adds only re-exports and organelle glue.
 //!

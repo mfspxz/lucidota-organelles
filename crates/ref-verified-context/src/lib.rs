@@ -24,7 +24,9 @@
 mod compose;
 
 pub use compose::{
-    sign_verdict, verified_context, verify_signed_verdict, ComposeError, SignedVerdict,
+    sign_verdict, sign_verdict_bound, verified_context, verify_signed_verdict,
+    verify_signed_verdict_bound, ComposeError, SignedVerdict, SignedVerdictBound, VerdictBinding,
+    BOUND_DOMAIN,
 };
 
 // ---------------------------------------------------------------------------
@@ -51,6 +53,22 @@ mod organelle_impl {
                 "signed gate verdicts + signature-earned execution contexts (pt-compose harvest)"
                     .to_string(),
             contracts: vec![Contract {
+                op: "verify_signed_verdict_bound".to_string(),
+                description:
+                    "verify a SignedVerdictBound against the exact expected binding                      (purpose/epoch/caller/operation/state_digest) and expiry;                      legacy unbound verdicts are refused here"
+                        .to_string(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "required": ["signed_verdict", "expected_binding", "now"],
+                    "properties": {
+                        "signed_verdict": {"type": "object"},
+                        "expected_binding": {"type": "object"},
+                        "now": {"type": "integer"}
+                    }
+                }),
+                mutation_class: None,
+                required_capability: None,
+            }, Contract {
                 op: "verify_signed_verdict".to_string(),
                 description:
                     "verify a SignedVerdict's Ed25519 signature and return the gate verdict"
@@ -103,6 +121,28 @@ mod organelle_impl {
             input: Value,
         ) -> Result<Value, OrganelleError> {
             match op {
+                "verify_signed_verdict_bound" => {
+                    let sv: super::SignedVerdictBound =
+                        serde_json::from_value(input["signed_verdict"].clone())
+                            .map_err(|e| OrganelleError::failed(e.to_string()))?;
+                    let expected: super::VerdictBinding =
+                        serde_json::from_value(input["expected_binding"].clone())
+                            .map_err(|e| OrganelleError::failed(e.to_string()))?;
+                    let now = input["now"]
+                        .as_u64()
+                        .ok_or_else(|| OrganelleError::failed("now must be u64"))?;
+                    match super::verify_signed_verdict_bound(&sv, &expected, now) {
+                        Ok(verdict) => Ok(serde_json::json!({
+                            "valid": true,
+                            "verdict": serde_json::to_value(&verdict)
+                                .map_err(|e| OrganelleError::failed(e.to_string()))?
+                        })),
+                        Err(e) => Ok(serde_json::json!({
+                            "valid": false,
+                            "error": e.to_string()
+                        })),
+                    }
+                }
                 "verify_signed_verdict" => {
                     let sv: super::SignedVerdict =
                         serde_json::from_value(input["signed_verdict"].clone())

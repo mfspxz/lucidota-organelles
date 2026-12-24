@@ -401,7 +401,23 @@ pub fn evaluate_cancel(
     let path = cancel_token_path(cancel_dir, work_id);
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
-        Err(_) => return (CancelVerdict::NotRequested, None),
+        // Only absence means "no cancel requested". Every other
+        // read failure (permission, is-a-directory, invalid UTF-8,
+        // IO) is UNKNOWN: a token may exist and be unreadable, so
+        // it must surface loudly as Rejected — never silently
+        // continue as if no cancel was requested (row 289).
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return (CancelVerdict::NotRequested, None)
+        }
+        Err(e) => {
+            return (
+                CancelVerdict::Rejected(format!(
+                    "cancel token unreadable ({}): {e} — outcome UNKNOWN, not NotRequested",
+                    e.kind()
+                )),
+                None,
+            )
+        }
     };
     let parsed: Result<CancelToken, String> = (|| {
         let v: Value =
@@ -774,4 +790,57 @@ pub fn pid_alive(pid: u32) -> bool {
         return true;
     }
     std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(test)]
+mod cancel_error_taxonomy_tests {
+    use super::*;
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "worklease-cancel-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn absent_token_is_not_requested() {
+        let d = tmpdir("absent");
+        let (v, t) = evaluate_cancel(&d, "w1", "lease_1", "alice", None);
+        assert_eq!(v, CancelVerdict::NotRequested);
+        assert!(t.is_none());
+    }
+
+    #[test]
+    fn token_is_directory_is_rejected_not_not_requested() {
+        let d = tmpdir("isdir");
+        std::fs::create_dir_all(cancel_token_path(&d, "w1")).unwrap();
+        let (v, _) = evaluate_cancel(&d, "w1", "lease_1", "alice", None);
+        match v {
+            CancelVerdict::Rejected(why) => assert!(why.contains("unreadable"), "{why}"),
+            other => panic!("expected Rejected, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn non_utf8_token_is_rejected_not_not_requested() {
+        let d = tmpdir("utf8");
+        std::fs::write(cancel_token_path(&d, "w1"), [0xff, 0xfe, 0x00]).unwrap();
+        let (v, _) = evaluate_cancel(&d, "w1", "lease_1", "alice", None);
+        assert!(matches!(v, CancelVerdict::Rejected(_)), "{v:?}");
+    }
+
+    #[test]
+    fn corrupt_json_stays_rejected_and_valid_stays_authorized() {
+        let d = tmpdir("json");
+        std::fs::write(cancel_token_path(&d, "w1"), "{not json").unwrap();
+        let (v, _) = evaluate_cancel(&d, "w1", "lease_1", "alice", None);
+        assert!(matches!(v, CancelVerdict::Rejected(_)), "{v:?}");
+        write_cancel_token(&d, "w1", "lease_1", "alice", "stop", None).unwrap();
+        let (v, _) = evaluate_cancel(&d, "w1", "lease_1", "alice", None);
+        assert_eq!(v, CancelVerdict::Authorized);
+    }
 }

@@ -245,12 +245,136 @@ pub trait KvStore {
     }
 }
 
+/// Row 22 — read-capability enforcement for D1. `cf.d1.read` must not
+/// be able to write: the D1 endpoint executes any SQL it is given, so
+/// read intent enforced only by caller contract is no enforcement.
+/// This validator runs before any network/binding call on every
+/// `d1_query` path (REST and wasm). It is deliberately conservative
+/// (fail-closed): a single SELECT / WITH…SELECT / VALUES /
+/// EXPLAIN QUERY PLAN statement, no mutation or DDL keyword anywhere
+/// outside string literals and comments, no multi-statement input.
+/// False positives (a column literally named `delete`, the `replace()`
+/// function) are refused rather than risked; writes belong on
+/// `d1_execute` under `cf.d1.write`. This is a client-side guard, not
+/// a provider credential scope — a read-only provider credential,
+/// where Cloudflare offers one, remains the stronger boundary.
+pub fn validate_read_only_sql(sql: &str) -> Result<(), CfError> {
+    // Strip string literals, quoted identifiers and comments so a
+    // keyword inside data ('delete me') is not a false positive and
+    // a keyword hidden in a comment cannot smuggle a statement.
+    let bytes = sql.as_bytes();
+    let mut cleaned = String::with_capacity(sql.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' | b'"' | b'`' => {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == quote {
+                        if i + 1 < bytes.len() && bytes[i + 1] == quote {
+                            i += 2; // escaped quote
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                cleaned.push(' ');
+            }
+            b'[' => {
+                while i < bytes.len() && bytes[i] != b']' {
+                    i += 1;
+                }
+                i += 1;
+                cleaned.push(' ');
+            }
+            b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'-' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                cleaned.push(' ');
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+                cleaned.push(' ');
+            }
+            b => {
+                cleaned.push(b as char);
+                i += 1;
+            }
+        }
+    }
+    let refuse = |why: &str| {
+        Err(CfError::InvalidRequest(format!(
+            "d1_query refused (cf.d1.read is read-only): {why}"
+        )))
+    };
+    let trimmed = cleaned.trim().trim_end_matches(';').trim();
+    if trimmed.is_empty() {
+        return refuse("empty statement");
+    }
+    if trimmed.contains(';') {
+        return refuse("multi-statement input");
+    }
+    let words: Vec<String> = trimmed
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_ascii_uppercase())
+        .collect();
+    const MUTATION: &[&str] = &[
+        "INSERT",
+        "UPDATE",
+        "DELETE",
+        "DROP",
+        "ALTER",
+        "CREATE",
+        "REPLACE",
+        "VACUUM",
+        "ATTACH",
+        "DETACH",
+        "REINDEX",
+        "ANALYZE",
+        "PRAGMA",
+        "TRIGGER",
+        "INTO",
+        "UPSERT",
+        "GRANT",
+        "REVOKE",
+        "BEGIN",
+        "COMMIT",
+        "ROLLBACK",
+        "SAVEPOINT",
+        "RELEASE",
+    ];
+    if let Some(w) = words.iter().find(|w| MUTATION.contains(&w.as_str())) {
+        return refuse(&format!("mutation/DDL keyword {w}"));
+    }
+    match words.first().map(|s| s.as_str()) {
+        Some("SELECT") | Some("VALUES") => Ok(()),
+        Some("WITH") if words.iter().any(|w| w == "SELECT") => Ok(()),
+        Some("EXPLAIN")
+            if words.get(1).map(|s| s.as_str()) == Some("QUERY")
+                && words.get(2).map(|s| s.as_str()) == Some("PLAN") =>
+        {
+            Ok(())
+        }
+        _ => refuse("statement must start with SELECT, WITH…SELECT, VALUES or EXPLAIN QUERY PLAN"),
+    }
+}
+
 /// SQL storage (Cloudflare D1 semantics): `binding` is the database
 /// id (uuid) on the REST face.
 pub trait D1Store {
-    /// Run a statement expected to return rows (SELECT-shaped).  The
-    /// endpoint executes any SQL; read intent is the caller's
-    /// contract, documented at the organelle surface.
+    /// Run a read-only statement. Implementations must refuse
+    /// mutation/DDL/multi-statement SQL via [`validate_read_only_sql`]
+    /// before any network or binding call (row 22: a `cf.d1.read`
+    /// grant cannot write).
     fn d1_query(&self, binding: &str, sql: &str, params: &[Value]) -> Result<D1Result, CfError>;
     /// Run a statement for its effects; returns statement metadata.
     fn d1_execute(&self, binding: &str, sql: &str, params: &[Value]) -> Result<D1Meta, CfError>;
@@ -616,6 +740,7 @@ impl D1Store for CfRestClient {
     fn d1_query(&self, binding: &str, sql: &str, params: &[Value]) -> Result<D1Result, CfError> {
         require_nonempty("database id", binding)?;
         require_nonempty("sql", sql)?;
+        validate_read_only_sql(sql)?;
         let path = format!("/d1/database/{}/query", pct_encode(binding, false));
         let body = serde_json::json!({"sql": sql, "params": params});
         let result = self.envelope(
@@ -1061,6 +1186,7 @@ pub mod wasm_bindings {
         }
 
         pub async fn query(&self, sql: &str, params: &[Value]) -> Result<D1Result, CfError> {
+            validate_read_only_sql(sql)?;
             let stmt = self.prepare_bound(sql, params)?;
             let p = call0(&stmt, "all")?;
             let v = awaited(p, "d1.all").await?;
@@ -1338,7 +1464,7 @@ fn manifest() -> OrganelleManifest {
             },
             Contract {
                 op: "d1_query".to_string(),
-                description: "run a row-returning D1 statement (binding = database id); the endpoint executes any SQL — read intent is the caller's contract".to_string(),
+                description: "run a read-only D1 statement (binding = database id); mutation/DDL/multi-statement SQL is refused before any network call".to_string(),
                 input_schema: binding_sql.clone(),
                 mutation_class: None,
                 required_capability: Some("cf.d1.read".to_string()),
@@ -1631,6 +1757,10 @@ mod tests {
             })
         }
 
+        fn count(&self) -> usize {
+            self.seen.lock().unwrap().len()
+        }
+
         fn last(&self) -> Recorded {
             let seen = self.seen.lock().unwrap();
             let r = seen.last().expect("at least one request recorded");
@@ -1878,6 +2008,53 @@ mod tests {
         assert_eq!(m.changes, Some(3));
         assert_eq!(m.last_row_id, Some(9));
         assert_eq!(m.changed_db, Some(true));
+    }
+
+    /// Row 22 exit: INSERT (and every other write shape) under the
+    /// read path is refused pre-network — recorded transport sees
+    /// zero requests. Negative control: SELECT still reaches it.
+    #[test]
+    fn d1_query_refuses_writes_pre_network() {
+        let t = RecordedTransport::new(vec![]);
+        let c = client(t.clone());
+        for sql in [
+            "INSERT INTO t VALUES (1)",
+            "insert into t values (1)",
+            "UPDATE t SET x = 1",
+            "DELETE FROM t",
+            "DROP TABLE t",
+            "CREATE TABLE t (x)",
+            "REPLACE INTO t VALUES (1)",
+            "WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x",
+            "SELECT 1; DELETE FROM t",
+            "SELECT * INTO t2 FROM t",
+            "PRAGMA user_version = 1",
+            "/*c*/ DELETE FROM t",
+            "-- comment\nDELETE FROM t",
+            "VACUUM",
+            "",
+        ] {
+            let e = c.d1_query("db1", sql, &[]).unwrap_err();
+            assert!(matches!(e, CfError::InvalidRequest(_)), "{sql:?} -> {e:?}");
+        }
+        assert_eq!(t.count(), 0, "write SQL reached the transport");
+        // Read shapes pass validation (transport then has no rule,
+        // which is a Transport error — proof it got past the guard).
+        for sql in [
+            "SELECT one FROM t WHERE x = ?",
+            "select 'delete me' as note",
+            "WITH x AS (SELECT 1) SELECT * FROM x",
+            "VALUES (1), (2)",
+            "EXPLAIN QUERY PLAN SELECT * FROM t",
+            "SELECT * FROM t;",
+        ] {
+            let e = c.d1_query("db1", sql, &[]).unwrap_err();
+            assert!(
+                matches!(e, CfError::Transport(_)),
+                "{sql:?} should pass read guard, got {e:?}"
+            );
+        }
+        assert!(t.count() > 0);
     }
 
     #[test]

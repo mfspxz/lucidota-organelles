@@ -107,6 +107,15 @@ pub struct HttpsRequest {
     pub max_bytes: usize,
     /// Permit plain `http://` (local fixtures / dev only).
     pub allow_http: bool,
+    /// Permit literal private/loopback/link-local/metadata hosts
+    /// (SSRF guard, row 24). Default false: `169.254.169.254`,
+    /// RFC1918, loopback and `localhost` are refused in `validate`
+    /// before any socket. `allow_http` (local fixtures) implies this.
+    /// Hostnames resolving to private addresses (DNS rebinding) and
+    /// redirect targets are NOT covered — the backend follows
+    /// redirects internally; that residual is caller-owned and named
+    /// here rather than implied away.
+    pub allow_private_hosts: bool,
 }
 
 impl HttpsRequest {
@@ -119,6 +128,7 @@ impl HttpsRequest {
             timeout_ms: DEFAULT_TIMEOUT_MS,
             max_bytes: DEFAULT_MAX_BYTES,
             allow_http: false,
+            allow_private_hosts: false,
         }
     }
 
@@ -150,6 +160,11 @@ impl HttpsRequest {
         self.allow_http = yes;
         self
     }
+
+    pub fn allow_private_hosts(mut self, yes: bool) -> Self {
+        self.allow_private_hosts = yes;
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,6 +190,20 @@ impl HttpsResponse {
 
     pub fn is_success(&self) -> bool {
         (200..300).contains(&self.status)
+    }
+
+    /// Truncation, unignorable (row 24): the body, or an error naming
+    /// the cut. Callers consuming a body as complete use this instead
+    /// of reading `body` and forgetting `truncated`.
+    pub fn require_complete(self) -> Result<Vec<u8>, TransportError> {
+        if self.truncated {
+            Err(TransportError::InvalidRequest(format!(
+                "response body truncated at {} bytes; refusing to present as complete",
+                self.body.len()
+            )))
+        } else {
+            Ok(self.body)
+        }
     }
 }
 
@@ -230,14 +259,69 @@ pub fn validate(req: &HttpsRequest) -> Result<String, TransportError> {
             )))
         }
     }
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // Strip userinfo and port; keep IPv6 brackets' contents.
+    let hostport = authority.rsplit('@').next().unwrap_or("");
+    let host = if let Some(rest) = hostport.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        hostport.split(':').next().unwrap_or("")
+    };
     if host.is_empty() {
         return Err(TransportError::InvalidRequest(format!(
             "url has no host: {}",
             req.url
         )));
     }
+    // SSRF guard (row 24): literal private/loopback/link-local/
+    // metadata hosts refused unless explicitly allowed. allow_http
+    // is the local-fixture opt-in and implies it.
+    if !req.allow_private_hosts && !req.allow_http && is_private_host(host) {
+        return Err(TransportError::InvalidRequest(format!(
+            "refusing private/loopback/metadata host {host} (allow_private_hosts not set)"
+        )));
+    }
+    // Header injection: CRLF in a name or value is request smuggling.
+    for (name, value) in &req.headers {
+        if name.is_empty()
+            || name.bytes().any(|b| b <= b' ' || b == b':' || b >= 0x7f)
+            || value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+        {
+            return Err(TransportError::InvalidRequest(format!(
+                "invalid header {name:?}"
+            )));
+        }
+    }
     Ok(scheme)
+}
+
+/// Literal-host SSRF classification: loopback, RFC1918, link-local
+/// (incl. cloud metadata 169.254.169.254), unspecified, CGNAT,
+/// IPv6 loopback/ULA/link-local, and `localhost` names. Non-literal
+/// hostnames return false — resolution is the backend's, and DNS
+/// rebinding stays a named residual (see `allow_private_hosts`).
+pub fn is_private_host(host: &str) -> bool {
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    if h == "localhost" || h.ends_with(".localhost") {
+        return true;
+    }
+    if let Ok(ip) = h.parse::<std::net::Ipv4Addr>() {
+        let o = ip.octets();
+        return ip.is_loopback()
+            || ip.is_private()
+            || ip.is_link_local()
+            || ip.is_unspecified()
+            || o[0] == 0
+            || (o[0] == 100 && (64..128).contains(&o[1])); // CGNAT 100.64/10
+    }
+    if let Ok(ip) = h.parse::<std::net::Ipv6Addr>() {
+        let seg = ip.segments();
+        return ip.is_loopback()
+            || ip.is_unspecified()
+            || (seg[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
+            || (seg[0] & 0xffc0) == 0xfe80; // link-local fe80::/10
+    }
+    false
 }
 
 /// The transport trait: one implementation per platform, chosen by
@@ -1161,6 +1245,53 @@ mod tests {
     fn http_allowed_with_flag() {
         let req = HttpsRequest::get("http://127.0.0.1:8080/").allow_http(true);
         assert_eq!(validate(&req).unwrap(), "http");
+    }
+
+    #[test]
+    fn ssrf_private_hosts_refused_by_default() {
+        // Row 24 negative controls: metadata/RFC1918/loopback over
+        // https (allow_http does not save them — it is not set).
+        for url in [
+            "https://169.254.169.254/latest/meta-data/",
+            "https://10.0.0.5/admin",
+            "https://172.16.1.1/",
+            "https://192.168.1.1/",
+            "https://127.0.0.1:8443/",
+            "https://[::1]/",
+            "https://[fd00::1]/",
+            "https://localhost/admin",
+            "https://user@10.1.2.3/",
+        ] {
+            assert!(validate(&HttpsRequest::get(url)).is_err(), "{url}");
+        }
+        // Explicit opt-in and public hosts pass.
+        assert!(
+            validate(&HttpsRequest::get("https://10.0.0.5/").allow_private_hosts(true)).is_ok()
+        );
+        assert!(validate(&HttpsRequest::get("https://8.8.8.8/")).is_ok());
+        assert!(validate(&HttpsRequest::get("https://example.com/")).is_ok());
+    }
+
+    #[test]
+    fn header_crlf_and_truncation_are_unignorable() {
+        let bad = HttpsRequest::get("https://example.com/").header("X-Test", "ok\r\nInjected: 1");
+        assert!(validate(&bad).is_err());
+        let bad_name = HttpsRequest::get("https://example.com/").header("X:Bad", "v");
+        assert!(validate(&bad_name).is_err());
+        let cut = HttpsResponse {
+            status: 200,
+            headers: vec![],
+            body: b"partial".to_vec(),
+            truncated: true,
+        };
+        assert!(cut.require_complete().is_err());
+        let whole = HttpsResponse {
+            status: 200,
+            headers: vec![],
+            body: b"full".to_vec(),
+            truncated: false,
+        };
+        assert_eq!(whole.require_complete().unwrap(), b"full");
     }
 
     #[test]

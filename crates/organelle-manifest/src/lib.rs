@@ -587,6 +587,34 @@ fn valid_capability(cap: &str) -> bool {
 }
 
 /// Structural check of a JSON Schema value (subset we enforce at call time).
+/// Row 7: schema keywords this checker actually enforces. Anything
+/// else (format, exclusiveMinimum, multipleOf, uniqueItems, $ref, ...)
+/// is refused fail-closed instead of silently unenforced. Annotation
+/// keywords carry no enforcement claim and are allowed.
+const SUPPORTED_SCHEMA_KEYS: &[&str] = &[
+    "type",
+    "required",
+    "properties",
+    "items",
+    "enum",
+    "const",
+    "minimum",
+    "maximum",
+    "minLength",
+    "maxLength",
+    "minItems",
+    "maxItems",
+    "additionalProperties",
+    "pattern",
+    // annotations only:
+    "description",
+    "title",
+    "default",
+    "examples",
+    "$schema",
+    "$id",
+];
+
 fn check_input_schema(schema: &Value, path: &str, errs: &mut Vec<ManifestError>) {
     let obj = match schema.as_object() {
         Some(o) => o,
@@ -598,6 +626,14 @@ fn check_input_schema(schema: &Value, path: &str, errs: &mut Vec<ManifestError>)
             return;
         }
     };
+    for k in obj.keys() {
+        if !SUPPORTED_SCHEMA_KEYS.contains(&k.as_str()) {
+            errs.push(ManifestError::new(
+                format!("{path}.{k}"),
+                format!("unsupported schema keyword \"{k}\" (refused, not ignored)"),
+            ));
+        }
+    }
     if let Some(t) = obj.get("type") {
         let ok = matches!(
             t.as_str(),
@@ -935,8 +971,21 @@ pub fn validate_input_against_schema(schema: &Value, input: &Value) -> Result<()
 
 fn check_value(schema: &Value, input: &Value, path: &str, errs: &mut Vec<String>) {
     let Some(obj) = schema.as_object() else {
+        errs.push(format!("{path}: schema must be an object"));
         return;
     };
+    for k in obj.keys() {
+        if !SUPPORTED_SCHEMA_KEYS.contains(&k.as_str()) {
+            errs.push(format!(
+                "{path}: unsupported schema keyword \"{k}\" (refused, not ignored)"
+            ));
+        }
+    }
+    if let Some(c) = obj.get("const") {
+        if c != input {
+            errs.push(format!("{path}: value != const"));
+        }
+    }
     if let Some(t) = obj.get("type").and_then(|v| v.as_str()) {
         let ok = match t {
             "object" => input.is_object(),
@@ -946,7 +995,10 @@ fn check_value(schema: &Value, input: &Value, path: &str, errs: &mut Vec<String>
             "integer" => input.as_i64().is_some() || input.as_u64().is_some(),
             "boolean" => input.is_boolean(),
             "null" => input.is_null(),
-            _ => true,
+            other => {
+                errs.push(format!("{path}: unknown JSON type {other:?}"));
+                return;
+            }
         };
         if !ok {
             errs.push(format!("{path}: expected type {t}"));
@@ -972,6 +1024,31 @@ fn check_value(schema: &Value, input: &Value, path: &str, errs: &mut Vec<String>
             }
         }
     }
+    if let (Some(ap), Some(map)) = (obj.get("additionalProperties"), input.as_object()) {
+        let props = obj.get("properties").and_then(|v| v.as_object());
+        for (k, v) in map {
+            if props.is_some_and(|p| p.contains_key(k)) {
+                continue;
+            }
+            match ap {
+                Value::Bool(false) => {
+                    errs.push(format!("{path}: additional property \"{k}\" refused"))
+                }
+                Value::Bool(true) => {}
+                sub_schema => check_value(sub_schema, v, &format!("{path}.{k}"), errs),
+            }
+        }
+    }
+    if let Some(n) = obj.get("minItems").and_then(|v| v.as_u64()) {
+        if input.as_array().is_some_and(|a| (a.len() as u64) < n) {
+            errs.push(format!("{path}: fewer than minItems {n}"));
+        }
+    }
+    if let Some(n) = obj.get("maxItems").and_then(|v| v.as_u64()) {
+        if input.as_array().is_some_and(|a| (a.len() as u64) > n) {
+            errs.push(format!("{path}: more than maxItems {n}"));
+        }
+    }
     if let (Some(items), Some(arr)) = (obj.get("items"), input.as_array()) {
         for (i, v) in arr.iter().enumerate() {
             check_value(items, v, &format!("{path}[{i}]"), errs);
@@ -993,12 +1070,18 @@ fn check_value(schema: &Value, input: &Value, path: &str, errs: &mut Vec<String>
         }
     }
     if let Some(n) = obj.get("minLength").and_then(|v| v.as_u64()) {
-        if input.as_str().is_some_and(|s| s.len() < n as usize) {
+        if input
+            .as_str()
+            .is_some_and(|s| s.chars().count() < n as usize)
+        {
             errs.push(format!("{path}: shorter than minLength {n}"));
         }
     }
     if let Some(n) = obj.get("maxLength").and_then(|v| v.as_u64()) {
-        if input.as_str().is_some_and(|s| s.len() > n as usize) {
+        if input
+            .as_str()
+            .is_some_and(|s| s.chars().count() > n as usize)
+        {
             errs.push(format!("{path}: longer than maxLength {n}"));
         }
     }
@@ -1026,8 +1109,50 @@ fn check_value(schema: &Value, input: &Value, path: &str, errs: &mut Vec<String>
 // Canonical JSON + hashing + time helpers (shared by host, receipts, CAS).
 // ---------------------------------------------------------------------------
 
+/// The estate's ONE canonical-number rule (row 44, wave 2): floats and
+/// integers outside i64 are refused at canonicalization — the same rule
+/// `pl::canon` enforces. Two canonicalizers accepting different number
+/// domains is a digest-mismatch class: a value one side hashes, the
+/// other must not hash differently (or at all). Returns Err naming the
+/// offending value class; callers hashing untrusted/schema-open values
+/// MUST use [`canonical_json_checked`]/[`hash_value_checked`].
+pub fn check_canonical_numbers(v: &Value) -> Result<(), String> {
+    match v {
+        Value::Number(n) => {
+            if n.is_f64() {
+                Err("canonical: floats are not permitted".into())
+            } else if n.as_i64().is_none() {
+                Err("canonical: integer outside i64 interop range".into())
+            } else {
+                Ok(())
+            }
+        }
+        Value::Array(a) => a.iter().try_for_each(check_canonical_numbers),
+        Value::Object(m) => m.values().try_for_each(check_canonical_numbers),
+        _ => Ok(()),
+    }
+}
+
+/// Checked canonical JSON: [`canonical_json`] bytes, but only for values
+/// inside the canonical number domain (see [`check_canonical_numbers`]).
+/// Byte-identical to `pl::canon::canonical_any` on every accepted value
+/// (differential corpus in pl's canon tests).
+pub fn canonical_json_checked(v: &Value) -> Result<String, String> {
+    check_canonical_numbers(v)?;
+    Ok(canonical_json(v))
+}
+
+/// Checked [`hash_value`]: refuses float/u64>i64 values instead of
+/// hashing bytes the PL canonicalizer would reject.
+pub fn hash_value_checked(v: &Value) -> Result<String, String> {
+    Ok(sha256_hex(canonical_json_checked(v)?.as_bytes()))
+}
+
 /// Canonical JSON: object keys sorted recursively, no whitespace.
 /// Used for receipt content-addressing and cross-transport equivalence.
+/// NOTE: infallible legacy form — it will serialize floats/u64>i64 that
+/// the canonical number rule refuses. Prefer [`canonical_json_checked`]
+/// for anything hashed; this form remains for already-validated values.
 pub fn canonical_json(v: &Value) -> String {
     fn write(v: &Value, out: &mut String) {
         match v {
@@ -1336,11 +1461,81 @@ mod tests {
     }
 
     #[test]
+    fn row7_unsupported_keyword_refused_and_new_keywords_enforced() {
+        // Unsupported keyword: refused, never silently unenforced.
+        let s = serde_json::json!({"type": "string", "format": "email"});
+        let e = validate_input_against_schema(&s, &serde_json::json!("a@b.c")).unwrap_err();
+        assert!(e.iter().any(|m| m.contains("format")), "{e:?}");
+        assert!(!validate_schema_shape(&s, "$").is_empty());
+        // Non-object schema and unknown type fail closed.
+        assert!(
+            validate_input_against_schema(&serde_json::json!(true), &serde_json::json!(1)).is_err()
+        );
+        assert!(validate_input_against_schema(
+            &serde_json::json!({"type": "funky"}),
+            &serde_json::json!(1)
+        )
+        .is_err());
+        // const / minItems / additionalProperties actually enforced.
+        assert!(validate_input_against_schema(
+            &serde_json::json!({"const": true}),
+            &serde_json::json!(false)
+        )
+        .is_err());
+        assert!(validate_input_against_schema(
+            &serde_json::json!({"type": "array", "minItems": 1}),
+            &serde_json::json!([])
+        )
+        .is_err());
+        assert!(validate_input_against_schema(
+            &serde_json::json!({"type": "object",
+                "properties": {"a": {"type": "integer"}},
+                "additionalProperties": false}),
+            &serde_json::json!({"a": 1, "b": 2})
+        )
+        .is_err());
+        // Annotation keys still allowed; codepoint (not byte) lengths.
+        assert!(validate_input_against_schema(
+            &serde_json::json!({"type": "string", "description": "x",
+                "minLength": 2, "maxLength": 2}),
+            &serde_json::json!("\u{1f600}\u{1f600}")
+        )
+        .is_ok());
+    }
+
+    #[test]
     fn canonical_json_is_stable() {
         let a = serde_json::json!({"z": 1, "a": {"y": [3,2], "b": "x"}});
         let b = serde_json::json!({"a": {"b": "x", "y": [3,2]}, "z": 1});
         assert_eq!(canonical_json(&a), canonical_json(&b));
         assert_eq!(canonical_json(&a), r#"{"a":{"b":"x","y":[3,2]},"z":1}"#);
+    }
+
+    #[test]
+    fn canonical_checked_refuses_floats_and_u64_beyond_i64() {
+        // Negative controls for the one canonical-number rule (row 44):
+        // nested floats and u64>i64 must refuse, not hash.
+        for bad in [
+            serde_json::json!({"x": 1.5}),
+            serde_json::json!({"x": [1, {"y": 2.0}]}),
+            serde_json::from_str::<Value>(r#"{"x":9223372036854775808}"#).unwrap(),
+            serde_json::from_str::<Value>(r#"{"x":18446744073709551615}"#).unwrap(),
+        ] {
+            assert!(canonical_json_checked(&bad).is_err(), "{bad}");
+            assert!(hash_value_checked(&bad).is_err(), "{bad}");
+        }
+        // i64 boundaries and ordinary values pass, byte-identical to legacy.
+        for good in [
+            serde_json::json!({"x": 9223372036854775807i64}),
+            serde_json::json!({"x": -9223372036854775808i64}),
+            serde_json::json!({"a": [1, "héllo", true, null]}),
+        ] {
+            assert_eq!(
+                canonical_json_checked(&good).unwrap(),
+                canonical_json(&good)
+            );
+            assert_eq!(hash_value_checked(&good).unwrap(), hash_value(&good));
+        }
     }
 
     #[test]

@@ -47,7 +47,11 @@ fn evidence_gate_admits_scoped_and_blocks_overclaim() {
         "gate",
         json!({
             "claim": "golden path regression gate passes on the proof kernel",
-            "status": "VERIFIED"
+            "status": "VERIFIED",
+            "claim_id": "lane9-scoped-1",
+            "scope": "proof kernel regression gate",
+            "schema_revision": "lane9-1",
+            "schema_recognized": true
         }),
     )
     .expect("ev/gate scoped claim must succeed");
@@ -60,7 +64,11 @@ fn evidence_gate_admits_scoped_and_blocks_overclaim() {
         "gate",
         json!({
             "claim": "the whole system is 100% production ready",
-            "status": "PASS"
+            "status": "PASS",
+            "claim_id": "lane9-broad-1",
+            "scope": "whole system",
+            "schema_revision": "lane9-1",
+            "schema_recognized": true
         }),
     )
     .expect("ev/gate overclaim is a gate-level refusal inside an Ok output");

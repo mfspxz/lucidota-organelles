@@ -650,7 +650,7 @@ fn cmd_checkpoint() -> ExitCode {
             }
         };
         let kid = pl::checkpoint::ed_key_id(&sk.verifying_key());
-        let m = pl::checkpoint::build_signed_record_v2(&sk, &entries);
+        let m = pl::checkpoint::build_signed_record_v3(&sk, &entries);
         let records = entries.len();
         return match ledger::append(m) {
             Ok(()) => {
@@ -1032,8 +1032,8 @@ fn cmd_wsign(kv: &BTreeMap<String, String>) -> ExitCode {
                 println!(
                     "wsign keygen OK: key_id={} key={} pubkey={}",
                     kid,
-                    wsign::key_path().display(),
-                    wsign::pubkey_path().display()
+                    wsign::key_path().map(|p| p.display().to_string()).unwrap_or_default(),
+                    wsign::pubkey_path().map(|p| p.display().to_string()).unwrap_or_default()
                 );
                 ExitCode::from(0)
             }
@@ -1056,7 +1056,7 @@ fn cmd_wsign(kv: &BTreeMap<String, String>) -> ExitCode {
                         file,
                         r.key_id,
                         &r.sha256[..16.min(r.sha256.len())],
-                        wsign::manifest_path().display()
+                        wsign::manifest_path().map(|p| p.display().to_string()).unwrap_or_default()
                     );
                     ExitCode::from(0)
                 }

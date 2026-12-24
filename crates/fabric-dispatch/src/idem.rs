@@ -1369,6 +1369,81 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Row 49 crash battery (wave 2): the boundaries the torn-tail
+    /// tests don't cover. Crash = drop without confirm; the file is
+    /// the only survivor, exactly as after kill -9 (every append is
+    /// fsync'd before the transition it authorizes).
+    #[test]
+    fn crash_battery_midfile_corrupt_confirm_unreserved_fencing_replay() {
+        let dir =
+            std::env::temp_dir().join(format!("lucidota-effect-battery-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tid = || TaskId::new("T001").unwrap();
+
+        // (a) Mid-file corrupt COMPLETE record: fail closed, file untouched.
+        let path = dir.join("corrupt.jsonl");
+        {
+            let mut log = DurableEffectLog::open(&path).unwrap();
+            log.reserve(key("b:1"), EffectKind::ExternalPost, tid(), 1, 1000)
+                .unwrap();
+        }
+        let good = std::fs::read(&path).unwrap();
+        let mut poisoned = good.clone();
+        poisoned.extend_from_slice(b"{\"reserve\":not-json}\n");
+        poisoned.extend_from_slice(&good);
+        std::fs::write(&path, &poisoned).unwrap();
+        assert!(
+            DurableEffectLog::open(&path).is_err(),
+            "mid-file corrupt record must refuse open"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            poisoned,
+            "refused open must not modify the file"
+        );
+
+        // (b) Durable confirm-unreserved: refused, nothing appended.
+        let path = dir.join("unreserved.jsonl");
+        let mut log = DurableEffectLog::open(&path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(log.confirm(receipt("never:reserved"), None).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        drop(log);
+
+        // (c) Generation fencing survives crash/replay: reserve gen 2,
+        // crash, reopen — stale gen 1 confirm refused, gen 2 confirms,
+        // and UNKNOWN exited only via that confirm.
+        let path = dir.join("fenced.jsonl");
+        {
+            let mut log = DurableEffectLog::open(&path).unwrap();
+            log.reserve_fenced(key("f:1"), EffectKind::ExternalPost, tid(), 1, 1000, 2)
+                .unwrap();
+            // crash: drop, no confirm
+        }
+        let mut log = DurableEffectLog::open(&path).unwrap();
+        assert_eq!(
+            log.check(&key("f:1")),
+            IdempotentOutcome::ReservedUnknown { reserved_ms: 1000 }
+        );
+        assert_eq!(log.reservation_generation(&key("f:1")), Some(2));
+        assert!(
+            log.confirm_fenced(receipt("f:1"), None, 1).is_err(),
+            "stale generation must not confirm after replay"
+        );
+        assert_eq!(
+            log.check(&key("f:1")),
+            IdempotentOutcome::ReservedUnknown { reserved_ms: 1000 },
+            "refused confirm leaves UNKNOWN, never success"
+        );
+        log.confirm_fenced(receipt("f:1"), None, 2).unwrap();
+        assert!(matches!(
+            log.check(&key("f:1")),
+            IdempotentOutcome::AlreadyPerformed(_)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn rejects_bad_keys_and_zero_attempt() {
         assert!(IdempotencyKey::new("").is_err());
