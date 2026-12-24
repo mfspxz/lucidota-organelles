@@ -43,7 +43,10 @@ struct Mcp {
 
 impl Mcp {
     fn bin_path() -> std::path::PathBuf {
-        if let Ok(p) = std::env::var("CARGO_BIN_EXE_organelle_mcp_stdio") {
+        if let Some(p) = option_env!("CARGO_BIN_EXE_organelle-mcp-stdio") {
+            return p.into();
+        }
+        if let Ok(p) = std::env::var("CARGO_BIN_EXE_organelle-mcp-stdio") {
             return p.into();
         }
         // Fallback: <target>/debug/deps/<test> -> <target>/debug/organelle-mcp-stdio
