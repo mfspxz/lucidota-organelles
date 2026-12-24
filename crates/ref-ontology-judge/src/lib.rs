@@ -2,7 +2,7 @@
 //!
 //! The fixed ontology judge (pointer resolution + typed denominator
 //!   + interval endorsement) as a host organelle, wired per the
-//!   ontology-wiring lane-C consumer plan.
+//!     ontology-wiring lane-C consumer plan.
 //!
 //! Two ops. `judge_v2` is the endorsable path: evidence-pointer
 //! resolution (shell) composed with the lane-B denominator core
