@@ -354,7 +354,9 @@ fn t010_3_cli_noop_reports_current() {
 #[test]
 fn t010_4_kill_mid_replay_keeps_old_projection() {
     let d = tmpdir("t4");
-    // 15k claims = 60k records; then 60k more appended (120k total).
+    // 15k claims = 60k records; then 240k more appended (300k total).
+    // Append is sized so replay outlasts the kill even on fast CI runners
+    // (at 120k total the builder finished inside the old 2s kill window).
     let recs_a = synth_records(15_000, 0);
     let lp = write_ledger(&d, "ledger.jsonl", &recs_a);
     let out = d.join("proj.json");
@@ -363,8 +365,8 @@ fn t010_4_kill_mid_replay_keeps_old_projection() {
     assert_eq!(rep.mode, BuildMode::Full);
     assert_eq!(rep.doc["_meta"]["ledger_records"], json!(60_000));
 
-    append_records(&lp, &synth_records(15_000, 60_000));
-    assert_eq!(projection::ledger_tip(&lp).unwrap().1, 120_000);
+    append_records(&lp, &synth_records(60_000, 60_000));
+    assert_eq!(projection::ledger_tip(&lp).unwrap().1, 300_000);
 
     let mut child = Command::new(pl_bin())
         .arg("project")
@@ -374,7 +376,7 @@ fn t010_4_kill_mid_replay_keeps_old_projection() {
         .env("PL_LEDGER", lp.as_os_str())
         .spawn()
         .expect("spawn pl");
-    std::thread::sleep(std::time::Duration::from_secs(2));
+    std::thread::sleep(std::time::Duration::from_millis(250));
     child.kill().expect("kill -9 the builder");
     let _ = child.wait();
 
@@ -402,12 +404,12 @@ fn t010_4_kill_mid_replay_keeps_old_projection() {
         "killed build => stale, not corrupt"
     );
     assert_eq!(co.status.code(), Some(3));
-    assert_eq!(report["behind_by"], json!(60_000));
+    assert_eq!(report["behind_by"], json!(240_000));
 
     // Recovery: a subsequent build completes and converges.
     let rep2 = projection::build_incremental(&lp, &out, "t9", None, &opts).unwrap();
     assert_eq!(rep2.mode, BuildMode::Incremental);
-    assert_eq!(rep2.applied, 60_000);
+    assert_eq!(rep2.applied, 240_000);
     let fresh = projection::build(&lp, &d.join("fresh.json"), "t8", None).unwrap();
     assert_value_equal(&rep2.doc, &fresh, "post-crash incremental == full");
 }
