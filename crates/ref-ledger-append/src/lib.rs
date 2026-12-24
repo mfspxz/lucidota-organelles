@@ -18,10 +18,12 @@
 //! of appending blind. Lookup is indexed in-process (key -> entry
 //! hash, tail-scan only past the indexed offset), so steady-state
 //! appends are O(1) amortized, not a full O(n) rescan per append.
-//! Scan-and-append is atomic under a
-//! per-path in-process lock (concurrent same-key callers get exactly
-//! one line); cross-process writers to one ledger are out of scope
-//! (single host owns the write root).
+//! Scan-and-append is atomic under a per-path in-process lock AND a
+//! cross-process flock on the `<ledger>.lock` sidecar (wave7): two
+//! host processes sharing one write root get exactly one line per
+//! idempotency key, and the in-process index tail-scans whatever the
+//! other process appended while holding the flock. Lock acquisition
+//! failure refuses the append — never append unlocked.
 
 use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
 use organelle_manifest::{
@@ -64,6 +66,34 @@ fn manifest() -> OrganelleManifest {
             chain: true,
         },
     }
+}
+
+/// Cross-process lock sidecar for one ledger: `<ledger>.lock`,
+/// opened/created beside the ledger (same write root) and flock'd
+/// exclusive for the whole scan-and-append. The sidecar is never
+/// truncated or unlinked (unlinking would split the lock domain);
+/// `File::lock` is released on drop, including process death, so a
+/// crashed holder cannot wedge the ledger.
+fn cross_process_lock(path: &Path) -> Result<std::fs::File, OrganelleError> {
+    let mut lock_path = path.as_os_str().to_owned();
+    lock_path.push(".lock");
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&lock_path)
+        .map_err(|e| {
+            OrganelleError::failed(format!(
+                "append refused: cannot open ledger lock {}: {e}",
+                Path::new(&lock_path).display()
+            ))
+        })?;
+    f.lock().map_err(|e| {
+        OrganelleError::failed(format!(
+            "append refused: cannot flock ledger lock {}: {e}",
+            Path::new(&lock_path).display()
+        ))
+    })?;
+    Ok(f)
 }
 
 /// Per-path locks making idempotency scan-and-append atomic (F7).
@@ -268,9 +298,11 @@ impl Organelle for LedgerAppend {
             .as_str()
             .filter(|k| !k.is_empty())
             .map(|k| k.to_string());
-        // F7: scan-and-append atomic per ledger path.
+        // F7+wave7: scan-and-append atomic per ledger path, in-process
+        // and cross-process (flock sidecar held until return).
         let lock = path_lock(&approved);
         let _guard = lock.lock().unwrap();
+        let _xlock = cross_process_lock(&approved)?;
         if let Some(key) = &idem_key {
             // Fail-closed: unreadable/corrupt ledger refuses (Err
             // propagates), it never appends blind.
@@ -344,6 +376,29 @@ mod tests {
         h.set_write_roots(vec![std::env::temp_dir()])
             .expect("temp dir must canonicalize");
         h
+    }
+
+    #[test]
+    fn wave7_cross_process_lock_excludes_second_holder() {
+        let path = tmp_path("xlock");
+        let _ = std::fs::remove_file(&path);
+        let lock_file = cross_process_lock(Path::new(&path)).unwrap();
+        // A second open of the sidecar (what another process does)
+        // cannot take the flock while the first holder lives.
+        let second = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(format!("{path}.lock"))
+            .unwrap();
+        assert!(
+            second.try_lock().is_err(),
+            "flock must exclude a second holder"
+        );
+        drop(lock_file);
+        second
+            .try_lock()
+            .expect("flock released on holder drop (crash-safe)");
+        let _ = std::fs::remove_file(format!("{path}.lock"));
     }
 
     #[test]
@@ -511,7 +566,7 @@ mod tests {
             fn sync(&mut self) -> std::io::Result<()> {
                 self.events.push("sync");
                 if self.fail_sync {
-                    Err(std::io::Error::new(std::io::ErrorKind::Other, "sync boom"))
+                    Err(std::io::Error::other("sync boom"))
                 } else {
                     Ok(())
                 }

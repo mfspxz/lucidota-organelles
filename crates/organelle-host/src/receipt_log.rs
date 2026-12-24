@@ -25,12 +25,13 @@
 //! No hand-rolled crypto: record integrity rides on the receipt's own
 //! content-addressed id (sha256, computed in `Receipt::compute_id`).
 //!
-//! Group commit (opt-in, `ReceiptLog::append_batch` / `PendingBatch`):
-//! records stream unsynced and ONE sync commits the group; a record is
-//! acknowledged only when its covering sync completes, so the
-//! durability of an acked record is identical to per-record `append`.
-//! Submission is never acknowledgement: unacked submissions remain the
-//! caller's to retain/retry until a `BatchAck` covers them.
+//! Group commit (opt-in, `ReceiptLog::append_batch` / `PendingBatch`,
+//! wired into the host as `Host::emit_receipts_batch`): records stream
+//! unsynced and ONE sync commits the group; a record is acknowledged
+//! only when its covering sync completes, so the durability of an
+//! acked record is identical to per-record `append`. Submission is
+//! never acknowledgement: unacked submissions remain the caller's to
+//! retain/retry until a `BatchAck` covers them.
 
 use crate::Receipt;
 use serde::{Deserialize, Serialize};
@@ -204,10 +205,6 @@ impl ReceiptLog {
     /// like the unacked tail of a crashed batch; see [`PendingBatch`]).
     /// The failing record itself is never written: its validation and
     /// cap check run before its frame.
-    // Group-commit API: load-bearing design, no in-crate caller yet
-    // (host adoption assessed in ROUND-ORL1-GROUP-COMMIT.md). Kept
-    // deliberately; silence dead_code like the effect-state API below.
-    #[allow(dead_code)]
     pub fn append_batch(&mut self, records: &[Receipt]) -> Result<BatchAck, String> {
         let mut batch = self.begin_batch();
         for r in records {
@@ -218,7 +215,6 @@ impl ReceiptLog {
 
     /// Begin a streaming group-commit batch over this log. See
     /// [`PendingBatch`] for the submission/acknowledgement contract.
-    #[allow(dead_code)]
     pub fn begin_batch(&mut self) -> PendingBatch<'_> {
         PendingBatch {
             log: self,
@@ -266,8 +262,6 @@ impl ReceiptLog {
 /// [`ReceiptLog::append`] — no more, no less. If you do not hold a
 /// `BatchAck` covering a record, that record is NOT acknowledged,
 /// however it was submitted.
-// Group-commit API (see `append_batch`): no in-crate caller yet.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchAck {
     /// How many records the covering sync made durable.
@@ -283,8 +277,6 @@ pub struct BatchAck {
 /// not durable, and if the process dies before the batch commits it
 /// may or may not survive — the caller still owns it and must retain
 /// it for retry/reconciliation until a [`BatchAck`] covers it.
-// Group-commit API (see `append_batch`): no in-crate caller yet.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Submitted {
     /// 1-based position of the record within its batch.
@@ -305,8 +297,6 @@ pub struct Submitted {
 /// submissions and the commit itself refuse. The failing record
 /// itself is never framed: its validation and cap check run before
 /// its frame is written.
-// Group-commit API (see `append_batch`): no in-crate caller yet.
-#[allow(dead_code)]
 pub struct PendingBatch<'a> {
     log: &'a mut ReceiptLog,
     count: usize,
@@ -314,7 +304,6 @@ pub struct PendingBatch<'a> {
     failed: Option<String>,
 }
 
-#[allow(dead_code)]
 impl PendingBatch<'_> {
     /// Write one record's frame into the batch, unsynced. The returned
     /// [`Submitted`] proves nothing but a successful write — see its
@@ -344,6 +333,9 @@ impl PendingBatch<'_> {
     }
 
     /// How many records have been submitted (and not yet acked).
+    /// Streaming-batch surface for future host callers; the current
+    /// host caller uses `append_batch` whole-group.
+    #[allow(dead_code)]
     pub fn submitted_count(&self) -> usize {
         self.count
     }
@@ -382,13 +374,21 @@ impl PendingBatch<'_> {
 /// receipt chain (ORL1, above) is the sole receipt truth, but a receipt
 /// only exists AFTER an effect completes. The gap between "effect
 /// attempted" and "receipt durable" is exactly where duplicate external
-/// sends are born. This file is the sole EFFECT-STATE truth for a
-/// deployment: one file, written by the dispatcher and readable here,
-/// correlated to receipts by idempotency key. Both sides replay the
-/// SAME file with the SAME record schema (`op`/`key`/`reserved_ms`/
+/// sends are born. The effect-state FILE is the sole EFFECT-STATE
+/// truth for a deployment, correlated to receipts by idempotency key.
+/// CANONICAL vs MIRROR (row 4): the canonical store is that one file;
+/// `fabric-dispatch::idem::DurableEffectLog` is the dispatch-side
+/// view/writer and this type is the host-side view/writer — neither
+/// crate owns a private copy. Both sides replay the SAME file with
+/// the SAME record schema (`op`/`key`/`reserved_ms`/
 /// `receipt.result_digest`/`provider_id`); extra fields (effect kind,
 /// task id, attempt) are ignored on read. There are not two effect
-/// stores — there is one file with two crate-side views of it.
+/// stores to reconcile or deduplicate — deleting this mirror would
+/// delete the host's reserve-before-`handle()` path
+/// (`Host::enable_effect_log`), not a duplicate. This side holds an
+/// exclusive flock for its lifetime, so the two views are a handoff
+/// (one opener at a time), never concurrent writers interleaving
+/// appends.
 ///
 /// States mirror the dispatch side: UNKNOWN (reserved, outcome unknown —
 /// reconcile, never blindly re-execute) and PROVEN (confirmed with a
@@ -440,6 +440,12 @@ pub struct EffectStateLog {
     _lock: File,
     pub path: PathBuf,
     states: std::collections::HashMap<String, HostEffectState>,
+    /// Torn-tail bytes quarantined + truncated by `open` (row 227):
+    /// 0 = clean recovery. Surfaced, never silent — a torn reserve
+    /// was never acked (reserve fsyncs before `handle()` runs) and a
+    /// torn confirm leaves its key UNKNOWN, but the operator still
+    /// gets told a crash artifact was repaired.
+    recovered_torn_tail_bytes: u64,
 }
 
 impl EffectStateLog {
@@ -561,6 +567,7 @@ impl EffectStateLog {
             }
             good_end = offset;
         }
+        let recovered_torn_tail_bytes = (bytes.len() - good_end) as u64;
         if good_end < bytes.len() {
             // Preserve torn bytes before truncating (row 3); if the
             // quarantine write fails, refuse to open with tail intact.
@@ -577,6 +584,7 @@ impl EffectStateLog {
             _lock: lock,
             path: path.to_path_buf(),
             states,
+            recovered_torn_tail_bytes,
         })
     }
 
@@ -650,6 +658,14 @@ impl EffectStateLog {
                 Ok(s)
             }
         }
+    }
+
+    /// Torn-tail bytes `open` quarantined + truncated (0 = clean).
+    /// See the field doc; composition's startup gate (row 227)
+    /// refuses to serve over a nonzero value unless the operator
+    /// explicitly allows unreconciled recovery.
+    pub fn recovered_torn_tail_bytes(&self) -> u64 {
+        self.recovered_torn_tail_bytes
     }
 
     pub fn state(&self, key: &str) -> Option<&HostEffectState> {
@@ -868,12 +884,21 @@ fn read_exact_tracked(f: &mut &File, buf: &mut [u8], pos: &mut u64) -> Result<()
 /// `<log>.quarantine`, fsync'd (file + parent dir). Forensic evidence
 /// is never destroyed by repair; if quarantine cannot be written the
 /// caller must NOT truncate — fail closed with the tail intact.
-fn quarantine_torn(path: &Path, offset: u64, bytes: &[u8]) -> Result<(), String> {
-    let qpath = path.with_extension(
+/// Canonical quarantine sidecar path for a log: `<log>.quarantine`
+/// (extension-preserving: `receipts.log` -> `receipts.log.quarantine`).
+/// One naming rule for the writer (`quarantine_torn`), the host's
+/// protected-paths set, and composition's startup gate — a gate that
+/// computed a different name would check a file recovery never writes.
+pub fn quarantine_path(path: &Path) -> PathBuf {
+    path.with_extension(
         path.extension()
             .map(|e| format!("{}.quarantine", e.to_string_lossy()))
             .unwrap_or_else(|| "quarantine".to_string()),
-    );
+    )
+}
+
+fn quarantine_torn(path: &Path, offset: u64, bytes: &[u8]) -> Result<(), String> {
+    let qpath = quarantine_path(path);
     let mut q = OpenOptions::new()
         .create(true)
         .append(true)
@@ -928,8 +953,12 @@ mod effect_state_tests {
 
     fn tmp_path(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "lucidota-host-effects-{}-{}",
+            "lucidota-host-effects-{}-{}-{}",
             std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
             {
                 static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
                 SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -990,9 +1019,17 @@ mod effect_state_tests {
         let path = tmp_path("lock");
         let _ = std::fs::remove_file(&path);
         let log = EffectStateLog::open(&path).unwrap();
-        assert!(EffectStateLog::open(&path).is_err());
+        let err = match EffectStateLog::open(&path) {
+            Ok(_) => panic!("second writer must be refused"),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains("already locked"),
+            "refusal must name the lock: {err}"
+        );
         drop(log);
-        let _log2 = EffectStateLog::open(&path).unwrap();
+        let log2 = EffectStateLog::open(&path).unwrap();
+        drop(log2);
         let _ = std::fs::remove_file(&path);
     }
 
@@ -1137,8 +1174,12 @@ mod receipt_log_tests {
 
     fn tmp_path(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "lucidota-host-receipts-{}-{}",
+            "lucidota-host-receipts-{}-{}-{}",
             std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
             {
                 static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
                 SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -1198,9 +1239,17 @@ mod receipt_log_tests {
         let path = tmp_path("lock");
         let _ = std::fs::remove_file(&path);
         let (log, _) = ReceiptLog::open(&path).unwrap();
-        assert!(ReceiptLog::open(&path).is_err());
+        let err = match ReceiptLog::open(&path) {
+            Ok(_) => panic!("second writer must be refused"),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains("already locked"),
+            "refusal must name the lock: {err}"
+        );
         drop(log);
-        let (_log2, _) = ReceiptLog::open(&path).unwrap();
+        let (log2, _) = ReceiptLog::open(&path).unwrap();
+        drop(log2);
         let _ = std::fs::remove_file(&path);
     }
 

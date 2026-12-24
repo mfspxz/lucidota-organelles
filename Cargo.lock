@@ -779,9 +779,12 @@ dependencies = [
  "organelle-composition",
  "organelle-host",
  "organelle-manifest",
+ "ref-https-transport",
+ "ref-model-call-live",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "surface-mcp",
  "surface-rest",
 ]
 

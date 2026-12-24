@@ -33,13 +33,22 @@
 //! [`ChatResponse::model_sent`] (what the serving lane was
 //! asked), and [`ChatResponse::model_served`] (the provider's own
 //! `model` field in its response body), plus
-//! [`ChatResponse::substituted`] — true exactly when a served
-//! model is known and differs from the model the caller asked to
-//! be served (the pin's model, or the raw requested string when
-//! unpinned).  A provider that answers a pin with a different
-//! model field therefore produces `substituted: true` on a
-//! successful response — loud, in-band, and receipted — instead
-//! of a silent swap.
+//! [`ChatResponse::substituted`] — true when the served model
+//! differs from the model the caller asked to be served (the
+//! pin's model, or the raw requested string when unpinned), and
+//! also when the caller asked for a known model but the provider
+//! stated no served model at all: an unstated served model can
+//! never be reported as the asked model having served.  A
+//! provider that answers a pin with a different model field
+//! therefore produces `substituted: true` on a successful
+//! response — loud, in-band, and receipted — instead of a silent
+//! swap.  A provider that answers a pin with NO model field
+//! (omitted, null, non-string, or empty) fails the pin outright
+//! with [`ModelCallError::PinFailed`]: the pin is unverifiable,
+//! so the content is discarded, the attempt is receipted
+//! `substituted: true`, and no other lane is tried.  The same
+//! rule binds the streaming drivers, where "stated" means stated
+//! in the peeked opening events.
 //!
 //! ## Receipts
 //!
@@ -99,7 +108,8 @@
 //! are the whole-body drivers' shared steps, a 2xx head hands
 //! the caller a live chunk stream (a peek at the first events
 //! surfaces the provider's stated model — unknown when the
-//! stream does not state one, never guessed), and a non-2xx head
+//! stream does not state one, never guessed, and fatal to a
+//! pin), and a non-2xx head
 //! is drained and classified exactly like a whole-body response.
 //! A caller whose transport does not implement the streaming
 //! seams has no streaming driver: the refusal is the behavior
@@ -109,6 +119,7 @@
 //! strategy, not hidden inside this core.
 
 pub mod d_features;
+pub mod qualification;
 
 use ref_credential_broker::CredentialRef;
 use ref_https_transport::{
@@ -657,6 +668,13 @@ pub enum AttemptOutcome {
     ParseError {
         message: String,
     },
+    /// A 2xx that stated no served model under a pin: the
+    /// pinned model cannot be verified as the model that
+    /// served, so the attempt fails the pin instead of
+    /// laundering an unknown substitution as a success.
+    UnstatedServedModel {
+        message: String,
+    },
     /// The lane's credential could not be resolved; nothing
     /// was sent.
     CredentialError {
@@ -682,6 +700,7 @@ impl AttemptOutcome {
             AttemptOutcome::CallerError { status } => Some(format!("HTTP {status}")),
             AttemptOutcome::TransportError { message } => Some(message.clone()),
             AttemptOutcome::ParseError { message } => Some(message.clone()),
+            AttemptOutcome::UnstatedServedModel { message } => Some(message.clone()),
             AttemptOutcome::CredentialError { message } => Some(message.clone()),
             AttemptOutcome::GuardDenied { reason } => Some(format!("guard denied: {reason}")),
         }
@@ -709,11 +728,16 @@ pub struct ChatResponse {
     /// The provider's own `model` field from its response
     /// body; `None` when the provider did not state one.
     pub model_served: Option<String>,
-    /// True exactly when a served model is known and differs
-    /// from the model the caller asked to be served (the
-    /// pin's model when pinned, else the raw requested
-    /// string).  Never guessed: an unstated served model is
-    /// `false` here and visible as `model_served: None`.
+    /// True when the served model differs from the model the
+    /// caller asked to be served (the pin's model when pinned,
+    /// else the raw requested string) — and true when a known
+    /// model was asked for but the provider stated no served
+    /// model (`model_served: None`): unstated is never reported
+    /// as unsubstituted.  False only when the stated served
+    /// model equals the asked model, or no model was asked for.
+    /// Under a pin an unstated served model never reaches this
+    /// struct at all: the call fails with
+    /// [`ModelCallError::PinFailed`].
     pub substituted: bool,
     /// The pin in force, when the request was pinned.
     pub pin: Option<Pin>,
@@ -1245,8 +1269,13 @@ pub struct StreamMeta {
     /// The provider's `model` field as stated in the stream's
     /// own data; `None` when the peeked events state none.
     pub model_served: Option<String>,
-    /// True exactly when a served model is known and differs
-    /// from the model the caller asked to be served.
+    /// True when the stated served model differs from the
+    /// model the caller asked to be served, and true when a
+    /// known model was asked for but the peeked events stated
+    /// none (`model_served: None`).  Under a pin an unstated
+    /// served model never reaches this struct: the call fails
+    /// with [`ModelCallError::PinFailed`] before any chunk is
+    /// handed over.
     pub substituted: bool,
     /// The pin in force, when the request was pinned.
     pub pin: Option<Pin>,
@@ -1375,6 +1404,7 @@ fn event_model(event: &[u8]) -> Option<String> {
     let v: Value = serde_json::from_str(&data).ok()?;
     v.get("model")
         .and_then(|m| m.as_str())
+        .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
 }
 
@@ -1405,6 +1435,21 @@ impl futures_core::Stream for PrefixStream {
             Some(rest) => rest.as_mut().poll_next(cx),
             None => Poll::Ready(None),
         }
+    }
+}
+
+/// The substitution verdict, one rule for both drivers: a
+/// stated served model that differs from the asked model is a
+/// substitution, and so is an UNSTATED served model when a
+/// known model was asked for — absence of a model field is not
+/// evidence the asked model served, and reporting it as
+/// `substituted: false` launders a possible swap into a clean
+/// success.  No asked model means nothing to substitute from.
+fn is_substituted(served: &Option<String>, asked: &Option<String>) -> bool {
+    match (served, asked) {
+        (Some(s), Some(a)) => s != a,
+        (None, Some(_)) => true,
+        _ => false,
     }
 }
 
@@ -1780,6 +1825,41 @@ where
                 if (200..300).contains(&status) {
                     match parse_completion(&resp.body) {
                         Ok((content, from_reasoning, served, usage, raw)) => {
+                            // A pin answered with no stated
+                            // served model is unverifiable: the
+                            // provider may have served anything.
+                            // Fail the pin loudly — content
+                            // discarded, receipt substituted —
+                            // never an Ok with substituted=false.
+                            if plan.pin.is_some() && served.is_none() {
+                                let message = "provider answered the pin without stating a served model (no model field); the pinned model cannot be verified as served".to_string();
+                                let attempt = Attempt {
+                                    lane: lane.name.clone(),
+                                    model: model.to_string(),
+                                    outcome: AttemptOutcome::UnstatedServedModel {
+                                        message: message.clone(),
+                                    },
+                                    http_status: Some(status),
+                                    latency_ms,
+                                    response_headers: resp.headers.clone(),
+                                };
+                                self.guard.record_outcome(&lane.name, now_unix_ms(), false);
+                                self.emit_receipt(
+                                    req,
+                                    &attempt,
+                                    attempt_no,
+                                    true,
+                                    None,
+                                    usage,
+                                    Some(true),
+                                );
+                                attempts.push(attempt);
+                                return Flow::Done(Err(self.pin_failed(
+                                    &plan.pin,
+                                    std::mem::take(attempts),
+                                    message,
+                                )));
+                            }
                             let attempt = Attempt {
                                 lane: lane.name.clone(),
                                 model: model.to_string(),
@@ -1788,10 +1868,7 @@ where
                                 latency_ms,
                                 response_headers: resp.headers.clone(),
                             };
-                            let substituted = match (&served, &plan.asked_model) {
-                                (Some(s), Some(a)) => s != a,
-                                _ => false,
-                            };
+                            let substituted = is_substituted(&served, &plan.asked_model);
                             self.guard.record_outcome(&lane.name, now_unix_ms(), true);
                             self.emit_receipt(
                                 req,
@@ -1924,6 +2001,11 @@ where
     /// (a stream's opening states none; the JS records its
     /// streaming successes with zero tokens for the same reason).
     /// Returns the result's meta with the attempts moved in.
+    /// Under a pin, a peek that stated no served model is the
+    /// whole-body rule's twin: `PinFailed`, receipted
+    /// substituted, before any chunk reaches the caller — a
+    /// model field stated only after the peek bounds fails the
+    /// pin loudly rather than passing unverified.
     #[allow(clippy::too_many_arguments)]
     fn record_stream_success(
         &self,
@@ -1936,7 +2018,24 @@ where
         latency_ms: u64,
         served: Option<String>,
         attempts: &mut Vec<Attempt>,
-    ) -> StreamMeta {
+    ) -> Result<StreamMeta, ModelCallError> {
+        if plan.pin.is_some() && served.is_none() {
+            let message = "provider answered the pin without stating a served model in the peeked opening events (no model field); the pinned model cannot be verified as served".to_string();
+            let attempt = Attempt {
+                lane: lane.name.clone(),
+                model: model.to_string(),
+                outcome: AttemptOutcome::UnstatedServedModel {
+                    message: message.clone(),
+                },
+                http_status: Some(status),
+                latency_ms,
+                response_headers: vec![],
+            };
+            self.guard.record_outcome(&lane.name, now_unix_ms(), false);
+            self.emit_receipt(req, &attempt, attempt_no, true, None, None, Some(true));
+            attempts.push(attempt);
+            return Err(self.pin_failed(&plan.pin, std::mem::take(attempts), message));
+        }
         let attempt = Attempt {
             lane: lane.name.clone(),
             model: model.to_string(),
@@ -1945,10 +2044,7 @@ where
             latency_ms,
             response_headers: vec![],
         };
-        let substituted = match (&served, &plan.asked_model) {
-            (Some(s), Some(a)) => s != a,
-            _ => false,
-        };
+        let substituted = is_substituted(&served, &plan.asked_model);
         self.guard.record_outcome(&lane.name, now_unix_ms(), true);
         self.emit_receipt(
             req,
@@ -1960,7 +2056,7 @@ where
             Some(substituted),
         );
         attempts.push(attempt);
-        StreamMeta {
+        Ok(StreamMeta {
             lane: lane.name.clone(),
             model_requested: req.model.clone(),
             model_sent: model.to_string(),
@@ -1969,7 +2065,7 @@ where
             pin: plan.pin.clone(),
             http_status: status,
             attempts: std::mem::take(attempts),
-        }
+        })
     }
 
     /// A streaming walk reuses `record_outcome` for every
@@ -2382,7 +2478,7 @@ where
                     latency_ms,
                     served,
                     &mut attempts,
-                );
+                )?;
                 let rest: Box<dyn Iterator<Item = Result<Vec<u8>, TransportError>> + Send> =
                     if let Some(e) = peek_err {
                         Box::new(std::iter::once(Err(e)))
@@ -2522,7 +2618,7 @@ where
                     latency_ms,
                     served,
                     &mut attempts,
-                );
+                )?;
                 let rest = if peek_err.is_some() || eof {
                     None
                 } else {
@@ -2586,7 +2682,12 @@ fn parse_completion(
             None => (String::new(), false),
         },
     };
-    let served = raw["model"].as_str().map(|s| s.to_string());
+    // An empty model field states nothing, exactly like an
+    // omitted/null/non-string one.
+    let served = raw["model"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
     let usage = if raw["usage"].is_object() {
         Some(Usage {
             prompt_tokens: raw["usage"]["prompt_tokens"].as_u64(),
@@ -2907,6 +3008,21 @@ mod tests {
         }
     }
 
+    /// A 2xx completion that omits the `model` field entirely:
+    /// the provider states no served model.
+    pub(crate) fn ok_json_no_model(content: &str) -> HttpsResponse {
+        let body = serde_json::json!({
+            "choices": [{"message": {"role": "assistant", "content": content}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+        });
+        HttpsResponse {
+            status: 200,
+            headers: vec![],
+            body: serde_json::to_vec(&body).unwrap(),
+            truncated: false,
+        }
+    }
+
     pub(crate) fn status_resp(status: u16) -> HttpsResponse {
         HttpsResponse {
             status,
@@ -3138,6 +3254,125 @@ mod tests {
         assert!(out.substituted);
         assert_eq!(out.model_served.as_deref(), Some("poolside/laguna-xs-2.1"));
         assert!(c.sink().receipts()[0].substituted);
+    }
+
+    /// A provider that answers a pin with NO model field has
+    /// stated nothing about what served: the pin is unverifiable
+    /// and fails loud.  Never an Ok laundered as
+    /// substituted=false, and never a hop to another lane.
+    #[test]
+    fn pin_answered_without_model_field_fails_loud() {
+        let transport = ScriptedTransport::new(|_req| Ok(ok_json_no_model("who served?")));
+        let probe = transport.clone();
+        let c = caller(nvidia_config(), transport);
+        let err = c
+            .chat(&req().model("nim/nvidia/nemotron-3-ultra-550b-a55b"))
+            .unwrap_err();
+        match &err {
+            ModelCallError::PinFailed {
+                lane,
+                model,
+                attempts,
+                message,
+            } => {
+                assert_eq!(lane, "nvidia");
+                assert_eq!(model, "nvidia/nemotron-3-ultra-550b-a55b");
+                assert_eq!(attempts.len(), 1);
+                assert!(matches!(
+                    attempts[0].outcome,
+                    AttemptOutcome::UnstatedServedModel { .. }
+                ));
+                assert!(
+                    message.contains("without stating a served model"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected PinFailed, got {other}"),
+        }
+        // Exactly one request, to the pinned lane only.
+        let sent = probe.sent();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].url.starts_with("https://nvidia.test/"));
+        // The receipt tells the same story: pinned, substituted,
+        // error — not a clean ok.
+        let receipts = c.sink().receipts();
+        assert_eq!(receipts.len(), 1);
+        assert!(receipts[0].pinned);
+        assert!(receipts[0].substituted);
+        assert_eq!(receipts[0].status, "error");
+        assert_eq!(receipts[0].model_returned, None);
+        assert!(receipts[0]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("without stating a served model"));
+    }
+
+    /// The async driver shares `record_outcome`, so the same
+    /// unstated-model pin fails there too.
+    #[test]
+    fn pin_answered_without_model_field_fails_loud_async() {
+        let transport = ScriptedTransport::new(|_req| Ok(ok_json_no_model("who served?")));
+        let c = caller(nvidia_config(), transport);
+        let err = block_on(c.chat_async(&req().model("nim/nvidia/nemotron-3-ultra-550b-a55b")))
+            .unwrap_err();
+        assert!(matches!(err, ModelCallError::PinFailed { .. }), "{err}");
+        let receipts = c.sink().receipts();
+        assert_eq!(receipts.len(), 1);
+        assert!(receipts[0].pinned);
+        assert!(receipts[0].substituted);
+        assert_eq!(receipts[0].status, "error");
+    }
+
+    /// An empty model field states nothing, like an omitted one.
+    #[test]
+    fn pin_answered_with_empty_model_field_fails_loud() {
+        let transport = ScriptedTransport::new(|_req| Ok(ok_json("", "blank")));
+        let c = caller(nvidia_config(), transport);
+        let err = c
+            .chat(&req().model("nim/nvidia/nemotron-3-ultra-550b-a55b"))
+            .unwrap_err();
+        assert!(matches!(err, ModelCallError::PinFailed { .. }), "{err}");
+        assert!(c.sink().receipts()[0].substituted);
+    }
+
+    /// Unpinned, an unstated served model against a known asked
+    /// model is honest substitution, not a clean success — and
+    /// the call still succeeds (no pin to fail).
+    #[test]
+    fn unpinned_answered_without_model_field_is_substituted_not_clean() {
+        let transport = ScriptedTransport::new(|_req| Ok(ok_json_no_model("hello")));
+        let c = caller(config(vec![lane("a", &["a-model"])]), transport);
+        let out = c.chat(&req().model("a-model")).unwrap();
+        assert_eq!(out.model_served, None);
+        assert!(out.substituted);
+        let receipts = c.sink().receipts();
+        assert_eq!(receipts[0].status, "ok");
+        assert!(receipts[0].substituted);
+        assert_eq!(receipts[0].model_returned, None);
+    }
+
+    /// Unpinned failover is untouched: a failover landing on a
+    /// provider that states no model still serves, reported
+    /// substituted against the asked model.
+    #[test]
+    fn unpinned_failover_to_unstated_model_still_serves_substituted() {
+        let transport = ScriptedTransport::new(|req| {
+            if req.url.contains("a.test") {
+                Ok(status_resp(503))
+            } else {
+                Ok(ok_json_no_model("from b"))
+            }
+        });
+        let c = caller(
+            config(vec![lane("a", &["a-model"]), lane("b", &["b-model"])]),
+            transport,
+        );
+        let out = c.chat(&req().model("a-model")).unwrap();
+        assert_eq!(out.lane, "b");
+        assert_eq!(out.model_served, None);
+        assert!(out.substituted);
+        assert_eq!(out.attempts.len(), 2);
     }
 
     // -- unpinned failover ----------------------------------------
@@ -4227,6 +4462,100 @@ mod organelle_tests {
         assert_eq!(resp.meta.model_served, None);
         assert!(!resp.meta.substituted);
         let receipts = c.sink().receipts();
+        assert_eq!(receipts[0].model_returned, None);
+    }
+
+    /// The streaming twin of the unstated-model pin: the peeked
+    /// events state no model, so the pin fails loud before any
+    /// chunk is handed over, and no other lane is tried.
+    #[test]
+    fn stream_pin_without_stated_model_fails_loud() {
+        let ev = b"data: {\"id\":\"x\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n".to_vec();
+        let transport = ScriptedStreamTransport::new(move |_| {
+            Ok(StreamScript {
+                status: 200,
+                chunks: vec![Ok(ev.clone())],
+            })
+        });
+        let c = stream_caller(
+            config(vec![lane("a", &["m1"]), lane("b", &["m2"])]),
+            transport.clone(),
+        );
+        let mut r = stream_req();
+        r.model = Some("a/m1".to_string());
+        let err = c.chat_stream(&r).unwrap_err();
+        match &err {
+            ModelCallError::PinFailed {
+                lane,
+                model,
+                attempts,
+                message,
+            } => {
+                assert_eq!(lane, "a");
+                assert_eq!(model, "m1");
+                assert_eq!(attempts.len(), 1);
+                assert!(matches!(
+                    attempts[0].outcome,
+                    AttemptOutcome::UnstatedServedModel { .. }
+                ));
+                assert!(
+                    message.contains("without stating a served model"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected PinFailed, got {other}"),
+        }
+        assert_eq!(transport.sent().len(), 1);
+        let receipts = c.sink().receipts();
+        assert_eq!(receipts.len(), 1);
+        assert!(receipts[0].pinned);
+        assert!(receipts[0].substituted);
+        assert_eq!(receipts[0].status, "error");
+        assert_eq!(receipts[0].model_returned, None);
+    }
+
+    /// The async streaming driver fails the same pin the same way.
+    #[test]
+    fn stream_pin_without_stated_model_fails_loud_async() {
+        let ev = b"data: {\"id\":\"x\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n".to_vec();
+        let transport = ScriptedStreamTransport::new(move |_| {
+            Ok(StreamScript {
+                status: 200,
+                chunks: vec![Ok(ev.clone())],
+            })
+        });
+        let c = stream_caller(config(vec![lane("a", &["m1"])]), transport);
+        let mut r = stream_req();
+        r.model = Some("a/m1".to_string());
+        let err = block_on(c.chat_stream_async(&r)).unwrap_err();
+        assert!(matches!(err, ModelCallError::PinFailed { .. }), "{err}");
+        let receipts = c.sink().receipts();
+        assert_eq!(receipts.len(), 1);
+        assert!(receipts[0].pinned);
+        assert!(receipts[0].substituted);
+        assert_eq!(receipts[0].status, "error");
+    }
+
+    /// Unpinned streaming against a known asked model: an
+    /// unstated served model is substituted=true, still served.
+    #[test]
+    fn stream_unpinned_unstated_model_is_substituted_not_clean() {
+        let ev = b"data: {\"id\":\"x\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n".to_vec();
+        let transport = ScriptedStreamTransport::new(move |_| {
+            Ok(StreamScript {
+                status: 200,
+                chunks: vec![Ok(ev.clone())],
+            })
+        });
+        let c = stream_caller(config(vec![lane("groq", &["llama-x"])]), transport);
+        let mut r = stream_req();
+        r.model = Some("other-model".to_string());
+        let resp = c.chat_stream(&r).unwrap();
+        assert_eq!(resp.meta.model_served, None);
+        assert!(resp.meta.substituted);
+        let receipts = c.sink().receipts();
+        assert_eq!(receipts[0].status, "ok");
+        assert!(receipts[0].substituted);
         assert_eq!(receipts[0].model_returned, None);
     }
 

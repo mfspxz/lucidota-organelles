@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# README counts regen: counts must match the tree being committed.
+# Regen reads the working tree, so refuse when crates/ or README.md
+# have unstaged changes (counts would describe uncommitted work).
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+if [ -n "$(git diff --name-only -- crates README.md)" ]; then
+  echo "pre-commit: unstaged changes under crates/ or README.md;" >&2
+  echo "stage them (or stash-free: commit in parts) so README counts" >&2
+  echo "describe the committed tree, then retry." >&2
+  exit 1
+fi
+python3 scripts/readme_counts.py --write >/dev/null
+git add README.md
+python3 scripts/readme_counts.py --check

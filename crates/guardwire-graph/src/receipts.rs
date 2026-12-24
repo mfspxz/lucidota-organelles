@@ -310,6 +310,13 @@ const MINT_H06_FIELDS: [&str; 5] = [
 /// archived chains legitimately lack all five, and refusing them
 /// would falsify real history.
 fn verify_admission(entries: &[Map<String, Value>]) -> Result<(), ReceiptError> {
+    // Wave7 legacy-epoch fence: the legacy actor is a migration
+    // PREFIX, not a permanent fallback. Once any governed record
+    // carries actor == principal (the row-64 epoch), a later legacy
+    // record can only be a tail append by a writer bypassing
+    // admission (hashes are unkeyed) — refused. Legacy-only and
+    // legacy-then-modern chains (real archived history) still verify.
+    let mut modern_epoch = false;
     for (i, e) in entries.iter().enumerate() {
         let line = i + 1;
         let kind = e.get("kind").and_then(|v| v.as_str());
@@ -327,6 +334,15 @@ fn verify_admission(entries: &[Map<String, Value>]) -> Result<(), ReceiptError> 
             continue;
         };
         let kind = kind.unwrap();
+        if actor == Some(LEGACY_RECEIPT_ACTOR) && modern_epoch {
+            return Err(ReceiptError::VerifyAdmission(format!(
+                "line {line} ({kind}): legacy actor after the row-64 epoch \
+                 — legacy fallback is a prefix, not a tail append path"
+            )));
+        }
+        if actor.is_some() && actor == principal && actor != Some(LEGACY_RECEIPT_ACTOR) {
+            modern_epoch = true;
+        }
         // Row 64: actor is the verified principal, not a constant. The
         // legacy constant survives only as a migration epoch marker.
         let actor_bound = actor == Some(LEGACY_RECEIPT_ACTOR)
@@ -606,6 +622,19 @@ impl ReceiptSink {
             .ok_or_else(|| ReceiptError::Admission(format!("unknown receipt kind {kind}")))?;
         records::validate_record(&kind, &record, required, allowed)
             .map_err(ReceiptError::Admission)?;
+        // Wave7: no NEW record may author the legacy actor; it exists
+        // only in pre-row-64 history verify tolerates as a prefix.
+        let actor = record.get("actor").and_then(|v| v.as_str());
+        let principal = record.get("principal").and_then(|v| v.as_str());
+        if actor == Some(LEGACY_RECEIPT_ACTOR)
+            || actor.is_none()
+            || actor != principal
+            || actor == Some("")
+        {
+            return Err(ReceiptError::Admission(format!(
+                "receipt actor {actor:?} does not bind to principal {principal:?}"
+            )));
+        }
         with_pl_path(&self.path, || {
             pl::ledger::append(record)?;
             // Read the tip back under the same lock hold: the head this
@@ -2224,6 +2253,34 @@ mod tests {
         let sink = ReceiptSink::new(path);
         let err = sink.verify().expect_err("ungoverned kind must fail verify");
         assert!(err.to_string().contains("ungoverned kind"), "{err}");
+    }
+
+    #[test]
+    fn wave7_legacy_actor_after_modern_epoch_refused() {
+        // Modern record first, then a legacy-actor tail append with
+        // correctly recomputed hashes: the fallback fence refuses it.
+        let path = temp_ledger("wave7-legacy-tail");
+        let mut modern = ReceiptSink::base("run-1", "worker", KIND_PIPELINE_OUTCOME);
+        modern.insert("outcome".into(), Value::String("Done".into()));
+        let mut legacy = ReceiptSink::base("run-0", "worker", KIND_PIPELINE_OUTCOME);
+        legacy.insert("actor".into(), Value::String(LEGACY_RECEIPT_ACTOR.into()));
+        legacy.insert("outcome".into(), Value::String("Done".into()));
+        write_raw_chain(&path, &[modern, legacy]);
+        let sink = ReceiptSink::new(path);
+        let err = sink
+            .verify()
+            .expect_err("legacy tail append must fail verify");
+        assert!(err.to_string().contains("legacy actor after"), "{err}");
+        // Control: legacy prefix then modern verifies (archived shape,
+        // also covered by v1_and_v2_records_verify_in_one_chain).
+        let path = temp_ledger("wave7-legacy-prefix");
+        let mut legacy = ReceiptSink::base("run-0", "worker", KIND_PIPELINE_OUTCOME);
+        legacy.insert("actor".into(), Value::String(LEGACY_RECEIPT_ACTOR.into()));
+        legacy.insert("outcome".into(), Value::String("Done".into()));
+        let mut modern = ReceiptSink::base("run-1", "worker", KIND_PIPELINE_OUTCOME);
+        modern.insert("outcome".into(), Value::String("Done".into()));
+        write_raw_chain(&path, &[legacy, modern]);
+        assert_eq!(ReceiptSink::new(path).verify().unwrap(), 2);
     }
 
     // -- P2: the strict mint-receipt gate, adversarial battery ------------

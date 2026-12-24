@@ -22,3 +22,6 @@ sha2 = { workspace = true }
 [dev-dependencies]
 organelle-composition = { path = "../organelle-composition" }
 surface-rest = { path = "../surface-rest" }
+surface-mcp = { path = "../surface-mcp" }
+ref-model-call-live = { path = "../ref-model-call-live" }
+ref-https-transport = { path = "../ref-https-transport" }

@@ -33,7 +33,7 @@ use organelle_manifest::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, RwLock,
@@ -47,7 +47,9 @@ pub use authority::{
 mod policy;
 pub use policy::{EgressPolicy, HostPattern};
 mod receipt_log;
-pub use receipt_log::{EffectStateLog, HostEffectState, ReceiptAnchor, RecoveryOutcome};
+pub use receipt_log::{
+    quarantine_path, EffectStateLog, HostEffectState, ReceiptAnchor, RecoveryOutcome,
+};
 
 // ---------------------------------------------------------------------------
 // Organelle trait (the protein side of the membrane)
@@ -748,6 +750,72 @@ impl Host {
         id
     }
 
+    /// Group-commit emission (row 4): emit a batch of receipt shells
+    /// as one durable group via `ReceiptLog::append_batch` — frames
+    /// stream unsynced, ONE `sync_all` commits the group, and ids
+    /// are returned (acknowledged) ONLY after that covering sync,
+    /// so an acked batch id is exactly as durable as an
+    /// `emit_receipt` id. `seq`/`prev`/`id` are assigned here, in
+    /// batch order, overwriting whatever the shells carry — the
+    /// chain is host-owned, callers supply content only.
+    ///
+    /// Denial/failure semantics:
+    /// - Empty batch: `Err`, nothing written, host unharmed (an ack
+    ///   covering nothing would be a vacuous truth).
+    /// - No receipt log attached: ids are process-integrity only,
+    ///   identical to `emit_receipt` without persistence.
+    /// - Log append/sync failure: NO ids are acked and the host
+    ///   panics while holding the write lock, poisoning itself —
+    ///   the same fail-closed posture as `emit_receipt`, because
+    ///   frames before the failing record may already be in the
+    ///   file unacked; continuing would reuse their seq/prev and
+    ///   fork the chain. Restart and reconcile against recovery
+    ///   (complete unacked frames may be present; they were never
+    ///   acknowledged).
+    pub fn emit_receipts_batch(&self, mut shells: Vec<Receipt>) -> Result<Vec<String>, String> {
+        if shells.is_empty() {
+            return Err("emit_receipts_batch: empty batch — nothing to acknowledge".to_string());
+        }
+        let mut inner = self.inner.write().unwrap();
+        let mut prev = inner
+            .receipts
+            .last()
+            .map(|p| p.id.clone())
+            .unwrap_or_else(|| "GENESIS".to_string());
+        for r in &mut shells {
+            inner.receipt_seq += 1;
+            r.seq = inner.receipt_seq;
+            r.prev = prev;
+            r.id = r.compute_id();
+            prev = r.id.clone();
+        }
+        if let Some(log) = inner.receipt_log.as_mut() {
+            match log.append_batch(&shells) {
+                Ok(ack) => {
+                    // Ack only what the covering sync made durable:
+                    // the ack must cover exactly this batch, head
+                    // included, or the audit trail is lying.
+                    if ack.count != shells.len()
+                        || ack.head_id != shells.last().unwrap().id
+                    {
+                        panic!(
+                            "receipt log batch ack mismatch (count {} vs {}, head {}): refusing to serve without a durable audit trail",
+                            ack.count,
+                            shells.len(),
+                            ack.head_id
+                        );
+                    }
+                }
+                Err(e) => panic!(
+                    "receipt log batch append failed ({e}): no batch ids acknowledged; refusing to serve without a durable audit trail"
+                ),
+            }
+        }
+        let ids: Vec<String> = shells.iter().map(|r| r.id.clone()).collect();
+        inner.receipts.extend(shells);
+        Ok(ids)
+    }
+
     /// Build a receipt shell from the invocation binding established
     /// pre-execution (P1): the receipt carries the bound tuple, it never
     /// re-derives identity, version, or capabilities.
@@ -946,6 +1014,9 @@ impl Host {
     /// in handle, or confirm failure). They are the reconciliation
     /// queue; the caller decides whether serving may start with them
     /// outstanding. This method does not reconcile or re-execute them.
+    /// A torn tail repaired during recovery is surfaced separately
+    /// via [`Host::effect_log_recovered_torn_bytes`] (row 227), and
+    /// its bytes are preserved in the quarantine sidecar.
     pub fn enable_effect_log(&self, raw: &str) -> Result<Vec<String>, String> {
         // Patch 0009: check-before-open under the write lock, as
         // enable_receipt_log. Also seed effect_seq past every
@@ -980,11 +1051,8 @@ impl Host {
 
     /// F6: register a host-owned path as protected from organelle
     /// writes (exact canonical path + `.quarantine` sidecar).
-    fn protect_path(inner: &mut HostInner, path: &PathBuf) {
-        for cand in [
-            path.clone(),
-            PathBuf::from(format!("{}.quarantine", path.display())),
-        ] {
+    fn protect_path(inner: &mut HostInner, path: &Path) {
+        for cand in [path.to_path_buf(), receipt_log::quarantine_path(path)] {
             if !inner.protected_paths.contains(&cand) {
                 inner.protected_paths.push(cand);
             }
@@ -1013,6 +1081,19 @@ impl Host {
     /// Whether the durable replay store is attached (F2).
     pub fn durable_replay_enabled(&self) -> bool {
         self.inner.read().unwrap().durable_replay
+    }
+
+    /// Torn-tail bytes effect-log recovery quarantined + truncated
+    /// at attach (row 227; 0 = clean or log not enabled — the
+    /// latter is visible via [`Host::effect_log_path`]).
+    pub fn effect_log_recovered_torn_bytes(&self) -> u64 {
+        self.inner
+            .read()
+            .unwrap()
+            .effect_log
+            .as_ref()
+            .map(|l| l.recovered_torn_tail_bytes())
+            .unwrap_or(0)
     }
 
     /// UNKNOWN effect keys currently outstanding (reserved, never
@@ -3349,6 +3430,97 @@ mod tests {
         // Recompute: same body -> same id.
         let again = r.compute_id();
         assert_eq!(again, r.id);
+    }
+
+    #[test]
+    fn emit_receipts_batch_differential_vs_individual_append() {
+        // Row 4: group commit through the host must be
+        // indistinguishable from per-receipt emission — same ids,
+        // same seq/prev chain, same head, byte-identical log file —
+        // differing only in sync count. Identical shells (fixed ts)
+        // into two fresh hosts with durable logs.
+        fn shell(i: usize) -> Receipt {
+            Receipt {
+                id: String::new(),
+                ts: "2026-01-01T00:00:00Z".to_string(),
+                seq: 0,
+                kind: ReceiptKind::Checkpoint,
+                codon: "te".to_string(),
+                op: format!("batch-{i}"),
+                manifest_version: "1.0.0".to_string(),
+                caller: "test".to_string(),
+                granted_capabilities: Vec::new(),
+                transport: None,
+                input_hash: "in".to_string(),
+                output_hash: "out".to_string(),
+                verdict: CallVerdict::Ok,
+                valence: Valence::Candidate,
+                typed_outcome: None,
+                prev: String::new(),
+                note: Some(format!("n{i}")),
+            }
+        }
+        fn host_with_log(tag: &str) -> (Arc<Host>, PathBuf) {
+            let dir =
+                std::env::temp_dir().join(format!("org-host-batch-{}-{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let host = Host::new();
+            host.set_write_roots(vec![dir.clone()]).unwrap();
+            let log = dir.join("receipts.log");
+            let outcome = host.enable_receipt_log(log.to_str().unwrap()).unwrap();
+            assert_eq!(outcome, RecoveryOutcome::Fresh);
+            (host, dir)
+        }
+        let shells: Vec<Receipt> = (0..16).map(shell).collect();
+
+        let (individual, dir_a) = host_with_log("individual");
+        // Empty batch is a denial, not a vacuous ack, and writes nothing.
+        assert!(individual.emit_receipts_batch(Vec::new()).is_err());
+        assert!(individual.receipts().is_empty());
+        let ids_a: Vec<String> = shells
+            .iter()
+            .cloned()
+            .map(|r| individual.emit_receipt(r))
+            .collect();
+
+        let (batch, dir_b) = host_with_log("batch");
+        let ids_b = batch.emit_receipts_batch(shells).unwrap();
+
+        assert_eq!(ids_a, ids_b, "batch ack ids == individual ids");
+        let chain = |h: &Host| {
+            h.receipts()
+                .iter()
+                .map(|r| (r.seq, r.prev.clone(), r.id.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(chain(&individual), chain(&batch));
+        assert_eq!(
+            individual.last_receipt().unwrap().id,
+            batch.last_receipt().unwrap().id,
+            "identical chain head"
+        );
+        assert_eq!(individual.verify_chain().unwrap(), 16);
+        assert_eq!(batch.verify_chain().unwrap(), 16);
+        assert_eq!(
+            std::fs::read(dir_a.join("receipts.log")).unwrap(),
+            std::fs::read(dir_b.join("receipts.log")).unwrap(),
+            "durable log bytes identical: batch framing == append framing"
+        );
+        // Both logs reload clean with the same head (acked = durable).
+        drop(individual);
+        drop(batch);
+        for dir in [&dir_a, &dir_b] {
+            let host = Host::new();
+            host.set_write_roots(vec![dir.clone()]).unwrap();
+            let outcome = host
+                .enable_receipt_log(dir.join("receipts.log").to_str().unwrap())
+                .unwrap();
+            assert_eq!(outcome, RecoveryOutcome::Loaded { count: 16 });
+            assert_eq!(host.last_receipt().unwrap().id, *ids_a.last().unwrap());
+        }
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
     }
 
     #[test]

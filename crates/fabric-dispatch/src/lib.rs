@@ -15,6 +15,7 @@ pub mod metrics;
 pub mod orphan;
 pub mod output;
 pub mod progress;
+pub mod receipt_store;
 pub mod retry;
 pub mod timeouts;
 

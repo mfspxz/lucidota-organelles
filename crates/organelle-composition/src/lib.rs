@@ -14,6 +14,12 @@
 //! - the durable receipt log is REQUIRED in production config and is
 //!   attached (under an approved write root) before any organelle is
 //!   registered, so registration receipts are durable too;
+//! - startup refuses over unreconciled recovery — UNKNOWN effects,
+//!   a torn receipt/effect tail repaired at attach, or a non-empty
+//!   quarantine sidecar — unless `allow_unreconciled_effects` is
+//!   explicitly set (row 227; the gate is durable, not one-shot:
+//!   repair truncates the tail but the quarantine evidence keeps
+//!   refusing until archived or explicitly allowed);
 //! - egress is deny-all unless the config names an allowlist;
 //! - `vc` (verified-context, row 30) registers via
 //!   `organelle_with_trust` only when host config enrolls a
@@ -28,7 +34,7 @@
 //!   `fixture-store` cargo feature ([`FixtureConfig`]), which
 //!   production surfaces must not enable.
 
-use organelle_host::{EgressPolicy, Host, HostRef};
+use organelle_host::{quarantine_path, EgressPolicy, Host, HostRef, RecoveryOutcome};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -136,10 +142,18 @@ pub struct ProductionConfig {
     /// under a write root. Required (F2): with a stable grant key,
     /// a spent single-use grant must stay spent across restarts.
     pub replay_log_path: PathBuf,
-    /// Serve even if the effect log recovers UNKNOWN (reserved,
-    /// never confirmed) effects from a previous process. Default
-    /// posture is refuse-to-start until reconciled; setting this is
-    /// an explicit operator decision, never a silent default.
+    /// Serve even if startup recovery is unreconciled: the effect
+    /// log recovers UNKNOWN (reserved, never confirmed) effects, a
+    /// torn receipt/effect tail was quarantined + truncated at
+    /// attach, or a non-empty quarantine sidecar from an earlier
+    /// repair is still present (row 227 — one explicit operator
+    /// decision covers all three crash-artifact classes; a separate
+    /// field would break every out-of-crate `ProductionConfig`
+    /// constructor for no semantic gain). Default posture is
+    /// refuse-to-start until reconciled (confirm/archive the
+    /// quarantine evidence); setting this is an explicit operator
+    /// decision, never a silent default, and serving under it logs
+    /// loudly what was overridden.
     pub allow_unreconciled_effects: bool,
     /// Explicit `pl` ledger path. Required iff `profile` is
     /// [`Profile::Full36`] (the only profile registering `pl`): the
@@ -328,24 +342,85 @@ fn build(params: BuildParams) -> Result<Arc<Host>, String> {
         ),
         (None, Profile::Mcp13) => None,
     };
+    // Row 227 startup gate: recovery outcomes are never discarded.
+    // A torn tail repaired at attach (quarantined + truncated) and a
+    // pre-existing non-empty quarantine sidecar are unreconciled
+    // crash artifacts exactly like UNKNOWN effects: refuse unless
+    // the operator explicitly allows, and log loudly when allowed.
+    // Checking the sidecar (not only this attach's outcome) makes
+    // the gate durable — the first refused start already truncated
+    // the tail, so an outcome-only gate would be one-shot and the
+    // second start would serve over unexamined evidence.
+    let gate = |problems: Vec<String>| -> Result<(), String> {
+        if problems.is_empty() {
+            return Ok(());
+        }
+        let detail = problems.join("; ");
+        if params.allow_unreconciled_effects {
+            eprintln!(
+                "composition: WARNING serving over unreconciled recovery                  (allow_unreconciled_effects explicitly set): {detail}"
+            );
+            Ok(())
+        } else {
+            Err(format!(
+                "unreconciled recovery ({detail}): refusing to serve until                  reconciled (archive the quarantine evidence / confirm the                  effects), or set allow_unreconciled_effects explicitly"
+            ))
+        }
+    };
+    let quarantine_problem = |log_path: Option<PathBuf>, kind: &str| -> Option<String> {
+        let qpath = quarantine_path(&log_path?);
+        match std::fs::metadata(&qpath) {
+            Ok(m) if m.len() > 0 => Some(format!(
+                "{kind} log quarantine sidecar {} present ({} bytes of                  torn-tail evidence)",
+                qpath.display(),
+                m.len()
+            )),
+            _ => None,
+        }
+    };
     if let Some(path) = &params.receipt_log_path {
         let path_str = path
             .to_str()
             .ok_or_else(|| format!("receipt log path is not UTF-8: {}", path.display()))?;
-        host.enable_receipt_log(path_str)?;
+        let outcome = host.enable_receipt_log(path_str)?;
+        let mut problems = Vec::new();
+        if let RecoveryOutcome::Repaired {
+            count,
+            dropped_tail_bytes,
+        } = outcome
+        {
+            problems.push(format!(
+                "receipt log recovered torn tail: {dropped_tail_bytes} byte(s)                  quarantined + truncated, {count} receipt(s) loaded"
+            ));
+        }
+        if let Some(p) = quarantine_problem(host.receipt_log_path(), "receipt") {
+            problems.push(p);
+        }
+        gate(problems)?;
     }
     if let Some(path) = &params.effect_log_path {
         let path_str = path
             .to_str()
             .ok_or_else(|| format!("effect log path is not UTF-8: {}", path.display()))?;
         let unknown = host.enable_effect_log(path_str)?;
-        if !unknown.is_empty() && !params.allow_unreconciled_effects {
-            return Err(format!(
-                "effect log recovered {} UNKNOWN effect(s) from a previous                  process ({}): refusing to serve until reconciled, or set                  allow_unreconciled_effects explicitly",
+        let mut problems = Vec::new();
+        if !unknown.is_empty() {
+            problems.push(format!(
+                "effect log recovered {} UNKNOWN effect(s) from a previous                  process ({})",
                 unknown.len(),
                 unknown.join(", ")
             ));
         }
+        let torn = host.effect_log_recovered_torn_bytes();
+        if torn > 0 {
+            problems.push(format!(
+                "effect log recovered torn tail: {torn} byte(s) quarantined + truncated"
+            ));
+        }
+        if let Some(p) = quarantine_problem(host.effect_log_path(), "effect") {
+            problems.push(p);
+        }
+        gate(problems)?;
     }
     if let Some(path) = &params.replay_log_path {
         let path_str = path
@@ -516,7 +591,8 @@ pub struct EnvConfig {
 /// historical behavior), `Some(Full36)` is the REST/unix canonical
 /// default (operator ruling 2026-12-24: Full36 canonical, Mcp13
 /// compatibility), reported via `profile_was_defaulted` for logging.
-/// Optional: `ORGANELLE_ALLOW_UNRECONCILED_EFFECTS=1`,
+/// Optional: `ORGANELLE_ALLOW_UNRECONCILED_EFFECTS=1` (serve over
+/// UNKNOWN effects / torn-tail quarantine evidence, row 227),
 /// `ORGANELLE_GRANT_KEY` (64 hex; absent = random + flag, malformed
 /// = fatal). `NOTIFY_OUTBOX`/`FILE_CAS_DIR` required (patch 0010:
 /// no silent temp-dir defaults in production).
@@ -787,11 +863,31 @@ pub fn verified_context_trust_from_file(
     #[cfg(unix)]
     let mut file = {
         use std::os::unix::fs::OpenOptionsExt;
-        // O_NOFOLLOW / O_NONBLOCK values: Linux vs macOS/BSD.
+        // O_NOFOLLOW | O_NONBLOCK per OS (wave7: never guess flags on
+        // an unlisted unix — a wrong bit silently drops the symlink
+        // fence; unknown unix fails closed below).
         #[cfg(target_os = "linux")]
         const FLAGS: i32 = 0o400000 | 0o4000;
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        ))]
         const FLAGS: i32 = 0x0100 | 0x0004;
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        )))]
+        compile_error!(
+            "vc trust file custody: O_NOFOLLOW value unknown for this unix; \
+             add the OS with its verified flag values instead of guessing"
+        );
         std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(FLAGS)
@@ -808,7 +904,18 @@ pub fn verified_context_trust_from_file(
             })?
     };
     #[cfg(not(unix))]
-    let mut file = std::fs::File::open(path).map_err(unreadable)?;
+    #[allow(unused_mut)]
+    let mut file = {
+        // Wave7: no silent downgrade. Without O_NOFOLLOW/owner/mode
+        // checks the file path cannot honour trust-root custody;
+        // enroll via ORGANELLE_VC_TRUST_JSON on non-unix instead.
+        let _ = path;
+        return Err(
+            "vc trust file custody requires unix (O_NOFOLLOW/owner/mode); \
+             use ORGANELLE_VC_TRUST_JSON on this platform"
+                .to_string(),
+        );
+    };
     let meta = file.metadata().map_err(unreadable)?;
     if !meta.is_file() {
         return Err(format!(
@@ -831,8 +938,7 @@ pub fn verified_context_trust_from_file(
                 path.display()
             ));
         }
-        let euid = effective_uid();
-        if let Some(euid) = euid {
+        if let Some(euid) = effective_uid() {
             if meta.uid() != 0 && meta.uid() != euid {
                 return Err(format!(
                     "vc trust file {} is owned by uid {}, not root or the effective uid {euid}; trust-root custody requires operator ownership",
@@ -880,17 +986,16 @@ pub fn verified_context_trust_from_file(
     verified_context_trust_from_json(&text)
 }
 
-/// Effective uid from /proc/self/status (Linux; the estate target).
-/// `None` where unavailable — owner checks are then skipped rather
-/// than guessed, and mode/O_NOFOLLOW/bounded-read still apply.
+/// Effective uid via geteuid(2) — every unix, no /proc dependency
+/// (wave7: the /proc read silently skipped owner checks on
+/// macOS/BSD). Direct extern, no libc crate edge for one call;
+/// geteuid cannot fail.
 #[cfg(unix)]
 fn effective_uid() -> Option<u32> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("Uid:") {
-            // Uid: real, effective, saved, fs.
-            return rest.split_whitespace().nth(1)?.parse().ok();
-        }
+    extern "C" {
+        fn geteuid() -> u32;
     }
-    None
+    // SAFETY: geteuid takes no arguments, touches no memory, and
+    // POSIX specifies it always succeeds.
+    Some(unsafe { geteuid() })
 }

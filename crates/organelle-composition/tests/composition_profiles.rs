@@ -158,6 +158,65 @@ fn startup_refuses_unreconciled_unknown_effects_unless_explicitly_allowed() {
 }
 
 #[test]
+fn startup_refuses_torn_receipt_tail_and_unknown_effect_unless_explicitly_allowed() {
+    // Row 227: enable_receipt_log's RecoveryOutcome was discarded, so
+    // a torn receipt tail was quarantined + truncated and the host
+    // served over the crash artifact silently. Now torn/quarantine
+    // recovery gates startup exactly like UNKNOWN effects (the
+    // unknown-only case is pinned by the test above; this seeds
+    // both and asserts the torn gate fires and is durable).
+    use std::io::Write;
+    let dir = tmpdir("torn-unknown");
+    // Clean first start: durable logs + registration receipts.
+    let host = build_production_host(config(&dir, Profile::Mcp13)).unwrap();
+    assert!(host.verify_chain().is_ok());
+    drop(host);
+    // Crash artifacts: torn receipt frame tail + reserved-never-
+    // confirmed effect from the "previous process".
+    let torn: &[u8] = b"ORL1\x40\x00\x00\x00\x00\x00\x00\x00partial-body-never-finished";
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(dir.join("receipts.log"))
+        .unwrap();
+    f.write_all(torn).unwrap();
+    f.sync_all().unwrap();
+    drop(f);
+    std::fs::write(
+        dir.join("effects.jsonl"),
+        "{\"op\":\"reserve\",\"key\":\"host:kv:put:torn:1\",\"reserved_ms\":1}\n",
+    )
+    .unwrap();
+
+    let err = build_production_host(config(&dir, Profile::Mcp13))
+        .err()
+        .expect("torn receipt tail must refuse startup");
+    assert!(err.contains("torn"), "error names torn tail: {err}");
+    assert!(err.contains("quarantine"), "error names quarantine: {err}");
+    assert!(
+        std::fs::metadata(dir.join("receipts.log.quarantine"))
+            .unwrap()
+            .len()
+            > 0,
+        "torn bytes preserved in quarantine sidecar"
+    );
+    // Durable, not one-shot: the refused start already truncated the
+    // tail, so a second start must still refuse on the quarantine
+    // evidence rather than serving over it.
+    let err = build_production_host(config(&dir, Profile::Mcp13))
+        .err()
+        .expect("quarantine evidence must keep refusing startup");
+    assert!(err.contains("quarantine"), "second refusal: {err}");
+
+    // Explicit allow serves, with both artifacts visible.
+    let mut cfg = config(&dir, Profile::Mcp13);
+    cfg.allow_unreconciled_effects = true;
+    let host = build_production_host(cfg).unwrap();
+    assert_eq!(host.unknown_effect_keys().len(), 1);
+    assert!(host.verify_chain().is_ok());
+    cleanup(&dir);
+}
+
+#[test]
 fn full36_refuses_missing_pl_ledger_and_mcp13_does_not_need_one() {
     // Patch 0011: pl registers only gated on an explicit ledger;
     // Full36 without one refuses, Mcp13 (no pl) composes without.
