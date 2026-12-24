@@ -197,7 +197,8 @@ fn full36_registers_pl_and_mcp13_does_not() {
     let full = build_production_host(config(&dir_full, Profile::Full36)).unwrap();
     let mcp = build_production_host(config(&dir_mcp, Profile::Mcp13)).unwrap();
     assert!(full.registered_codons().iter().any(|c| c == "pl"));
-    assert_eq!(full.registered_codons().len(), 38);
+    assert!(full.registered_codons().iter().any(|c| c == "pf"));
+    assert_eq!(full.registered_codons().len(), 39);
     assert!(!mcp.registered_codons().iter().any(|c| c == "pl"));
     assert_eq!(mcp.registered_codons().len(), 13);
     cleanup(&dir_full);
