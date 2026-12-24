@@ -502,12 +502,20 @@ impl Organelle for PublicationFence {
     fn handle(
         &self,
         _ctx: &CallContext,
-        _host: &dyn HostRef,
+        host: &dyn HostRef,
         op: &str,
         input: Value,
     ) -> Result<Value, OrganelleError> {
-        let sink = ReceiptSink::new(self.ledger_path.clone());
-        let index = FenceIndex::for_ledger(&self.ledger_path);
+        // The sidecar index is a write (ensure_fresh rebuilds it);
+        // approve the ledger under the caller's write roots before
+        // touching disk, and use only the canonical approved path.
+        let ledger = host.approve_write_path(
+            self.ledger_path
+                .to_str()
+                .ok_or_else(|| OrganelleError::failed("ledger path is not UTF-8"))?,
+        )?;
+        let sink = ReceiptSink::new(ledger.clone());
+        let index = FenceIndex::for_ledger(&ledger);
         let failed = |e: ReceiptError| OrganelleError::failed(format!("fence lookup: {e}"));
         match op {
             "seen" => {

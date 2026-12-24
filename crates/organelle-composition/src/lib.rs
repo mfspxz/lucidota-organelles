@@ -48,22 +48,23 @@ pub const MCP13_CODONS: [&str; 13] = [
 ];
 
 /// Codons registered by [`Profile::Full36`], in registration order.
-pub const FULL36_CODONS: [&str; 38] = [
+pub const FULL36_CODONS: [&str; 39] = [
     "kv", "hf", "tt", "jv", "hs", "to", "gp", "la", "nt", "se", "mc", "fc", // original 12
     "ks", "cb", "ml", "ev", "eg", "cv", // lane-9 credential + integrity-gate shells
     "bq", "cs", "cg", "dd", "ew", "es", "gs", "gd", "ht", "lq", "m0", "ot", "ps", "pg", "rr", "tj",
     "vc", // lane-6 remaining 17
     "cr", // claim-reconciler: membrane-bound (per-operator write roots)
     "pl", // pl: gated organelle_with_ledger only, never legacy env form
+    "pf", // publication fence (guardwire-graph), shared ledger path, per-call approval
     "oj",
 ];
 
 /// The declared profile delta: codons Full36 registers that Mcp13 does
 /// not. The codon-set equality test pins
 /// `registered(Full36) - registered(Mcp13) == FULL_ONLY_CODONS`.
-pub const FULL_ONLY_CODONS: [&str; 25] = [
+pub const FULL_ONLY_CODONS: [&str; 26] = [
     "ks", "cb", "ml", "ev", "eg", "cv", "bq", "cs", "cg", "dd", "ew", "es", "gs", "gd", "ht", "lq",
-    "m0", "ot", "ps", "pg", "rr", "tj", "vc", "cr", "pl",
+    "m0", "ot", "ps", "pg", "rr", "tj", "vc", "cr", "pl", "pf",
 ];
 
 /// The declared codon set for a profile, in registration order.
@@ -365,6 +366,14 @@ fn register_profile(
         reg!(
             "pl",
             pl::organelle::organelle_with_ledger(pl_ledger.to_path_buf())
+        );
+        // pf: publication fence on the same host-configured ledger.
+        // ReadOnly manifest, but handle approves the ledger path per
+        // call (sidecar index rebuild is a write) and uses only the
+        // canonical approved path.
+        reg!(
+            "pf",
+            guardwire_graph::fence::organelle(pl_ledger.to_path_buf())
         );
     }
     // Ontology judge last in both profiles. Production: empty or

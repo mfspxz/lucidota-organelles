@@ -92,6 +92,9 @@ fn fence_ops_project_through_generate_tools_and_agree_with_direct_calls() {
 
     // Ordinary registration on a host; the generator does the rest.
     let host = Host::new();
+    // Fence approves ledger path per call (0012); provision write root.
+    host.set_write_roots(vec![path.parent().unwrap().to_path_buf()])
+        .unwrap();
     host.register(fence::organelle(path.clone())).unwrap();
     let tools = surface_mcp::generate_tools(&host);
     let seen_tool = tools

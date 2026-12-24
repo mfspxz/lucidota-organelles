@@ -1664,6 +1664,7 @@ name = "organelle-composition"
 version = "1.0.0"
 dependencies = [
  "claim-reconciler",
+ "guardwire-graph",
  "hex",
  "organelle-host",
  "pl",
