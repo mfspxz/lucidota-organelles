@@ -1,7 +1,7 @@
 //! Reference organelle: ontology-judge (codon `oj`).
 //!
 //! The fixed ontology judge (pointer resolution + typed denominator
-//! + interval endorsement) as a host organelle, wired per the
+//!   + interval endorsement) as a host organelle, wired per the
 //!   ontology-wiring lane-C consumer plan.
 //!
 //! Two ops. `judge_v2` is the endorsable path: evidence-pointer

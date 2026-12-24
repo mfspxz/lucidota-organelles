@@ -221,7 +221,7 @@ impl IdempotencyLog {
     }
 
     /// Derive the canonical key for an effect: envelope digest + effect kind
-    /// + attempt. Deterministic across restarts by construction.
+    ///   + attempt. Deterministic across restarts by construction.
     ///
     /// Fails if the envelope digest contains characters outside the key
     /// charset — callers must pass the real envelope digest, not free text.
