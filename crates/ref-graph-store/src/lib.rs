@@ -125,9 +125,25 @@ pub const VERBS: &[&str] = &[
 /// without the preserve-order feature), hashed as UTF-8 bytes.
 /// Never a process-local hash: the same Thing has the same id
 /// in every run.
-pub fn thing_id(canonical_thing: &Value) -> String {
+pub fn thing_id(canonical_thing: &Value) -> Result<String, String> {
+    // Wave6: refuse out-of-domain numbers instead of hashing legacy
+    // float/u64 bytes (mirrors organelle_manifest::
+    // check_canonical_numbers; this crate's pure core cannot link
+    // the manifest crate without breaking its zero-host-dep shape).
+    fn check(v: &Value) -> Result<(), String> {
+        match v {
+            Value::Number(n) if n.is_f64() => Err("canonical: floats are not permitted".into()),
+            Value::Number(n) if n.as_i64().is_none() => {
+                Err("canonical: integer outside i64 interop range".into())
+            }
+            Value::Array(a) => a.iter().try_for_each(check),
+            Value::Object(m) => m.values().try_for_each(check),
+            _ => Ok(()),
+        }
+    }
+    check(canonical_thing)?;
     let bytes = serde_json::to_vec(canonical_thing).expect("a Value serializes");
-    hex::encode(Sha256::digest(&bytes))
+    Ok(hex::encode(Sha256::digest(&bytes)))
 }
 
 // ---------------------------------------------------------------------
@@ -276,7 +292,7 @@ impl Assertion {
             "valid_from_ms": self.valid_from_ms,
             "valid_to_ms": self.valid_to_ms,
         });
-        thing_id(&canonical)
+        thing_id(&canonical).expect("assertion content is canonical strings/i64")
     }
 
     /// Is this assertion valid at time `t` (epoch ms)?
@@ -1423,7 +1439,9 @@ mod tests {
         assert_eq!(a.id, b.id);
         assert_eq!(a.id.len(), 64);
         let thing = serde_json::json!({"id": "cute_city", "type": "Operator"});
-        assert_eq!(thing_id(&thing), thing_id(&thing.clone()));
+        assert_eq!(thing_id(&thing).unwrap(), thing_id(&thing.clone()).unwrap());
+        // Wave6 negative control: float thing refused, not hashed.
+        assert!(thing_id(&serde_json::json!({"x": 1.5})).is_err());
     }
 
     #[cfg(feature = "organelle")]

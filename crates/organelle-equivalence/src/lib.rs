@@ -1472,7 +1472,7 @@ pub fn build_scenarios(fixture_url: &str, ledger_path: &str, outbox_dir: &str) -
     let mut oj_no_denominator = oj_claim.clone();
     oj_no_denominator["denominator"] = Value::Null;
     let fc_id = organelle_manifest::sha256_hex(b"cas-content");
-    let hs_digest = organelle_manifest::hash_value(&serde_json::json!("abc"));
+    let hs_digest = organelle_manifest::hash_value_checked(&serde_json::json!("abc")).unwrap();
     let outbox_owned = outbox_dir.to_string();
 
     vec![
@@ -1763,9 +1763,9 @@ pub fn build_typed_scenarios() -> Vec<Scenario> {
     // idempotency is by the full (key, value, parent) triple, and a
     // bare re-commit would parent onto the moving head instead.
     // "A second pass costs nothing" stays literally true.
-    let tc_vh1 = ref_typed_commit::value_hash_for(&serde_json::json!("hello"));
+    let tc_vh1 = ref_typed_commit::value_hash_for(&serde_json::json!("hello")).unwrap();
     let tc_id1 = ref_typed_commit::commit_id_for("greeting", &tc_vh1, "");
-    let tc_vh2 = ref_typed_commit::value_hash_for(&serde_json::json!("goodbye"));
+    let tc_vh2 = ref_typed_commit::value_hash_for(&serde_json::json!("goodbye")).unwrap();
     let tc_id2 = ref_typed_commit::commit_id_for("farewell", &tc_vh2, &tc_id1);
     let tc_caps = caps(&["tc.commit"]);
     let tc_unknown = "00".repeat(32);

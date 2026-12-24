@@ -27,8 +27,8 @@ use organelle_host::{
     ReceiptKind,
 };
 use organelle_manifest::{
-    hash_value, Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport,
-    Valence, MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
+    hash_value_total, Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy,
+    Transport, Valence, MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
 };
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -183,7 +183,7 @@ fn concurrent_ok_calls_each_get_own_receipt() {
                     Expectation {
                         caller: caller.clone(),
                         op: "echo".to_string(),
-                        input_hash: hash_value(&input),
+                        input_hash: hash_value_total(&input),
                         verdict: CallVerdict::Ok,
                     },
                     ok.receipt_id,
@@ -226,7 +226,7 @@ fn concurrent_denied_calls_each_get_own_receipt() {
                     Expectation {
                         caller: caller.clone(),
                         op: "gated".to_string(),
-                        input_hash: hash_value(&input),
+                        input_hash: hash_value_total(&input),
                         verdict: CallVerdict::Denied,
                     },
                     e.receipt_id,
@@ -277,7 +277,7 @@ fn concurrent_mixed_verdicts_no_cross_wiring() {
                             Expectation {
                                 caller: caller.clone(),
                                 op: "echo".to_string(),
-                                input_hash: hash_value(&input),
+                                input_hash: hash_value_total(&input),
                                 verdict: CallVerdict::Ok,
                             },
                             ok.receipt_id,
@@ -298,7 +298,7 @@ fn concurrent_mixed_verdicts_no_cross_wiring() {
                             Expectation {
                                 caller: caller.clone(),
                                 op: "gated".to_string(),
-                                input_hash: hash_value(&input),
+                                input_hash: hash_value_total(&input),
                                 verdict: CallVerdict::Denied,
                             },
                             e.receipt_id,
@@ -321,7 +321,7 @@ fn concurrent_mixed_verdicts_no_cross_wiring() {
                             Expectation {
                                 caller: caller.clone(),
                                 op: "boom".to_string(),
-                                input_hash: hash_value(&input),
+                                input_hash: hash_value_total(&input),
                                 verdict: CallVerdict::Failed,
                             },
                             e.receipt_id,
@@ -342,7 +342,7 @@ fn concurrent_mixed_verdicts_no_cross_wiring() {
                             Expectation {
                                 caller: caller.clone(),
                                 op: "nope".to_string(),
-                                input_hash: hash_value(&input),
+                                input_hash: hash_value_total(&input),
                                 verdict: CallVerdict::Denied,
                             },
                             e.receipt_id,
@@ -399,7 +399,7 @@ fn concurrent_grant_denials_each_get_own_receipt() {
                     Expectation {
                         caller: caller.clone(),
                         op: "echo".to_string(),
-                        input_hash: hash_value(&input),
+                        input_hash: hash_value_total(&input),
                         verdict: CallVerdict::Denied,
                     },
                     e.receipt_id,
@@ -445,7 +445,7 @@ fn grant_ok_call_receipt_correlates() {
     assert_eq!(r.caller, "ext-caller");
     assert_eq!(r.codon, "co");
     assert_eq!(r.op, "echo");
-    assert_eq!(r.input_hash, hash_value(&input));
+    assert_eq!(r.input_hash, hash_value_total(&input));
     assert_eq!(r.transport, Some(Transport::Native));
     assert_eq!(r.manifest_version, "1.0.0");
     assert!(h.verify_chain().is_ok());

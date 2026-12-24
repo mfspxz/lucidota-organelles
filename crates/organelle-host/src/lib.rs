@@ -25,10 +25,10 @@
 
 use organelle_manifest::painprev;
 use organelle_manifest::{
-    canonical_json, hash_value, sha256_hex, utc_now_iso, validate_annotations,
-    validate_manifest_json, ContractAnnotations, ExecutionModel, ManifestAnnotations,
-    ManifestError, MutationClass, OrganelleManifest, ToolIdentity, ToolIdentityPin, Transport,
-    Valence,
+    canonical_json_checked, canonical_total_value, hash_value_checked, hash_value_total,
+    sha256_hex, utc_now_iso, validate_annotations, validate_manifest_json, ContractAnnotations,
+    ExecutionModel, ManifestAnnotations, ManifestError, MutationClass, OrganelleManifest,
+    ToolIdentity, ToolIdentityPin, Transport, Valence,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -402,7 +402,16 @@ impl Receipt {
     /// can check a durable ORL1 record without trusting the host
     /// process (spec F5/row 229). Golden-vector pinned downstream.
     pub fn compute_id(&self) -> String {
-        sha256_hex(canonical_json(&self.body_json()).as_bytes())
+        // Body fields are strings/ints by construction; the one
+        // arbitrary field (typed_outcome) is total-encoded at
+        // attach time (wave6), so new receipts are in-domain.
+        // Legacy receipts carrying a raw float typed_outcome still
+        // recompute here for old-chain verification only.
+        sha256_hex(
+            canonical_json_checked(&self.body_json())
+                .unwrap_or_else(|_| organelle_manifest::canonical_json(&self.body_json()))
+                .as_bytes(),
+        )
     }
 }
 
@@ -762,7 +771,7 @@ impl Host {
             caller: binding.caller.clone(),
             granted_capabilities: binding.granted_capabilities.clone(),
             transport: binding.transport,
-            input_hash: hash_value(input),
+            input_hash: hash_value_total(input),
             output_hash,
             verdict,
             valence,
@@ -972,7 +981,10 @@ impl Host {
     /// F6: register a host-owned path as protected from organelle
     /// writes (exact canonical path + `.quarantine` sidecar).
     fn protect_path(inner: &mut HostInner, path: &PathBuf) {
-        for cand in [path.clone(), PathBuf::from(format!("{}.quarantine", path.display()))] {
+        for cand in [
+            path.clone(),
+            PathBuf::from(format!("{}.quarantine", path.display())),
+        ] {
             if !inner.protected_paths.contains(&cand) {
                 inner.protected_paths.push(cand);
             }
@@ -1336,7 +1348,7 @@ impl Host {
             ReceiptKind::Registration,
             &binding,
             &manifest_value,
-            hash_value(&manifest_value),
+            hash_value_total(&manifest_value),
             CallVerdict::Ok,
             Valence::Proven,
             Some(format!("registered {name} {version}")),
@@ -1748,7 +1760,7 @@ impl Host {
             }
             Ok(Ok(output)) => (
                 CallVerdict::Ok,
-                hash_value(&output),
+                hash_value_total(&output),
                 rc.manifest.authority.declared_valence,
                 None,
                 Ok(output),
@@ -1855,7 +1867,10 @@ impl Host {
             note,
         );
         if verdict == CallVerdict::Ok {
-            receipt.typed_outcome = typed_outcome;
+            // Wave6: total-encode so the receipt-id preimage is
+            // always in the canonical number domain, even if a
+            // typed adapter recorded float provenance values.
+            receipt.typed_outcome = typed_outcome.map(|t| canonical_total_value(&t));
         }
         let receipt_id = if panic_payload.is_some() && effect_key.is_some() {
             // UNKNOWN marker carries the truth; a receipt here would
@@ -2584,7 +2599,8 @@ impl Host {
             ReceiptKind::ProfileActivate,
             &binding,
             &serde_json::json!({"profile": name, "codons": codons}),
-            hash_value(&serde_json::json!(codons)),
+            hash_value_checked(&serde_json::json!(codons))
+                .expect("codon names are canonical strings"),
             CallVerdict::Ok,
             Valence::Proven,
             Some(format!("activated profile \"{name}\" (was {prev:?})")),
@@ -2665,7 +2681,8 @@ impl Host {
             ReceiptKind::RouteChange,
             &binding,
             &serde_json::json!({"policy": format!("{policy:?}")}),
-            hash_value(&serde_json::json!(format!("{policy:?}"))),
+            hash_value_checked(&serde_json::json!(format!("{policy:?}")))
+                .expect("policy rendering is a canonical string"),
             CallVerdict::Ok,
             Valence::Proven,
             Some(format!("route for {codon}: {prev:?} -> {policy:?}")),
@@ -2760,7 +2777,13 @@ impl HostRef for Host {
         };
         let resolved = policy::resolve_write_path_scoped(&global, own.as_deref(), &foreign, raw)
             .map_err(OrganelleError::denied)?;
-        if self.inner.read().unwrap().protected_paths.contains(&resolved) {
+        if self
+            .inner
+            .read()
+            .unwrap()
+            .protected_paths
+            .contains(&resolved)
+        {
             return Err(OrganelleError::denied(format!(
                 "write denied: {} is a protected host audit path (F6)",
                 resolved.display()
@@ -3065,7 +3088,7 @@ mod tests {
         let r = rs.last().unwrap();
         assert_eq!(r.verdict, CallVerdict::Ok);
         assert_eq!(r.codon, "te");
-        assert_eq!(r.output_hash, hash_value(&out.output));
+        assert_eq!(r.output_hash, hash_value_total(&out.output));
         assert!(!r.id.is_empty());
         // P1: the result carries the EXACT receipt id of this invocation —
         // no global "latest receipt" read is needed or used.

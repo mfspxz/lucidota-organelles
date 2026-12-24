@@ -78,14 +78,16 @@ impl Organelle for HashSeal {
     ) -> Result<Value, OrganelleError> {
         match op {
             "seal" => {
-                let digest = organelle_manifest::hash_value(&input["data"]);
+                let digest = organelle_manifest::hash_value_checked(&input["data"])
+                    .map_err(|e| OrganelleError::failed(format!("seal refused: {e}")))?;
                 Ok(serde_json::json!({
                     "sha256": digest,
                     "sealed_at": organelle_manifest::utc_now_iso(),
                 }))
             }
             "verify" => {
-                let digest = organelle_manifest::hash_value(&input["data"]);
+                let digest = organelle_manifest::hash_value_checked(&input["data"])
+                    .map_err(|e| OrganelleError::failed(format!("verify refused: {e}")))?;
                 let claimed = input["sha256"].as_str().unwrap_or("");
                 Ok(serde_json::json!({
                     "match": digest == claimed,
@@ -154,6 +156,22 @@ mod tests {
             sealed["sha256"],
             serde_json::json!(organelle_manifest::sha256_hex(b"\"abc\""))
         );
+    }
+
+    #[test]
+    fn float_data_refused_not_hashed() {
+        // Wave6 negative control: legacy path hashed floats.
+        let (h, ctx) = h();
+        let e = h
+            .call(
+                &ctx,
+                "hs",
+                "seal",
+                serde_json::json!({"data": {"x": 1.5}}),
+            )
+            .unwrap_err();
+        assert!(e.reason.contains("floats"), "{}", e.reason);
+        assert!(!e.receipt_id.is_empty());
     }
 
     #[test]

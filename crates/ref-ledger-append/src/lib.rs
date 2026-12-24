@@ -102,9 +102,7 @@ fn append_and_sync<W: SyncWriter>(w: &mut W, line: &str) -> std::io::Result<()> 
 
 fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
     match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => {
-            std::fs::File::open(parent)?.sync_all()
-        }
+        Some(parent) if !parent.as_os_str().is_empty() => std::fs::File::open(parent)?.sync_all(),
         _ => Ok(()),
     }
 }
@@ -175,9 +173,7 @@ fn find_idempotent(path: &Path, key: &str) -> Result<Option<String>, OrganelleEr
         loop {
             let mut raw = Vec::new();
             let n = reader.read_until(b'\n', &mut raw).map_err(|e| {
-                OrganelleError::failed(format!(
-                    "idempotency check failed (refusing append): {e}"
-                ))
+                OrganelleError::failed(format!("idempotency check failed (refusing append): {e}"))
             })?;
             if n == 0 {
                 break;
@@ -202,9 +198,9 @@ fn find_idempotent(path: &Path, key: &str) -> Result<Option<String>, OrganelleEr
                 if let Some(k) = v["idempotency_key"].as_str().filter(|k| !k.is_empty()) {
                     // First claim wins; a later same-key line (only
                     // possible via out-of-band writes) never replaces it.
-                    idx.by_key.entry(k.to_string()).or_insert_with(|| {
-                        organelle_manifest::sha256_hex(&raw)
-                    });
+                    idx.by_key
+                        .entry(k.to_string())
+                        .or_insert_with(|| organelle_manifest::sha256_hex(&raw));
                 }
             }
             consumed += n as u64;
@@ -264,7 +260,9 @@ impl Organelle for LedgerAppend {
         // P1 lane 3: the host's approved write roots are the policy. The
         // returned canonical path is the one written — never re-derived.
         let approved = host.approve_write_path(path)?;
-        let line = organelle_manifest::canonical_json(&input["entry"]) + "\n";
+        let line = organelle_manifest::canonical_json_checked(&input["entry"])
+            .map_err(|e| OrganelleError::failed(format!("append refused: {e}")))?
+            + "\n";
         let entry_hash = organelle_manifest::sha256_hex(line.as_bytes());
         let idem_key = input["entry"]["idempotency_key"]
             .as_str()
@@ -309,7 +307,12 @@ impl Organelle for LedgerAppend {
             sync_parent_dir(&approved)
                 .map_err(|e| OrganelleError::failed(format!("append dir sync failed: {e}")))?;
         }
-        index_appended(&approved, idem_key.as_deref(), &entry_hash, line.len() as u64);
+        index_appended(
+            &approved,
+            idem_key.as_deref(),
+            &entry_hash,
+            line.len() as u64,
+        );
         Ok(serde_json::json!({
             "ok": true,
             "path": approved.to_string_lossy(),
@@ -518,7 +521,10 @@ mod tests {
         append_and_sync(&mut d, "{}\n").unwrap();
         assert_eq!(d.events, vec!["write", "sync"]);
         // Negative control: sync failure is an error, never Ok.
-        let mut d2 = Double { fail_sync: true, ..Default::default() };
+        let mut d2 = Double {
+            fail_sync: true,
+            ..Default::default()
+        };
         assert!(append_and_sync(&mut d2, "{}\n").is_err());
     }
 
@@ -530,9 +536,15 @@ mod tests {
         h.register(organelle()).unwrap();
         let ctx = CallContext::new("test", vec!["ledger.write".to_string()]);
         let call = |key: &str| {
-            h.call(&ctx, "la", "append", serde_json::json!({
-                "entry": {"v": 1, "idempotency_key": key}, "ledger_path": path}))
-                .unwrap().output
+            h.call(
+                &ctx,
+                "la",
+                "append",
+                serde_json::json!({
+                "entry": {"v": 1, "idempotency_key": key}, "ledger_path": path}),
+            )
+            .unwrap()
+            .output
         };
         let first = call("k-1");
         let retry = call("k-1");
@@ -558,13 +570,24 @@ mod tests {
             let path = path.clone();
             handles.push(std::thread::spawn(move || {
                 let ctx = CallContext::new("test", vec!["ledger.write".to_string()]);
-                h.call(&ctx, "la", "append", serde_json::json!({
-                    "entry": {"v": 1, "idempotency_key": "same"}, "ledger_path": path}))
-                    .unwrap().output
+                h.call(
+                    &ctx,
+                    "la",
+                    "append",
+                    serde_json::json!({
+                    "entry": {"v": 1, "idempotency_key": "same"}, "ledger_path": path}),
+                )
+                .unwrap()
+                .output
             }));
         }
         let outs: Vec<Value> = handles.into_iter().map(|t| t.join().unwrap()).collect();
-        assert_eq!(outs.iter().filter(|o| o["duplicate"] == serde_json::json!(false)).count(), 1);
+        assert_eq!(
+            outs.iter()
+                .filter(|o| o["duplicate"] == serde_json::json!(false))
+                .count(),
+            1
+        );
         let hash = outs[0]["entry_hash"].clone();
         assert!(outs.iter().all(|o| o["entry_hash"] == hash));
         assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 1);
@@ -578,8 +601,15 @@ mod tests {
         let h = rooted_host();
         h.register(organelle()).unwrap();
         let ctx = CallContext::new("test", vec!["ledger.write".to_string()]);
-        let call = |v: u64| h.call(&ctx, "la", "append", serde_json::json!({
-            "entry": {"v": v, "idempotency_key": "k"}, "ledger_path": path}));
+        let call = |v: u64| {
+            h.call(
+                &ctx,
+                "la",
+                "append",
+                serde_json::json!({
+            "entry": {"v": v, "idempotency_key": "k"}, "ledger_path": path}),
+            )
+        };
         call(1).unwrap();
         // Same key, different entry: conflict, not silent duplicate.
         let e = call(2).unwrap_err();
@@ -594,14 +624,23 @@ mod tests {
     #[test]
     fn wave44_corrupt_ledger_fails_closed() {
         // Unparseable existing line might carry the key: refuse, append nothing.
-        for (tag, seed) in [("garbage", "not json\n"), ("torn", "{\"idempotency_key\":\"k\"")] {
+        for (tag, seed) in [
+            ("garbage", "not json\n"),
+            ("torn", "{\"idempotency_key\":\"k\""),
+        ] {
             let path = tmp_path(tag);
             std::fs::write(&path, seed).unwrap();
             let h = rooted_host();
             h.register(organelle()).unwrap();
             let ctx = CallContext::new("test", vec!["ledger.write".to_string()]);
-            let e = h.call(&ctx, "la", "append", serde_json::json!({
-                "entry": {"v": 1, "idempotency_key": "k"}, "ledger_path": path}))
+            let e = h
+                .call(
+                    &ctx,
+                    "la",
+                    "append",
+                    serde_json::json!({
+                "entry": {"v": 1, "idempotency_key": "k"}, "ledger_path": path}),
+                )
                 .unwrap_err();
             assert!(e.reason.contains("refusing append"), "{tag}: {}", e.reason);
             assert_eq!(std::fs::read_to_string(&path).unwrap(), seed);
@@ -619,22 +658,46 @@ mod tests {
         h.register(organelle()).unwrap();
         let ctx = CallContext::new("test", vec!["ledger.write".to_string()]);
         for i in 0..50 {
-            let out = h.call(&ctx, "la", "append", serde_json::json!({
-                "entry": {"v": i, "idempotency_key": format!("k-{i}")}, "ledger_path": path}))
-                .unwrap().output;
+            let out = h
+                .call(
+                    &ctx,
+                    "la",
+                    "append",
+                    serde_json::json!({
+                "entry": {"v": i, "idempotency_key": format!("k-{i}")}, "ledger_path": path}),
+                )
+                .unwrap()
+                .output;
             assert_eq!(out["duplicate"], serde_json::json!(false));
         }
         // Retry of an early key: duplicate via index, no new line.
-        let dup = h.call(&ctx, "la", "append", serde_json::json!({
-            "entry": {"v": 3, "idempotency_key": "k-3"}, "ledger_path": path}))
-            .unwrap().output;
+        let dup = h
+            .call(
+                &ctx,
+                "la",
+                "append",
+                serde_json::json!({
+            "entry": {"v": 3, "idempotency_key": "k-3"}, "ledger_path": path}),
+            )
+            .unwrap()
+            .output;
         assert_eq!(dup["duplicate"], serde_json::json!(true));
         // Out-of-band append claims k-ext; tail-scan must see it.
         let ext_line = "{\"idempotency_key\":\"k-ext\",\"v\":9}\n";
-        std::fs::OpenOptions::new().append(true).open(&path).unwrap()
-            .write_all(ext_line.as_bytes()).unwrap();
-        let e = h.call(&ctx, "la", "append", serde_json::json!({
-            "entry": {"v": 10, "idempotency_key": "k-ext"}, "ledger_path": path}))
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(ext_line.as_bytes())
+            .unwrap();
+        let e = h
+            .call(
+                &ctx,
+                "la",
+                "append",
+                serde_json::json!({
+            "entry": {"v": 10, "idempotency_key": "k-ext"}, "ledger_path": path}),
+            )
             .unwrap_err();
         assert!(e.reason.contains("idempotency conflict"), "{}", e.reason);
         assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 51);

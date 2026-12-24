@@ -85,8 +85,8 @@ use organelle_host::{
     CallContext, CallError, Host, HostRef, Organelle, OrganelleError, RoutePolicy,
 };
 use organelle_manifest::{
-    hash_value, utc_now_iso, validate_input_against_schema, validate_manifest_json,
-    validate_schema_shape, ManifestError, OrganelleManifest, Transport,
+    hash_value_checked, hash_value_total, utc_now_iso, validate_input_against_schema,
+    validate_manifest_json, validate_schema_shape, ManifestError, OrganelleManifest, Transport,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -581,7 +581,7 @@ impl PayloadProvenance {
     pub fn computed_locally(input: &Value, produced_by: impl Into<String>) -> Self {
         PayloadProvenance {
             source: ProvenanceSource::ComputedLocally,
-            input_hash: hash_value(input),
+            input_hash: hash_value_total(input),
             produced_by: produced_by.into(),
             produced_at: utc_now_iso(),
         }
@@ -1697,10 +1697,11 @@ impl TypedDispatcher {
                 let reason = e.to_string();
                 let receipt_id = format!(
                     "denial-{}",
-                    &hash_value(&serde_json::json!({
+                    &hash_value_checked(&serde_json::json!({
                         "seq": seq, "caller": caller, "codon": codon,
                         "op": op, "reason": reason,
-                    }))[..32]
+                    }))
+                    .expect("denial fields are canonical")[..32]
                 );
                 denials.push(DenialReceipt {
                     receipt_id: receipt_id.clone(),
@@ -2285,7 +2286,10 @@ mod tests {
                 serde_json::json!({"text": "x"}),
             ))
             .unwrap_err();
-        assert!(matches!(&err, TypedDispatchError::Denied { source, .. } if matches!(&**source, TypedDispatchError::NotTyped(_))), "{err:?}");
+        assert!(
+            matches!(&err, TypedDispatchError::Denied { source, .. } if matches!(&**source, TypedDispatchError::NotTyped(_))),
+            "{err:?}"
+        );
     }
 
     #[test]
@@ -2567,9 +2571,14 @@ mod tests {
             "{err:?}"
         );
         assert_eq!(err.verdict(), "Denied");
-        assert!(!err.receipt_id().is_empty(), "pre-host denial carries denial receipt id");
+        assert!(
+            !err.receipt_id().is_empty(),
+            "pre-host denial carries denial receipt id"
+        );
         assert!(err.is_denial());
-        let denial = d.denial_receipt(&err.receipt_id()).expect("denial resolvable");
+        let denial = d
+            .denial_receipt(&err.receipt_id())
+            .expect("denial resolvable");
         assert_eq!(denial.verdict, "Denied");
         // The denied call emitted no receipt and reached no organelle.
         assert_eq!(d.host().receipts().len(), baseline + 1);
@@ -2601,9 +2610,14 @@ mod tests {
             "{err:?}"
         );
         assert_eq!(err.verdict(), "Denied");
-        assert!(!err.receipt_id().is_empty(), "pre-host denial carries denial receipt id");
+        assert!(
+            !err.receipt_id().is_empty(),
+            "pre-host denial carries denial receipt id"
+        );
         assert!(err.is_denial());
-        let denial = d.denial_receipt(&err.receipt_id()).expect("denial resolvable");
+        let denial = d
+            .denial_receipt(&err.receipt_id())
+            .expect("denial resolvable");
         assert_eq!(denial.verdict, "Denied");
         assert_eq!(d.host().receipts().len(), baseline);
     }
@@ -2760,7 +2774,9 @@ mod tests {
                 serde_json::json!({"text": "x"}),
             ))
             .unwrap_err();
-        assert!(matches!(&err, TypedDispatchError::Denied { source, .. } if matches!(&**source, TypedDispatchError::InvalidEnvelope(_))));
+        assert!(
+            matches!(&err, TypedDispatchError::Denied { source, .. } if matches!(&**source, TypedDispatchError::InvalidEnvelope(_)))
+        );
     }
 
     /// F6 (prove-sound): replacing the GO-50 lock under a registered
@@ -2780,7 +2796,9 @@ mod tests {
                 serde_json::json!({"text": "x"}),
             ))
             .unwrap_err();
-        assert!(matches!(&err, TypedDispatchError::Denied { source, .. } if matches!(&**source, TypedDispatchError::OntologyRefused(_))));
+        assert!(
+            matches!(&err, TypedDispatchError::Denied { source, .. } if matches!(&**source, TypedDispatchError::OntologyRefused(_)))
+        );
     }
 
     /// F6-H3: two V1 manifests for the same codon in one discovery
@@ -2999,7 +3017,11 @@ mod tests {
         assert_eq!(denial.codon, "zz");
         assert_eq!(denial.verdict, "Rejected");
         assert!(denial.reason.contains("zz"));
-        assert_eq!(d.host().receipts().len(), baseline, "no host receipt, no execution");
+        assert_eq!(
+            d.host().receipts().len(),
+            baseline,
+            "no host receipt, no execution"
+        );
         // Distinct denials get distinct ids.
         let err2 = d
             .dispatch(InvocationEnvelope::native(

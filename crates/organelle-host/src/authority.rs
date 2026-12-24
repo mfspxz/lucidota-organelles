@@ -27,7 +27,7 @@
 //!   randomness refuses to exist rather than minting forgeable grants.
 
 use hmac::{Hmac, Mac};
-use organelle_manifest::{canonical_json, unix_now};
+use organelle_manifest::{canonical_json_checked, unix_now};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::collections::HashMap;
@@ -324,7 +324,10 @@ impl GrantAuthority {
             aud: aud.map(|a| a.to_string()),
             epoch: self.epoch,
         };
-        let payload_hex = hex::encode(canonical_json(&serde_json::to_value(&payload).unwrap()));
+        let payload_hex = hex::encode(
+            canonical_json_checked(&serde_json::to_value(&payload).unwrap())
+                .expect("grant payload numbers are in canonical domain"),
+        );
         let tag = self.sign(&payload_hex);
         format!("{payload_hex}.{tag}")
     }
@@ -402,9 +405,7 @@ impl GrantAuthority {
         }
 
         // Epoch window: current and immediately previous only.
-        if payload.epoch != self.epoch
-            && !(self.epoch > 0 && payload.epoch == self.epoch - 1)
-        {
+        if payload.epoch != self.epoch && !(self.epoch > 0 && payload.epoch == self.epoch - 1) {
             return Err(GrantError {
                 kind: GrantErrorKind::WrongEpoch,
             });
@@ -474,7 +475,7 @@ mod tests {
         payload.caps = vec!["kv.write".to_string(), "admin.*".to_string()];
         let forged = format!(
             "{}.{}",
-            hex::encode(canonical_json(&serde_json::to_value(&payload).unwrap())),
+            hex::encode(canonical_json_checked(&serde_json::to_value(&payload).unwrap()).unwrap()),
             tag
         );
         let e = a.verify(&forged).unwrap_err();
@@ -534,7 +535,7 @@ mod tests {
         payload.aud = Some("kv".to_string());
         let forged = format!(
             "{}.{}",
-            hex::encode(canonical_json(&serde_json::to_value(&payload).unwrap())),
+            hex::encode(canonical_json_checked(&serde_json::to_value(&payload).unwrap()).unwrap()),
             tag
         );
         let e = a.verify(&forged).unwrap_err();
@@ -556,7 +557,7 @@ mod tests {
             "jti": hex::encode(random_bytes(16).unwrap()),
             "single_use": false,
         });
-        let payload_hex = hex::encode(canonical_json(&payload));
+        let payload_hex = hex::encode(canonical_json_checked(&payload).unwrap());
         let token = format!("{payload_hex}.{}", a.sign(&payload_hex));
         let mut a = a;
         let v = a.verify(&token).unwrap();
@@ -651,8 +652,7 @@ mod tests {
                 Err(std::io::Error::other("disk gone"))
             }
         }
-        let mut a =
-            GrantAuthority::with_key_and_replay_store([3u8; 32], Box::new(BrokenStore));
+        let mut a = GrantAuthority::with_key_and_replay_store([3u8; 32], Box::new(BrokenStore));
         let g = a.issue_single_use("alice", vec![], 300);
         assert_eq!(
             a.verify(&g).unwrap_err().kind,

@@ -12,14 +12,18 @@
 //!   payloads, ledger/claim lines, hash_value). pl/guards/device
 //!   bytes unchanged. All other S0 shared bytes unchanged.
 //! - D2 (number domain): pl refusal wins everywhere. Floats and
-//!   u64>i64, formerly accepted by guards/device canonicalizers
-//!   (and manifest legacy rendering), are now REFUSED by every
-//!   hashing/signing canonicalizer (guards canonical_json/hash,
-//!   snapshot_patch, records seal/verify, device advertisement
-//!   sign/verify, manifest checked, pl). Manifest infallible
-//!   `canonical_json` remains rendering/comparison-only for
-//!   already-validated values; its legacy float bytes are frozen
-//!   below as legacy-only, never a hash preimage.
+//!   u64>i64 are REFUSED by every hashing/signing canonicalizer
+//!   (guards, snapshot_patch, records seal/verify, device
+//!   advertisement sign/verify, manifest checked, pl, hash-seal,
+//!   ledger/claim/notify append, typed-commit/hash, graph
+//!   thing_id). Wave6 closed the legacy-preimage residue the
+//!   wave5 audit proved (host receipt input/output hashes,
+//!   manifest tool identity, typed provenance): arbitrary-JSON
+//!   commitments now use `hash_value_total` (tagged encoding,
+//!   in-domain digests unchanged), never legacy float bytes.
+//!   Manifest infallible `canonical_json`/`hash_value` remain
+//!   rendering/comparison + old-digest verification only; legacy
+//!   float bytes frozen below are never a new hash preimage.
 //!
 //! Also frozen: receipt-choke chain lines, ORL1 receipt id + frame
 //! bytes, GO-50 lock pin + term-set digest. No ontology label is
@@ -126,9 +130,9 @@ fn s0_shared_corpus_all_canonicalizers_byte_identical() {
             "{name} golden"
         );
         assert_eq!(
-            organelle_manifest::hash_value(&v),
+            organelle_manifest::hash_value_total(&v),
             *sha,
-            "{name} hash_value"
+            "{name} hash_value_total"
         );
         assert_eq!(
             organelle_manifest::hash_value_checked(&v).unwrap(),

@@ -345,3 +345,61 @@ fn vc_trust_supplied_for_mcp13_refuses() {
     assert!(err.contains("vc_trust"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn vc_trust_file_custody_oversize_fifo_and_writable_parent_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tmpdir("custody2");
+    let legit = fast_ks();
+    let b = binding();
+    let pkt = signed_packet(&legit, &b);
+    let pubkey = pkt["signed_verdict"]["signer_pubkey"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let good = trust_json(&pubkey, &b);
+
+    // Oversize: bounded read refuses even though JSON prefix is valid.
+    let big = dir.join("big.json");
+    std::fs::write(&big, format!("{good}{}", " ".repeat(70 * 1024))).unwrap();
+    let mut env = base_env(&dir);
+    env.insert(
+        "ORGANELLE_VC_TRUST_FILE".into(),
+        big.to_string_lossy().into_owned(),
+    );
+    assert!(parse(&env).is_err(), "oversize enrollment refused");
+
+    // FIFO: O_NONBLOCK open + fstat regular-file check refuses
+    // instead of blocking startup.
+    let fifo = dir.join("trust.fifo");
+    let st = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let mut env = base_env(&dir);
+    env.insert(
+        "ORGANELLE_VC_TRUST_FILE".into(),
+        fifo.to_string_lossy().into_owned(),
+    );
+    assert!(parse(&env).is_err(), "FIFO enrollment refused");
+
+    // Writable non-sticky parent: enrollment could be replaced.
+    let sub = dir.join("shared");
+    std::fs::create_dir_all(&sub).unwrap();
+    let real = sub.join("vc-trust.json");
+    std::fs::write(&real, &good).unwrap();
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let mut env = base_env(&dir);
+    env.insert(
+        "ORGANELLE_VC_TRUST_FILE".into(),
+        real.to_string_lossy().into_owned(),
+    );
+    assert!(parse(&env).is_err(), "writable parent refused");
+    std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Positive control: same file, private parent, parses.
+    assert!(parse(&env).is_ok(), "operator-owned parent accepted");
+    let _ = std::fs::remove_dir_all(&dir);
+}

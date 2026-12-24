@@ -119,7 +119,7 @@ fn escalate_caps(grant: &str) -> String {
     ]);
     format!(
         "{}.{}",
-        hex::encode(organelle_manifest::canonical_json(&payload)),
+        hex::encode(organelle_manifest::canonical_json_checked(&payload).unwrap()),
         tag
     )
 }

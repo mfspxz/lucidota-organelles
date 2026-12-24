@@ -474,7 +474,7 @@ impl OrganelleManifest {
     /// alongside the content it claims to pin.
     pub fn tool_identity(&self) -> ToolIdentity {
         let digest = match serde_json::to_value(self) {
-            Ok(v) => hash_value(&v),
+            Ok(v) => hash_value_total(&v),
             Err(_) => sha256_hex(b""),
         };
         ToolIdentity {
@@ -1236,8 +1236,64 @@ pub fn canonical_value(v: &Value) -> Value {
 pub use ontology_core::sha256_hex;
 
 /// SHA-256 hex of a value's canonical JSON.
+///
+/// LEGACY (wave6): infallible, so it hashes floats/u64>i64 that the
+/// canonical number domain refuses. Production hash/signing paths
+/// must use [`hash_value_checked`] (refuse) or [`hash_value_total`]
+/// (tagged total encoding). This form remains only for rendering/
+/// comparison oracles and verifying pre-wave6 stored digests.
 pub fn hash_value(v: &Value) -> String {
     sha256_hex(canonical_json(v).as_bytes())
+}
+
+/// Total canonical encoding of an arbitrary JSON value into the
+/// canonical number domain (wave6): values already in-domain encode
+/// as themselves (byte-identical digests); a float encodes as
+/// `{"$canon_f64_bits":"<16 hex>"}` (exact IEEE-754 bits, so -0.0
+/// differs from 0.0), a u64>i64 as `{"$canon_u64":"<decimal>"}`.
+/// An ordinary object carrying any `$canon_`-prefixed key is wrapped
+/// as `{"$canon_obj":[[key,value],...]}` so a caller-supplied tag
+/// object can never collide with an encoded number. Injective over
+/// JSON values; the result always passes
+/// [`check_canonical_numbers`].
+pub fn canonical_total_value(v: &Value) -> Value {
+    match v {
+        Value::Number(n) if n.is_f64() => {
+            let bits = n.as_f64().expect("is_f64").to_bits();
+            serde_json::json!({"$canon_f64_bits": format!("{bits:016x}")})
+        }
+        Value::Number(n) if n.as_i64().is_none() => {
+            serde_json::json!({"$canon_u64": n.to_string()})
+        }
+        Value::Array(a) => Value::Array(a.iter().map(canonical_total_value).collect()),
+        Value::Object(m) => {
+            if m.keys().any(|k| k.starts_with("$canon_")) {
+                let pairs: Vec<Value> = m
+                    .iter()
+                    .map(|(k, x)| serde_json::json!([k, canonical_total_value(x)]))
+                    .collect();
+                serde_json::json!({"$canon_obj": pairs})
+            } else {
+                Value::Object(
+                    m.iter()
+                        .map(|(k, x)| (k.clone(), canonical_total_value(x)))
+                        .collect(),
+                )
+            }
+        }
+        _ => v.clone(),
+    }
+}
+
+/// SHA-256 over the checked canonical JSON of
+/// [`canonical_total_value`]: a total hash for arbitrary JSON
+/// (receipt input/output commitments, provenance) that never
+/// hashes legacy float/u64 bytes. In-domain values digest exactly
+/// as [`hash_value_checked`]; out-of-domain values digest under
+/// their tagged encoding, distinct from every in-domain value.
+pub fn hash_value_total(v: &Value) -> String {
+    hash_value_checked(&canonical_total_value(v))
+        .expect("canonical_total_value is always in-domain")
 }
 
 fn is_leap(y: i64) -> bool {
@@ -1547,6 +1603,35 @@ mod tests {
             );
             assert_eq!(hash_value_checked(&good).unwrap(), hash_value(&good));
         }
+    }
+
+    #[test]
+    fn hash_value_total_tagged_encoding_injective() {
+        // In-domain: identical to checked.
+        let good = serde_json::json!({"a": [1, "x", true, null]});
+        assert_eq!(hash_value_total(&good), hash_value_checked(&good).unwrap());
+        // Out-of-domain values hash under tags, distinct from every
+        // in-domain lookalike and from caller-forged tag objects.
+        let f = serde_json::json!(1.0);
+        let forged_tag = serde_json::json!({"$canon_f64_bits": "3ff0000000000000"});
+        let u = serde_json::from_str::<Value>("18446744073709551615").unwrap();
+        let forged_u = serde_json::json!({"$canon_u64": "18446744073709551615"});
+        let hashes = [
+            hash_value_total(&f),
+            hash_value_total(&serde_json::json!(1)),
+            hash_value_total(&forged_tag),
+            hash_value_total(&u),
+            hash_value_total(&forged_u),
+            hash_value_total(&serde_json::json!(-0.0)),
+            hash_value_total(&serde_json::json!(0.0)),
+            hash_value_total(&serde_json::json!({"x": [1.5]})),
+            hash_value_total(&serde_json::json!({"x": [{"$canon_f64_bits": "3ff8000000000000"}]})),
+        ];
+        let uniq: std::collections::HashSet<_> = hashes.iter().collect();
+        assert_eq!(uniq.len(), hashes.len(), "total encoding must be injective");
+        // Encoded form is always in-domain.
+        assert!(check_canonical_numbers(&canonical_total_value(&f)).is_ok());
+        assert!(check_canonical_numbers(&canonical_total_value(&u)).is_ok());
     }
 
     #[test]

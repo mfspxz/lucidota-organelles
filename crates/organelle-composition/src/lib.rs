@@ -766,19 +766,50 @@ pub fn verified_context_trust_from_json(json: &str) -> Result<VerifiedContextTru
 
 /// Load a row-30 trust enrollment from a host config file.
 /// Integrity custody (the pin is public, but whoever can write this
-/// file chooses the trust root): symlinks refused, regular file
-/// only, size-capped, group/world-writable refused on Unix.
+/// file chooses the trust root), wave6 hardened against the
+/// check-then-open TOCTOU the wave5 audit proved: the file is
+/// opened ONCE with O_NOFOLLOW|O_NONBLOCK (symlink/FIFO cannot
+/// redirect or block), every check runs on the opened fd's fstat
+/// (regular file, size cap, group/world-writable refused, owner
+/// must be root or the effective uid), the parent directory must
+/// be root/euid-owned and not world-writable unless sticky
+/// (rename protection, e.g. /tmp; group-writable operator dirs
+/// remain a documented residual — private-group custody is the
+/// operator's call), and the read itself is bounded
+/// to the cap from that same fd. The object checked is the object
+/// read.
 pub fn verified_context_trust_from_file(
     path: &std::path::Path,
 ) -> Result<VerifiedContextTrust, String> {
-    let meta = std::fs::symlink_metadata(path)
-        .map_err(|e| format!("vc trust file {} unreadable: {e}", path.display()))?;
-    if meta.file_type().is_symlink() {
-        return Err(format!(
-            "vc trust file {} is a symlink; enrollment must be a regular file under operator custody",
-            path.display()
-        ));
-    }
+    use std::io::Read;
+    let unreadable =
+        |e: std::io::Error| format!("vc trust file {} unreadable: {e}", path.display());
+    #[cfg(unix)]
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NOFOLLOW / O_NONBLOCK values: Linux vs macOS/BSD.
+        #[cfg(target_os = "linux")]
+        const FLAGS: i32 = 0o400000 | 0o4000;
+        #[cfg(not(target_os = "linux"))]
+        const FLAGS: i32 = 0x0100 | 0x0004;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FLAGS)
+            .open(path)
+            .map_err(|e| {
+                if e.raw_os_error() == Some(40) || e.raw_os_error() == Some(62) {
+                    format!(
+                        "vc trust file {} is a symlink; enrollment must be a regular file under operator custody",
+                        path.display()
+                    )
+                } else {
+                    unreadable(e)
+                }
+            })?
+    };
+    #[cfg(not(unix))]
+    let mut file = std::fs::File::open(path).map_err(unreadable)?;
+    let meta = file.metadata().map_err(unreadable)?;
     if !meta.is_file() {
         return Err(format!(
             "vc trust file {} is not a regular file",
@@ -793,15 +824,73 @@ pub fn verified_context_trust_from_file(
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         if meta.permissions().mode() & 0o022 != 0 {
             return Err(format!(
                 "vc trust file {} is group/world-writable; trust-root custody requires owner-only write",
                 path.display()
             ));
         }
+        let euid = effective_uid();
+        if let Some(euid) = euid {
+            if meta.uid() != 0 && meta.uid() != euid {
+                return Err(format!(
+                    "vc trust file {} is owned by uid {}, not root or the effective uid {euid}; trust-root custody requires operator ownership",
+                    path.display(),
+                    meta.uid()
+                ));
+            }
+            // Parent directory: its owner can rename/replace the
+            // enrollment regardless of file mode, and a writable
+            // non-sticky parent lets anyone do so.
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(std::path::Path::new("."));
+            let pmeta = std::fs::metadata(parent).map_err(unreadable)?;
+            let pmode = pmeta.permissions().mode();
+            if pmeta.uid() != 0 && pmeta.uid() != euid {
+                return Err(format!(
+                    "vc trust file {} parent directory is owned by uid {}, not root or the effective uid {euid}",
+                    path.display(),
+                    pmeta.uid()
+                ));
+            }
+            if pmode & 0o002 != 0 && pmode & 0o1000 == 0 {
+                return Err(format!(
+                    "vc trust file {} parent directory is world-writable without the sticky bit; enrollment could be replaced",
+                    path.display()
+                ));
+            }
+        }
     }
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("vc trust file {} unreadable: {e}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take(VC_TRUST_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(unreadable)?;
+    if bytes.len() as u64 > VC_TRUST_MAX_BYTES {
+        return Err(format!(
+            "vc trust file {} exceeds {VC_TRUST_MAX_BYTES} bytes",
+            path.display()
+        ));
+    }
+    let text = String::from_utf8(bytes)
+        .map_err(|_| format!("vc trust file {} is not UTF-8", path.display()))?;
     verified_context_trust_from_json(&text)
+}
+
+/// Effective uid from /proc/self/status (Linux; the estate target).
+/// `None` where unavailable — owner checks are then skipped rather
+/// than guessed, and mode/O_NOFOLLOW/bounded-read still apply.
+#[cfg(unix)]
+fn effective_uid() -> Option<u32> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            // Uid: real, effective, saved, fs.
+            return rest.split_whitespace().nth(1)?.parse().ok();
+        }
+    }
+    None
 }

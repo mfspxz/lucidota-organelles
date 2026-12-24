@@ -64,8 +64,9 @@
 
 use organelle_host::HostRef;
 use organelle_manifest::{
-    hash_value, utc_now_iso, Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy,
-    Transport, Valence, MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
+    hash_value_checked, hash_value_total, utc_now_iso, Authority, Contract, MutationClass,
+    OrganelleManifest, ReceiptPolicy, Transport, Valence, MANIFEST_SCHEMA_VERSION,
+    RECEIPT_ALGORITHM,
 };
 use organelle_typed::{
     ClaimTruth, EnvironmentCapsule, OntologyDeclarations, OrganelleManifestV1, PayloadProvenance,
@@ -81,8 +82,8 @@ pub const VERSION: &str = "1.0.0";
 pub const COMMIT_CAPABILITY: &str = "tc.commit";
 
 /// SHA-256 of the canonical JSON of a committed value.
-pub fn value_hash_for(value: &Value) -> String {
-    hash_value(value)
+pub fn value_hash_for(value: &Value) -> Result<String, String> {
+    hash_value_checked(value)
 }
 
 /// The commit id for a record: SHA-256 of the canonical JSON of
@@ -90,11 +91,12 @@ pub fn value_hash_for(value: &Value) -> String {
 /// harness uses it as the test oracle for `Exact` commit scenarios.
 /// `seq` is deliberately excluded (see the module docs).
 pub fn commit_id_for(key: &str, value_hash: &str, parent: &str) -> String {
-    hash_value(&serde_json::json!({
+    hash_value_checked(&serde_json::json!({
         "key": key,
         "parent": parent,
         "value_hash": value_hash,
     }))
+    .expect("commit id fields are canonical strings")
 }
 
 /// Typed input. One input type per organelle (trait shape): per-op
@@ -352,7 +354,7 @@ impl TypedOrganelle for TypedCommit {
             PayloadProvenance::computed_locally(&input_json, format!("{CODON}@{VERSION}"));
         let provenance_retrieved = PayloadProvenance {
             source: ProvenanceSource::Retrieved,
-            input_hash: hash_value(&input_json),
+            input_hash: hash_value_total(&input_json),
             produced_by: format!("{CODON}@{VERSION}"),
             produced_at: utc_now_iso(),
         };
@@ -364,7 +366,8 @@ impl TypedOrganelle for TypedCommit {
                 let value = input
                     .value
                     .ok_or_else(|| TypedError::validation("commit requires value"))?;
-                let value_hash = value_hash_for(&value);
+                let value_hash = value_hash_for(&value)
+                    .map_err(|e| TypedError::validation(format!("commit refused: {e}")))?;
                 let mut store = self.store.lock().unwrap();
                 let parent = match input.parent {
                     Some(p) => {
@@ -562,10 +565,8 @@ mod tests {
             .expect("commit dispatch must succeed");
         // Independently constructed record: the id must be the hash of
         // {key, value_hash, parent} with value_hash the hash of "hello".
-        let value_hash = hash_value(&serde_json::json!("hello"));
-        let want_id = hash_value(&serde_json::json!({
-            "key": "greeting", "parent": "", "value_hash": value_hash,
-        }));
+        let value_hash = value_hash_for(&serde_json::json!("hello")).unwrap();
+        let want_id = commit_id_for("greeting", &value_hash, "");
         assert_eq!(ok.output["commit_id"], serde_json::json!(want_id));
         assert_eq!(ok.output["key"], serde_json::json!("greeting"));
         assert_eq!(ok.output["value_hash"], serde_json::json!(value_hash));
@@ -712,7 +713,7 @@ mod tests {
         // The denial left nothing in the store: a get for the would-be
         // commit id finds nothing (proves the denial happened before
         // any mutation).
-        let value_hash = value_hash_for(&serde_json::json!(1));
+        let value_hash = value_hash_for(&serde_json::json!(1)).unwrap();
         let would_be = commit_id_for("a", &value_hash, "");
         let got = d
             .dispatch(InvocationEnvelope::native(
@@ -805,10 +806,8 @@ mod tests {
     #[test]
     fn f6_commit_cannot_parent_itself() {
         let d = dispatcher();
-        let value_hash = hash_value(&serde_json::json!("hello"));
-        let genesis_id = hash_value(&serde_json::json!({
-            "key": "self", "parent": "", "value_hash": value_hash,
-        }));
+        let value_hash = value_hash_for(&serde_json::json!("hello")).unwrap();
+        let genesis_id = commit_id_for("self", &value_hash, "");
         let mut env = commit_envelope("self", serde_json::json!("hello"));
         env.input["parent"] = serde_json::json!(genesis_id);
         let err = d.dispatch(env).unwrap_err();

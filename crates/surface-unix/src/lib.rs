@@ -547,7 +547,7 @@ mod tests {
             assert_eq!(r.op, "transform", "receipt {rid} op");
             assert_eq!(
                 r.input_hash,
-                organelle_manifest::hash_value(input),
+                organelle_manifest::hash_value_total(input),
                 "receipt {rid} input_hash"
             );
         }

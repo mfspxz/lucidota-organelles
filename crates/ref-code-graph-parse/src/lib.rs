@@ -174,6 +174,7 @@ fn node_id(kind: &str, crate_name: &str, module_path: &str, name: &str) -> Strin
         "module_path": module_path,
         "name": name,
     }))
+    .expect("node id fields are canonical strings")
 }
 
 fn type_text(ty: &syn::Type) -> String {

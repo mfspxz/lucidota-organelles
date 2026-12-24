@@ -71,9 +71,12 @@ Schema (version 1, unknown fields denied):
    secret field; smuggling one in is an unknown field and refuses
    startup.
 2. **Integrity is the custody property.** Whoever can write the
-   enrollment chooses the trust root. File form therefore requires
-   a regular file (symlinks refused), ≤ 64 KiB, and not
-   group/world-writable on Unix. Keep it owner-writable only
+   enrollment chooses the trust root. File form therefore opens
+   once with O_NOFOLLOW|O_NONBLOCK and checks the opened fd
+   (wave6, closing the check-then-open TOCTOU): regular file,
+   ≤ 64 KiB bounded read, not group/world-writable, owned by root
+   or the effective uid, parent directory root/euid-owned and
+   not world-writable unless sticky (group-writable operator dirs are a documented residual). Keep it owner-writable only
    (e.g. `0600`/`0644` under an operator-owned directory); prefer
    the file form over inline env, since env is visible to child
    processes and process listings on some systems — inline exists
