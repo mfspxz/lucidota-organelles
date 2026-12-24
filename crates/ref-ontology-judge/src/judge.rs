@@ -546,7 +546,8 @@ impl DerivedVerdict {
 }
 
 /// Derived e: ceil(1000 * unknown / total), unknown = excluded strata
-/// + leavers. Ceil so the bound is never understated by rounding.
+///   + leavers. Ceil so the bound is never understated by rounding.
+///
 /// Returns (e_permille, unknown, total).
 pub fn derive_e(d: &DenominatorV2) -> Result<(u32, u64, u64), &'static str> {
     let mut unknown: u64 = d.leavers;
