@@ -9,6 +9,10 @@ repository.workspace = true
 [dependencies]
 organelle-manifest = { workspace = true }
 organelle-host = { workspace = true }
+# Harness composition goes through the shared constructor; the
+# fixture-store feature is harness-only and must never be enabled
+# by a production surface.
+organelle-composition = { path = "../organelle-composition", features = ["fixture-store"] }
 organelle-typed = { workspace = true }
 ref-typed-hash = { path = "../ref-typed-hash" }
 ref-typed-commit = { path = "../ref-typed-commit" }

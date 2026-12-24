@@ -44,7 +44,7 @@ pub use authority::{GrantAuthority, GrantError, GrantErrorKind, VerifiedGrant};
 mod policy;
 pub use policy::{EgressPolicy, HostPattern};
 mod receipt_log;
-pub use receipt_log::{ReceiptAnchor, RecoveryOutcome};
+pub use receipt_log::{EffectStateLog, HostEffectState, ReceiptAnchor, RecoveryOutcome};
 
 // ---------------------------------------------------------------------------
 // Organelle trait (the protein side of the membrane)
@@ -518,6 +518,16 @@ struct HostInner {
     /// is returned, so a returned id is always durable against process
     /// crash (machine-crash safety is modulo the OS honoring fsync).
     receipt_log: Option<receipt_log::ReceiptLog>,
+    /// Durable effect-state log (M40-E2). `None` = reserve/confirm not
+    /// enabled: receipts remain post-effect only and a crash inside
+    /// `handle()` leaves no UNKNOWN marker. When `Some`, every
+    /// authorized invocation reserves intent (fsync'd) BEFORE the
+    /// handler runs and confirms against its receipt id after.
+    effect_log: Option<receipt_log::EffectStateLog>,
+    /// Monotonic per-process invocation counter for effect keys;
+    /// combined with codon/op/trace it makes each reservation unique
+    /// even when trace ids are reused.
+    effect_seq: u64,
     /// Sole issuer/verifier of capability grants (P0: unforgeable authority).
     authority: authority::GrantAuthority,
     /// Approved filesystem write roots, canonicalized at set time.
@@ -619,6 +629,8 @@ impl Host {
                 boundary_denials: Vec::new(),
                 receipt_seq: 0,
                 receipt_log: None,
+                effect_log: None,
+                effect_seq: 0,
                 authority,
                 write_roots: Vec::new(),
                 caller_write_roots: HashMap::new(),
@@ -714,6 +726,17 @@ impl Host {
     /// All receipts, oldest first.
     pub fn receipts(&self) -> Vec<Receipt> {
         self.inner.read().unwrap().receipts.clone()
+    }
+
+    /// Codons with at least one registered version, sorted. The
+    /// composition layer's codon-set equality test compares this
+    /// against the declared profile set so registration drift between
+    /// surfaces is a test failure, not a deployment surprise.
+    pub fn registered_codons(&self) -> Vec<String> {
+        let inner = self.inner.read().unwrap();
+        let mut codons: Vec<String> = inner.organelles.keys().cloned().collect();
+        codons.sort();
+        codons
     }
 
     /// Read only the latest receipt without cloning the entire history.
@@ -848,6 +871,122 @@ impl Host {
             .receipt_log
             .as_ref()
             .map(|l| l.path.clone())
+    }
+
+    /// Attach the durable effect-state log at `raw` (M40-E2), under an
+    /// approved write root — same P1 policy as the receipt log, so it
+    /// fails closed with no roots configured. Call BEFORE registering
+    /// organelles / serving: from then on every authorized invocation
+    /// reserves intent durably before `handle()` runs.
+    ///
+    /// Returns the UNKNOWN keys recovered from the log: effects that
+    /// were reserved by a previous process and never confirmed (crash
+    /// in handle, or confirm failure). They are the reconciliation
+    /// queue; the caller decides whether serving may start with them
+    /// outstanding. This method does not reconcile or re-execute them.
+    pub fn enable_effect_log(&self, raw: &str) -> Result<Vec<String>, String> {
+        let path = {
+            let inner = self.inner.read().unwrap();
+            policy::resolve_write_path(&inner.write_roots, raw)?
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("effect log: cannot create parent dir: {e}"))?;
+        }
+        let log = receipt_log::EffectStateLog::open(&path)?;
+        let unknown = log.unknown_keys();
+        let mut inner = self.inner.write().unwrap();
+        if inner.effect_log.is_some() {
+            return Err("effect log already enabled".to_string());
+        }
+        inner.effect_log = Some(log);
+        Ok(unknown)
+    }
+
+    /// Canonical path of the attached effect-state log, if enabled.
+    pub fn effect_log_path(&self) -> Option<PathBuf> {
+        self.inner
+            .read()
+            .unwrap()
+            .effect_log
+            .as_ref()
+            .map(|l| l.path.clone())
+    }
+
+    /// UNKNOWN effect keys currently outstanding (reserved, never
+    /// confirmed). Empty when the effect log is not enabled — which is
+    /// itself visible via [`Host::effect_log_path`].
+    pub fn unknown_effect_keys(&self) -> Vec<String> {
+        self.inner
+            .read()
+            .unwrap()
+            .effect_log
+            .as_ref()
+            .map(|l| l.unknown_keys())
+            .unwrap_or_default()
+    }
+
+    /// Test hook: break the attached effect log so the next reserve
+    /// append fails. The invocation must then be refused BEFORE the
+    /// handler runs (fail-closed), never executed unreserved.
+    #[doc(hidden)]
+    pub fn __test_break_effect_log(&self) {
+        if let Some(log) = self.inner.write().unwrap().effect_log.as_mut() {
+            log.__test_break();
+        }
+    }
+
+    /// Reserve effect intent for an authorized invocation, before
+    /// `handle()` runs. `Ok(None)` = effect log not enabled (legacy
+    /// post-effect-only receipts). `Ok(Some(key))` = durable UNKNOWN
+    /// marker fsync'd; the handler may run. `Err` = reservation could
+    /// not be made durable (or the key is already PROVEN): the caller
+    /// must NOT run the handler.
+    ///
+    /// The fsync happens under the write lock, briefly blocking other
+    /// host operations — the same trade `emit_receipt` already makes.
+    /// The lock is never held across `handle()`.
+    fn reserve_effect(
+        &self,
+        binding: &InvocationBinding,
+        ctx: &CallContext,
+    ) -> Result<Option<String>, String> {
+        let mut inner = self.inner.write().unwrap();
+        if inner.effect_log.is_none() {
+            return Ok(None);
+        }
+        inner.effect_seq += 1;
+        let key = format!(
+            "host:{}:{}:{}:{}",
+            binding.codon, binding.op, ctx.trace_id, inner.effect_seq
+        );
+        let reserved_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        match inner
+            .effect_log
+            .as_mut()
+            .unwrap()
+            .reserve(&key, reserved_ms)?
+        {
+            receipt_log::HostEffectState::Unknown { .. } => Ok(Some(key)),
+            receipt_log::HostEffectState::Proven { .. } => Err(format!(
+                "effect {key} already PROVEN: refusing to re-execute"
+            )),
+        }
+    }
+
+    /// Confirm a reserved effect against its durable receipt id.
+    fn confirm_effect(&self, key: &str, receipt_id: &str) -> Result<(), String> {
+        let mut inner = self.inner.write().unwrap();
+        match inner.effect_log.as_mut() {
+            None => Ok(()),
+            Some(log) => {
+                log.confirm(key, receipt_id, None)?;
+                Ok(())
+            }
+        }
     }
 
     // -- external checkpoints / anchors (P2) -------------------------------
@@ -1453,6 +1592,32 @@ impl Host {
             host: self,
             trace_id: ctx.trace_id.clone(),
         };
+        // M40-E2 reserve-before-handle: durable UNKNOWN intent marker
+        // BEFORE any effect can happen. A crash/panic inside handle()
+        // now leaves a reconcilable UNKNOWN record instead of an
+        // invisible effect. If the reservation cannot be made durable
+        // the handler does NOT run — executing unreserved is exactly
+        // the gap this closes. Denied/rejected calls never reach here
+        // and reserve nothing (no effect attempted).
+        let effect_key = match self.reserve_effect(&binding, ctx) {
+            Ok(key) => key,
+            Err(reason) => {
+                let receipt_id = self.emit_receipt(Self::receipt_shell(
+                    ReceiptKind::Invocation,
+                    &binding,
+                    &input,
+                    format!("failed:{reason}"),
+                    CallVerdict::Failed,
+                    Valence::Disproven,
+                    Some(reason.clone()),
+                ));
+                return Err(CallError {
+                    verdict: CallVerdict::Failed,
+                    reason,
+                    receipt_id,
+                });
+            }
+        };
         let (mut verdict, mut output_hash, mut valence, mut note, mut result): (
             CallVerdict,
             String,
@@ -1572,6 +1737,23 @@ impl Host {
             receipt.typed_outcome = typed_outcome;
         }
         let receipt_id = self.emit_receipt(receipt);
+        // M40-E2 confirm-after-receipt: bind the effect state to the
+        // durable receipt id. If confirm cannot be made durable, the
+        // UNKNOWN marker remains (the honest state) and a successful
+        // output is withheld rather than released unconfirmed.
+        if let Some(key) = &effect_key {
+            if let Err(e) = self.confirm_effect(key, &receipt_id) {
+                if result.is_ok() {
+                    return Err(CallError {
+                        verdict: CallVerdict::Failed,
+                        reason: format!(
+                            "effect confirm failed ({e}): output withheld,                              UNKNOWN marker {key} remains for reconciliation"
+                        ),
+                        receipt_id,
+                    });
+                }
+            }
+        }
         match result {
             Ok(output) => Ok(CallOk { output, receipt_id }),
             Err(mut e) => {

@@ -3,10 +3,19 @@
 //! P0: the child authenticates callers with capability grants. The test
 //! seeds the child's grant key via ORGANELLE_GRANT_KEY and mints grants
 //! in-process with the same key (the operator's out-of-band issuance path).
+//!
+//! The bin composes through `build_production_host` and refuses bare
+//! launches (M40-E2 patch 0003): every ORGANELLE_* config variable is
+//! required, no silent defaults. The harness therefore provisions a
+//! per-child temp write root with receipt/effect logs under it and
+//! passes the full explicit env (profile mcp13 — the 20-tool surface
+//! these tests assert — egress deny-all). Child stderr is captured and
+//! surfaced on any request failure instead of an opaque EOF.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Test-only grant key (NOT a secret — 32 zero bytes, hex).
 const TEST_GRANT_KEY_HEX: &str = "0000000000000000000000000000000000000000000000000000000000000000";
@@ -25,6 +34,11 @@ struct Mcp {
     stdin: std::process::ChildStdin,
     reader: BufReader<std::process::ChildStdout>,
     next_id: u64,
+    /// Per-child temp dir (write root + logs); removed on drop.
+    root: std::path::PathBuf,
+    /// Child stderr, drained by a side thread so a full pipe can never
+    /// block the child; read back when a request fails.
+    stderr: Arc<Mutex<String>>,
 }
 
 impl Mcp {
@@ -47,21 +61,89 @@ impl Mcp {
             "mcp stdio binary missing at {}",
             bin.display()
         );
+        // Unique temp root per child: tests run in parallel threads of
+        // one process, and receipt/effect logs must never be shared
+        // (a shared effect log would also trip the unreconciled-UNKNOWN
+        // startup refusal across children).
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "mcp-stdio-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create temp write root");
+        let receipt_log = root.join("receipts.log");
+        let effect_log = root.join("effects.log");
+        let outbox = root.join("outbox");
+        let cas = root.join("cas");
+
+        // env_clear: inherited ORGANELLE_* from the test runner's
+        // environment must not leak into the child (e.g. an operator's
+        // ORGANELLE_ALLOW_UNRECONCILED_EFFECTS=1 would silently change
+        // what these tests prove).
         let mut child = Command::new(bin)
+            .env_clear()
             .env("ORGANELLE_GRANT_KEY", TEST_GRANT_KEY_HEX)
+            .env("ORGANELLE_PROFILE", "mcp13")
+            .env("ORGANELLE_WRITE_ROOTS", &root)
+            .env("ORGANELLE_RECEIPT_LOG", &receipt_log)
+            .env("ORGANELLE_EFFECT_LOG", &effect_log)
+            .env("ORGANELLE_EGRESS_ALLOWLIST", "none")
+            .env("NOTIFY_OUTBOX", &outbox)
+            .env("FILE_CAS_DIR", &cas)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .expect("spawn mcp stdio server");
         let stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
+        let mut child_stderr = child.stderr.take().unwrap();
+        let stderr = Arc::new(Mutex::new(String::new()));
+        {
+            let sink = Arc::clone(&stderr);
+            std::thread::spawn(move || {
+                let mut buf = String::new();
+                let _ = child_stderr.read_to_string(&mut buf);
+                if let Ok(mut s) = sink.lock() {
+                    *s = buf;
+                }
+            });
+        }
         Mcp {
             child,
             stdin,
             reader: BufReader::new(stdout),
             next_id: 1,
+            root,
+            stderr,
         }
+    }
+
+    /// Panic with the child's stderr + exit status attached, so a
+    /// startup refusal reads as its named error, not an EOF parse error.
+    fn fail(&mut self, what: &str, detail: &str) -> ! {
+        // Give the stderr drain thread a moment to collect the refusal.
+        for _ in 0..50 {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let status = match self.child.try_wait() {
+            Ok(Some(s)) => s.to_string(),
+            Ok(None) => "still running".to_string(),
+            Err(e) => format!("wait error: {e}"),
+        };
+        let stderr = self
+            .stderr
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_else(|_| "<stderr lock poisoned>".to_string());
+        panic!(
+            "mcp stdio {what} failed: {detail}\nchild status: {status}\nchild stderr:\n{stderr}"
+        );
     }
 
     fn request(&mut self, method: &str, params: serde_json::Value) -> serde_json::Value {
@@ -69,11 +151,21 @@ impl Mcp {
         self.next_id += 1;
         let msg =
             serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        writeln!(self.stdin, "{}", serde_json::to_string(&msg).unwrap()).unwrap();
-        self.stdin.flush().unwrap();
+        if let Err(e) = writeln!(self.stdin, "{}", serde_json::to_string(&msg).unwrap())
+            .and_then(|()| self.stdin.flush())
+        {
+            self.fail("request write", &format!("{method}: {e}"));
+        }
         let mut line = String::new();
-        self.reader.read_line(&mut line).unwrap();
-        serde_json::from_str(line.trim()).unwrap()
+        match self.reader.read_line(&mut line) {
+            Ok(0) => self.fail("request read", &format!("{method}: EOF from child")),
+            Ok(_) => {}
+            Err(e) => self.fail("request read", &format!("{method}: {e}")),
+        }
+        match serde_json::from_str(line.trim()) {
+            Ok(v) => v,
+            Err(e) => self.fail("response parse", &format!("{method}: {e} (line: {line:?})")),
+        }
     }
 }
 
@@ -81,6 +173,7 @@ impl Drop for Mcp {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.root);
     }
 }
 

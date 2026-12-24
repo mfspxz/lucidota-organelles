@@ -361,8 +361,8 @@ impl PendingBatch<'_> {
 /// reconcile, never blindly re-execute) and PROVEN (confirmed with a
 /// digest; a conflicting digest is refused).
 // Effect-state log API: load-bearing design (dispatch-side mirror over the
-// same file), no in-crate caller yet. Kept deliberately; silence dead_code.
-#[allow(dead_code)]
+// same file). Wired into the host call path by M40-E2: reserve before
+// handle(), confirm after the receipt is durable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostEffectState {
     Unknown {
@@ -401,16 +401,12 @@ struct EffectFileReceipt {
 /// transition is reported done. Torn-final-line repair mirrors
 /// [`ReceiptLog`]: a crash mid-append truncates, a complete-but-bad
 /// record fails closed.
-// Part of the effect-state log API (see HostEffectState above).
-#[allow(dead_code)]
 pub struct EffectStateLog {
     file: File,
     pub path: PathBuf,
     states: std::collections::HashMap<String, HostEffectState>,
 }
 
-// Part of the effect-state log API (see HostEffectState above).
-#[allow(dead_code)]
 impl EffectStateLog {
     pub fn open(path: &Path) -> Result<Self, String> {
         let mut file = OpenOptions::new()
@@ -617,6 +613,40 @@ impl EffectStateLog {
 
     pub fn state(&self, key: &str) -> Option<&HostEffectState> {
         self.states.get(key)
+    }
+
+    /// Keys still UNKNOWN (reserved, never confirmed): effects that may
+    /// have happened without a durable outcome. Startup reconciliation
+    /// surface — these must be reconciled, never blindly re-executed.
+    pub fn unknown_keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self
+            .states
+            .iter()
+            .filter(|(_, s)| matches!(s, HostEffectState::Unknown { .. }))
+            .map(|(k, _)| k.clone())
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    /// Keys confirmed PROVEN, sorted.
+    pub fn proven_keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self
+            .states
+            .iter()
+            .filter(|(_, s)| matches!(s, HostEffectState::Proven { .. }))
+            .map(|(k, _)| k.clone())
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    /// Test hook: break the log so the next append fails, mirroring
+    /// `ReceiptLog::__test_break`.
+    pub fn __test_break(&mut self) {
+        if let Ok(broken) = OpenOptions::new().write(true).open("/dev/full") {
+            self.file = broken;
+        }
     }
 }
 

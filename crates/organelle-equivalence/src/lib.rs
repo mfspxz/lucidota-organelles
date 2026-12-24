@@ -288,7 +288,11 @@ fn run_equivalence_observed(
 /// (localhost only). Without these the membrane defaults to deny-all and
 /// the file/network scenarios fail closed, by design.
 pub fn build_host(outbox_dir: &str, cas_dir: &str) -> Arc<Host> {
-    let h = Host::new();
+    // Thin wrapper over the shared composition constructor (M40-E2):
+    // Full36 + fixture evidence store + localhost egress, no durable
+    // receipt log — byte-identical scenario behavior to the previous
+    // hand-rolled registration list, which now lives in exactly one
+    // place (organelle-composition).
     let mut roots: Vec<std::path::PathBuf> = Vec::new();
     for d in [outbox_dir, cas_dir] {
         if let Some(parent) = std::path::Path::new(d).parent() {
@@ -297,67 +301,14 @@ pub fn build_host(outbox_dir: &str, cas_dir: &str) -> Arc<Host> {
             }
         }
     }
-    h.set_write_roots(roots)
-        .expect("equivalence write roots must canonicalize");
-    h.set_egress_policy(
-        organelle_host::EgressPolicy::allowlist(&["127.0.0.1", "localhost"])
-            .expect("equivalence egress allowlist parses"),
-    );
-    h.register(ref_kv_store::organelle()).unwrap();
-    h.register(ref_http_fetch::organelle()).unwrap();
-    h.register(ref_text_transform::organelle()).unwrap();
-    h.register(ref_json_validate::organelle()).unwrap();
-    h.register(ref_hash_seal::organelle()).unwrap();
-    h.register(ref_time_oracle::organelle()).unwrap();
-    h.register(ref_geo_point::organelle()).unwrap();
-    h.register(ref_ledger_append::organelle()).unwrap();
-    h.register(ref_notify::organelle_with_outbox(outbox_dir.to_string()))
-        .unwrap();
-    h.register(ref_scrape_extract::organelle()).unwrap();
-    h.register(ref_model_call::organelle()).unwrap();
-    h.register(ref_file_cas::organelle_with_dir(cas_dir.to_string()))
-        .unwrap();
-    // Lane 9 clean re-derivation (2026-12-04): the credential cluster
-    // and the integrity-gate cluster, registered as their fail-closed
-    // shells. Provisioned variants (broker with a real backend,
-    // model-call with configured lanes) are deployment compositions
-    // exercised by the lane9 fixtures, not host defaults.
-    h.register(ref_keystore::organelle()).unwrap();
-    h.register(ref_credential_broker::organelle()).unwrap();
-    h.register(ref_model_call_live::organelle()).unwrap();
-    h.register(ref_evidence_gate::organelle()).unwrap();
-    h.register(ref_epistemic_gate::organelle()).unwrap();
-    h.register(ref_contracts_vm::organelle()).unwrap();
-    // Lane 6 — the remaining 17 previously unwired organelles,
-    // merged from lane6.diff (2026-12-04).
-    h.register(ref_breaker_quota::organelle()).unwrap();
-    h.register(ref_cf_storage::organelle()).unwrap();
-    h.register(ref_code_graph_parse::organelle()).unwrap();
-    h.register(ref_device_discovery::organelle()).unwrap();
-    h.register(ref_edge_worker_shell::organelle()).unwrap();
-    h.register(ref_entropy_source::organelle()).unwrap();
-    h.register(ref_graph_store::organelle()).unwrap();
-    h.register(ref_gtfs_rt_decode::organelle()).unwrap();
-    h.register(ref_https_transport::organelle()).unwrap();
-    h.register(ref_lease_queue::organelle()).unwrap();
-    h.register(ref_mem0_client::organelle()).unwrap();
-    h.register(ref_ontology_terms::organelle()).unwrap();
-    h.register(ref_payout_split::organelle()).unwrap();
-    h.register(ref_policy_gate::organelle()).unwrap();
-    h.register(ref_replay_registry::organelle()).unwrap();
-    h.register(ref_template_engine::organelle()).unwrap();
-    h.register(ref_verified_context::organelle()).unwrap();
-    // Ontology judge (oj), wired per
-    // md-only/ontology-wiring-lane-c-consumer.md: provisioned with a
-    // deterministic fixture evidence store (exactly the two pointers
-    // the oj scenarios resolve), so endorsed/withheld/malformed
-    // outputs agree byte-for-byte across transports. Production
-    // surfaces register the fail-closed empty-store constructor.
-    h.register(ref_ontology_judge::organelle_with_store(Arc::new(
-        oj_fixture_store(),
-    )))
-    .unwrap();
-    h
+    organelle_composition::build_fixture_host(organelle_composition::FixtureConfig {
+        outbox_dir: outbox_dir.to_string(),
+        cas_dir: cas_dir.to_string(),
+        write_roots: roots,
+        egress_allowlist: vec!["127.0.0.1".to_string(), "localhost".to_string()],
+        fixture_store: Arc::new(oj_fixture_store()),
+    })
+    .expect("equivalence fixture host must compose")
 }
 
 /// Fixture evidence for the `oj` scenarios: exactly

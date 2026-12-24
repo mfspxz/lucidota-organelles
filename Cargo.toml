@@ -42,6 +42,7 @@ members = [
     "crates/surface-mcp",
     "crates/surface-rest",
     "crates/organelle-equivalence",
+    "crates/organelle-composition",
     "crates/claim-reconciler",
     "crates/ref-template-engine",
     "crates/ref-ontology-terms",
