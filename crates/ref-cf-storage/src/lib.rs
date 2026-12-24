@@ -91,10 +91,16 @@ pub enum CfError {
     Transport(TransportError),
     /// Cloudflare answered 401 or 403: the injected credential was
     /// rejected or lacks the scope for this call.
-    Auth { status: u16, errors: Vec<CfApiError> },
+    Auth {
+        status: u16,
+        errors: Vec<CfApiError>,
+    },
     /// Cloudflare answered with `success: false` or another error
     /// status.  The API's own error codes are preserved.
-    Api { status: u16, errors: Vec<CfApiError> },
+    Api {
+        status: u16,
+        errors: Vec<CfApiError>,
+    },
     /// Client-side refusal before any call (empty key, bad id, …).
     InvalidRequest(String),
     /// Workers-binding-layer failure: missing binding, wrong type,
@@ -109,10 +115,18 @@ impl fmt::Display for CfError {
         match self {
             CfError::Transport(e) => write!(f, "cf-storage: transport: {e}"),
             CfError::Auth { status, errors } => {
-                write!(f, "cf-storage: auth rejected (HTTP {status}): {}", join_errors(errors))
+                write!(
+                    f,
+                    "cf-storage: auth rejected (HTTP {status}): {}",
+                    join_errors(errors)
+                )
             }
             CfError::Api { status, errors } => {
-                write!(f, "cf-storage: api error (HTTP {status}): {}", join_errors(errors))
+                write!(
+                    f,
+                    "cf-storage: api error (HTTP {status}): {}",
+                    join_errors(errors)
+                )
             }
             CfError::InvalidRequest(m) => write!(f, "cf-storage: invalid request: {m}"),
             CfError::Binding(m) => write!(f, "cf-storage: binding failure: {m}"),
@@ -237,12 +251,7 @@ pub trait D1Store {
     /// Run a statement expected to return rows (SELECT-shaped).  The
     /// endpoint executes any SQL; read intent is the caller's
     /// contract, documented at the organelle surface.
-    fn d1_query(
-        &self,
-        binding: &str,
-        sql: &str,
-        params: &[Value],
-    ) -> Result<D1Result, CfError>;
+    fn d1_query(&self, binding: &str, sql: &str, params: &[Value]) -> Result<D1Result, CfError>;
     /// Run a statement for its effects; returns statement metadata.
     fn d1_execute(&self, binding: &str, sql: &str, params: &[Value]) -> Result<D1Meta, CfError>;
 }
@@ -372,6 +381,7 @@ impl CfRestClient {
     /// One HTTP round trip.  Any status comes back as an outcome;
     /// classification is the caller's step (KV/R2 reads treat 404 as
     /// data, envelope endpoints do not).
+    #[allow(clippy::type_complexity)] // local type shape; alias would obscure the contract at this site
     fn round_trip(
         &self,
         method: Method,
@@ -564,10 +574,7 @@ impl KvStore for CfRestClient {
 
     fn kv_list(&self, binding: &str, opts: &KvListOptions) -> Result<KvListPage, CfError> {
         require_nonempty("namespace id", binding)?;
-        let mut path = format!(
-            "/storage/kv/namespaces/{}/keys",
-            pct_encode(binding, false)
-        );
+        let mut path = format!("/storage/kv/namespaces/{}/keys", pct_encode(binding, false));
         let mut q: Vec<String> = vec![];
         if let Some(p) = &opts.prefix {
             q.push(format!("prefix={}", pct_encode(p, false)));
@@ -606,18 +613,10 @@ impl KvStore for CfRestClient {
 }
 
 impl D1Store for CfRestClient {
-    fn d1_query(
-        &self,
-        binding: &str,
-        sql: &str,
-        params: &[Value],
-    ) -> Result<D1Result, CfError> {
+    fn d1_query(&self, binding: &str, sql: &str, params: &[Value]) -> Result<D1Result, CfError> {
         require_nonempty("database id", binding)?;
         require_nonempty("sql", sql)?;
-        let path = format!(
-            "/d1/database/{}/query",
-            pct_encode(binding, false)
-        );
+        let path = format!("/d1/database/{}/query", pct_encode(binding, false));
         let body = serde_json::json!({"sql": sql, "params": params});
         let result = self.envelope(
             Method::Post,
@@ -632,10 +631,7 @@ impl D1Store for CfRestClient {
     fn d1_execute(&self, binding: &str, sql: &str, params: &[Value]) -> Result<D1Meta, CfError> {
         require_nonempty("database id", binding)?;
         require_nonempty("sql", sql)?;
-        let path = format!(
-            "/d1/database/{}/execute",
-            pct_encode(binding, false)
-        );
+        let path = format!("/d1/database/{}/execute", pct_encode(binding, false));
         let body = serde_json::json!({"sql": sql, "params": params});
         let result = self.envelope(
             Method::Post,
@@ -805,9 +801,9 @@ pub mod wasm_bindings {
 
     fn call(obj: &JsValue, method: &str, args: &js_sys::Array) -> Result<JsValue, CfError> {
         let f = get_prop(obj, method)?;
-        let func: &js_sys::Function = f
-            .dyn_ref()
-            .ok_or_else(|| CfError::Binding(format!("binding member {method} is not a function")))?;
+        let func: &js_sys::Function = f.dyn_ref().ok_or_else(|| {
+            CfError::Binding(format!("binding member {method} is not a function"))
+        })?;
         js_sys::Reflect::apply(func, obj, args)
             .map_err(|e| binding_err(&format!("call {method}"), e))
     }
@@ -1064,11 +1060,7 @@ pub mod wasm_bindings {
             call(&stmt, "bind", &args)
         }
 
-        pub async fn query(
-            &self,
-            sql: &str,
-            params: &[Value],
-        ) -> Result<D1Result, CfError> {
+        pub async fn query(&self, sql: &str, params: &[Value]) -> Result<D1Result, CfError> {
             let stmt = self.prepare_bound(sql, params)?;
             let p = call0(&stmt, "all")?;
             let v = awaited(p, "d1.all").await?;
@@ -1215,12 +1207,8 @@ pub mod wasm_bindings {
                 )
                 .map_err(|e| binding_err("set contentType", e))?;
                 let options = js_sys::Object::new();
-                js_sys::Reflect::set(
-                    &options,
-                    &JsValue::from_str("httpMetadata"),
-                    &meta.into(),
-                )
-                .map_err(|e| binding_err("set httpMetadata", e))?;
+                js_sys::Reflect::set(&options, &JsValue::from_str("httpMetadata"), &meta.into())
+                    .map_err(|e| binding_err("set httpMetadata", e))?;
                 args.push(&options.into());
             }
             let p = call(&self.inner, "put", &args)?;
@@ -1497,10 +1485,7 @@ impl Organelle for CfStorage {
         let fail = |e: CfError| OrganelleError::failed(e.to_string());
         match op {
             "kv_get" => {
-                let v = self
-                    .client()?
-                    .kv_get(binding, key)
-                    .map_err(fail)?;
+                let v = self.client()?.kv_get(binding, key).map_err(fail)?;
                 match v {
                     Some(bytes) => Ok(serde_json::json!({
                         "found": true,
@@ -1544,8 +1529,7 @@ impl Organelle for CfStorage {
             }
             "d1_query" => {
                 let sql = input["sql"].as_str().unwrap_or("");
-                let params: Vec<Value> =
-                    input["params"].as_array().cloned().unwrap_or_default();
+                let params: Vec<Value> = input["params"].as_array().cloned().unwrap_or_default();
                 let r = self
                     .client()?
                     .d1_query(binding, sql, &params)
@@ -1557,8 +1541,7 @@ impl Organelle for CfStorage {
             }
             "d1_execute" => {
                 let sql = input["sql"].as_str().unwrap_or("");
-                let params: Vec<Value> =
-                    input["params"].as_array().cloned().unwrap_or_default();
+                let params: Vec<Value> = input["params"].as_array().cloned().unwrap_or_default();
                 let m = self
                     .client()?
                     .d1_execute(binding, sql, &params)
@@ -1832,14 +1815,21 @@ mod tests {
         }]);
         let c = client(t.clone());
         let r = c
-            .d1_query("db1", "SELECT one FROM t WHERE x = ?", &[serde_json::json!(7)])
+            .d1_query(
+                "db1",
+                "SELECT one FROM t WHERE x = ?",
+                &[serde_json::json!(7)],
+            )
             .unwrap();
         assert_eq!(r.results.len(), 2);
         assert_eq!(r.results[1]["one"], serde_json::json!(2));
         assert_eq!(r.meta.rows_read, Some(2));
         assert_eq!(r.meta.duration_ms, Some(0.42));
         let sent: Value = serde_json::from_slice(&t.last().body).unwrap();
-        assert_eq!(sent["sql"], serde_json::json!("SELECT one FROM t WHERE x = ?"));
+        assert_eq!(
+            sent["sql"],
+            serde_json::json!("SELECT one FROM t WHERE x = ?")
+        );
         assert_eq!(sent["params"], serde_json::json!([7]));
     }
 
@@ -1926,8 +1916,13 @@ mod tests {
             },
         ]);
         let c = client(t.clone());
-        c.r2_put("bucket1", "dir/file.txt", b"object body", Some("text/plain"))
-            .unwrap();
+        c.r2_put(
+            "bucket1",
+            "dir/file.txt",
+            b"object body",
+            Some("text/plain"),
+        )
+        .unwrap();
         let put = t.last();
         assert!(put
             .headers
@@ -1951,7 +1946,8 @@ mod tests {
             body: envelope_ok(Value::Null),
         }]);
         let c = client(t.clone());
-        c.queue_send("q1", &serde_json::json!({"kind": "push"})).unwrap();
+        c.queue_send("q1", &serde_json::json!({"kind": "push"}))
+            .unwrap();
         let sent: Value = serde_json::from_slice(&t.last().body).unwrap();
         assert_eq!(sent["body"], serde_json::json!({"kind": "push"}));
         c.queue_send_text("q1", "plain").unwrap();
@@ -1981,13 +1977,19 @@ mod tests {
         let c = client(t);
         // kv_get only special-cases 404; 401 must surface as Auth.
         match c.kv_get("ns1", "auth") {
-            Err(CfError::Auth { status: 401, errors }) => {
+            Err(CfError::Auth {
+                status: 401,
+                errors,
+            }) => {
                 assert_eq!(errors[0].code, 10000);
             }
             other => panic!("expected Auth error, got {other:?}"),
         }
         match c.kv_list("ns1", &KvListOptions::default()) {
-            Err(CfError::Api { status: 400, errors }) => {
+            Err(CfError::Api {
+                status: 400,
+                errors,
+            }) => {
                 assert_eq!(errors[0].code, 10048);
                 assert!(errors[0].message.contains("invalid namespace"));
             }
@@ -2009,18 +2011,12 @@ mod tests {
     fn empty_names_are_invalid_requests() {
         let t = RecordedTransport::new(vec![]);
         let c = client(t);
-        assert!(matches!(
-            c.kv_get("", "k"),
-            Err(CfError::InvalidRequest(_))
-        ));
+        assert!(matches!(c.kv_get("", "k"), Err(CfError::InvalidRequest(_))));
         assert!(matches!(
             c.d1_query("db", "", &[]),
             Err(CfError::InvalidRequest(_))
         ));
-        assert!(matches!(
-            c.r2_get("b", ""),
-            Err(CfError::InvalidRequest(_))
-        ));
+        assert!(matches!(c.r2_get("b", ""), Err(CfError::InvalidRequest(_))));
     }
 
     #[test]
@@ -2041,7 +2037,7 @@ mod organelle_tests {
 
     #[test]
     fn manifest_validates() {
-        let m = serde_json::to_value(&manifest()).unwrap();
+        let m = serde_json::to_value(manifest()).unwrap();
         assert!(organelle_manifest::validate_manifest_json(&m).is_ok());
     }
 
@@ -2084,11 +2080,8 @@ mod organelle_tests {
                 body: b"via organelle".to_vec(),
             },
         ]);
-        let client = std::sync::Arc::new(CfRestClient::with_transport(
-            "acct-test",
-            "test-token",
-            t,
-        ));
+        let client =
+            std::sync::Arc::new(CfRestClient::with_transport("acct-test", "test-token", t));
         let h = Host::new();
         h.register(organelle_with_client(client)).unwrap();
 

@@ -68,7 +68,10 @@ impl Renderer {
                 frame.insert(k, v);
             }
         }
-        let mut ctx = Ctx { frames: vec![frame], macros: HashMap::new() };
+        let mut ctx = Ctx {
+            frames: vec![frame],
+            macros: HashMap::new(),
+        };
         // Bind this template's own macros.
         let table = self.macro_table(rel_path)?;
         for (name, (params, body)) in table.iter() {
@@ -82,7 +85,12 @@ impl Renderer {
         Ok(out)
     }
 
-    fn render_nodes(&mut self, nodes: &[Node], ctx: &mut Ctx, out: &mut String) -> Result<(), String> {
+    fn render_nodes(
+        &mut self,
+        nodes: &[Node],
+        ctx: &mut Ctx,
+        out: &mut String,
+    ) -> Result<(), String> {
         for node in nodes {
             match node {
                 Node::Text(t) => out.push_str(t),
@@ -90,7 +98,10 @@ impl Renderer {
                     let v = self.eval(e, ctx)?;
                     out.push_str(&v.render());
                 }
-                Node::If { branches, else_body } => {
+                Node::If {
+                    branches,
+                    else_body,
+                } => {
                     let mut done = false;
                     for (cond, body) in branches {
                         if self.eval(cond, ctx)?.truthy() {
@@ -105,7 +116,11 @@ impl Renderer {
                         }
                     }
                 }
-                Node::For { targets, iter, body } => {
+                Node::For {
+                    targets,
+                    iter,
+                    body,
+                } => {
                     let items = match self.eval(iter, ctx)? {
                         Value::List(l) => l,
                         Value::Map(m) => m
@@ -170,10 +185,8 @@ impl Renderer {
                     let table = self.macro_table(path)?;
                     for name in names {
                         if let Some((params, body)) = table.get(name) {
-                            ctx.macros.insert(
-                                name.clone(),
-                                (path.clone(), params.clone(), body.clone()),
-                            );
+                            ctx.macros
+                                .insert(name.clone(), (path.clone(), params.clone(), body.clone()));
                         } else {
                             return Err(format!("macro {} not found in {}", name, path));
                         }
@@ -312,7 +325,13 @@ impl Renderer {
         }
     }
 
-    fn eval_binop(&mut self, l: &Expr, op: BinOp, r: &Expr, ctx: &mut Ctx) -> Result<Value, String> {
+    fn eval_binop(
+        &mut self,
+        l: &Expr,
+        op: BinOp,
+        r: &Expr,
+        ctx: &mut Ctx,
+    ) -> Result<Value, String> {
         match op {
             BinOp::Or => {
                 let lv = self.eval(l, ctx)?;
@@ -395,7 +414,8 @@ fn index_of(base: &Value, idx: &Value) -> Value {
     match (base, idx) {
         (Value::List(l), Value::Int(i)) => {
             let n = norm_index(*i, l.len());
-            n.and_then(|n| l.get(n).cloned()).unwrap_or(Value::Undefined)
+            n.and_then(|n| l.get(n).cloned())
+                .unwrap_or(Value::Undefined)
         }
         (Value::Str(s), Value::Int(i)) => {
             let chars: Vec<char> = s.chars().collect();
@@ -461,22 +481,17 @@ fn compare(a: &Value, b: &Value, op: BinOp) -> bool {
             _ => None,
         },
     };
-    match (ord, op) {
-        (Some(std::cmp::Ordering::Less), BinOp::Lt) => true,
-        (Some(std::cmp::Ordering::Less), BinOp::Le) => true,
-        (Some(std::cmp::Ordering::Equal), BinOp::Le) => true,
-        (Some(std::cmp::Ordering::Equal), BinOp::Ge) => true,
-        (Some(std::cmp::Ordering::Greater), BinOp::Gt) => true,
-        (Some(std::cmp::Ordering::Greater), BinOp::Ge) => true,
-        _ => false,
-    }
+    matches!(
+        (ord, op),
+        (Some(std::cmp::Ordering::Less), BinOp::Lt | BinOp::Le)
+            | (Some(std::cmp::Ordering::Equal), BinOp::Le | BinOp::Ge)
+            | (Some(std::cmp::Ordering::Greater), BinOp::Gt | BinOp::Ge)
+    )
 }
 
 fn arith(a: &Value, b: &Value, op: BinOp) -> Result<Value, String> {
     match (a, b, op) {
-        (Value::Str(x), Value::Str(y), BinOp::Add) => {
-            Ok(Value::Str(format!("{}{}", x, y)))
-        }
+        (Value::Str(x), Value::Str(y), BinOp::Add) => Ok(Value::Str(format!("{}{}", x, y))),
         (Value::List(x), Value::List(y), BinOp::Add) => {
             let mut out = x.clone();
             out.extend(y.iter().cloned());
@@ -515,7 +530,7 @@ fn apply_filter(base: &Value, name: &str, args: &[Value]) -> Result<Value, Strin
             _ => 0,
         })),
         "join" => {
-            let sep = args.get(0).map(|v| v.render()).unwrap_or_default();
+            let sep = args.first().map(|v| v.render()).unwrap_or_default();
             match base {
                 Value::List(items) => Ok(Value::Str(
                     items
@@ -528,7 +543,7 @@ fn apply_filter(base: &Value, name: &str, args: &[Value]) -> Result<Value, Strin
             }
         }
         "replace" => {
-            let old = args.get(0).map(|v| v.render()).unwrap_or_default();
+            let old = args.first().map(|v| v.render()).unwrap_or_default();
             let new = args.get(1).map(|v| v.render()).unwrap_or_default();
             Ok(Value::Str(base.render().replace(&old, &new)))
         }
@@ -538,7 +553,7 @@ fn apply_filter(base: &Value, name: &str, args: &[Value]) -> Result<Value, Strin
         "trim" => Ok(Value::Str(base.render().trim().to_string())),
         "default" => {
             if matches!(base, Value::Undefined) {
-                Ok(args.get(0).cloned().unwrap_or(Value::Undefined))
+                Ok(args.first().cloned().unwrap_or(Value::Undefined))
             } else {
                 Ok(base.clone())
             }
@@ -550,7 +565,7 @@ fn apply_filter(base: &Value, name: &str, args: &[Value]) -> Result<Value, Strin
 fn apply_method(base: &Value, name: &str, args: &[Value]) -> Result<Value, String> {
     match name {
         "get" => {
-            let key = args.get(0).map(|v| v.render()).unwrap_or_default();
+            let key = args.first().map(|v| v.render()).unwrap_or_default();
             let v = base.get_key(&key);
             if v.is_defined() {
                 Ok(v)
@@ -574,7 +589,7 @@ fn apply_method(base: &Value, name: &str, args: &[Value]) -> Result<Value, Strin
             _ => Ok(Value::List(Vec::new())),
         },
         "replace" => {
-            let old = args.get(0).map(|v| v.render()).unwrap_or_default();
+            let old = args.first().map(|v| v.render()).unwrap_or_default();
             let new = args.get(1).map(|v| v.render()).unwrap_or_default();
             Ok(Value::Str(base.render().replace(&old, &new)))
         }

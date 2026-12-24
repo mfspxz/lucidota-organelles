@@ -2,6 +2,9 @@
 name = "ref-epistemic-gate"
 version = "1.0.0"
 edition = "2021"
+description = "Receipt-based Candidate→Proven verification gate (pt-oracle harvest)"
+license.workspace = true
+repository.workspace = true
 
 [features]
 default = ["organelle"]
@@ -20,6 +23,9 @@ serde_json = { workspace = true }
 # treatment); no new download source.
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 rand = "0.8"
+# shield envelope (2026-12-23): workspace-pinned, already in lock.
+sha2 = { workspace = true }
+hex = { workspace = true }
 
 # wasm32: getrandom (via rand / ed25519-dalek rand_core) needs its `js`
 # backend enabled on wasm*-unknown-unknown — the org-025 failure class.
@@ -28,3 +34,4 @@ getrandom = { version = "0.2", features = ["js"] }
 
 [dev-dependencies]
 serde_json = { workspace = true }
+organelle-host = { path = "../organelle-host" }

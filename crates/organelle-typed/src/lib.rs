@@ -99,17 +99,18 @@ use std::sync::{Arc, RwLock};
 // ---------------------------------------------------------------------------
 
 /// The GO-50 global ontology lock: the 50 seats of the board, transcribed
-/// verbatim from `GO_ONTOLOGY_v1_LOCK_4_8hx6.md` §1 (rows 1–50, in seat
-/// order). The board file itself is READ-ONLY and lives outside this repo;
-/// this list is the runtime's copy, pinned to the file's sha256 below.
-/// Status of the board file: CANDIDATE-LOCK (countersign + repo hash are
-/// Zack's action); the runtime validates against it as the canonical
-/// versioned artifact per the Phase 1 mission.
+/// verbatim from `GO_ONTOLOGY_v1_LOCK.md` §1 (rows 1–50, in seat
+/// order). The board file itself is READ-ONLY and lives outside this repo
+/// at `go50-lab/canonical/GO_ONTOLOGY_v1_LOCK.md`; this list is the
+/// runtime's copy, pinned to the file's sha256 below.
+/// Status of the board file: RATIFIED — LOCKED, countersigned as canonical
+/// by the operator (ruling D1, 2026-11-27); the runtime validates against
+/// it as the canonical versioned artifact per the Phase 1 mission.
 pub const GO50_LOCK_ID: &str = "GO-50";
 pub const GO50_LOCK_VERSION: &str = "v1";
-pub const GO50_LOCK_SOURCE: &str = "GO_ONTOLOGY_v1_LOCK_4_8hx6.md";
+pub const GO50_LOCK_SOURCE: &str = "GO_ONTOLOGY_v1_LOCK.md";
 pub const GO50_LOCK_SHA256: &str =
-    "18e06c3486b507fbeae9f87529f5e5dd1d43c87c9c2f0acdd84f74f1bb740041";
+    "d8210a4c569a069be2daf383ff6fcd88bcbf95d447199b2882660f79f07f84c1";
 // Rows are the board's seat rows (1-5, 6-10, ...); keep the layout.
 #[rustfmt::skip]
 pub const GO50_TERMS: [&str; 50] = [
@@ -1358,6 +1359,7 @@ pub fn discover_typed_manifests_dir(
 // The universal dispatcher
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::doc_lazy_continuation)] // doc list continuation formatting
 /// The universal dispatcher for typed calls.
 ///
 /// One entry point ([`TypedDispatcher::dispatch`]) for every typed
@@ -1983,7 +1985,7 @@ mod tests {
     #[test]
     fn missing_ontology_arrays_rejected_at_json() {
         let locks = LockRegistry::with_go50();
-        let mut v = serde_json::to_value(&good_v1("te")).unwrap();
+        let mut v = serde_json::to_value(good_v1("te")).unwrap();
         v.as_object_mut().unwrap().remove("ontology");
         let errs = validate_manifest_v1_json(&v, &locks).unwrap_err();
         assert!(errs.iter().any(|e| e.field == "$"), "{errs:?}");

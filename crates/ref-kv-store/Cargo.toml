@@ -2,6 +2,9 @@
 name = "ref-kv-store"
 version = "1.0.0"
 edition = "2021"
+description = "Reference in-memory key-value organelle"
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
 organelle-manifest = { workspace = true }

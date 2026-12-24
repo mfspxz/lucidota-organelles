@@ -100,7 +100,10 @@ pub enum ContractError {
     SequenceNotMature { required: u64, elapsed: u64 },
 
     #[error("state hash mismatch: expected {expected:02x?}, got {got:02x?}")]
-    StateHashMismatch { expected: Box<Hash256>, got: Box<Hash256> },
+    StateHashMismatch {
+        expected: Box<Hash256>,
+        got: Box<Hash256>,
+    },
 
     #[error("contract error: {0}")]
     Other(String),
@@ -121,7 +124,9 @@ pub trait Contract {
     fn contract_type(&self) -> &'static str;
 
     /// The contract version (must be incremented on breaking changes).
-    fn version(&self) -> u32 { 1 }
+    fn version(&self) -> u32 {
+        1
+    }
 }
 
 // ── Contract State ──────────────────────────────────────────────────────────
@@ -143,15 +148,19 @@ pub struct ContractState {
 impl ContractState {
     /// Create a genesis state (prior_state_hash = zeros).
     pub fn genesis(owner: PublicKey, data: Vec<u8>) -> Self {
-        Self { owner, prior_state_hash: [0u8; 32], data }
+        Self {
+            owner,
+            prior_state_hash: [0u8; 32],
+            data,
+        }
     }
 
     /// Compute the state hash: sha256(owner ‖ prior_state_hash ‖ data).
     pub fn hash(&self) -> Hash256 {
         use sha2::{Digest, Sha256};
         let mut h = Sha256::new();
-        h.update(&self.owner);
-        h.update(&self.prior_state_hash);
+        h.update(self.owner);
+        h.update(self.prior_state_hash);
         h.update(&self.data);
         let out = h.finalize();
         let mut hash = [0u8; 32];
@@ -198,7 +207,13 @@ pub struct ExecutionContext {
 
 impl ExecutionContext {
     /// Context for a contract UTXO that has just been created (0 confirmations).
-    pub fn new(caller: PublicKey, block_height: u64, block_timestamp: u64, tx_fee: u64, kernel_ok: bool) -> Self {
+    pub fn new(
+        caller: PublicKey,
+        block_height: u64,
+        block_timestamp: u64,
+        tx_fee: u64,
+        kernel_ok: bool,
+    ) -> Self {
         Self {
             block_height,
             block_timestamp,
@@ -221,17 +236,17 @@ pub struct GasMeter {
 
 /// Standard gas costs per opcode family.
 pub mod gas_costs {
-    pub const CONSTANT: u64   = 1;   // OP_0..OP_16, OP_PUSHDATA
-    pub const STACK: u64      = 2;   // OP_DUP, OP_SWAP, OP_DROP, etc.
-    pub const ARITHMETIC: u64 = 4;   // OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MOD
-    pub const COMPARISON: u64 = 3;   // OP_EQ, OP_LT, OP_GT, etc.
-    pub const LOGIC: u64      = 3;   // OP_AND, OP_OR, OP_NOT
-    pub const HASH: u64       = 20;  // OP_SHA256, OP_HASH256
-    pub const SIG_CHECK: u64  = 100; // OP_CHECK_SIG (most expensive)
-    pub const MULTISIG: u64   = 100; // OP_CHECK_MULTISIG (per key checked)
-    pub const TIMELOCK: u64   = 2;   // OP_CHECK_LOCKTIME, OP_CHECK_SEQUENCE
-    pub const STATE: u64      = 10;  // OP_STATE_LOAD, OP_STATE_STORE
-    pub const CONTROL: u64    = 2;   // OP_IF, OP_ELSE, OP_ENDIF, OP_VERIFY
+    pub const CONSTANT: u64 = 1; // OP_0..OP_16, OP_PUSHDATA
+    pub const STACK: u64 = 2; // OP_DUP, OP_SWAP, OP_DROP, etc.
+    pub const ARITHMETIC: u64 = 4; // OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MOD
+    pub const COMPARISON: u64 = 3; // OP_EQ, OP_LT, OP_GT, etc.
+    pub const LOGIC: u64 = 3; // OP_AND, OP_OR, OP_NOT
+    pub const HASH: u64 = 20; // OP_SHA256, OP_HASH256
+    pub const SIG_CHECK: u64 = 100; // OP_CHECK_SIG (most expensive)
+    pub const MULTISIG: u64 = 100; // OP_CHECK_MULTISIG (per key checked)
+    pub const TIMELOCK: u64 = 2; // OP_CHECK_LOCKTIME, OP_CHECK_SEQUENCE
+    pub const STATE: u64 = 10; // OP_STATE_LOAD, OP_STATE_STORE
+    pub const CONTROL: u64 = 2; // OP_IF, OP_ELSE, OP_ENDIF, OP_VERIFY
 
     /// Default gas limit for a single contract execution.
     pub const DEFAULT_LIMIT: u64 = 10_000;
@@ -246,7 +261,10 @@ impl GasMeter {
     pub fn consume(&mut self, amount: u64) -> Result<(), ContractError> {
         self.used = self.used.saturating_add(amount);
         if self.used > self.limit {
-            Err(ContractError::OutOfGas { used: self.used, limit: self.limit })
+            Err(ContractError::OutOfGas {
+                used: self.used,
+                limit: self.limit,
+            })
         } else {
             Ok(())
         }

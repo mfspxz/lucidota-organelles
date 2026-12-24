@@ -197,7 +197,10 @@ impl fmt::Display for TransportError {
         match self {
             TransportError::InvalidRequest(m) => write!(f, "https-transport: invalid request: {m}"),
             TransportError::InsecureScheme(u) => {
-                write!(f, "https-transport: refusing plain http (allow_http not set): {u}")
+                write!(
+                    f,
+                    "https-transport: refusing plain http (allow_http not set): {u}"
+                )
             }
             TransportError::Timeout => write!(f, "https-transport: timeout"),
             TransportError::Tls(m) => write!(f, "https-transport: TLS failure: {m}"),
@@ -306,8 +309,7 @@ pub type ChunkItem = Result<Vec<u8>, TransportError>;
 /// per-target rather than faked (org-035's `TransportFuture`
 /// precedent).
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-pub type ChunkStream =
-    std::pin::Pin<Box<dyn futures_core::Stream<Item = ChunkItem> + Send>>;
+pub type ChunkStream = std::pin::Pin<Box<dyn futures_core::Stream<Item = ChunkItem> + Send>>;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub type ChunkStream = std::pin::Pin<Box<dyn futures_core::Stream<Item = ChunkItem>>>;
 
@@ -392,7 +394,10 @@ pub fn send_stream_blocking(req: &HttpsRequest) -> Result<SyncStreamResponse, Tr
 // Native backend: ureq 3 + rustls, platform-verifier roots.
 // ---------------------------------------------------------------------
 
-#[cfg(all(feature = "native", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(all(
+    feature = "native",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
 mod native {
     use super::*;
     use std::time::Duration;
@@ -438,7 +443,6 @@ mod native {
             .read_to_end(&mut body)
             .map_err(|e| TransportError::Network(format!("read body: {e}")))?;
         let truncated = body.len() as u64 > cap;
-        let mut body = body;
         if truncated {
             body.truncate(req.max_bytes);
         }
@@ -471,6 +475,7 @@ mod native {
 
     /// Fetch a response head for a streaming send: status +
     /// headers as data, plus the owned body reader.
+    #[allow(clippy::type_complexity)] // local type shape; alias would obscure the contract at this site
     fn send_head(
         req: &HttpsRequest,
     ) -> Result<(u16, Vec<(String, String)>, ureq::BodyReader<'static>), TransportError> {
@@ -541,9 +546,7 @@ mod native {
         }
     }
 
-    pub fn send_stream_blocking(
-        req: &HttpsRequest,
-    ) -> Result<SyncStreamResponse, TransportError> {
+    pub fn send_stream_blocking(req: &HttpsRequest) -> Result<SyncStreamResponse, TransportError> {
         let (status, headers, reader) = send_head(req)?;
         Ok(SyncStreamResponse {
             status,
@@ -651,7 +654,10 @@ mod native {
 }
 
 #[cfg(not(any(
-    all(feature = "native", not(all(target_arch = "wasm32", target_os = "unknown"))),
+    all(
+        feature = "native",
+        not(all(target_arch = "wasm32", target_os = "unknown"))
+    ),
     all(target_arch = "wasm32", target_os = "unknown")
 )))]
 mod native {
@@ -662,9 +668,7 @@ mod native {
         ))
     }
 
-    pub fn send_stream_blocking(
-        _req: &HttpsRequest,
-    ) -> Result<SyncStreamResponse, TransportError> {
+    pub fn send_stream_blocking(_req: &HttpsRequest) -> Result<SyncStreamResponse, TransportError> {
         Err(TransportError::Unsupported(
             "built without the `native` feature and not on wasm32".to_string(),
         ))
@@ -718,11 +722,7 @@ mod wasm {
         let abort = wasm_bindgen::closure::Closure::once_into_js(move || {
             let _ = controller.abort();
         });
-        set_timeout(
-            &global,
-            &abort,
-            req.timeout_ms.min(i32::MAX as u64) as i32,
-        );
+        set_timeout(&global, &abort, req.timeout_ms.min(i32::MAX as u64) as i32);
 
         if let Some(body) = &req.body {
             let arr = js_sys::Uint8Array::from(body.as_slice());
@@ -736,22 +736,22 @@ mod wasm {
         let promise = fetch
             .call1(&global, &request)
             .map_err(|e| map_fetch_error(e, req.timeout_ms))?;
-        let promise: js_sys::Promise = promise.dyn_into().map_err(|v| {
-            TransportError::Network(format!("fetch returned a non-Promise: {v:?}"))
-        })?;
+        let promise: js_sys::Promise = promise
+            .dyn_into()
+            .map_err(|v| TransportError::Network(format!("fetch returned a non-Promise: {v:?}")))?;
         let resp_value = JsFuture::from(promise)
             .await
             .map_err(|e| map_fetch_error(e, req.timeout_ms))?;
-        let resp: web_sys::Response = resp_value
-            .dyn_into()
-            .map_err(|v| TransportError::Network(format!("fetch resolved to non-Response: {v:?}")))?;
+        let resp: web_sys::Response = resp_value.dyn_into().map_err(|v| {
+            TransportError::Network(format!("fetch resolved to non-Response: {v:?}"))
+        })?;
 
         let status = resp.status();
         let mut out_headers: Vec<(String, String)> = vec![];
         let entries = js_sys::Iterator::from(resp.headers().entries());
         for item in entries {
-            let value = item
-                .map_err(|e| TransportError::Network(format!("headers iterator: {e:?}")))?;
+            let value =
+                item.map_err(|e| TransportError::Network(format!("headers iterator: {e:?}")))?;
             let pair = js_sys::Array::from(&value);
             if pair.length() == 2 {
                 out_headers.push((
@@ -824,9 +824,9 @@ mod wasm {
         let promise = fetch
             .call1(&global, &request)
             .map_err(|e| map_fetch_error(e, req.timeout_ms))?;
-        let promise: js_sys::Promise = promise.dyn_into().map_err(|v| {
-            TransportError::Network(format!("fetch returned a non-Promise: {v:?}"))
-        })?;
+        let promise: js_sys::Promise = promise
+            .dyn_into()
+            .map_err(|v| TransportError::Network(format!("fetch returned a non-Promise: {v:?}")))?;
         let resp_value = JsFuture::from(promise)
             .await
             .map_err(|e| map_fetch_error(e, req.timeout_ms))?;
@@ -836,16 +836,16 @@ mod wasm {
         if let Some(id) = &timer_id {
             clear_timeout(&global, id);
         }
-        let resp: web_sys::Response = resp_value
-            .dyn_into()
-            .map_err(|v| TransportError::Network(format!("fetch resolved to non-Response: {v:?}")))?;
+        let resp: web_sys::Response = resp_value.dyn_into().map_err(|v| {
+            TransportError::Network(format!("fetch resolved to non-Response: {v:?}"))
+        })?;
 
         let status = resp.status();
         let mut out_headers: Vec<(String, String)> = vec![];
         let entries = js_sys::Iterator::from(resp.headers().entries());
         for item in entries {
-            let value = item
-                .map_err(|e| TransportError::Network(format!("headers iterator: {e:?}")))?;
+            let value =
+                item.map_err(|e| TransportError::Network(format!("headers iterator: {e:?}")))?;
             let pair = js_sys::Array::from(&value);
             if pair.length() == 2 {
                 out_headers.push((
@@ -858,7 +858,11 @@ mod wasm {
         let reader = resp
             .body()
             .map(|stream| stream.get_reader())
-            .and_then(|value| value.dyn_into::<web_sys::ReadableStreamDefaultReader>().ok());
+            .and_then(|value| {
+                value
+                    .dyn_into::<web_sys::ReadableStreamDefaultReader>()
+                    .ok()
+            });
         Ok(StreamResponse {
             status,
             headers: out_headers,
@@ -915,8 +919,8 @@ mod wasm {
                             self.done = true;
                             return std::task::Poll::Ready(None);
                         }
-                        let value = js_sys::Reflect::get(&v, &JsValue::from_str("value"))
-                            .map_err(|_| {
+                        let value =
+                            js_sys::Reflect::get(&v, &JsValue::from_str("value")).map_err(|_| {
                                 TransportError::Network(
                                     "stream read result has no value".to_string(),
                                 )
@@ -1091,7 +1095,9 @@ impl Organelle for HttpsTransportOrganelle {
         // allowlist decides before any socket/fetch happens.
         host.approve_egress(url)?;
         let method = match input["method"].as_str() {
-            Some(s) => Method::parse(s).map_err(|e| OrganelleError::new("rejected", e.to_string()))?,
+            Some(s) => {
+                Method::parse(s).map_err(|e| OrganelleError::new("rejected", e.to_string()))?
+            }
             None => Method::Get,
         };
         let mut req = HttpsRequest::new(method, url);
@@ -1251,9 +1257,10 @@ mod native_tests {
                 self.0.unpark();
             }
         }
-        let waker = std::task::Waker::from(std::sync::Arc::new(ThreadWaker(std::thread::current())));
+        let waker =
+            std::task::Waker::from(std::sync::Arc::new(ThreadWaker(std::thread::current())));
         let mut cx = Context::from_waker(&waker);
-        let mut fut = Box::pin(fut);
+        let mut fut = std::pin::pin!(fut);
         loop {
             match fut.as_mut().poll(&mut cx) {
                 Poll::Ready(v) => return v,
@@ -1264,7 +1271,8 @@ mod native_tests {
 
     #[test]
     fn stream_blocking_yields_body_in_chunks() {
-        let pieces: Vec<&'static [u8]> = vec![b"data: one\n\n", b"data: two\n\n", b"data: [DONE]\n\n"];
+        let pieces: Vec<&'static [u8]> =
+            vec![b"data: one\n\n", b"data: two\n\n", b"data: [DONE]\n\n"];
         let total: usize = pieces.iter().map(|p| p.len()).sum();
         let port = serve_pieces(pieces, total);
         let req = HttpsRequest::get(format!("http://127.0.0.1:{port}/"))
@@ -1282,7 +1290,10 @@ mod native_tests {
             "body arrived in pieces, got {} chunk(s)",
             chunks.len()
         );
-        assert_eq!(chunks.concat(), b"data: one\n\ndata: two\n\ndata: [DONE]\n\n");
+        assert_eq!(
+            chunks.concat(),
+            b"data: one\n\ndata: two\n\ndata: [DONE]\n\n"
+        );
     }
 
     #[test]
@@ -1358,8 +1369,8 @@ mod native_tests {
     /// comes back as a response, not a transport error.
     #[test]
     fn live_https_404_is_data() {
-        let req =
-            HttpsRequest::get("https://example.com/https-transport-no-such-page").timeout_ms(20_000);
+        let req = HttpsRequest::get("https://example.com/https-transport-no-such-page")
+            .timeout_ms(20_000);
         let resp = send_blocking(&req).expect("live HTTPS GET (404 path)");
         assert_eq!(resp.status, 404);
     }
@@ -1380,7 +1391,7 @@ mod organelle_tests {
 
     #[test]
     fn manifest_validates() {
-        let m = serde_json::to_value(&manifest()).unwrap();
+        let m = serde_json::to_value(manifest()).unwrap();
         assert!(organelle_manifest::validate_manifest_json(&m).is_ok());
     }
 

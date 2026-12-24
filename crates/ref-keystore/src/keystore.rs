@@ -97,7 +97,7 @@ impl KdfParams {
         }
     }
 
-    fn to_params(&self) -> Result<Params, KeystoreError> {
+    fn to_params(self) -> Result<Params, KeystoreError> {
         Params::new(self.m_cost_kib, self.t_cost, self.p_cost, Some(32))
             .map_err(|_| KeystoreError::Kdf)
     }
@@ -137,15 +137,15 @@ pub enum KeystoreError {
 
 /// Derive a 32-byte AEAD key from a passphrase + salt via Argon2id (memory-hard),
 /// using the cost parameters recorded in the keystore file.
-fn derive_key(
-    passphrase: &[u8],
-    salt: &[u8],
-    params: &Params,
-) -> Result<[u8; 32], KeystoreError> {
+fn derive_key(passphrase: &[u8], salt: &[u8], params: &Params) -> Result<[u8; 32], KeystoreError> {
     let mut out = [0u8; 32];
-    Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params.clone())
-        .hash_password_into(passphrase, salt, &mut out)
-        .map_err(|_| KeystoreError::Kdf)?;
+    Argon2::new(
+        argon2::Algorithm::Argon2id,
+        argon2::Version::V0x13,
+        params.clone(),
+    )
+    .hash_password_into(passphrase, salt, &mut out)
+    .map_err(|_| KeystoreError::Kdf)?;
     Ok(out)
 }
 
@@ -256,10 +256,7 @@ impl Keystore {
     /// Create a fresh keystore with explicit Argon2id cost parameters. The
     /// parameters are recorded in the file, so the file stays decryptable
     /// even after this build's defaults change.
-    pub fn create_with_params(
-        passphrase: &str,
-        kdf: KdfParams,
-    ) -> Result<Self, KeystoreError> {
+    pub fn create_with_params(passphrase: &str, kdf: KdfParams) -> Result<Self, KeystoreError> {
         kdf.to_params()?; // validate before doing any work
         let mut ks = Keystore {
             file: KeystoreFile {

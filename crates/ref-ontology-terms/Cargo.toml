@@ -2,6 +2,9 @@
 name = "ref-ontology-terms"
 version = "1.0.0"
 edition = "2021"
+description = "GO-50 ontology term store + canonical TernaryValence"
+license.workspace = true
+repository.workspace = true
 
 [features]
 default = ["organelle"]

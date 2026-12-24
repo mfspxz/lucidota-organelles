@@ -2,6 +2,9 @@
 name = "ref-gtfs-rt-decode"
 version = "1.0.0"
 edition = "2021"
+description = "GTFS-Realtime protobuf decoder (vehicles / trips / alerts); byte-parity port of the translink-repeater gtfsrt.js"
+license.workspace = true
+repository.workspace = true
 
 [features]
 default = ["organelle"]

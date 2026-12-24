@@ -215,8 +215,9 @@ impl CooldownPolicy {
         let n = open_count.max(1);
         match self {
             CooldownPolicy::Fixed { cooldown_ms } => *cooldown_ms,
-            CooldownPolicy::Linear { base_ms, step_ms } => base_ms
-                .saturating_add(step_ms.saturating_mul(i64::from(n - 1))),
+            CooldownPolicy::Linear { base_ms, step_ms } => {
+                base_ms.saturating_add(step_ms.saturating_mul(i64::from(n - 1)))
+            }
             CooldownPolicy::Exponential {
                 base_ms,
                 factor,
@@ -243,9 +244,7 @@ impl CooldownPolicy {
             CooldownPolicy::Fixed { cooldown_ms } if *cooldown_ms < 0 => {
                 Err(invalid("cooldown_ms must be >= 0"))
             }
-            CooldownPolicy::Linear { base_ms, step_ms }
-                if *base_ms < 0 || *step_ms < 0 =>
-            {
+            CooldownPolicy::Linear { base_ms, step_ms } if *base_ms < 0 || *step_ms < 0 => {
                 Err(invalid("linear cooldown base_ms/step_ms must be >= 0"))
             }
             CooldownPolicy::Exponential {
@@ -714,7 +713,11 @@ impl Breaker {
         self.cooldown_until_ms = None;
         self.probes_in_flight = 0;
         self.probe_successes = 0;
-        self.push_trace(now_ms, trace_event::RESET, serde_json::json!({"kind": "breaker"}));
+        self.push_trace(
+            now_ms,
+            trace_event::RESET,
+            serde_json::json!({"kind": "breaker"}),
+        );
     }
 
     pub fn snapshot(&self, now_ms: i64) -> BreakerSnapshot {
@@ -985,7 +988,11 @@ impl QuotaMeter {
         self.window_start = None;
         self.used = 0;
         self.events.clear();
-        self.push_trace(now_ms, trace_event::RESET, serde_json::json!({"kind": "quota"}));
+        self.push_trace(
+            now_ms,
+            trace_event::RESET,
+            serde_json::json!({"kind": "quota"}),
+        );
     }
 
     pub fn snapshot(&self, now_ms: i64) -> QuotaSnapshot {
@@ -1025,7 +1032,10 @@ impl SyncBreaker {
     }
 
     pub fn admit(&self, now_ms: i64) -> Admission {
-        self.inner.lock().expect("breaker lock poisoned").admit(now_ms)
+        self.inner
+            .lock()
+            .expect("breaker lock poisoned")
+            .admit(now_ms)
     }
 
     pub fn record_success(&self, now_ms: i64) {
@@ -1150,7 +1160,7 @@ fn manifest() -> OrganelleManifest {
                         }
                     }
                 }),
-                mutation_class: write.clone(),
+                mutation_class: write,
                 required_capability: cap.clone(),
             },
             Contract {
@@ -1167,49 +1177,49 @@ fn manifest() -> OrganelleManifest {
                         }
                     }
                 }),
-                mutation_class: write.clone(),
+                mutation_class: write,
                 required_capability: cap.clone(),
             },
             Contract {
                 op: "admit".to_string(),
                 description: "admit {name, now_ms} -> {admission: allowed|allowed_probe|denied, retry_at_ms?, reason?}; performs the open -> half-open transition when the cooldown has elapsed".to_string(),
                 input_schema: obj(&["name", "now_ms"], vec![prop("name", "string")]),
-                mutation_class: write.clone(),
+                mutation_class: write,
                 required_capability: cap.clone(),
             },
             Contract {
                 op: "record_success".to_string(),
                 description: "record_success {name, now_ms} — report a successful call to the named breaker".to_string(),
                 input_schema: obj(&["name", "now_ms"], vec![prop("name", "string")]),
-                mutation_class: write.clone(),
+                mutation_class: write,
                 required_capability: cap.clone(),
             },
             Contract {
                 op: "record_failure".to_string(),
                 description: "record_failure {name, now_ms, jitter_ms?} — report a failed call; jitter_ms is the caller's sampled cooldown jitter (signed), an input so replays reproduce live timing".to_string(),
                 input_schema: obj(&["name", "now_ms"], vec![prop("name", "string"), prop("jitter_ms", "integer")]),
-                mutation_class: write.clone(),
+                mutation_class: write,
                 required_capability: cap.clone(),
             },
             Contract {
                 op: "try_consume".to_string(),
                 description: "try_consume {name, now_ms, units} -> {granted, used, remaining, retry_at_ms?, window_start_ms?, window_end_ms?}; all-or-nothing, atomic check-and-consume".to_string(),
                 input_schema: obj(&["name", "now_ms", "units"], vec![prop("name", "string"), prop("units", "integer")]),
-                mutation_class: write.clone(),
+                mutation_class: write,
                 required_capability: cap.clone(),
             },
             Contract {
                 op: "available".to_string(),
                 description: "available {name, now_ms} -> {available}; a peek — records nothing".to_string(),
                 input_schema: obj(&["name", "now_ms"], vec![prop("name", "string")]),
-                mutation_class: read.clone(),
+                mutation_class: read,
                 required_capability: None,
             },
             Contract {
                 op: "state".to_string(),
                 description: "state {name?, now_ms} -> breaker/quota snapshots for the named subject, or for every configured subject when name is omitted".to_string(),
                 input_schema: obj(&["now_ms"], vec![prop("name", "string")]),
-                mutation_class: read.clone(),
+                mutation_class: read,
                 required_capability: None,
             },
             Contract {
@@ -1318,10 +1328,8 @@ impl Organelle for BreakerQuotaOrganelle {
         match op {
             "configure_breaker" => {
                 let name = req_name(&input)?;
-                let config: BreakerConfig =
-                    serde_json::from_value(input["config"].clone()).map_err(|e| {
-                        OrganelleError::new("rejected", format!("breaker config: {e}"))
-                    })?;
+                let config: BreakerConfig = serde_json::from_value(input["config"].clone())
+                    .map_err(|e| OrganelleError::new("rejected", format!("breaker config: {e}")))?;
                 let now = input["now_ms"].as_i64().unwrap_or(0);
                 let breaker = Breaker::new(name, config, now)
                     .map_err(|e| OrganelleError::new("rejected", e.to_string()))?;
@@ -1333,9 +1341,7 @@ impl Organelle for BreakerQuotaOrganelle {
             "configure_quota" => {
                 let name = req_name(&input)?;
                 let config: QuotaConfig = serde_json::from_value(input["config"].clone())
-                    .map_err(|e| {
-                        OrganelleError::new("rejected", format!("quota config: {e}"))
-                    })?;
+                    .map_err(|e| OrganelleError::new("rejected", format!("quota config: {e}")))?;
                 let now = input["now_ms"].as_i64().unwrap_or(0);
                 let quota = QuotaMeter::new(name, config, now)
                     .map_err(|e| OrganelleError::new("rejected", e.to_string()))?;
@@ -1462,7 +1468,9 @@ mod tests {
         BreakerConfig {
             failure_threshold: 3,
             window_ms: 60_000,
-            cooldown: CooldownPolicy::Fixed { cooldown_ms: 30_000 },
+            cooldown: CooldownPolicy::Fixed {
+                cooldown_ms: 30_000,
+            },
             half_open_max_probes: 1,
             half_open_successes_to_close: 1,
         }
@@ -1549,10 +1557,7 @@ mod tests {
         }
         assert_eq!(b.snapshot(2).state, BreakerState::Open);
         // One ms before the cooldown ends: still denied.
-        assert!(matches!(
-            b.admit(30_001),
-            Admission::Denied { .. }
-        ));
+        assert!(matches!(b.admit(30_001), Admission::Denied { .. }));
         // At the boundary: half-open, one probe admitted.
         assert_eq!(b.admit(30_002), Admission::AllowedProbe);
         assert_eq!(b.snapshot(30_002).state, BreakerState::HalfOpen);
@@ -1768,7 +1773,14 @@ mod tests {
             let mut b = Breaker::new("lane", breaker_config(), 0).unwrap();
             let mut q = QuotaMeter::new("rows", fixed_quota(10, 60_000), 0).unwrap();
             let mut log = Vec::new();
-            for (t, ok) in [(0, false), (100, false), (200, true), (300, false), (400, false), (500, false)] {
+            for (t, ok) in [
+                (0, false),
+                (100, false),
+                (200, true),
+                (300, false),
+                (400, false),
+                (500, false),
+            ] {
                 log.push(json!(b.admit(t)));
                 if ok {
                     b.record_success(t);
@@ -1791,14 +1803,19 @@ mod tests {
             }))
             .unwrap()
         }
-        assert_eq!(run(), run(), "same script + same configs must replay byte-identically");
+        assert_eq!(
+            run(),
+            run(),
+            "same script + same configs must replay byte-identically"
+        );
     }
 
     // (e) Concurrent callers cannot overshoot the quota:
     // check-and-consume is atomic under the wrapper's mutex.
     #[test]
     fn concurrent_quota_never_overshoots() {
-        let quota = SyncQuota::new(QuotaMeter::new("shared", fixed_quota(1_000, 3_600_000), 0).unwrap());
+        let quota =
+            SyncQuota::new(QuotaMeter::new("shared", fixed_quota(1_000, 3_600_000), 0).unwrap());
         let granted = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         std::thread::scope(|s| {
             for _ in 0..16 {
@@ -1872,7 +1889,9 @@ mod tests {
         };
         assert!(QuotaMeter::new("x", badq, 0).is_err());
         let empty_schedule = BreakerConfig {
-            cooldown: CooldownPolicy::Schedule { cooldowns_ms: vec![] },
+            cooldown: CooldownPolicy::Schedule {
+                cooldowns_ms: vec![],
+            },
             ..breaker_config()
         };
         assert!(Breaker::new("x", empty_schedule, 0).is_err());
@@ -1903,7 +1922,7 @@ mod tests {
     #[cfg(feature = "organelle")]
     #[test]
     fn manifest_validates() {
-        let m = serde_json::to_value(&manifest()).unwrap();
+        let m = serde_json::to_value(manifest()).unwrap();
         assert!(organelle_manifest::validate_manifest_json(&m).is_ok());
     }
 
@@ -1945,9 +1964,15 @@ mod tests {
         assert_eq!(denied["denied"]["reason"], json!("breaker_open"));
         assert_eq!(denied["denied"]["retry_at_ms"], json!(5_002));
 
-        let dry = call("try_consume", json!({"name": "rows", "now_ms": 0, "units": 2}));
+        let dry = call(
+            "try_consume",
+            json!({"name": "rows", "now_ms": 0, "units": 2}),
+        );
         assert_eq!(dry["granted"], json!(true));
-        let denied_q = call("try_consume", json!({"name": "rows", "now_ms": 1, "units": 1}));
+        let denied_q = call(
+            "try_consume",
+            json!({"name": "rows", "now_ms": 1, "units": 1}),
+        );
         assert_eq!(denied_q["granted"], json!(false));
 
         // Unknown subjects fail closed.

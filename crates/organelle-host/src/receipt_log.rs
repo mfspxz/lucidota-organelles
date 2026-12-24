@@ -24,12 +24,45 @@
 //!
 //! No hand-rolled crypto: record integrity rides on the receipt's own
 //! content-addressed id (sha256, computed in `Receipt::compute_id`).
+//!
+//! Group commit (opt-in, `ReceiptLog::append_batch` / `PendingBatch`):
+//! records stream unsynced and ONE sync commits the group; a record is
+//! acknowledged only when its covering sync completes, so the
+//! durability of an acked record is identical to per-record `append`.
+//! Submission is never acknowledgement: unacked submissions remain the
+//! caller's to retain/retry until a `BatchAck` covers them.
 
 use crate::Receipt;
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+
+/// Patch 0009 (lane5 PROVEN #2): exclusive non-blocking flock on a
+/// log file, held for the log's lifetime via a cloned fd (so the
+/// cfg-gated `__test_break` file swap cannot release it). A second
+/// writer — another bin, or a second open in this process — is
+/// refused at open instead of interleaving appends / truncating a
+/// peer's torn tail. flock is per open-file-description and is
+/// released by the kernel on process death, so crash recovery is
+/// unaffected. Local filesystem assumed: flock over NFS is
+/// best-effort and deployment must not share logs over NFS.
+fn lock_exclusive(file: &File, path: &Path, kind: &str) -> Result<File, String> {
+    let lock = file
+        .try_clone()
+        .map_err(|e| format!("{kind} log lock clone {}: {e}", path.display()))?;
+    let rc = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        let e = std::io::Error::last_os_error();
+        return Err(format!(
+            "{kind} log {} is already locked by another writer ({e}): \
+             refusing second writer",
+            path.display()
+        ));
+    }
+    Ok(lock)
+}
 
 /// Magic prefix of every log record. Versioned so a future format change
 /// fails loudly instead of misparsing.
@@ -99,6 +132,8 @@ impl ReceiptAnchor {
 /// `write_all` calls followed by `sync_all`; recovery truncates torn tails.
 pub struct ReceiptLog {
     file: File,
+    /// Held flock (patch 0009); dropping the log releases it.
+    _lock: File,
     /// Canonical absolute path of the log file (resolved under an approved
     /// write root by the caller).
     pub path: PathBuf,
@@ -112,11 +147,16 @@ impl ReceiptLog {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(path)
             .map_err(|e| format!("receipt log open {}: {e}", path.display()))?;
+        // Lock BEFORE recovery repair: a refused second writer must
+        // not truncate the live writer's torn tail.
+        let lock = lock_exclusive(&file, path, "receipt")?;
         let recovery = scan_and_repair(&file, path)?;
         let mut log = ReceiptLog {
             file,
+            _lock: lock,
             path: path.to_path_buf(),
         };
         log.file
@@ -130,6 +170,7 @@ impl ReceiptLog {
     /// /dev/full, so the next append fails with ENOSPC. Lets tests prove
     /// the host fails closed (poisons itself) instead of serving receipts
     /// that are not durable. Not for production use.
+    #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     pub fn __test_break(&mut self) {
         if let Ok(broken) = OpenOptions::new().write(true).open("/dev/full") {
@@ -140,18 +181,196 @@ impl ReceiptLog {
     /// Append one receipt and fsync before returning. Callers must treat
     /// the receipt id as durable only after this returns `Ok`.
     pub fn append(&mut self, r: &Receipt) -> Result<(), String> {
-        let body = serde_json::to_vec(r).map_err(|e| format!("receipt log serialize: {e}"))?;
-        let mut buf = Vec::with_capacity(12 + body.len());
-        buf.extend_from_slice(LOG_MAGIC);
-        buf.extend_from_slice(&(body.len() as u64).to_le_bytes());
-        buf.extend_from_slice(&body);
-        self.file
-            .write_all(&buf)
-            .map_err(|e| format!("receipt log write {}: {e}", self.path.display()))?;
+        let body = self.serialize_capped(r, "append")?;
+        self.write_frame(&body)?;
         self.file
             .sync_all()
             .map_err(|e| format!("receipt log fsync {}: {e}", self.path.display()))?;
         Ok(())
+    }
+
+    /// Group commit (opt-in): submit every record in `records` unsynced,
+    /// then make the whole group durable with ONE `sync_all`. The
+    /// returned [`BatchAck`] is issued only after that sync completes,
+    /// so "acked ⇒ durable" is identical to [`ReceiptLog::append`]:
+    /// every record the ack covers survives exactly the crashes the
+    /// per-record path survives. Records are validated (serialization +
+    /// the per-record MAX_RECORD_BYTES cap) and framed one at a time,
+    /// streaming — the group is never buffered whole in memory.
+    ///
+    /// On `Err` the batch is NOT acked: frames before the failing
+    /// record may already be written (unacked submissions — the caller
+    /// still owns them and must reconcile against recovery, exactly
+    /// like the unacked tail of a crashed batch; see [`PendingBatch`]).
+    /// The failing record itself is never written: its validation and
+    /// cap check run before its frame.
+    // Group-commit API: load-bearing design, no in-crate caller yet
+    // (host adoption assessed in ROUND-ORL1-GROUP-COMMIT.md). Kept
+    // deliberately; silence dead_code like the effect-state API below.
+    #[allow(dead_code)]
+    pub fn append_batch(&mut self, records: &[Receipt]) -> Result<BatchAck, String> {
+        let mut batch = self.begin_batch();
+        for r in records {
+            batch.submit(r)?;
+        }
+        batch.commit()
+    }
+
+    /// Begin a streaming group-commit batch over this log. See
+    /// [`PendingBatch`] for the submission/acknowledgement contract.
+    #[allow(dead_code)]
+    pub fn begin_batch(&mut self) -> PendingBatch<'_> {
+        PendingBatch {
+            log: self,
+            count: 0,
+            head_id: None,
+            failed: None,
+        }
+    }
+
+    /// Serialize a receipt and enforce at append the same cap recovery
+    /// enforces at open (`len > MAX_RECORD_BYTES` is corruption there):
+    /// reject BEFORE writing anything, so an oversized receipt can
+    /// never make the log unloadable at next open.
+    fn serialize_capped(&self, r: &Receipt, ctx: &str) -> Result<Vec<u8>, String> {
+        let body = serde_json::to_vec(r).map_err(|e| format!("receipt log serialize: {e}"))?;
+        if body.len() as u64 > MAX_RECORD_BYTES {
+            return Err(format!(
+                "receipt log {ctx} {}: record body {} bytes exceeds MAX_RECORD_BYTES {}",
+                self.path.display(),
+                body.len(),
+                MAX_RECORD_BYTES
+            ));
+        }
+        Ok(body)
+    }
+
+    /// Write one framed record WITHOUT syncing. Durability is the
+    /// caller's next step (`append` syncs immediately; a batch syncs
+    /// once at commit).
+    fn write_frame(&mut self, body: &[u8]) -> Result<(), String> {
+        let mut buf = Vec::with_capacity(12 + body.len());
+        buf.extend_from_slice(LOG_MAGIC);
+        buf.extend_from_slice(&(body.len() as u64).to_le_bytes());
+        buf.extend_from_slice(body);
+        self.file
+            .write_all(&buf)
+            .map_err(|e| format!("receipt log write {}: {e}", self.path.display()))
+    }
+}
+
+/// Acknowledgement that a batch of receipts is durable: issued by
+/// [`PendingBatch::commit`] ONLY after the `sync_all` covering the
+/// whole batch has completed. An acked record carries exactly the
+/// durability guarantee of a receipt appended via
+/// [`ReceiptLog::append`] — no more, no less. If you do not hold a
+/// `BatchAck` covering a record, that record is NOT acknowledged,
+/// however it was submitted.
+// Group-commit API (see `append_batch`): no in-crate caller yet.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchAck {
+    /// How many records the covering sync made durable.
+    pub count: usize,
+    /// Id of the last record in the batch — the chain head this ack
+    /// covers. Every record in the batch, up to and including this
+    /// one, is durable.
+    pub head_id: String,
+}
+
+/// Marker that one record's frame was written into a pending batch's
+/// UNSYNCED stream. This is **not** an acknowledgement: the record is
+/// not durable, and if the process dies before the batch commits it
+/// may or may not survive — the caller still owns it and must retain
+/// it for retry/reconciliation until a [`BatchAck`] covers it.
+// Group-commit API (see `append_batch`): no in-crate caller yet.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Submitted {
+    /// 1-based position of the record within its batch.
+    pub position: usize,
+}
+
+/// A pending group-commit batch (see [`ReceiptLog::begin_batch`]).
+///
+/// Submissions stream to the log file unsynced; ONE `sync_all` at
+/// [`commit`](PendingBatch::commit) makes the whole group durable and
+/// produces the [`BatchAck`]. Dropping a `PendingBatch` without
+/// committing is the crash case: submitted frames may be present in
+/// the file (recovery loads any complete frames it finds) but they
+/// were never acked, so the caller must reconcile them against
+/// recovery rather than assume either presence or absence.
+///
+/// Fail-closed: the first failed submission poisons the batch — later
+/// submissions and the commit itself refuse. The failing record
+/// itself is never framed: its validation and cap check run before
+/// its frame is written.
+// Group-commit API (see `append_batch`): no in-crate caller yet.
+#[allow(dead_code)]
+pub struct PendingBatch<'a> {
+    log: &'a mut ReceiptLog,
+    count: usize,
+    head_id: Option<String>,
+    failed: Option<String>,
+}
+
+#[allow(dead_code)]
+impl PendingBatch<'_> {
+    /// Write one record's frame into the batch, unsynced. The returned
+    /// [`Submitted`] proves nothing but a successful write — see its
+    /// docs. The record is acknowledged only when the batch's
+    /// [`commit`](PendingBatch::commit) returns a [`BatchAck`]
+    /// covering it.
+    pub fn submit(&mut self, r: &Receipt) -> Result<Submitted, String> {
+        if let Some(e) = &self.failed {
+            return Err(format!("receipt log batch: already failed: {e}"));
+        }
+        let body = match self.log.serialize_capped(r, "batch submit") {
+            Ok(b) => b,
+            Err(e) => {
+                self.failed = Some(e.clone());
+                return Err(e);
+            }
+        };
+        if let Err(e) = self.log.write_frame(&body) {
+            self.failed = Some(e.clone());
+            return Err(e);
+        }
+        self.count += 1;
+        self.head_id = Some(r.id.clone());
+        Ok(Submitted {
+            position: self.count,
+        })
+    }
+
+    /// How many records have been submitted (and not yet acked).
+    pub fn submitted_count(&self) -> usize {
+        self.count
+    }
+
+    /// Sync once, making every submitted record durable, and return
+    /// the [`BatchAck`] covering them. This is the ONLY point at which
+    /// batch records become acknowledged. An empty batch refuses (an
+    /// ack covering nothing would be a vacuous truth), as does a
+    /// poisoned batch; a failed sync returns `Err` and NO ack — the
+    /// records remain the caller's to reconcile.
+    pub fn commit(self) -> Result<BatchAck, String> {
+        if let Some(e) = &self.failed {
+            return Err(format!("receipt log batch: already failed: {e}"));
+        }
+        if self.count == 0 {
+            return Err(
+                "receipt log batch commit: empty batch — nothing to acknowledge".to_string(),
+            );
+        }
+        self.log
+            .file
+            .sync_all()
+            .map_err(|e| format!("receipt log fsync {}: {e}", self.log.path.display()))?;
+        Ok(BatchAck {
+            count: self.count,
+            head_id: self.head_id.unwrap(),
+        })
     }
 }
 
@@ -175,8 +394,8 @@ impl ReceiptLog {
 /// reconcile, never blindly re-execute) and PROVEN (confirmed with a
 /// digest; a conflicting digest is refused).
 // Effect-state log API: load-bearing design (dispatch-side mirror over the
-// same file), no in-crate caller yet. Kept deliberately; silence dead_code.
-#[allow(dead_code)]
+// same file). Wired into the host call path by M40-E2: reserve before
+// handle(), confirm after the receipt is durable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostEffectState {
     Unknown {
@@ -215,24 +434,25 @@ struct EffectFileReceipt {
 /// transition is reported done. Torn-final-line repair mirrors
 /// [`ReceiptLog`]: a crash mid-append truncates, a complete-but-bad
 /// record fails closed.
-// Part of the effect-state log API (see HostEffectState above).
-#[allow(dead_code)]
 pub struct EffectStateLog {
     file: File,
+    /// Held flock (patch 0009); dropping the log releases it.
+    _lock: File,
     pub path: PathBuf,
     states: std::collections::HashMap<String, HostEffectState>,
 }
 
-// Part of the effect-state log API (see HostEffectState above).
-#[allow(dead_code)]
 impl EffectStateLog {
     pub fn open(path: &Path) -> Result<Self, String> {
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(path)
             .map_err(|e| format!("effect log open {}: {e}", path.display()))?;
+        // Lock BEFORE read/repair (patch 0009), as ReceiptLog::open.
+        let lock = lock_exclusive(&file, path, "effect")?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)
             .map_err(|e| format!("effect log read {}: {e}", path.display()))?;
@@ -244,7 +464,23 @@ impl EffectStateLog {
             offset += line.len();
             let text = match std::str::from_utf8(line) {
                 Ok(t) => t.trim_end_matches(['\n', '\r']),
-                Err(_) => break, // torn non-UTF8 tail: truncate below
+                Err(_) => {
+                    // Same torn-tail rule as the JSON path below: only a
+                    // partial FINAL line (no trailing newline) is a crash
+                    // artifact. Invalid UTF-8 anywhere else — including a
+                    // complete final line — is corruption: fail closed
+                    // WITHOUT truncating, so valid records after the bad
+                    // line are never silently discarded.
+                    let torn_tail = offset >= bytes.len() && !line.ends_with(b"\n");
+                    if torn_tail {
+                        break;
+                    }
+                    return Err(format!(
+                        "effect log {}: invalid UTF-8 at byte {line_start}: \
+                         corruption — refusing to load",
+                        path.display()
+                    ));
+                }
             };
             if text.is_empty() {
                 good_end = offset;
@@ -335,6 +571,7 @@ impl EffectStateLog {
             .map_err(|e| format!("effect log seek {}: {e}", path.display()))?;
         Ok(Self {
             file,
+            _lock: lock,
             path: path.to_path_buf(),
             states,
         })
@@ -414,6 +651,55 @@ impl EffectStateLog {
 
     pub fn state(&self, key: &str) -> Option<&HostEffectState> {
         self.states.get(key)
+    }
+
+    /// Largest trailing `:{seq}` among recovered `host:` effect keys
+    /// (patch 0009): the host seeds its per-process effect counter
+    /// past this on attach, so even a boot-nonce repeat cannot
+    /// regenerate a recovered key. Foreign keys are ignored.
+    pub fn max_host_seq(&self) -> u64 {
+        self.states
+            .keys()
+            .filter(|k| k.starts_with("host:"))
+            .filter_map(|k| k.rsplit(':').next()?.parse::<u64>().ok())
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Keys still UNKNOWN (reserved, never confirmed): effects that may
+    /// have happened without a durable outcome. Startup reconciliation
+    /// surface — these must be reconciled, never blindly re-executed.
+    pub fn unknown_keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self
+            .states
+            .iter()
+            .filter(|(_, s)| matches!(s, HostEffectState::Unknown { .. }))
+            .map(|(k, _)| k.clone())
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    /// Keys confirmed PROVEN, sorted.
+    pub fn proven_keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self
+            .states
+            .iter()
+            .filter(|(_, s)| matches!(s, HostEffectState::Proven { .. }))
+            .map(|(k, _)| k.clone())
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    /// Test hook: break the log so the next append fails, mirroring
+    /// `ReceiptLog::__test_break`.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn __test_break(&mut self) {
+        if let Ok(broken) = OpenOptions::new().write(true).open("/dev/full") {
+            self.file = broken;
+        }
     }
 }
 
@@ -649,6 +935,19 @@ mod effect_state_tests {
     }
 
     #[test]
+    fn second_writer_refused_while_first_holds_lock() {
+        // Patch 0009: flock held for log lifetime; concurrent second
+        // open (same process here, another bin in production) fails.
+        let path = tmp_path("lock");
+        let _ = std::fs::remove_file(&path);
+        let log = EffectStateLog::open(&path).unwrap();
+        assert!(EffectStateLog::open(&path).is_err());
+        drop(log);
+        let _log2 = EffectStateLog::open(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn reads_dispatch_schema_records() {
         // The dispatch writer's records carry extra fields (effect kind,
         // task id, attempt, full receipt object); the host reader must
@@ -694,6 +993,388 @@ mod effect_state_tests {
             log.state("torn:1"),
             Some(&HostEffectState::Unknown { reserved_ms: 7 })
         );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn mid_file_invalid_utf8_refuses_recovery_without_modifying_file() {
+        // Regression (ORL1-2 fix c): a non-UTF-8 line MID-file used to
+        // truncate the file at that point, silently discarding every
+        // valid record after it. Now: open must fail closed and the
+        // file must be byte-identical afterwards.
+        let path = tmp_path("mid-utf8");
+        let _ = std::fs::remove_file(&path);
+        let mut content = Vec::new();
+        content
+            .extend_from_slice(b"{\"op\":\"reserve\",\"key\":\"mid:before\",\"reserved_ms\":1}\n");
+        content.extend_from_slice(b"\xff\xfe not utf-8\n");
+        content
+            .extend_from_slice(b"{\"op\":\"reserve\",\"key\":\"mid:after\",\"reserved_ms\":2}\n");
+        std::fs::write(&path, &content).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(EffectStateLog::open(&path).is_err());
+        let after = std::fs::read(&path).unwrap();
+        assert_eq!(
+            before, after,
+            "failed open must not modify the file (no silent truncation)"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn torn_tail_invalid_utf8_still_recovers_valid_prefix() {
+        // The legitimate crash artifact: a partial final line that is
+        // not valid UTF-8 (and has no trailing newline) is a torn tail —
+        // the valid prefix still recovers and the tail is truncated,
+        // exactly like the torn-JSON path.
+        let path = tmp_path("torn-utf8");
+        let _ = std::fs::remove_file(&path);
+        let valid = b"{\"op\":\"reserve\",\"key\":\"tornutf8:1\",\"reserved_ms\":9}\n".to_vec();
+        {
+            let mut content = valid.clone();
+            content.extend_from_slice(b"\xff\xfe partial write, no newline");
+            std::fs::write(&path, &content).unwrap();
+        }
+        let log = EffectStateLog::open(&path).unwrap();
+        assert_eq!(
+            log.state("tornutf8:1"),
+            Some(&HostEffectState::Unknown { reserved_ms: 9 })
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), valid);
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod receipt_log_tests {
+    use super::*;
+
+    fn tmp_path(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("lucidota-host-receipts-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        dir.join(format!("{tag}.orl1"))
+    }
+
+    /// A chain-valid receipt whose serialized body is exactly `target`
+    /// bytes (the `note` field absorbs the size; 'x' needs no JSON
+    /// escaping, so body length is linear in note length).
+    fn receipt_with_body_len(seq: u64, prev: &str, target: usize) -> Receipt {
+        let mut r = Receipt {
+            id: "0".repeat(64),
+            ts: "2026-11-29T00:00:00Z".to_string(),
+            seq,
+            kind: crate::ReceiptKind::Invocation,
+            codon: "test".to_string(),
+            op: "append".to_string(),
+            manifest_version: "1.0.0".to_string(),
+            caller: "test".to_string(),
+            granted_capabilities: Vec::new(),
+            transport: None,
+            input_hash: "sha256:input".to_string(),
+            output_hash: "sha256:output".to_string(),
+            verdict: crate::CallVerdict::Ok,
+            valence: organelle_manifest::Valence::Proven,
+            typed_outcome: None,
+            prev: prev.to_string(),
+            note: Some(String::new()),
+        };
+        let base = serde_json::to_vec(&r).unwrap().len();
+        assert!(target >= base, "target {target} below base body {base}");
+        r.note = Some("x".repeat(target - base));
+        r.id = r.compute_id();
+        assert_eq!(serde_json::to_vec(&r).unwrap().len(), target);
+        r
+    }
+
+    /// `n` chain-valid receipts of exactly `body_len` bytes each,
+    /// starting at (`seq0`, `prev0`).
+    fn chain(seq0: u64, prev0: &str, n: usize, body_len: usize) -> Vec<Receipt> {
+        let mut out = Vec::with_capacity(n);
+        let mut prev = prev0.to_string();
+        for i in 0..n {
+            let r = receipt_with_body_len(seq0 + i as u64, &prev, body_len);
+            prev = r.id.clone();
+            out.push(r);
+        }
+        out
+    }
+
+    #[test]
+    fn second_writer_refused_while_first_holds_lock() {
+        // Patch 0009 flock, receipt side.
+        let path = tmp_path("lock");
+        let _ = std::fs::remove_file(&path);
+        let (log, _) = ReceiptLog::open(&path).unwrap();
+        assert!(ReceiptLog::open(&path).is_err());
+        drop(log);
+        let (_log2, _) = ReceiptLog::open(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn oversized_append_rejected_before_writing() {
+        // Regression (ORL1-2 fix b): append used to write records that
+        // recovery would refuse (`len > MAX_RECORD_BYTES`), making the
+        // log unloadable at next open. Now the oversized append must
+        // error BEFORE writing — file length and hash unchanged.
+        let path = tmp_path("oversized");
+        let _ = std::fs::remove_file(&path);
+        let (mut log, _) = ReceiptLog::open(&path).unwrap();
+        let first = receipt_with_body_len(1, "GENESIS", 512);
+        let first_id = first.id.clone();
+        log.append(&first).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let before_hash = organelle_manifest::sha256_hex(&before);
+
+        let big = receipt_with_body_len(2, &first_id, MAX_RECORD_BYTES as usize + 1);
+        let err = log.append(&big).unwrap_err();
+        assert!(
+            err.contains("MAX_RECORD_BYTES"),
+            "error must name the cap, got: {err}"
+        );
+
+        let after = std::fs::read(&path).unwrap();
+        assert_eq!(after.len(), before.len(), "file length must not change");
+        assert_eq!(
+            organelle_manifest::sha256_hex(&after),
+            before_hash,
+            "file hash must not change"
+        );
+        assert_eq!(before, after);
+        drop(log);
+        // And the log still loads cleanly with just the first receipt.
+        let (_, recovery) = ReceiptLog::open(&path).unwrap();
+        assert_eq!(recovery.outcome, RecoveryOutcome::Loaded { count: 1 });
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn append_at_exact_cap_boundary_accepted_and_reloads() {
+        // Boundary parity with recovery: scan_and_repair rejects only
+        // `len > MAX_RECORD_BYTES`, so a body of exactly MAX_RECORD_BYTES
+        // must append successfully AND reload cleanly.
+        let path = tmp_path("cap-boundary");
+        let _ = std::fs::remove_file(&path);
+        let (mut log, _) = ReceiptLog::open(&path).unwrap();
+        let r = receipt_with_body_len(1, "GENESIS", MAX_RECORD_BYTES as usize);
+        log.append(&r).unwrap();
+        drop(log);
+        let (_, recovery) = ReceiptLog::open(&path).unwrap();
+        assert_eq!(recovery.outcome, RecoveryOutcome::Loaded { count: 1 });
+        assert_eq!(recovery.receipts[0].id, r.id);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn batch_group_sizes_commit_and_reload() {
+        // Group commit at the Round-3 group sizes: one ack covers the
+        // whole group, and recovery reloads exactly the submitted
+        // chain, in order.
+        for g in [1usize, 16, 64, 256] {
+            let path = tmp_path(&format!("batch-g{g}"));
+            let _ = std::fs::remove_file(&path);
+            let (mut log, _) = ReceiptLog::open(&path).unwrap();
+            let recs = chain(1, "GENESIS", g, 512);
+            let ack = log.append_batch(&recs).unwrap();
+            assert_eq!(ack.count, g);
+            assert_eq!(ack.head_id, recs[g - 1].id);
+            drop(log);
+            let (_, recovery) = ReceiptLog::open(&path).unwrap();
+            assert_eq!(recovery.outcome, RecoveryOutcome::Loaded { count: g });
+            let ids: Vec<&str> = recovery.receipts.iter().map(|r| r.id.as_str()).collect();
+            let want: Vec<&str> = recs.iter().map(|r| r.id.as_str()).collect();
+            assert_eq!(ids, want);
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    #[test]
+    fn batch_streaming_submit_is_not_ack_until_commit() {
+        // Deferred-ack honesty: submit returns a Submitted marker (a
+        // position in an unsynced stream), never an ack; the BatchAck
+        // exists only after commit's covering sync.
+        let path = tmp_path("batch-stream");
+        let _ = std::fs::remove_file(&path);
+        let (mut log, _) = ReceiptLog::open(&path).unwrap();
+        let recs = chain(1, "GENESIS", 16, 512);
+        let ack = {
+            let mut batch = log.begin_batch();
+            for (i, r) in recs.iter().enumerate() {
+                let s = batch.submit(r).unwrap();
+                assert_eq!(s.position, i + 1);
+                assert_eq!(batch.submitted_count(), i + 1);
+            }
+            batch.commit().unwrap()
+        };
+        assert_eq!(ack.count, 16);
+        assert_eq!(ack.head_id, recs[15].id);
+        drop(log);
+        let (_, recovery) = ReceiptLog::open(&path).unwrap();
+        assert_eq!(recovery.outcome, RecoveryOutcome::Loaded { count: 16 });
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn batch_crash_window_acked_prefix_intact_unacked_never_acked() {
+        // API-level crash discipline, the post-write/pre-ack window:
+        // commit batch 1 (acked), then submit batch 2 and drop the
+        // batch AND the log without committing. After reopen: every
+        // acked record must be present, in order (acked ⊆ durable —
+        // no acked record is lost), and batch 2's records were never
+        // acked (no BatchAck covers them); if recovery finds their
+        // complete frames, they may only appear strictly after the
+        // acked prefix, in submission order — present-but-unacked is
+        // the caller's to reconcile, never a silent ack.
+        let path = tmp_path("batch-crash-window");
+        let _ = std::fs::remove_file(&path);
+        let mut acked_ids: Vec<String> = Vec::new();
+        let unacked_ids: Vec<String>;
+        {
+            let (mut log, _) = ReceiptLog::open(&path).unwrap();
+            let b1 = chain(1, "GENESIS", 16, 512);
+            let ack1 = log.append_batch(&b1).unwrap();
+            assert_eq!(ack1.count, 16);
+            assert_eq!(ack1.head_id, b1[15].id);
+            acked_ids.extend(b1.iter().map(|r| r.id.clone()));
+            let b2 = chain(17, &b1[15].id, 16, 512);
+            unacked_ids = b2.iter().map(|r| r.id.clone()).collect();
+            let mut batch = log.begin_batch();
+            for r in &b2 {
+                batch.submit(r).unwrap();
+            }
+            // CRASH: batch dropped uncommitted, log dropped with it.
+            drop(batch);
+            drop(log);
+        }
+        let (_, recovery) = ReceiptLog::open(&path).unwrap();
+        let found: Vec<String> = recovery.receipts.iter().map(|r| r.id.clone()).collect();
+        assert!(
+            found.len() >= acked_ids.len(),
+            "acked records lost: {} recovered < {} acked",
+            found.len(),
+            acked_ids.len()
+        );
+        assert_eq!(
+            &found[..acked_ids.len()],
+            &acked_ids[..],
+            "the acked prefix must survive intact and in order"
+        );
+        let tail = &found[acked_ids.len()..];
+        assert!(
+            tail.len() <= unacked_ids.len() && tail == &unacked_ids[..tail.len()],
+            "anything past the acked prefix may only be batch 2's unacked submissions, in order"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn batch_oversized_member_rejected_and_never_written() {
+        // The per-record cap applies inside batches: the oversized
+        // member errors (naming the cap) and is itself never framed,
+        // so it cannot make the log unloadable; the batch issues no
+        // ack. The good record submitted before it is present on
+        // recovery but was never acked; the one after it was never
+        // submitted.
+        let path = tmp_path("batch-oversized");
+        let _ = std::fs::remove_file(&path);
+        let (mut log, _) = ReceiptLog::open(&path).unwrap();
+        let good = chain(1, "GENESIS", 2, 512);
+        let big = receipt_with_body_len(3, &good[1].id, MAX_RECORD_BYTES as usize + 1);
+        let big_id = big.id.clone();
+        let err = log
+            .append_batch(&[good[0].clone(), big, good[1].clone()])
+            .unwrap_err();
+        assert!(
+            err.contains("MAX_RECORD_BYTES"),
+            "error must name the cap, got: {err}"
+        );
+        drop(log);
+        let (_, recovery) = ReceiptLog::open(&path).unwrap();
+        assert_eq!(recovery.receipts.len(), 1);
+        assert_eq!(recovery.receipts[0].id, good[0].id);
+        assert!(recovery.receipts.iter().all(|r| r.id != big_id));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn batch_failed_submit_poisons_batch() {
+        // Fail-closed: after a failed submission, later submissions
+        // and the commit itself refuse — no ack can be squeezed out
+        // of a poisoned batch.
+        let path = tmp_path("batch-poison");
+        let _ = std::fs::remove_file(&path);
+        let (mut log, _) = ReceiptLog::open(&path).unwrap();
+        let good = chain(1, "GENESIS", 2, 512);
+        let big = receipt_with_body_len(3, &good[1].id, MAX_RECORD_BYTES as usize + 1);
+        let mut batch = log.begin_batch();
+        batch.submit(&good[0]).unwrap();
+        let err = batch.submit(&big).unwrap_err();
+        assert!(err.contains("MAX_RECORD_BYTES"), "got: {err}");
+        assert!(batch.submit(&good[1]).is_err());
+        assert!(batch.commit().is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn batch_at_cap_member_accepted_and_reloads() {
+        // Boundary parity inside a batch: a member of exactly
+        // MAX_RECORD_BYTES is admissible (recovery rejects only
+        // `len > MAX_RECORD_BYTES`) and the group reloads clean.
+        let path = tmp_path("batch-at-cap");
+        let _ = std::fs::remove_file(&path);
+        let (mut log, _) = ReceiptLog::open(&path).unwrap();
+        let first = receipt_with_body_len(1, "GENESIS", 512);
+        let big = receipt_with_body_len(2, &first.id, MAX_RECORD_BYTES as usize);
+        let third = receipt_with_body_len(3, &big.id, 512);
+        let want = [first.id.clone(), big.id.clone(), third.id.clone()];
+        let ack = log.append_batch(&[first, big, third]).unwrap();
+        assert_eq!(ack.count, 3);
+        assert_eq!(ack.head_id, want[2]);
+        drop(log);
+        let (_, recovery) = ReceiptLog::open(&path).unwrap();
+        assert_eq!(recovery.outcome, RecoveryOutcome::Loaded { count: 3 });
+        let ids: Vec<&str> = recovery.receipts.iter().map(|r| r.id.as_str()).collect();
+        let want_refs: Vec<&str> = want.iter().map(|s| s.as_str()).collect();
+        assert_eq!(ids, want_refs);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn batch_empty_commit_refused() {
+        // An ack covering nothing would be a vacuous truth: empty
+        // batches refuse, and the log is unharmed afterwards.
+        let path = tmp_path("batch-empty");
+        let _ = std::fs::remove_file(&path);
+        let (mut log, _) = ReceiptLog::open(&path).unwrap();
+        assert!(log.append_batch(&[]).is_err());
+        let batch = log.begin_batch();
+        assert!(batch.commit().is_err());
+        let r = receipt_with_body_len(1, "GENESIS", 512);
+        log.append(&r).unwrap();
+        drop(log);
+        let (_, recovery) = ReceiptLog::open(&path).unwrap();
+        assert_eq!(recovery.outcome, RecoveryOutcome::Loaded { count: 1 });
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn batch_write_failure_produces_no_ack() {
+        // With the log's handle broken (ENOSPC), submissions fail and
+        // no BatchAck can be produced on any path; nothing reaches the
+        // real file.
+        let path = tmp_path("batch-broken");
+        let _ = std::fs::remove_file(&path);
+        let (mut log, _) = ReceiptLog::open(&path).unwrap();
+        log.__test_break();
+        let recs = chain(1, "GENESIS", 4, 512);
+        assert!(log.append_batch(&recs).is_err());
+        let mut batch = log.begin_batch();
+        assert!(batch.submit(&recs[0]).is_err());
+        assert!(batch.commit().is_err());
+        drop(log);
+        let (_, recovery) = ReceiptLog::open(&path).unwrap();
+        assert_eq!(recovery.outcome, RecoveryOutcome::Fresh);
         let _ = std::fs::remove_file(&path);
     }
 }

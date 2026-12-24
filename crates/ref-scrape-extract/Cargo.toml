@@ -2,6 +2,9 @@
 name = "ref-scrape-extract"
 version = "1.0.0"
 edition = "2021"
+description = "Reference scrape-and-extract organelle"
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
 organelle-manifest = { workspace = true }

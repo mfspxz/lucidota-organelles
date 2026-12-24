@@ -23,13 +23,16 @@
 //! - `Host` is `Send + Sync` behind interior mutability so all four transport
 //!   surfaces can share one `Arc<Host>`.
 
+use organelle_manifest::painprev;
 use organelle_manifest::{
-    canonical_json, hash_value, sha256_hex, utc_now_iso, validate_input_against_schema,
-    validate_manifest_json, ManifestError, OrganelleManifest, Transport, Valence,
+    canonical_json, hash_value, sha256_hex, utc_now_iso, validate_annotations,
+    validate_manifest_json, ContractAnnotations, ExecutionModel, ManifestAnnotations,
+    ManifestError, MutationClass, OrganelleManifest, ToolIdentity, ToolIdentityPin, Transport,
+    Valence,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -41,7 +44,7 @@ pub use authority::{GrantAuthority, GrantError, GrantErrorKind, VerifiedGrant};
 mod policy;
 pub use policy::{EgressPolicy, HostPattern};
 mod receipt_log;
-pub use receipt_log::{ReceiptAnchor, RecoveryOutcome};
+pub use receipt_log::{EffectStateLog, HostEffectState, ReceiptAnchor, RecoveryOutcome};
 
 // ---------------------------------------------------------------------------
 // Organelle trait (the protein side of the membrane)
@@ -84,6 +87,21 @@ pub struct CallContext {
     pub caller: String,
     pub capabilities: Vec<String>,
     pub trace_id: String,
+    /// §7 AM-06: the execution model of the *calling* surface — how
+    /// this caller drives the calls it makes. `new` defaults to
+    /// `Sync`: every estate surface today dispatches synchronously,
+    /// so an op whose annotations declare an Async or Streaming
+    /// execution model is refused at `authorize` (composition
+    /// mismatch named, pre-execution) instead of being silently
+    /// driven with the wrong model. A surface that genuinely drives
+    /// async/streaming calls declares it via
+    /// [`CallContext::with_execution_model`].
+    pub execution_model: ExecutionModel,
+    /// §7 AM-06: for a `Streaming` caller, whether it declares a
+    /// consumer for streamed results. A streaming callee composed
+    /// under a streaming caller with no declared consumer is refused
+    /// (the stream would have nowhere to go).
+    pub stream_consumer: bool,
 }
 
 impl CallContext {
@@ -94,7 +112,19 @@ impl CallContext {
             caller: caller.into(),
             capabilities,
             trace_id: format!("t{n:016x}"),
+            execution_model: ExecutionModel::Sync,
+            stream_consumer: false,
         }
+    }
+
+    /// §7 AM-06: declare the calling surface's execution model (and,
+    /// for a streaming caller, whether it consumes streamed results).
+    /// Composition with each callee's declared model is checked at
+    /// `authorize` by `painprev::check_execution_model`.
+    pub fn with_execution_model(mut self, model: ExecutionModel, stream_consumer: bool) -> Self {
+        self.execution_model = model;
+        self.stream_consumer = stream_consumer;
+        self
     }
 
     pub fn has(&self, cap: &str) -> bool {
@@ -131,6 +161,16 @@ pub trait HostRef: Send + Sync {
     /// deny) or the resolved path escapes every approved root (`..` and
     /// symlink escapes included).
     fn approve_write_path(&self, raw: &str) -> Result<PathBuf, OrganelleError>;
+
+    /// Caller-scoped variant of [`HostRef::approve_write_path`]
+    /// (Sun Eater P9 / DR-3 Option A: per-operator write roots). The
+    /// caller identity comes from the host-bound `CallContext`, never
+    /// from organelle input. Default: hosts that keep no per-caller
+    /// roots answer exactly as the unscoped membrane — the caller's
+    /// identity neither widens nor narrows the shared policy.
+    fn approve_write_path_for(&self, _caller: &str, raw: &str) -> Result<PathBuf, OrganelleError> {
+        self.approve_write_path(raw)
+    }
 
     /// Ask the host whether egress to `url` is allowed under the
     /// deployment's outbound network policy. Default-deny: an empty
@@ -252,6 +292,11 @@ struct ResolvedCall {
     binding: InvocationBinding,
     manifest: OrganelleManifest,
     organelle: Arc<dyn Organelle>,
+    /// §7 pain-prevention annotations resolved for this call's op at
+    /// authorization time (same single resolution as the manifest —
+    /// post-call guards in `invoke_resolved` consume exactly this
+    /// snapshot, never a re-lookup).
+    annotations: Option<ContractAnnotations>,
 }
 
 // ---------------------------------------------------------------------------
@@ -405,6 +450,18 @@ pub struct CallOk {
     pub receipt_id: String,
 }
 
+/// The output payload is the primary value of a successful call: deref to
+/// it so callers can use the `serde_json::Value` surface (`get`, `as_array`,
+/// indexing, …) directly on a `CallOk` without dropping the receipt id
+/// binding. Field access (`.output`, `.receipt_id`) is unaffected.
+impl std::ops::Deref for CallOk {
+    type Target = Value;
+
+    fn deref(&self) -> &Value {
+        &self.output
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Routing (org-012 hot-swap)
 // ---------------------------------------------------------------------------
@@ -440,6 +497,12 @@ struct VersionedEntry {
 }
 
 struct HostInner {
+    /// Operator-held tool identity pins (C6), keyed by lowercased
+    /// fully qualified name (`name@version`). A manifest whose
+    /// identity is pinned registers only if its derived digest
+    /// matches the pin — fail-closed at the registration boundary,
+    /// before any invocation can route to it.
+    identity_pins: HashMap<String, ToolIdentityPin>,
     organelles: HashMap<String, Vec<VersionedEntry>>,
     routes: HashMap<String, RoutePolicy>,
     route_history: HashMap<String, Vec<RoutePolicy>>,
@@ -455,11 +518,34 @@ struct HostInner {
     /// is returned, so a returned id is always durable against process
     /// crash (machine-crash safety is modulo the OS honoring fsync).
     receipt_log: Option<receipt_log::ReceiptLog>,
+    /// Durable effect-state log (M40-E2). `None` = reserve/confirm not
+    /// enabled: receipts remain post-effect only and a crash inside
+    /// `handle()` leaves no UNKNOWN marker. When `Some`, every
+    /// authorized invocation reserves intent (fsync'd) BEFORE the
+    /// handler runs and confirms against its receipt id after.
+    effect_log: Option<receipt_log::EffectStateLog>,
+    /// Monotonic per-process invocation counter for effect keys;
+    /// combined with codon/op/trace it makes each reservation unique
+    /// even when trace ids are reused.
+    effect_seq: u64,
+    /// Patch 0009 (lane5 PROVEN #1): random per-Host boot nonce in
+    /// every effect key. Trace counter and effect_seq both restart
+    /// at fixed values, so without this the first same codon/op
+    /// call after a restart regenerated the identical key —
+    /// spurious already-PROVEN refusal, or UNKNOWN conflation
+    /// under allow-unreconciled.
+    boot_id: String,
     /// Sole issuer/verifier of capability grants (P0: unforgeable authority).
     authority: authority::GrantAuthority,
     /// Approved filesystem write roots, canonicalized at set time.
     /// Empty = deny all writes (P1 lane 3, default deny).
     write_roots: Vec<PathBuf>,
+    /// Per-caller (per-operator) write roots, canonicalized at set time
+    /// (Sun Eater P9 / DR-3 Option A). A caller present here is confined
+    /// to exactly its own roots; a caller absent here falls back to the
+    /// shared `write_roots` but is denied any path inside another
+    /// caller's roots. Empty map = legacy shared-root behaviour.
+    caller_write_roots: HashMap<String, Vec<PathBuf>>,
     /// Outbound network policy. Default: deny all (P1 lane 3).
     egress: EgressPolicy,
     /// Live grant-confined invocations: trace_id -> the grant's capability
@@ -484,6 +570,31 @@ struct HostInner {
     /// so a later call could pick up another invocation's truth and
     /// provenance.
     typed_outcomes: HashMap<String, Value>,
+    /// §7 pain-prevention annotation sets (C3 sidecar, extended by
+    /// the AM lane): each is bound to a registered manifest by its
+    /// C6 identity pin and validated at registration
+    /// (`register_annotations`). Dispatch consults the set bound to
+    /// the *resolved* manifest — the same single resolution execution
+    /// consumes — for the AM-02 availability preflight and the
+    /// AM-04/AM-07/AM-11 post-call guards.
+    annotations: Vec<ManifestAnnotations>,
+    /// §7 AM-03: version-pinned API surface registry, populated by
+    /// `register` from each registered manifest's real contract op
+    /// set (codon@version → op names — the provider's actual
+    /// surface, mechanically derived, never hand-listed). Consulted
+    /// at dispatch when the codon's route is `RoutePolicy::Pinned`
+    /// (a call to a symbol the pinned version removed is refused
+    /// pre-execution, naming symbol and version) and by composers
+    /// via `Host::check_surface_pin` before execution.
+    surfaces: painprev::SurfaceRegistry,
+    /// §7 AM-10: (codon, version) pairs whose backing store is still
+    /// fresh — registered with this host and no successful
+    /// Write-classified call since. An op whose annotations declare
+    /// a state contract with `read_before_write = reject` may not
+    /// read a fresh store; the first successful write clears the
+    /// pair. Freshness is per registered version: a newly registered
+    /// version starts fresh (its store is the new instance's).
+    state_fresh: HashSet<(String, String)>,
 }
 
 /// F6-H4: removes the typed-outcome stash entry for one trace id
@@ -510,10 +621,34 @@ pub struct Host {
     inner: RwLock<HostInner>,
 }
 
+/// Random boot nonce (patch 0009): 8 bytes from /dev/urandom, hex.
+/// Entropy failure must not silently degrade to a predictable key:
+/// fall back to pid + nanosecond clock + a process counter, which
+/// still differs across restarts in practice, and never to a
+/// constant.
+fn boot_nonce() -> String {
+    use std::io::Read;
+    let mut buf = [0u8; 8];
+    if std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut buf))
+        .is_ok()
+    {
+        return buf.iter().map(|b| format!("{b:02x}")).collect();
+    }
+    static CTR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = CTR.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("fb{:08x}{:016x}{:04x}", std::process::id(), nanos, n)
+}
+
 impl Host {
     fn with_authority(authority: authority::GrantAuthority) -> Arc<Self> {
         Arc::new(Host {
             inner: RwLock::new(HostInner {
+                identity_pins: HashMap::new(),
                 organelles: HashMap::new(),
                 routes: HashMap::new(),
                 route_history: HashMap::new(),
@@ -524,11 +659,18 @@ impl Host {
                 boundary_denials: Vec::new(),
                 receipt_seq: 0,
                 receipt_log: None,
+                effect_log: None,
+                effect_seq: 0,
+                boot_id: boot_nonce(),
                 authority,
                 write_roots: Vec::new(),
+                caller_write_roots: HashMap::new(),
                 egress: EgressPolicy::deny_all(),
                 grant_domains: HashMap::new(),
                 typed_outcomes: HashMap::new(),
+                annotations: Vec::new(),
+                surfaces: painprev::SurfaceRegistry::new(),
+                state_fresh: HashSet::new(),
             }),
         })
     }
@@ -617,6 +759,22 @@ impl Host {
         self.inner.read().unwrap().receipts.clone()
     }
 
+    /// Codons with at least one registered version, sorted. The
+    /// composition layer's codon-set equality test compares this
+    /// against the declared profile set so registration drift between
+    /// surfaces is a test failure, not a deployment surprise.
+    pub fn registered_codons(&self) -> Vec<String> {
+        let inner = self.inner.read().unwrap();
+        let mut codons: Vec<String> = inner.organelles.keys().cloned().collect();
+        codons.sort();
+        codons
+    }
+
+    /// Read only the latest receipt without cloning the entire history.
+    pub fn last_receipt(&self) -> Option<Receipt> {
+        self.inner.read().unwrap().receipts.last().cloned()
+    }
+
     /// The receipt with this id, if the host has emitted it. The typed
     /// dispatcher (GO-50 F3) uses this to read a typed outcome back
     /// from its invocation's receipt without cloning the whole chain.
@@ -679,20 +837,22 @@ impl Host {
     /// Returns what recovery found. After this returns `Ok`, every
     /// emission is fsync'd before its id is returned.
     pub fn enable_receipt_log(&self, raw: &str) -> Result<RecoveryOutcome, String> {
-        let path = {
-            let inner = self.inner.read().unwrap();
-            policy::resolve_write_path(&inner.write_roots, raw)?
-        };
+        // Patch 0009 (lane5 PROVEN #4): check BEFORE open, under the
+        // write lock held across check+resolve+open+attach. A refused
+        // second attach must not create/truncate/repair any file, and
+        // two racing attaches cannot both pass the check. Startup-only
+        // path; blocking emissions briefly is the honest trade.
+        let mut inner = self.inner.write().unwrap();
+        if inner.receipt_log.is_some() {
+            return Err("receipt log already enabled".to_string());
+        }
+        let path = policy::resolve_write_path(&inner.write_roots, raw)?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("receipt log: cannot create parent dir: {e}"))?;
         }
         let (mut log, recovery) = receipt_log::ReceiptLog::open(&path)?;
         {
-            let mut inner = self.inner.write().unwrap();
-            if inner.receipt_log.is_some() {
-                return Err("receipt log already enabled".to_string());
-            }
             match (&recovery.receipts[..], &inner.receipts[..]) {
                 ([], []) => {
                     inner.receipt_log = Some(log);
@@ -729,6 +889,7 @@ impl Host {
     /// Test hook: break the attached receipt log so the next emission's
     /// append fails. The host must then refuse to serve (fail-closed)
     /// instead of handing out receipt ids that are not durable.
+    #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     pub fn __test_break_receipt_log(&self) {
         if let Some(log) = self.inner.write().unwrap().receipt_log.as_mut() {
@@ -744,6 +905,125 @@ impl Host {
             .receipt_log
             .as_ref()
             .map(|l| l.path.clone())
+    }
+
+    /// Attach the durable effect-state log at `raw` (M40-E2), under an
+    /// approved write root — same P1 policy as the receipt log, so it
+    /// fails closed with no roots configured. Call BEFORE registering
+    /// organelles / serving: from then on every authorized invocation
+    /// reserves intent durably before `handle()` runs.
+    ///
+    /// Returns the UNKNOWN keys recovered from the log: effects that
+    /// were reserved by a previous process and never confirmed (crash
+    /// in handle, or confirm failure). They are the reconciliation
+    /// queue; the caller decides whether serving may start with them
+    /// outstanding. This method does not reconcile or re-execute them.
+    pub fn enable_effect_log(&self, raw: &str) -> Result<Vec<String>, String> {
+        // Patch 0009: check-before-open under the write lock, as
+        // enable_receipt_log. Also seed effect_seq past every
+        // recovered host key (defense in depth behind the boot
+        // nonce: a nonce repeat still cannot regenerate a key).
+        let mut inner = self.inner.write().unwrap();
+        if inner.effect_log.is_some() {
+            return Err("effect log already enabled".to_string());
+        }
+        let path = policy::resolve_write_path(&inner.write_roots, raw)?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("effect log: cannot create parent dir: {e}"))?;
+        }
+        let log = receipt_log::EffectStateLog::open(&path)?;
+        let unknown = log.unknown_keys();
+        inner.effect_seq = inner.effect_seq.max(log.max_host_seq());
+        inner.effect_log = Some(log);
+        Ok(unknown)
+    }
+
+    /// Canonical path of the attached effect-state log, if enabled.
+    pub fn effect_log_path(&self) -> Option<PathBuf> {
+        self.inner
+            .read()
+            .unwrap()
+            .effect_log
+            .as_ref()
+            .map(|l| l.path.clone())
+    }
+
+    /// UNKNOWN effect keys currently outstanding (reserved, never
+    /// confirmed). Empty when the effect log is not enabled — which is
+    /// itself visible via [`Host::effect_log_path`].
+    pub fn unknown_effect_keys(&self) -> Vec<String> {
+        self.inner
+            .read()
+            .unwrap()
+            .effect_log
+            .as_ref()
+            .map(|l| l.unknown_keys())
+            .unwrap_or_default()
+    }
+
+    /// Test hook: break the attached effect log so the next reserve
+    /// append fails. The invocation must then be refused BEFORE the
+    /// handler runs (fail-closed), never executed unreserved.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn __test_break_effect_log(&self) {
+        if let Some(log) = self.inner.write().unwrap().effect_log.as_mut() {
+            log.__test_break();
+        }
+    }
+
+    /// Reserve effect intent for an authorized invocation, before
+    /// `handle()` runs. `Ok(None)` = effect log not enabled (legacy
+    /// post-effect-only receipts). `Ok(Some(key))` = durable UNKNOWN
+    /// marker fsync'd; the handler may run. `Err` = reservation could
+    /// not be made durable (or the key is already PROVEN): the caller
+    /// must NOT run the handler.
+    ///
+    /// The fsync happens under the write lock, briefly blocking other
+    /// host operations — the same trade `emit_receipt` already makes.
+    /// The lock is never held across `handle()`.
+    fn reserve_effect(
+        &self,
+        binding: &InvocationBinding,
+        ctx: &CallContext,
+    ) -> Result<Option<String>, String> {
+        let mut inner = self.inner.write().unwrap();
+        if inner.effect_log.is_none() {
+            return Ok(None);
+        }
+        inner.effect_seq += 1;
+        let key = format!(
+            "host:{}:{}:{}:{}:{}",
+            inner.boot_id, binding.codon, binding.op, ctx.trace_id, inner.effect_seq
+        );
+        let reserved_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        match inner
+            .effect_log
+            .as_mut()
+            .unwrap()
+            .reserve(&key, reserved_ms)?
+        {
+            receipt_log::HostEffectState::Unknown { .. } => Ok(Some(key)),
+            receipt_log::HostEffectState::Proven { .. } => Err(format!(
+                "effect {key} already PROVEN: refusing to re-execute"
+            )),
+        }
+    }
+
+    /// Confirm a reserved effect against its durable receipt id.
+    fn confirm_effect(&self, key: &str, receipt_id: &str) -> Result<(), String> {
+        let mut inner = self.inner.write().unwrap();
+        match inner.effect_log.as_mut() {
+            None => Ok(()),
+            Some(log) => {
+                log.confirm(key, receipt_id, None)?;
+                Ok(())
+            }
+        }
     }
 
     // -- external checkpoints / anchors (P2) -------------------------------
@@ -831,18 +1111,124 @@ impl Host {
 
     // -- registration ----------------------------------------------------
 
+    /// Pin a tool identity (C6): the operator states the expected
+    /// manifest digest for one fully qualified name (`name@version`).
+    /// Registration of that identity then fails closed on any
+    /// content change. Pins are operator-side state; a manifest can
+    /// never pin itself.
+    pub fn pin_tool_identity(&self, pin: ToolIdentityPin) {
+        let key = pin.fqn.to_lowercase();
+        self.inner.write().unwrap().identity_pins.insert(key, pin);
+    }
+
+    /// The identity pin in force for a fully qualified name, if any.
+    pub fn tool_identity_pin(&self, fqn: &str) -> Option<ToolIdentityPin> {
+        self.inner
+            .read()
+            .unwrap()
+            .identity_pins
+            .get(&fqn.to_lowercase())
+            .cloned()
+    }
+
+    /// The routed manifest's versioned tool identity for a codon (C6).
+    pub fn tool_identity_of(&self, codon: &str) -> Option<ToolIdentity> {
+        self.list_manifests()
+            .into_iter()
+            .find(|m| m.codon == codon)
+            .map(|m| m.tool_identity())
+    }
+
+    /// Register a §7/C3 annotation set for an already-registered
+    /// manifest. Fail-closed, mirroring C6 pinning: the set's identity
+    /// pin must verify against a registered manifest and
+    /// `validate_annotations` must find no violations — otherwise
+    /// nothing is stored and no dispatch path can consult the set.
+    /// Re-registering a set for the same identity replaces it.
+    pub fn register_annotations(&self, ann: ManifestAnnotations) -> Result<(), Vec<ManifestError>> {
+        let mut inner = self.inner.write().unwrap();
+        let bound = inner
+            .organelles
+            .values()
+            .flat_map(|vs| vs.iter())
+            .map(|e| &e.manifest)
+            .find(|m| m.verify_identity_pin(&ann.identity).is_ok())
+            .cloned();
+        let Some(manifest) = bound else {
+            return Err(vec![ManifestError {
+                field: "identity".to_string(),
+                message:
+                    "annotations bind to no registered manifest (identity pin does not verify)"
+                        .to_string(),
+            }]);
+        };
+        let errs = validate_annotations(&manifest, &ann);
+        if !errs.is_empty() {
+            return Err(errs);
+        }
+        inner.annotations.retain(|a| a.identity != ann.identity);
+        inner.annotations.push(ann);
+        Ok(())
+    }
+
+    /// §7 AM-03 — composition check against the version-pinned API
+    /// surface registry: every symbol in `called` must exist in the
+    /// surface of `codon@pinned_version` as registered from its real
+    /// manifest. A removed symbol is a composition-time rejection
+    /// naming the symbol and the version; an unregistered pin fails
+    /// closed. This is the consult a production composer runs before
+    /// executing a workflow against a pinned version; dispatch also
+    /// enforces it whenever the codon's route is
+    /// `RoutePolicy::Pinned` (see `call_with_gate2`).
+    pub fn check_surface_pin(
+        &self,
+        codon: &str,
+        pinned_version: &str,
+        called: &[&str],
+    ) -> Result<(), Vec<painprev::GuardViolation>> {
+        let inner = self.inner.read().unwrap();
+        inner.surfaces.check_pin(codon, pinned_version, called)
+    }
+
+    /// The §7 annotation snapshot for one op of one manifest, from a
+    /// held `HostInner`: the set whose identity pin verifies against
+    /// the manifest, cloned so dispatch consumes exactly one
+    /// resolution. `None` = the manifest carries no annotations.
+    fn annotations_snapshot(
+        inner: &HostInner,
+        manifest: &OrganelleManifest,
+        op: &str,
+    ) -> Option<ContractAnnotations> {
+        inner
+            .annotations
+            .iter()
+            .find(|a| manifest.verify_identity_pin(&a.identity).is_ok())
+            .and_then(|a| a.contracts.get(op).cloned())
+    }
+
     /// Register an organelle. Its manifest is re-validated from JSON
     /// (fail-closed: a bad manifest never enters the registry). Same
     /// codon + new version = versioned entry (org-012). Same codon +
     /// same version, or codon owned by a different name = error.
     pub fn register(&self, organelle: Arc<dyn Organelle>) -> Result<(), Vec<ManifestError>> {
-        let manifest_value = serde_json::to_value(&organelle.manifest()).map_err(|e| {
+        let manifest_value = serde_json::to_value(organelle.manifest()).map_err(|e| {
             vec![ManifestError {
                 field: "$".to_string(),
                 message: format!("manifest not serializable: {e}"),
             }]
         })?;
         let manifest = validate_manifest_json(&manifest_value)?;
+        // C6 identity pinning: an operator pin over this manifest's
+        // fully qualified name binds its exact content. A mismatch
+        // refuses registration — the tool never enters the registry,
+        // so no invocation path can reach it.
+        {
+            let inner = self.inner.read().unwrap();
+            let fqn_key = manifest.tool_identity().fqn.to_lowercase();
+            if let Some(pin) = inner.identity_pins.get(&fqn_key) {
+                manifest.verify_identity_pin(pin).map_err(|e| vec![e])?;
+            }
+        }
         let codon = manifest.codon.clone();
         let version = manifest.version.clone();
         let name = manifest.name.clone();
@@ -878,6 +1264,17 @@ impl Host {
                     inner.routes.insert(codon.clone(), RoutePolicy::Latest);
                 }
             }
+            // §7 AM-03: the registered version's real API surface
+            // enters the pin registry — the contract op names from
+            // the validated manifest itself, never a hand-listed set.
+            // §7 AM-10: the new version's backing store starts fresh
+            // (no write has reached it through this host).
+            inner.surfaces.register_surface(
+                codon.clone(),
+                version.clone(),
+                manifest.contracts.iter().map(|c| c.op.clone()),
+            );
+            inner.state_fresh.insert((codon.clone(), version.clone()));
         }
 
         let binding = InvocationBinding::synthetic("host", &codon, "register", &version);
@@ -1065,6 +1462,56 @@ impl Host {
         self.call_with_gate2(ctx, codon, op, input, Some(Transport::Native))
     }
 
+    /// Resolve once and authorize against that same resolution, with
+    /// the §7 AM-03 pin gate applied first: under a
+    /// `RoutePolicy::Pinned` route, the called op must exist in the
+    /// pinned version's registered surface — a symbol the pinned
+    /// version removed is refused here, pre-execution, naming the
+    /// symbol and the version, instead of surfacing later as an
+    /// untyped unknown-op failure at execution time. Shared by both
+    /// `call_with_gate2` branches so the gate cannot drift between
+    /// the profile and no-profile paths.
+    fn resolve_and_authorize(
+        &self,
+        inner: &HostInner,
+        ctx: &CallContext,
+        codon: &str,
+        op: &str,
+        input: &Value,
+        arrival: Option<Transport>,
+    ) -> Gate2 {
+        match self.resolve_locked(inner, codon, &ctx.trace_id) {
+            Ok((_, e)) => {
+                if let Some(RoutePolicy::Pinned(v)) = inner.routes.get(codon) {
+                    if let Err(vs) = inner.surfaces.check_pin(codon, v, &[op]) {
+                        return Gate2::Stop {
+                            reason: vs
+                                .iter()
+                                .map(|x| x.describe())
+                                .collect::<Vec<_>>()
+                                .join("; "),
+                        };
+                    }
+                }
+                let ann = Self::annotations_snapshot(inner, &e.manifest, op);
+                let state_fresh = inner
+                    .state_fresh
+                    .contains(&(codon.to_string(), e.manifest.version.clone()));
+                self.authorize(
+                    &e.manifest,
+                    &e.organelle,
+                    ctx,
+                    op,
+                    input,
+                    arrival,
+                    ann.as_ref(),
+                    state_fresh,
+                )
+            }
+            Err(reason) => Gate2::Stop { reason },
+        }
+    }
+
     /// Internal dispatch: resolve the codon exactly once, establish the
     /// [`InvocationBinding`] (P1), authorize against that same resolution,
     /// and execute the resolved implementation. `arrival` is the transport
@@ -1092,26 +1539,17 @@ impl Host {
                         reason: format!("codon \"{codon}\" not in active profile \"{active}\""),
                     }
                 } else {
-                    match self.resolve_locked(&inner, codon, &ctx.trace_id) {
-                        Ok((_, e)) => {
-                            self.authorize(&e.manifest, &e.organelle, ctx, op, &input, arrival)
-                        }
-                        Err(reason) => Gate2::Stop { reason },
-                    }
+                    self.resolve_and_authorize(&inner, ctx, codon, op, &input, arrival)
                 }
             } else {
-                match self.resolve_locked(&inner, codon, &ctx.trace_id) {
-                    Ok((_, e)) => {
-                        self.authorize(&e.manifest, &e.organelle, ctx, op, &input, arrival)
-                    }
-                    Err(reason) => Gate2::Stop { reason },
-                }
+                self.resolve_and_authorize(&inner, ctx, codon, op, &input, arrival)
             };
             match gate {
                 Gate2::Go {
                     manifest,
                     organelle,
                     version,
+                    annotations,
                 } => Ok(ResolvedCall {
                     binding: InvocationBinding {
                         caller: ctx.caller.clone(),
@@ -1123,6 +1561,7 @@ impl Host {
                     },
                     manifest,
                     organelle,
+                    annotations,
                 }),
                 Gate2::Stop { reason } => Err((CallVerdict::Denied, reason)),
                 Gate2::StopRejected { reason } => Err((CallVerdict::Rejected, reason)),
@@ -1190,7 +1629,33 @@ impl Host {
             host: self,
             trace_id: ctx.trace_id.clone(),
         };
-        let (verdict, output_hash, valence, note, result): (
+        // M40-E2 reserve-before-handle: durable UNKNOWN intent marker
+        // BEFORE any effect can happen. A crash/panic inside handle()
+        // now leaves a reconcilable UNKNOWN record instead of an
+        // invisible effect. If the reservation cannot be made durable
+        // the handler does NOT run — executing unreserved is exactly
+        // the gap this closes. Denied/rejected calls never reach here
+        // and reserve nothing (no effect attempted).
+        let effect_key = match self.reserve_effect(&binding, ctx) {
+            Ok(key) => key,
+            Err(reason) => {
+                let receipt_id = self.emit_receipt(Self::receipt_shell(
+                    ReceiptKind::Invocation,
+                    &binding,
+                    &input,
+                    format!("failed:{reason}"),
+                    CallVerdict::Failed,
+                    Valence::Disproven,
+                    Some(reason.clone()),
+                ));
+                return Err(CallError {
+                    verdict: CallVerdict::Failed,
+                    reason,
+                    receipt_id,
+                });
+            }
+        };
+        let (mut verdict, mut output_hash, mut valence, mut note, mut result): (
             CallVerdict,
             String,
             Valence,
@@ -1216,6 +1681,57 @@ impl Host {
                 }),
             ),
         };
+        // §7 post-call guards (AM-04 output / AM-07 empty / AM-11
+        // acknowledgement): when the resolved op carries annotations,
+        // the handler's output is checked BEFORE it is released to
+        // the caller or consumed downstream. A violation converts the
+        // outcome to Failed with the typed cause in the receipt —
+        // the output itself is never delivered. Ops without
+        // annotations keep the pre-§7 behaviour exactly.
+        if verdict == CallVerdict::Ok {
+            if let (Some(ann), Ok(output)) = (&rc.annotations, &result) {
+                let mut guard_fail: Option<String> = None;
+                if let Some(schema) = &ann.output_schema {
+                    if let Err(vs) = painprev::check_output_typed(schema, output) {
+                        guard_fail = Some(
+                            vs.iter()
+                                .map(|v| v.describe())
+                                .collect::<Vec<_>>()
+                                .join("; "),
+                        );
+                    }
+                }
+                if guard_fail.is_none() {
+                    if let Some(v) = painprev::classify_empty_result(Some(ann), &binding.op, output)
+                    {
+                        guard_fail = Some(v.describe());
+                    }
+                }
+                if guard_fail.is_none() {
+                    if let Err(vs) =
+                        painprev::check_consumption(Some(ann), &binding.op, &input, output)
+                    {
+                        guard_fail = Some(
+                            vs.iter()
+                                .map(|v| v.describe())
+                                .collect::<Vec<_>>()
+                                .join("; "),
+                        );
+                    }
+                }
+                if let Some(reason) = guard_fail {
+                    verdict = CallVerdict::Failed;
+                    output_hash = format!("failed:{reason}");
+                    valence = Valence::Disproven;
+                    note = Some(reason.clone());
+                    result = Err(CallError {
+                        verdict: CallVerdict::Failed,
+                        reason,
+                        receipt_id: String::new(),
+                    });
+                }
+            }
+        }
         // GO-50 F3: a typed organelle's adapter records its truth +
         // provenance under this trace id during handle(); attach it to
         // the receipt on success. Taken (removed) on every path so the
@@ -1225,12 +1741,26 @@ impl Host {
         // A failed invocation never carries a typed outcome: the
         // adapter records only after successful typed execution, and a
         // stale entry (buggy adapter) is dropped, not attached.
-        let typed_outcome = self
-            .inner
-            .write()
-            .unwrap()
-            .typed_outcomes
-            .remove(&ctx.trace_id);
+        let typed_outcome = {
+            let mut inner = self.inner.write().unwrap();
+            // §7 AM-10: a successful Write-classified call against a
+            // state-contracted op ends the store's freshness — later
+            // reads are reads of written state, not of a fresh store.
+            // Only annotated ops are tracked; unannotated state ops
+            // keep the pre-§7 behaviour exactly.
+            if verdict == CallVerdict::Ok
+                && rc
+                    .annotations
+                    .as_ref()
+                    .is_some_and(|a| a.state_contract.is_some())
+                && rc.manifest.authority_for(&binding.op).0 == MutationClass::Write
+            {
+                inner
+                    .state_fresh
+                    .remove(&(binding.codon.clone(), binding.version.clone()));
+            }
+            inner.typed_outcomes.remove(&ctx.trace_id)
+        };
         let mut receipt = Self::receipt_shell(
             ReceiptKind::Invocation,
             &binding,
@@ -1244,6 +1774,23 @@ impl Host {
             receipt.typed_outcome = typed_outcome;
         }
         let receipt_id = self.emit_receipt(receipt);
+        // M40-E2 confirm-after-receipt: bind the effect state to the
+        // durable receipt id. If confirm cannot be made durable, the
+        // UNKNOWN marker remains (the honest state) and a successful
+        // output is withheld rather than released unconfirmed.
+        if let Some(key) = &effect_key {
+            if let Err(e) = self.confirm_effect(key, &receipt_id) {
+                if result.is_ok() {
+                    return Err(CallError {
+                        verdict: CallVerdict::Failed,
+                        reason: format!(
+                            "effect confirm failed ({e}): output withheld,                              UNKNOWN marker {key} remains for reconciliation"
+                        ),
+                        receipt_id,
+                    });
+                }
+            }
+        }
         match result {
             Ok(output) => Ok(CallOk { output, receipt_id }),
             Err(mut e) => {
@@ -1346,6 +1893,51 @@ impl Host {
     /// default deny.
     pub fn write_roots(&self) -> Vec<PathBuf> {
         self.inner.read().unwrap().write_roots.clone()
+    }
+
+    /// Declare ONE caller's (operator's) own write roots
+    /// (Sun Eater P9 / DR-3 Option A: per-operator write roots).
+    /// Canonicalized now, fail-closed like [`Host::set_write_roots`]:
+    /// an unresolvable root refuses the whole update and the previous
+    /// policy stands. Once a caller has roots of its own, the shared
+    /// roots no longer apply to it — its isolation is exactly this
+    /// list. Passing an empty list clears the caller's entry (the
+    /// caller returns to shared-root fallback, still fenced out of
+    /// every other caller's roots). The operator owns this map;
+    /// organelles cannot widen it.
+    pub fn set_write_roots_for_caller(
+        &self,
+        caller: &str,
+        roots: Vec<PathBuf>,
+    ) -> Result<(), String> {
+        let mut canon = Vec::with_capacity(roots.len());
+        for r in &roots {
+            canon.push(r.canonicalize().map_err(|e| {
+                format!(
+                    "write root {} for caller {caller}: cannot canonicalize: {e}",
+                    r.display()
+                )
+            })?);
+        }
+        let mut inner = self.inner.write().unwrap();
+        if canon.is_empty() {
+            inner.caller_write_roots.remove(caller);
+        } else {
+            inner.caller_write_roots.insert(caller.to_string(), canon);
+        }
+        Ok(())
+    }
+
+    /// The caller's own approved write roots (canonicalized), if the
+    /// operator configured any. `None` = the caller has no roots of its
+    /// own and shared-root fallback applies.
+    pub fn write_roots_for_caller(&self, caller: &str) -> Option<Vec<PathBuf>> {
+        self.inner
+            .read()
+            .unwrap()
+            .caller_write_roots
+            .get(caller)
+            .cloned()
     }
 
     /// Install the outbound network policy. The default (never installed)
@@ -1487,6 +2079,7 @@ impl Host {
     /// single resolved manifest. Pure w.r.t. &self. The manifest is the
     /// SAME resolution the execution will consume (P1): authorization
     /// never consults a different implementation version than execution.
+    #[allow(clippy::too_many_arguments)]
     fn authorize(
         &self,
         manifest: &OrganelleManifest,
@@ -1495,6 +2088,8 @@ impl Host {
         op: &str,
         input: &Value,
         arrival: Option<Transport>,
+        ann: Option<&ContractAnnotations>,
+        state_fresh: bool,
     ) -> Gate2 {
         let m = manifest;
         let contract = match m.contract(op) {
@@ -1528,7 +2123,6 @@ impl Host {
             }
         }
         let (mc, cap) = m.authority_for(op);
-        let _ = mc;
         if let Some(need) = cap {
             if !ctx.has(need) {
                 return Gate2::Stop {
@@ -1536,15 +2130,70 @@ impl Host {
                 };
             }
         }
-        if let Err(violations) = validate_input_against_schema(&contract.input_schema, input) {
+        // §7 AM-02: capability-availability preflight. A surface the
+        // probe found Unimplemented is refused here — pre-execution,
+        // with the typed kind — instead of crashing inside the run.
+        if let Err(v) = painprev::preflight_availability(ann, op) {
+            return Gate2::Stop {
+                reason: v.describe(),
+            };
+        }
+        // §7 AM-06: execution-model agreement. The callee's declared
+        // model (annotation) is checked against the calling surface's
+        // declared model (CallContext): an Async or Streaming op
+        // composed under a caller that cannot drive it is refused
+        // here — pre-execution, naming the mismatch — instead of
+        // being driven with the wrong model and producing the
+        // corpus's un-awaited-coroutine / streaming-as-unary
+        // wrong-or-no-output failures. Unannotated ops are
+        // undeclared, not checked (same UNKNOWN discipline as AM-02).
+        if let Some(model) = ann.and_then(|a| a.execution_model) {
+            if let Err(v) =
+                painprev::check_execution_model(ctx.execution_model, model, ctx.stream_consumer)
+            {
+                return Gate2::Stop {
+                    reason: v.describe(),
+                };
+            }
+        }
+        // §7 AM-10: state-contract usage gate. For an op whose
+        // annotations declare a state contract, this call is
+        // classified Write/Read by its effective mutation class and
+        // checked against the contract with the store's freshness
+        // (tracked by the host: fresh from registration until the
+        // first successful Write). A read before any write on a
+        // fresh store under `read_before_write = reject` is refused
+        // pre-execution — the empty/absent result of such a read is
+        // exactly what downstream code misreads as authoritative
+        // state (the taxonomy's memory-locus wrong-output cluster).
+        if let Some(contract) = ann.and_then(|a| a.state_contract) {
+            let usage = if mc == MutationClass::Write {
+                painprev::StateOp::Write
+            } else {
+                painprev::StateOp::Read
+            };
+            if let Err(v) = painprev::check_state_usage(&contract, &[usage], state_fresh) {
+                return Gate2::Stop {
+                    reason: v.describe(),
+                };
+            }
+        }
+        // §7 AM-01/AM-05: argument-contract validation with typed
+        // violations (field, expected, found; value-domain breaches
+        // tagged AM-05). Same schema, same fail-closed gate as the
+        // previous string check — the rejection now names the typed
+        // cause the taxonomy requires.
+        if let Err(violations) = painprev::check_args_typed(&contract.input_schema, input) {
+            let described: Vec<String> = violations.iter().map(|v| v.describe()).collect();
             return Gate2::StopRejected {
-                reason: format!("input rejected: {}", violations.join("; ")),
+                reason: format!("input rejected: {}", described.join("; ")),
             };
         }
         Gate2::Go {
             manifest: m.clone(),
             organelle: organelle.clone(),
             version: m.version.clone(),
+            annotations: ann.cloned(),
         }
     }
 
@@ -1629,6 +2278,7 @@ impl Host {
                 },
                 manifest: callee_entry.manifest.clone(),
                 organelle: callee_entry.organelle.clone(),
+                annotations: Self::annotations_snapshot(&inner, &callee_entry.manifest, op),
             };
             (caller_manifest, callee, confined)
         };
@@ -1709,10 +2359,36 @@ impl Host {
                         reason: format!("codon \"{codon}\" not in active profile \"{active}\""),
                     }
                 } else {
-                    self.authorize(&callee.manifest, &callee.organelle, &ctx, op, &input, None)
+                    let ann = Self::annotations_snapshot(&inner, &callee.manifest, op);
+                    let state_fresh = inner
+                        .state_fresh
+                        .contains(&(codon.to_string(), callee.manifest.version.clone()));
+                    self.authorize(
+                        &callee.manifest,
+                        &callee.organelle,
+                        &ctx,
+                        op,
+                        &input,
+                        None,
+                        ann.as_ref(),
+                        state_fresh,
+                    )
                 }
             } else {
-                self.authorize(&callee.manifest, &callee.organelle, &ctx, op, &input, None)
+                let ann = Self::annotations_snapshot(&inner, &callee.manifest, op);
+                let state_fresh = inner
+                    .state_fresh
+                    .contains(&(codon.to_string(), callee.manifest.version.clone()));
+                self.authorize(
+                    &callee.manifest,
+                    &callee.organelle,
+                    &ctx,
+                    op,
+                    &input,
+                    None,
+                    ann.as_ref(),
+                    state_fresh,
+                )
             }
         };
         match gate {
@@ -1933,11 +2609,14 @@ impl Host {
 }
 
 // Internal gate type: distinguishes Denied from Rejected (schema failure).
+#[allow(clippy::large_enum_variant)] // boxing would churn match sites; variant size accepted on this path
 enum Gate2 {
     Go {
         manifest: OrganelleManifest,
         organelle: Arc<dyn Organelle>,
         version: String,
+        /// §7 annotation snapshot resolved at authorization time.
+        annotations: Option<ContractAnnotations>,
     },
     Stop {
         reason: String,
@@ -1962,6 +2641,22 @@ impl HostRef for Host {
     fn approve_write_path(&self, raw: &str) -> Result<PathBuf, OrganelleError> {
         let roots = self.inner.read().unwrap().write_roots.clone();
         policy::resolve_write_path(&roots, raw).map_err(OrganelleError::denied)
+    }
+
+    fn approve_write_path_for(&self, caller: &str, raw: &str) -> Result<PathBuf, OrganelleError> {
+        let (global, own, foreign) = {
+            let inner = self.inner.read().unwrap();
+            let own = inner.caller_write_roots.get(caller).cloned();
+            let foreign: Vec<PathBuf> = inner
+                .caller_write_roots
+                .iter()
+                .filter(|(c, _)| c.as_str() != caller)
+                .flat_map(|(_, roots)| roots.iter().cloned())
+                .collect();
+            (inner.write_roots.clone(), own, foreign)
+        };
+        policy::resolve_write_path_scoped(&global, own.as_deref(), &foreign, raw)
+            .map_err(OrganelleError::denied)
     }
 
     fn approve_egress(&self, url: &str) -> Result<(), OrganelleError> {
@@ -2041,6 +2736,66 @@ mod tests {
                 chain: true,
             },
         }
+    }
+
+    // -- C6: identity pinning at the registration boundary -------------
+
+    #[test]
+    fn identity_pin_gates_registration() {
+        let manifest = test_manifest("pi", "1.0.0", vec![]);
+        let id = manifest.tool_identity();
+        let echo = Echo {
+            manifest: manifest.clone(),
+            tag: "pi".to_string(),
+        };
+
+        // No pin: registration proceeds, identity is reported.
+        let host = Host::new();
+        host.register(Arc::new(Echo {
+            manifest: manifest.clone(),
+            tag: "pi".to_string(),
+        }))
+        .expect("unpinned registration");
+        let reported = host.tool_identity_of("pi").expect("identity reported");
+        assert_eq!(reported.fqn, "test-pi@1.0.0");
+        assert_eq!(reported.digest, id.digest);
+
+        // A correct pin admits the same manifest.
+        let host = Host::new();
+        host.pin_tool_identity(ToolIdentityPin {
+            fqn: id.fqn.clone(),
+            digest: id.digest.clone(),
+        });
+        host.register(Arc::new(echo))
+            .expect("pin-matching registration");
+
+        // A pin whose digest does not match refuses registration —
+        // the tool never enters the registry.
+        let host = Host::new();
+        host.pin_tool_identity(ToolIdentityPin {
+            fqn: id.fqn.clone(),
+            digest: "0".repeat(64),
+        });
+        let err = host
+            .register(Arc::new(Echo {
+                manifest: manifest.clone(),
+                tag: "pi".to_string(),
+            }))
+            .unwrap_err();
+        assert!(err.iter().any(|e| e.field == "identity.digest"), "{err:?}");
+        assert!(host.tool_identity_of("pi").is_none());
+
+        // A pin for a different identity does not gate this one.
+        let host = Host::new();
+        host.pin_tool_identity(ToolIdentityPin {
+            fqn: "other-tool@9.9.9".to_string(),
+            digest: "0".repeat(64),
+        });
+        host.register(Arc::new(Echo {
+            manifest,
+            tag: "pi".to_string(),
+        }))
+        .expect("unrelated pin does not gate");
     }
 
     struct Echo {

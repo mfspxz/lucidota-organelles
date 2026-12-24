@@ -71,7 +71,7 @@ impl Organelle for JsonValidate {
         let schema = &input["schema"];
         // The caller-supplied schema must itself be structurally sound.
         let mut schema_errs = Vec::new();
-        organelle_manifest::validate_manifest_json(&serde_json::json!({
+        let schema_probe = organelle_manifest::validate_manifest_json(&serde_json::json!({
             "schema_version": "1", "name": "probe", "codon": "pb", "version": "1.0.0",
             "description": "probe",
             "contracts": [{"op": "x", "description": "x", "input_schema": schema}],
@@ -79,14 +79,14 @@ impl Organelle for JsonValidate {
             "transports": ["native"],
             "receipt_policy": {"content_addressed": true, "algorithm": "sha256", "chain": true}
         }))
-        .err()
-        .map(|errs| {
+        .err();
+        if let Some(errs) = schema_probe {
             schema_errs = errs
                 .into_iter()
                 .filter(|e| e.field.contains("input_schema"))
                 .map(|e| e.to_string())
-                .collect::<Vec<_>>()
-        });
+                .collect::<Vec<_>>();
+        }
         if !schema_errs.is_empty() {
             return Ok(serde_json::json!({"valid": false, "errors": schema_errs}));
         }
@@ -123,7 +123,7 @@ mod tests {
         assert_eq!(ok["valid"], serde_json::json!(true));
         let bad = validate(serde_json::json!({"b": 1}), schema);
         assert_eq!(bad["valid"], serde_json::json!(false));
-        assert!(bad["errors"].as_array().unwrap().len() >= 1);
+        assert!(!bad["errors"].as_array().unwrap().is_empty());
     }
 
     #[test]
@@ -137,7 +137,7 @@ mod tests {
 
     #[test]
     fn manifest_validates() {
-        let m = serde_json::to_value(&manifest()).unwrap();
+        let m = serde_json::to_value(manifest()).unwrap();
         assert!(organelle_manifest::validate_manifest_json(&m).is_ok());
     }
 }

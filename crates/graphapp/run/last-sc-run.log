@@ -1,0 +1,92 @@
+=== cargo build --release ===
+   Compiling graphapp v0.1.0 (/home/hatch/workspace/kernel-bench/graphapp)
+    Finished `release` profile [optimized] target(s) in 27.99s
+BUILD_RC=0
+=== cargo test --release ===
+   Compiling graphapp v0.1.0 (/home/hatch/workspace/kernel-bench/graphapp)
+    Finished `release` profile [optimized] target(s) in 50.86s
+     Running unittests src/lib.rs (target/release/deps/graphapp-10c313b7c06db2c8)
+
+running 3 tests
+test hlc::tests::update_dominates_both_parents ... ok
+test hlc::tests::tick_is_monotone ... ok
+test sha256::tests::fips_vectors ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s
+
+     Running unittests src/bin/bench.rs (target/release/deps/graphapp_bench-b2ad30faf2ddfbef)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/sc_spike.rs (target/release/deps/sc_spike-57a8f5fecaaad6b3)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/dangling_tests.rs (target/release/deps/dangling_tests-55fc0063f2df0d3a)
+
+running 6 tests
+test leaky_chain3_closed_form ... ok
+test leaky_two_node_closed_form ... ok
+test redistributed_two_node_closed_form ... ok
+test redistributed_wiki11_matches_reference_and_conserves_mass ... ok
+test variants_coincide_on_karate_no_dangling ... ok
+test divergence_on_dangling_heavy_synthetic ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+
+     Running tests/selfcorrect_tests.rs (target/release/deps/selfcorrect_tests-55e291618457bf79)
+
+running 4 tests
+test small_graph_exact_region ... ok
+test noop_correction_recomputes_nothing ... ok
+test correction_recomputes_only_the_cone_and_matches_oracle ... ok
+test journal_determinism_preserved_across_backends ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.51s
+
+     Running tests/spec_tests.rs (target/release/deps/spec_tests-c8fe313847c9bb37)
+
+running 9 tests
+test counter_token_circulates_the_ring ... ok
+test footprint_formula_and_header_layout ... ok
+test journal_chain_verifies_and_tamper_is_detected ... ok
+test no_same_tick_delivery ... ok
+test overflow_drops_and_counts_never_overwrites ... ok
+test wiki11_pagerank_matches_reference ... ok
+test determinism_across_backends_and_thread_counts ... ok
+test karate_pagerank_matches_reference_and_top2 ... ok
+test ledger_conservation_over_seeded_run ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.58s
+
+   Doc-tests graphapp
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+TEST_RC=0
+=== sc-spike ===
+=== self-correcting graph spike (seed 2501) ===
+correction target        : evidence node 141 (median cone)
+evidence value           : 5556 -> 5563
+total conclusions        : 1280
+build ticks to quiesce   : 9
+build recompute events   : 1280 (one per conclusion)
+settle ticks             : 10
+cone conclusions         : 401
+recomputed nodes         : 401 (31.3% of all conclusions, 100.0% of cone)
+recompute events         : 603
+outside-cone recomputes  : 0
+dropped messages         : 0
+oracle mismatches        : 0 (0 = post-correction state == from-scratch recompute)
+journal records          : 19 ticks
+final journal digest     : 3ed35f715b99daaf4730acf46441ae907437c635ccedc01f10aaf5fb0dca6af8
+determinism seq vs par-4 : IDENTICAL journals + values + counts
+parallel run             : recomputed 401 nodes, 603 events, oracle mismatches 0
+SPIKE_RC=0
+=== ALL DONE ===

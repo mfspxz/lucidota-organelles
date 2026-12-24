@@ -123,7 +123,7 @@ fn lex(src: &str) -> Vec<Tok> {
 
 /// Implements Jinja whitespace behaviour: explicit `-` trims, plus
 /// `trim_blocks` / `lstrip_blocks` for `{% %}` and `{# #}` tags.
-fn apply_trims(toks: &mut Vec<Tok>, trims: &[(bool, bool)]) {
+fn apply_trims(toks: &mut [Tok], trims: &[(bool, bool)]) {
     for idx in 0..toks.len() {
         let is_block = matches!(toks[idx], Tok::Tag(_) | Tok::Comment);
         let (tl, tr) = trims[idx];
@@ -378,7 +378,12 @@ fn lex_expr(src: &str) -> Result<Vec<ETok>, String> {
                     i += 1;
                 }
             }
-            other => return Err(format!("unexpected character '{}' in expression", other as char)),
+            other => {
+                return Err(format!(
+                    "unexpected character '{}' in expression",
+                    other as char
+                ))
+            }
         }
     }
     Ok(out)
@@ -391,7 +396,10 @@ pub struct ExprParser {
 
 impl ExprParser {
     pub fn new(src: &str) -> Result<Self, String> {
-        Ok(ExprParser { toks: lex_expr(src)?, pos: 0 })
+        Ok(ExprParser {
+            toks: lex_expr(src)?,
+            pos: 0,
+        })
     }
     fn peek(&self) -> Option<&ETok> {
         self.toks.get(self.pos)
@@ -557,6 +565,7 @@ impl ExprParser {
         self.parse_postfix()
     }
 
+    #[allow(clippy::type_complexity)] // local type shape; alias would obscure the contract at this site
     fn parse_args(&mut self) -> Result<(Vec<Expr>, Vec<(String, Expr)>), String> {
         // Assumes '(' already consumed; consumes through ')'.
         let mut args = Vec::new();
@@ -723,7 +732,7 @@ pub fn parse_template(src: &str) -> Result<Vec<Node>, String> {
 }
 
 fn tag_head(tag: &str) -> &str {
-    tag.trim_start().split_whitespace().next().unwrap_or("")
+    tag.split_whitespace().next().unwrap_or("")
 }
 
 /// Returns (nodes, stop_tag) where stop_tag is the raw tag text that ended
@@ -777,7 +786,8 @@ fn parse_block(
                                     let cs = s.trim_start()[4..].to_string();
                                     let mut p = ExprParser::new(&cs)?;
                                     let c = p.parse_expr()?;
-                                    let (b, st) = parse_block(toks, pos, &["elif", "else", "endif"])?;
+                                    let (b, st) =
+                                        parse_block(toks, pos, &["elif", "else", "endif"])?;
                                     branches.push((c, b));
                                     stop = st;
                                 }
@@ -796,7 +806,10 @@ fn parse_block(
                             return Err("if without endif".into());
                         }
                         *pos += 1;
-                        nodes.push(Node::If { branches, else_body });
+                        nodes.push(Node::If {
+                            branches,
+                            else_body,
+                        });
                     }
                     "for" => {
                         // for <targets> in <expr>
@@ -817,7 +830,11 @@ fn parse_block(
                             return Err("for without endfor".into());
                         }
                         *pos += 1;
-                        nodes.push(Node::For { targets, iter, body });
+                        nodes.push(Node::For {
+                            targets,
+                            iter,
+                            body,
+                        });
                     }
                     "set" => {
                         // set name = expr | set ns.attr = expr
@@ -860,9 +877,7 @@ fn parse_block(
                     "from" => {
                         // from "path" import a, b, c
                         let rest = src.trim_start()[4..].trim().to_string();
-                        let import_idx = rest
-                            .find(" import ")
-                            .ok_or("from without import")?;
+                        let import_idx = rest.find(" import ").ok_or("from without import")?;
                         let path = rest[..import_idx]
                             .trim()
                             .trim_matches(|c| c == '"' || c == '\'')

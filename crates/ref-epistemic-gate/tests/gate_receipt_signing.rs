@@ -26,14 +26,23 @@ fn fabricated_receipt(agent: &str, signature: Option<Vec<u8>>) -> OracleReceipt 
 fn fabricated_receipts_must_not_promote() {
     let mut oracle = Oracle::new();
     // unsigned fabrication
-    let forged = vec![fabricated_receipt("mallory-1", None), fabricated_receipt("mallory-2", None)];
-    assert_eq!(oracle.promote(&[9u8; 32], &forged, 2).unwrap(), Valence::Candidate);
+    let forged = vec![
+        fabricated_receipt("mallory-1", None),
+        fabricated_receipt("mallory-2", None),
+    ];
+    assert_eq!(
+        oracle.promote(&[9u8; 32], &forged, 2).unwrap(),
+        Valence::Candidate
+    );
     // garbage-signature fabrication
     let forged = vec![
         fabricated_receipt("mallory-1", Some(vec![7u8; 64])),
         fabricated_receipt("mallory-2", Some(vec![9u8; 64])),
     ];
-    assert_eq!(oracle.promote(&[9u8; 32], &forged, 2).unwrap(), Valence::Candidate);
+    assert_eq!(
+        oracle.promote(&[9u8; 32], &forged, 2).unwrap(),
+        Valence::Candidate
+    );
     assert!(!verify_receipt_signature(&forged[0], &oracle.public_key()));
 }
 
@@ -41,29 +50,44 @@ fn fabricated_receipts_must_not_promote() {
 fn legit_gate_receipts_promote_and_verify_publicly() {
     let mut oracle = Oracle::new();
     let hash = [9u8; 32];
-    let r1 = oracle.verify(&hash, "agent-a", b"a real claim", &[]).unwrap();
-    let r2 = oracle.verify(&hash, "agent-b", b"another real claim", &[]).unwrap();
+    let r1 = oracle
+        .verify(&hash, "agent-a", b"a real claim", &[])
+        .unwrap();
+    let r2 = oracle
+        .verify(&hash, "agent-b", b"another real claim", &[])
+        .unwrap();
     // third-party check with only the gate's public key
     assert!(verify_receipt_signature(&r1, &oracle.public_key()));
     assert!(verify_receipt_signature(&r2, &oracle.public_key()));
-    assert_eq!(oracle.promote(&hash, &[r1, r2], 2).unwrap(), Valence::Proven);
+    assert_eq!(
+        oracle.promote(&hash, &[r1, r2], 2).unwrap(),
+        Valence::Proven
+    );
 }
 
 #[test]
 fn tampered_receipt_is_rejected() {
     let mut oracle = Oracle::new();
     let hash = [9u8; 32];
-    let legit = oracle.verify(&hash, "agent-a", b"a real claim", &[]).unwrap();
+    let legit = oracle
+        .verify(&hash, "agent-a", b"a real claim", &[])
+        .unwrap();
     // flip the agent identity after signing
     let mut tampered = legit.clone();
     tampered.agent = "mallory".into();
     assert!(!verify_receipt_signature(&tampered, &oracle.public_key()));
-    assert_eq!(oracle.promote(&hash, &[tampered], 1).unwrap(), Valence::Candidate);
+    assert_eq!(
+        oracle.promote(&hash, &[tampered], 1).unwrap(),
+        Valence::Candidate
+    );
     // flip a finding after signing
     let mut tampered = legit;
     tampered.findings.push("extra finding".into());
     assert!(!verify_receipt_signature(&tampered, &oracle.public_key()));
-    assert_eq!(oracle.promote(&hash, &[tampered], 1).unwrap(), Valence::Candidate);
+    assert_eq!(
+        oracle.promote(&hash, &[tampered], 1).unwrap(),
+        Valence::Candidate
+    );
 }
 
 #[test]
@@ -71,8 +95,27 @@ fn foreign_gate_receipt_is_rejected() {
     let mut mine = Oracle::new();
     let mut other = Oracle::new();
     let hash = [9u8; 32];
-    let foreign = other.verify(&hash, "agent-a", b"a real claim", &[]).unwrap();
+    let foreign = other
+        .verify(&hash, "agent-a", b"a real claim", &[])
+        .unwrap();
     assert!(verify_receipt_signature(&foreign, &other.public_key()));
     assert!(!verify_receipt_signature(&foreign, &mine.public_key()));
-    assert_eq!(mine.promote(&hash, &[foreign], 1).unwrap(), Valence::Candidate);
+    assert_eq!(
+        mine.promote(&hash, &[foreign], 1).unwrap(),
+        Valence::Candidate
+    );
+}
+
+#[test]
+fn quorum_zero_and_replay_do_not_promote() {
+    let mut oracle = Oracle::new();
+    let hash = [9u8; 32];
+    let r = oracle.verify(&hash, "agent-a", b"claim", &[]).unwrap();
+    assert!(oracle.promote(&hash, std::slice::from_ref(&r), 0).is_err());
+    // Same witness replayed / re-issued does not manufacture quorum.
+    let r2 = oracle.verify(&hash, "agent-a", b"claim", &[]).unwrap();
+    assert_eq!(
+        oracle.promote(&hash, &[r.clone(), r, r2], 2).unwrap(),
+        Valence::Candidate
+    );
 }

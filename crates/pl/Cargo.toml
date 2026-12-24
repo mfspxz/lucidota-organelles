@@ -1,0 +1,50 @@
+[package]
+name = "pl"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+anyhow = "1.0.104"
+blake3 = "1.8.7"
+# chacha20poly1305: default features pull getrandom (no wasm32-unknown-unknown
+# backend); alloc-only keeps the WASM governor core compiling. Re-enable
+# getrandom only if the crate is ever used outside wasm-safe contexts.
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc"] }
+clap = { version = "4.6.7", features = ["derive"] }
+ed25519-dalek = { version = "3.0.0", features = ["pkcs8"] }
+hkdf = "0.13.0"
+indexmap = "2.14.2"
+jiff = "0.2.38"
+serde_json = "1.0.151"
+sha2 = "0.11.0"
+thiserror = "2"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["json", "env-filter"] }
+# ulid: the `std` feature is just `dep:rand`, and rand/getrandom has no
+# wasm32-unknown-unknown backend — so zero features here (ulid is no_std
+# clean). Ulid::new() needs entropy: re-enable `std` (or generate ULIDs
+# at the binary edge with the gated rand) when IDs are actually minted.
+ulid = { version = "3.0.0", default-features = false }
+
+# Network probing needs TLS + processes; file locking needs OS syscalls:
+# both unavailable on wasm32 (the governor WASM core only seals/verifies
+# envelopes, never probes or touches the local filesystem).
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# rand 0.10's entropy source (getrandom) has no wasm32-unknown-unknown
+# backend without the js feature, so it stays out of the WASM core too.
+rand = "0.10"
+ureq = { version = "2", default-features = false, features = ["tls"] } # "tls" = rustls + webpki-roots in ureq 2.12 (D9 swap, 2026-11-24)
+fs2 = "0.4.3"
+# organelle migration (Tier A): the native Organelle trait surface lives in
+# the host-only module; the WASM governor core must not link organelle-host.
+organelle-host = { path = "../organelle-host" }
+organelle-manifest = { path = "../organelle-manifest" }
+
+[dev-dependencies]
+assert_cmd = "2.2.2"
+criterion = "0.8.2"
+insta = "1.49.0"
+proptest = "1.11.0"
+rstest = "0.27.0"
+tempfile = "3.27.0"

@@ -1,0 +1,37 @@
+[package]
+name = "graphapp"
+version = "0.1.0"
+edition = "2021"
+description = "CPU reference implementation of the RustGraph graph-as-app dataflow substrate (RE: RUSTGRAPH-RE.md)"
+license = "Apache-2.0"
+
+# Zero external dependencies by design in the DEFAULT build: the substrate is
+# a mechanism, not a framework. SHA-256 is implemented in-crate
+# (src/sha256.rs); parallelism is std::thread scoped threads. A CUDA backend
+# slots in behind the Backend trait (src/backend.rs) without touching the
+# semantic core.
+#
+# The opt-in `governed` feature is the single exception, and it reaches only
+# the Governor layer (src/merge.rs): it links the ref-guards decision kernel
+# so DecisionRecord export follows the kernel's claims/records law
+# (WIRING-DESIGN §2). The substrate core — engine, journal, backend,
+# classes — never imports the kernel under any configuration, and the
+# default build's dependency tree stays empty.
+[features]
+governed = ["dep:ref-guards", "dep:serde_json"]
+
+[dependencies]
+ref-guards = { path = "../ref-guards", optional = true }
+serde_json = { version = "1", optional = true }
+
+[[bin]]
+name = "graphapp-bench"
+path = "src/bin/bench.rs"
+
+[[bin]]
+name = "sc-spike"
+path = "src/bin/sc_spike.rs"
+
+[[bin]]
+name = "digest-probe"
+path = "src/bin/digest_probe.rs"

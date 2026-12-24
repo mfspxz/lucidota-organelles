@@ -2,6 +2,9 @@
 name = "ref-payout-split"
 version = "1.0.0"
 edition = "2021"
+description = "Integer-cent payout split + append-only split ledger; simulated mode only (real payouts refused by construction)"
+license.workspace = true
+repository.workspace = true
 
 [features]
 default = ["organelle"]

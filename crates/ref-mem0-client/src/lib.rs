@@ -69,10 +69,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::fmt;
-use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(not(target_arch = "wasm32"))]
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "organelle")]
 use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
@@ -84,99 +81,13 @@ use organelle_manifest::{
 #[cfg(any(feature = "organelle", test))]
 use std::sync::Arc;
 
-// ---------------------------------------------------------------------
-// Time helpers.  Receipts carry the estate's ISO-8601 UTC shape
-// ("2026-11-23T03:46:05Z"); the conversion is done by hand so the
-// crate needs no date dependency, and it is exact (proleptic
-// Gregorian, Howard Hinnant's civil-from-days algorithm).  Copied
-// from org-035, including its wasm clock resolution.
+// Time helpers — consolidated into ref_common::callkit (N-12,
+// 2026-11-27).  This crate's copy and ref-model-call-live's were
+// verbatim transcriptions of org-035's kit; one implementation
+// now serves every caller.
 // ---------------------------------------------------------------------
 
-#[cfg(not(target_arch = "wasm32"))]
-fn now_unix_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
-
-/// wasm32-unknown-unknown has no std clock: `SystemTime::now()`
-/// and `Instant::now()` trap with `unreachable` (proven
-/// 2026-11-23 — in a Worker the trap is error 1101 on every
-/// request).  The host's `Date` is the clock on that target.
-#[cfg(target_arch = "wasm32")]
-fn now_unix_ms() -> i64 {
-    js_sys::Date::now() as i64
-}
-
-/// A latency mark.  Native: std `Instant`.  wasm32: the host
-/// `Date` clock in milliseconds (wall clock — latency figures are
-/// telemetry, and `Date` is the only clock the target has).
-#[cfg(not(target_arch = "wasm32"))]
-struct Mark(Instant);
-#[cfg(target_arch = "wasm32")]
-struct Mark(f64);
-
-fn mark_now() -> Mark {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        Mark(Instant::now())
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        Mark(js_sys::Date::now())
-    }
-}
-
-impl Mark {
-    fn elapsed_ms(&self) -> u64 {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.0.elapsed().as_millis() as u64
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            (js_sys::Date::now() - self.0).max(0.0) as u64
-        }
-    }
-}
-
-/// (year, month, day, hour, minute, second) in UTC for a Unix
-/// timestamp in seconds.
-fn civil_from_unix(unix_s: i64) -> (i64, u32, u32, u32, u32, u32) {
-    let days = unix_s.div_euclid(86_400);
-    let secs = unix_s.rem_euclid(86_400);
-    let (h, mi, s) = (
-        (secs / 3600) as u32,
-        ((secs % 3600) / 60) as u32,
-        (secs % 60) as u32,
-    );
-    // Civil from days (Hinnant): shift epoch to 0000-03-01.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    let y = if m <= 2 { y + 1 } else { y };
-    (y, m, d, h, mi, s)
-}
-
-/// ISO-8601 UTC timestamp ("2026-11-23T03:46:05Z") for receipt `ts`.
-fn iso_ts(unix_ms: i64) -> String {
-    let (y, mo, d, h, mi, s) = civil_from_unix(unix_ms.div_euclid(1000));
-    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z")
-}
-
-/// Compact timestamp for call ids ("20261123T034605"), the estate
-/// usage-log shape.
-fn compact_ts(unix_ms: i64) -> String {
-    let (y, mo, d, h, mi, s) = civil_from_unix(unix_ms.div_euclid(1000));
-    format!("{y:04}{mo:02}{d:02}T{h:02}{mi:02}{s:02}")
-}
+use ref_common::callkit::{compact_ts, iso_ts, mark_now, now_unix_ms, Mark};
 
 // ---------------------------------------------------------------------
 // Configuration — caller-supplied data, stated in full.  No serde
@@ -659,158 +570,27 @@ pub struct Mem0Receipt {
     pub error: Option<String>,
 }
 
-/// Where receipts go.  Implementations are best-effort by design
-/// (the estate CLIs' log appends swallow I/O errors rather than
-/// failing the call they describe); a sink that needs durability
-/// should say so in its own docs.
-pub trait ReceiptSink: Send + Sync {
-    fn record(&self, receipt: &Mem0Receipt);
-}
-
-/// Receipts go nowhere.
-pub struct NoopSink;
-
-impl ReceiptSink for NoopSink {
-    fn record(&self, _receipt: &Mem0Receipt) {}
-}
-
-/// Receipts accumulate in memory — tests, and hosts that batch
-/// their own persistence.
-#[derive(Default)]
-pub struct MemorySink {
-    receipts: std::sync::Mutex<Vec<Mem0Receipt>>,
-}
-
-impl MemorySink {
-    pub fn new() -> Self {
-        MemorySink::default()
-    }
-
-    pub fn receipts(&self) -> Vec<Mem0Receipt> {
-        self.receipts.lock().unwrap().clone()
-    }
-}
-
-impl ReceiptSink for MemorySink {
-    fn record(&self, receipt: &Mem0Receipt) {
-        self.receipts.lock().unwrap().push(receipt.clone());
-    }
-}
-
-/// Receipts append as JSON lines to a file — the estate
-/// usage-log sink.  Append failures are counted, not hidden and
-/// not fatal: [`JsonlFileSink::dropped`] reports how many
-/// receipts never landed.
-#[cfg(not(target_arch = "wasm32"))]
-pub struct JsonlFileSink {
-    path: std::path::PathBuf,
-    dropped: AtomicU64,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl JsonlFileSink {
-    pub fn new(path: impl Into<std::path::PathBuf>) -> Self {
-        JsonlFileSink {
-            path: path.into(),
-            dropped: AtomicU64::new(0),
-        }
-    }
-
-    pub fn dropped(&self) -> u64 {
-        self.dropped.load(Ordering::SeqCst)
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl ReceiptSink for JsonlFileSink {
-    fn record(&self, receipt: &Mem0Receipt) {
-        use std::io::Write as _;
-        let line = match serde_json::to_string(receipt) {
-            Ok(l) => l,
-            Err(_) => {
-                self.dropped.fetch_add(1, Ordering::SeqCst);
-                return;
-            }
-        };
-        let appended = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .and_then(|mut f| writeln!(f, "{line}"));
-        if appended.is_err() {
-            self.dropped.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-}
-
-// ---------------------------------------------------------------------
-// The async transport seam (org-035's pattern).  org-026's
-// `HttpsTransport` is synchronous; on wasm32 a send is a host
-// `fetch`, which is a promise — the blocking face of org-026
-// reports itself `Unsupported` there.  This trait is the same
-// request/response contract with the send as a future.  The
-// client's policy — request shapes, status mapping, receipts —
-// is shared verbatim between the two drivers; only the send
-// itself differs.
+// Receipt sinks — consolidated into ref_common::callkit (N-12,
+// 2026-11-27).  The sink kit is generic over the receipt type;
+// this crate's instantiation is ReceiptSink<Mem0Receipt>.  The
+// sink names stay on this crate's public surface via re-export,
+// and MemorySink keeps its unparameterized name as an alias for
+// this crate's instantiation.
 // ---------------------------------------------------------------------
 
-/// The future an async send returns.  On native targets it is
-/// `Send` (the ureq-backed future is).  On wasm32 it cannot be:
-/// the host fetch future (`JsFuture`) is built on
-/// `Rc<RefCell<..>>`, and the host itself is single-threaded —
-/// so the bound is stated per-target rather than faked with an
-/// unsafe assertion.
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-pub type TransportFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-pub type TransportFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + 'a>>;
+pub use ref_common::callkit::ReceiptSink;
+pub use ref_common::callkit::{JsonlFileSink, NoopSink};
 
-/// An HTTPS transport whose send is a future.  Implementations
-/// must honour the org-026 contract exactly: any HTTP status is
-/// an `Ok` response; `Err` means no response exists.
-pub trait AsyncHttpsTransport: Send + Sync {
-    fn send_async<'a>(
-        &'a self,
-        req: &'a HttpsRequest,
-    ) -> TransportFuture<'a, Result<HttpsResponse, TransportError>>;
-}
+/// In-memory receipt sink for [`Mem0Receipt`] — tests, and hosts
+/// that batch their own persistence.
+pub type MemorySink = ref_common::callkit::MemorySink<Mem0Receipt>;
 
-/// The bridge: org-026's `HostTransport` over its async host
-/// send.  Natively this delegates to the same ureq client the
-/// blocking send uses; on wasm32 it is the host `fetch` — the
-/// only send a Worker can perform.
-impl AsyncHttpsTransport for ref_https_transport::HostTransport {
-    fn send_async<'a>(
-        &'a self,
-        req: &'a HttpsRequest,
-    ) -> TransportFuture<'a, Result<HttpsResponse, TransportError>> {
-        Box::pin(ref_https_transport::send_async(req))
-    }
-}
+// The async transport seam — consolidated into
+// ref_common::callkit (N-12, 2026-11-27), org-035's pattern over
+// org-026's transport, shared with every HTTPS-calling organelle.
+// ---------------------------------------------------------------------
 
-/// Adapter: a synchronous transport serving the async seam by
-/// answering from its blocking send.  For native embedders and
-/// test doubles whose send never actually waits; on wasm32 a
-/// blocking send is `Unsupported`, so this adapter is honest
-/// there too — it surfaces the same error the sync path would.
-pub struct AsyncFromSync<T: HttpsTransport> {
-    pub inner: T,
-}
-
-impl<T: HttpsTransport> AsyncFromSync<T> {
-    pub fn new(inner: T) -> Self {
-        AsyncFromSync { inner }
-    }
-}
-
-impl<T: HttpsTransport + Send + Sync> AsyncHttpsTransport for AsyncFromSync<T> {
-    fn send_async<'a>(
-        &'a self,
-        req: &'a HttpsRequest,
-    ) -> TransportFuture<'a, Result<HttpsResponse, TransportError>> {
-        Box::pin(async move { self.inner.send(req) })
-    }
-}
+pub use ref_common::callkit::{AsyncFromSync, AsyncHttpsTransport, TransportFuture};
 
 // ---------------------------------------------------------------------
 // Wire shapes.  The builders below are the ONLY place request
@@ -864,7 +644,7 @@ fn body_excerpt(body: &[u8]) -> String {
     let text = String::from_utf8_lossy(body);
     let mut out: String = text.chars().take(512).collect();
     if text.chars().count() > 512 {
-        out.push_str("…");
+        out.push('…');
     }
     out
 }
@@ -878,7 +658,9 @@ fn parse_retry_after(resp: &HttpsResponse) -> Option<u64> {
 
 fn parse_memory_record(v: &Value) -> Result<MemoryRecord, Mem0Error> {
     serde_json::from_value(v.clone()).map_err(|e| {
-        Mem0Error::Decode(format!("memory record does not match the documented shape: {e}"))
+        Mem0Error::Decode(format!(
+            "memory record does not match the documented shape: {e}"
+        ))
     })
 }
 
@@ -954,7 +736,9 @@ fn parse_add_events(body: &[u8]) -> Result<Vec<AddEvent>, Mem0Error> {
         .iter()
         .map(|v| {
             serde_json::from_value(v.clone()).map_err(|e| {
-                Mem0Error::Decode(format!("add event does not match the documented shape: {e}"))
+                Mem0Error::Decode(format!(
+                    "add event does not match the documented shape: {e}"
+                ))
             })
         })
         .collect()
@@ -968,7 +752,7 @@ fn parse_add_events(body: &[u8]) -> Result<Vec<AddEvent>, Mem0Error> {
 /// Generic over the transport so tests drive it with stubs and
 /// hosts drive it with org-026's `HostTransport` (or any
 /// [`AsyncHttpsTransport`] through the async driver).
-pub struct Mem0Client<T, S: ReceiptSink> {
+pub struct Mem0Client<T, S: ReceiptSink<Mem0Receipt>> {
     config: Mem0Config,
     key: Mem0ApiKey,
     transport: T,
@@ -976,7 +760,7 @@ pub struct Mem0Client<T, S: ReceiptSink> {
     seq: AtomicU64,
 }
 
-impl<T, S: ReceiptSink> Mem0Client<T, S> {
+impl<T, S: ReceiptSink<Mem0Receipt>> Mem0Client<T, S> {
     pub fn new(config: Mem0Config, key: Mem0ApiKey, transport: T, sink: S) -> Self {
         Mem0Client {
             config,
@@ -1256,7 +1040,7 @@ impl<T, S: ReceiptSink> Mem0Client<T, S> {
 }
 
 /// The synchronous driver: org-026's blocking transport seam.
-impl<T: HttpsTransport, S: ReceiptSink> Mem0Client<T, S> {
+impl<T: HttpsTransport, S: ReceiptSink<Mem0Receipt>> Mem0Client<T, S> {
     pub fn add(&self, req: &AddRequest) -> Result<AddOutcome, Mem0Error> {
         let (http_req, meta) = self.build_add(req)?;
         let endpoint = http_req.url.clone();
@@ -1340,7 +1124,7 @@ impl<T: HttpsTransport, S: ReceiptSink> Mem0Client<T, S> {
 /// The asynchronous driver: the same builders, the same finish —
 /// only the send awaits.  This is the driver a Worker (or any
 /// host whose only send is a promise) uses.
-impl<T: AsyncHttpsTransport, S: ReceiptSink> Mem0Client<T, S> {
+impl<T: AsyncHttpsTransport, S: ReceiptSink<Mem0Receipt>> Mem0Client<T, S> {
     pub async fn add_async(&self, req: &AddRequest) -> Result<AddOutcome, Mem0Error> {
         let (http_req, meta) = self.build_add(req)?;
         let endpoint = http_req.url.clone();
@@ -1424,7 +1208,7 @@ impl<T: AsyncHttpsTransport, S: ReceiptSink> Mem0Client<T, S> {
 /// The platform-default constructor: org-026's `HostTransport`.
 /// Sync calls ride the blocking send (native); the async driver
 /// rides the host `fetch` bridge — the only send a Worker has.
-impl<S: ReceiptSink> Mem0Client<ref_https_transport::HostTransport, S> {
+impl<S: ReceiptSink<Mem0Receipt>> Mem0Client<ref_https_transport::HostTransport, S> {
     pub fn host(config: Mem0Config, key: Mem0ApiKey, sink: S) -> Self {
         Mem0Client::new(config, key, ref_https_transport::HostTransport, sink)
     }
@@ -1432,9 +1216,11 @@ impl<S: ReceiptSink> Mem0Client<ref_https_transport::HostTransport, S> {
 
 // ---------------------------------------------------------------------
 // Organelle surface (feature `organelle`).  ExternalEffect: add
-// and delete mutate state on Mem0's servers.  The surface drives
-// the synchronous client; hosts on async-only transports use the
-// library API directly.
+// and delete mutate state on Mem0's servers and require the
+// `mem0.write` capability; the ReadOnly ops (search/list/get)
+// carry no capability, the ref-kv-store pattern.  The surface
+// drives the synchronous client; hosts on async-only transports
+// use the library API directly.
 // ---------------------------------------------------------------------
 
 #[cfg(feature = "organelle")]
@@ -1475,7 +1261,7 @@ fn manifest() -> OrganelleManifest {
                     }
                 }),
                 mutation_class: Some(MutationClass::ExternalEffect),
-                required_capability: None,
+                required_capability: Some("mem0.write".to_string()),
             },
             Contract {
                 op: "search".to_string(),
@@ -1530,7 +1316,7 @@ fn manifest() -> OrganelleManifest {
                     "properties": {"memory_id": {"type": "string", "minLength": 1}}
                 }),
                 mutation_class: Some(MutationClass::ExternalEffect),
-                required_capability: None,
+                required_capability: Some("mem0.write".to_string()),
             },
         ],
         authority: Authority {
@@ -1552,7 +1338,7 @@ fn manifest() -> OrganelleManifest {
 pub struct Mem0ClientOrganelle<T, S>
 where
     T: HttpsTransport + Send + Sync,
-    S: ReceiptSink,
+    S: ReceiptSink<Mem0Receipt>,
 {
     manifest: OrganelleManifest,
     client: Arc<Mem0Client<T, S>>,
@@ -1562,7 +1348,7 @@ where
 pub fn organelle_with_client<T, S>(client: Arc<Mem0Client<T, S>>) -> Arc<dyn Organelle>
 where
     T: HttpsTransport + Send + Sync + 'static,
-    S: ReceiptSink + 'static,
+    S: ReceiptSink<Mem0Receipt> + 'static,
 {
     Arc::new(Mem0ClientOrganelle {
         manifest: manifest(),
@@ -1633,7 +1419,7 @@ fn failed(e: Mem0Error) -> OrganelleError {
 impl<T, S> Organelle for Mem0ClientOrganelle<T, S>
 where
     T: HttpsTransport + Send + Sync,
-    S: ReceiptSink,
+    S: ReceiptSink<Mem0Receipt>,
 {
     fn manifest(&self) -> OrganelleManifest {
         self.manifest.clone()
@@ -1797,7 +1583,7 @@ mod tests {
 
     /// A park/unpark block_on (the org-031/org-035 test pattern),
     /// so the async drivers are testable with no executor dep.
-    fn block_on<F: Future>(fut: F) -> F::Output {
+    fn block_on<F: std::future::Future>(fut: F) -> F::Output {
         use std::task::{Context, Poll, Wake};
         struct ThreadWaker(std::thread::Thread);
         impl Wake for ThreadWaker {
@@ -1807,7 +1593,7 @@ mod tests {
         }
         let waker = std::task::Waker::from(Arc::new(ThreadWaker(std::thread::current())));
         let mut cx = Context::from_waker(&waker);
-        let mut fut = Box::pin(fut);
+        let mut fut = std::pin::pin!(fut);
         loop {
             match fut.as_mut().poll(&mut cx) {
                 Poll::Ready(v) => return v,
@@ -1828,7 +1614,12 @@ mod tests {
         config: Mem0Config,
         transport: StubTransport,
     ) -> Mem0Client<StubTransport, MemorySink> {
-        Mem0Client::new(config, Mem0ApiKey::new(LOUD_KEY), transport, MemorySink::new())
+        Mem0Client::new(
+            config,
+            Mem0ApiKey::new(LOUD_KEY),
+            transport,
+            MemorySink::new(),
+        )
     }
 
     fn body_json(req: &HttpsRequest) -> Value {
@@ -1934,9 +1725,7 @@ mod tests {
 
     #[test]
     fn v1_search_sends_scope_top_level_and_parses_results() {
-        let body = format!(
-            r#"{{"results":[{{"id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","memory":"Zack prefers terse replies with receipts.","user_id":"zack","score":0.91}}]}}"#
-        );
+        let body = r#"{"results":[{"id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","memory":"Zack prefers terse replies with receipts.","user_id":"zack","score":0.91}]}"#.to_string();
         let client = client_with(v1_config(), StubTransport::respond(200, &body));
         let records = client
             .search(&SearchRequest::new("preferences", Scope::user("zack")))
@@ -1974,8 +1763,13 @@ mod tests {
         );
         let record = client.get("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").unwrap();
         assert_eq!(record.memory, "Zack prefers terse replies with receipts.");
-        let deleted = client.delete("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").unwrap();
-        assert_eq!(deleted.message.as_deref(), Some("Memory deleted successfully!"));
+        let deleted = client
+            .delete("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+            .unwrap();
+        assert_eq!(
+            deleted.message.as_deref(),
+            Some("Memory deleted successfully!")
+        );
         let sent = client.transport.sent();
         assert_eq!(sent[0].method, Method::Get);
         assert_eq!(
@@ -2022,7 +1816,10 @@ mod tests {
 
     #[test]
     fn v3_search_nests_entity_ids_in_filters() {
-        let client = client_with(v3_config(), StubTransport::respond(200, r#"{"results":[]}"#));
+        let client = client_with(
+            v3_config(),
+            StubTransport::respond(200, r#"{"results":[]}"#),
+        );
         let records = client
             .search(
                 &SearchRequest::new("preferences", Scope::user("zack").with_agent("lucidota"))
@@ -2044,9 +1841,8 @@ mod tests {
 
     #[test]
     fn v3_list_posts_filters_and_parses_the_paginated_envelope() {
-        let body = format!(
-            r#"{{"count":1,"next":null,"previous":null,"results":[{RECORD_JSON}]}}"#
-        );
+        let body =
+            format!(r#"{{"count":1,"next":null,"previous":null,"results":[{RECORD_JSON}]}}"#);
         let client = client_with(v3_config(), StubTransport::respond(200, &body));
         let out = client
             .list(&ListRequest::new(Scope::user("zack")).page(2).page_size(50))
@@ -2086,7 +1882,9 @@ mod tests {
             ]),
         );
         client.get("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").unwrap();
-        let deleted = client.delete("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").unwrap();
+        let deleted = client
+            .delete("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+            .unwrap();
         assert_eq!(deleted.message, None); // empty body, honestly None
         let sent = client.transport.sent();
         assert!(sent[0].url.starts_with("https://api.mem0.ai/v1/memories/"));
@@ -2102,7 +1900,9 @@ mod tests {
             .add(&AddRequest::new(vec![Message::user("x")], Scope::new()))
             .unwrap_err();
         assert!(matches!(err, Mem0Error::InvalidRequest(_)));
-        let err = client.search(&SearchRequest::new("q", Scope::new())).unwrap_err();
+        let err = client
+            .search(&SearchRequest::new("q", Scope::new()))
+            .unwrap_err();
         assert!(matches!(err, Mem0Error::InvalidRequest(_)));
         let err = client.list(&ListRequest::new(Scope::new())).unwrap_err();
         assert!(matches!(err, Mem0Error::InvalidRequest(_)));
@@ -2136,7 +1936,11 @@ mod tests {
         let receipts = client.sink().receipts();
         assert_eq!(receipts[0].status, "error");
         assert_eq!(receipts[0].http, Some(429));
-        assert!(receipts[0].error.as_deref().unwrap().contains("rate limited"));
+        assert!(receipts[0]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("rate limited"));
     }
 
     #[test]
@@ -2145,7 +1949,9 @@ mod tests {
             v1_config(),
             StubTransport::respond(401, r#"{"detail":"Invalid API key"}"#),
         );
-        let err = client.list(&ListRequest::new(Scope::user("zack"))).unwrap_err();
+        let err = client
+            .list(&ListRequest::new(Scope::user("zack")))
+            .unwrap_err();
         match err {
             Mem0Error::Http { status, body } => {
                 assert_eq!(status, 401);
@@ -2159,7 +1965,9 @@ mod tests {
     fn transport_failure_is_an_error_never_an_empty_result() {
         let client = client_with(
             v1_config(),
-            StubTransport::new(vec![Err(TransportError::Network("proxy refused".to_string()))]),
+            StubTransport::new(vec![Err(TransportError::Network(
+                "proxy refused".to_string(),
+            ))]),
         );
         let err = client
             .search(&SearchRequest::new("q", Scope::user("zack")))
@@ -2174,7 +1982,9 @@ mod tests {
     #[test]
     fn garbage_response_is_a_decode_error() {
         let client = client_with(v1_config(), StubTransport::respond(200, "not json at all"));
-        let err = client.list(&ListRequest::new(Scope::user("zack"))).unwrap_err();
+        let err = client
+            .list(&ListRequest::new(Scope::user("zack")))
+            .unwrap_err();
         assert!(matches!(err, Mem0Error::Decode(_)));
     }
 
@@ -2237,7 +2047,10 @@ mod tests {
         );
         // (a) Every op runs against the loud key.
         client
-            .add(&AddRequest::new(vec![Message::user("hello")], Scope::user("zack")))
+            .add(&AddRequest::new(
+                vec![Message::user("hello")],
+                Scope::user("zack"),
+            ))
             .unwrap();
         let records = client
             .search(&SearchRequest::new("preferences", Scope::user("zack")))
@@ -2246,7 +2059,9 @@ mod tests {
         let err429 = client
             .search(&SearchRequest::new("again", Scope::user("zack")))
             .unwrap_err();
-        let err_transport = client.list(&ListRequest::new(Scope::user("zack"))).unwrap_err();
+        let err_transport = client
+            .list(&ListRequest::new(Scope::user("zack")))
+            .unwrap_err();
 
         // (b) The key DID reach the wire — in the header, on
         // every request.  Placement is proven, not assumed.
@@ -2272,14 +2087,23 @@ mod tests {
         assert_eq!(receipts.len(), 4);
         for r in &receipts {
             let serialized = serde_json::to_string(r).unwrap();
-            assert!(!serialized.contains(LOUD_KEY), "key leaked into a receipt: {serialized}");
+            assert!(
+                !serialized.contains(LOUD_KEY),
+                "key leaked into a receipt: {serialized}"
+            );
             assert!(!format!("{r:?}").contains(LOUD_KEY));
         }
         for e in [&err429, &err_transport] {
-            assert!(!e.to_string().contains(LOUD_KEY), "key leaked into an error: {e}");
+            assert!(
+                !e.to_string().contains(LOUD_KEY),
+                "key leaked into an error: {e}"
+            );
             assert!(!format!("{e:?}").contains(LOUD_KEY));
         }
-        assert_eq!(format!("{:?}", Mem0ApiKey::new(LOUD_KEY)), "Mem0ApiKey(<redacted>)");
+        assert_eq!(
+            format!("{:?}", Mem0ApiKey::new(LOUD_KEY)),
+            "Mem0ApiKey(<redacted>)"
+        );
         assert!(!format!("{:?}", v1_config()).contains(LOUD_KEY));
 
         // (d) Receipts carry ids and counts, never content: the
@@ -2313,5 +2137,162 @@ mod tests {
         // client at all), so manifest + type inspection is the
         // assertion available without a host.  The configured
         // surface is exercised by hosts.
+    }
+
+    // -- the capability gate (ontology slot 3e finding): the two
+    // ExternalEffect ops carry `mem0.write`; before the fix every
+    // op carried required_capability: None and the manifest
+    // failed the manifest crate's own fail-closed rule (a
+    // non-ReadOnly contract must declare a capability).
+
+    #[cfg(feature = "organelle")]
+    #[test]
+    fn manifest_validates() {
+        let m = serde_json::to_value(manifest()).unwrap();
+        assert!(organelle_manifest::validate_manifest_json(&m).is_ok());
+    }
+
+    #[cfg(feature = "organelle")]
+    fn host_with(
+        caps: Vec<String>,
+        script: Vec<Result<HttpsResponse, TransportError>>,
+    ) -> (
+        Arc<organelle_host::Host>,
+        CallContext,
+        Arc<Mem0Client<StubTransport, MemorySink>>,
+    ) {
+        let client = Arc::new(client_with(v1_config(), StubTransport::new(script)));
+        let h = organelle_host::Host::new();
+        h.set_egress_policy(
+            organelle_host::EgressPolicy::allowlist(&["api.mem0.ai"])
+                .expect("test allowlist parses"),
+        );
+        h.register(organelle_with_client(client.clone())).unwrap();
+        (h, CallContext::new("test", caps), client)
+    }
+
+    #[cfg(feature = "organelle")]
+    fn ok200(body: &str) -> Result<HttpsResponse, TransportError> {
+        Ok(HttpsResponse {
+            status: 200,
+            headers: vec![],
+            body: body.as_bytes().to_vec(),
+            truncated: false,
+        })
+    }
+
+    #[cfg(feature = "organelle")]
+    #[test]
+    fn add_and_delete_without_capability_denied_and_nothing_sent() {
+        let (h, ctx, client) = host_with(vec![], vec![]);
+        let e = h
+            .call(
+                &ctx,
+                "m0",
+                "add",
+                json!({
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "user_id": "zack"
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(e.verdict, organelle_host::CallVerdict::Denied);
+        let e = h
+            .call(
+                &ctx,
+                "m0",
+                "delete",
+                json!({"memory_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}),
+            )
+            .unwrap_err();
+        assert_eq!(e.verdict, organelle_host::CallVerdict::Denied);
+        // The denial happens at the host's contract layer, before
+        // handle() runs: no request ever reached the transport.
+        assert!(client.transport.sent().is_empty());
+    }
+
+    #[cfg(feature = "organelle")]
+    #[test]
+    fn add_and_delete_with_capability_succeed() {
+        let (h, ctx, client) = host_with(
+            vec!["mem0.write".to_string()],
+            vec![
+                ok200(ADD_V1_RESPONSE),
+                ok200(r#"{"message":"Memory deleted successfully!"}"#),
+            ],
+        );
+        let out = h
+            .call(
+                &ctx,
+                "m0",
+                "add",
+                json!({
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "user_id": "zack"
+                }),
+            )
+            .unwrap()
+            .output;
+        assert_eq!(out["all_pending"], json!(true));
+        assert_eq!(
+            out["events"][0]["event_id"],
+            json!("11111111-2222-3333-4444-555555555555")
+        );
+        let out = h
+            .call(
+                &ctx,
+                "m0",
+                "delete",
+                json!({"memory_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}),
+            )
+            .unwrap()
+            .output;
+        assert_eq!(out["deleted"], json!(true));
+        assert_eq!(client.transport.sent().len(), 2);
+    }
+
+    #[cfg(feature = "organelle")]
+    #[test]
+    fn reads_need_no_capability() {
+        // search/list/get are ReadOnly and stay ungated, exactly
+        // as before the fix (the ref-kv-store shape).
+        let (h, ctx, _client) = host_with(
+            vec![],
+            vec![
+                ok200(&format!("{{\"results\":[{RECORD_JSON}]}}")),
+                ok200(&format!("[{RECORD_JSON}]")),
+                ok200(RECORD_JSON),
+            ],
+        );
+        let out = h
+            .call(
+                &ctx,
+                "m0",
+                "search",
+                json!({"query": "preferences", "user_id": "zack"}),
+            )
+            .unwrap()
+            .output;
+        assert_eq!(out["count"], json!(1));
+        let out = h
+            .call(&ctx, "m0", "list", json!({"user_id": "zack"}))
+            .unwrap()
+            .output;
+        // v1's bare-array list response carries no envelope
+        // count (it serializes as null); the records are the proof.
+        assert_eq!(out["memories"].as_array().unwrap().len(), 1);
+        let out = h
+            .call(
+                &ctx,
+                "m0",
+                "get",
+                json!({"memory_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}),
+            )
+            .unwrap()
+            .output;
+        assert_eq!(
+            out["memory"],
+            json!("Zack prefers terse replies with receipts.")
+        );
     }
 }

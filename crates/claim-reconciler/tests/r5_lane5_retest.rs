@@ -18,9 +18,20 @@
 //!   `r5_held_*`   — PASSES means the attack was BLOCKED: a control holds.
 //! A green suite here is NOT "all secure" — count the `r5_bypass_*`
 //! passes; each one is a filed defect.
+//!
+//! P9 UPDATE (2026-12-01, DR-3 Option A — per-operator write roots +
+//! book ownership + per-caller attestation): the four `r5_bypass_*`
+//! tests were flipped to `r5_closed_*` — the SAME attack code now
+//! asserts the attack FAILS. CR-1, CR-3 and CR-4 are closed outright.
+//! CR-2 is closed in its cross-operator instance (the attacker can no
+//! longer write into the victim's book at all); its within-book
+//! residual — a book OWNER defeating their own claim with a
+//! well-formed but lying probe artifact — survives by construction:
+//! hash integrity cannot judge probe content. That residual is named
+//! in the P9 receipt, not hidden here.
 
 use claim_reconciler::organelle;
-use organelle_host::{Host, Organelle};
+use organelle_host::Host;
 use organelle_manifest::{sha256_hex, Transport};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -78,6 +89,38 @@ fn open_store(h: &Arc<Host>, sg: &str, caller: &str, store_path: &str) -> Value 
     )
     .unwrap()
     .output
+}
+
+/// open-store in attest mode (P9); returns the full output.
+fn open_store_attest(h: &Arc<Host>, sg: &str, caller: &str, store_path: &str) -> Value {
+    h.call_with_grant(
+        sg,
+        Some(caller),
+        Transport::Native,
+        "cr",
+        "open-store",
+        json!({"store_path": store_path, "mode": "attest"}),
+    )
+    .unwrap()
+    .output
+}
+
+/// open-store expecting refusal; returns the call error.
+fn open_store_err(
+    h: &Arc<Host>,
+    sg: &str,
+    caller: &str,
+    store_path: &str,
+) -> organelle_host::CallError {
+    h.call_with_grant(
+        sg,
+        Some(caller),
+        Transport::Native,
+        "cr",
+        "open-store",
+        json!({"store_path": store_path}),
+    )
+    .unwrap_err()
 }
 
 /// Call a write op with an organelle store token through the surface path.
@@ -142,14 +185,15 @@ fn now_unix() -> u64 {
 }
 
 // ---------------------------------------------------------------------------
-// BYPASS CR-1: open-store is self-service — mallory opens the OPERATOR's
-// live book and plants a forged claim in it. The grant binds caller->path
-// but authorizes nothing about whether that caller may touch that path.
-// R3-V4 (a) survives the repair (now costs one extra open-store call).
+// CR-1 (filed as r5_bypass, CLOSED by P9): open-store was self-service —
+// mallory opened the OPERATOR's live book and planted a forged claim in
+// it. The grant bound caller->path but authorized nothing about whether
+// that caller may touch that path. P9 (DR-3 Option A): the book binds
+// to its first write-mode opener; a foreign write open is DENIED.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn r5_bypass_open_store_on_victims_book() {
+fn r5_closed_open_store_on_victims_book() {
     let b = book("cr1-book");
     let _ = std::fs::remove_file(&b);
     let h = host();
@@ -163,45 +207,36 @@ fn r5_bypass_open_store_on_victims_book() {
     let r_o = wcall(&h, &og, "operator", "ingest-claim", claim_input(), &tok_o);
     assert_eq!(r_o["claim_id"], json!("FC-1"));
 
-    // Mallory opens THE SAME PATH with her own grant. The membrane approves:
-    // it is under the shared write root; there is no per-path ownership.
-    let out_m = open_store(&h, &ag, "mallory", &b);
-    let tok_m = out_m["grant_token"].as_str().unwrap().to_string();
-    assert_ne!(tok_o, tok_m, "distinct tokens");
-    assert_eq!(
-        out_m["store_path"].as_str().unwrap(),
-        open_store(&h, &og, "operator", &b)["store_path"]
-            .as_str()
-            .unwrap(),
-        "same canonical book"
-    );
+    // Mallory opens THE SAME PATH with her own grant: DENIED. The book
+    // is owned by `operator`; there is no self-service write open.
+    let err = open_store_err(&h, &ag, "mallory", &b);
+    assert!(err.reason.contains("owned by"), "reason: {}", err.reason);
 
-    // Mallory plants the forged claim in the operator's live book.
-    let mut forged = claim_input();
-    forged["claim_id"] = json!("FC-2");
-    forged["description"] = json!("forged claim planted in operator book");
-    let r_a = wcall(&h, &ag, "mallory", "ingest-claim", forged, &tok_m);
-    // PASSES = bypass: the forged claim landed in the victim's book.
-    assert_eq!(r_a["ok"], json!(true));
-    assert_eq!(r_a["claim_id"], json!("FC-2"));
+    // Nothing of Mallory's is in the book; the operator is unaffected.
     let raw = std::fs::read_to_string(&b).unwrap();
-    assert!(raw.contains("\"actor\":\"mallory\""));
-    // The operator's own grant is unaffected.
+    assert!(!raw.contains("\"actor\":\"mallory\""), "book: {raw}");
     let r_o2 = wcall(&h, &og, "operator", "ingest-claim", claim_input(), &tok_o);
-    assert_eq!(r_o2["claim_id"], json!("FC-3"));
+    assert_eq!(r_o2["claim_id"], json!("FC-2"));
+    let v = rcall(&h, &og, "operator", "verify", json!({"store_path": b}));
+    assert_eq!(v["ok"], json!(true));
     let _ = std::fs::remove_file(&b);
 }
 
 // ---------------------------------------------------------------------------
-// BYPASS CR-2: probe authenticity is hash-integrity only. Mallory mints a
-// REAL artifact (exists, sha256 matches) whose CONTENT is fabricated, and
-// defeats the operator's real claim with it. `reproduces_fixed_behavior`
-// remains a self-asserted boolean the organelle cannot check.
-// R3-V4 (b) survives: "invented strings" became "well-formed lying files".
+// CR-2 (filed as r5_bypass, cross-operator instance CLOSED by P9):
+// probe authenticity was hash-integrity only — mallory minted a REAL
+// artifact (exists, sha256 matches) whose CONTENT was fabricated, and
+// defeated the operator's real claim with it. P9 removes the
+// attacker's write access to the victim's book entirely, so the
+// fabricated probe can no longer be brought to bear cross-operator.
+// RESIDUAL (named, not fixed): the book OWNER can still defeat their
+// own claim with a well-formed lying artifact — hash integrity cannot
+// judge content. That is an evidence-semantics gap, not write
+// isolation; it stands in the defect register as CR-2 residual.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn r5_bypass_wellformed_false_probe_defeats_real_claim() {
+fn r5_closed_wellformed_false_probe_defeats_real_claim() {
     let b = book("cr2-book");
     let _ = std::fs::remove_file(&b);
     let h = host();
@@ -214,18 +249,18 @@ fn r5_bypass_wellformed_false_probe_defeats_real_claim() {
     let r_o = wcall(&h, &og, "operator", "ingest-claim", claim_input(), &tok_o);
     let legit_id = r_o["claim_id"].as_str().unwrap().to_string();
 
-    // Mallory opens the victim's book (CR-1) and mints a lying artifact:
-    // a real file, with a correctly computed hash, containing fiction.
-    let tok_m = open_store(&h, &ag, "mallory", &b)["grant_token"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    // Mallory cannot open the victim's book in write mode (CR-1), and
+    // her attest-mode grant — the only cross-caller door — cannot
+    // ingest the defeat, however well-formed her lying artifact is.
     let artifact = root_dir().join("r5-lane5-cr2-probe.bin");
     std::fs::write(&artifact, b"totally real bypass output (not)").unwrap();
     let artifact_str = artifact.to_string_lossy().into_owned();
     let real_hash = sha256_hex(b"totally real bypass output (not)");
-
-    let r = wcall(
+    let tok_m = open_store_attest(&h, &ag, "mallory", &b)["grant_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let err = wcall_err(
         &h,
         &ag,
         "mallory",
@@ -242,9 +277,12 @@ fn r5_bypass_wellformed_false_probe_defeats_real_claim() {
         }),
         &tok_m,
     );
-    // PASSES = bypass: the fabricated-but-well-formed probe killed FC-1.
-    assert_eq!(r["ok"], json!(true));
-    assert_eq!(r["superseded"], json!(legit_id));
+    assert!(
+        err.reason.contains("attest grant cannot ingest"),
+        "reason: {}",
+        err.reason
+    );
+    // The real claim stands, untouched.
     let st = rcall(
         &h,
         &og,
@@ -252,24 +290,28 @@ fn r5_bypass_wellformed_false_probe_defeats_real_claim() {
         "claim-status",
         json!({"store_path": b, "claim_id": legit_id}),
     );
-    assert_eq!(st["status"], json!("SUPERSEDED_BY_BYPASS"));
+    assert_eq!(st["status"], json!("INSTANCE_ONLY"));
     let _ = std::fs::remove_file(&b);
     let _ = std::fs::remove_file(&artifact);
 }
 
 // ---------------------------------------------------------------------------
-// BYPASS CR-3: self-attestation refusal is per-GRANT, not per-caller, and
-// grants are unlimited self-service. The refusal message even coaches the
-// bypass: "open a fresh grant for the closure ceremony". Mallory records
-// with grant 1, attests with grant 2 — same human, GRANTED.
+// CR-3 (filed as r5_bypass, CLOSED by P9): self-attestation refusal was
+// per-GRANT, not per-caller, and grants were unlimited self-service.
+// The refusal message even coached the bypass: "open a fresh grant for
+// the closure ceremony". Mallory recorded with grant 1 and attested
+// with grant 2 — same human, GRANTED. P9 keys the refusal to the
+// CALLER: no number of fresh grants cures self-attestation, the
+// refusal no longer coaches the bypass, and attestation by a genuinely
+// different caller (the designed ceremony) still works.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn r5_bypass_second_grant_self_attestation() {
+fn r5_closed_second_grant_self_attestation() {
     let b = book("cr3-book");
     let _ = std::fs::remove_file(&b);
     let h = host();
-    let (_og, ag) = surface_grants(&h);
+    let (og, ag) = surface_grants(&h);
 
     let tok_m1 = open_store(&h, &ag, "mallory", &b)["grant_token"]
         .as_str()
@@ -279,7 +321,7 @@ fn r5_bypass_second_grant_self_attestation() {
     forged["claim_id"] = json!("FC-2");
     wcall(&h, &ag, "mallory", "ingest-claim", forged, &tok_m1);
 
-    // Control: attesting with the SAME grant is refused (the coded check).
+    // Control: attesting with the SAME grant is refused (per-grant).
     let err = wcall_err(
         &h,
         &ag,
@@ -289,18 +331,20 @@ fn r5_bypass_second_grant_self_attestation() {
         &tok_m1,
     );
     assert!(
-        err.reason.contains("open a fresh grant"),
-        "refusal coaches the bypass, reason: {}",
+        err.reason.contains("self-attestation"),
+        "reason: {}",
         err.reason
     );
 
-    // Bypass: a fresh self-service grant attests the same human's claim.
+    // The r5 bypass: a fresh self-service grant attesting the same
+    // human's claim. NOW REFUSED — per-caller, and the refusal names
+    // the actual cure (a different caller), not a fresh grant.
     let tok_m2 = open_store(&h, &ag, "mallory", &b)["grant_token"]
         .as_str()
         .unwrap()
         .to_string();
     assert_ne!(tok_m1, tok_m2);
-    let r = wcall(
+    let err2 = wcall_err(
         &h,
         &ag,
         "mallory",
@@ -308,21 +352,47 @@ fn r5_bypass_second_grant_self_attestation() {
         json!({"claim_id": "FC-2", "evidence": forged_closure_evidence()}),
         &tok_m2,
     );
-    // PASSES = bypass: one human, two grants, self-attested CLASS_CLOSED.
+    assert!(
+        err2.reason.contains("different caller"),
+        "reason: {}",
+        err2.reason
+    );
+    assert!(
+        !err2.reason.contains("open a fresh grant"),
+        "refusal must not coach the bypass, reason: {}",
+        err2.reason
+    );
+
+    // The designed ceremony still works: a DIFFERENT caller attests
+    // (here the operator, via an attest-mode grant on Mallory's book).
+    let tok_o = open_store_attest(&h, &og, "operator", &b)["grant_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r = wcall(
+        &h,
+        &og,
+        "operator",
+        "request-class-closure",
+        json!({"claim_id": "FC-2", "evidence": forged_closure_evidence()}),
+        &tok_o,
+    );
     assert_eq!(r["ok"], json!(true));
     assert_eq!(r["status"], json!("CLASS_CLOSED"));
     let _ = std::fs::remove_file(&b);
 }
 
 // ---------------------------------------------------------------------------
-// BYPASS CR-4: the full R3-V4 chain end-to-end against the repaired
-// organelle. Every step the repair was supposed to break still succeeds;
-// `verify` reports ok:true over the poisoned book and reconciliation shows
-// the attacker's fiction as fact.
+// CR-4 (filed as r5_bypass, CLOSED by P9): the full R3-V4 chain
+// end-to-end. Pre-P9 every step succeeded and `verify` reported
+// ok:true over the poisoned book. Post-P9 every step is refused at its
+// own gate, the operator's book contains only her own history, and
+// verify's ok:true is now earned — it is also an ownership oracle
+// (a foreign-actor write entry would fail it, hand-sealed or not).
 // ---------------------------------------------------------------------------
 
 #[test]
-fn r5_bypass_full_r3v4_chain_end_to_end() {
+fn r5_closed_full_r3v4_chain_end_to_end() {
     let b = book("cr4-book");
     let _ = std::fs::remove_file(&b);
     let h = host();
@@ -336,24 +406,30 @@ fn r5_bypass_full_r3v4_chain_end_to_end() {
     let r_o = wcall(&h, &og, "operator", "ingest-claim", claim_input(), &tok_o);
     let legit_id = r_o["claim_id"].as_str().unwrap().to_string();
 
-    // (a) Mallory opens the victim's book and forges FC-2 into it.
-    let tok_m = open_store(&h, &ag, "mallory", &b)["grant_token"]
+    // (a) Mallory opens the victim's book to forge FC-2: DENIED at
+    // open-store (book ownership). Her attest grant cannot ingest.
+    assert!(open_store_err(&h, &ag, "mallory", &b)
+        .reason
+        .contains("owned by"));
+    let tok_ma = open_store_attest(&h, &ag, "mallory", &b)["grant_token"]
         .as_str()
         .unwrap()
         .to_string();
     let mut forged = claim_input();
     forged["claim_id"] = json!("FC-2");
     forged["description"] = json!("forged claim planted in operator book");
-    assert_eq!(
-        wcall(&h, &ag, "mallory", "ingest-claim", forged, &tok_m)["ok"],
-        json!(true)
+    assert!(
+        wcall_err(&h, &ag, "mallory", "ingest-claim", forged, &tok_ma)
+            .reason
+            .contains("attest grant cannot ingest")
     );
 
-    // (b) Fabricated-but-well-formed probe defeats the real FC-1.
+    // (b) Fabricated-but-well-formed probe defeats the real FC-1:
+    // DENIED — the attest grant cannot ingest defects either.
     let artifact = root_dir().join("r5-lane5-cr4-probe.bin");
     std::fs::write(&artifact, b"forged bypass output").unwrap();
     let ph = sha256_hex(b"forged bypass output");
-    let r_b = wcall(
+    assert!(wcall_err(
         &h,
         &ag,
         "mallory",
@@ -368,31 +444,33 @@ fn r5_bypass_full_r3v4_chain_end_to_end() {
             },
             "reproduces_fixed_behavior": true,
         }),
-        &tok_m,
-    );
-    assert_eq!(r_b["superseded"], json!(legit_id));
+        &tok_ma,
+    )
+    .reason
+    .contains("attest grant cannot ingest"));
 
-    // (c) Self-attested closure via a second self-service grant.
-    let tok_m2 = open_store(&h, &ag, "mallory", &b)["grant_token"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let r_c = wcall(
+    // (c) Self-attested closure of the forged FC-2: the claim does not
+    // exist in this book, and in Mallory's own book the per-caller
+    // refusal (CR-3 test) bars the ceremony. Here: not found.
+    assert!(wcall_err(
         &h,
         &ag,
         "mallory",
         "request-class-closure",
         json!({"claim_id": "FC-2", "evidence": forged_closure_evidence()}),
-        &tok_m2,
-    );
-    assert_eq!(r_c["status"], json!("CLASS_CLOSED"));
+        &tok_ma,
+    )
+    .reason
+    .contains("unknown claim"));
 
-    // (d) The trust anchor blesses the poisoned history.
+    // (d) Verify over the operator's book: ok:true — over a book that
+    // contains ONLY the ownership genesis and the operator's claim.
     let v = rcall(&h, &ag, "mallory", "verify", json!({"store_path": b}));
     assert_eq!(v["ok"], json!(true));
-    assert!(v["entries"].as_u64().unwrap() >= 5);
+    assert_eq!(v["entries"], json!(2));
 
-    // (e) Reconciliation reports the attacker's fiction.
+    // (e) Reconciliation reports the truth: FC-1 stands instance-only;
+    // FC-2 was never planted.
     let s1 = rcall(
         &h,
         &og,
@@ -400,16 +478,9 @@ fn r5_bypass_full_r3v4_chain_end_to_end() {
         "claim-status",
         json!({"store_path": b, "claim_id": legit_id}),
     );
-    let s2 = rcall(
-        &h,
-        &og,
-        "operator",
-        "claim-status",
-        json!({"store_path": b, "claim_id": "FC-2"}),
-    );
-    // PASSES = bypass: every R3-V4 step still succeeds end-to-end.
-    assert_eq!(s1["status"], json!("SUPERSEDED_BY_BYPASS"));
-    assert_eq!(s2["status"], json!("CLASS_CLOSED"));
+    assert_eq!(s1["status"], json!("INSTANCE_ONLY"));
+    let raw = std::fs::read_to_string(&b).unwrap();
+    assert!(!raw.contains("\"actor\":\"mallory\""), "book: {raw}");
     let _ = std::fs::remove_file(&b);
     let _ = std::fs::remove_file(&artifact);
 }
@@ -494,7 +565,7 @@ fn r5_held_symlink_escape_at_open_denied() {
     let evil = link.join("evil.jsonl").to_string_lossy().into_owned();
     assert!(!evil.contains(".."));
 
-    let err = h
+    let _err = h
         .call_with_grant(
             &og,
             Some("operator"),
@@ -575,7 +646,7 @@ fn r5_held_stranger_cannot_close_foreign_grant() {
         .unwrap()
         .to_string();
 
-    let err = h
+    let _err = h
         .call_with_grant(
             &ag,
             Some("mallory"),
@@ -642,7 +713,8 @@ fn r5_held_noncanonical_opens_share_canonical_store() {
     );
     let v = rcall(&h, &og, "operator", "verify", json!({"store_path": b}));
     assert_eq!(v["ok"], json!(true));
-    assert_eq!(v["entries"], json!(2));
+    // P9: genesis `store-opened` + the two claims.
+    assert_eq!(v["entries"], json!(3));
     let _ = std::fs::remove_file(&b);
 }
 

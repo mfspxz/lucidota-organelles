@@ -2,6 +2,9 @@
 name = "ref-policy-gate"
 version = "1.0.0"
 edition = "2021"
+description = "Deterministic ordered hard-gate evaluator over caller-supplied policy data;  returns verdict + complete evaluation trace; ships no presets, groupings or defaults"
+license.workspace = true
+repository.workspace = true
 
 [features]
 default = ["organelle"]

@@ -425,10 +425,7 @@ pub fn decode_trips(buf: &[u8]) -> Result<TripsFeed, DecodeError> {
             stop_updates: entry_count(&tu, 2),
         });
     }
-    Ok(TripsFeed {
-        feed_ts: ts,
-        trips,
-    })
+    Ok(TripsFeed { feed_ts: ts, trips })
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -721,7 +718,9 @@ impl AlertsFeed {
 fn num_value(x: Option<f64>) -> Value {
     match x {
         None => Value::Null,
-        Some(v) => serde_json::Number::from_f64(v).map(Value::Number).unwrap_or(Value::Null),
+        Some(v) => serde_json::Number::from_f64(v)
+            .map(Value::Number)
+            .unwrap_or(Value::Null),
     }
 }
 
@@ -892,9 +891,9 @@ impl Organelle for GtfsRtDecode {
         op: &str,
         input: Value,
     ) -> Result<Value, OrganelleError> {
-        let hex_str = input["bytes_hex"].as_str().ok_or_else(|| {
-            OrganelleError::new("rejected", "bytes_hex must be a hex string")
-        })?;
+        let hex_str = input["bytes_hex"]
+            .as_str()
+            .ok_or_else(|| OrganelleError::new("rejected", "bytes_hex must be a hex string"))?;
         let buf = hex::decode(hex_str)
             .map_err(|e| OrganelleError::new("rejected", format!("bytes_hex: {e}")))?;
         let rejected = |e: DecodeError| OrganelleError::new("rejected", e.0);
@@ -1001,13 +1000,15 @@ mod organelle_tests {
         h.register(organelle()).unwrap();
         let ctx = CallContext::new("test", vec![]);
         let out = h
-            .call(&ctx, "gd", "decode_vehicles", serde_json::json!({"bytes_hex": ""}))
+            .call(
+                &ctx,
+                "gd",
+                "decode_vehicles",
+                serde_json::json!({"bytes_hex": ""}),
+            )
             .unwrap()
             .output;
-        assert_eq!(
-            out,
-            serde_json::json!({"feed_ts": null, "vehicles": []})
-        );
+        assert_eq!(out, serde_json::json!({"feed_ts": null, "vehicles": []}));
     }
 
     #[test]
@@ -1034,7 +1035,7 @@ mod organelle_tests {
 
     #[test]
     fn manifest_validates() {
-        let m = serde_json::to_value(&manifest()).unwrap();
+        let m = serde_json::to_value(manifest()).unwrap();
         assert!(organelle_manifest::validate_manifest_json(&m).is_ok());
     }
 }

@@ -1,0 +1,13 @@
+# Vendored from wreck 821438d wreck-protocol/ (sovereignty build1b).
+# Path deps rewritten to organelles crates/ layout; pl resolves to crates/pl (single instance).
+[package]
+name = "wreck-protocol"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+pl = { path = "../pl" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+hex = "0.4"

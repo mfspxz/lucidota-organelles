@@ -1,6 +1,12 @@
 //! Shared helpers for reference organelles: a minimal dependency-free
 //! HTTP/1.1 client (http:// only — https is honestly refused) and a small
 //! HTML text extractor. Pure std; deterministic.
+//!
+//! [`callkit`] is the exception that proves the rule: the time,
+//! receipt-sink, and async-transport machinery for HTTPS-calling
+//! organelles, implemented once (it carries this crate's only
+//! non-std dependencies, target-gated exactly as its consumers
+//! gated them before consolidation).
 
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -54,7 +60,7 @@ fn do_request(
     max_bytes: usize,
 ) -> Result<HttpResponse, HttpError> {
     let (host, port, path) = parse_url(url)?;
-    let timeout = Duration::from_millis(timeout_ms.max(1).min(30_000));
+    let timeout = Duration::from_millis(timeout_ms.clamp(1, 30_000));
     let addr = format!("{host}:{port}")
         .to_socket_addrs()
         .map_err(|e| HttpError(format!("dns: {e}")))?
@@ -307,7 +313,7 @@ mod tests {
             let _ = s.read(&mut buf);
             let body = vec![b'a'; 5000];
             let resp =
-                format!("HTTP/1.1 200 OK\r\nContent-Length: 5000\r\nConnection: close\r\n\r\n");
+                "HTTP/1.1 200 OK\r\nContent-Length: 5000\r\nConnection: close\r\n\r\n".to_string();
             let _ = s.write_all(resp.as_bytes());
             let _ = s.write_all(&body);
         });
@@ -360,3 +366,5 @@ mod tests {
         assert_eq!(v["reply"], serde_json::json!("hi"));
     }
 }
+
+pub mod callkit;

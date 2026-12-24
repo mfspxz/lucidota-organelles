@@ -267,7 +267,7 @@ mod tests {
         // with the code-built manifest (canonical JSON comparison).
         let text = include_str!("../manifests/typed-hash.v1.json");
         let from_file: Value = serde_json::from_str(text).expect("checked-in JSON parses");
-        let from_code = serde_json::to_value(&manifest_v1()).unwrap();
+        let from_code = serde_json::to_value(manifest_v1()).unwrap();
         assert_eq!(
             organelle_manifest::canonical_json(&from_file),
             organelle_manifest::canonical_json(&from_code),

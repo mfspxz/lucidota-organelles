@@ -2,6 +2,9 @@
 name = "ref-breaker-quota"
 version = "1.0.0"
 edition = "2021"
+description = "Circuit breaker + quota meter over caller-supplied configuration: failure  thresholds, counting windows, cooldown schedules, probe budgets, quota  limits and window shapes are all data stated in full by the caller;  every state transition emits a trace record carrying the counts and the  config fingerprint; ships no presets, groupings or defaults"
+license.workspace = true
+repository.workspace = true
 
 [features]
 default = ["organelle"]

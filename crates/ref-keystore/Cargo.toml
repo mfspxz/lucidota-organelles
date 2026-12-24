@@ -2,6 +2,9 @@
 name = "ref-keystore"
 version = "1.0.0"
 edition = "2021"
+description = "Encrypted Ed25519 key-at-rest: MASTER/PERSONAL/VOID hierarchy + Willow provenance (pt-keystore harvest)"
+license.workspace = true
+repository.workspace = true
 rust-version = "1.85"
 
 # Harvested BY COPY from pt-keystore (pt-crypto-infra treatment tree,

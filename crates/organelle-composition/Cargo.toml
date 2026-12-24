@@ -1,0 +1,63 @@
+[package]
+name = "organelle-composition"
+version = "1.0.0"
+edition = "2021"
+description = "The one production host constructor: profile registration sets, write roots, egress policy, durable receipt log. Surfaces compose through here, never by hand."
+license.workspace = true
+repository.workspace = true
+
+[features]
+# Test-harness only: exposes FixtureConfig / build_fixture_host so the
+# equivalence harness can provision the ontology judge with its fixture
+# evidence store. Production surfaces must NOT enable this feature; the
+# production config type cannot express a fixture store at all.
+fixture-store = []
+
+[dependencies]
+organelle-host = { workspace = true }
+hex = { workspace = true }
+ref-kv-store = { path = "../ref-kv-store" }
+ref-http-fetch = { path = "../ref-http-fetch" }
+ref-text-transform = { path = "../ref-text-transform" }
+ref-json-validate = { path = "../ref-json-validate" }
+ref-hash-seal = { path = "../ref-hash-seal" }
+ref-time-oracle = { path = "../ref-time-oracle" }
+ref-geo-point = { path = "../ref-geo-point" }
+ref-ledger-append = { path = "../ref-ledger-append" }
+ref-notify = { path = "../ref-notify" }
+ref-scrape-extract = { path = "../ref-scrape-extract" }
+ref-model-call = { path = "../ref-model-call" }
+ref-file-cas = { path = "../ref-file-cas" }
+ref-keystore = { path = "../ref-keystore" }
+ref-credential-broker = { path = "../ref-credential-broker" }
+ref-model-call-live = { path = "../ref-model-call-live" }
+ref-evidence-gate = { path = "../ref-evidence-gate" }
+ref-epistemic-gate = { path = "../ref-epistemic-gate" }
+ref-contracts-vm = { path = "../ref-contracts-vm" }
+ref-breaker-quota = { path = "../ref-breaker-quota" }
+ref-cf-storage = { path = "../ref-cf-storage" }
+ref-code-graph-parse = { path = "../ref-code-graph-parse" }
+ref-device-discovery = { path = "../ref-device-discovery" }
+ref-edge-worker-shell = { path = "../ref-edge-worker-shell" }
+ref-entropy-source = { path = "../ref-entropy-source" }
+ref-graph-store = { path = "../ref-graph-store" }
+ref-gtfs-rt-decode = { path = "../ref-gtfs-rt-decode" }
+ref-https-transport = { path = "../ref-https-transport" }
+ref-lease-queue = { path = "../ref-lease-queue" }
+ref-mem0-client = { path = "../ref-mem0-client" }
+ref-ontology-terms = { path = "../ref-ontology-terms" }
+ref-payout-split = { path = "../ref-payout-split" }
+ref-policy-gate = { path = "../ref-policy-gate" }
+ref-replay-registry = { path = "../ref-replay-registry" }
+ref-template-engine = { path = "../ref-template-engine" }
+ref-verified-context = { path = "../ref-verified-context" }
+ref-ontology-judge = { path = "../ref-ontology-judge" }
+claim-reconciler = { path = "../claim-reconciler" }
+pl = { path = "../pl" }
+guardwire-graph = { path = "../guardwire-graph" }
+# WRECK native organelles wg/wp vendored into crates/ (sovereignty
+# build1b): cross-repo path dep collided on package pl (organelles
+# vs proof-ledger/rs via wreck-protocol). Vendored closure resolves
+# pl to crates/pl — single instance, self-contained clone.
+wreck-govern = { path = "../wreck-govern" }
+wreck-ports = { path = "../wreck-ports" }

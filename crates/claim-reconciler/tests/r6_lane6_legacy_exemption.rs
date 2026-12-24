@@ -18,7 +18,7 @@
 //!      entry; `verify` is the check that catches it.
 
 use claim_reconciler::organelle;
-use organelle_host::{Host, Organelle};
+use organelle_host::Host;
 use organelle_manifest::{canonical_json, sha256_hex, Transport};
 use serde_json::{json, Value};
 use std::io::Write;

@@ -2,6 +2,9 @@
 name = "ref-code-graph-parse"
 version = "1.0.0"
 edition = "2021"
+description = "Rust source parsing to a code graph (syn-based, tree-sitter replacement)"
+license.workspace = true
+repository.workspace = true
 
 [features]
 default = ["organelle"]

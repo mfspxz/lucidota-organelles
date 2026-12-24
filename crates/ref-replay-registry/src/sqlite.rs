@@ -80,10 +80,12 @@ impl Store for SqliteStore {
         let changed = self
             .conn
             .execute(
-                &format!(
-                    "INSERT OR IGNORE INTO registrations ({COLUMNS}) VALUES (?1, ?2, ?3)"
-                ),
-                params![record.seal, record.first_seen_ms, record.presentations as i64],
+                &format!("INSERT OR IGNORE INTO registrations ({COLUMNS}) VALUES (?1, ?2, ?3)"),
+                params![
+                    record.seal,
+                    record.first_seen_ms,
+                    record.presentations as i64
+                ],
             )
             .map_err(|e| RegistryError::Store(format!("insert: {e}")))?;
         Ok(changed == 1)
@@ -93,7 +95,11 @@ impl Store for SqliteStore {
         self.conn
             .execute(
                 "UPDATE registrations SET first_seen_ms = ?2, presentations = ?3 WHERE seal = ?1",
-                params![record.seal, record.first_seen_ms, record.presentations as i64],
+                params![
+                    record.seal,
+                    record.first_seen_ms,
+                    record.presentations as i64
+                ],
             )
             .map_err(|e| RegistryError::Store(format!("update: {e}")))?;
         Ok(())
@@ -103,10 +109,7 @@ impl Store for SqliteStore {
         let existing = self.get(seal)?;
         if existing.is_some() {
             self.conn
-                .execute(
-                    "DELETE FROM registrations WHERE seal = ?1",
-                    params![seal],
-                )
+                .execute("DELETE FROM registrations WHERE seal = ?1", params![seal])
                 .map_err(|e| RegistryError::Store(format!("delete: {e}")))?;
         }
         Ok(existing)
@@ -216,8 +219,7 @@ mod tests {
             assert_eq!(held.first_seen_ms, 0);
             assert_eq!(held.presentations, 2);
             let evicted = r.sweep(1_000).unwrap();
-            let evicted_seals: Vec<&str> =
-                evicted.iter().map(|x| x.seal.as_str()).collect();
+            let evicted_seals: Vec<&str> = evicted.iter().map(|x| x.seal.as_str()).collect();
             assert_eq!(
                 evicted_seals,
                 vec![seals[0].as_str(), seals[1].as_str()],

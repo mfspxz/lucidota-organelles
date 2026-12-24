@@ -1,0 +1,55 @@
+=== cargo test --release (full suite, nocapture for DIVERGENCE lines) ===
+   Compiling graphapp v0.1.0 (/home/hatch/workspace/kernel-bench/graphapp)
+    Finished `release` profile [optimized] target(s) in 29.30s
+     Running unittests src/lib.rs (target/release/deps/graphapp-10c313b7c06db2c8)
+
+running 3 tests
+test hlc::tests::tick_is_monotone ... ok
+test hlc::tests::update_dominates_both_parents ... ok
+test sha256::tests::fips_vectors ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
+     Running unittests src/bin/bench.rs (target/release/deps/graphapp_bench-b2ad30faf2ddfbef)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/dangling_tests.rs (target/release/deps/dangling_tests-46cd61a3c69e004d)
+
+running 6 tests
+test redistributed_two_node_closed_form ... ok
+test leaky_two_node_closed_form ... ok
+test leaky_chain3_closed_form ... ok
+DIVERGENCE karate: max_abs_delta=0.000e0 l1=0.000e0 top10_overlap=10/10
+test variants_coincide_on_karate_no_dangling ... ok
+test redistributed_wiki11_matches_reference_and_conserves_mass ... ok
+DIVERGENCE synthetic(n=120, dangling=60, ticks=200): leaky_total=0.261681 redist_total=1.000000 max_abs_delta=0.012615 l1=0.738319 top10_overlap=10/10
+test divergence_on_dangling_heavy_synthetic ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.24s
+
+     Running tests/spec_tests.rs (target/release/deps/spec_tests-3f9bff9d8da90513)
+
+running 9 tests
+test counter_token_circulates_the_ring ... ok
+test footprint_formula_and_header_layout ... ok
+test journal_chain_verifies_and_tamper_is_detected ... ok
+test no_same_tick_delivery ... ok
+test overflow_drops_and_counts_never_overwrites ... ok
+test wiki11_pagerank_matches_reference ... ok
+test determinism_across_backends_and_thread_counts ... ok
+test karate_pagerank_matches_reference_and_top2 ... ok
+test ledger_conservation_over_seeded_run ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.30s
+
+   Doc-tests graphapp
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+TEST_RC=0
+=== ALL DONE ===

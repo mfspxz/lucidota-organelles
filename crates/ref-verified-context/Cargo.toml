@@ -2,6 +2,9 @@
 name = "ref-verified-context"
 version = "1.0.0"
 edition = "2021"
+description = "Signed gate verdicts + signature-earned execution contexts (pt-compose harvest)"
+license.workspace = true
+repository.workspace = true
 rust-version = "1.85"
 
 # Harvested BY COPY from pt-compose (treatment-lane composition crate,

@@ -6,9 +6,7 @@
 //! crate's core contract: parts always sum EXACTLY to the whole, to
 //! the cent, under every caller-chosen remainder rule.
 
-use ref_payout_split::{
-    compute_split, PartyId, RemainderRule, SplitTable, TieBreak,
-};
+use ref_payout_split::{compute_split, PartyId, RemainderRule, SplitTable, TieBreak};
 
 struct XorShift(u64);
 
@@ -59,9 +57,7 @@ fn property_parts_always_sum_to_whole_largest_remainder() {
             let sum: u128 = parts.iter().map(|(_, c)| *c as u128).sum();
             assert_eq!(sum, gross as u128, "gross={gross} table={table:?}");
             let fl = floors(gross, &table);
-            for (i, ((party, w), (_, c))) in
-                table.entries().iter().zip(parts.iter()).enumerate()
-            {
+            for (i, ((party, w), (_, c))) in table.entries().iter().zip(parts.iter()).enumerate() {
                 // Each part is floor or floor+1.
                 assert!(
                     *c == fl[i] || *c == fl[i] + 1,
@@ -161,8 +157,14 @@ fn vancan_programme_split_with_remainder() {
     let rule = RemainderRule::LargestRemainder {
         tie_break: TieBreak::EarliestInTable,
     };
-    assert_eq!(cents(&compute_split(1000, &t, &rule).unwrap()), vec![690, 210, 100]);
-    assert_eq!(cents(&compute_split(999, &t, &rule).unwrap()), vec![689, 210, 100]);
+    assert_eq!(
+        cents(&compute_split(1000, &t, &rule).unwrap()),
+        vec![690, 210, 100]
+    );
+    assert_eq!(
+        cents(&compute_split(999, &t, &rule).unwrap()),
+        vec![689, 210, 100]
+    );
 }
 
 /// One cent across three equal parties: exactly one party receives

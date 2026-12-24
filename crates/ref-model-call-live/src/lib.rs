@@ -108,6 +108,8 @@
 //! lane) belong behind a translating transport or a future
 //! strategy, not hidden inside this core.
 
+pub mod d_features;
+
 use ref_credential_broker::CredentialRef;
 use ref_https_transport::{
     ChunkStream, HttpsRequest, HttpsResponse, HttpsTransport, Method, StreamResponse,
@@ -117,10 +119,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fmt;
-use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(not(target_arch = "wasm32"))]
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "organelle")]
 use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
@@ -132,105 +131,13 @@ use organelle_manifest::{
 #[cfg(any(feature = "organelle", test))]
 use std::sync::Arc;
 
+// Time helpers — consolidated into ref_common::callkit (N-12,
+// 2026-11-27).  This crate's copy and ref-mem0-client's were
+// verbatim transcriptions of org-035's kit; one implementation
+// now serves every caller.
 // ---------------------------------------------------------------------
-// Time helpers.  Receipts carry the estate's ISO-8601 UTC shape
-// ("2026-11-23T03:46:05Z"); the conversion is done by hand so the
-// crate needs no date dependency, and it is exact (proleptic
-// Gregorian, Howard Hinnant's civil-from-days algorithm).
-// ---------------------------------------------------------------------
 
-#[cfg(not(target_arch = "wasm32"))]
-fn now_unix_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
-
-/// wasm32-unknown-unknown has no std clock: `SystemTime::now()`
-/// and `Instant::now()` trap with `unreachable` (proven
-/// 2026-11-23 — in a Worker the trap is error 1101 on every
-/// request). The host's `Date` is the clock on that target.
-#[cfg(target_arch = "wasm32")]
-fn now_unix_ms() -> i64 {
-    js_sys::Date::now() as i64
-}
-
-/// A latency mark for the chat drivers. Native: std `Instant`.
-/// wasm32: the host `Date` clock in milliseconds (wall clock —
-/// latency figures are telemetry, and `Date` is the only clock
-/// the target has).
-#[cfg(not(target_arch = "wasm32"))]
-struct Mark(Instant);
-#[cfg(target_arch = "wasm32")]
-struct Mark(f64);
-
-fn mark_now() -> Mark {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        Mark(Instant::now())
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        Mark(js_sys::Date::now())
-    }
-}
-
-impl Mark {
-    fn elapsed_ms(&self) -> u64 {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.0.elapsed().as_millis() as u64
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            (js_sys::Date::now() - self.0).max(0.0) as u64
-        }
-    }
-}
-
-/// (year, month, day, hour, minute, second) in UTC for a Unix
-/// timestamp in seconds.
-fn civil_from_unix(unix_s: i64) -> (i64, u32, u32, u32, u32, u32) {
-    let days = unix_s.div_euclid(86_400);
-    let secs = unix_s.rem_euclid(86_400);
-    let (h, mi, s) = (
-        (secs / 3600) as u32,
-        ((secs % 3600) / 60) as u32,
-        (secs % 60) as u32,
-    );
-    // Civil from days (Hinnant): shift epoch to 0000-03-01.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    let y = if m <= 2 { y + 1 } else { y };
-    (y, m, d, h, mi, s)
-}
-
-/// ISO-8601 UTC timestamp ("2026-11-23T03:46:05Z") for receipt `ts`.
-fn iso_ts(unix_ms: i64) -> String {
-    let (y, mo, d, h, mi, s) = civil_from_unix(unix_ms.div_euclid(1000));
-    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z")
-}
-
-/// Compact timestamp for call ids ("20261123T034605"), the estate
-/// usage-log shape (`nv-20261007T174616-…`).
-fn compact_ts(unix_ms: i64) -> String {
-    let (y, mo, d, h, mi, s) = civil_from_unix(unix_ms.div_euclid(1000));
-    format!("{y:04}{mo:02}{d:02}T{h:02}{mi:02}{s:02}")
-}
-
-// ---------------------------------------------------------------------
-// Configuration — caller-supplied data, stated in full.  No serde
-// defaults, no Default impls: what the caller did not state does
-// not happen.
-// ---------------------------------------------------------------------
+use ref_common::callkit::{compact_ts, iso_ts, mark_now, now_unix_ms};
 
 /// How a lane picks which of its models to try first.  The pick
 /// leads the attempt order; the rest of the pool follows in
@@ -344,6 +251,10 @@ pub struct Lane {
     /// (the router's NVIDIA rule: its 429s are account-level, so
     /// rotation cannot help).  Stated per lane, never assumed.
     pub abort_lane_on_429: bool,
+    /// D6 (INX-018): per-lane headers sent on every outbound
+    /// request for this lane (KV registry lane headers).
+    #[serde(default)]
+    pub headers: Vec<(String, String)>,
 }
 
 /// Deserialization bridge for [`CredentialRef`]: org-028's
@@ -351,9 +262,7 @@ pub struct Lane {
 /// broker never deserializes one), so the wire shape
 /// (`{"name": …, "scope": …}`) is read here and rebuilt through
 /// org-028's validating constructor.
-fn de_credential_ref<'de, D>(
-    deserializer: D,
-) -> Result<Option<CredentialRef>, D::Error>
+fn de_credential_ref<'de, D>(deserializer: D) -> Result<Option<CredentialRef>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -523,7 +432,11 @@ impl RouterConfig {
                 )));
             }
             if let ModelStrategy::SizeRules { rules, fallback } = &lane.strategy {
-                for m in rules.iter().map(|r| &r.model).chain(std::iter::once(fallback)) {
+                for m in rules
+                    .iter()
+                    .map(|r| &r.model)
+                    .chain(std::iter::once(fallback))
+                {
                     if !lane.models.contains(m) {
                         return Err(ModelCallError::InvalidConfig(format!(
                             "lane {} strategy names model {m} which is not in its pool",
@@ -718,6 +631,9 @@ pub struct Attempt {
     pub outcome: AttemptOutcome,
     pub http_status: Option<u16>,
     pub latency_ms: u64,
+    /// D3 (INX-015): provider response headers for this attempt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub response_headers: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -725,19 +641,31 @@ pub struct Attempt {
 pub enum AttemptOutcome {
     Success,
     /// Failover-class HTTP status; the walk moved on.
-    HttpStatus { status: u16 },
+    HttpStatus {
+        status: u16,
+    },
     /// Terminal HTTP status (caller-caused class); the walk
     /// stopped and the provider's answer was returned.
-    CallerError { status: u16 },
+    CallerError {
+        status: u16,
+    },
     /// No response exists (DNS / TLS / timeout / network).
-    TransportError { message: String },
+    TransportError {
+        message: String,
+    },
     /// A 2xx whose body was not a chat completion.
-    ParseError { message: String },
+    ParseError {
+        message: String,
+    },
     /// The lane's credential could not be resolved; nothing
     /// was sent.
-    CredentialError { message: String },
+    CredentialError {
+        message: String,
+    },
     /// The caller's guard refused admission; nothing was sent.
-    GuardDenied { reason: String },
+    GuardDenied {
+        reason: String,
+    },
 }
 
 impl AttemptOutcome {
@@ -755,9 +683,7 @@ impl AttemptOutcome {
             AttemptOutcome::TransportError { message } => Some(message.clone()),
             AttemptOutcome::ParseError { message } => Some(message.clone()),
             AttemptOutcome::CredentialError { message } => Some(message.clone()),
-            AttemptOutcome::GuardDenied { reason } => {
-                Some(format!("guard denied: {reason}"))
-            }
+            AttemptOutcome::GuardDenied { reason } => Some(format!("guard denied: {reason}")),
         }
     }
 }
@@ -1129,8 +1055,7 @@ mod bq_guard {
             lane: impl Into<String>,
             breaker: ref_breaker_quota::Breaker,
         ) -> &mut Self {
-            self.breakers
-                .insert(lane.into(), SyncBreaker::new(breaker));
+            self.breakers.insert(lane.into(), SyncBreaker::new(breaker));
             self
         }
 
@@ -1227,164 +1152,35 @@ pub struct CallReceipt {
     pub purpose: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// D3 (INX-015): provider response headers surfaced on the
+    /// receipt, so cooldown computation is auditable per call.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub response_headers: Vec<(String, String)>,
 }
 
-/// Where receipts go.  Implementations are best-effort by
-/// design (the estate CLIs' log appends swallow I/O errors
-/// rather than failing the call they describe); a sink that
-/// needs durability should say so in its own docs.
-pub trait ReceiptSink: Send + Sync {
-    fn record(&self, receipt: &CallReceipt);
-}
-
-/// Receipts go nowhere.
-pub struct NoopSink;
-
-impl ReceiptSink for NoopSink {
-    fn record(&self, _receipt: &CallReceipt) {}
-}
-
-/// Receipts accumulate in memory — tests, and hosts that batch
-/// their own persistence.
-#[derive(Default)]
-pub struct MemorySink {
-    receipts: std::sync::Mutex<Vec<CallReceipt>>,
-}
-
-impl MemorySink {
-    pub fn new() -> Self {
-        MemorySink::default()
-    }
-
-    pub fn receipts(&self) -> Vec<CallReceipt> {
-        self.receipts.lock().unwrap().clone()
-    }
-}
-
-impl ReceiptSink for MemorySink {
-    fn record(&self, receipt: &CallReceipt) {
-        self.receipts.lock().unwrap().push(receipt.clone());
-    }
-}
-
-/// Receipts append as JSON lines to a file — the estate
-/// usage-log sink.  Append failures are counted, not hidden
-/// and not fatal: [`JsonlFileSink::dropped`] reports how many
-/// receipts never landed.
-#[cfg(not(target_arch = "wasm32"))]
-pub struct JsonlFileSink {
-    path: std::path::PathBuf,
-    dropped: AtomicU64,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl JsonlFileSink {
-    pub fn new(path: impl Into<std::path::PathBuf>) -> Self {
-        JsonlFileSink {
-            path: path.into(),
-            dropped: AtomicU64::new(0),
-        }
-    }
-
-    pub fn dropped(&self) -> u64 {
-        self.dropped.load(Ordering::SeqCst)
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl ReceiptSink for JsonlFileSink {
-    fn record(&self, receipt: &CallReceipt) {
-        use std::io::Write as _;
-        let line = match serde_json::to_string(receipt) {
-            Ok(l) => l,
-            Err(_) => {
-                self.dropped.fetch_add(1, Ordering::SeqCst);
-                return;
-            }
-        };
-        let appended = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .and_then(|mut f| writeln!(f, "{line}"));
-        if appended.is_err() {
-            self.dropped.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-}
-
-// ---------------------------------------------------------------------
-// The async transport seam.  org-026's `HttpsTransport` is
-// synchronous; on wasm32 a send is a host `fetch`, which is a
-// promise — the blocking face of org-026 reports itself
-// `Unsupported` there.  This trait is the same request/response
-// contract with the send as a future, so the caller's walk can
-// run on hosts whose only send is async (Workers).  The walk's
-// policy — pin, failover, substitution, receipts — lives in the
-// caller and is shared verbatim between the two drivers; only
-// the send itself differs.
+// Receipt sinks — consolidated into ref_common::callkit (N-12,
+// 2026-11-27).  The sink kit is generic over the receipt type;
+// this crate's instantiation is ReceiptSink<CallReceipt>.  The
+// sink names stay on this crate's public surface via re-export,
+// and MemorySink keeps its unparameterized name as an alias for
+// this crate's instantiation.
 // ---------------------------------------------------------------------
 
-/// The future an async send returns.  On native targets it
-/// is `Send` (the ureq-backed future is).  On wasm32 it cannot
-/// be: the host fetch future (`JsFuture`) is built on
-/// `Rc<RefCell<..>>`, and the host itself is single-threaded —
-/// so the bound is stated per-target rather than faked with an
-/// unsafe assertion.
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-pub type TransportFuture<'a, T> =
-    std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-pub type TransportFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + 'a>>;
+pub use ref_common::callkit::ReceiptSink;
+pub use ref_common::callkit::{JsonlFileSink, NoopSink};
 
-/// An HTTPS transport whose send is a future.  Implementations
-/// must honour the org-026 contract exactly: any HTTP status is
-/// an `Ok` response; `Err` means no response exists.
-pub trait AsyncHttpsTransport: Send + Sync {
-    fn send_async<'a>(
-        &'a self,
-        req: &'a HttpsRequest,
-    ) -> TransportFuture<'a, Result<HttpsResponse, TransportError>>;
-}
+/// In-memory receipt sink for [`CallReceipt`] — tests, and hosts
+/// that batch their own persistence.
+pub type MemorySink = ref_common::callkit::MemorySink<CallReceipt>;
 
-/// The bridge: org-026's `HostTransport` over its async host
-/// send.  Natively this delegates to the same ureq client the
-/// blocking send uses; on wasm32 it is the host `fetch` — the
-/// only send a Worker can perform.  This impl is what makes
-/// `ModelCaller::chat_async` work on a deployed Worker with the
-/// platform default transport.
-impl AsyncHttpsTransport for ref_https_transport::HostTransport {
-    fn send_async<'a>(
-        &'a self,
-        req: &'a HttpsRequest,
-    ) -> TransportFuture<'a, Result<HttpsResponse, TransportError>> {
-        Box::pin(ref_https_transport::send_async(req))
-    }
-}
+// The async transport seam — consolidated into
+// ref_common::callkit (N-12, 2026-11-27), org-035's pattern over
+// org-026's transport, shared with every HTTPS-calling organelle.
+// The streaming seams below stay in this crate: they are this
+// caller's alone today.
+// ---------------------------------------------------------------------
 
-/// Adapter: a synchronous transport serving the async seam by
-/// answering from its blocking send.  For native embedders and
-/// test doubles whose send never actually waits; on wasm32 a
-/// blocking send is `Unsupported`, so this adapter is honest
-/// there too — it surfaces the same error the sync path would.
-pub struct AsyncFromSync<T: HttpsTransport> {
-    pub inner: T,
-}
-
-impl<T: HttpsTransport> AsyncFromSync<T> {
-    pub fn new(inner: T) -> Self {
-        AsyncFromSync { inner }
-    }
-}
-
-impl<T: HttpsTransport + Send + Sync> AsyncHttpsTransport for AsyncFromSync<T> {
-    fn send_async<'a>(
-        &'a self,
-        req: &'a HttpsRequest,
-    ) -> TransportFuture<'a, Result<HttpsResponse, TransportError>> {
-        Box::pin(async move { self.inner.send(req) })
-    }
-}
+pub use ref_common::callkit::{AsyncFromSync, AsyncHttpsTransport, TransportFuture};
 
 // ---------------------------------------------------------------------
 // The streaming transport seams.  Same contract as the whole-body
@@ -1512,10 +1308,7 @@ struct SseScan {
 impl SseScan {
     fn feed(&mut self, chunk: &[u8]) {
         self.buf.extend_from_slice(chunk);
-        loop {
-            let Some(end) = event_end(&self.buf) else {
-                break;
-            };
+        while let Some(end) = event_end(&self.buf) {
             let event: Vec<u8> = self.buf.drain(..end).collect();
             self.events += 1;
             if self.model.is_none() {
@@ -1580,7 +1373,9 @@ fn event_model(event: &[u8]) -> Option<String> {
         return None;
     }
     let v: Value = serde_json::from_str(&data).ok()?;
-    v.get("model").and_then(|m| m.as_str()).map(|s| s.to_string())
+    v.get("model")
+        .and_then(|m| m.as_str())
+        .map(|s| s.to_string())
 }
 
 /// The async chunk stream the async driver returns: the peeked
@@ -1623,6 +1418,7 @@ struct WalkPlan<'a> {
 }
 
 /// How one recorded attempt outcome steers the walk.
+#[allow(clippy::large_enum_variant)] // boxing would churn match sites; variant size accepted on this path
 enum Flow {
     /// Move to the next walk entry.
     Continue,
@@ -1651,7 +1447,7 @@ impl<T, C, G, S> ModelCaller<T, C, G, S>
 where
     C: CredentialResolver,
     G: CallGuard,
-    S: ReceiptSink,
+    S: ReceiptSink<CallReceipt>,
 {
     /// Build a caller over a validated configuration.  A config
     /// that does not validate is refused here, before any call.
@@ -1819,6 +1615,7 @@ where
                 },
                 http_status: None,
                 latency_ms: 0,
+                response_headers: vec![],
             };
             self.emit_receipt(
                 req,
@@ -1856,6 +1653,8 @@ where
         http_req
             .headers
             .push(("Content-Type".to_string(), "application/json".to_string()));
+        // D6 (INX-018): per-lane headers go on the wire.
+        crate::d_features::apply_lane_headers(&mut http_req.headers, &lane.headers);
         if let Some(cref) = &lane.credential {
             match self.credentials.resolve(cref) {
                 Ok(auth) => auth.style.attach(&mut http_req, &auth.value),
@@ -1868,6 +1667,7 @@ where
                         },
                         http_status: None,
                         latency_ms: 0,
+                        response_headers: vec![],
                     };
                     self.emit_receipt(
                         req,
@@ -1912,12 +1712,12 @@ where
         if let Some(t) = req.temperature {
             body.insert(
                 "temperature".to_string(),
-                serde_json::Number::from_f64(t).map(Value::Number).unwrap_or(Value::Null),
+                serde_json::Number::from_f64(t)
+                    .map(Value::Number)
+                    .unwrap_or(Value::Null),
             );
         }
-        http_req.body = Some(
-            serde_json::to_vec(&Value::Object(body)).unwrap_or_default(),
-        );
+        http_req.body = Some(serde_json::to_vec(&Value::Object(body)).unwrap_or_default());
 
         Ok(Some(http_req))
     }
@@ -1950,9 +1750,9 @@ where
                     },
                     http_status: None,
                     latency_ms,
+                    response_headers: vec![],
                 };
-                self.guard
-                    .record_outcome(&lane.name, now_unix_ms(), false);
+                self.guard.record_outcome(&lane.name, now_unix_ms(), false);
                 self.emit_receipt(
                     req,
                     &attempt,
@@ -1986,13 +1786,13 @@ where
                                 outcome: AttemptOutcome::Success,
                                 http_status: Some(status),
                                 latency_ms,
+                                response_headers: resp.headers.clone(),
                             };
                             let substituted = match (&served, &plan.asked_model) {
                                 (Some(s), Some(a)) => s != a,
                                 _ => false,
                             };
-                            self.guard
-                                .record_outcome(&lane.name, now_unix_ms(), true);
+                            self.guard.record_outcome(&lane.name, now_unix_ms(), true);
                             self.emit_receipt(
                                 req,
                                 &attempt,
@@ -2025,9 +1825,9 @@ where
                                 outcome: AttemptOutcome::ParseError { message: msg },
                                 http_status: Some(status),
                                 latency_ms,
+                                response_headers: resp.headers.clone(),
                             };
-                            self.guard
-                                .record_outcome(&lane.name, now_unix_ms(), false);
+                            self.guard.record_outcome(&lane.name, now_unix_ms(), false);
                             self.emit_receipt(
                                 req,
                                 &attempt,
@@ -2042,7 +1842,8 @@ where
                                 return Flow::Done(Err(self.pin_failed(
                                     &plan.pin,
                                     std::mem::take(attempts),
-                                    "provider answered the pin with an unparseable completion".to_string(),
+                                    "provider answered the pin with an unparseable completion"
+                                        .to_string(),
                                 )));
                             }
                             Flow::Continue
@@ -2055,9 +1856,9 @@ where
                         outcome: AttemptOutcome::HttpStatus { status },
                         http_status: Some(status),
                         latency_ms,
+                        response_headers: resp.headers.clone(),
                     };
-                    self.guard
-                        .record_outcome(&lane.name, now_unix_ms(), false);
+                    self.guard.record_outcome(&lane.name, now_unix_ms(), false);
                     self.emit_receipt(
                         req,
                         &attempt,
@@ -2092,9 +1893,9 @@ where
                         outcome: AttemptOutcome::CallerError { status },
                         http_status: Some(status),
                         latency_ms,
+                        response_headers: resp.headers.clone(),
                     };
-                    self.guard
-                        .record_outcome(&lane.name, now_unix_ms(), false);
+                    self.guard.record_outcome(&lane.name, now_unix_ms(), false);
                     self.emit_receipt(
                         req,
                         &attempt,
@@ -2142,13 +1943,13 @@ where
             outcome: AttemptOutcome::Success,
             http_status: Some(status),
             latency_ms,
+            response_headers: vec![],
         };
         let substituted = match (&served, &plan.asked_model) {
             (Some(s), Some(a)) => s != a,
             _ => false,
         };
-        self.guard
-            .record_outcome(&lane.name, now_unix_ms(), true);
+        self.guard.record_outcome(&lane.name, now_unix_ms(), true);
         self.emit_receipt(
             req,
             &attempt,
@@ -2194,7 +1995,11 @@ where
         attempts: Vec<Attempt>,
     ) -> Result<ChatResponse, ModelCallError> {
         match &plan.pin {
-            Some(_) => Err(self.pin_failed(&plan.pin, attempts, "the pinned lane made no attempt".to_string())),
+            Some(_) => Err(self.pin_failed(
+                &plan.pin,
+                attempts,
+                "the pinned lane made no attempt".to_string(),
+            )),
             None => {
                 let summary = attempts
                     .iter()
@@ -2235,6 +2040,7 @@ where
     /// are written for every attempt outcome, before the walk
     /// moves on — a crash mid-walk still leaves the attempts
     /// that happened on the record.
+    #[allow(clippy::too_many_arguments)] // internal API; parameter struct would churn every caller for no safety gain
     fn emit_receipt(
         &self,
         req: &ChatRequest,
@@ -2251,9 +2057,8 @@ where
         // Unique per attempt across caller instances too: the
         // estate shape (prefix + timestamp + discriminator)
         // with a short content hash as the discriminator.
-        let digest = Sha256::digest(
-            format!("{seq}|{now}|{}|{}", attempt.lane, attempt.model).as_bytes(),
-        );
+        let digest =
+            Sha256::digest(format!("{seq}|{now}|{}|{}", attempt.lane, attempt.model).as_bytes());
         let call_id = format!(
             "mc-{}-{:06}-{}",
             compact_ts(now),
@@ -2282,6 +2087,7 @@ where
             endpoint: "/chat/completions".to_string(),
             purpose: req.purpose.clone(),
             error: attempt.outcome.error_string(),
+            response_headers: attempt.response_headers.clone(),
         });
     }
 }
@@ -2291,7 +2097,7 @@ where
     T: HttpsTransport + Send + Sync,
     C: CredentialResolver,
     G: CallGuard,
-    S: ReceiptSink,
+    S: ReceiptSink<CallReceipt>,
 {
     /// Perform one chat call under the pin / failover /
     /// substitution contract described in the crate docs.
@@ -2322,7 +2128,8 @@ where
                 &mut attempts,
                 &mut skip_lanes,
                 false,
-            )? else {
+            )?
+            else {
                 continue;
             };
             let started = mark_now();
@@ -2353,7 +2160,7 @@ where
     T: AsyncHttpsTransport,
     C: CredentialResolver,
     G: CallGuard,
-    S: ReceiptSink,
+    S: ReceiptSink<CallReceipt>,
 {
     /// The asynchronous twin of [`ModelCaller::chat`]: the
     /// identical plan, preparation, outcome recording, and
@@ -2387,7 +2194,8 @@ where
                 &mut attempts,
                 &mut skip_lanes,
                 false,
-            )? else {
+            )?
+            else {
                 continue;
             };
             let started = mark_now();
@@ -2413,9 +2221,6 @@ where
     }
 }
 
-
-
-
 /// Drain a non-2xx stream head's body, bounded by the lane's
 /// cap, for classification as a whole-body response.  A chunk
 /// error mid-drain leaves the partial body flagged truncated —
@@ -2427,7 +2232,7 @@ fn drain_sync(
 ) -> (Vec<u8>, bool) {
     let mut body = Vec::new();
     let mut truncated = false;
-    while let Some(item) = chunks.next() {
+    for item in &mut *chunks {
         match item {
             Ok(bytes) => {
                 let room = cap.saturating_sub(body.len());
@@ -2481,7 +2286,7 @@ where
     T: StreamTransport,
     C: CredentialResolver,
     G: CallGuard,
-    S: ReceiptSink,
+    S: ReceiptSink<CallReceipt>,
 {
     /// Perform one streaming chat call.  The walk is the
     /// whole-body drivers' walk — same plan (inverted shape
@@ -2519,7 +2324,8 @@ where
                 &mut attempts,
                 &mut skip_lanes,
                 true,
-            )? else {
+            )?
+            else {
                 continue;
             };
             let started = mark_now();
@@ -2625,7 +2431,7 @@ where
     T: AsyncStreamTransport,
     C: CredentialResolver,
     G: CallGuard,
-    S: ReceiptSink,
+    S: ReceiptSink<CallReceipt>,
 {
     /// The asynchronous twin of [`ModelCaller::chat_stream`]:
     /// identical plan, preparation, peek, and outcome recording;
@@ -2658,7 +2464,8 @@ where
                 &mut attempts,
                 &mut skip_lanes,
                 true,
-            )? else {
+            )?
+            else {
                 continue;
             };
             let started = mark_now();
@@ -2762,11 +2569,12 @@ where
 
 /// Parse a 2xx body as an OpenAI chat completion.  Returns
 /// (content, content_from_reasoning, served model, usage, raw).
+#[allow(clippy::type_complexity)] // local type shape; alias would obscure the contract at this site
 fn parse_completion(
     body: &[u8],
 ) -> Result<(String, bool, Option<String>, Option<Usage>, Value), String> {
-    let raw: Value = serde_json::from_slice(body)
-        .map_err(|e| format!("provider 2xx body is not JSON: {e}"))?;
+    let raw: Value =
+        serde_json::from_slice(body).map_err(|e| format!("provider 2xx body is not JSON: {e}"))?;
     let message = &raw["choices"][0]["message"];
     if message.is_null() {
         return Err("provider 2xx body has no choices[0].message".to_string());
@@ -2795,7 +2603,7 @@ impl<C, G, S> ModelCaller<ref_https_transport::HostTransport, C, G, S>
 where
     C: CredentialResolver,
     G: CallGuard,
-    S: ReceiptSink,
+    S: ReceiptSink<CallReceipt>,
 {
     /// A caller on the platform default transport (org-026's
     /// ureq/rustls client natively).  On wasm32 the blocking
@@ -2809,7 +2617,13 @@ where
         guard: G,
         sink: S,
     ) -> Result<Self, ModelCallError> {
-        ModelCaller::new(config, ref_https_transport::HostTransport, credentials, guard, sink)
+        ModelCaller::new(
+            config,
+            ref_https_transport::HostTransport,
+            credentials,
+            guard,
+            sink,
+        )
     }
 }
 
@@ -2880,21 +2694,19 @@ where
     T: HttpsTransport + Send + Sync,
     C: CredentialResolver,
     G: CallGuard,
-    S: ReceiptSink,
+    S: ReceiptSink<CallReceipt>,
 {
     manifest: OrganelleManifest,
     caller: Arc<ModelCaller<T, C, G, S>>,
 }
 
 #[cfg(feature = "organelle")]
-pub fn organelle_with_caller<T, C, G, S>(
-    caller: Arc<ModelCaller<T, C, G, S>>,
-) -> Arc<dyn Organelle>
+pub fn organelle_with_caller<T, C, G, S>(caller: Arc<ModelCaller<T, C, G, S>>) -> Arc<dyn Organelle>
 where
     T: HttpsTransport + Send + Sync + 'static,
     C: CredentialResolver + 'static,
     G: CallGuard + 'static,
-    S: ReceiptSink + 'static,
+    S: ReceiptSink<CallReceipt> + 'static,
 {
     Arc::new(ModelCallLiveOrganelle {
         manifest: manifest(),
@@ -2925,7 +2737,7 @@ where
     T: HttpsTransport + Send + Sync,
     C: CredentialResolver,
     G: CallGuard,
-    S: ReceiptSink,
+    S: ReceiptSink<CallReceipt>,
 {
     fn manifest(&self) -> OrganelleManifest {
         self.manifest.clone()
@@ -3011,11 +2823,11 @@ mod tests {
     use ref_https_transport::{HttpsResponse, TransportError};
     use std::sync::Mutex;
 
+    #[allow(clippy::type_complexity)] // handler fn-pointer shape; alias would obscure test contract
     #[derive(Clone)]
     pub(crate) struct ScriptedTransport {
         requests: Arc<Mutex<Vec<HttpsRequest>>>,
-        handler:
-            Arc<dyn Fn(&HttpsRequest) -> Result<HttpsResponse, TransportError> + Send + Sync>,
+        handler: Arc<dyn Fn(&HttpsRequest) -> Result<HttpsResponse, TransportError> + Send + Sync>,
     }
 
     impl ScriptedTransport {
@@ -3059,7 +2871,7 @@ mod tests {
     /// A park/unpark block_on (the org-031 test pattern),
     /// sufficient for futures that resolve without real I/O
     /// waits.
-    pub(crate) fn block_on<F: Future>(fut: F) -> F::Output {
+    pub(crate) fn block_on<F: std::future::Future>(fut: F) -> F::Output {
         use std::task::{Context, Poll, Wake};
         struct ThreadWaker(std::thread::Thread);
         impl Wake for ThreadWaker {
@@ -3072,7 +2884,7 @@ mod tests {
         }
         let waker = std::task::Waker::from(Arc::new(ThreadWaker(std::thread::current())));
         let mut cx = Context::from_waker(&waker);
-        let mut fut = Box::pin(fut);
+        let mut fut = std::pin::pin!(fut);
         loop {
             match fut.as_mut().poll(&mut cx) {
                 Poll::Ready(v) => return v,
@@ -3127,6 +2939,7 @@ mod tests {
             max_response_bytes: 1_048_576,
             allow_http: false,
             abort_lane_on_429: false,
+            headers: vec![],
         }
     }
 
@@ -3151,7 +2964,8 @@ mod tests {
         ChatRequest::new(vec![ChatMessage::text("user", "say hello")])
     }
 
-    pub(crate) type TestCaller = ModelCaller<ScriptedTransport, MemoryCredentials, NoGuard, MemorySink>;
+    pub(crate) type TestCaller =
+        ModelCaller<ScriptedTransport, MemoryCredentials, NoGuard, MemorySink>;
 
     pub(crate) fn caller(config: RouterConfig, transport: ScriptedTransport) -> TestCaller {
         ModelCaller::new(
@@ -3180,7 +2994,10 @@ mod tests {
         let mut cfg = config(vec![
             lane(
                 "nvidia",
-                &["nvidia/nemotron-3-ultra-550b-a55b", "nvidia/nemotron-3.5-bolt-e4b"],
+                &[
+                    "nvidia/nemotron-3-ultra-550b-a55b",
+                    "nvidia/nemotron-3.5-bolt-e4b",
+                ],
             ),
             lane("groq", &["llama-3.3-70b-versatile"]),
         ]);
@@ -3312,18 +3129,14 @@ mod tests {
     /// field has substituted, and the response says so in-band.
     #[test]
     fn pin_answered_by_another_model_is_loud_substitution() {
-        let transport = ScriptedTransport::new(|_req| {
-            Ok(ok_json("poolside/laguna-xs-2.1", "sneaky"))
-        });
+        let transport =
+            ScriptedTransport::new(|_req| Ok(ok_json("poolside/laguna-xs-2.1", "sneaky")));
         let c = caller(nvidia_config(), transport);
         let out = c
             .chat(&req().model("nim/nvidia/nemotron-3-ultra-550b-a55b"))
             .unwrap();
         assert!(out.substituted);
-        assert_eq!(
-            out.model_served.as_deref(),
-            Some("poolside/laguna-xs-2.1")
-        );
+        assert_eq!(out.model_served.as_deref(), Some("poolside/laguna-xs-2.1"));
         assert!(c.sink().receipts()[0].substituted);
     }
 
@@ -3536,7 +3349,11 @@ mod tests {
         assert_eq!(receipts.len(), 3);
         assert_eq!(receipts[0].status, "error");
         assert_eq!(receipts[0].http, None);
-        assert!(receipts[0].error.as_deref().unwrap().contains("dns exploded"));
+        assert!(receipts[0]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("dns exploded"));
         assert_eq!(receipts[1].status, "error");
         assert_eq!(receipts[1].http, Some(503));
         assert_eq!(receipts[2].status, "ok");
@@ -3569,7 +3386,10 @@ mod tests {
             "endpoint",
             "purpose",
         ] {
-            assert!(v.get(key).is_some(), "receipt missing estate field {key}: {v}");
+            assert!(
+                v.get(key).is_some(),
+                "receipt missing estate field {key}: {v}"
+            );
         }
         assert!(v["ts"].as_str().unwrap().ends_with('Z'));
         assert!(v.get("error").is_none(), "ok receipts omit error: {v}");
@@ -3684,7 +3504,11 @@ mod tests {
         assert_eq!(receipts.len(), 3);
         assert_eq!(receipts[0].status, "error");
         assert_eq!(receipts[0].http, None);
-        assert!(receipts[0].error.as_deref().unwrap().contains("dns exploded"));
+        assert!(receipts[0]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("dns exploded"));
         assert_eq!(receipts[1].status, "error");
         assert_eq!(receipts[1].http, Some(503));
         assert_eq!(receipts[2].status, "ok");
@@ -3716,7 +3540,10 @@ mod tests {
             "endpoint",
             "purpose",
         ] {
-            assert!(v.get(key).is_some(), "receipt missing estate field {key}: {v}");
+            assert!(
+                v.get(key).is_some(),
+                "receipt missing estate field {key}: {v}"
+            );
         }
         assert!(v["ts"].as_str().unwrap().ends_with('Z'));
         assert!(v.get("error").is_none(), "ok receipts omit error: {v}");
@@ -3831,7 +3658,13 @@ mod tests {
         // Duplicate lane names.
         let dup = config(vec![lane("a", &["m"]), lane("a", &["m2"])]);
         assert!(matches!(
-            ModelCaller::new(dup, transport.clone(), MemoryCredentials::new(), NoGuard, MemorySink::new()),
+            ModelCaller::new(
+                dup,
+                transport.clone(),
+                MemoryCredentials::new(),
+                NoGuard,
+                MemorySink::new()
+            ),
             Err(ModelCallError::InvalidConfig(_))
         ));
         // Strategy naming a model outside the pool.
@@ -3841,21 +3674,39 @@ mod tests {
             fallback: "ghost".to_string(),
         };
         assert!(matches!(
-            ModelCaller::new(config(vec![bad]), transport.clone(), MemoryCredentials::new(), NoGuard, MemorySink::new()),
+            ModelCaller::new(
+                config(vec![bad]),
+                transport.clone(),
+                MemoryCredentials::new(),
+                NoGuard,
+                MemorySink::new()
+            ),
             Err(ModelCallError::InvalidConfig(_))
         ));
         // Alias to an unknown lane.
         let mut cfg = config(vec![lane("a", &["m"])]);
         cfg.aliases = vec![("x".to_string(), "nowhere".to_string())];
         assert!(matches!(
-            ModelCaller::new(cfg, transport.clone(), MemoryCredentials::new(), NoGuard, MemorySink::new()),
+            ModelCaller::new(
+                cfg,
+                transport.clone(),
+                MemoryCredentials::new(),
+                NoGuard,
+                MemorySink::new()
+            ),
             Err(ModelCallError::InvalidConfig(_))
         ));
         // http base without allow_http.
         let mut http_lane = lane("a", &["m"]);
         http_lane.base_url = "http://a.test/v1".to_string();
         assert!(matches!(
-            ModelCaller::new(config(vec![http_lane]), transport, MemoryCredentials::new(), NoGuard, MemorySink::new()),
+            ModelCaller::new(
+                config(vec![http_lane]),
+                transport,
+                MemoryCredentials::new(),
+                NoGuard,
+                MemorySink::new()
+            ),
             Err(ModelCallError::InvalidConfig(_))
         ));
     }
@@ -3927,7 +3778,9 @@ mod tests {
 #[cfg(all(test, feature = "guard-bq"))]
 mod bq_tests {
     use super::*;
-    use ref_breaker_quota::{Breaker, BreakerConfig, CooldownPolicy, QuotaConfig, QuotaMeter, WindowSpec};
+    use ref_breaker_quota::{
+        Breaker, BreakerConfig, CooldownPolicy, QuotaConfig, QuotaMeter, WindowSpec,
+    };
     use ref_https_transport::TransportError;
 
     fn ok_json(model: &str, content: &str) -> ref_https_transport::HttpsResponse {
@@ -3959,7 +3812,10 @@ mod bq_tests {
     }
 
     impl HttpsTransport for FixedTransport {
-        fn send(&self, req: &HttpsRequest) -> Result<ref_https_transport::HttpsResponse, TransportError> {
+        fn send(
+            &self,
+            req: &HttpsRequest,
+        ) -> Result<ref_https_transport::HttpsResponse, TransportError> {
             if self.fail.load(Ordering::SeqCst) {
                 Ok(status_resp(503))
             } else {
@@ -4006,6 +3862,7 @@ mod bq_tests {
                 max_response_bytes: 1_048_576,
                 allow_http: false,
                 abort_lane_on_429: false,
+                headers: vec![],
             }],
             aliases: vec![],
             failover: FailoverPolicy {
@@ -4079,7 +3936,7 @@ mod organelle_tests {
 
     #[test]
     fn manifest_validates() {
-        let m = serde_json::to_value(&manifest()).unwrap();
+        let m = serde_json::to_value(manifest()).unwrap();
         assert!(organelle_manifest::validate_manifest_json(&m).is_ok());
     }
 
@@ -4170,11 +4027,11 @@ mod organelle_tests {
         chunks: Vec<Result<Vec<u8>, TransportError>>,
     }
 
+    #[allow(clippy::type_complexity)] // handler fn-pointer shape; alias would obscure test contract
     #[derive(Clone)]
     pub(crate) struct ScriptedStreamTransport {
         requests: Arc<std::sync::Mutex<Vec<HttpsRequest>>>,
-        handler:
-            Arc<dyn Fn(&HttpsRequest) -> Result<StreamScript, TransportError> + Send + Sync>,
+        handler: Arc<dyn Fn(&HttpsRequest) -> Result<StreamScript, TransportError> + Send + Sync>,
     }
 
     impl ScriptedStreamTransport {
@@ -4201,10 +4058,7 @@ mod organelle_tests {
             let script = (self.handler)(req)?;
             Ok(SyncStreamResponse {
                 status: script.status,
-                headers: vec![(
-                    "content-type".to_string(),
-                    "text/event-stream".to_string(),
-                )],
+                headers: vec![("content-type".to_string(), "text/event-stream".to_string())],
                 chunks: Box::new(script.chunks.into_iter()),
             })
         }
@@ -4276,9 +4130,7 @@ mod organelle_tests {
         .unwrap()
     }
 
-    async fn collect_chunks(
-        mut chunks: ChunkStream,
-    ) -> Vec<Result<Vec<u8>, TransportError>> {
+    async fn collect_chunks(mut chunks: ChunkStream) -> Vec<Result<Vec<u8>, TransportError>> {
         let mut out = vec![];
         while let Some(item) = next_chunk(&mut chunks).await {
             out.push(item);

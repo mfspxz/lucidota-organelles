@@ -49,7 +49,10 @@ fn main() {
         "DEFECT B: keystore file top-level keys = {:?}",
         v.as_object().unwrap().keys().collect::<Vec<_>>()
     );
-    println!("DEFECT B: kdf field = {:?} (a label, no parameters)", v["kdf"]);
+    println!(
+        "DEFECT B: kdf field = {:?} (a label, no parameters)",
+        v["kdf"]
+    );
     let master = &v["keys"][0];
     let with_default = manual_decrypt(master, pass, Params::default());
     let with_upgraded = manual_decrypt(master, pass, Params::new(65536, 3, 1, Some(32)).unwrap());

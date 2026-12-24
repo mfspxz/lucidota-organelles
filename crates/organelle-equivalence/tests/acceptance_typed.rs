@@ -1,3 +1,5 @@
+//! Acceptance gate (see below).
+#![allow(clippy::doc_lazy_continuation)]
 //! GO-50 Phase 1, family F4 — THE ACCEPTANCE TEST (the gate).
 //!
 //! Register ref-typed-hash ONCE via `TypedDispatcher::register_typed`

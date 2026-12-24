@@ -2,6 +2,9 @@
 name = "ref-mem0-client"
 version = "1.0.0"
 edition = "2021"
+description = "Mem0 hosted-platform client: add (async event receipt), search, list, get, delete over org-026 transport; API version is caller config (v1 live-proven 2026-11-23, v3 doc-derived); key is header-only and never logged"
+license.workspace = true
+repository.workspace = true
 
 [features]
 default = ["organelle", "native"]
@@ -28,6 +31,8 @@ hex = { workspace = true }
 # default-features = false: this crate defines its own organelle
 # surface; it does not need the transport's.
 ref-https-transport = { path = "../ref-https-transport", default-features = false }
+# The shared call kit (time / receipt sinks / async seam), N-12.
+ref-common = { workspace = true }
 
 # Wasm clock: wasm32-unknown-unknown has no std clock (SystemTime /
 # Instant trap with `unreachable` — proven 2026-11-23), so the

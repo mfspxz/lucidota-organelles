@@ -2,6 +2,9 @@
 name = "ref-cf-storage"
 version = "1.0.0"
 edition = "2021"
+description = "Cloudflare storage backends (KV / D1 / R2 / Queues) behind the estate store contracts, via the REST API"
+license.workspace = true
+repository.workspace = true
 
 [features]
 default = ["organelle", "native"]

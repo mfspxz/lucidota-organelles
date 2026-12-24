@@ -2,6 +2,9 @@
 name = "ref-evidence-gate"
 version = "1.0.0"
 edition = "2021"
+description = "Anti-overclaim claim/status evidence gate producing GateVerdicts (pt-forged harvest)"
+license.workspace = true
+repository.workspace = true
 rust-version = "1.85"
 
 # Harvested BY COPY from pt-forged (pt-crypto-infra treatment tree,

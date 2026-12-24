@@ -2,10 +2,14 @@
 name = "surface-mcp"
 version = "1.0.0"
 edition = "2021"
+description = "MCP surface generator."
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
 organelle-manifest = { workspace = true }
 organelle-host = { workspace = true }
+organelle-composition = { path = "../organelle-composition" }
 organelle-typed = { workspace = true }
 ref-kv-store = { path = "../ref-kv-store" }
 ref-text-transform = { path = "../ref-text-transform" }
@@ -19,6 +23,7 @@ ref-notify = { path = "../ref-notify" }
 ref-scrape-extract = { path = "../ref-scrape-extract" }
 ref-model-call = { path = "../ref-model-call" }
 ref-file-cas = { path = "../ref-file-cas" }
+ref-ontology-judge = { path = "../ref-ontology-judge" }
 ref-common = { path = "../ref-common" }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -61,7 +61,10 @@ impl MultiSigWallet {
     pub fn new(threshold: u8, signers: Vec<PublicKey>) -> Self {
         assert!(threshold > 0, "threshold must be >= 1");
         assert!(!signers.is_empty(), "must have at least one signer");
-        assert!(threshold as usize <= signers.len(), "threshold cannot exceed signer count");
+        assert!(
+            threshold as usize <= signers.len(),
+            "threshold cannot exceed signer count"
+        );
         Self {
             threshold,
             signers,
@@ -74,7 +77,10 @@ impl MultiSigWallet {
     /// Add a recovery path: after `delay_seconds`, `recovery_threshold` signers
     /// can move funds instead of the full `threshold`.
     pub fn with_recovery(mut self, recovery_threshold: u8, delay_seconds: u64) -> Self {
-        assert!(recovery_threshold <= self.threshold, "recovery threshold must be <= standard threshold");
+        assert!(
+            recovery_threshold <= self.threshold,
+            "recovery threshold must be <= standard threshold"
+        );
         self.recovery_threshold = recovery_threshold;
         self.recovery_delay_seconds = delay_seconds;
         self
@@ -182,14 +188,16 @@ impl Contract for MultiSigWallet {
 mod tests {
     use super::*;
     use crate::vm::Vm;
-    use crate::{ExecutionContext, GasMeter, gas_costs};
+    use crate::{gas_costs, ExecutionContext, GasMeter};
 
     fn test_keys(n: usize) -> Vec<PublicKey> {
-        (0..n).map(|i| {
-            let mut pk = [0u8; 32];
-            pk[0] = i as u8 + 1;
-            pk
-        }).collect()
+        (0..n)
+            .map(|i| {
+                let mut pk = [0u8; 32];
+                pk[0] = i as u8 + 1;
+                pk
+            })
+            .collect()
     }
 
     #[test]

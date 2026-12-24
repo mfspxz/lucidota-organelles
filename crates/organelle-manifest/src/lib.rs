@@ -11,6 +11,8 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+
+pub mod painprev;
 use sha2::{Digest, Sha256};
 
 /// Schema version of this manifest format. Bumped only on breaking change.
@@ -83,6 +85,326 @@ pub struct Contract {
     pub required_capability: Option<String>,
 }
 
+/// The requirements triple (C3): what a contract needs declared
+/// before a host may invoke it — an authorization requirement,
+/// secret keys, and metadata keys. Keys are *names*: a manifest
+/// declares that a secret is required, never its value.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolRequirements {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization: Option<ToolAuthRequirement>,
+    #[serde(default)]
+    pub secrets: Vec<String>,
+    #[serde(default)]
+    pub metadata: Vec<String>,
+}
+
+/// One authorization requirement: a provider and the scopes the
+/// caller must hold with it (per-tool, not per-session — C3).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolAuthRequirement {
+    pub provider_id: String,
+    pub provider_type: String,
+    #[serde(default)]
+    pub oauth2_scopes: Vec<String>,
+}
+
+/// Behavioural flags for one contract (C3). When the block is
+/// present, all four flags must be stated — a present block with a
+/// missing flag is malformed, never silently defaulted.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Behavior {
+    #[serde(default)]
+    pub operations: Vec<String>,
+    pub read_only: bool,
+    pub destructive: bool,
+    pub idempotent: bool,
+    pub open_world: bool,
+}
+
+/// The execution model of one contract (Sun Eater §7, AM-06): part of
+/// the declared contract so composition can check that caller and
+/// callee models agree *before* anything executes. Absent = undeclared
+/// (composition checks that require a model cannot pass for the op).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionModel {
+    Sync,
+    Async,
+    Streaming,
+}
+
+/// Probed availability of one contract's surface (Sun Eater §7,
+/// AM-02): the result of a capability-availability preflight, recorded
+/// as data. `Unimplemented` routes fail closed at dispatch;
+/// absent = never probed (UNKNOWN, not assumed available).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Availability {
+    Implemented,
+    Unimplemented,
+}
+
+/// How durable a memory/state capability's writes are (AM-10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StateDurability {
+    /// Gone when the call returns.
+    Volatile,
+    /// Survives within the session/process, not across restart.
+    Session,
+    /// Survives a process restart, byte-identical on read-back.
+    Persistent,
+}
+
+/// Whether a read with no preceding write on a fresh store is legal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadBeforeWrite {
+    Allow,
+    Reject,
+}
+
+/// The typed memory/state contract for one contract (Sun Eater §7,
+/// AM-10): declared write/read/durability semantics, checked at
+/// composition against the workflow's declared state usage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateContract {
+    pub durability: StateDurability,
+    pub read_before_write: ReadBeforeWrite,
+}
+
+/// How an empty (null / empty-string) tool result is treated at the
+/// dispatch seam (Sun Eater §7, AM-07). Absent = `Allow` (the
+/// pre-AM-07 behaviour: empties flow downstream untyped).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EmptyResultPolicy {
+    /// Empty is a legitimate result for this op.
+    Allow,
+    /// Empty is surfaced as the typed empty-result outcome
+    /// (`TOOL_RUNTIME_EMPTY_RESULT`, retry-annotated) and never
+    /// reaches a downstream consumer as if it were a payload.
+    TypedError,
+}
+
+/// The C3 annotation for one contract: its requirements triple and
+/// its behaviour classification, carried *alongside* the v1 manifest
+/// rather than inside it.
+///
+/// Why a sidecar, not new `Contract` fields: the v1 `Contract` is
+/// constructed literally at 134 sites across the estate, and the
+/// estate's own precedent for extending v1 manifests is a wrapping
+/// layer (organelle-typed's typed projection wraps the base manifest
+/// the same way). [`ManifestAnnotations`] is that layer for C3: it
+/// binds to one manifest by tool identity (C6) and is validated
+/// against it by [`validate_annotations`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ContractAnnotations {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requirements: Option<ToolRequirements>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub behavior: Option<Behavior>,
+    /// Declared output schema for the op's result (Sun Eater §7,
+    /// AM-04): validated at the dispatch seam before the result is
+    /// consumed. Absent = output unvalidated (the pre-AM-04 gap).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<Value>,
+    /// Declared execution model (AM-06). Absent = undeclared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_model: Option<ExecutionModel>,
+    /// For `execution_model = streaming`: whether a consumer is
+    /// declared. Must be *stated* when the model is streaming —
+    /// `validate_annotations` refuses a streaming annotation that
+    /// leaves it unstated (no silent default, C3 discipline).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requires_consumer: Option<bool>,
+    /// Probed availability of the op's surface (AM-02).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub availability: Option<Availability>,
+    /// The API surface version this op is coded against (AM-03):
+    /// composition pins calls to this version's surface registry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_version: Option<String>,
+    /// Declared memory/state semantics for the op (AM-10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_contract: Option<StateContract>,
+    /// Consumption-acknowledgement requirement (AM-11): when true,
+    /// the op's result must carry `consumed_fields` naming every
+    /// supplied input field it consumed; the dispatcher flags any
+    /// supplied-but-unconsumed field instead of silent success.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub requires_ack: bool,
+    /// Empty-result handling for the op (AM-07).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub empty_result: Option<EmptyResultPolicy>,
+}
+
+/// Per-op C3 annotations for one manifest (C3), bound to the
+/// manifest by its versioned tool identity (C6): annotations written
+/// for `kv-store@1.0.0` do not silently ride along to `1.0.1` — the
+/// digest in the binding must match the manifest they annotate.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManifestAnnotations {
+    /// The tool identity these annotations bind to (fqn + digest).
+    pub identity: ToolIdentityPin,
+    /// op name → annotations. An op with no entry is unannotated.
+    #[serde(default)]
+    pub contracts: std::collections::BTreeMap<String, ContractAnnotations>,
+}
+
+impl ManifestAnnotations {
+    /// The surface projection for one op: the JSON a tool surface
+    /// (MCP `tools/list`, REST, …) merges into the tool definition
+    /// for an annotated contract. `None` for unannotated ops.
+    pub fn tool_meta(&self, op: &str) -> Option<Value> {
+        let ann = self.contracts.get(op)?;
+        let mut m = serde_json::Map::new();
+        if let Some(r) = &ann.requirements {
+            m.insert(
+                "requirements".to_string(),
+                serde_json::to_value(r).unwrap_or(Value::Null),
+            );
+        }
+        if let Some(b) = &ann.behavior {
+            m.insert(
+                "behavior".to_string(),
+                serde_json::to_value(b).unwrap_or(Value::Null),
+            );
+        }
+        if let Some(s) = &ann.output_schema {
+            m.insert("output_schema".to_string(), s.clone());
+        }
+        if let Some(em) = &ann.execution_model {
+            m.insert(
+                "execution_model".to_string(),
+                serde_json::to_value(em).unwrap_or(Value::Null),
+            );
+        }
+        if let Some(a) = &ann.availability {
+            m.insert(
+                "availability".to_string(),
+                serde_json::to_value(a).unwrap_or(Value::Null),
+            );
+        }
+        if let Some(v) = &ann.api_version {
+            m.insert("api_version".to_string(), Value::String(v.clone()));
+        }
+        Some(Value::Object(m))
+    }
+}
+
+/// Validate C3 annotations against the manifest they claim to
+/// annotate (fail-closed, same discipline as `validate_manifest_json`):
+/// the identity binding must verify (C6), every annotated op must
+/// exist, requirement identifiers must be well-formed names, and
+/// behaviour flags must not contradict the manifest's own authority
+/// for the op. Returns every violation found; empty means valid.
+pub fn validate_annotations(
+    manifest: &OrganelleManifest,
+    ann: &ManifestAnnotations,
+) -> Vec<ManifestError> {
+    let mut errs = Vec::new();
+    if let Err(e) = manifest.verify_identity_pin(&ann.identity) {
+        errs.push(e);
+    }
+    for (op, ca) in &ann.contracts {
+        let p = format!("annotations.{op}");
+        let contract = match manifest.contract(op) {
+            Some(c) => c,
+            None => {
+                errs.push(ManifestError::new(
+                    p.clone(),
+                    "annotates an op the manifest does not declare",
+                ));
+                continue;
+            }
+        };
+        let _ = contract;
+        if let Some(req) = &ca.requirements {
+            if let Some(auth) = &req.authorization {
+                if !valid_capability(&auth.provider_id) {
+                    errs.push(ManifestError::new(
+                        format!("{p}.requirements.authorization.provider_id"),
+                        "invalid provider id",
+                    ));
+                }
+                if auth.provider_type.trim().is_empty() {
+                    errs.push(ManifestError::new(
+                        format!("{p}.requirements.authorization.provider_type"),
+                        "must be non-empty",
+                    ));
+                }
+                for scope in &auth.oauth2_scopes {
+                    if scope.trim().is_empty() {
+                        errs.push(ManifestError::new(
+                            format!("{p}.requirements.authorization.oauth2_scopes"),
+                            "scope must be non-empty",
+                        ));
+                    }
+                }
+            }
+            for key in &req.secrets {
+                if !valid_capability(key) {
+                    errs.push(ManifestError::new(
+                        format!("{p}.requirements.secrets"),
+                        format!("invalid secret key name: {key}"),
+                    ));
+                }
+            }
+            for key in &req.metadata {
+                if !valid_capability(key) {
+                    errs.push(ManifestError::new(
+                        format!("{p}.requirements.metadata"),
+                        format!("invalid metadata key name: {key}"),
+                    ));
+                }
+            }
+        }
+        if let Some(b) = &ca.behavior {
+            let (eff_mc, _) = manifest.authority_for(op);
+            if b.read_only && eff_mc != MutationClass::ReadOnly {
+                errs.push(ManifestError::new(
+                    format!("{p}.behavior"),
+                    "behavior.read_only contradicts the contract's mutation_class",
+                ));
+            }
+            if b.destructive && eff_mc == MutationClass::ReadOnly {
+                errs.push(ManifestError::new(
+                    format!("{p}.behavior"),
+                    "behavior.destructive contradicts a ReadOnly mutation_class",
+                ));
+            }
+        }
+        // §7 AM-04: a declared output schema must itself be a
+        // well-formed schema — a malformed one would silently
+        // validate nothing at the seam.
+        if let Some(out) = &ca.output_schema {
+            for e in validate_schema_shape(out, &format!("{p}.output_schema")) {
+                errs.push(e);
+            }
+        }
+        // §7 AM-06: a streaming model must state its consumer
+        // requirement; an unstated one is malformed, never defaulted.
+        if ca.execution_model == Some(ExecutionModel::Streaming) && ca.requires_consumer.is_none() {
+            errs.push(ManifestError::new(
+                format!("{p}.requires_consumer"),
+                "streaming execution_model requires requires_consumer to be stated",
+            ));
+        }
+        // §7 AM-03: a pinned API version must be a non-empty string.
+        if let Some(v) = &ca.api_version {
+            if v.trim().is_empty() {
+                errs.push(ManifestError::new(
+                    format!("{p}.api_version"),
+                    "api_version must be non-empty when stated",
+                ));
+            }
+        }
+    }
+    errs
+}
+
 /// Authority block: what the organelle may do and what callers must hold.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Authority {
@@ -145,6 +467,67 @@ impl OrganelleManifest {
     pub fn contract(&self, op: &str) -> Option<&Contract> {
         self.contracts.iter().find(|c| c.op == op)
     }
+
+    /// This manifest's versioned tool identity (C6): the fully
+    /// qualified name `name@version` plus a content digest over the
+    /// manifest's canonical JSON. The digest is derived, never
+    /// stored in the manifest — a stored digest could be edited
+    /// alongside the content it claims to pin.
+    pub fn tool_identity(&self) -> ToolIdentity {
+        let digest = match serde_json::to_value(self) {
+            Ok(v) => hash_value(&v),
+            Err(_) => sha256_hex(b""),
+        };
+        ToolIdentity {
+            fqn: format!("{}@{}", self.name, self.version),
+            name: self.name.clone(),
+            version: self.version.clone(),
+            digest,
+        }
+    }
+
+    /// Verify this manifest against an operator-held identity pin
+    /// (C6). Fail-closed: any mismatch — name, version, or digest —
+    /// is an error naming the field. Consistent with the P5 posture:
+    /// a pin is verified at the boundary where the tool is
+    /// registered, before any invocation can route to it.
+    pub fn verify_identity_pin(&self, pin: &ToolIdentityPin) -> Result<(), ManifestError> {
+        let id = self.tool_identity();
+        if !pin.fqn.eq_ignore_ascii_case(&id.fqn) {
+            return Err(ManifestError::new(
+                "identity.fqn",
+                format!("pin names {:?}, manifest is {:?}", pin.fqn, id.fqn),
+            ));
+        }
+        if pin.digest != id.digest {
+            return Err(ManifestError::new(
+                "identity.digest",
+                "manifest digest does not match the pinned digest",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// A versioned tool identity (C6, ADAPT of Arcade's
+/// FullyQualifiedName): `name@version` with case-insensitive
+/// equality (the source contract's FQN equality is case-insensitive),
+/// plus the manifest content digest that makes the identity a pin,
+/// not just a label.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolIdentity {
+    pub fqn: String,
+    pub name: String,
+    pub version: String,
+    pub digest: String,
+}
+
+/// An operator-held pin over a tool identity (C6): the expected
+/// fully qualified name and the expected manifest digest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolIdentityPin {
+    pub fqn: String,
+    pub digest: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -258,6 +641,66 @@ fn check_input_schema(schema: &Value, path: &str, errs: &mut Vec<ManifestError>)
     if let Some(items) = obj.get("items") {
         check_input_schema(items, &format!("{path}.items"), errs);
     }
+    // §7 AM-05: value-domain declarations must themselves be
+    // well-formed. Before this check, a malformed domain (empty enum,
+    // minimum above maximum, uncompilable pattern) was accepted at
+    // manifest time and then silently enforced as nothing at call
+    // time — the declaration existed on paper only.
+    if let Some(enm) = obj.get("enum") {
+        match enm.as_array() {
+            Some(arr) if !arr.is_empty() => {}
+            _ => errs.push(ManifestError::new(
+                format!("{path}.enum"),
+                "enum must be a non-empty array",
+            )),
+        }
+    }
+    let min = obj.get("minimum").and_then(|v| v.as_f64());
+    let max = obj.get("maximum").and_then(|v| v.as_f64());
+    if let (Some(lo), Some(hi)) = (min, max) {
+        if lo > hi {
+            errs.push(ManifestError::new(
+                format!("{path}.minimum"),
+                format!("minimum {lo} exceeds maximum {hi}"),
+            ));
+        }
+    }
+    for key in ["minimum", "maximum"] {
+        if let Some(v) = obj.get(key) {
+            if !v.is_number() {
+                errs.push(ManifestError::new(
+                    format!("{path}.{key}"),
+                    "must be a number",
+                ));
+            }
+        }
+    }
+    let minl = obj.get("minLength").and_then(|v| v.as_u64());
+    let maxl = obj.get("maxLength").and_then(|v| v.as_u64());
+    if let (Some(lo), Some(hi)) = (minl, maxl) {
+        if lo > hi {
+            errs.push(ManifestError::new(
+                format!("{path}.minLength"),
+                format!("minLength {lo} exceeds maxLength {hi}"),
+            ));
+        }
+    }
+    if let Some(p) = obj.get("pattern") {
+        match p.as_str() {
+            Some(s) => {
+                if let Err(e) = regex::Regex::new(s) {
+                    errs.push(ManifestError::new(
+                        format!("{path}.pattern"),
+                        format!("pattern does not compile: {e}"),
+                    ));
+                }
+            }
+            None => errs.push(ManifestError::new(
+                format!("{path}.pattern"),
+                "pattern must be a string",
+            )),
+        }
+    }
 }
 
 /// Validate a JSON Schema's shape — the same checker
@@ -356,7 +799,7 @@ pub fn validate_manifest_json(v: &Value) -> Result<OrganelleManifest, Vec<Manife
                 .or(m.authority.required_capability.as_deref());
             if eff_mc != MutationClass::ReadOnly && eff_cap.is_none() {
                 errs.push(ManifestError::new(
-                    format!("{p}"),
+                    p.to_string(),
                     "non-ReadOnly contract must declare required_capability (fail-closed)",
                 ));
             }
@@ -557,6 +1000,24 @@ fn check_value(schema: &Value, input: &Value, path: &str, errs: &mut Vec<String>
     if let Some(n) = obj.get("maxLength").and_then(|v| v.as_u64()) {
         if input.as_str().is_some_and(|s| s.len() > n as usize) {
             errs.push(format!("{path}: longer than maxLength {n}"));
+        }
+    }
+    // §7 AM-05: `pattern` was previously unrecognized by the runtime
+    // checker — a manifest could declare it and nothing enforced it.
+    // JSON Schema semantics: unanchored search. A pattern that does
+    // not compile is a manifest-shape error (check_input_schema
+    // rejects it at validation time); if one reaches call time
+    // anyway, it fails closed here rather than passing silently.
+    if let Some(p) = obj.get("pattern").and_then(|v| v.as_str()) {
+        if let Some(s) = input.as_str() {
+            match regex::Regex::new(p) {
+                Ok(re) => {
+                    if !re.is_match(s) {
+                        errs.push(format!("{path}: does not match pattern {p}"));
+                    }
+                }
+                Err(_) => errs.push(format!("{path}: declared pattern does not compile")),
+            }
         }
     }
 }
@@ -914,5 +1375,205 @@ mod tests {
         assert!(t.ends_with('Z'), "{t}");
         assert_eq!(t.len(), 27, "{t}");
         assert!(unix_now() > 1_700_000_000);
+    }
+
+    // -- C3: requirements triple + behavior flags (annotation layer) --
+
+    fn annotations_for(m: &OrganelleManifest) -> ManifestAnnotations {
+        let id = m.tool_identity();
+        let mut contracts = std::collections::BTreeMap::new();
+        contracts.insert(
+            "put".to_string(),
+            ContractAnnotations {
+                requirements: Some(ToolRequirements {
+                    authorization: Some(ToolAuthRequirement {
+                        provider_id: "google".to_string(),
+                        provider_type: "oauth2".to_string(),
+                        oauth2_scopes: vec!["drive.readonly".to_string()],
+                    }),
+                    secrets: vec!["api_key".to_string()],
+                    metadata: vec!["user_id".to_string()],
+                }),
+                behavior: Some(Behavior {
+                    operations: vec!["create".to_string()],
+                    read_only: false,
+                    destructive: false,
+                    idempotent: false,
+                    open_world: true,
+                }),
+                ..Default::default()
+            },
+        );
+        contracts.insert(
+            "get".to_string(),
+            ContractAnnotations {
+                requirements: None,
+                behavior: Some(Behavior {
+                    operations: vec!["read".to_string()],
+                    read_only: true,
+                    destructive: false,
+                    idempotent: true,
+                    open_world: false,
+                }),
+                ..Default::default()
+            },
+        );
+        ManifestAnnotations {
+            identity: ToolIdentityPin {
+                fqn: id.fqn,
+                digest: id.digest,
+            },
+            contracts,
+        }
+    }
+
+    #[test]
+    fn annotations_accepted_and_projected() {
+        let m = validate_manifest_json(&good_manifest_json()).unwrap();
+        let ann = annotations_for(&m);
+        assert!(validate_annotations(&m, &ann).is_empty());
+        let meta = ann.tool_meta("put").expect("put is annotated");
+        assert_eq!(
+            meta["requirements"]["authorization"]["provider_id"],
+            "google"
+        );
+        assert_eq!(meta["behavior"]["open_world"], serde_json::json!(true));
+        assert!(ann.tool_meta("nonexistent").is_none());
+    }
+
+    #[test]
+    fn annotations_bad_identifiers_and_unknown_ops_rejected() {
+        let m = validate_manifest_json(&good_manifest_json()).unwrap();
+        let mut ann = annotations_for(&m);
+        ann.contracts
+            .get_mut("put")
+            .unwrap()
+            .requirements
+            .as_mut()
+            .unwrap()
+            .authorization
+            .as_mut()
+            .unwrap()
+            .provider_id = "Bad Provider!".to_string();
+        assert!(!validate_annotations(&m, &ann).is_empty());
+        let mut ann = annotations_for(&m);
+        ann.contracts
+            .get_mut("put")
+            .unwrap()
+            .requirements
+            .as_mut()
+            .unwrap()
+            .secrets = vec!["bad key!".to_string()];
+        assert!(!validate_annotations(&m, &ann).is_empty());
+        // Annotating an op the manifest does not declare is refused.
+        let mut ann = annotations_for(&m);
+        ann.contracts
+            .insert("delete".to_string(), ContractAnnotations::default());
+        let errs = validate_annotations(&m, &ann);
+        assert!(
+            errs.iter().any(|e| e.message.contains("does not declare")),
+            "{errs:?}"
+        );
+    }
+
+    #[test]
+    fn annotations_behavior_contradictions_rejected() {
+        let m = validate_manifest_json(&good_manifest_json()).unwrap();
+        // read_only flag on the Write contract.
+        let mut ann = annotations_for(&m);
+        ann.contracts
+            .get_mut("put")
+            .unwrap()
+            .behavior
+            .as_mut()
+            .unwrap()
+            .read_only = true;
+        let errs = validate_annotations(&m, &ann);
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("read_only contradicts")),
+            "{errs:?}"
+        );
+        // destructive flag on the ReadOnly contract.
+        let mut ann = annotations_for(&m);
+        ann.contracts
+            .get_mut("get")
+            .unwrap()
+            .behavior
+            .as_mut()
+            .unwrap()
+            .destructive = true;
+        let errs = validate_annotations(&m, &ann);
+        assert!(
+            errs.iter()
+                .any(|e| e.message.contains("destructive contradicts")),
+            "{errs:?}"
+        );
+        // Annotations bound to another manifest version do not validate:
+        // the identity binding (C6) refuses them.
+        let mut v = good_manifest_json();
+        v["version"] = serde_json::json!("1.0.1");
+        let m2 = validate_manifest_json(&v).unwrap();
+        let ann = annotations_for(&m);
+        let errs = validate_annotations(&m2, &ann);
+        assert!(
+            errs.iter().any(|e| e.field.starts_with("identity")),
+            "{errs:?}"
+        );
+    }
+
+    // -- C6: versioned tool identity + pinning -------------------------
+
+    #[test]
+    fn tool_identity_shape_and_stability() {
+        let m = validate_manifest_json(&good_manifest_json()).unwrap();
+        let id = m.tool_identity();
+        assert_eq!(id.fqn, "kv-store@1.0.0");
+        assert_eq!(id.digest.len(), 64);
+        // Derived, deterministic: same manifest, same identity.
+        assert_eq!(m.tool_identity(), id);
+        // A version bump is a different identity with a different digest.
+        let mut v = good_manifest_json();
+        v["version"] = serde_json::json!("1.0.1");
+        let m2 = validate_manifest_json(&v).unwrap();
+        assert_eq!(m2.tool_identity().fqn, "kv-store@1.0.1");
+        assert_ne!(m2.tool_identity().digest, id.digest);
+        // Any content change moves the digest, even at the same version.
+        let mut v = good_manifest_json();
+        v["description"] = serde_json::json!("a different description");
+        let m3 = validate_manifest_json(&v).unwrap();
+        assert_eq!(m3.tool_identity().fqn, id.fqn);
+        assert_ne!(m3.tool_identity().digest, id.digest);
+    }
+
+    #[test]
+    fn identity_pin_verification() {
+        let m = validate_manifest_json(&good_manifest_json()).unwrap();
+        let id = m.tool_identity();
+        let pin = ToolIdentityPin {
+            fqn: id.fqn.clone(),
+            digest: id.digest.clone(),
+        };
+        assert!(m.verify_identity_pin(&pin).is_ok());
+        // FQN equality is case-insensitive (the source contract's rule).
+        let pin_ci = ToolIdentityPin {
+            fqn: "KV-Store@1.0.0".to_string(),
+            digest: id.digest.clone(),
+        };
+        assert!(m.verify_identity_pin(&pin_ci).is_ok());
+        // Digest mismatch fails closed, naming the field.
+        let pin_bad = ToolIdentityPin {
+            fqn: id.fqn.clone(),
+            digest: "0".repeat(64),
+        };
+        let err = m.verify_identity_pin(&pin_bad).unwrap_err();
+        assert_eq!(err.field, "identity.digest");
+        // A pin for another version does not match.
+        let pin_other = ToolIdentityPin {
+            fqn: "kv-store@9.9.9".to_string(),
+            digest: id.digest.clone(),
+        };
+        let err = m.verify_identity_pin(&pin_other).unwrap_err();
+        assert_eq!(err.field, "identity.fqn");
     }
 }

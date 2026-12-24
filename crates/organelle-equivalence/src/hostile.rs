@@ -660,7 +660,16 @@ pub struct HostileReport {
 
 impl HostileReport {
     pub fn all_green(&self) -> bool {
-        self.transports.iter().all(|t| t.failed == 0) && self.cross_transport_mismatches.is_empty()
+        self.cases > 0
+            && self.transports.len() >= 2
+            && self.transports.iter().enumerate().all(|(i, t)| {
+                t.failed == 0
+                    && t.passed > 0
+                    && !self.transports[..i]
+                        .iter()
+                        .any(|p| p.transport == t.transport)
+            })
+            && self.cross_transport_mismatches.is_empty()
     }
 
     pub fn total_assertions(&self) -> usize {
@@ -779,7 +788,17 @@ pub fn run_hostile_equivalence(
                     continue;
                 }
             }
+            let previous = adapter.last_receipt().map(|r| r.id);
             let res = adapter.hostile_call(case);
+            if adapter
+                .last_receipt()
+                .is_none_or(|r| previous.as_deref() == Some(r.id.as_str()))
+            {
+                rep.failed += 1;
+                rep.failures
+                    .push(format!("{}: missing or stale receipt", case.name));
+                continue;
+            }
             match (&case.expect, res) {
                 (
                     HostileExpect::Deny {
@@ -848,11 +867,23 @@ pub fn run_hostile_equivalence(
     // identical receipt shape on each.
     let mut mismatches = Vec::new();
     for case in cases {
+        if let Some(only) = case.only {
+            if only.is_empty()
+                || only
+                    .iter()
+                    .any(|name| !adapters.iter().any(|a| a.name() == *name))
+            {
+                mismatches.push(format!("case '{}': required transport absent", case.name));
+            }
+        }
         let mut seen: Vec<(&str, &ReceiptShape)> = Vec::new();
         for (ai, adapter) in adapters.iter().enumerate() {
             if let Some((_, shape)) = shapes[ai].iter().find(|(n, _)| n == case.name) {
                 seen.push((adapter.name(), shape));
             }
+        }
+        if seen.is_empty() {
+            mismatches.push(format!("case '{}': no passing observation", case.name));
         }
         if seen.len() > 1 {
             let first = seen[0].1;
@@ -871,5 +902,15 @@ pub fn run_hostile_equivalence(
         cases: cases.len(),
         transports: reports,
         cross_transport_mismatches: mismatches,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_hostile_matrix_is_not_green() {
+        assert!(!run_hostile_equivalence(&[], &mut []).all_green());
     }
 }

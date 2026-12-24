@@ -16,6 +16,7 @@
 //! directly.
 
 use organelle_host::Host;
+use organelle_manifest::painprev;
 use organelle_typed::{InvocationEnvelope, TypedDispatcher};
 use serde_json::Value;
 use std::io::{BufRead, Write};
@@ -29,6 +30,27 @@ pub struct McpTool {
     pub input_schema: Value,
     pub codon: String,
     pub op: String,
+    /// C3 annotations projection (requirements + behavior) for this
+    /// tool, surfaced under `_meta` in `tools/list`. `None` unless
+    /// the tool was generated with verified annotations
+    /// ([`generate_tools_annotated`]).
+    pub meta: Option<Value>,
+}
+
+/// The `tools/list` wire shape for one tool: the base definition,
+/// plus `_meta` when C3 annotations are attached.
+fn tool_json(t: &McpTool) -> Value {
+    let mut m = serde_json::Map::new();
+    m.insert("name".to_string(), Value::String(t.name.clone()));
+    m.insert(
+        "description".to_string(),
+        Value::String(t.description.clone()),
+    );
+    m.insert("inputSchema".to_string(), t.input_schema.clone());
+    if let Some(meta) = &t.meta {
+        m.insert("_meta".to_string(), meta.clone());
+    }
+    Value::Object(m)
 }
 
 /// The wire schema gains the envelope fields the server needs.
@@ -66,10 +88,42 @@ pub fn generate_tools(host: &Host) -> Vec<McpTool> {
                 input_schema: with_envelope_fields(&c.input_schema),
                 codon: m.codon.clone(),
                 op: c.op.clone(),
+                meta: None,
             });
         }
     }
     tools.sort_by(|a, b| a.name.cmp(&b.name));
+    tools
+}
+
+/// Generate the tool list with C3 annotations surfaced (Sun Eater
+/// Arcade C3): like [`generate_tools`], then each annotation set
+/// whose identity binding verifies against a registered manifest
+/// (C6) *and* which validates against it
+/// (`organelle_manifest::validate_annotations`) contributes its
+/// per-op requirements/behavior projection as the tool's `_meta`.
+/// An annotation set that fails either check is not surfaced at
+/// all — unverified annotations are never advertised.
+pub fn generate_tools_annotated(
+    host: &Host,
+    annotations: &[organelle_manifest::ManifestAnnotations],
+) -> Vec<McpTool> {
+    let mut tools = generate_tools(host);
+    for m in host.list_manifests() {
+        for ann in annotations {
+            if m.verify_identity_pin(&ann.identity).is_err() {
+                continue;
+            }
+            if !organelle_manifest::validate_annotations(&m, ann).is_empty() {
+                continue;
+            }
+            for t in tools.iter_mut().filter(|t| t.codon == m.codon) {
+                if let Some(meta) = ann.tool_meta(&t.op) {
+                    t.meta = Some(meta);
+                }
+            }
+        }
+    }
     tools
 }
 
@@ -113,6 +167,7 @@ pub fn generate_tools_typed(dispatcher: &TypedDispatcher) -> Vec<McpTool> {
                 input_schema: schema,
                 codon: m.base.codon.clone(),
                 op: c.op.clone(),
+                meta: None,
             });
         }
     }
@@ -126,6 +181,73 @@ fn rpc_result(id: &Value, result: Value) -> Value {
 
 fn rpc_error(id: &Value, code: i64, message: String) -> Value {
     serde_json::json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+}
+
+/// §7 AM-12 — this surface's declared forwarding contract. An MCP
+/// `tools/call` argument object carries two kinds of keys: the
+/// envelope keys this surface itself consumes (`grant` — the only
+/// source of authority; `caller` — an identity claim bound to the
+/// grant; `capabilities` — caller-supplied claims, never honoured)
+/// and the tool's actual arguments. Forwarding strips exactly the
+/// envelope keys. Until now nothing verified that the strip stayed
+/// within that contract: a supplied argument whose name collides
+/// with an envelope key — a tool whose contract genuinely declares
+/// a `caller` data field, say — was silently dropped by this layer
+/// and the call executed without it (the taxonomy's
+/// argument-present-at-the-top, absent-at-the-invocation failure).
+const ENVELOPE_KEYS: [&str; 3] = ["grant", "caller", "capabilities"];
+
+/// Forward a `tools/call` argument object toward the host: strip
+/// the envelope keys, then verify argument preservation with the
+/// canonical AM-12 guard (`painprev::check_arg_preservation`) —
+/// the declared argument set diffed against the set that will
+/// actually reach the invocation. A drop is legitimate only when
+/// it is one of the declared envelope keys AND that key is not a
+/// genuine property of the target contract's own input schema
+/// (checked against the raw contract schema, before
+/// `with_envelope_fields` augmentation). Any other drop — an
+/// envelope-named tool argument, or a future forwarding change
+/// that removes more than the contract — is refused here, naming
+/// the field, and the call never reaches the host. The host's own
+/// forwarding from this point is the identity (`input.clone()` at
+/// `invoke_resolved`), so this diff is the end-to-end diff for the
+/// MCP chain.
+fn forward_arguments(
+    raw_schema: Option<&Value>,
+    args: &Value,
+) -> Result<Value, Vec<painprev::GuardViolation>> {
+    let mut forwarded = args.clone();
+    if let Some(obj) = forwarded.as_object_mut() {
+        for k in ENVELOPE_KEYS {
+            obj.remove(k);
+        }
+    }
+    let genuine: Vec<&str> = ENVELOPE_KEYS
+        .iter()
+        .copied()
+        .filter(|k| {
+            raw_schema
+                .and_then(|s| s.get("properties"))
+                .and_then(|p| p.get(*k))
+                .is_some()
+        })
+        .collect();
+    let violations: Vec<painprev::GuardViolation> =
+        match painprev::check_arg_preservation(args, &forwarded) {
+            Ok(()) => Vec::new(),
+            Err(vs) => vs
+                .into_iter()
+                .filter(|v| {
+                    let name = v.field.strip_prefix("$.").unwrap_or(&v.field);
+                    !ENVELOPE_KEYS.contains(&name) || genuine.contains(&name)
+                })
+                .collect(),
+        };
+    if violations.is_empty() {
+        Ok(forwarded)
+    } else {
+        Err(violations)
+    }
 }
 
 /// Dispatch one JSON-RPC message against the host. Returns `None` for
@@ -148,11 +270,7 @@ pub fn dispatch(host: &Host, tools: &[McpTool], msg: &Value) -> Option<Value> {
         "tools/list" => rpc_result(
             &id,
             serde_json::json!({
-                "tools": tools.iter().map(|t| serde_json::json!({
-                    "name": t.name,
-                    "description": t.description,
-                    "inputSchema": t.input_schema,
-                })).collect::<Vec<_>>(),
+                "tools": tools.iter().map(tool_json).collect::<Vec<_>>(),
             }),
         ),
         "tools/call" => {
@@ -177,12 +295,32 @@ pub fn dispatch(host: &Host, tools: &[McpTool], msg: &Value) -> Option<Value> {
                         .get("caller")
                         .and_then(|c| c.as_str())
                         .map(|s| s.to_string());
-                    let mut input = args;
-                    if let Some(obj) = input.as_object_mut() {
-                        obj.remove("grant");
-                        obj.remove("caller");
-                        obj.remove("capabilities");
-                    }
+                    // §7 AM-12: forward through the instrumented
+                    // forwarding path — the envelope strip is checked
+                    // against the declared forwarding contract before
+                    // the call reaches the host.
+                    let raw_schema = host
+                        .list_manifests()
+                        .iter()
+                        .find(|m| m.codon == tool.codon)
+                        .and_then(|m| m.contract(&tool.op))
+                        .map(|c| c.input_schema.clone());
+                    let input = match forward_arguments(raw_schema.as_ref(), &args) {
+                        Ok(v) => v,
+                        Err(vs) => {
+                            return Some(rpc_error(
+                                &id,
+                                -32602,
+                                format!(
+                                    "arguments refused at forwarding: {}",
+                                    vs.iter()
+                                        .map(|v| v.describe())
+                                        .collect::<Vec<_>>()
+                                        .join("; ")
+                                ),
+                            ));
+                        }
+                    };
                     match host.call_with_grant(
                         &grant,
                         caller_claim.as_deref(),
@@ -254,11 +392,7 @@ pub fn dispatch_typed(
         "tools/list" => rpc_result(
             &id,
             serde_json::json!({
-                "tools": tools.iter().map(|t| serde_json::json!({
-                    "name": t.name,
-                    "description": t.description,
-                    "inputSchema": t.input_schema,
-                })).collect::<Vec<_>>(),
+                "tools": tools.iter().map(tool_json).collect::<Vec<_>>(),
             }),
         ),
         "tools/call" => {
@@ -280,12 +414,31 @@ pub fn dispatch_typed(
                         .and_then(|c| c.as_str())
                         .unwrap_or("")
                         .to_string();
-                    let mut input = args;
-                    if let Some(obj) = input.as_object_mut() {
-                        obj.remove("grant");
-                        obj.remove("caller");
-                        obj.remove("capabilities");
-                    }
+                    // §7 AM-12: same instrumented forwarding as the
+                    // untyped path — the typed pipeline receives only
+                    // arguments whose preservation is verified.
+                    let raw_schema = dispatcher
+                        .typed_manifests()
+                        .iter()
+                        .find(|m| m.base.codon == tool.codon)
+                        .and_then(|m| m.base.contract(&tool.op))
+                        .map(|c| c.input_schema.clone());
+                    let input = match forward_arguments(raw_schema.as_ref(), &args) {
+                        Ok(v) => v,
+                        Err(vs) => {
+                            return Some(rpc_error(
+                                &id,
+                                -32602,
+                                format!(
+                                    "arguments refused at forwarding: {}",
+                                    vs.iter()
+                                        .map(|v| v.describe())
+                                        .collect::<Vec<_>>()
+                                        .join("; ")
+                                ),
+                            ));
+                        }
+                    };
                     let envelope = InvocationEnvelope {
                         caller,
                         codon: tool.codon.clone(),
@@ -400,6 +553,75 @@ mod tests {
         h.register(ref_text_transform::organelle()).unwrap();
         h.register(ref_hash_seal::organelle()).unwrap();
         h
+    }
+
+    #[test]
+    fn annotated_tools_surface_verified_meta_only() {
+        use organelle_manifest::{
+            Behavior, ContractAnnotations, ManifestAnnotations, ToolIdentityPin, ToolRequirements,
+        };
+        let h = host();
+        let kv = h
+            .list_manifests()
+            .into_iter()
+            .find(|m| m.codon == "kv")
+            .unwrap();
+        let id = kv.tool_identity();
+        let mut contracts = std::collections::BTreeMap::new();
+        contracts.insert(
+            "put".to_string(),
+            ContractAnnotations {
+                requirements: Some(ToolRequirements {
+                    authorization: None,
+                    secrets: vec!["api_key".to_string()],
+                    metadata: vec![],
+                }),
+                behavior: Some(Behavior {
+                    operations: vec!["create".to_string()],
+                    read_only: false,
+                    destructive: false,
+                    idempotent: false,
+                    open_world: false,
+                }),
+                ..Default::default()
+            },
+        );
+        let contracts_for_bad = contracts.clone();
+        let ann = ManifestAnnotations {
+            identity: ToolIdentityPin {
+                fqn: id.fqn.clone(),
+                digest: id.digest.clone(),
+            },
+            contracts,
+        };
+        // Verified annotations surface as _meta on the annotated tool only.
+        let tools = generate_tools_annotated(&h, &[ann]);
+        let put = tools.iter().find(|t| t.name == "kv-store.put").unwrap();
+        let meta = put.meta.as_ref().expect("put carries annotation meta");
+        assert_eq!(meta["requirements"]["secrets"][0], "api_key");
+        assert_eq!(meta["behavior"]["read_only"], false);
+        let get = tools.iter().find(|t| t.name == "kv-store.get").unwrap();
+        assert!(get.meta.is_none(), "unannotated op carries no meta");
+        // The tools/list wire shape carries _meta for the annotated tool.
+        let resp = dispatch(
+            &h,
+            &tools,
+            &serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
+        )
+        .unwrap();
+        let listed = resp["result"]["tools"].as_array().unwrap();
+        let put_json = listed.iter().find(|t| t["name"] == "kv-store.put").unwrap();
+        assert_eq!(put_json["_meta"]["requirements"]["secrets"][0], "api_key");
+        // An annotation set bound to a different digest is never surfaced.
+        let bad = ManifestAnnotations {
+            identity: ToolIdentityPin {
+                fqn: id.fqn.clone(),
+                digest: "0".repeat(64),
+            },
+            contracts: contracts_for_bad,
+        };
+        let tools = generate_tools_annotated(&h, &[bad]);
+        assert!(tools.iter().all(|t| t.meta.is_none()));
     }
 
     #[test]

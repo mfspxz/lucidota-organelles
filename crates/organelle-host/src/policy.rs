@@ -213,6 +213,38 @@ pub fn resolve_write_path(roots: &[PathBuf], raw: &str) -> Result<PathBuf, Strin
     }
 }
 
+/// Caller-scoped write-path resolution (Sun Eater P9 / DR-3 Option A:
+/// per-operator write roots).
+///
+/// - When the caller has its OWN roots configured (`own` is `Some`), the
+///   path must resolve under one of them — the shared roots do NOT widen
+///   a caller's isolation, and no other root set applies.
+/// - When the caller has no roots of its own, the shared `global` roots
+///   apply, EXCEPT that a path resolving under any OTHER caller's root
+///   (`foreign`) is denied: one operator's root is never shared by
+///   fallback. Another operator's root being configured must narrow,
+///   never widen, what an unconfigured caller can reach.
+pub fn resolve_write_path_scoped(
+    global: &[PathBuf],
+    own: Option<&[PathBuf]>,
+    foreign: &[PathBuf],
+    raw: &str,
+) -> Result<PathBuf, String> {
+    if let Some(own) = own {
+        return resolve_write_path(own, raw).map_err(|e| {
+            e.replace(
+                "outside all approved write roots",
+                "outside the caller's own approved write roots",
+            )
+        });
+    }
+    let resolved = resolve_write_path(global, raw)?;
+    if foreign.iter().any(|r| resolved.starts_with(r)) {
+        return Err("write denied: path is inside another operator's write root".to_string());
+    }
+    Ok(resolved)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -354,6 +386,93 @@ mod tests {
         assert!(e.contains("outside all approved write roots"), "{e}");
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn scoped_own_roots_are_exact() {
+        // P9 / DR-3 Option A: a caller with its own roots is confined to
+        // them exactly — the shared roots do not widen the isolation.
+        let base = tmp_root("wscoped-own");
+        let shared = base.join("shared");
+        let mine = base.join("mine");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::create_dir_all(&mine).unwrap();
+        let shared = shared.canonicalize().unwrap();
+        let mine = mine.canonicalize().unwrap();
+        let in_mine = mine.join("book.jsonl");
+        assert_eq!(
+            resolve_write_path_scoped(
+                std::slice::from_ref(&shared),
+                Some(std::slice::from_ref(&mine)),
+                &[],
+                in_mine.to_str().unwrap(),
+            )
+            .unwrap(),
+            in_mine
+        );
+        let in_shared = shared.join("book.jsonl");
+        let e = resolve_write_path_scoped(
+            std::slice::from_ref(&shared),
+            Some(std::slice::from_ref(&mine)),
+            &[],
+            in_shared.to_str().unwrap(),
+        )
+        .unwrap_err();
+        assert!(e.contains("caller's own approved write roots"), "{e}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scoped_foreign_root_denied_by_fallback() {
+        // P9 / DR-3 Option A: a caller with NO roots of its own falls back
+        // to the shared roots, but never into another operator's root.
+        let base = tmp_root("wscoped-foreign");
+        let shared = base.join("shared");
+        let theirs = base.join("theirs");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::create_dir_all(&theirs).unwrap();
+        let shared = shared.canonicalize().unwrap();
+        let theirs = theirs.canonicalize().unwrap();
+        // Global roots cover the whole base (both subdirs); the foreign
+        // root must still carve out `theirs`.
+        let in_theirs = theirs.join("book.jsonl");
+        let e = resolve_write_path_scoped(
+            std::slice::from_ref(&base),
+            None,
+            std::slice::from_ref(&theirs),
+            in_theirs.to_str().unwrap(),
+        )
+        .unwrap_err();
+        assert!(e.contains("another operator's write root"), "{e}");
+        // The shared area itself stays reachable by fallback.
+        let in_shared = shared.join("book.jsonl");
+        assert!(resolve_write_path_scoped(
+            std::slice::from_ref(&base),
+            None,
+            std::slice::from_ref(&theirs),
+            in_shared.to_str().unwrap(),
+        )
+        .is_ok());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scoped_no_own_roots_configured_anywhere_matches_legacy() {
+        // With no per-caller roots at all, scoped resolution is exactly
+        // the legacy shared-root behaviour (no functionality removed).
+        let root = tmp_root("wscoped-legacy");
+        let target = root.join("f.jsonl");
+        assert_eq!(
+            resolve_write_path_scoped(
+                std::slice::from_ref(&root),
+                None,
+                &[],
+                target.to_str().unwrap(),
+            )
+            .unwrap(),
+            target
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     // -- WIRE-1 (LUCIDOTA P0, Letta Code v0.34.24 sibling-prefix fix) -----

@@ -402,10 +402,9 @@ impl<S: Store> Registry<S> {
         let mut all = self.store.all()?;
         let mut evicted: Vec<Registration> = Vec::new();
         if let Some(ttl) = self.retention.ttl_ms {
-            let (expired, live): (Vec<Registration>, Vec<Registration>) =
-                all.into_iter().partition(|r| {
-                    now_ms.saturating_sub(r.first_seen_ms) >= ttl
-                });
+            let (expired, live): (Vec<Registration>, Vec<Registration>) = all
+                .into_iter()
+                .partition(|r| now_ms.saturating_sub(r.first_seen_ms) >= ttl);
             evicted.extend(expired);
             all = live;
         }
@@ -506,12 +505,7 @@ fn manifest() -> OrganelleManifest {
             "properties": serde_json::Value::Object(props.into_iter().collect()),
         })
     };
-    let prop = |name: &str, ty: &str| {
-        (
-            name.to_string(),
-            serde_json::json!({"type": ty}),
-        )
-    };
+    let prop = |name: &str, ty: &str| (name.to_string(), serde_json::json!({"type": ty}));
     let write = Some(MutationClass::Write);
     let read = Some(MutationClass::ReadOnly);
     OrganelleManifest {
@@ -532,21 +526,21 @@ fn manifest() -> OrganelleManifest {
                 op: "present".to_string(),
                 description: "present {seal, now_ms} -> {verdict: first|replay, record}: registers a new seal or detects a replay; the record carries first_seen_ms and the presentation count; now_ms is a required caller input (the registry reads no clock); a new seal at capacity errors as saturated".to_string(),
                 input_schema: obj(&["seal", "now_ms"], vec![prop("seal", "string"), prop("now_ms", "integer")]),
-                mutation_class: write.clone(),
+                mutation_class: write,
                 required_capability: Some("replay.registry".to_string()),
             },
             Contract {
                 op: "check".to_string(),
                 description: "check {seal} -> the registration or null; registers nothing, counts nothing".to_string(),
                 input_schema: obj(&["seal"], vec![prop("seal", "string")]),
-                mutation_class: read.clone(),
+                mutation_class: read,
                 required_capability: None,
             },
             Contract {
                 op: "sweep".to_string(),
                 description: "sweep {now_ms} -> {evicted: [registration]}: the only eviction path; evicts TTL-expired registrations and, over capacity, the oldest; returns exactly what it evicted, sorted by (first_seen_ms, seal)".to_string(),
                 input_schema: obj(&["now_ms"], vec![prop("now_ms", "integer")]),
-                mutation_class: write.clone(),
+                mutation_class: write,
                 required_capability: Some("replay.registry".to_string()),
             },
             Contract {
@@ -647,8 +641,7 @@ impl Organelle for ReplayRegistryOrganelle {
         input: serde_json::Value,
     ) -> Result<serde_json::Value, OrganelleError> {
         fn to_json<T: Serialize>(v: &T) -> Result<serde_json::Value, OrganelleError> {
-            serde_json::to_value(v)
-                .map_err(|e| OrganelleError::failed(format!("serialize: {e}")))
+            serde_json::to_value(v).map_err(|e| OrganelleError::failed(format!("serialize: {e}")))
         }
         match op {
             "present" => {
@@ -716,7 +709,11 @@ mod tests {
 
         let v2 = r.present(&s, 2_000).unwrap();
         assert!(v2.is_replay());
-        assert_eq!(v2.record().first_seen_ms, 1_000, "original first-seen, not the replay's");
+        assert_eq!(
+            v2.record().first_seen_ms,
+            1_000,
+            "original first-seen, not the replay's"
+        );
         assert_eq!(v2.record().presentations, 2);
 
         let v3 = r.present(&s, 3_500).unwrap();
@@ -747,13 +744,13 @@ mod tests {
         assert!(a.present(&s, 200).unwrap().is_replay());
         assert_eq!(b.check(&s).unwrap().unwrap().presentations, 1);
         // Sweeps are per-instance too.
-        let mut a_ttl = Registry::new(
-            MemoryStore::new(),
-            Retention::new(Some(50), None).unwrap(),
-        );
+        let mut a_ttl = Registry::new(MemoryStore::new(), Retention::new(Some(50), None).unwrap());
         assert!(a_ttl.present(&s, 0).unwrap().is_first());
         assert_eq!(a_ttl.sweep(100).unwrap().len(), 1);
-        assert!(b.check(&s).unwrap().is_some(), "b's registration survives a's sweep");
+        assert!(
+            b.check(&s).unwrap().is_some(),
+            "b's registration survives a's sweep"
+        );
     }
 
     // (c) Sweep evicts exactly the expired entries and reports
@@ -862,9 +859,7 @@ mod tests {
         let replays = verdicts.iter().filter(|v| v.is_replay()).count();
         assert_eq!(firsts, 1, "exactly one winner");
         assert_eq!(replays, 15);
-        assert!(verdicts
-            .iter()
-            .all(|v| v.record().first_seen_ms == 42_000));
+        assert!(verdicts.iter().all(|v| v.record().first_seen_ms == 42_000));
         assert_eq!(shared.check(&s).unwrap().unwrap().presentations, 16);
     }
 
@@ -894,9 +889,7 @@ mod tests {
             script
                 .iter()
                 .map(|op| match op {
-                    Op::Present(s, t) => {
-                        serde_json::to_string(&r.present(s, *t).unwrap()).unwrap()
-                    }
+                    Op::Present(s, t) => serde_json::to_string(&r.present(s, *t).unwrap()).unwrap(),
                     Op::Sweep(t) => serde_json::to_string(&r.sweep(*t).unwrap()).unwrap(),
                 })
                 .collect()
@@ -1003,9 +996,8 @@ mod tests {
         .unwrap();
         let ctx = CallContext::new("test", vec!["replay.registry".to_string()]);
         let s = seal("surface-envelope");
-        let call = |ctx: &CallContext, op: &str, input: serde_json::Value| {
-            h.call(ctx, "rr", op, input)
-        };
+        let call =
+            |ctx: &CallContext, op: &str, input: serde_json::Value| h.call(ctx, "rr", op, input);
         let out = call(
             &ctx,
             "present",

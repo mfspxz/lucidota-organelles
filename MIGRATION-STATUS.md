@@ -43,6 +43,22 @@ verification authority.** CR-1's fix (per-operator write roots vs book-ownership
 product decision queued for Zack (DECISION-REQUESTS.md DR-3). Workers: treat reconciler verdicts
 as untrusted input, not proof.
 
+**P9 UPDATE (2026-12-01, Sun Eater priority 9 — DR-3 decided for Option A under the
+operator's blanket go-ahead):** CR-1 CLOSED (per-caller membrane write roots +
+in-book ownership binding: foreign write-mode `open-store` is denied; the first
+opener owns the book durably, across suspend/restart). CR-3 CLOSED (self-attestation
+refusal is per-CALLER; a fresh grant from the recording caller no longer cures it;
+attestation is by a different caller via an attest-mode grant — the minimal
+delegation Option A deferred). CR-4 CLOSED for the poisoning class (`verify` now
+fails any owned book whose claim/defect/supersede entries were recorded by a
+non-owner, hand-sealed or not). CR-2 stands as a NAMED RESIDUAL: probe *content*
+authenticity (a well-formed lying artifact in the owner's own book) — hash
+integrity cannot judge content; its cross-operator instance is closed by CR-1's
+fix. The RULE above is LIFTED for books under the P9 build (claim-reconciler
+v1.2.0) within the P9 receipt's threat model. Write discipline also repaired:
+appends hold an inter-process store lock across read-check-append and `sync_all`
+before returning. Receipt: `~/workspace/sun-eater/integration/P9-WRITE-ISOLATION-RECEIPT.md`.
+
 ## Pilot
 - ✅ ledger-graph — tier-A — commit 1e3c412 (+ e9d1324 mapping justification) — 5/5 tests green. Refined under corrected doctrine: organelles/MAPPING.md records per-unit map-or-design (parse/view bespoke — ledger-specific indexing/graph views, no ref organelle fits; bench deliberately excluded as dev harness).
 

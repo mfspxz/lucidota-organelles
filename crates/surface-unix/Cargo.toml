@@ -2,8 +2,13 @@
 name = "surface-unix"
 version = "1.0.0"
 edition = "2021"
+description = "Unix socket IPC surface."
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
+organelle-composition = { path = "../organelle-composition" }
+libc = "0.2"
 organelle-manifest = { workspace = true }
 organelle-host = { workspace = true }
 organelle-typed = { workspace = true }

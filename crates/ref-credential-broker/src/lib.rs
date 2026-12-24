@@ -57,14 +57,16 @@
 #[cfg(feature = "organelle")]
 use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
 #[cfg(feature = "organelle")]
-use serde_json::Value;
-#[cfg(feature = "organelle")]
 use organelle_manifest::{
     Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence,
     MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
 };
-use ref_https_transport::{HostTransport, HttpsRequest, HttpsResponse, HttpsTransport, TransportError};
+use ref_https_transport::{
+    HostTransport, HttpsRequest, HttpsResponse, HttpsTransport, TransportError,
+};
 use serde::Serialize;
+#[cfg(feature = "organelle")]
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fmt;
@@ -246,7 +248,10 @@ impl fmt::Display for BrokerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             BrokerError::UnknownRef(r) => {
-                write!(f, "credential-broker: unknown credential ref {r} (fail-closed)")
+                write!(
+                    f,
+                    "credential-broker: unknown credential ref {r} (fail-closed)"
+                )
             }
             BrokerError::Backend(m) => write!(f, "credential-broker: backend failure: {m}"),
             BrokerError::Transport(e) => write!(f, "credential-broker: transport: {e}"),
@@ -301,6 +306,7 @@ pub struct BrokerReceipt {
     pub at_unix_ms: u64,
 }
 
+#[allow(clippy::too_many_arguments)] // internal API; parameter struct would churn every caller for no safety gain
 fn receipt_id(
     seq: u64,
     caller: &str,
@@ -380,12 +386,7 @@ impl MemoryBackend {
         }
     }
 
-    pub fn insert(
-        &self,
-        reference: CredentialRef,
-        value: impl Into<String>,
-        placement: Placement,
-    ) {
+    pub fn insert(&self, reference: CredentialRef, value: impl Into<String>, placement: Placement) {
         self.entries
             .lock()
             .expect("memory backend lock")
@@ -429,7 +430,7 @@ impl CredentialBackend for MemoryBackend {
     fn known_refs(&self) -> Vec<CredentialRef> {
         let entries = self.entries.lock().expect("memory backend lock");
         let mut refs: Vec<CredentialRef> = entries.keys().cloned().collect();
-        refs.sort_by(|a, b| a.to_string().cmp(&b.to_string()));
+        refs.sort_by_key(|a| a.to_string());
         refs
     }
 }
@@ -559,6 +560,7 @@ impl<B: CredentialBackend, T: HttpsTransport> Broker<B, T> {
         self.receipts.lock().expect("receipt lock").clone()
     }
 
+    #[allow(clippy::too_many_arguments)] // internal API; parameter struct would churn every caller for no safety gain
     fn record(
         &self,
         caller: &str,
@@ -572,7 +574,9 @@ impl<B: CredentialBackend, T: HttpsTransport> Broker<B, T> {
         let seq = self.seq.fetch_add(1, Ordering::SeqCst);
         let at = now_unix_ms();
         let receipt = BrokerReceipt {
-            receipt_id: receipt_id(seq, caller, name, scope, operation, method, host, outcome, at),
+            receipt_id: receipt_id(
+                seq, caller, name, scope, operation, method, host, outcome, at,
+            ),
             caller: caller.to_string(),
             credential_name: name.to_string(),
             credential_scope: scope.to_string(),
@@ -708,10 +712,7 @@ impl<B: CredentialBackend, T: HttpsTransport> Broker<B, T> {
             );
             format!("grant_{}", hex::encode(Sha256::digest(preimage.as_bytes())))
         };
-        let scope_hosts: Vec<String> = scope_hosts
-            .iter()
-            .map(|h| h.to_ascii_lowercase())
-            .collect();
+        let scope_hosts: Vec<String> = scope_hosts.iter().map(|h| h.to_ascii_lowercase()).collect();
         self.grants.lock().expect("grant lock").insert(
             id.clone(),
             GrantState {
@@ -794,11 +795,7 @@ impl<B: CredentialBackend, T: HttpsTransport> Broker<B, T> {
                 return Err(e);
             }
             if !state.scope_hosts.iter().any(|h| h == "*" || h == &host) {
-                let e = deny(
-                    "scope",
-                    BrokerError::ScopeDenied(host.clone()),
-                    state,
-                );
+                let e = deny("scope", BrokerError::ScopeDenied(host.clone()), state);
                 return Err(e);
             }
             if let Some(left) = state.uses_left {
@@ -853,7 +850,7 @@ impl<B: CredentialBackend, T: HttpsTransport> Broker<B, T> {
         reference: &CredentialRef,
         presented: &[u8],
     ) -> Result<(bool, BrokerReceipt), BrokerError> {
-        let resolved = self.backend.resolve(reference).map_err(|e| {
+        let resolved = self.backend.resolve(reference).inspect_err(|_e| {
             self.record(
                 caller,
                 &reference.name,
@@ -863,7 +860,6 @@ impl<B: CredentialBackend, T: HttpsTransport> Broker<B, T> {
                 "",
                 "error:resolve",
             );
-            e
         })?;
         let stored = resolved.value.expose().as_bytes();
         let mut diff: usize = stored.len() ^ presented.len();
@@ -893,7 +889,10 @@ impl<B: CredentialBackend, T: HttpsTransport> fmt::Debug for Broker<B, T> {
         // safe to log as its receipts are.
         f.debug_struct("Broker")
             .field("known_refs", &self.backend.known_refs())
-            .field("receipts", &self.receipts.lock().expect("receipt lock").len())
+            .field(
+                "receipts",
+                &self.receipts.lock().expect("receipt lock").len(),
+            )
             .field("grants", &self.grants.lock().expect("grant lock").len())
             .field("values", &"<redacted>")
             .finish()
@@ -927,11 +926,7 @@ fn instance_nonce() -> [u8; 16] {
         }
     }
     let mut buf = [0u8; 16];
-    let seed = format!(
-        "cb-nonce|{}|{}",
-        now_unix_ms(),
-        std::process::id()
-    );
+    let seed = format!("cb-nonce|{}|{}", now_unix_ms(), std::process::id());
     let digest = Sha256::digest(seed.as_bytes());
     buf.copy_from_slice(&digest[..16]);
     buf
@@ -955,11 +950,20 @@ fn manifest() -> OrganelleManifest {
     });
     let request_props = |mut base: serde_json::Map<String, Value>| {
         base.insert("method".into(), serde_json::json!({"type": "string", "enum": ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]}));
-        base.insert("url".into(), serde_json::json!({"type": "string", "minLength": 8}));
+        base.insert(
+            "url".into(),
+            serde_json::json!({"type": "string", "minLength": 8}),
+        );
         base.insert("headers".into(), serde_json::json!({"type": "object"}));
         base.insert("body_text".into(), serde_json::json!({"type": "string"}));
-        base.insert("timeout_ms".into(), serde_json::json!({"type": "integer", "minimum": 1, "maximum": 300000}));
-        base.insert("max_bytes".into(), serde_json::json!({"type": "integer", "minimum": 1, "maximum": 67108864}));
+        base.insert(
+            "timeout_ms".into(),
+            serde_json::json!({"type": "integer", "minimum": 1, "maximum": 300000}),
+        );
+        base.insert(
+            "max_bytes".into(),
+            serde_json::json!({"type": "integer", "minimum": 1, "maximum": 67108864}),
+        );
         base.insert("allow_http".into(), serde_json::json!({"type": "boolean"}));
         serde_json::Value::Object(base)
     };
@@ -1104,8 +1108,7 @@ pub fn organelle() -> std::sync::Arc<dyn Organelle> {
 fn parse_ref(input: &Value) -> Result<CredentialRef, OrganelleError> {
     let name = input["ref"]["name"].as_str().unwrap_or("");
     let scope = input["ref"]["scope"].as_str().unwrap_or("default");
-    CredentialRef::new(name, scope)
-        .map_err(|e| OrganelleError::new("rejected", e.to_string()))
+    CredentialRef::new(name, scope).map_err(|e| OrganelleError::new("rejected", e.to_string()))
 }
 
 #[cfg(feature = "organelle")]
@@ -1196,7 +1199,13 @@ impl<B: CredentialBackend, T: HttpsTransport + Send + Sync> Organelle
                 let max_uses = input["max_uses"].as_u64().map(|n| n as u32);
                 let (handle, receipt) = self
                     .broker
-                    .grant(caller, &reference, scope_hosts, ttl_secs.saturating_mul(1000), max_uses)
+                    .grant(
+                        caller,
+                        &reference,
+                        scope_hosts,
+                        ttl_secs.saturating_mul(1000),
+                        max_uses,
+                    )
                     .map_err(fail)?;
                 Ok(serde_json::json!({
                     "handle": serde_json::to_value(&handle).unwrap_or(Value::Null),
@@ -1207,10 +1216,7 @@ impl<B: CredentialBackend, T: HttpsTransport + Send + Sync> Organelle
                 let handle = input["handle"].as_str().unwrap_or("");
                 let req = parse_request(&input)?;
                 host.approve_egress(&req.url)?;
-                let (resp, receipt) = self
-                    .broker
-                    .redeem_http(caller, handle, req)
-                    .map_err(fail)?;
+                let (resp, receipt) = self.broker.redeem_http(caller, handle, req).map_err(fail)?;
                 Ok(response_json(&resp, &receipt))
             }
             "revoke" => {
@@ -1382,7 +1388,8 @@ mod tests {
             Placement::CustomHeader("x-api-key".to_string()),
         );
         let broker = Broker::new(backend, transport);
-        let req = HttpsRequest::get("https://api.example.test/v1").header("x-api-key", "caller-junk");
+        let req =
+            HttpsRequest::get("https://api.example.test/v1").header("x-api-key", "caller-junk");
         broker.execute_http("c", &test_ref(), req).unwrap();
         let sent = broker.transport_last();
         assert_eq!(sent.header_count("x-api-key"), 1);
@@ -1414,7 +1421,11 @@ mod tests {
         // Unknown ref error.
         let unknown = CredentialRef::new("nope", "default").unwrap();
         let err = broker
-            .execute_http("grep-caller", &unknown, HttpsRequest::get("https://api.example.test/"))
+            .execute_http(
+                "grep-caller",
+                &unknown,
+                HttpsRequest::get("https://api.example.test/"),
+            )
             .unwrap_err();
         outputs.push(format!("{err}"));
         outputs.push(format!("{err:?}"));
@@ -1497,7 +1508,11 @@ mod tests {
         let broker = Broker::new(MemoryBackend::new(), transport);
         let unknown = CredentialRef::new("ghost", "default").unwrap();
         let err = broker
-            .execute_http("c", &unknown, HttpsRequest::get("https://api.example.test/"))
+            .execute_http(
+                "c",
+                &unknown,
+                HttpsRequest::get("https://api.example.test/"),
+            )
             .unwrap_err();
         assert_eq!(err, BrokerError::UnknownRef(unknown.clone()));
         // Nothing was sent anywhere.
@@ -1509,7 +1524,13 @@ mod tests {
         assert_eq!(receipts[0].credential_name, "ghost");
         // Grant also fails closed at mint time.
         let err = broker
-            .grant("c", &unknown, vec!["api.example.test".to_string()], 1_000, None)
+            .grant(
+                "c",
+                &unknown,
+                vec!["api.example.test".to_string()],
+                1_000,
+                None,
+            )
             .unwrap_err();
         assert_eq!(err, BrokerError::UnknownRef(unknown));
         // Verify fails closed too.
@@ -1526,29 +1547,57 @@ mod tests {
 
         // Uses: exactly one redemption.
         let (handle, _) = broker
-            .grant("c", &test_ref(), vec!["api.example.test".to_string()], 60_000, Some(1))
+            .grant(
+                "c",
+                &test_ref(),
+                vec!["api.example.test".to_string()],
+                60_000,
+                Some(1),
+            )
             .unwrap();
         broker
-            .redeem_http("c", &handle.id, HttpsRequest::get("https://api.example.test/a"))
+            .redeem_http(
+                "c",
+                &handle.id,
+                HttpsRequest::get("https://api.example.test/a"),
+            )
             .unwrap();
         let err = broker
-            .redeem_http("c", &handle.id, HttpsRequest::get("https://api.example.test/b"))
+            .redeem_http(
+                "c",
+                &handle.id,
+                HttpsRequest::get("https://api.example.test/b"),
+            )
             .unwrap_err();
         assert_eq!(err, BrokerError::GrantExhausted);
 
         // Expiry: a 1 ms TTL is dead on arrival in practice.
         let (short, _) = broker
-            .grant("c", &test_ref(), vec!["api.example.test".to_string()], 1, None)
+            .grant(
+                "c",
+                &test_ref(),
+                vec!["api.example.test".to_string()],
+                1,
+                None,
+            )
             .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(5));
         let err = broker
-            .redeem_http("c", &short.id, HttpsRequest::get("https://api.example.test/"))
+            .redeem_http(
+                "c",
+                &short.id,
+                HttpsRequest::get("https://api.example.test/"),
+            )
             .unwrap_err();
         assert_eq!(err, BrokerError::GrantExpired);
 
         // Unknown handle.
         let err = broker
-            .redeem_http("c", "grant_deadbeef", HttpsRequest::get("https://api.example.test/"))
+            .redeem_http(
+                "c",
+                "grant_deadbeef",
+                HttpsRequest::get("https://api.example.test/"),
+            )
             .unwrap_err();
         assert_eq!(err, BrokerError::UnknownHandle);
 
@@ -1574,7 +1623,11 @@ mod tests {
         let transport = RecordingTransport::new();
         let broker = Broker::new(backend, transport);
         broker
-            .execute_http("c", &test_ref(), HttpsRequest::get("https://api.example.test/"))
+            .execute_http(
+                "c",
+                &test_ref(),
+                HttpsRequest::get("https://api.example.test/"),
+            )
             .unwrap();
         let sent = broker.transport_last();
         // Trailing newline trimmed by the backend.
@@ -1584,7 +1637,11 @@ mod tests {
         // After removal the backend fails closed with a Backend
         // error that names the ref — and still not the value.
         let err = broker
-            .execute_http("c", &test_ref(), HttpsRequest::get("https://api.example.test/"))
+            .execute_http(
+                "c",
+                &test_ref(),
+                HttpsRequest::get("https://api.example.test/"),
+            )
             .unwrap_err();
         assert!(matches!(err, BrokerError::Backend(_)));
         assert!(!format!("{err}").contains(SECRET));
@@ -1632,7 +1689,11 @@ impl HeaderProbe for HttpsRequest {
     }
 }
 
-#[cfg(all(test, feature = "organelle", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(all(
+    test,
+    feature = "organelle",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
 mod organelle_tests {
     use super::tests::RecordingTransport;
     use super::*;
@@ -1667,7 +1728,7 @@ mod organelle_tests {
 
     #[test]
     fn manifest_validates() {
-        let m = serde_json::to_value(&manifest()).unwrap();
+        let m = serde_json::to_value(manifest()).unwrap();
         assert!(organelle_manifest::validate_manifest_json(&m).is_ok());
     }
 
@@ -1687,7 +1748,10 @@ mod organelle_tests {
             .unwrap()
             .output;
         assert_eq!(out["status"], serde_json::json!(200));
-        assert_eq!(out["receipt"]["caller"], serde_json::json!("organelle-test"));
+        assert_eq!(
+            out["receipt"]["caller"],
+            serde_json::json!("organelle-test")
+        );
         assert_eq!(out["receipt"]["outcome"], serde_json::json!("ok:200"));
         // The transport really received the credential.
         assert_eq!(broker.receipts().len(), 1);

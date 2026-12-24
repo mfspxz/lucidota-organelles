@@ -97,8 +97,7 @@ impl WillowProvenance {
             .try_into()
             .map_err(|_| WillowError::BadSignature)?;
 
-        let vk = VerifyingKey::from_bytes(&pubkey_bytes)
-            .map_err(|_| WillowError::BadKey)?;
+        let vk = VerifyingKey::from_bytes(&pubkey_bytes).map_err(|_| WillowError::BadKey)?;
         let sig = Signature::from_bytes(&sig_bytes);
 
         vk.verify(&token.message, &sig)
