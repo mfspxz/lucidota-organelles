@@ -55,3 +55,9 @@ ref-ontology-judge = { path = "../ref-ontology-judge" }
 claim-reconciler = { path = "../claim-reconciler" }
 pl = { path = "../pl" }
 guardwire-graph = { path = "../guardwire-graph" }
+# WRECK native organelles wg/wp vendored into crates/ (sovereignty
+# build1b): cross-repo path dep collided on package pl (organelles
+# vs proof-ledger/rs via wreck-protocol). Vendored closure resolves
+# pl to crates/pl — single instance, self-contained clone.
+wreck-govern = { path = "../wreck-govern" }
+wreck-ports = { path = "../wreck-ports" }

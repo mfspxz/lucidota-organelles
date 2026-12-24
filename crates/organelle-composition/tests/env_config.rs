@@ -21,6 +21,7 @@ fn base() -> HashMap<String, String> {
             "ORGANELLE_PL_LEDGER".into(),
             "/tmp/root/pl-ledger.jsonl".into(),
         ),
+        ("WRECK_SEAL_KEY".into(), "ab".repeat(32)),
     ])
 }
 
@@ -132,4 +133,17 @@ fn pl_ledger_required_for_full36_including_defaulted() {
         env.config.pl_ledger_path,
         Some(std::path::PathBuf::from("/tmp/root/pl-ledger.jsonl"))
     );
+}
+
+#[test]
+fn wreck_seal_key_required_for_full36_and_malformed_refused() {
+    let mut m = base();
+    m.remove("WRECK_SEAL_KEY");
+    assert!(parse(&m, Some(Profile::Full36)).is_err());
+    m.insert("ORGANELLE_PROFILE".into(), "mcp13".into());
+    assert!(parse(&m, None).is_ok());
+    m.insert("WRECK_SEAL_KEY".into(), "not-hex".into());
+    assert!(parse(&m, None).is_err());
+    let env = parse(&base(), Some(Profile::Full36)).unwrap();
+    assert_eq!(env.config.wreck_seal_key, Some([0xab; 32]));
 }

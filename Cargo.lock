@@ -1704,6 +1704,8 @@ dependencies = [
  "ref-text-transform",
  "ref-time-oracle",
  "ref-verified-context",
+ "wreck-govern",
+ "wreck-ports",
 ]
 
 [[package]]
@@ -3524,6 +3526,8 @@ dependencies = [
  "once_cell",
  "rustls",
  "rustls-pki-types",
+ "serde",
+ "serde_json",
  "url",
  "webpki-roots 0.26.11",
 ]
@@ -3963,6 +3967,86 @@ version = "0.1.0"
 dependencies = [
  "ontology-core",
  "receipt-choke",
+]
+
+[[package]]
+name = "wreck-adapters"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "ureq 2.12.1",
+ "wreck-governor",
+ "wreck-graph",
+ "wreck-protocol",
+]
+
+[[package]]
+name = "wreck-canon"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "wreck-graph",
+]
+
+[[package]]
+name = "wreck-govern"
+version = "0.1.0"
+dependencies = [
+ "organelle-host",
+ "organelle-manifest",
+ "serde",
+ "serde_json",
+ "wreck-canon",
+ "wreck-governor",
+ "wreck-graph",
+ "wreck-protocol",
+]
+
+[[package]]
+name = "wreck-governor"
+version = "0.1.0"
+dependencies = [
+ "pl",
+ "serde_json",
+ "wreck-graph",
+ "wreck-protocol",
+]
+
+[[package]]
+name = "wreck-graph"
+version = "0.1.0"
+dependencies = [
+ "ref-code-graph-parse",
+ "serde",
+ "serde_json",
+ "wreck-protocol",
+]
+
+[[package]]
+name = "wreck-ports"
+version = "0.1.0"
+dependencies = [
+ "organelle-host",
+ "organelle-manifest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "wreck-adapters",
+ "wreck-governor",
+ "wreck-protocol",
+]
+
+[[package]]
+name = "wreck-protocol"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "pl",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]

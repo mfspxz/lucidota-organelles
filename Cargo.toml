@@ -63,6 +63,13 @@ members = [
     "crates/fabric-quota",
     "crates/fabric-registry",
     "crates/fabric-dispatch",
+    "crates/wreck-protocol",
+    "crates/wreck-graph",
+    "crates/wreck-governor",
+    "crates/wreck-canon",
+    "crates/wreck-adapters",
+    "crates/wreck-govern",
+    "crates/wreck-ports",
 ]
 resolver = "2"
 

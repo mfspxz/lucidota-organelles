@@ -1,0 +1,16 @@
+# Vendored/split from wreck 821438d wreck-organelles (sovereignty build1b).
+[package]
+name = "wreck-ports"
+version = "0.1.0"
+edition = "2021"
+description = "wreck-ports organelle (codon wp): substrate execution ports."
+
+[dependencies]
+wreck-protocol = { path = "../wreck-protocol" }
+wreck-governor = { path = "../wreck-governor" }
+wreck-adapters = { path = "../wreck-adapters" }
+organelle-host = { path = "../organelle-host" }
+organelle-manifest = { path = "../organelle-manifest" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"

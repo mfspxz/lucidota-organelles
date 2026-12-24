@@ -30,12 +30,15 @@ use std::sync::Arc;
 /// only through the equivalence harness (lane-6/lane-9 + cr + pl).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Profile {
-    /// All 38 organelles (12 original + lane-9 6 + lane-6 17
-    /// + claim-reconciler + pl + ontology judge). Profile name/env
-    /// `full36` retained for compatibility; the declared codon set is
-    /// authority. `pl` registers only in its gated form
-    /// (`organelle_with_ledger`, lane3e) with an explicit ledger path
-    /// under an approved write root (patch 0011).
+    /// All 41 organelles (12 original + lane-9 6 + lane-6 17
+    /// + claim-reconciler + pl + pf + WRECK wg/wp + ontology judge).
+    /// Profile name/env `full36` retained for compatibility; the
+    /// declared codon set is authority. `pl` registers only in its
+    /// gated form (`organelle_with_ledger`, lane3e) with an explicit
+    /// ledger path under an approved write root (patch 0011).
+    /// `wg` registers only via `govern_organelle_with_key` with an
+    /// explicit seal key from controlled custody (sovereignty
+    /// build 1); no env/default key fallback in composition.
     Full36,
     /// The 13 organelles the MCP stdio bin shipped with (12 original +
     /// ontology judge).
@@ -48,7 +51,7 @@ pub const MCP13_CODONS: [&str; 13] = [
 ];
 
 /// Codons registered by [`Profile::Full36`], in registration order.
-pub const FULL36_CODONS: [&str; 39] = [
+pub const FULL36_CODONS: [&str; 41] = [
     "kv", "hf", "tt", "jv", "hs", "to", "gp", "la", "nt", "se", "mc", "fc", // original 12
     "ks", "cb", "ml", "ev", "eg", "cv", // lane-9 credential + integrity-gate shells
     "bq", "cs", "cg", "dd", "ew", "es", "gs", "gd", "ht", "lq", "m0", "ot", "ps", "pg", "rr", "tj",
@@ -56,15 +59,17 @@ pub const FULL36_CODONS: [&str; 39] = [
     "cr", // claim-reconciler: membrane-bound (per-operator write roots)
     "pl", // pl: gated organelle_with_ledger only, never legacy env form
     "pf", // publication fence (guardwire-graph), shared ledger path, per-call approval
+    "wg", // WRECK governor: decide()/complete_merge() authority, sealed verdicts
+    "wp", // WRECK ports: git workspaces + token custody, capability-gated ops
     "oj",
 ];
 
 /// The declared profile delta: codons Full36 registers that Mcp13 does
 /// not. The codon-set equality test pins
 /// `registered(Full36) - registered(Mcp13) == FULL_ONLY_CODONS`.
-pub const FULL_ONLY_CODONS: [&str; 26] = [
+pub const FULL_ONLY_CODONS: [&str; 28] = [
     "ks", "cb", "ml", "ev", "eg", "cv", "bq", "cs", "cg", "dd", "ew", "es", "gs", "gd", "ht", "lq",
-    "m0", "ot", "ps", "pg", "rr", "tj", "vc", "cr", "pl", "pf",
+    "m0", "ot", "ps", "pg", "rr", "tj", "vc", "cr", "pl", "pf", "wg", "wp",
 ];
 
 /// The declared codon set for a profile, in registration order.
@@ -128,6 +133,13 @@ pub struct ProductionConfig {
     /// probes) is unrepresentable in production composition.
     /// Mcp13 does not register `pl` and may leave this `None`.
     pub pl_ledger_path: Option<PathBuf>,
+    /// WRECK governor (`wg`) seal key from controlled custody.
+    /// Required iff `profile` is [`Profile::Full36`]: the
+    /// constructor refuses Full36 without it. No env/default
+    /// fallback in composition — the env parser reads
+    /// `WRECK_SEAL_KEY` (64 hex) into this field or refuses.
+    /// Mcp13 does not register `wg`/`wp` and may leave `None`.
+    pub wreck_seal_key: Option<[u8; 32]>,
     pub evidence_store: EvidenceStore,
 }
 
@@ -143,6 +155,8 @@ pub struct FixtureConfig {
     /// registers gated exactly as in production); must resolve
     /// under a write root or composition refuses.
     pub pl_ledger_path: PathBuf,
+    /// Fixture seal key for `wg` (fixture host is Full36).
+    pub wreck_seal_key: [u8; 32],
     pub write_roots: Vec<PathBuf>,
     pub egress_allowlist: Vec<String>,
     pub fixture_store: Arc<dyn ref_ontology_judge::EvidenceResolver>,
@@ -168,6 +182,7 @@ struct BuildParams {
     effect_log_path: Option<PathBuf>,
     allow_unreconciled_effects: bool,
     pl_ledger_path: Option<PathBuf>,
+    wreck_seal_key: Option<[u8; 32]>,
     judge_store: JudgeStore,
 }
 
@@ -181,6 +196,12 @@ pub fn build_production_host(cfg: ProductionConfig) -> Result<Arc<Host>, String>
         return Err(
             "production composition: write_roots must be non-empty (receipt log \
              and organelle writes need an approved root)"
+                .to_string(),
+        );
+    }
+    if cfg.profile == Profile::Full36 && cfg.wreck_seal_key.is_none() {
+        return Err(
+            "production composition: wreck_seal_key is required for profile full36 (wg registers gated on an explicit seal key from controlled custody; WRECK_SEAL_KEY env, no default)"
                 .to_string(),
         );
     }
@@ -205,6 +226,7 @@ pub fn build_production_host(cfg: ProductionConfig) -> Result<Arc<Host>, String>
         effect_log_path: Some(cfg.effect_log_path),
         allow_unreconciled_effects: cfg.allow_unreconciled_effects,
         pl_ledger_path: cfg.pl_ledger_path,
+        wreck_seal_key: cfg.wreck_seal_key,
         judge_store,
     })
 }
@@ -224,6 +246,7 @@ pub fn build_fixture_host(cfg: FixtureConfig) -> Result<Arc<Host>, String> {
         effect_log_path: None,
         allow_unreconciled_effects: false,
         pl_ledger_path: Some(cfg.pl_ledger_path),
+        wreck_seal_key: Some(cfg.wreck_seal_key),
         judge_store: JudgeStore::Fixture(cfg.fixture_store),
     })
 }
@@ -290,6 +313,7 @@ fn build(params: BuildParams) -> Result<Arc<Host>, String> {
         &params.outbox_dir,
         &params.cas_dir,
         pl_ledger_path.as_deref(),
+        params.wreck_seal_key,
         params.judge_store,
     )?;
     Ok(host)
@@ -301,6 +325,7 @@ fn register_profile(
     outbox_dir: &str,
     cas_dir: &str,
     pl_ledger_path: Option<&std::path::Path>,
+    wreck_seal_key: Option<[u8; 32]>,
     judge_store: JudgeStore,
 ) -> Result<(), String> {
     macro_rules! reg {
@@ -375,6 +400,17 @@ fn register_profile(
             "pf",
             guardwire_graph::fence::organelle(pl_ledger.to_path_buf())
         );
+        // wg/wp: WRECK change governance + execution ports
+        // (sovereignty build 1). wg only via the key-carrying
+        // constructor — composition never reads WRECK_SEAL_KEY
+        // itself and never defaults a key. wp ops are
+        // capability-gated in-manifest (wp.workspace/wp.merge/
+        // wp.tokens); workspaces are organelle-owned temp dirs.
+        let seal_key = wreck_seal_key.ok_or_else(|| {
+            "composition: wreck_seal_key is required for profile full36".to_string()
+        })?;
+        reg!("wg", wreck_govern::govern_organelle_with_key(seal_key));
+        reg!("wp", wreck_ports::ports_organelle());
     }
     // Ontology judge last in both profiles. Production: empty or
     // provisioned store. Fixture only via build_fixture_host.
@@ -422,6 +458,9 @@ pub struct EnvConfig {
 /// (patch 0011: `pl` has no env/default ledger fallback); optional
 /// for `mcp13`, empty always refused. The constructor additionally
 /// refuses a ledger path outside the write roots.
+/// `WRECK_SEAL_KEY` (64 hex) required iff resolved profile is
+/// `full36` including defaulted; malformed always refused,
+/// including for `mcp13` when present (fail-closed custody).
 pub fn production_config_from_env(default_profile: Option<Profile>) -> Result<EnvConfig, String> {
     production_config_from_map(default_profile, &|name| std::env::var(name).ok())
 }
@@ -507,6 +546,25 @@ pub fn production_config_from_map(
         }
         None => None,
     };
+    let wreck_seal_key = match get("WRECK_SEAL_KEY") {
+        Some(v) => {
+            let bytes = hex::decode(v.trim())
+                .map_err(|_| "WRECK_SEAL_KEY must be 64 hex chars (32 bytes)".to_string())?;
+            if bytes.len() != 32 {
+                return Err("WRECK_SEAL_KEY must be 64 hex chars (32 bytes)".into());
+            }
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&bytes);
+            Some(key)
+        }
+        None if profile == Profile::Full36 => {
+            return Err(
+                "WRECK_SEAL_KEY is required for profile full36 (wg seal key custody, no silent default)"
+                    .into(),
+            )
+        }
+        None => None,
+    };
     let (grant_key, grant_key_was_random) = match get("ORGANELLE_GRANT_KEY") {
         None => (None, true),
         Some(hex_key) => {
@@ -534,6 +592,7 @@ pub fn production_config_from_map(
                 .map(|v| v == "1")
                 .unwrap_or(false),
             pl_ledger_path,
+            wreck_seal_key,
             evidence_store: EvidenceStore::Empty,
         },
         grant_key_was_random,

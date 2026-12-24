@@ -30,6 +30,7 @@ fn config(root: &PathBuf, profile: Profile, allow_unreconciled: bool) -> Product
         effect_log_path: root.join("effects.log"),
         allow_unreconciled_effects: allow_unreconciled,
         pl_ledger_path: Some(root.join("pl-ledger.jsonl")),
+        wreck_seal_key: Some([0xab; 32]),
         evidence_store: EvidenceStore::Empty,
     }
 }

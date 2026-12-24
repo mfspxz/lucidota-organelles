@@ -42,6 +42,7 @@ fn config(dir: &Path, profile: Profile) -> ProductionConfig {
         effect_log_path: dir.join("effects.jsonl"),
         allow_unreconciled_effects: false,
         pl_ledger_path: Some(dir.join("pl-ledger.jsonl")),
+        wreck_seal_key: Some([0xab; 32]),
         evidence_store: EvidenceStore::Empty,
     }
 }
@@ -64,7 +65,7 @@ fn mcp13_codon_set_matches_declared() {
 }
 
 #[test]
-fn full36_codon_set_matches_declared_and_delta_is_the_declared_26() {
+fn full36_codon_set_matches_declared_and_delta_is_the_declared_28() {
     let dir_full = tmpdir("full36");
     let dir_mcp = tmpdir("delta-mcp13");
     let full = build_production_host(config(&dir_full, Profile::Full36)).unwrap();
@@ -198,9 +199,28 @@ fn full36_registers_pl_and_mcp13_does_not() {
     let mcp = build_production_host(config(&dir_mcp, Profile::Mcp13)).unwrap();
     assert!(full.registered_codons().iter().any(|c| c == "pl"));
     assert!(full.registered_codons().iter().any(|c| c == "pf"));
-    assert_eq!(full.registered_codons().len(), 39);
+    assert!(full.registered_codons().iter().any(|c| c == "wg"));
+    assert!(full.registered_codons().iter().any(|c| c == "wp"));
+    assert_eq!(full.registered_codons().len(), 41);
     assert!(!mcp.registered_codons().iter().any(|c| c == "pl"));
     assert_eq!(mcp.registered_codons().len(), 13);
     cleanup(&dir_full);
+    cleanup(&dir_mcp);
+}
+
+#[test]
+fn full36_refuses_without_wreck_seal_key() {
+    let dir = tmpdir("wg-nokey");
+    let mut cfg = config(&dir, Profile::Full36);
+    cfg.wreck_seal_key = None;
+    let err = build_production_host(cfg).err().expect("must refuse");
+    assert!(err.contains("wreck_seal_key"), "{err}");
+    let dir_mcp = tmpdir("wg-mcp13");
+    let mut cfg = config(&dir_mcp, Profile::Mcp13);
+    cfg.wreck_seal_key = None;
+    let host = build_production_host(cfg).unwrap();
+    assert!(!host.registered_codons().iter().any(|c| c == "wg"));
+    assert!(!host.registered_codons().iter().any(|c| c == "wp"));
+    cleanup(&dir);
     cleanup(&dir_mcp);
 }

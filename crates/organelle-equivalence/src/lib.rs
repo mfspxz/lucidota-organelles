@@ -313,6 +313,7 @@ pub fn build_host(outbox_dir: &str, cas_dir: &str) -> Arc<Host> {
         outbox_dir: outbox_dir.to_string(),
         cas_dir: cas_dir.to_string(),
         pl_ledger_path,
+        wreck_seal_key: [0xab; 32],
         write_roots: roots,
         egress_allowlist: vec!["127.0.0.1".to_string(), "localhost".to_string()],
         fixture_store: Arc::new(oj_fixture_store()),

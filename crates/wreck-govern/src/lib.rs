@@ -1,0 +1,399 @@
+//! wreck-govern (codon `wg`): the deterministic merge authority.
+//! propose / validate_change_id / classify / decide / canon_insert /
+//! canon_get / canon_active / canon_to_policy. Proven, ReadOnly except
+//! canon_insert. Seal key is explicit config via
+//! `govern_organelle_with_key` (controlled custody, never defaulted);
+//! legacy env constructor retained for wreck's own use.
+//!
+//! Vendored from wreck 821438d wreck-organelles (sovereignty build1b):
+//! split from the combined wg/wp crate; shared helpers duplicated
+//! verbatim from the original. Codon and ops unchanged.
+
+use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
+use organelle_manifest::{
+    Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence,
+    MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
+};
+use serde_json::Value;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+use wreck_canon::{CanonRule, CanonStore};
+use wreck_governor::{DecideOutcome, Governor};
+use wreck_graph::{ChangeView, Policy};
+use wreck_protocol::{ChangeClaim, Sha};
+
+// ---------------------------------------------------------------------------
+// shared helpers
+// ---------------------------------------------------------------------------
+
+fn str_in(v: &Value, key: &str) -> Result<String, OrganelleError> {
+    v.get(key)
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string())
+        .ok_or_else(|| OrganelleError::failed(format!("missing string field {key:?}")))
+}
+
+fn failed(s: String) -> OrganelleError {
+    OrganelleError::failed(s)
+}
+
+fn contract(op: &str, description: &str, schema: Value) -> Contract {
+    Contract {
+        op: op.to_string(),
+        description: description.to_string(),
+        input_schema: schema,
+        mutation_class: None,
+        required_capability: None,
+    }
+}
+
+fn contract_gated(
+    op: &str,
+    description: &str,
+    schema: Value,
+    class: MutationClass,
+    cap: &str,
+) -> Contract {
+    Contract {
+        op: op.to_string(),
+        description: description.to_string(),
+        input_schema: schema,
+        mutation_class: Some(class),
+        required_capability: Some(cap.to_string()),
+    }
+}
+
+fn obj_schema(props: Value, required: &[&str]) -> Value {
+    serde_json::json!({ "type": "object", "properties": props, "required": required })
+}
+
+fn to_json<T: serde::Serialize>(t: &T) -> Result<Value, OrganelleError> {
+    serde_json::to_value(t).map_err(|e| failed(format!("serialize: {e}")))
+}
+
+fn from_json<T: serde::de::DeserializeOwned>(v: &Value) -> Result<T, OrganelleError> {
+    serde_json::from_value(v.clone()).map_err(|e| failed(format!("deserialize: {e}")))
+}
+
+fn manifest_base(
+    name: &str,
+    codon: &str,
+    version: &str,
+    description: &str,
+    contracts: Vec<Contract>,
+    valence: Valence,
+    transports: Vec<Transport>,
+) -> OrganelleManifest {
+    OrganelleManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
+        name: name.to_string(),
+        codon: codon.to_string(),
+        version: version.to_string(),
+        description: description.to_string(),
+        contracts,
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: valence,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
+        transports,
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// wreck-govern (wg)
+// ---------------------------------------------------------------------------
+
+fn wg_manifest() -> OrganelleManifest {
+    manifest_base(
+        "wreck-govern", "wg", "0.1.0",
+        "deterministic merge authority: change claims, policy classification, sealed verdicts, canon rules",
+        vec![
+            contract("propose", "propose a change claim (PROPOSED)",
+                obj_schema(serde_json::json!({"change_id": {"type": "string"}, "agent_id": {"type": "string"}, "task_id": {"type": "string"}, "base": {"type": "string"}, "head": {"type": "string"}, "intent": {"type": "string"}}), &["change_id", "agent_id", "task_id", "base", "head", "intent"])),
+            contract("validate_change_id", "validate a change_id at the boundary",
+                obj_schema(serde_json::json!({"id": {"type": "string"}}), &["id"])),
+            contract("classify", "classify conflicts between two change views under a policy",
+                obj_schema(serde_json::json!({"a": {"type": "object"}, "b": {"type": "object"}, "merged": {"type": "array", "items": {"type": "string"}}, "policy": {"type": "object"}}), &["a", "b", "policy"])),
+            contract("decide", "run the deterministic governor: claim + view -> sealed verdict",
+                obj_schema(serde_json::json!({"claim": {"type": "object"}, "view": {"type": "object"}, "in_flight": {"type": "array", "items": {"type": "object"}}, "merged": {"type": "array", "items": {"type": "string"}}, "ts": {"type": "string"}}), &["claim", "view"])),
+            contract_gated("canon_insert", "insert a canon rule (append-only; supersession via supersedes)",
+                obj_schema(serde_json::json!({"rule": {"type": "object"}}), &["rule"]),
+                MutationClass::Write, "wg.canon.write"),
+            contract("canon_get", "resolve a canon rule by id",
+                obj_schema(serde_json::json!({"id": {"type": "string"}}), &["id"])),
+            contract("canon_active", "all active (non-superseded) canon rules",
+                obj_schema(serde_json::json!({}), &[])),
+            contract("canon_to_policy", "compile the canon store to a governor Policy",
+                obj_schema(serde_json::json!({}), &[])),
+        ],
+        Valence::Proven,
+        Transport::all().to_vec(),
+    )
+}
+
+fn seal_key() -> Result<Vec<u8>, OrganelleError> {
+    let hex = std::env::var("WRECK_SEAL_KEY")
+        .map_err(|_| failed("WRECK_SEAL_KEY env not set (64 hex chars)".to_string()))?;
+    if hex.len() != 64 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(failed("WRECK_SEAL_KEY must be 64 hex chars".to_string()));
+    }
+    (0..32)
+        .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).map_err(|e| failed(e.to_string())))
+        .collect()
+}
+
+pub struct GovernOrganelle {
+    manifest: OrganelleManifest,
+    canon: Mutex<CanonStore>,
+    seal_key: Vec<u8>,
+}
+
+pub fn govern_organelle() -> Result<Arc<dyn Organelle>, OrganelleError> {
+    Ok(Arc::new(GovernOrganelle {
+        manifest: wg_manifest(),
+        canon: Mutex::new(CanonStore::new()),
+        seal_key: seal_key()?,
+    }))
+}
+
+/// Gated constructor for production composition (sovereignty build 1):
+/// the seal key arrives as explicit config from controlled custody
+/// (env `WRECK_SEAL_KEY` parsed by the composition env parser), never
+/// read from process env here, never defaulted. Composition refuses
+/// Full36 without it — fail-closed, no silent unsealed governor.
+pub fn govern_organelle_with_key(key: [u8; 32]) -> Arc<dyn Organelle> {
+    Arc::new(GovernOrganelle {
+        manifest: wg_manifest(),
+        canon: Mutex::new(CanonStore::new()),
+        seal_key: key.to_vec(),
+    })
+}
+
+impl Organelle for GovernOrganelle {
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        match op {
+            "propose" => {
+                let claim = ChangeClaim::propose(
+                    &str_in(&input, "change_id")?,
+                    &str_in(&input, "agent_id")?,
+                    &str_in(&input, "task_id")?,
+                    Sha::new(&str_in(&input, "base")?).map_err(failed)?,
+                    Sha::new(&str_in(&input, "head")?).map_err(failed)?,
+                    &str_in(&input, "intent")?,
+                )
+                .map_err(failed)?;
+                to_json(&claim)
+            }
+            "validate_change_id" => {
+                ChangeClaim::validate_change_id(&str_in(&input, "id")?).map_err(failed)?;
+                Ok(serde_json::json!({"valid": true}))
+            }
+            "classify" => {
+                let a: ChangeView = from_json(
+                    input
+                        .get("a")
+                        .ok_or_else(|| failed("missing a".to_string()))?,
+                )?;
+                let b: ChangeView = from_json(
+                    input
+                        .get("b")
+                        .ok_or_else(|| failed("missing b".to_string()))?,
+                )?;
+                let policy: Policy = from_json(
+                    input
+                        .get("policy")
+                        .ok_or_else(|| failed("missing policy".to_string()))?,
+                )?;
+                let merged: HashSet<String> = input
+                    .get("merged")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+                let conflicts = wreck_graph::classify(&a, &b, &merged, &policy);
+                to_json(&conflicts)
+            }
+            "decide" => {
+                let mut claim: ChangeClaim = from_json(
+                    input
+                        .get("claim")
+                        .ok_or_else(|| failed("missing claim".to_string()))?,
+                )?;
+                let view: ChangeView = from_json(
+                    input
+                        .get("view")
+                        .ok_or_else(|| failed("missing view".to_string()))?,
+                )?;
+                let in_flight: Vec<ChangeView> = input
+                    .get("in_flight")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+                let merged: HashSet<String> = input
+                    .get("merged")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+                let ts = input
+                    .get("ts")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let policy = self
+                    .canon
+                    .lock()
+                    .map_err(|_| failed("canon lock poisoned".to_string()))?
+                    .to_policy();
+                let mut gov = Governor::new(policy, self.seal_key.clone(), "wreck-govern");
+                match gov
+                    .decide(&mut claim, &view, &in_flight, &merged, &ts)
+                    .map_err(failed)?
+                {
+                    DecideOutcome::AcceptPending { draft } => Ok(
+                        serde_json::json!({"outcome": "accept_pending", "record": to_json(&draft)?}),
+                    ),
+                    DecideOutcome::Decided(rec) => {
+                        Ok(serde_json::json!({"outcome": "decided", "record": to_json(&rec)?}))
+                    }
+                }
+            }
+            "canon_insert" => {
+                let rule: CanonRule = from_json(
+                    input
+                        .get("rule")
+                        .ok_or_else(|| failed("missing rule".to_string()))?,
+                )?;
+                let id = rule.id.clone();
+                self.canon
+                    .lock()
+                    .map_err(|_| failed("canon lock poisoned".to_string()))?
+                    .insert(rule);
+                Ok(serde_json::json!({"inserted": id}))
+            }
+            "canon_get" => {
+                let g = self
+                    .canon
+                    .lock()
+                    .map_err(|_| failed("canon lock poisoned".to_string()))?;
+                match g.get(&str_in(&input, "id")?) {
+                    Some(r) => Ok(serde_json::json!({"found": true, "rule": to_json(r)?})),
+                    None => Ok(serde_json::json!({"found": false})),
+                }
+            }
+            "canon_active" => {
+                let g = self
+                    .canon
+                    .lock()
+                    .map_err(|_| failed("canon lock poisoned".to_string()))?;
+                to_json(&g.active())
+            }
+            "canon_to_policy" => {
+                let g = self
+                    .canon
+                    .lock()
+                    .map_err(|_| failed("canon lock poisoned".to_string()))?;
+                to_json(&g.to_policy())
+            }
+            _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use organelle_host::Host;
+    use organelle_manifest::validate_manifest_json;
+
+    fn caps() -> Vec<String> {
+        vec!["wg.canon.write".to_string()]
+    }
+
+    #[test]
+    fn static_manifest_validates_and_matches_rust() {
+        let txt = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/wreck-govern.manifest.json"
+        ))
+        .expect("manifest file reads");
+        let v: Value = serde_json::from_str(&txt).expect("manifest JSON parses");
+        let m = validate_manifest_json(&v).expect("static manifest must validate");
+        assert_eq!(m.name, "wreck-govern");
+        assert_eq!(m.codon, "wg");
+        assert_eq!(serde_json::to_value(wg_manifest()).unwrap(), v);
+    }
+
+    #[test]
+    fn govern_registers_and_decides_with_receipts() {
+        let host = Host::new();
+        host.register(govern_organelle_with_key([0xab; 32]))
+            .expect("register");
+        let ctx = CallContext::new("wg-test", caps());
+        let sha = "a".repeat(40);
+
+        // propose a claim through the real protocol constructor
+        let claim = host
+            .call(
+                &ctx,
+                "wg",
+                "propose",
+                serde_json::json!({
+                    "change_id": "chg-1", "agent_id": "agent-9", "task_id": "t-1",
+                    "base": sha, "head": sha, "intent": "test the organelle",
+                }),
+            )
+            .expect("propose");
+        assert_eq!(claim.output["change_id"], "chg-1");
+        assert_eq!(claim.output["status"], "PROPOSED");
+
+        // boundary validation rejects traversal
+        assert!(host
+            .call(
+                &ctx,
+                "wg",
+                "validate_change_id",
+                serde_json::json!({"id": "../../x"})
+            )
+            .is_err());
+
+        // canon rule roundtrip through the real store
+        host.call(
+            &ctx,
+            "wg",
+            "canon_insert",
+            serde_json::json!({"rule": {
+            "id": "R-1", "statement": "no merges on Fridays", "authority": "test",
+            "created": "2026-10-10", "supersedes": null,
+            "forbids_contract": null, "contract_file_patterns": []}}),
+        )
+        .expect("canon_insert");
+        let g = host
+            .call(&ctx, "wg", "canon_get", serde_json::json!({"id": "R-1"}))
+            .expect("canon_get");
+        assert_eq!(g.output["found"], true);
+
+        // decide runs the real governor; empty view + no evidence -> decided (rejected)
+        let view = serde_json::json!({"change_id": "chg-1", "files": [], "symbols": [], "invariants": [], "contracts": [], "dependencies": []});
+        let d = host.call(&ctx, "wg", "decide", serde_json::json!({
+            "claim": claim.output, "view": view, "in_flight": [], "merged": [], "ts": "2026-10-10T00:00:00Z",
+        })).expect("decide");
+        assert_eq!(d.output["outcome"], "decided");
+        assert_eq!(d.output["record"]["change_id"], "chg-1");
+
+        let n = host.verify_chain().expect("receipt chain must verify");
+        assert!(n >= 6, "expected >=6 receipts, got {n}");
+    }
+}
