@@ -277,7 +277,7 @@ fn run_equivalence_observed(
 // Host factory: all 36 reference organelles, shared file dirs.
 // ---------------------------------------------------------------------------
 
-/// Build a host with all 36 reference organelles (the original 12,
+/// Build a host with all 38 reference organelles (the original 12,
 /// Lane 9's re-derived credential + integrity-gate 6, Lane 6's
 /// remaining 17, and the ontology judge `oj`). `outbox_dir` / `cas_dir`
 /// are shared across transports so file-backed outputs stay comparable.
@@ -301,9 +301,18 @@ pub fn build_host(outbox_dir: &str, cas_dir: &str) -> Arc<Host> {
             }
         }
     }
+    // Patch 0011: fixture host is Full36, so pl registers gated on
+    // an explicit ledger under the first write root (shared across
+    // transports like outbox/cas). No env/default fallback.
+    let pl_ledger_path = roots
+        .first()
+        .cloned()
+        .unwrap_or_else(|| std::path::PathBuf::from(outbox_dir))
+        .join("pl-ledger.jsonl");
     organelle_composition::build_fixture_host(organelle_composition::FixtureConfig {
         outbox_dir: outbox_dir.to_string(),
         cas_dir: cas_dir.to_string(),
+        pl_ledger_path,
         write_roots: roots,
         egress_allowlist: vec!["127.0.0.1".to_string(), "localhost".to_string()],
         fixture_store: Arc::new(oj_fixture_store()),
@@ -1686,8 +1695,11 @@ pub fn build_scenarios(fixture_url: &str, ledger_path: &str, outbox_dir: &str) -
             op: "judge",
             input: oj_claim.clone(),
             capabilities: judge_caps.clone(),
+            // Legacy asserted-e capped never-endorses (0008).
             expect: Expectation::Exact(serde_json::json!({
-                "verdict": "endorsed", "lo_permille": 902, "hi_permille": 952,
+                "verdict": "withheld",
+                "reason": "legacy-asserted-e-not-endorsable-use-judge_v2",
+                "would_be_lo_permille": 902, "would_be_hi_permille": 952,
             })),
         },
         Scenario {

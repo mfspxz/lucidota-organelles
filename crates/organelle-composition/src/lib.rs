@@ -21,21 +21,21 @@
 //!   `fixture-store` cargo feature ([`FixtureConfig`]), which
 //!   production surfaces must not enable.
 
-use organelle_host::{EgressPolicy, Host};
+use organelle_host::{EgressPolicy, Host, HostRef};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// Which registration set the host carries. The 24-codon delta between
-/// the profiles is exactly the lane-6/lane-9 set that was previously
-/// reachable only through the equivalence harness.
+/// Which registration set the host carries. The 25-codon delta between
+/// the profiles is exactly the set that was previously reachable
+/// only through the equivalence harness (lane-6/lane-9 + cr + pl).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Profile {
-    /// All 37 organelles (12 original + lane-9 6 + lane-6 17
-    /// + claim-reconciler + ontology judge). Profile name/env `full36`
-    /// retained for compatibility; the declared codon set is authority.
-    /// `pl` is deliberately NOT registered yet: it is not membrane-bound
-    /// until organelle_with_ledger + probe approval land and are verified
-    /// (lane3d/lane3e).
+    /// All 38 organelles (12 original + lane-9 6 + lane-6 17
+    /// + claim-reconciler + pl + ontology judge). Profile name/env
+    /// `full36` retained for compatibility; the declared codon set is
+    /// authority. `pl` registers only in its gated form
+    /// (`organelle_with_ledger`, lane3e) with an explicit ledger path
+    /// under an approved write root (patch 0011).
     Full36,
     /// The 13 organelles the MCP stdio bin shipped with (12 original +
     /// ontology judge).
@@ -48,21 +48,22 @@ pub const MCP13_CODONS: [&str; 13] = [
 ];
 
 /// Codons registered by [`Profile::Full36`], in registration order.
-pub const FULL36_CODONS: [&str; 37] = [
+pub const FULL36_CODONS: [&str; 38] = [
     "kv", "hf", "tt", "jv", "hs", "to", "gp", "la", "nt", "se", "mc", "fc", // original 12
     "ks", "cb", "ml", "ev", "eg", "cv", // lane-9 credential + integrity-gate shells
     "bq", "cs", "cg", "dd", "ew", "es", "gs", "gd", "ht", "lq", "m0", "ot", "ps", "pg", "rr", "tj",
     "vc", // lane-6 remaining 17
     "cr", // claim-reconciler: membrane-bound (per-operator write roots)
+    "pl", // pl: gated organelle_with_ledger only, never legacy env form
     "oj",
 ];
 
 /// The declared profile delta: codons Full36 registers that Mcp13 does
 /// not. The codon-set equality test pins
 /// `registered(Full36) - registered(Mcp13) == FULL_ONLY_CODONS`.
-pub const FULL_ONLY_CODONS: [&str; 24] = [
+pub const FULL_ONLY_CODONS: [&str; 25] = [
     "ks", "cb", "ml", "ev", "eg", "cv", "bq", "cs", "cg", "dd", "ew", "es", "gs", "gd", "ht", "lq",
-    "m0", "ot", "ps", "pg", "rr", "tj", "vc", "cr",
+    "m0", "ot", "ps", "pg", "rr", "tj", "vc", "cr", "pl",
 ];
 
 /// The declared codon set for a profile, in registration order.
@@ -117,6 +118,15 @@ pub struct ProductionConfig {
     /// posture is refuse-to-start until reconciled; setting this is
     /// an explicit operator decision, never a silent default.
     pub allow_unreconciled_effects: bool,
+    /// Explicit `pl` ledger path. Required iff `profile` is
+    /// [`Profile::Full36`] (the only profile registering `pl`): the
+    /// constructor refuses Full36 without it, and refuses any
+    /// supplied path that does not resolve under an approved write
+    /// root. There is no env/default fallback — the legacy `pl`
+    /// form (`PL_LEDGER` env / compiled-in default, unapproved
+    /// probes) is unrepresentable in production composition.
+    /// Mcp13 does not register `pl` and may leave this `None`.
+    pub pl_ledger_path: Option<PathBuf>,
     pub evidence_store: EvidenceStore,
 }
 
@@ -128,6 +138,10 @@ pub struct ProductionConfig {
 pub struct FixtureConfig {
     pub outbox_dir: String,
     pub cas_dir: String,
+    /// Explicit `pl` ledger path (fixture host is Full36, so `pl`
+    /// registers gated exactly as in production); must resolve
+    /// under a write root or composition refuses.
+    pub pl_ledger_path: PathBuf,
     pub write_roots: Vec<PathBuf>,
     pub egress_allowlist: Vec<String>,
     pub fixture_store: Arc<dyn ref_ontology_judge::EvidenceResolver>,
@@ -152,6 +166,7 @@ struct BuildParams {
     receipt_log_path: Option<PathBuf>,
     effect_log_path: Option<PathBuf>,
     allow_unreconciled_effects: bool,
+    pl_ledger_path: Option<PathBuf>,
     judge_store: JudgeStore,
 }
 
@@ -165,6 +180,12 @@ pub fn build_production_host(cfg: ProductionConfig) -> Result<Arc<Host>, String>
         return Err(
             "production composition: write_roots must be non-empty (receipt log \
              and organelle writes need an approved root)"
+                .to_string(),
+        );
+    }
+    if cfg.profile == Profile::Full36 && cfg.pl_ledger_path.is_none() {
+        return Err(
+            "production composition: pl_ledger_path is required for profile full36 (pl registers gated on an explicit ledger under a write root; no env/default fallback)"
                 .to_string(),
         );
     }
@@ -182,6 +203,7 @@ pub fn build_production_host(cfg: ProductionConfig) -> Result<Arc<Host>, String>
         receipt_log_path: Some(cfg.receipt_log_path),
         effect_log_path: Some(cfg.effect_log_path),
         allow_unreconciled_effects: cfg.allow_unreconciled_effects,
+        pl_ledger_path: cfg.pl_ledger_path,
         judge_store,
     })
 }
@@ -200,6 +222,7 @@ pub fn build_fixture_host(cfg: FixtureConfig) -> Result<Arc<Host>, String> {
         receipt_log_path: None,
         effect_log_path: None,
         allow_unreconciled_effects: false,
+        pl_ledger_path: Some(cfg.pl_ledger_path),
         judge_store: JudgeStore::Fixture(cfg.fixture_store),
     })
 }
@@ -217,6 +240,30 @@ fn build(params: BuildParams) -> Result<Arc<Host>, String> {
         EgressPolicy::allowlist(&patterns)?
     };
     host.set_egress_policy(egress);
+    // Patch 0011: `pl` ledger must resolve under an approved write
+    // root before anything registers. Validation uses the same
+    // membrane resolution the gated organelle re-runs per call
+    // (canonicalized, `..`/symlink escapes denied); the canonical
+    // returned path — never the raw config string — is what gets
+    // registered. A supplied path is validated in every profile
+    // (fail-closed, never silently ignored); Full36 without one
+    // refuses here too, not only in build_production_host.
+    let pl_ledger_path = match (&params.pl_ledger_path, params.profile) {
+        (Some(path), _) => {
+            let path_str = path
+                .to_str()
+                .ok_or_else(|| format!("pl ledger path is not UTF-8: {}", path.display()))?;
+            Some(
+                host.approve_write_path(path_str)
+                    .map_err(|e| format!("pl ledger path refused: {e}"))?,
+            )
+        }
+        (None, Profile::Full36) => return Err(
+            "composition: pl_ledger_path is required for profile full36 (no env/default fallback)"
+                .to_string(),
+        ),
+        (None, Profile::Mcp13) => None,
+    };
     if let Some(path) = &params.receipt_log_path {
         let path_str = path
             .to_str()
@@ -241,6 +288,7 @@ fn build(params: BuildParams) -> Result<Arc<Host>, String> {
         params.profile,
         &params.outbox_dir,
         &params.cas_dir,
+        pl_ledger_path.as_deref(),
         params.judge_store,
     )?;
     Ok(host)
@@ -251,6 +299,7 @@ fn register_profile(
     profile: Profile,
     outbox_dir: &str,
     cas_dir: &str,
+    pl_ledger_path: Option<&std::path::Path>,
     judge_store: JudgeStore,
 ) -> Result<(), String> {
     macro_rules! reg {
@@ -306,6 +355,17 @@ fn register_profile(
         // Claim reconciler: membrane-bound already (open-store approves
         // path under caller write roots, grant tokens, Candidate valence).
         reg!("cr", claim_reconciler::organelle());
+        // pl: gated form only (lane3e) — explicit ledger threaded
+        // through every op, per-call write-root approval, Http probes
+        // need egress approval, subprocess probes denied. The legacy
+        // env/default `pl::organelle::organelle()` must never register here.
+        let pl_ledger = pl_ledger_path.ok_or_else(|| {
+            "composition: pl_ledger_path is required for profile full36".to_string()
+        })?;
+        reg!(
+            "pl",
+            pl::organelle::organelle_with_ledger(pl_ledger.to_path_buf())
+        );
     }
     // Ontology judge last in both profiles. Production: empty or
     // provisioned store. Fixture only via build_fixture_host.
@@ -348,6 +408,11 @@ pub struct EnvConfig {
 /// `ORGANELLE_GRANT_KEY` (64 hex; absent = random + flag, malformed
 /// = fatal). `NOTIFY_OUTBOX`/`FILE_CAS_DIR` required (patch 0010:
 /// no silent temp-dir defaults in production).
+/// `ORGANELLE_PL_LEDGER` required iff the resolved profile is
+/// `full36` — including when full36 came from the surface default
+/// (patch 0011: `pl` has no env/default ledger fallback); optional
+/// for `mcp13`, empty always refused. The constructor additionally
+/// refuses a ledger path outside the write roots.
 pub fn production_config_from_env(default_profile: Option<Profile>) -> Result<EnvConfig, String> {
     production_config_from_map(default_profile, &|name| std::env::var(name).ok())
 }
@@ -423,6 +488,16 @@ pub fn production_config_from_map(
     if cas_dir.trim().is_empty() {
         return Err("FILE_CAS_DIR must name a directory".into());
     }
+    let pl_ledger_path = match get("ORGANELLE_PL_LEDGER") {
+        Some(v) if !v.trim().is_empty() => Some(PathBuf::from(v)),
+        Some(_) => return Err("ORGANELLE_PL_LEDGER must name a ledger file".into()),
+        None if profile == Profile::Full36 => {
+            return Err(
+                "ORGANELLE_PL_LEDGER is required for profile full36 (no silent default)".into(),
+            )
+        }
+        None => None,
+    };
     let (grant_key, grant_key_was_random) = match get("ORGANELLE_GRANT_KEY") {
         None => (None, true),
         Some(hex_key) => {
@@ -449,6 +524,7 @@ pub fn production_config_from_map(
             allow_unreconciled_effects: get("ORGANELLE_ALLOW_UNRECONCILED_EFFECTS")
                 .map(|v| v == "1")
                 .unwrap_or(false),
+            pl_ledger_path,
             evidence_store: EvidenceStore::Empty,
         },
         grant_key_was_random,

@@ -41,6 +41,7 @@ fn config(dir: &Path, profile: Profile) -> ProductionConfig {
         receipt_log_path: dir.join("receipts.log"),
         effect_log_path: dir.join("effects.jsonl"),
         allow_unreconciled_effects: false,
+        pl_ledger_path: Some(dir.join("pl-ledger.jsonl")),
         evidence_store: EvidenceStore::Empty,
     }
 }
@@ -63,7 +64,7 @@ fn mcp13_codon_set_matches_declared() {
 }
 
 #[test]
-fn full36_codon_set_matches_declared_and_delta_is_the_declared_24() {
+fn full36_codon_set_matches_declared_and_delta_is_the_declared_25() {
     let dir_full = tmpdir("full36");
     let dir_mcp = tmpdir("delta-mcp13");
     let full = build_production_host(config(&dir_full, Profile::Full36)).unwrap();
@@ -151,4 +152,54 @@ fn startup_refuses_unreconciled_unknown_effects_unless_explicitly_allowed() {
     let host = build_production_host(cfg).unwrap();
     assert_eq!(host.unknown_effect_keys().len(), 1);
     cleanup(&dir);
+}
+
+#[test]
+fn full36_refuses_missing_pl_ledger_and_mcp13_does_not_need_one() {
+    // Patch 0011: pl registers only gated on an explicit ledger;
+    // Full36 without one refuses, Mcp13 (no pl) composes without.
+    let dir = tmpdir("pl-missing");
+    let mut cfg = config(&dir, Profile::Full36);
+    cfg.pl_ledger_path = None;
+    let err = build_production_host(cfg).err().expect("must refuse");
+    assert!(err.contains("pl_ledger_path"), "error names cause: {err}");
+    let mut cfg = config(&dir, Profile::Mcp13);
+    cfg.pl_ledger_path = None;
+    let host = build_production_host(cfg).unwrap();
+    assert!(!host.registered_codons().iter().any(|c| c == "pl"));
+    cleanup(&dir);
+}
+
+#[test]
+fn full36_refuses_pl_ledger_outside_write_roots() {
+    let dir = tmpdir("pl-outside");
+    for bad in [
+        dir.join("..").join("escape-pl-ledger.jsonl"),
+        PathBuf::from("/etc/pl-ledger.jsonl"),
+    ] {
+        let mut cfg = config(&dir, Profile::Full36);
+        cfg.pl_ledger_path = Some(bad);
+        let err = build_production_host(cfg).err().expect("must refuse");
+        assert!(err.contains("pl ledger"), "error names cause: {err}");
+    }
+    // A supplied path is validated even in Mcp13: never silently
+    // ignored just because pl does not register there.
+    let mut cfg = config(&dir, Profile::Mcp13);
+    cfg.pl_ledger_path = Some(PathBuf::from("/etc/pl-ledger.jsonl"));
+    assert!(build_production_host(cfg).is_err());
+    cleanup(&dir);
+}
+
+#[test]
+fn full36_registers_pl_and_mcp13_does_not() {
+    let dir_full = tmpdir("pl-full");
+    let dir_mcp = tmpdir("pl-mcp");
+    let full = build_production_host(config(&dir_full, Profile::Full36)).unwrap();
+    let mcp = build_production_host(config(&dir_mcp, Profile::Mcp13)).unwrap();
+    assert!(full.registered_codons().iter().any(|c| c == "pl"));
+    assert_eq!(full.registered_codons().len(), 38);
+    assert!(!mcp.registered_codons().iter().any(|c| c == "pl"));
+    assert_eq!(mcp.registered_codons().len(), 13);
+    cleanup(&dir_full);
+    cleanup(&dir_mcp);
 }

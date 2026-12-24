@@ -29,6 +29,7 @@ fn config(root: &PathBuf, profile: Profile, allow_unreconciled: bool) -> Product
         receipt_log_path: root.join("receipts.log"),
         effect_log_path: root.join("effects.log"),
         allow_unreconciled_effects: allow_unreconciled,
+        pl_ledger_path: Some(root.join("pl-ledger.jsonl")),
         evidence_store: EvidenceStore::Empty,
     }
 }

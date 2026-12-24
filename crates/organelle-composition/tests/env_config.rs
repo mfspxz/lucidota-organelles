@@ -17,6 +17,10 @@ fn base() -> HashMap<String, String> {
         ("ORGANELLE_EGRESS_ALLOWLIST".into(), "none".into()),
         ("NOTIFY_OUTBOX".into(), "/tmp/root/outbox".into()),
         ("FILE_CAS_DIR".into(), "/tmp/root/cas".into()),
+        (
+            "ORGANELLE_PL_LEDGER".into(),
+            "/tmp/root/pl-ledger.jsonl".into(),
+        ),
     ])
 }
 
@@ -62,6 +66,7 @@ fn bad_profile_and_missing_required_refused() {
         "ORGANELLE_EGRESS_ALLOWLIST",
         "NOTIFY_OUTBOX",
         "FILE_CAS_DIR",
+        "ORGANELLE_PL_LEDGER",
     ] {
         let mut m = base();
         m.remove(key);
@@ -102,4 +107,29 @@ fn egress_none_only_as_sole_literal() {
     m.insert("ORGANELLE_EGRESS_ALLOWLIST".into(), "evil.com".into());
     let env = parse(&m, Some(Profile::Full36)).unwrap();
     assert_eq!(env.config.egress_allowlist, ["evil.com"]);
+}
+
+#[test]
+fn pl_ledger_required_for_full36_including_defaulted() {
+    // Patch 0011: pl has no env/default ledger fallback, so the
+    // env parser must refuse full36 without ORGANELLE_PL_LEDGER —
+    // explicit and surface-defaulted alike. Mcp13 may omit it.
+    let mut m = base();
+    m.remove("ORGANELLE_PL_LEDGER");
+    assert!(parse(&m, Some(Profile::Full36)).is_err());
+    m.insert("ORGANELLE_PROFILE".into(), "full36".into());
+    assert!(parse(&m, None).is_err());
+    m.insert("ORGANELLE_PROFILE".into(), "mcp13".into());
+    let env = parse(&m, None).unwrap();
+    assert_eq!(env.config.pl_ledger_path, None);
+    // Empty is refused in every profile, never treated as unset.
+    m.insert("ORGANELLE_PL_LEDGER".into(), "  ".into());
+    assert!(parse(&m, None).is_err());
+    // Supplied path is carried through verbatim for the
+    // constructor's write-root check.
+    let env = parse(&base(), Some(Profile::Full36)).unwrap();
+    assert_eq!(
+        env.config.pl_ledger_path,
+        Some(std::path::PathBuf::from("/tmp/root/pl-ledger.jsonl"))
+    );
 }
