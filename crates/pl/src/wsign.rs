@@ -362,7 +362,7 @@ mod tests {
         dir
     }
 
-    fn cleanup(dir: &PathBuf) {
+    fn cleanup(dir: &Path) {
         let _ = std::fs::remove_dir_all(dir);
     }
 

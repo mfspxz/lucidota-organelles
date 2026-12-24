@@ -8,7 +8,7 @@ use organelle_composition::{
     build_production_host, profile_codons, EvidenceStore, ProductionConfig, Profile,
 };
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 fn temp_root(tag: &str) -> PathBuf {
@@ -18,13 +18,13 @@ fn temp_root(tag: &str) -> PathBuf {
     dir
 }
 
-fn config(root: &PathBuf, profile: Profile, allow_unreconciled: bool) -> ProductionConfig {
+fn config(root: &Path, profile: Profile, allow_unreconciled: bool) -> ProductionConfig {
     ProductionConfig {
         grant_key: Some([7u8; 32]),
         profile,
         outbox_dir: root.join("outbox").to_string_lossy().into_owned(),
         cas_dir: root.join("cas").to_string_lossy().into_owned(),
-        write_roots: vec![root.clone()],
+        write_roots: vec![root.to_path_buf()],
         egress_allowlist: vec![],
         receipt_log_path: root.join("receipts.log"),
         effect_log_path: root.join("effects.log"),
@@ -35,7 +35,7 @@ fn config(root: &PathBuf, profile: Profile, allow_unreconciled: bool) -> Product
     }
 }
 
-fn assert_durable_pair(root: &PathBuf, host: &organelle_host::Host) {
+fn assert_durable_pair(root: &Path, host: &organelle_host::Host) {
     // Receipt log non-empty on disk; effect log holds a reserve and
     // a confirm for the tt call; no UNKNOWN left unreconciled.
     assert!(std::fs::metadata(root.join("receipts.log")).unwrap().len() > 0);
