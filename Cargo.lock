@@ -1660,10 +1660,54 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
+name = "organelle-composition"
+version = "1.0.0"
+dependencies = [
+ "organelle-host",
+ "ref-breaker-quota",
+ "ref-cf-storage",
+ "ref-code-graph-parse",
+ "ref-contracts-vm",
+ "ref-credential-broker",
+ "ref-device-discovery",
+ "ref-edge-worker-shell",
+ "ref-entropy-source",
+ "ref-epistemic-gate",
+ "ref-evidence-gate",
+ "ref-file-cas",
+ "ref-geo-point",
+ "ref-graph-store",
+ "ref-gtfs-rt-decode",
+ "ref-hash-seal",
+ "ref-http-fetch",
+ "ref-https-transport",
+ "ref-json-validate",
+ "ref-keystore",
+ "ref-kv-store",
+ "ref-lease-queue",
+ "ref-ledger-append",
+ "ref-mem0-client",
+ "ref-model-call",
+ "ref-model-call-live",
+ "ref-notify",
+ "ref-ontology-judge",
+ "ref-ontology-terms",
+ "ref-payout-split",
+ "ref-policy-gate",
+ "ref-replay-registry",
+ "ref-scrape-extract",
+ "ref-template-engine",
+ "ref-text-transform",
+ "ref-time-oracle",
+ "ref-verified-context",
+]
+
+[[package]]
 name = "organelle-equivalence"
 version = "1.0.0"
 dependencies = [
  "hex",
+ "organelle-composition",
  "organelle-host",
  "organelle-manifest",
  "organelle-typed",
@@ -3107,6 +3151,7 @@ name = "surface-mcp"
 version = "1.0.0"
 dependencies = [
  "hex",
+ "organelle-composition",
  "organelle-host",
  "organelle-manifest",
  "organelle-typed",
