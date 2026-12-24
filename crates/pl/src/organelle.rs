@@ -622,13 +622,13 @@ fn run_audit(ctx: &Ctx, host: &dyn HostRef, mode: &str) -> Result<Value, Organel
             // executes any of them (egress/subprocess gate).
             if ctx.gated {
                 for e in &entries {
-                    if e.get("kind").and_then(|v| v.as_str()) == Some("verification") {
-                        if let Some(p) = e.get("probe") {
-                            let def = probe::parse(p).map_err(|m| {
-                                OrganelleError::failed(format!("stored probe invalid: {m}"))
-                            })?;
-                            approve_probe(ctx, host, &def)?;
-                        }
+                    if e.get("kind").and_then(|v| v.as_str()) == Some("verification")
+                        && let Some(p) = e.get("probe")
+                    {
+                        let def = probe::parse(p).map_err(|m| {
+                            OrganelleError::failed(format!("stored probe invalid: {m}"))
+                        })?;
+                        approve_probe(ctx, host, &def)?;
                     }
                 }
             }
