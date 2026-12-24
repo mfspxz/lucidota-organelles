@@ -755,7 +755,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
 dependencies = [
  "block-buffer 0.12.1",
- "const-oid 0.10.3",
  "crypto-common 0.2.2",
  "ctutils",
 ]
@@ -776,11 +775,13 @@ name = "e2e-consumer"
 version = "1.0.0"
 dependencies = [
  "hex",
+ "hmac 0.12.1",
  "organelle-composition",
  "organelle-host",
  "organelle-manifest",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "surface-rest",
 ]
 
@@ -910,6 +911,7 @@ name = "fabric-registry"
 version = "0.1.0"
 dependencies = [
  "fabric-types",
+ "ontology-core",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1114,6 +1116,7 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 name = "graphapp"
 version = "0.1.0"
 dependencies = [
+ "ontology-core",
  "ref-guards",
  "serde_json",
 ]
@@ -1725,11 +1728,15 @@ dependencies = [
 name = "organelle-equivalence"
 version = "1.0.0"
 dependencies = [
+ "graphapp",
  "hex",
+ "ontology-core",
  "organelle-composition",
  "organelle-host",
  "organelle-manifest",
  "organelle-typed",
+ "pl",
+ "receipt-choke",
  "ref-breaker-quota",
  "ref-cf-storage",
  "ref-code-graph-parse",
@@ -1745,6 +1752,7 @@ dependencies = [
  "ref-geo-point",
  "ref-graph-store",
  "ref-gtfs-rt-decode",
+ "ref-guards",
  "ref-hash-seal",
  "ref-http-fetch",
  "ref-https-transport",
@@ -1774,6 +1782,7 @@ dependencies = [
  "surface-mcp",
  "surface-rest",
  "surface-unix",
+ "wreck-protocol",
 ]
 
 [[package]]
@@ -1795,11 +1804,10 @@ dependencies = [
 name = "organelle-manifest"
 version = "1.0.0"
 dependencies = [
- "hex",
+ "ontology-core",
  "regex",
  "serde",
  "serde_json",
- "sha2 0.10.9",
 ]
 
 [[package]]
@@ -1916,6 +1924,7 @@ dependencies = [
  "indexmap",
  "insta",
  "jiff",
+ "ontology-core",
  "organelle-host",
  "organelle-manifest",
  "pl",
@@ -1923,7 +1932,7 @@ dependencies = [
  "rand 0.10.4",
  "rstest",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
@@ -2245,10 +2254,10 @@ dependencies = [
 name = "ref-contracts-vm"
 version = "1.0.0"
 dependencies = [
+ "ontology-core",
  "organelle-host",
  "organelle-manifest",
  "serde_json",
- "sha2 0.10.9",
  "thiserror 1.0.69",
 ]
 
@@ -2386,6 +2395,7 @@ name = "ref-guards"
 version = "1.0.0"
 dependencies = [
  "hmac 0.12.1",
+ "ontology-core",
  "serde_json",
  "sha2 0.10.9",
 ]
@@ -2507,12 +2517,12 @@ dependencies = [
 name = "ref-model-call"
 version = "1.0.0"
 dependencies = [
+ "ontology-core",
  "organelle-host",
  "organelle-manifest",
  "ref-common",
  "serde",
  "serde_json",
- "sha2 0.10.9",
 ]
 
 [[package]]
@@ -4057,11 +4067,10 @@ dependencies = [
 name = "wreck-protocol"
 version = "0.1.0"
 dependencies = [
- "hex",
+ "ontology-core",
  "pl",
  "serde",
  "serde_json",
- "sha2 0.10.9",
 ]
 
 [[package]]

@@ -16,6 +16,8 @@ organelle-manifest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 hex = { workspace = true }
+hmac = "=0.12.1"
+sha2 = { workspace = true }
 
 [dev-dependencies]
 organelle-composition = { path = "../organelle-composition" }

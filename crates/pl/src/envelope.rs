@@ -124,23 +124,11 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn hex(b: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(b.len() * 2);
-    for &byte in b {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 0x0F) as usize] as char);
-    }
-    out
+    ontology_core::hex_encode(b)
 }
 
 fn unhex(s: &str) -> Result<Vec<u8>, String> {
-    if !s.len().is_multiple_of(2) || !s.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err("not hex".into());
-    }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|e| e.to_string()))
-        .collect()
+    ontology_core::hex_decode(s).ok_or_else(|| "not hex".to_string())
 }
 
 /// Mint a sig string for canonical envelope bytes (envelope minus seal/sig).

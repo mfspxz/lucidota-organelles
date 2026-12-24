@@ -243,10 +243,17 @@ pub fn verify_signed_verdict_bound(
 }
 
 /// Authenticated bound verification (Wave 3 row 30): the enclosed
-/// pubkey is NEVER trusted. Caller pins the enrolled signer pubkey
+/// pubkey is NEVER trusted. The HOST pins the enrolled signer pubkey
 /// (hex) + role out-of-band; a self-signed verdict from any other key
 /// refuses as `UnpinnedSigner` before signature/context checks.
 /// This is the only form consumers may use for authorization.
+///
+/// OP-BOUNDARY LAW (Wave 4 row 30): `expected`, `now`, `pinned_role`
+/// and `pinned_pubkey_hex` are host trust decisions. They must come
+/// from host config / trust store (see [`HostVerdictTrust`]), NEVER
+/// from op/caller input — a caller who supplies the pin can self-pin
+/// its own key, choose a binding matching its forgery, and pick a
+/// `now` inside the validity window, and every check passes.
 pub fn verify_signed_verdict_bound_pinned(
     sv: &SignedVerdictBound,
     expected: &VerdictBinding,
@@ -260,4 +267,81 @@ pub fn verify_signed_verdict_bound_pinned(
         return Err(ComposeError::UnpinnedSigner);
     }
     verify_signed_verdict_bound(sv, expected, now)
+}
+
+/// Host-side trust store for bound-verdict verification (Wave 4
+/// row 30 op boundary). Constructed by the HOST at wiring time from
+/// its own config/enrollment — pinned role, pinned pubkey, expected
+/// binding, and the clock all live here, so the op surface accepts
+/// only the signed verdict itself and a caller has no field through
+/// which to self-pin, rebind, or time-travel.
+#[derive(Debug, Clone)]
+pub struct HostVerdictTrust {
+    pinned_role: KeyRole,
+    pinned_pubkey_hex: String,
+    expected_binding: VerdictBinding,
+    clock: fn() -> u64,
+}
+
+fn system_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+impl HostVerdictTrust {
+    /// Enroll a trust root with the host system clock. The pubkey is
+    /// validated as 32-byte hex and the binding window as non-empty
+    /// at enrollment, not per call.
+    pub fn new(
+        pinned_role: KeyRole,
+        pinned_pubkey_hex: impl Into<String>,
+        expected_binding: VerdictBinding,
+    ) -> Result<Self, ComposeError> {
+        Self::with_clock(pinned_role, pinned_pubkey_hex, expected_binding, system_now_secs)
+    }
+
+    /// As [`HostVerdictTrust::new`] with a host-supplied clock (the
+    /// host's time source — still never caller input).
+    pub fn with_clock(
+        pinned_role: KeyRole,
+        pinned_pubkey_hex: impl Into<String>,
+        expected_binding: VerdictBinding,
+        clock: fn() -> u64,
+    ) -> Result<Self, ComposeError> {
+        let pinned_pubkey_hex = pinned_pubkey_hex.into();
+        let pk: [u8; 32] = hex::decode(pinned_pubkey_hex.trim())
+            .map_err(|e| ComposeError::BadHex(e.to_string()))?
+            .as_slice()
+            .try_into()
+            .map_err(|_| ComposeError::BadKeyMaterial)?;
+        VerifyingKey::from_bytes(&pk).map_err(|_| ComposeError::BadKeyMaterial)?;
+        if expected_binding.expires_at <= expected_binding.issued_at {
+            return Err(ComposeError::Serde(
+                "expected binding expires_at must exceed issued_at".into(),
+            ));
+        }
+        Ok(Self {
+            pinned_role,
+            pinned_pubkey_hex,
+            expected_binding,
+            clock,
+        })
+    }
+
+    pub fn expected_binding(&self) -> &VerdictBinding {
+        &self.expected_binding
+    }
+
+    /// Verify against the enrolled pin/binding at host time.
+    pub fn verify(&self, sv: &SignedVerdictBound) -> Result<GateVerdict, ComposeError> {
+        verify_signed_verdict_bound_pinned(
+            sv,
+            &self.expected_binding,
+            (self.clock)(),
+            self.pinned_role,
+            &self.pinned_pubkey_hex,
+        )
+    }
 }

@@ -17,7 +17,8 @@ hkdf = "0.13.0"
 indexmap = "2.14.2"
 jiff = "0.2.38"
 serde_json = "1.0.151"
-sha2 = "0.11.0"
+sha2 = { workspace = true }
+ontology-core = { path = "../ontology-core" }
 thiserror = "2"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["json", "env-filter"] }

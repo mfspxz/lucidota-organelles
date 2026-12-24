@@ -17,14 +17,21 @@
 //! - `verify` (F5, independent, offline): parse the ORL1 receipt
 //!   log itself, recompute every receipt id, check `prev` linkage
 //!   and seq monotonicity, locate the target receipt, and
-//!   optionally check the ledger line + anchor. Without an anchor,
-//!   tail truncation is UNDETECTABLE and verify says so loudly.
+//!   optionally check the ledger line + anchor. HONESTY (Wave4-3):
+//!   an unsigned anchor (or none) proves only CHAIN-CONSISTENT —
+//!   anyone who can rewrite the log can rewrite an unsigned anchor
+//!   to match. `PROVEN` is reserved for a keyed/signed anchor
+//!   (`SignedAnchor`, HMAC-SHA256) verified with the operator's
+//!   anchor key; see ANCHOR-SIGNING.md for the custody gate.
 //!   Canonicalization is shared code with the host (spec §4a) —
 //!   independence here is process/trust, not code; a golden-vector
 //!   test pins receipt ids so a canon change breaks loudly.
 
+use hmac::{Hmac, Mac};
 use organelle_host::{CallVerdict, GrantAuthority, Receipt, ReceiptAnchor};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::Sha256;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
@@ -71,6 +78,90 @@ pub fn load_grant_key(key_file: Option<&Path>) -> Result<[u8; 32], String> {
     let mut key = [0u8; 32];
     key.copy_from_slice(&bytes);
     Ok(key)
+}
+
+/// Load the 32-byte anchor-signing key: `--anchor-key-file`
+/// (600-only, same custody gate as the grant key) or
+/// `ORGANELLE_ANCHOR_KEY` env, never argv. Custody is the
+/// operator's (Zack); this crate never generates/stores/logs it.
+/// It SHOULD be a different key from the grant key (separation:
+/// grant-minting authority != anchor-attesting authority).
+pub fn load_anchor_key(key_file: Option<&Path>) -> Result<[u8; 32], String> {
+    load_key(key_file, "ORGANELLE_ANCHOR_KEY", "anchor")
+}
+
+fn load_key(key_file: Option<&Path>, env: &str, what: &str) -> Result<[u8; 32], String> {
+    // Reuse the grant loader's file discipline by temporarily
+    // routing env through the same parser shape.
+    let hex_key = match key_file {
+        Some(path) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(path)
+                    .map_err(|e| format!("{what} key file {}: {e}", path.display()))?
+                    .permissions().mode();
+                if mode & 0o077 != 0 {
+                    return Err(format!("{what} key file {} is group/world-accessible (mode {:o}); custody gate: chmod 600 it first", path.display(), mode & 0o777));
+                }
+            }
+            std::fs::read_to_string(path).map_err(|e| format!("{what} key file {}: {e}", path.display()))?
+        }
+        None => std::env::var(env).map_err(|_| format!(
+            "no {what} key: pass --{what}-key-file or set {env} (custody is the operator's; this tool never generates one)"))?,
+    };
+    let bytes = hex::decode(hex_key.trim())
+        .map_err(|_| format!("{what} key must be 64 hex chars (32 bytes)"))?;
+    if bytes.len() != 32 {
+        return Err(format!("{what} key must be 64 hex chars (32 bytes)"));
+    }
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&bytes);
+    Ok(key)
+}
+
+/// Load a bearer grant token from a 600-only file or
+/// `ORGANELLE_GRANT` env — NEVER argv (world-readable via /proc,
+/// shell history, ps). Returns None when neither is present
+/// (unauthenticated call; denial is receipted by the host).
+pub fn load_grant(grant_file: Option<&Path>) -> Result<Option<String>, String> {
+    match grant_file {
+        Some(path) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(path)
+                    .map_err(|e| format!("grant file {}: {e}", path.display()))?
+                    .permissions()
+                    .mode();
+                if mode & 0o077 != 0 {
+                    return Err(format!(
+                        "grant file {} is group/world-accessible (mode {:o}); chmod 600 it first",
+                        path.display(),
+                        mode & 0o777
+                    ));
+                }
+            }
+            let t = std::fs::read_to_string(path)
+                .map_err(|e| format!("grant file {}: {e}", path.display()))?;
+            let t = t.trim().to_string();
+            if t.is_empty() {
+                return Err("grant file is empty".into());
+            }
+            Ok(Some(t))
+        }
+        None => Ok(std::env::var("ORGANELLE_GRANT")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(|v| v.trim().to_string())),
+    }
+}
+
+/// True if argv carries a grant token (`--grant ...`/`--grant=...`):
+/// the CLI refuses it outright rather than silently leaking it.
+pub fn argv_carries_grant(args: &[String]) -> bool {
+    args.iter()
+        .any(|a| a == "--grant" || a.starts_with("--grant="))
 }
 
 /// Issue an audience-scoped grant. Single-use unless the operator
@@ -315,8 +406,27 @@ pub struct Claim<'a> {
     pub anchor: Option<&'a ReceiptAnchor>,
 }
 
-/// Verify a claim against the durable log, offline. Returns the
-/// located receipt on success.
+/// How strong a successful verification is. `Proven` requires a
+/// verified keyed/signed anchor; everything else is only
+/// `ChainConsistent` (internally consistent chain + optional
+/// unsigned anchor match — a full rewrite can fake both).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifyLevel {
+    ChainConsistent,
+    Proven,
+}
+impl VerifyLevel {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Proven => "PROVEN",
+            Self::ChainConsistent => "CHAIN-CONSISTENT",
+        }
+    }
+}
+
+/// Verify a claim against the durable log, offline. CHAIN-CONSISTENT
+/// only — never call this PROVEN. Use `verify_claim_proven` with a
+/// signed anchor for the PROVEN level. Returns the located receipt.
 pub fn verify_claim(log_path: &Path, claim: &Claim) -> Result<Receipt, String> {
     let chain = load_verified_chain(log_path)?;
     if let Some(anchor) = claim.anchor {
@@ -388,6 +498,88 @@ pub fn verify_claim(log_path: &Path, claim: &Claim) -> Result<Receipt, String> {
     } else {
         Err(bad.join("; "))
     }
+}
+
+/// A keyed anchor: `ReceiptAnchor` + HMAC-SHA256 over its canonical
+/// domain-separated encoding. Only a verified `SignedAnchor` can
+/// raise verification to PROVEN. Spec + custody: ANCHOR-SIGNING.md.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SignedAnchor {
+    pub anchor: ReceiptAnchor,
+    /// Always "hmac-sha256" in v1; anything else is refused.
+    pub alg: String,
+    /// Operator-chosen key identifier (rotation bookkeeping; the
+    /// verifier still needs the actual key out-of-band).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<String>,
+    /// Hex HMAC-SHA256 over `anchor_canonical_bytes`.
+    pub mac: String,
+}
+
+fn anchor_canonical_bytes(a: &ReceiptAnchor) -> Vec<u8> {
+    format!(
+        "organelle-anchor-v1\nformat={}\nseq={}\nhead_id={}\ncount={}\nts={}\n",
+        a.format, a.seq, a.head_id, a.count, a.ts
+    )
+    .into_bytes()
+}
+
+type AnchorMac = Hmac<Sha256>;
+
+/// Sign an anchor with the operator's anchor key (custody gate:
+/// key arrives via file/env, never argv/generated/stored here).
+pub fn sign_anchor(anchor: ReceiptAnchor, key: [u8; 32], key_id: Option<String>) -> SignedAnchor {
+    let mut mac = AnchorMac::new_from_slice(&key).expect("32-byte key");
+    mac.update(&anchor_canonical_bytes(&anchor));
+    SignedAnchor {
+        mac: hex::encode(mac.finalize().into_bytes()),
+        anchor,
+        alg: "hmac-sha256".into(),
+        key_id,
+    }
+}
+
+/// Verify a signed anchor's MAC (constant-time via hmac crate).
+/// Wrong key / tampered field / unknown alg all fail closed.
+pub fn verify_signed_anchor(signed: &SignedAnchor, key: [u8; 32]) -> Result<(), String> {
+    if signed.alg != "hmac-sha256" {
+        return Err(format!(
+            "signed anchor alg {:?} refused (only hmac-sha256 v1)",
+            signed.alg
+        ));
+    }
+    let mac_bytes =
+        hex::decode(&signed.mac).map_err(|_| "signed anchor mac is not hex".to_string())?;
+    let mut mac = AnchorMac::new_from_slice(&key).expect("32-byte key");
+    mac.update(&anchor_canonical_bytes(&signed.anchor));
+    mac.verify_slice(&mac_bytes).map_err(|_| {
+        "signed anchor MAC mismatch: wrong key or tampered anchor (not PROVEN)".to_string()
+    })
+}
+
+/// PROVEN-level verification: chain-consistent claim check PLUS a
+/// MAC-verified signed anchor pinning the chain. This is the ONLY
+/// path that may be reported as PROVEN.
+pub fn verify_claim_proven(
+    log_path: &Path,
+    claim: &Claim,
+    signed: &SignedAnchor,
+    anchor_key: [u8; 32],
+) -> Result<(Receipt, VerifyLevel), String> {
+    verify_signed_anchor(signed, anchor_key)?;
+    // Re-run the full claim check with the signed anchor pinned.
+    let pinned = Claim {
+        receipt_id: claim.receipt_id,
+        caller: claim.caller,
+        codon: claim.codon,
+        op: claim.op,
+        verdict: claim.verdict,
+        capability: claim.capability,
+        ledger: claim.ledger,
+        anchor: Some(&signed.anchor),
+    };
+    let receipt = verify_claim(log_path, &pinned)?;
+    Ok((receipt, VerifyLevel::Proven))
 }
 
 /// Anchor check (F5): the chain must still contain the anchored
@@ -478,6 +670,63 @@ mod tests {
         let mut r3 = golden_receipt();
         r3.typed_outcome = Some(serde_json::json!({"truth": "proven"}));
         assert_ne!(r3.compute_id(), r.compute_id());
+    }
+
+    fn sample_anchor() -> ReceiptAnchor {
+        ReceiptAnchor {
+            format: 1,
+            seq: 3,
+            head_id: "a".repeat(64),
+            count: 3,
+            ts: "2026-12-24T00:00:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn signed_anchor_proven_only_with_right_key() {
+        let key = [9u8; 32];
+        let signed = sign_anchor(sample_anchor(), key, Some("op-1".into()));
+        assert!(verify_signed_anchor(&signed, key).is_ok());
+        // Negative controls: wrong key, tampered fields, bad alg.
+        assert!(verify_signed_anchor(&signed, [8u8; 32]).is_err());
+        let mut t = signed.clone();
+        t.anchor.count = 99;
+        assert!(verify_signed_anchor(&t, key).is_err());
+        let mut t = signed.clone();
+        t.anchor.head_id = "b".repeat(64);
+        assert!(verify_signed_anchor(&t, key).is_err());
+        let mut t = signed.clone();
+        t.alg = "none".into();
+        assert!(verify_signed_anchor(&t, key).is_err());
+        assert_eq!(VerifyLevel::Proven.label(), "PROVEN");
+        assert_eq!(VerifyLevel::ChainConsistent.label(), "CHAIN-CONSISTENT");
+    }
+
+    #[test]
+    fn grant_never_argv_file_loader() {
+        assert!(argv_carries_grant(&[
+            "append".into(),
+            "--grant".into(),
+            "x".into()
+        ]));
+        assert!(argv_carries_grant(&["--grant=x".into()]));
+        assert!(!argv_carries_grant(&["--grant-file".into(), "f".into()]));
+        let dir = std::env::temp_dir().join(format!("e2e-grant-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("grant.txt");
+        std::fs::write(&path, "tok123\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(
+                load_grant(Some(&path)).is_err(),
+                "world-readable grant file refused"
+            );
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert_eq!(load_grant(Some(&path)).unwrap().as_deref(), Some("tok123"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

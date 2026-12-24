@@ -274,18 +274,12 @@ pub fn checkpoint_message_v3(
 }
 
 fn hex_encode(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{:02x}", x)).collect()
+    ontology_core::hex_encode(b)
 }
 
 fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
-    let s = s.trim();
-    if !s.len().is_multiple_of(2) || !s.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err("not hex".into());
-    }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|e| e.to_string()))
-        .collect()
+    // Canonical hex (canon S1); trim preserved from prior local helper.
+    ontology_core::hex_decode(s.trim()).ok_or_else(|| "not hex".to_string())
 }
 
 /// Whether a host checkpoint key is configured via

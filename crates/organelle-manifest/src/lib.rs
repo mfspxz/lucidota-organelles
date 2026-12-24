@@ -13,7 +13,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 pub mod painprev;
-use sha2::{Digest, Sha256};
 
 /// Schema version of this manifest format. Bumped only on breaking change.
 pub const MANIFEST_SCHEMA_VERSION: &str = "1";
@@ -1222,12 +1221,9 @@ pub fn canonical_value(v: &Value) -> Value {
     }
 }
 
-/// SHA-256 hex of bytes.
-pub fn sha256_hex(data: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(data);
-    hex::encode(h.finalize())
-}
+/// SHA-256 hex of bytes. Shim to the canonical ontology-core
+/// implementation (canon S1) — same digest, one implementation.
+pub use ontology_core::sha256_hex;
 
 /// SHA-256 hex of a value's canonical JSON.
 pub fn hash_value(v: &Value) -> String {

@@ -10,8 +10,15 @@
 //! synced on create) BEFORE Ok returns, so the durable receipt never
 //! claims an append the ledger lost. An entry carrying a non-empty
 //! string `idempotency_key` dedups against the existing ledger: a
-//! retry returns the original `entry_hash` with `duplicate: true`
-//! and appends no second line. Scan-and-append is atomic under a
+//! retry of the SAME entry returns the original `entry_hash` with
+//! `duplicate: true` and appends no second line; the same key with
+//! a DIFFERENT entry is a squatting conflict and is refused, never
+//! silently dropped. Dedup lookup fails closed: an unreadable or
+//! corrupt (unparseable / torn) ledger refuses the append instead
+//! of appending blind. Lookup is indexed in-process (key -> entry
+//! hash, tail-scan only past the indexed offset), so steady-state
+//! appends are O(1) amortized, not a full O(n) rescan per append.
+//! Scan-and-append is atomic under a
 //! per-path in-process lock (concurrent same-key callers get exactly
 //! one line); cross-process writers to one ledger are out of scope
 //! (single host owns the write root).
@@ -23,7 +30,7 @@ use organelle_manifest::{
 };
 use serde_json::Value;
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -102,22 +109,130 @@ fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// F3: find an existing line whose entry carries `key`; returns its
-/// entry_hash (sha256 of the canonical line incl. newline, matching
-/// the append path). Unparseable lines are skipped for dedup but
-/// never rewritten.
-fn find_idempotent(path: &Path, key: &str) -> Option<String> {
-    let contents = std::fs::read_to_string(path).ok()?;
-    for line in contents.lines() {
-        if let Ok(v) = serde_json::from_str::<Value>(line) {
-            if v["idempotency_key"].as_str() == Some(key) {
-                return Some(organelle_manifest::sha256_hex(
-                    format!("{line}\n").as_bytes(),
+/// In-process idempotency index for one ledger: key -> entry_hash of
+/// the line that claimed it, plus the byte offset already indexed.
+/// Steady-state lookup is a hashmap hit; only bytes appended since
+/// the last index pass are scanned (tail-scan), so appends are O(1)
+/// amortized instead of an O(n) full rescan (O(n^2) over a ledger).
+/// The index is a cache, never truth: a shrunk/replaced file (len <
+/// offset, or inode change) invalidates it and forces a full rescan.
+/// In-place same-length rewrites by another process are outside the
+/// single-host ownership model documented above.
+#[derive(Default)]
+struct IdemIndex {
+    offset: u64,
+    inode: u64,
+    by_key: HashMap<String, String>,
+}
+
+fn idem_index() -> &'static Mutex<HashMap<PathBuf, IdemIndex>> {
+    static INDEX: OnceLock<Mutex<HashMap<PathBuf, IdemIndex>>> = OnceLock::new();
+    INDEX.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(unix)]
+fn inode_of(md: &std::fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    md.ino()
+}
+#[cfg(not(unix))]
+fn inode_of(_md: &std::fs::Metadata) -> u64 {
+    0
+}
+
+/// F3/WAVE4-4: resolve `key` against the ledger, fail-closed.
+/// Ok(Some(hash)) = key already claimed by a line with that
+/// entry_hash; Ok(None) = key free (incl. ledger not yet created);
+/// Err = ledger unreadable/corrupt — caller must refuse, never
+/// append blind (the old `.ok()?` fail-open duplicated entries
+/// whenever the read failed, and skipped unparseable lines that
+/// might have carried the key).
+fn find_idempotent(path: &Path, key: &str) -> Result<Option<String>, OrganelleError> {
+    let md = match std::fs::metadata(path) {
+        Ok(md) => md,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(OrganelleError::failed(format!(
+                "idempotency check failed (refusing append): {e}"
+            )))
+        }
+    };
+    let mut map = idem_index().lock().unwrap();
+    let idx = map.entry(path.to_path_buf()).or_default();
+    if md.len() < idx.offset || (idx.inode != 0 && inode_of(&md) != idx.inode) {
+        *idx = IdemIndex::default();
+    }
+    if md.len() > idx.offset {
+        let mut file = std::fs::File::open(path).map_err(|e| {
+            OrganelleError::failed(format!("idempotency check failed (refusing append): {e}"))
+        })?;
+        file.seek(SeekFrom::Start(idx.offset)).map_err(|e| {
+            OrganelleError::failed(format!("idempotency check failed (refusing append): {e}"))
+        })?;
+        // Scan only the unindexed tail, streaming (no whole-file read).
+        let mut reader = BufReader::new(file.take(md.len() - idx.offset));
+        let mut consumed: u64 = 0;
+        loop {
+            let mut raw = Vec::new();
+            let n = reader.read_until(b'\n', &mut raw).map_err(|e| {
+                OrganelleError::failed(format!(
+                    "idempotency check failed (refusing append): {e}"
+                ))
+            })?;
+            if n == 0 {
+                break;
+            }
+            if !raw.ends_with(b"\n") {
+                // Torn/partial last line: it may carry the key; fail closed.
+                return Err(OrganelleError::failed(
+                    "idempotency check failed (refusing append): torn final ledger line",
                 ));
+            }
+            let line = std::str::from_utf8(&raw[..raw.len() - 1]).map_err(|_| {
+                OrganelleError::failed(
+                    "idempotency check failed (refusing append): non-UTF8 ledger line",
+                )
+            })?;
+            if !line.is_empty() {
+                let v: Value = serde_json::from_str(line).map_err(|_| {
+                    OrganelleError::failed(
+                        "idempotency check failed (refusing append): unparseable ledger line",
+                    )
+                })?;
+                if let Some(k) = v["idempotency_key"].as_str().filter(|k| !k.is_empty()) {
+                    // First claim wins; a later same-key line (only
+                    // possible via out-of-band writes) never replaces it.
+                    idx.by_key.entry(k.to_string()).or_insert_with(|| {
+                        organelle_manifest::sha256_hex(&raw)
+                    });
+                }
+            }
+            consumed += n as u64;
+        }
+        idx.offset += consumed;
+        idx.inode = inode_of(&md);
+    }
+    Ok(idx.by_key.get(key).cloned())
+}
+
+/// Record a just-appended line in the index so the next lookup does
+/// not rescan it. Caller holds the per-path lock.
+fn index_appended(path: &Path, key: Option<&str>, entry_hash: &str, line_len: u64) {
+    let mut map = idem_index().lock().unwrap();
+    let idx = map.entry(path.to_path_buf()).or_default();
+    if let Ok(md) = std::fs::metadata(path) {
+        // Only advance when the index was current before this append;
+        // otherwise leave offset behind and let the tail-scan catch up.
+        if idx.offset + line_len == md.len() {
+            idx.offset = md.len();
+            idx.inode = inode_of(&md);
+            if let Some(k) = key {
+                idx.by_key
+                    .entry(k.to_string())
+                    .or_insert_with(|| entry_hash.to_string());
             }
         }
     }
-    None
 }
 
 pub struct LedgerAppend {
@@ -159,7 +274,18 @@ impl Organelle for LedgerAppend {
         let lock = path_lock(&approved);
         let _guard = lock.lock().unwrap();
         if let Some(key) = &idem_key {
-            if let Some(original) = find_idempotent(&approved, key) {
+            // Fail-closed: unreadable/corrupt ledger refuses (Err
+            // propagates), it never appends blind.
+            if let Some(original) = find_idempotent(&approved, key)? {
+                if original != entry_hash {
+                    // Squatting: key already claimed by a DIFFERENT
+                    // entry. Refuse loudly; silently returning
+                    // duplicate:true would drop this entry while
+                    // reporting success.
+                    return Err(OrganelleError::failed(format!(
+                        "idempotency conflict: key already claimed by a different entry ({original})"
+                    )));
+                }
                 return Ok(serde_json::json!({
                     "ok": true,
                     "path": approved.to_string_lossy(),
@@ -183,6 +309,7 @@ impl Organelle for LedgerAppend {
             sync_parent_dir(&approved)
                 .map_err(|e| OrganelleError::failed(format!("append dir sync failed: {e}")))?;
         }
+        index_appended(&approved, idem_key.as_deref(), &entry_hash, line.len() as u64);
         Ok(serde_json::json!({
             "ok": true,
             "path": approved.to_string_lossy(),
@@ -441,6 +568,76 @@ mod tests {
         let hash = outs[0]["entry_hash"].clone();
         assert!(outs.iter().all(|o| o["entry_hash"] == hash));
         assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn wave44_squatted_key_different_entry_refused() {
+        let path = tmp_path("squat");
+        let _ = std::fs::remove_file(&path);
+        let h = rooted_host();
+        h.register(organelle()).unwrap();
+        let ctx = CallContext::new("test", vec!["ledger.write".to_string()]);
+        let call = |v: u64| h.call(&ctx, "la", "append", serde_json::json!({
+            "entry": {"v": v, "idempotency_key": "k"}, "ledger_path": path}));
+        call(1).unwrap();
+        // Same key, different entry: conflict, not silent duplicate.
+        let e = call(2).unwrap_err();
+        assert!(e.reason.contains("idempotency conflict"), "{}", e.reason);
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 1);
+        // Negative control: same key + same entry is still a duplicate.
+        let dup = call(1).unwrap().output;
+        assert_eq!(dup["duplicate"], serde_json::json!(true));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn wave44_corrupt_ledger_fails_closed() {
+        // Unparseable existing line might carry the key: refuse, append nothing.
+        for (tag, seed) in [("garbage", "not json\n"), ("torn", "{\"idempotency_key\":\"k\"")] {
+            let path = tmp_path(tag);
+            std::fs::write(&path, seed).unwrap();
+            let h = rooted_host();
+            h.register(organelle()).unwrap();
+            let ctx = CallContext::new("test", vec!["ledger.write".to_string()]);
+            let e = h.call(&ctx, "la", "append", serde_json::json!({
+                "entry": {"v": 1, "idempotency_key": "k"}, "ledger_path": path}))
+                .unwrap_err();
+            assert!(e.reason.contains("refusing append"), "{tag}: {}", e.reason);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), seed);
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    #[test]
+    fn wave44_index_tail_scan_and_external_append() {
+        // Many keyed appends stay correct (index hits), and an
+        // out-of-band appended line is picked up by the tail-scan.
+        let path = tmp_path("index");
+        let _ = std::fs::remove_file(&path);
+        let h = rooted_host();
+        h.register(organelle()).unwrap();
+        let ctx = CallContext::new("test", vec!["ledger.write".to_string()]);
+        for i in 0..50 {
+            let out = h.call(&ctx, "la", "append", serde_json::json!({
+                "entry": {"v": i, "idempotency_key": format!("k-{i}")}, "ledger_path": path}))
+                .unwrap().output;
+            assert_eq!(out["duplicate"], serde_json::json!(false));
+        }
+        // Retry of an early key: duplicate via index, no new line.
+        let dup = h.call(&ctx, "la", "append", serde_json::json!({
+            "entry": {"v": 3, "idempotency_key": "k-3"}, "ledger_path": path}))
+            .unwrap().output;
+        assert_eq!(dup["duplicate"], serde_json::json!(true));
+        // Out-of-band append claims k-ext; tail-scan must see it.
+        let ext_line = "{\"idempotency_key\":\"k-ext\",\"v\":9}\n";
+        std::fs::OpenOptions::new().append(true).open(&path).unwrap()
+            .write_all(ext_line.as_bytes()).unwrap();
+        let e = h.call(&ctx, "la", "append", serde_json::json!({
+            "entry": {"v": 10, "idempotency_key": "k-ext"}, "ledger_path": path}))
+            .unwrap_err();
+        assert!(e.reason.contains("idempotency conflict"), "{}", e.reason);
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 51);
         let _ = std::fs::remove_file(&path);
     }
 

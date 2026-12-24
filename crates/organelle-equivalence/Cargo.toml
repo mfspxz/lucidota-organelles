@@ -63,3 +63,10 @@ hex = { workspace = true }
 [dev-dependencies]
 ref-keystore = { path = "../ref-keystore", default-features = false }
 ref-evidence-gate = { path = "../ref-evidence-gate", default-features = false }
+# Canon S0/S1 golden+differential corpus (tests/canon_golden.rs).
+pl = { path = "../pl" }
+ref-guards = { path = "../ref-guards" }
+receipt-choke = { path = "../receipt-choke" }
+ontology-core = { path = "../ontology-core" }
+graphapp = { path = "../graphapp" }
+wreck-protocol = { path = "../wreck-protocol" }

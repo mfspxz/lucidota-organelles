@@ -99,18 +99,12 @@ pub fn key_id(vk: &VerifyingKey) -> String {
 }
 
 fn hex_encode(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{:02x}", x)).collect()
+    ontology_core::hex_encode(b)
 }
 
 fn hex_decode(s: &str) -> Result<Vec<u8>> {
-    let s = s.trim();
-    if !s.len().is_multiple_of(2) {
-        anyhow::bail!("odd-length hex");
-    }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|e| anyhow::anyhow!(e)))
-        .collect()
+    // Canonical hex (canon S1); trim preserved from prior local helper.
+    ontology_core::hex_decode(s.trim()).ok_or_else(|| anyhow::anyhow!("not hex"))
 }
 
 /// Generate a fresh Ed25519 keypair. Refuses to overwrite an existing key —

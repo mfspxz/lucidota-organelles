@@ -1,8 +1,14 @@
 //! e2e-consumer CLI: mint | append | verify | anchor.
-//! Custody gate around mint: see lib docs. Key never via argv,
-//! never generated/stored/logged here.
+//! Custody gates around mint + anchor signing: see lib docs and
+//! ANCHOR-SIGNING.md. Keys AND grant tokens never via argv
+//! (file/env only), never generated/stored/logged here.
+//! Verify honesty: PROVEN only with a MAC-verified signed anchor;
+//! unsigned/no anchor prints CHAIN-CONSISTENT.
 
-use e2e_consumer::{anchor_from_log, append, load_grant_key, mint, verify_claim, Claim};
+use e2e_consumer::{
+    anchor_from_log, append, argv_carries_grant, load_anchor_key, load_grant, load_grant_key, mint,
+    sign_anchor, verify_claim, verify_claim_proven, Claim, SignedAnchor, VerifyLevel,
+};
 use organelle_host::{CallVerdict, ReceiptAnchor};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -15,13 +21,16 @@ fn usage() -> ExitCode {
     eprintln!(
         "usage:\n  e2e-consumer mint --caller <id> [--codon la] --caps ledger.write[,..] \
          [--ttl 300] [--multi-use] [--key-file <600-file>]\n  \
-         e2e-consumer append --base http://127.0.0.1:<port> --grant <token> \
-         --caller <id> --ledger <path> --entry '<json>' [--idempotency-key <k>]\n  \
+         e2e-consumer append --base http://127.0.0.1:<port> [--grant-file <600-file>] \
+         --caller <id> --ledger <path> --entry '<json>' [--idempotency-key <k>] \
+         (grant via --grant-file or ORGANELLE_GRANT env, NEVER argv)\n  \
          e2e-consumer verify --receipt-log <orl1> --receipt-id <id> \
          [--caller <id>] [--codon la] [--op append] [--verdict ok|denied|rejected|failed] \
          [--cap ledger.write] [--ledger <jsonl> --entry-hash <hex> \
-         [--idempotency-key <k>]] [--anchor <file>]\n  \
-         e2e-consumer anchor --receipt-log <orl1> --out <file>"
+         [--idempotency-key <k>]] [--anchor <file>] [--anchor-key-file <600-file>] \
+         (PROVEN only with signed anchor + key; else CHAIN-CONSISTENT)\n  \
+         e2e-consumer anchor --receipt-log <orl1> --out <file> \
+         [--anchor-key-file <600-file>] [--key-id <id>] (unsigned without key: NOT proven-capable)"
     );
     ExitCode::from(2)
 }
@@ -71,9 +80,21 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
+            if argv_carries_grant(&args) {
+                eprintln!("refused: --grant on argv leaks via /proc/history; use --grant-file (600) or ORGANELLE_GRANT env");
+                return ExitCode::from(2);
+            }
+            let grant = match load_grant(flag(&args, "--grant-file").map(PathBuf::from).as_deref())
+            {
+                Ok(g) => g,
+                Err(e) => {
+                    eprintln!("grant: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
             match append(
                 &base,
-                flag(&args, "--grant").as_deref(),
+                grant.as_deref(),
                 &caller,
                 &ledger,
                 entry,
@@ -103,19 +124,36 @@ fn main() -> ExitCode {
             else {
                 return usage();
             };
+            // Anchor may be signed (SignedAnchor JSON) or legacy unsigned.
+            let mut signed_anchor: Option<SignedAnchor> = None;
             let anchor = match flag(&args, "--anchor") {
-                Some(path) => match ReceiptAnchor::load(std::path::Path::new(&path)) {
-                    Ok(a) => Some(a),
-                    Err(e) => {
-                        eprintln!("anchor: {e}");
-                        return ExitCode::FAILURE;
+                Some(path) => {
+                    let raw = match std::fs::read_to_string(&path) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            eprintln!("anchor: {e}");
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                    if let Ok(sa) = serde_json::from_str::<SignedAnchor>(&raw) {
+                        let a = sa.anchor.clone();
+                        signed_anchor = Some(sa);
+                        Some(a)
+                    } else {
+                        match ReceiptAnchor::load(std::path::Path::new(&path)) {
+                            Ok(a) => {
+                                eprintln!("WARNING: unsigned anchor: CHAIN-CONSISTENT at best, never PROVEN");
+                                Some(a)
+                            }
+                            Err(e) => {
+                                eprintln!("anchor: {e}");
+                                return ExitCode::FAILURE;
+                            }
+                        }
                     }
-                },
+                }
                 None => {
-                    eprintln!(
-                        "WARNING: no --anchor: tail truncation of the receipt log \
-                         is UNDETECTABLE in this run"
-                    );
+                    eprintln!("WARNING: no --anchor: tail truncation UNDETECTABLE; CHAIN-CONSISTENT at best");
                     None
                 }
             };
@@ -146,12 +184,34 @@ fn main() -> ExitCode {
                 },
                 anchor: anchor.as_ref(),
             };
-            match verify_claim(std::path::Path::new(&log), &claim) {
-                Ok(r) => {
+            let result = match &signed_anchor {
+                Some(sa) => {
+                    let key_file = flag(&args, "--anchor-key-file").map(PathBuf::from);
+                    match load_anchor_key(key_file.as_deref()) {
+                        Ok(key) => verify_claim_proven(std::path::Path::new(&log), &claim, sa, key),
+                        Err(e) => Err(format!("signed anchor supplied but {e}")),
+                    }
+                }
+                None => verify_claim(std::path::Path::new(&log), &claim)
+                    .map(|r| (r, VerifyLevel::ChainConsistent)),
+            };
+            match result {
+                Ok((r, level)) => {
                     println!(
-                        "PROVEN receipt {} seq {} verdict {:?} caller {} codon {} op {}",
-                        r.id, r.seq, r.verdict, r.caller, r.codon, r.op
+                        "{} receipt {} seq {} verdict {:?} caller {} codon {} op {}",
+                        level.label(),
+                        r.id,
+                        r.seq,
+                        r.verdict,
+                        r.caller,
+                        r.codon,
+                        r.op
                     );
+                    if level == VerifyLevel::ChainConsistent {
+                        eprintln!(
+                            "not PROVEN: needs signed anchor + anchor key (ANCHOR-SIGNING.md)"
+                        );
+                    }
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
@@ -167,7 +227,26 @@ fn main() -> ExitCode {
             };
             match anchor_from_log(std::path::Path::new(&log)) {
                 Ok(anchor) => {
-                    let json = serde_json::to_string_pretty(&anchor).unwrap();
+                    let key_file = flag(&args, "--anchor-key-file").map(PathBuf::from);
+                    let json = if key_file.is_some()
+                        || std::env::var_os("ORGANELLE_ANCHOR_KEY").is_some()
+                    {
+                        match load_anchor_key(key_file.as_deref()) {
+                            Ok(key) => serde_json::to_string_pretty(&sign_anchor(
+                                anchor,
+                                key,
+                                flag(&args, "--key-id"),
+                            ))
+                            .unwrap(),
+                            Err(e) => {
+                                eprintln!("anchor signing refused: {e}");
+                                return ExitCode::FAILURE;
+                            }
+                        }
+                    } else {
+                        eprintln!("WARNING: unsigned anchor: CHAIN-CONSISTENT only, never PROVEN; pass --anchor-key-file to sign");
+                        serde_json::to_string_pretty(&anchor).unwrap()
+                    };
                     if let Err(e) = std::fs::write(&out, &json) {
                         eprintln!("anchor write {out}: {e}");
                         return ExitCode::FAILURE;

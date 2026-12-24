@@ -292,12 +292,7 @@ pub fn content_hash<T: Serialize>(v: &T) -> Result<String, String> {
 
 /// Hex sha256 of raw bytes. The canonical hash for blob provenance:
 /// the entry binds the exact bytes the reader consumed.
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    h.update(bytes);
-    hex::encode(h.finalize())
-}
+pub use ontology_core::sha256_hex;
 
 /// Build one Blob provenance entry for bytes a reader actually fetched.
 /// `id` is the blob's key in the reader's domain (path or object hash);

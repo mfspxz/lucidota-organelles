@@ -989,13 +989,8 @@ impl Vm {
 // ── Hash helpers ────────────────────────────────────────────────────────────
 
 fn sha256_once(data: &[u8]) -> [u8; 32] {
-    use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    h.update(data);
-    let out = h.finalize();
-    let mut hash = [0u8; 32];
-    hash.copy_from_slice(&out);
-    hash
+    // Canonical SHA-256 (canon S1).
+    ontology_core::sha256(data)
 }
 
 fn sha256d(data: &[u8]) -> [u8; 32] {
