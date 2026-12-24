@@ -1012,6 +1012,15 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let ledger_p = dir.join("ledger.jsonl");
         unsafe { std::env::set_var("PL_LEDGER", &ledger_p) };
+        // Hermetic envelope authority key: CI has no ~/workspace/keys.
+        // Test-only fixed key, never a production secret.
+        let sig_key_p = dir.join("PL_SIG_KEY.test");
+        std::fs::write(
+            &sig_key_p,
+            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        )
+        .unwrap();
+        unsafe { std::env::set_var("PL_SIG_KEY", &sig_key_p) };
 
         let host = Host::new();
         host.register(organelle())
