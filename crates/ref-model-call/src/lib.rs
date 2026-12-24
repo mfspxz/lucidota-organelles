@@ -15,6 +15,8 @@ use organelle_manifest::{
 use serde_json::Value;
 use std::sync::Arc;
 
+pub mod validated;
+
 fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
@@ -43,6 +45,25 @@ fn manifest() -> OrganelleManifest {
             }),
             mutation_class: Some(MutationClass::ExternalEffect),
             required_capability: Some("model.call".to_string()),
+        }, Contract {
+            op: "npc_line".to_string(),
+            description: "FGGM validated NPC line: model output is untrusted; only validated {line,topic,confidence} or deterministic authored fallback reaches caller; raw violations quarantined as hashes in receipt".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object", "required": ["npc_id", "topic"],
+                "properties": {
+                    "npc_id": {"type": "string"},
+                    "topic": {"type": "string"},
+                    "context": {"type": "string"},
+                    "context_hash": {"type": "string"},
+                    "allowed_topics": {"type": "array", "items": {"type": "string"}},
+                    "max_chars": {"type": "integer"},
+                    "k": {"type": "integer"},
+                    "deadline_ms": {"type": "integer"},
+                    "model": {"type": "string"}
+                }
+            }),
+            mutation_class: Some(MutationClass::ExternalEffect),
+            required_capability: Some("model.call".to_string()),
         }],
         authority: Authority {
             mutation_class: MutationClass::ExternalEffect,
@@ -61,11 +82,16 @@ fn manifest() -> OrganelleManifest {
 
 pub struct ModelCall {
     manifest: OrganelleManifest,
+    limiter: validated::NpcLimiter,
 }
 
 pub fn organelle() -> Arc<dyn Organelle> {
     Arc::new(ModelCall {
         manifest: manifest(),
+        limiter: validated::NpcLimiter::new(
+            validated::DEFAULT_RATE_LIMIT,
+            validated::DEFAULT_RATE_WINDOW_MS,
+        ),
     })
 }
 
@@ -83,6 +109,101 @@ fn stub_reply(messages: &Value) -> String {
     format!("stub-echo: {last_user}")
 }
 
+impl ModelCall {
+    fn npc_line(&self, host: &dyn HostRef, input: &Value) -> Result<Value, OrganelleError> {
+        let npc_id = input["npc_id"].as_str().unwrap_or("");
+        let topic = input["topic"].as_str().unwrap_or("");
+        if npc_id.is_empty() || topic.is_empty() {
+            return Err(OrganelleError::failed("npc_id and topic required"));
+        }
+        let context = input["context"].as_str().unwrap_or("");
+        let context_hash = input["context_hash"]
+            .as_str()
+            .unwrap_or(context)
+            .to_string();
+        let allowed: Vec<String> = input["allowed_topics"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .filter(|v: &Vec<String>| !v.is_empty())
+            .unwrap_or_else(|| vec!["greeting".into(), "rumour".into(), "farewell".into()]);
+        let max_chars = (input["max_chars"]
+            .as_u64()
+            .unwrap_or(validated::DEFAULT_MAX_CHARS as u64) as usize)
+            .clamp(1, 500);
+        let k = (input["k"].as_u64().unwrap_or(validated::DEFAULT_K as u64) as u32).min(5);
+        let deadline_ms = input["deadline_ms"]
+            .as_u64()
+            .unwrap_or(validated::DEFAULT_DEADLINE_MS)
+            .clamp(1, 30_000);
+        let model = input["model"].as_str().unwrap_or("stub").to_string();
+        let base = std::env::var("MODEL_API_URL")
+            .ok()
+            .filter(|b| !b.trim().is_empty());
+        let url = match &base {
+            Some(b) => {
+                let u = format!("{}/chat/completions", b.trim_end_matches('/'));
+                host.approve_egress(&u)?;
+                Some(u)
+            }
+            None => None,
+        };
+        let req = validated::ValidatedRequest {
+            npc_id,
+            topic,
+            context_hash: &context_hash,
+            allowed_topics: &allowed,
+            max_chars,
+            k,
+            deadline: std::time::Instant::now() + std::time::Duration::from_millis(deadline_ms),
+        };
+        let system = format!(
+            "You are NPC {npc_id}. Reply with ONLY a JSON object {{\"line\": string, \"topic\": one of {allowed:?}, \"confidence\": number 0..1}}. line max {max_chars} chars, topic must be \"{topic}\". No other text."
+        );
+        let (out, receipt) = validated::run(&req, &self.limiter, |_attempt, feedback, token| {
+            let Some(url) = &url else {
+                // Stub path: echo goes through the same validator and
+                // fails it, yielding the authored fallback. Honest.
+                return Ok(format!("stub-echo: {context}"));
+            };
+            let mut messages = vec![
+                serde_json::json!({"role": "system", "content": system}),
+                serde_json::json!({"role": "user", "content": context}),
+            ];
+            if feedback.is_some() {
+                messages.push(serde_json::json!({"role": "user", "content": "invalid_output: respond with only the JSON object described."}));
+            }
+            let body = serde_json::json!({"model": model, "messages": messages});
+            // Transport cancellation: socket timeout = remaining deadline.
+            match ref_common::http_post_json(url, &body, token.remaining_ms().max(1), 1_048_576) {
+                Ok((status, v)) if (200..300).contains(&status) => Ok(v["choices"][0]["message"]
+                    ["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string()),
+                Ok(_) => Err("model_error"),
+                Err(_) if token.is_cancelled() => Err("timeout"),
+                Err(_) => Err("model_error"),
+            }
+        });
+        Ok(serde_json::json!({
+            "line": out.line, "topic": out.topic, "confidence": out.confidence,
+            "stub": base.is_none(),
+            "receipt": {
+                "attempts": receipt.attempts,
+                "violations": receipt.violations,
+                "quarantine_sha256": receipt.quarantine_sha256,
+                "fallback_used": receipt.fallback_used,
+                "state": if receipt.fallback_used { "UNKNOWN" } else { "PROVEN" },
+                "output_sha256": receipt.output_sha256,
+            }
+        }))
+    }
+}
+
 impl Organelle for ModelCall {
     fn manifest(&self) -> OrganelleManifest {
         self.manifest.clone()
@@ -95,6 +216,9 @@ impl Organelle for ModelCall {
         op: &str,
         input: Value,
     ) -> Result<Value, OrganelleError> {
+        if op == "npc_line" {
+            return self.npc_line(host, &input);
+        }
         if op != "chat" {
             return Err(OrganelleError::not_found(format!("unknown op {op}")));
         }
@@ -228,6 +352,83 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(e.verdict, organelle_host::CallVerdict::Denied);
+    }
+
+    #[test]
+    fn npc_line_stub_falls_back_honestly() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        std::env::remove_var("MODEL_API_URL");
+        let h = Host::new();
+        h.register(organelle()).unwrap();
+        let ctx = CallContext::new("test", vec!["model.call".to_string()]);
+        let out = h
+            .call(
+                &ctx,
+                "mc",
+                "npc_line",
+                serde_json::json!({
+                    "npc_id": "marta", "topic": "rumour", "context": "ferry?"
+                }),
+            )
+            .unwrap()
+            .output;
+        assert_eq!(out["stub"], serde_json::json!(true));
+        assert_eq!(out["receipt"]["fallback_used"], serde_json::json!(true));
+        assert_eq!(out["receipt"]["state"], serde_json::json!("UNKNOWN"));
+        assert!(!out["line"].as_str().unwrap().contains("stub-echo"));
+    }
+
+    #[test]
+    fn npc_line_live_valid_and_invalid_quarantined() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        use std::io::{Read, Write};
+        // attempt 1: banned URL line; attempt 2: valid. Retry feedback generic.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for body in [
+                br#"{"choices":[{"message":{"content":"{\"line\":\"see https://evil.example\",\"topic\":\"rumour\",\"confidence\":0.9}"}}]}"#.as_slice(),
+                br#"{"choices":[{"message":{"content":"{\"line\":\"Ferry is late again.\",\"topic\":\"rumour\",\"confidence\":0.7}"}}]}"#.as_slice(),
+            ] {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 16384];
+                let _ = s.read(&mut buf);
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.write_all(body);
+            }
+        });
+        std::env::set_var("MODEL_API_URL", format!("http://127.0.0.1:{port}"));
+        let h = Host::new();
+        h.set_egress_policy(organelle_host::EgressPolicy::allowlist(&["127.0.0.1"]).unwrap());
+        h.register(organelle()).unwrap();
+        let ctx = CallContext::new("test", vec!["model.call".to_string()]);
+        let out = h
+            .call(
+                &ctx,
+                "mc",
+                "npc_line",
+                serde_json::json!({
+                    "npc_id": "marta", "topic": "rumour", "context": "ferry?", "model": "t"
+                }),
+            )
+            .unwrap()
+            .output;
+        std::env::remove_var("MODEL_API_URL");
+        assert_eq!(out["line"], serde_json::json!("Ferry is late again."));
+        assert_eq!(out["receipt"]["attempts"], serde_json::json!(2));
+        assert_eq!(
+            out["receipt"]["violations"],
+            serde_json::json!(["banned_pattern"])
+        );
+        assert_eq!(
+            out["receipt"]["quarantine_sha256"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(!out.to_string().contains("evil.example"));
     }
 
     #[test]
