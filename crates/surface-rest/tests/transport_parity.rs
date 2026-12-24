@@ -178,9 +178,10 @@ fn unreconciled_unknown_refuses_start_unless_allowed() {
         "{\"op\":\"reserve\",\"key\":\"host:tt:transform:deadbeef:1\",\"reserved_ms\":1}\n",
     )
     .unwrap();
-    let err = build_production_host(config(&root, Profile::Full36, false))
-        .err()
-        .expect("must refuse unreconciled UNKNOWN");
+    let err = match build_production_host(config(&root, Profile::Full36, false)) {
+        Ok(_) => panic!("must refuse unreconciled UNKNOWN"),
+        Err(e) => e,
+    };
     assert!(err.contains("UNKNOWN"), "{err}");
     let host: Arc<organelle_host::Host> =
         build_production_host(config(&root, Profile::Full36, true)).unwrap();
