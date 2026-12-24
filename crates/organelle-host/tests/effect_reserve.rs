@@ -207,10 +207,10 @@ fn reserve_failure_refuses_before_handle() {
     }))
     .unwrap();
     h.__test_break_effect_log();
-    let err = h
-        .call(&ctx(), "pe", "echo", serde_json::json!({ "i": 1 }))
-        .err()
-        .expect("unreservable invocation must be refused");
+    let err = match h.call(&ctx(), "pe", "echo", serde_json::json!({ "i": 1 })) {
+        Ok(_) => panic!("unreservable invocation must be refused"),
+        Err(e) => e,
+    };
     assert_eq!(err.verdict, CallVerdict::Failed);
     assert_eq!(
         calls.load(Ordering::SeqCst),
