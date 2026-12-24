@@ -32,13 +32,13 @@ use std::sync::Arc;
 pub enum Profile {
     /// All 41 organelles (12 original + lane-9 6 + lane-6 17
     ///   + claim-reconciler + pl + pf + WRECK wg/wp + ontology judge).
-    ///   Profile name/env `full36` retained for compatibility; the
-    ///   declared codon set is authority. `pl` registers only in its
-    ///   gated form (`organelle_with_ledger`, lane3e) with an explicit
-    ///   ledger path under an approved write root (patch 0011).
-    ///   `wg` registers only via `govern_organelle_with_key` with an
-    ///   explicit seal key from controlled custody (sovereignty
-    ///   build 1); no env/default key fallback in composition.
+    ///     Profile name/env `full36` retained for compatibility; the
+    ///     declared codon set is authority. `pl` registers only in its
+    ///     gated form (`organelle_with_ledger`, lane3e) with an explicit
+    ///     ledger path under an approved write root (patch 0011).
+    ///     `wg` registers only via `govern_organelle_with_key` with an
+    ///     explicit seal key from controlled custody (sovereignty
+    ///     build 1); no env/default key fallback in composition.
     Full36,
     /// The 13 organelles the MCP stdio bin shipped with (12 original +
     /// ontology judge).
