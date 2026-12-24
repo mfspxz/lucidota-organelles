@@ -2,10 +2,17 @@
 
 ## Honesty rule
 `verify` prints **PROVEN** only when a keyed/signed anchor's MAC
-verifies AND the chain contains the pinned (seq, head_id, count).
-Unsigned anchor or no anchor = **CHAIN-CONSISTENT** only: a full
-log rewrite can fake an unsigned anchor to match. Never upgrade
-the label in reports, receipts, or UI copy.
+verifies, the chain contains the pinned (seq, head_id, count),
+AND the receipt is inside the anchored prefix
+(`receipt.seq <= anchor.seq`) — the prev-link chain binds that
+prefix to the pinned head. A post-anchor receipt
+(`seq > anchor.seq`) is **CHAIN-CONSISTENT** at best even under a
+valid signed anchor: the anchor attests nothing after its head,
+and anyone holding the log can append correctly-linked forged
+records there. Re-anchor at a later head to prove later
+receipts. Unsigned anchor or no anchor = **CHAIN-CONSISTENT**
+only: a full log rewrite can fake an unsigned anchor to match.
+Never upgrade the label in reports, receipts, or UI copy.
 
 ## Format v1
 `SignedAnchor { anchor: ReceiptAnchor, alg: "hmac-sha256",

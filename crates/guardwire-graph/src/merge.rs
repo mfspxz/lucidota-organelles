@@ -641,7 +641,7 @@ pub fn materialize(
         .get("hash")
         .and_then(|v| v.as_str())
         .map(str::to_string);
-    let record = records::seal(record, head.as_deref());
+    let record = records::seal(record, head.as_deref()).map_err(MaterializeError::Record)?;
 
     Ok(Materialized {
         message: message.map(MaterializedMessage),

@@ -262,7 +262,9 @@ pub fn verify_signed_verdict_bound_pinned(
     pinned_pubkey_hex: &str,
 ) -> Result<GateVerdict, ComposeError> {
     if sv.signer_role != pinned_role
-        || !sv.signer_pubkey.eq_ignore_ascii_case(pinned_pubkey_hex.trim())
+        || !sv
+            .signer_pubkey
+            .eq_ignore_ascii_case(pinned_pubkey_hex.trim())
     {
         return Err(ComposeError::UnpinnedSigner);
     }
@@ -299,7 +301,12 @@ impl HostVerdictTrust {
         pinned_pubkey_hex: impl Into<String>,
         expected_binding: VerdictBinding,
     ) -> Result<Self, ComposeError> {
-        Self::with_clock(pinned_role, pinned_pubkey_hex, expected_binding, system_now_secs)
+        Self::with_clock(
+            pinned_role,
+            pinned_pubkey_hex,
+            expected_binding,
+            system_now_secs,
+        )
     }
 
     /// As [`HostVerdictTrust::new`] with a host-supplied clock (the
@@ -320,6 +327,27 @@ impl HostVerdictTrust {
         if expected_binding.expires_at <= expected_binding.issued_at {
             return Err(ComposeError::Serde(
                 "expected binding expires_at must exceed issued_at".into(),
+            ));
+        }
+        // Enrollment is an authorization scope, not a label: empty
+        // purpose/caller/operation or a non-digest state binding
+        // would silently widen what a pinned verdict can authorize.
+        for (field, value) in [
+            ("purpose", &expected_binding.purpose),
+            ("caller", &expected_binding.caller),
+            ("operation", &expected_binding.operation),
+        ] {
+            if value.trim().is_empty() {
+                return Err(ComposeError::Serde(format!(
+                    "expected binding {field} must be non-empty"
+                )));
+            }
+        }
+        let digest = hex::decode(expected_binding.state_digest.trim())
+            .map_err(|e| ComposeError::BadHex(e.to_string()))?;
+        if digest.len() != 32 {
+            return Err(ComposeError::Serde(
+                "expected binding state_digest must be 64 hex chars (32 bytes)".into(),
             ));
         }
         Ok(Self {

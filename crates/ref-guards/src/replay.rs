@@ -6,35 +6,17 @@ use serde_json::{json, Value};
 /// (canon S1; the compact in-crate copy that lived here is deleted).
 pub use ontology_core::sha256_hex;
 
-/// Canonical JSON for hashing: object keys sorted recursively, so a digest depends on
-/// content alone — never on map insertion order or serde_json's preserve_order feature
-/// (a workspace-mate enabling it must not be able to change what a hash means).
-pub fn canonical_json(v: &Value) -> String {
-    match v {
-        Value::Object(m) => {
-            let mut ks: Vec<&String> = m.keys().collect();
-            ks.sort();
-            format!(
-                "{{{}}}",
-                ks.iter()
-                    .map(|k| format!(
-                        "{}:{}",
-                        serde_json::to_string(k).unwrap(),
-                        canonical_json(&m[*k])
-                    ))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            )
-        }
-        Value::Array(a) => format!(
-            "[{}]",
-            a.iter().map(canonical_json).collect::<Vec<_>>().join(",")
-        ),
-        _ => v.to_string(),
-    }
+/// Canonical JSON for hashing — shim to the ONE estate construction
+/// (`organelle_manifest::canonical_json_checked`, canon S2). Floats
+/// and u64>i64 are refused (pl rule, D2): a state containing them
+/// cannot be hashed here, exactly as pl/manifest-checked refuse.
+/// D1: bytes are the serde/pl form (`\b`/`\f`); guards already
+/// emitted those bytes, so no guards digest changes.
+pub fn canonical_json(v: &Value) -> Result<String, String> {
+    organelle_manifest::canonical_json_checked(v)
 }
-pub fn canonical_hash(v: &Value) -> String {
-    sha256_hex(canonical_json(v).as_bytes())
+pub fn canonical_hash(v: &Value) -> Result<String, String> {
+    organelle_manifest::hash_value_checked(v)
 }
 fn unescape(s: &str) -> String {
     s.replace("~1", "/").replace("~0", "~")
@@ -252,7 +234,7 @@ impl ConstraintLog {
             }
             for op in ops {
                 if let Some(tag) = op.get("_from_sha256").and_then(|v| v.as_str()) {
-                    if canonical_hash(state) != tag {
+                    if canonical_hash(state)? != tag {
                         return Err("snapshot base hash mismatch".into());
                     }
                 }
@@ -261,7 +243,9 @@ impl ConstraintLog {
         apply_patch(state, patch)
     }
     /// A compaction snapshot: replace the whole state, tagged with the replaced state's hash.
-    pub fn snapshot_patch(from: &Value, to: &Value) -> Value {
-        json!([{ "op": "replace", "path": "", "value": to, "_from_sha256": canonical_hash(from) }])
+    pub fn snapshot_patch(from: &Value, to: &Value) -> Result<Value, String> {
+        Ok(
+            json!([{ "op": "replace", "path": "", "value": to, "_from_sha256": canonical_hash(from)? }]),
+        )
     }
 }

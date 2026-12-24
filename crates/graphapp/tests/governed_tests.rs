@@ -177,7 +177,7 @@ fn smuggled_field_fails_admission_even_when_resealed() {
         let mut m = e.clone();
         m.remove("prev_hash");
         m.remove("hash");
-        let sealed = ref_guards::records::seal(m, head.as_deref());
+        let sealed = ref_guards::records::seal(m, head.as_deref()).unwrap();
         head = sealed["hash"].as_str().map(str::to_string);
         *e = sealed;
     }

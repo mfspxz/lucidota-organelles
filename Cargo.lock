@@ -1720,6 +1720,8 @@ dependencies = [
  "ref-text-transform",
  "ref-time-oracle",
  "ref-verified-context",
+ "serde",
+ "serde_json",
  "wreck-govern",
  "wreck-ports",
 ]
@@ -2396,6 +2398,7 @@ version = "1.0.0"
 dependencies = [
  "hmac 0.12.1",
  "ontology-core",
+ "organelle-manifest",
  "serde_json",
  "sha2 0.10.9",
 ]

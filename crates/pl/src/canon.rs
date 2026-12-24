@@ -125,6 +125,8 @@ mod tests {
         let corpus: Vec<Value> = vec![
             json!({"z":1,"a":{"y":2,"b":3}}),
             json!({"s":"héllo\n\t\"\\","n":-42,"b":true,"x":null}),
+            // D1 (canon S2): \b/\f serde escaping, unified.
+            json!({"s":"\u{8}\u{c}\u{1}\u{1f}"}),
             json!({"deep":{"a":[{"k":1},{"k":2}],"empty":{},"arr":[]}}),
             json!({"max":9223372036854775807i64,"min":-9223372036854775808i64,"zero":0}),
             json!({"unicode_key_é":1,"a":2,"Z":3}),

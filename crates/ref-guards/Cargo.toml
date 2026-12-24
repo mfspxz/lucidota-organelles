@@ -11,3 +11,4 @@ serde_json = { workspace = true }
 hmac = "0.12"
 sha2 = { workspace = true }
 ontology-core = { path = "../ontology-core" }
+organelle-manifest = { workspace = true }

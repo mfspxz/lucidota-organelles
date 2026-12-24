@@ -2,8 +2,11 @@
 //! Custody gates around mint + anchor signing: see lib docs and
 //! ANCHOR-SIGNING.md. Keys AND grant tokens never via argv
 //! (file/env only), never generated/stored/logged here.
-//! Verify honesty: PROVEN only with a MAC-verified signed anchor;
-//! unsigned/no anchor prints CHAIN-CONSISTENT.
+//! Verify honesty: PROVEN only with a MAC-verified signed anchor
+//! AND a receipt in the anchored prefix (seq <= anchor.seq);
+//! unsigned/no anchor, or a post-anchor receipt, prints
+//! CHAIN-CONSISTENT (anyone can append forged records after the
+//! anchored head).
 
 use e2e_consumer::{
     anchor_from_log, append, argv_carries_grant, load_anchor_key, load_grant, load_grant_key, mint,
@@ -28,7 +31,8 @@ fn usage() -> ExitCode {
          [--caller <id>] [--codon la] [--op append] [--verdict ok|denied|rejected|failed] \
          [--cap ledger.write] [--ledger <jsonl> --entry-hash <hex> \
          [--idempotency-key <k>]] [--anchor <file>] [--anchor-key-file <600-file>] \
-         (PROVEN only with signed anchor + key; else CHAIN-CONSISTENT)\n  \
+         (PROVEN only with signed anchor + key + receipt seq <= anchor.seq; \
+         post-anchor/unsigned/none = CHAIN-CONSISTENT)\n  \
          e2e-consumer anchor --receipt-log <orl1> --out <file> \
          [--anchor-key-file <600-file>] [--key-id <id>] (unsigned without key: NOT proven-capable)"
     );
@@ -208,9 +212,20 @@ fn main() -> ExitCode {
                         r.op
                     );
                     if level == VerifyLevel::ChainConsistent {
-                        eprintln!(
-                            "not PROVEN: needs signed anchor + anchor key (ANCHOR-SIGNING.md)"
-                        );
+                        match &signed_anchor {
+                            // Signed anchor verified but receipt is
+                            // past its head: the anchor attests the
+                            // prefix only; re-anchor to prove it.
+                            Some(sa) if r.seq > sa.anchor.seq => eprintln!(
+                                "not PROVEN: receipt seq {} is post-anchor (anchor.seq {}); \
+                                 signed anchor proves the prefix only — re-anchor at a \
+                                 later head to prove this receipt (ANCHOR-SIGNING.md)",
+                                r.seq, sa.anchor.seq
+                            ),
+                            _ => eprintln!(
+                                "not PROVEN: needs signed anchor + anchor key (ANCHOR-SIGNING.md)"
+                            ),
+                        }
                     }
                     ExitCode::SUCCESS
                 }

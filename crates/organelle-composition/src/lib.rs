@@ -15,6 +15,13 @@
 //!   attached (under an approved write root) before any organelle is
 //!   registered, so registration receipts are durable too;
 //! - egress is deny-all unless the config names an allowlist;
+//! - `vc` (verified-context, row 30) registers via
+//!   `organelle_with_trust` only when host config enrolls a
+//!   [`VerifiedContextTrust`] (env/file, see
+//!   [`production_config_from_env`]); absent enrollment registers
+//!   the fail-closed shell that refuses every verification, and
+//!   malformed/stale enrollment refuses startup — never a silent
+//!   downgrade to the shell, never caller-supplied trust;
 //! - the ontology judge's evidence store is `Empty` (fail-closed) or
 //!   `Provisioned` — a fixture store is unrepresentable in
 //!   [`ProductionConfig`]. The harness fixture path lives behind the
@@ -24,6 +31,12 @@
 use organelle_host::{EgressPolicy, Host, HostRef};
 use std::path::PathBuf;
 use std::sync::Arc;
+
+/// Host-enrolled trust root for `vc` bound-verdict verification
+/// (row 30): pinned role/pubkey + expected binding + host clock.
+/// Re-exported so config constructors name one type. Custody:
+/// `docs/VC-TRUST-CUSTODY.md` in this repo.
+pub use ref_verified_context::HostVerdictTrust as VerifiedContextTrust;
 
 /// Which registration set the host carries. The 25-codon delta between
 /// the profiles is exactly the set that was previously reachable
@@ -144,6 +157,15 @@ pub struct ProductionConfig {
     /// `WRECK_SEAL_KEY` (64 hex) into this field or refuses.
     /// Mcp13 does not register `wg`/`wp` and may leave `None`.
     pub wreck_seal_key: Option<[u8; 32]>,
+    /// Row-30 `vc` trust enrollment. `Some` registers
+    /// `organelle_with_trust` (positive verification path); `None`
+    /// registers the fail-closed shell (every verification
+    /// refused). Only meaningful for [`Profile::Full36`] (the only
+    /// profile registering `vc`): supplying it for Mcp13 refuses
+    /// startup rather than silently dropping operator intent.
+    /// The pinned pubkey is public; the binding is a short-lived
+    /// authorization scope — see custody spec.
+    pub vc_trust: Option<VerifiedContextTrust>,
     pub evidence_store: EvidenceStore,
 }
 
@@ -188,6 +210,7 @@ struct BuildParams {
     allow_unreconciled_effects: bool,
     pl_ledger_path: Option<PathBuf>,
     wreck_seal_key: Option<[u8; 32]>,
+    vc_trust: Option<VerifiedContextTrust>,
     judge_store: JudgeStore,
 }
 
@@ -216,6 +239,12 @@ pub fn build_production_host(cfg: ProductionConfig) -> Result<Arc<Host>, String>
                 .to_string(),
         );
     }
+    if cfg.profile == Profile::Mcp13 && cfg.vc_trust.is_some() {
+        return Err(
+            "production composition: vc_trust supplied but profile mcp13 does not register vc; refusing to silently drop trust enrollment"
+                .to_string(),
+        );
+    }
     let judge_store = match cfg.evidence_store {
         EvidenceStore::Empty => JudgeStore::Empty,
         EvidenceStore::Provisioned(store) => JudgeStore::Provisioned(store),
@@ -233,6 +262,7 @@ pub fn build_production_host(cfg: ProductionConfig) -> Result<Arc<Host>, String>
         allow_unreconciled_effects: cfg.allow_unreconciled_effects,
         pl_ledger_path: cfg.pl_ledger_path,
         wreck_seal_key: cfg.wreck_seal_key,
+        vc_trust: cfg.vc_trust,
         judge_store,
     })
 }
@@ -254,6 +284,9 @@ pub fn build_fixture_host(cfg: FixtureConfig) -> Result<Arc<Host>, String> {
         allow_unreconciled_effects: false,
         pl_ledger_path: Some(cfg.pl_ledger_path),
         wreck_seal_key: Some(cfg.wreck_seal_key),
+        // Fixture host enrolls no vc trust: fail-closed shell,
+        // exactly the historical harness behavior.
+        vc_trust: None,
         judge_store: JudgeStore::Fixture(cfg.fixture_store),
     })
 }
@@ -322,25 +355,39 @@ fn build(params: BuildParams) -> Result<Arc<Host>, String> {
     }
     register_profile(
         &host,
-        params.profile,
-        &params.outbox_dir,
-        &params.cas_dir,
-        pl_ledger_path.as_deref(),
-        params.wreck_seal_key,
-        params.judge_store,
+        RegisterParams {
+            profile: params.profile,
+            outbox_dir: &params.outbox_dir,
+            cas_dir: &params.cas_dir,
+            pl_ledger_path: pl_ledger_path.as_deref(),
+            wreck_seal_key: params.wreck_seal_key,
+            vc_trust: params.vc_trust,
+            judge_store: params.judge_store,
+        },
     )?;
     Ok(host)
 }
 
-fn register_profile(
-    host: &Host,
+struct RegisterParams<'a> {
     profile: Profile,
-    outbox_dir: &str,
-    cas_dir: &str,
-    pl_ledger_path: Option<&std::path::Path>,
+    outbox_dir: &'a str,
+    cas_dir: &'a str,
+    pl_ledger_path: Option<&'a std::path::Path>,
     wreck_seal_key: Option<[u8; 32]>,
+    vc_trust: Option<VerifiedContextTrust>,
     judge_store: JudgeStore,
-) -> Result<(), String> {
+}
+
+fn register_profile(host: &Host, params: RegisterParams) -> Result<(), String> {
+    let RegisterParams {
+        profile,
+        outbox_dir,
+        cas_dir,
+        pl_ledger_path,
+        wreck_seal_key,
+        vc_trust,
+        judge_store,
+    } = params;
     macro_rules! reg {
         ($codon:expr, $organelle:expr) => {
             host.register($organelle)
@@ -390,7 +437,13 @@ fn register_profile(
         reg!("pg", ref_policy_gate::organelle());
         reg!("rr", ref_replay_registry::organelle());
         reg!("tj", ref_template_engine::organelle());
-        reg!("vc", ref_verified_context::organelle());
+        // Row 30: host-enrolled trust or fail-closed shell. Trust
+        // arrives by construction from host config only; the op
+        // surface refuses caller-supplied pin/binding/clock.
+        match vc_trust {
+            Some(trust) => reg!("vc", ref_verified_context::organelle_with_trust(trust)),
+            None => reg!("vc", ref_verified_context::organelle()),
+        }
         // Claim reconciler: membrane-bound already (open-store approves
         // path under caller write roots, grant tokens, Candidate valence).
         reg!("cr", claim_reconciler::organelle());
@@ -475,6 +528,14 @@ pub struct EnvConfig {
 /// `WRECK_SEAL_KEY` (64 hex) required iff resolved profile is
 /// `full36` including defaulted; malformed always refused,
 /// including for `mcp13` when present (fail-closed custody).
+/// Row-30 `vc` trust (optional enrollment, fail-closed):
+/// `ORGANELLE_VC_TRUST_FILE` (path to trust JSON) XOR
+/// `ORGANELLE_VC_TRUST_JSON` (inline trust JSON); both set, empty,
+/// unreadable, malformed, wrong-version, or stale/not-yet-valid
+/// binding all refuse startup in every profile — present-but-bad
+/// enrollment never downgrades to the shell. Both absent =
+/// no enrollment, `vc` registers as the fail-closed shell.
+/// Trust JSON schema + custody: `docs/VC-TRUST-CUSTODY.md`.
 pub fn production_config_from_env(default_profile: Option<Profile>) -> Result<EnvConfig, String> {
     production_config_from_map(default_profile, &|name| std::env::var(name).ok())
 }
@@ -579,6 +640,31 @@ pub fn production_config_from_map(
         }
         None => None,
     };
+    let vc_trust = match (
+        get("ORGANELLE_VC_TRUST_FILE"),
+        get("ORGANELLE_VC_TRUST_JSON"),
+    ) {
+        (Some(_), Some(_)) => {
+            return Err(
+                "ORGANELLE_VC_TRUST_FILE and ORGANELLE_VC_TRUST_JSON are mutually exclusive".into(),
+            )
+        }
+        (Some(path), None) => {
+            if path.trim().is_empty() {
+                return Err("ORGANELLE_VC_TRUST_FILE must name a trust file".into());
+            }
+            Some(verified_context_trust_from_file(std::path::Path::new(
+                path.trim(),
+            ))?)
+        }
+        (None, Some(json)) => {
+            if json.trim().is_empty() {
+                return Err("ORGANELLE_VC_TRUST_JSON must contain trust JSON".into());
+            }
+            Some(verified_context_trust_from_json(&json)?)
+        }
+        (None, None) => None,
+    };
     let (grant_key, grant_key_was_random) = match get("ORGANELLE_GRANT_KEY") {
         None => (None, true),
         Some(hex_key) => {
@@ -608,9 +694,114 @@ pub fn production_config_from_map(
                 .unwrap_or(false),
             pl_ledger_path,
             wreck_seal_key,
+            vc_trust,
             evidence_store: EvidenceStore::Empty,
         },
         grant_key_was_random,
         profile_was_defaulted,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Row-30 vc trust enrollment (host config file / inline JSON)
+// ---------------------------------------------------------------------------
+
+/// On-disk / inline trust enrollment. `deny_unknown_fields`: a typo'd
+/// field is a refused enrollment, not a silently ignored one. There
+/// is deliberately no secret field — the pin is a public key; any
+/// private-key material in this file is a custody violation and,
+/// being an unknown field, refuses startup.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VcTrustFile {
+    version: u32,
+    pinned_role: ref_keystore::KeyRole,
+    pinned_pubkey_hex: String,
+    expected_binding: ref_verified_context::VerdictBinding,
+}
+
+/// Clock-skew allowance for `issued_at` at enrollment (seconds).
+const VC_TRUST_SKEW_SECS: u64 = 300;
+/// Trust files are small; anything larger is not a trust file.
+const VC_TRUST_MAX_BYTES: u64 = 64 * 1024;
+
+/// Parse + validate a row-30 trust enrollment from JSON text.
+/// Fail-closed: wrong version, bad pubkey, empty/widened binding
+/// fields, non-digest state binding, expired binding, or
+/// not-yet-valid binding (beyond skew) all refuse. The returned
+/// trust verifies against the host system clock.
+pub fn verified_context_trust_from_json(json: &str) -> Result<VerifiedContextTrust, String> {
+    let parsed: VcTrustFile = serde_json::from_str(json)
+        .map_err(|e| format!("vc trust enrollment is not valid trust JSON: {e}"))?;
+    if parsed.version != 1 {
+        return Err(format!(
+            "vc trust enrollment version must be 1, got {}",
+            parsed.version
+        ));
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let binding = &parsed.expected_binding;
+    if binding.expires_at <= now {
+        return Err(
+            "vc trust enrollment binding is expired (stale enrollment refuses startup; re-enroll a current binding)"
+                .into(),
+        );
+    }
+    if binding.issued_at > now.saturating_add(VC_TRUST_SKEW_SECS) {
+        return Err(
+            "vc trust enrollment binding is not yet valid (issued_at beyond clock-skew allowance)"
+                .into(),
+        );
+    }
+    VerifiedContextTrust::new(
+        parsed.pinned_role,
+        parsed.pinned_pubkey_hex,
+        parsed.expected_binding,
+    )
+    .map_err(|e| format!("vc trust enrollment refused: {e}"))
+}
+
+/// Load a row-30 trust enrollment from a host config file.
+/// Integrity custody (the pin is public, but whoever can write this
+/// file chooses the trust root): symlinks refused, regular file
+/// only, size-capped, group/world-writable refused on Unix.
+pub fn verified_context_trust_from_file(
+    path: &std::path::Path,
+) -> Result<VerifiedContextTrust, String> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("vc trust file {} unreadable: {e}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "vc trust file {} is a symlink; enrollment must be a regular file under operator custody",
+            path.display()
+        ));
+    }
+    if !meta.is_file() {
+        return Err(format!(
+            "vc trust file {} is not a regular file",
+            path.display()
+        ));
+    }
+    if meta.len() > VC_TRUST_MAX_BYTES {
+        return Err(format!(
+            "vc trust file {} exceeds {VC_TRUST_MAX_BYTES} bytes",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o022 != 0 {
+            return Err(format!(
+                "vc trust file {} is group/world-writable; trust-root custody requires owner-only write",
+                path.display()
+            ));
+        }
+    }
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("vc trust file {} unreadable: {e}", path.display()))?;
+    verified_context_trust_from_json(&text)
 }

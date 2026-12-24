@@ -311,7 +311,7 @@ fn hardening_snapshot_patch_carries_a_real_sha256() {
         replay::sha256_hex(b"abc"),
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
-    let p = replay::ConstraintLog::snapshot_patch(&json!({"a": 1}), &json!({"a": 2}));
+    let p = replay::ConstraintLog::snapshot_patch(&json!({"a": 1}), &json!({"a": 2})).unwrap();
     let tag = p[0].get("_from_sha256").unwrap().as_str().unwrap();
     assert_eq!(tag.len(), 64);
     assert_eq!(
@@ -650,14 +650,16 @@ fn convergence_clarify_records_and_snapshot_enforcement() {
             ("id".into(), json!("d1")),
         ]),
         None,
-    );
+    )
+    .unwrap();
     let r2 = records::seal(
         serde_json::Map::from_iter([
             ("kind".into(), json!("decision")),
             ("id".into(), json!("d2")),
         ]),
         r1["hash"].as_str(),
-    );
+    )
+    .unwrap();
     assert_eq!(records::verify_chain(&[r1.clone(), r2.clone()]), Ok(2));
     let mut bad = r2.clone();
     bad.insert("extra".into(), json!(true));
@@ -689,10 +691,9 @@ fn convergence_clarify_records_and_snapshot_enforcement() {
     .is_err());
     // Snapshot enforcement: a snapshot patch taken against state A must not replay over state B.
     let mut log = replay::ConstraintLog::new(json!({"v": 1}));
-    log.append(replay::ConstraintLog::snapshot_patch(
-        &json!({"v": 1}),
-        &json!({"v": 2}),
-    ))
+    log.append(
+        replay::ConstraintLog::snapshot_patch(&json!({"v": 1}), &json!({"v": 2})).unwrap(),
+    )
     .unwrap();
     assert_eq!(log.replay().unwrap(), json!({"v": 2}));
     let mut wrong = replay::ConstraintLog::new(json!({"v": 99}));

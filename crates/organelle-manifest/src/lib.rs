@@ -1148,7 +1148,15 @@ pub fn hash_value_checked(v: &Value) -> Result<String, String> {
 }
 
 /// Canonical JSON: object keys sorted recursively, no whitespace.
-/// Used for receipt content-addressing and cross-transport equivalence.
+/// THE estate byte construction (canon S2): string escaping is the
+/// serde/pl form (`\b`/`\f`, not `\u0008`/`\u000c` — D1 break:
+/// manifest preimages containing U+0008/U+000C change bytes/digest,
+/// every other value is byte-identical to S0). ref-guards and
+/// ref-device-discovery shim here (checked); pl constructs the same
+/// bytes via serde (wasm core cannot link this crate) and the
+/// differential corpus in organelle-equivalence/tests/canon_golden.rs
+/// proves byte-identity. Used for receipt content-addressing and
+/// cross-transport equivalence.
 /// NOTE: infallible legacy form — it will serialize floats/u64>i64 that
 /// the canonical number rule refuses. Prefer [`canonical_json_checked`]
 /// for anything hashed; this form remains for already-validated values.
@@ -1164,6 +1172,8 @@ pub fn canonical_json(v: &Value) -> String {
                     match c {
                         '"' => out.push_str("\\\""),
                         '\\' => out.push_str("\\\\"),
+                        '\u{8}' => out.push_str("\\b"),
+                        '\u{c}' => out.push_str("\\f"),
                         '\n' => out.push_str("\\n"),
                         '\r' => out.push_str("\\r"),
                         '\t' => out.push_str("\\t"),
@@ -1505,6 +1515,11 @@ mod tests {
         let b = serde_json::json!({"a": {"b": "x", "y": [3,2]}, "z": 1});
         assert_eq!(canonical_json(&a), canonical_json(&b));
         assert_eq!(canonical_json(&a), r#"{"a":{"b":"x","y":[3,2]},"z":1}"#);
+        // D1 (canon S2): \b/\f serde/pl escaping, not \u0008/\u000c.
+        assert_eq!(
+            canonical_json(&serde_json::json!({"s": "\u{8}\u{c}"})),
+            "{\"s\":\"\\b\\f\"}"
+        );
     }
 
     #[test]

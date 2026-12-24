@@ -61,3 +61,12 @@ guardwire-graph = { path = "../guardwire-graph" }
 # pl to crates/pl — single instance, self-contained clone.
 wreck-govern = { path = "../wreck-govern" }
 wreck-ports = { path = "../wreck-ports" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+organelle-host = { workspace = true }
+ref-verified-context = { path = "../ref-verified-context" }
+ref-keystore = { path = "../ref-keystore" }
+ref-evidence-gate = { path = "../ref-evidence-gate" }
+serde_json = { workspace = true }

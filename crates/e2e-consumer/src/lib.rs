@@ -22,7 +22,13 @@
 //!   anyone who can rewrite the log can rewrite an unsigned anchor
 //!   to match. `PROVEN` is reserved for a keyed/signed anchor
 //!   (`SignedAnchor`, HMAC-SHA256) verified with the operator's
-//!   anchor key; see ANCHOR-SIGNING.md for the custody gate.
+//!   anchor key AND a receipt in the anchored prefix
+//!   (`receipt.seq <= anchor.seq`): the anchor pins that prefix
+//!   via the prev-link chain to its head, but says nothing about
+//!   records appended after it — anyone can extend the anchored
+//!   head with correctly-linked forged records, so post-anchor
+//!   receipts are CHAIN-CONSISTENT at best, signed anchor or not.
+//!   See ANCHOR-SIGNING.md for the custody gate.
 //!   Canonicalization is shared code with the host (spec §4a) —
 //!   independence here is process/trust, not code; a golden-vector
 //!   test pins receipt ids so a canon change breaks loudly.
@@ -407,9 +413,12 @@ pub struct Claim<'a> {
 }
 
 /// How strong a successful verification is. `Proven` requires a
-/// verified keyed/signed anchor; everything else is only
-/// `ChainConsistent` (internally consistent chain + optional
-/// unsigned anchor match — a full rewrite can fake both).
+/// verified keyed/signed anchor AND the receipt inside the
+/// anchored prefix (`seq <= anchor.seq`); everything else —
+/// unsigned/no anchor, or a post-anchor receipt — is only
+/// `ChainConsistent` (internally consistent chain; a full rewrite
+/// can fake an unsigned anchor, and anyone can append
+/// correctly-linked forged records after a signed anchor's head).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VerifyLevel {
     ChainConsistent,
@@ -432,6 +441,14 @@ pub fn verify_claim(log_path: &Path, claim: &Claim) -> Result<Receipt, String> {
     if let Some(anchor) = claim.anchor {
         check_anchor(&chain, anchor)?;
     }
+    verify_claim_in_chain(&chain, claim)
+}
+
+/// Claim-field check against an already chain-verified log.
+/// Split out so `verify_claim_proven` judges prefix membership
+/// (seq + position) on the SAME chain snapshot it verified —
+/// no reload, no TOCTOU between check and level assignment.
+fn verify_claim_in_chain(chain: &[Receipt], claim: &Claim) -> Result<Receipt, String> {
     let receipt = chain
         .iter()
         .find(|r| r.id == claim.receipt_id)
@@ -502,7 +519,9 @@ pub fn verify_claim(log_path: &Path, claim: &Claim) -> Result<Receipt, String> {
 
 /// A keyed anchor: `ReceiptAnchor` + HMAC-SHA256 over its canonical
 /// domain-separated encoding. Only a verified `SignedAnchor` can
-/// raise verification to PROVEN. Spec + custody: ANCHOR-SIGNING.md.
+/// raise verification to PROVEN, and only for receipts in its
+/// anchored prefix (`seq <= anchor.seq`). Spec + custody:
+/// ANCHOR-SIGNING.md.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SignedAnchor {
     pub anchor: ReceiptAnchor,
@@ -557,9 +576,18 @@ pub fn verify_signed_anchor(signed: &SignedAnchor, key: [u8; 32]) -> Result<(), 
     })
 }
 
-/// PROVEN-level verification: chain-consistent claim check PLUS a
+/// Signed-anchor verification: chain-consistent claim check PLUS a
 /// MAC-verified signed anchor pinning the chain. This is the ONLY
-/// path that may be reported as PROVEN.
+/// path that may report PROVEN, and only for the anchored prefix:
+/// a receipt with `seq <= anchor.seq` at a position
+/// `< anchor.count` is bound by the prev-link chain to the pinned
+/// head, so it is `Proven`. A post-anchor receipt
+/// (`seq > anchor.seq`, or beyond the pinned count under an
+/// inconsistent anchor) is NOT attested by the anchor — anyone
+/// holding the log can append correctly-linked forged records
+/// after the anchored head — so it downgrades to
+/// `ChainConsistent` even though the anchor MAC verified. To
+/// prove later receipts, re-anchor at a later head.
 pub fn verify_claim_proven(
     log_path: &Path,
     claim: &Claim,
@@ -567,19 +595,20 @@ pub fn verify_claim_proven(
     anchor_key: [u8; 32],
 ) -> Result<(Receipt, VerifyLevel), String> {
     verify_signed_anchor(signed, anchor_key)?;
-    // Re-run the full claim check with the signed anchor pinned.
-    let pinned = Claim {
-        receipt_id: claim.receipt_id,
-        caller: claim.caller,
-        codon: claim.codon,
-        op: claim.op,
-        verdict: claim.verdict,
-        capability: claim.capability,
-        ledger: claim.ledger,
-        anchor: Some(&signed.anchor),
+    // One chain snapshot for anchor pin, claim check, and prefix
+    // membership — the level must describe the chain verified.
+    let chain = load_verified_chain(log_path)?;
+    check_anchor(&chain, &signed.anchor)?;
+    let receipt = verify_claim_in_chain(&chain, claim)?;
+    let position = chain.iter().position(|r| r.id == receipt.id);
+    let in_prefix =
+        receipt.seq <= signed.anchor.seq && position.is_some_and(|p| p < signed.anchor.count);
+    let level = if in_prefix {
+        VerifyLevel::Proven
+    } else {
+        VerifyLevel::ChainConsistent
     };
-    let receipt = verify_claim(log_path, &pinned)?;
-    Ok((receipt, VerifyLevel::Proven))
+    Ok((receipt, level))
 }
 
 /// Anchor check (F5): the chain must still contain the anchored
@@ -700,6 +729,123 @@ mod tests {
         assert!(verify_signed_anchor(&t, key).is_err());
         assert_eq!(VerifyLevel::Proven.label(), "PROVEN");
         assert_eq!(VerifyLevel::ChainConsistent.label(), "CHAIN-CONSISTENT");
+    }
+
+    fn chain_receipt(seq: u64, prev: &str, caller: &str) -> Receipt {
+        let mut r = golden_receipt();
+        r.seq = seq;
+        r.prev = prev.to_string();
+        r.caller = caller.to_string();
+        r.id = r.compute_id();
+        r
+    }
+
+    fn write_orl1(path: &Path, receipts: &[Receipt]) {
+        let mut bytes = Vec::new();
+        for r in receipts {
+            let body = serde_json::to_vec(r).unwrap();
+            bytes.extend_from_slice(b"ORL1");
+            bytes.extend_from_slice(&(body.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(&body);
+        }
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    /// Wave5-1: a signed anchor proves ONLY its prefix
+    /// (`seq <= anchor.seq`). A forged record appended after the
+    /// anchored head — correctly prev-linked, id recomputing
+    /// cleanly, claim fields matching — must downgrade to
+    /// CHAIN-CONSISTENT, never PROVEN. Boundary: seq == anchor.seq
+    /// is PROVEN, seq == anchor.seq + 1 is not.
+    #[test]
+    fn signed_anchor_proves_prefix_only_forged_append_downgrades() {
+        let key = [9u8; 32];
+        let r1 = chain_receipt(1, "GENESIS", "alice");
+        let r2 = chain_receipt(2, &r1.id, "alice");
+        // Operator anchors + signs the chain at seq 2.
+        let signed = sign_anchor(
+            ReceiptAnchor {
+                format: 1,
+                seq: 2,
+                head_id: r2.id.clone(),
+                count: 2,
+                ts: "2026-12-24T00:00:00Z".into(),
+            },
+            key,
+            Some("op-1".into()),
+        );
+        // Attacker with the log appends a forged, correctly-linked
+        // record after the anchored head.
+        let forged = chain_receipt(3, &r2.id, "mallory");
+        let dir = std::env::temp_dir().join(format!("e2e-anchor-prefix-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("receipts.orl1");
+        write_orl1(&log, &[r1.clone(), r2.clone(), forged.clone()]);
+
+        // Anchored prefix, including the boundary head itself: PROVEN.
+        for r in [&r1, &r2] {
+            let claim = Claim {
+                receipt_id: &r.id,
+                caller: Some("alice"),
+                ..Default::default()
+            };
+            let (got, level) = verify_claim_proven(&log, &claim, &signed, key).unwrap();
+            assert_eq!(got.seq, r.seq);
+            assert_eq!(level, VerifyLevel::Proven, "seq {} in prefix", r.seq);
+            assert_eq!(level.label(), "PROVEN");
+        }
+
+        // Post-anchor forged append: chain-consistent, NOT proven,
+        // even with a MAC-verified signed anchor and matching claim.
+        let claim = Claim {
+            receipt_id: &forged.id,
+            caller: Some("mallory"),
+            ..Default::default()
+        };
+        let (got, level) = verify_claim_proven(&log, &claim, &signed, key).unwrap();
+        assert_eq!(got.seq, 3);
+        assert_eq!(level, VerifyLevel::ChainConsistent);
+        assert_eq!(level.label(), "CHAIN-CONSISTENT");
+
+        // Re-anchoring at the later head is the only upgrade path:
+        // the same record under an anchor pinning seq 3 is PROVEN.
+        let reanchored = sign_anchor(
+            ReceiptAnchor {
+                format: 1,
+                seq: 3,
+                head_id: forged.id.clone(),
+                count: 3,
+                ts: "2026-12-24T00:01:00Z".into(),
+            },
+            key,
+            Some("op-1".into()),
+        );
+        let (_, level) = verify_claim_proven(&log, &claim, &reanchored, key).unwrap();
+        assert_eq!(level, VerifyLevel::Proven);
+
+        // Position guard: an (inconsistent) signed anchor whose
+        // pinned count excludes the head's position cannot prove
+        // the head, seq bound notwithstanding.
+        let short_count = sign_anchor(
+            ReceiptAnchor {
+                format: 1,
+                seq: 2,
+                head_id: r2.id.clone(),
+                count: 1,
+                ts: "2026-12-24T00:00:00Z".into(),
+            },
+            key,
+            Some("op-1".into()),
+        );
+        let claim = Claim {
+            receipt_id: &r2.id,
+            caller: Some("alice"),
+            ..Default::default()
+        };
+        let (_, level) = verify_claim_proven(&log, &claim, &short_count, key).unwrap();
+        assert_eq!(level, VerifyLevel::ChainConsistent);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

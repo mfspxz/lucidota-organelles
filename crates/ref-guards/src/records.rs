@@ -9,7 +9,7 @@ use serde_json::{Map, Value};
 
 pub const GENESIS: &str = "GENESIS";
 
-pub fn record_hash(record: &Map<String, Value>) -> String {
+pub fn record_hash(record: &Map<String, Value>) -> Result<String, String> {
     let mut m = record.clone();
     m.remove("hash");
     crate::replay::canonical_hash(&Value::Object(m))
@@ -25,7 +25,7 @@ pub fn verify_chain(entries: &[Map<String, Value>]) -> Result<usize, String> {
             .get("hash")
             .and_then(|v| v.as_str())
             .ok_or_else(|| format!("record {i}: missing hash"))?;
-        if record_hash(e) != h {
+        if record_hash(e)? != h {
             return Err(format!("record {i}: hash mismatch"));
         }
         prev = h.to_string();
@@ -33,14 +33,17 @@ pub fn verify_chain(entries: &[Map<String, Value>]) -> Result<usize, String> {
     Ok(entries.len())
 }
 /// Seal a record for appending: sets prev_hash from the current head and computes hash.
-pub fn seal(mut record: Map<String, Value>, head: Option<&str>) -> Map<String, Value> {
+pub fn seal(
+    mut record: Map<String, Value>,
+    head: Option<&str>,
+) -> Result<Map<String, Value>, String> {
     record.insert(
         "prev_hash".into(),
         Value::String(head.unwrap_or(GENESIS).into()),
     );
-    let h = record_hash(&record);
+    let h = record_hash(&record)?;
     record.insert("hash".into(), Value::String(h));
-    record
+    Ok(record)
 }
 
 /// Admit a record: required fields present and non-empty, nothing outside the allowlist,
@@ -120,7 +123,7 @@ impl DecisionLog {
         let m: Map<String, Value> = serde_json::json!({"seq": self.receipts.len() as u64, "principal": principal,
             "action": action, "resource": resource, "verdict": if allowed { "allow" } else { "deny" }, "reason": reason})
             .as_object().unwrap().clone();
-        let sealed = seal(m, head.as_deref());
+        let sealed = seal(m, head.as_deref()).expect("DecisionLog record is strings/int only");
         let h = sealed.get("hash").unwrap().as_str().unwrap().to_string();
         self.receipts.push(sealed);
         h

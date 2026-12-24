@@ -6,11 +6,12 @@
 //! identical plan. Anything that cannot be dispatched is deferred with a
 //! machine-readable reason, never silently dropped.
 //!
-//! Quota wiring: [`caps_from_limit_sets`] adapts the frozen `fabric-quota`
-//! `LimitSet` interface into [`ConcurrencyCaps`]. It exercises the T041 API
-//! surface; the quota cell's bodies are still pending, so this adapter is
-//! intentionally not unit-tested here (calling it today would hit `todo!()`).
-//! [`plan_dispatch`] is fully tested against hand-built caps.
+//! Quota wiring: [`caps_from_limit_sets`] adapts the `fabric-quota`
+//! `LimitSet` interface into [`ConcurrencyCaps`]: an explicit concurrency
+//! limit wins (including an explicit zero), while an absent, unknown, or
+//! out-of-`u32`-range limit falls back to the caller-supplied default.
+//! [`plan_dispatch`] is tested against hand-built caps and against caps
+//! produced by that fallback path.
 
 use crate::envelope::DispatchEnvelope;
 use fabric_quota::{LimitKind, LimitSet};
@@ -224,9 +225,8 @@ pub fn plan_dispatch(
 /// comes from the `Concurrency` dimension of `global_limits`, defaulting to
 /// `default_global` when unknown.
 ///
-/// NOTE: exercises the T041 interface whose bodies are still `todo!()` in the
-/// quota cell's worktree. Do not call until T041 lands; kept out of unit tests
-/// for that reason.
+/// An explicit `max` of zero is a real cap of zero, not a fallback trigger;
+/// only absent/unknown (`max: None`) or `> u32::MAX` values fall back.
 pub fn caps_from_limit_sets(
     endpoint_limits: &HashMap<EndpointId, LimitSet>,
     global_limits: &LimitSet,
@@ -428,5 +428,350 @@ mod tests {
         assert!(l.release(&ep).is_ok());
         assert!(l.release(&ep).is_err());
         assert_eq!(l.global(), 0);
+    }
+
+    // WAVE5-5: mutation-killing boundary / precedence / fallback tests.
+    // Each assertion pins an exact value or ordering so that flipping a
+    // comparison (>= to >), swapping check precedence, dropping tentative
+    // round counts, or treating explicit zero as "unknown" fails here.
+
+    use fabric_quota::QuotaLimit;
+
+    fn limit_set(kind: LimitKind, max: Option<u64>) -> LimitSet {
+        let mut s = LimitSet::new();
+        s.set(QuotaLimit {
+            kind,
+            max,
+            window_ms: None,
+        });
+        s
+    }
+
+    #[test]
+    fn endpoint_cap_boundary_assigns_at_cap_minus_one_defers_at_cap() {
+        // in_flight = cap-1: exactly one assignment fits; the next candidate
+        // must see the tentative round count and defer with in_flight == cap.
+        let reg = registry_with(&[("ep-1", true)]);
+        let mut caps = ConcurrencyCaps::new(10, 1);
+        caps.set_endpoint(EndpointId::new("ep-1").unwrap(), 2);
+        let mut in_flight = InFlightLedger::new();
+        in_flight.acquire(&EndpointId::new("ep-1").unwrap());
+        let plan = plan_dispatch(
+            vec![cand("t1", "ep-1"), cand("t2", "ep-1")],
+            &reg,
+            &caps,
+            &in_flight,
+        );
+        assert_eq!(plan.assigned_count(), 1);
+        assert_eq!(plan.deferred_count(), 1);
+        assert_eq!(
+            plan.deferred[0].reason,
+            DeferReason::EndpointAtCap {
+                cap: 2,
+                in_flight: 2
+            }
+        );
+        // Zero cap is a hard cap, not "unlimited" and not the default.
+        let mut zero = ConcurrencyCaps::new(10, 5);
+        zero.set_endpoint(EndpointId::new("ep-1").unwrap(), 0);
+        let plan = plan_dispatch(
+            vec![cand("t1", "ep-1")],
+            &reg,
+            &zero,
+            &InFlightLedger::new(),
+        );
+        assert_eq!(plan.assigned_count(), 0);
+        assert_eq!(
+            plan.deferred[0].reason,
+            DeferReason::EndpointAtCap {
+                cap: 0,
+                in_flight: 0
+            }
+        );
+    }
+
+    #[test]
+    fn global_cap_boundary_and_exact_reason_fields() {
+        // Global in-flight from a *different* endpoint counts; at cap-1 one
+        // assignment fits, then the next defers GLOBAL with exact fields.
+        let reg = registry_with(&[("ep-1", true), ("ep-2", true), ("ep-3", true)]);
+        let caps = ConcurrencyCaps::new(2, 5);
+        let mut in_flight = InFlightLedger::new();
+        in_flight.acquire(&EndpointId::new("ep-3").unwrap());
+        let plan = plan_dispatch(
+            vec![cand("t1", "ep-1"), cand("t2", "ep-2")],
+            &reg,
+            &caps,
+            &in_flight,
+        );
+        assert_eq!(plan.assigned_count(), 1);
+        assert_eq!(plan.assignments[0].1.as_str(), "ep-1");
+        assert_eq!(
+            plan.deferred[0].reason,
+            DeferReason::GlobalAtCap {
+                cap: 2,
+                in_flight: 2
+            }
+        );
+        assert_eq!(plan.deferred[0].endpoint.as_str(), "ep-2");
+        // Global cap zero defers everything eligible, with cap 0 reported.
+        let plan = plan_dispatch(
+            vec![cand("t1", "ep-1")],
+            &reg,
+            &ConcurrencyCaps::new(0, 5),
+            &InFlightLedger::new(),
+        );
+        assert_eq!(
+            plan.deferred[0].reason,
+            DeferReason::GlobalAtCap {
+                cap: 0,
+                in_flight: 0
+            }
+        );
+    }
+
+    #[test]
+    fn defer_reason_precedence_unknown_disabled_then_endpoint_then_global() {
+        // Unknown/disabled win over a saturated global cap; endpoint cap
+        // wins over global cap when both are saturated.
+        let reg = registry_with(&[("ep-1", true), ("ep-2", false)]);
+        let mut caps = ConcurrencyCaps::new(0, 5);
+        caps.set_endpoint(EndpointId::new("ep-1").unwrap(), 0);
+        let plan = plan_dispatch(
+            vec![cand("t1", "ep-9"), cand("t2", "ep-2"), cand("t3", "ep-1")],
+            &reg,
+            &caps,
+            &InFlightLedger::new(),
+        );
+        assert_eq!(plan.assigned_count(), 0);
+        let by_task: Vec<(&str, &DeferReason)> = plan
+            .deferred
+            .iter()
+            .map(|d| (d.envelope.contract.id.as_str(), &d.reason))
+            .collect();
+        assert!(by_task.contains(&("t1", &DeferReason::EndpointUnknown)));
+        assert!(by_task.contains(&("t2", &DeferReason::EndpointDisabled)));
+        assert!(by_task.contains(&(
+            "t3",
+            &DeferReason::EndpointAtCap {
+                cap: 0,
+                in_flight: 0
+            }
+        )));
+        assert_eq!(DeferReason::EndpointUnknown.code(), "ENDPOINT_UNKNOWN");
+        assert_eq!(DeferReason::EndpointDisabled.code(), "ENDPOINT_DISABLED");
+        assert_eq!(
+            DeferReason::EndpointAtCap {
+                cap: 1,
+                in_flight: 1
+            }
+            .code(),
+            "ENDPOINT_AT_CAP"
+        );
+        assert_eq!(
+            DeferReason::GlobalAtCap {
+                cap: 1,
+                in_flight: 1
+            }
+            .code(),
+            "GLOBAL_AT_CAP"
+        );
+    }
+
+    #[test]
+    fn unknown_disabled_and_deferred_do_not_consume_quota() {
+        // Sorted order hits unknown (ep-0) and disabled (ep-0a) first; the
+        // single global slot must still go to the eligible ep-1 candidate.
+        let reg = registry_with(&[("ep-0a", false), ("ep-1", true), ("ep-2", true)]);
+        let mut caps = ConcurrencyCaps::new(2, 5);
+        caps.set_endpoint(EndpointId::new("ep-1").unwrap(), 1);
+        let plan = plan_dispatch(
+            vec![
+                cand("tu", "ep-0"),
+                cand("td", "ep-0a"),
+                cand("ta", "ep-1"),
+                cand("tb", "ep-1"),
+                cand("tc", "ep-2"),
+            ],
+            &reg,
+            &caps,
+            &InFlightLedger::new(),
+        );
+        // ep-1 fills its cap (tb defers without consuming global), so ep-2
+        // still gets the second global slot.
+        let assigned: Vec<&str> = plan
+            .assignments
+            .iter()
+            .map(|(e, _)| e.contract.id.as_str())
+            .collect();
+        assert_eq!(assigned.len(), 2);
+        assert!(assigned.contains(&"tc"));
+        assert_eq!(plan.deferred_count(), 3);
+    }
+
+    #[test]
+    fn ordering_is_endpoint_major_then_envelope_digest() {
+        let reg = registry_with(&[("ep-1", true), ("ep-2", true)]);
+        let caps = ConcurrencyCaps::new(10, 5);
+        let cands = vec![
+            cand("t-a", "ep-1"),
+            cand("t-b", "ep-1"),
+            cand("t-c", "ep-1"),
+            cand("t-d", "ep-2"),
+        ];
+        // Expected ep-1 order is digest order, computed independently here;
+        // feeding the reverse must not change the plan.
+        let mut ep1: Vec<(String, String)> = cands[..3]
+            .iter()
+            .map(|c| {
+                (
+                    c.envelope.envelope_digest(),
+                    c.envelope.contract.id.to_string(),
+                )
+            })
+            .collect();
+        ep1.sort();
+        let expected: Vec<String> = ep1
+            .into_iter()
+            .map(|(_, id)| id)
+            .chain(std::iter::once("t-d".to_string()))
+            .collect();
+        let mut reversed = cands;
+        reversed.reverse();
+        let plan = plan_dispatch(reversed, &reg, &caps, &InFlightLedger::new());
+        let got: Vec<String> = plan
+            .assignments
+            .iter()
+            .map(|(e, _)| e.contract.id.to_string())
+            .collect();
+        assert_eq!(got, expected);
+        // Empty round is an empty plan, not an error or a phantom assignment.
+        let empty = plan_dispatch(vec![], &reg, &caps, &InFlightLedger::new());
+        assert_eq!((empty.assigned_count(), empty.deferred_count()), (0, 0));
+    }
+
+    #[test]
+    fn ledger_counts_are_per_endpoint_and_failed_release_is_inert() {
+        let mut l = InFlightLedger::new();
+        let ep1 = EndpointId::new("ep-1").unwrap();
+        let ep2 = EndpointId::new("ep-2").unwrap();
+        l.acquire(&ep1);
+        l.acquire(&ep1);
+        l.acquire(&ep2);
+        assert_eq!((l.count(&ep1), l.count(&ep2), l.global()), (2, 1, 3));
+        l.release(&ep1).unwrap();
+        assert_eq!((l.count(&ep1), l.count(&ep2), l.global()), (1, 1, 2));
+        // Releasing an endpoint that never acquired must not decrement global.
+        assert!(l.release(&EndpointId::new("ep-9").unwrap()).is_err());
+        assert_eq!(l.global(), 2);
+        l.release(&ep2).unwrap();
+        assert!(l.release(&ep2).is_err());
+        assert_eq!((l.count(&ep2), l.global()), (0, 1));
+    }
+
+    #[test]
+    fn caps_explicit_zero_and_overwrite_beat_default() {
+        let mut caps = ConcurrencyCaps::new(7, 3);
+        let ep = EndpointId::new("ep-1").unwrap();
+        assert_eq!(caps.cap_for(&ep), 3);
+        caps.set_endpoint(ep.clone(), 0);
+        assert_eq!(caps.cap_for(&ep), 0);
+        caps.set_endpoint(ep.clone(), 9);
+        assert_eq!(caps.cap_for(&ep), 9);
+        assert_eq!(caps.global, 7);
+        assert_eq!(caps.default_endpoint_cap, 3);
+    }
+
+    #[test]
+    fn caps_from_limit_sets_fallback_positive_run() {
+        // Positive fallback run: unknown/absent concurrency limits fall back
+        // to the positive defaults and actually dispatch; explicit zero and
+        // explicit values are honoured; other dimensions never leak in.
+        let mut endpoint_limits: HashMap<EndpointId, LimitSet> = HashMap::new();
+        endpoint_limits.insert(
+            EndpointId::new("ep-1").unwrap(),
+            limit_set(LimitKind::Concurrency, None), // unknown -> fallback 1
+        );
+        endpoint_limits.insert(
+            EndpointId::new("ep-2").unwrap(),
+            limit_set(LimitKind::RequestRate, Some(99)), // no concurrency dim
+        );
+        endpoint_limits.insert(
+            EndpointId::new("ep-3").unwrap(),
+            limit_set(LimitKind::Concurrency, Some(0)), // explicit zero stays 0
+        );
+        endpoint_limits.insert(
+            EndpointId::new("ep-4").unwrap(),
+            limit_set(LimitKind::Concurrency, Some(3)),
+        );
+        endpoint_limits.insert(
+            EndpointId::new("ep-5").unwrap(),
+            limit_set(LimitKind::Concurrency, Some(u64::from(u32::MAX) + 1)),
+        );
+        let global_unknown = limit_set(LimitKind::Concurrency, None);
+        let caps = caps_from_limit_sets(&endpoint_limits, &global_unknown, 1, 2);
+        assert_eq!(caps.global, 2);
+        assert_eq!(caps.cap_for(&EndpointId::new("ep-1").unwrap()), 1);
+        assert_eq!(caps.cap_for(&EndpointId::new("ep-2").unwrap()), 1);
+        assert_eq!(caps.cap_for(&EndpointId::new("ep-3").unwrap()), 0);
+        assert_eq!(caps.cap_for(&EndpointId::new("ep-4").unwrap()), 3);
+        assert_eq!(caps.cap_for(&EndpointId::new("ep-5").unwrap()), 1);
+        assert_eq!(caps.cap_for(&EndpointId::new("ep-9").unwrap()), 1);
+
+        let reg = registry_with(&[
+            ("ep-1", true),
+            ("ep-2", true),
+            ("ep-3", true),
+            ("ep-4", true),
+        ]);
+        let plan = plan_dispatch(
+            vec![
+                cand("t1", "ep-1"),
+                cand("t2", "ep-1"),
+                cand("t3", "ep-3"),
+                cand("t4", "ep-4"),
+            ],
+            &reg,
+            &caps,
+            &InFlightLedger::new(),
+        );
+        // Fallback cap 1 admits t1/t2's first only; global fallback 2 admits
+        // one more (ep-4); explicit-zero ep-3 defers at cap 0.
+        assert_eq!(plan.assigned_count(), 2);
+        let reasons: Vec<(&str, &DeferReason)> = plan
+            .deferred
+            .iter()
+            .map(|d| (d.envelope.contract.id.as_str(), &d.reason))
+            .collect();
+        assert!(reasons.contains(&(
+            "t3",
+            &DeferReason::EndpointAtCap {
+                cap: 0,
+                in_flight: 0
+            }
+        )));
+        assert!(reasons.iter().any(|(_, r)| matches!(
+            r,
+            DeferReason::EndpointAtCap {
+                cap: 1,
+                in_flight: 1
+            }
+        )));
+    }
+
+    #[test]
+    fn caps_from_limit_sets_global_explicit_zero_and_overflow() {
+        let none: HashMap<EndpointId, LimitSet> = HashMap::new();
+        let explicit = limit_set(LimitKind::Concurrency, Some(7));
+        assert_eq!(caps_from_limit_sets(&none, &explicit, 1, 2).global, 7);
+        let zero = limit_set(LimitKind::Concurrency, Some(0));
+        assert_eq!(caps_from_limit_sets(&none, &zero, 1, 2).global, 0);
+        let overflow = limit_set(LimitKind::Concurrency, Some(u64::from(u32::MAX) + 1));
+        assert_eq!(caps_from_limit_sets(&none, &overflow, 1, 2).global, 2);
+        let absent = limit_set(LimitKind::Cost, Some(50));
+        assert_eq!(caps_from_limit_sets(&none, &absent, 1, 2).global, 2);
+        // u32::MAX itself is representable and must not fall back.
+        let max = limit_set(LimitKind::Concurrency, Some(u64::from(u32::MAX)));
+        assert_eq!(caps_from_limit_sets(&none, &max, 1, 2).global, u32::MAX);
     }
 }

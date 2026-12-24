@@ -1,12 +1,25 @@
-//! Canon S0 FREEZE + S1 differential proof (2026-12-24).
+//! Canon S0 FREEZE + S1 differential proof, S2 unification (2026-12-24).
 //!
 //! Golden canonical bytes + SHA-256 for every canonicalizer in the
 //! workspace (organelle-manifest, pl, ref-guards, ref-device-discovery),
 //! computed independently (Python hashlib over the byte strings below)
 //! BEFORE the S1 shim consolidation, then asserted against all four
-//! implementations. Divergences are enumerated, not smoothed over:
-//! S2 (one canonical_json) must either reproduce these bytes or list
-//! each prior-accept it newly rejects.
+//! implementations. S2 (one canonical_json) landed with this
+//! explicit break list — golden bytes below are UPDATED, not silent:
+//! - D1 (escaping): serde/pl `\b`/`\f` wins. Manifest formerly
+//!   emitted `\u0008`/`\u000c`; manifest preimages/digests for
+//!   values containing U+0008/U+000C CHANGE (receipt ids, grant
+//!   payloads, ledger/claim lines, hash_value). pl/guards/device
+//!   bytes unchanged. All other S0 shared bytes unchanged.
+//! - D2 (number domain): pl refusal wins everywhere. Floats and
+//!   u64>i64, formerly accepted by guards/device canonicalizers
+//!   (and manifest legacy rendering), are now REFUSED by every
+//!   hashing/signing canonicalizer (guards canonical_json/hash,
+//!   snapshot_patch, records seal/verify, device advertisement
+//!   sign/verify, manifest checked, pl). Manifest infallible
+//!   `canonical_json` remains rendering/comparison-only for
+//!   already-validated values; its legacy float bytes are frozen
+//!   below as legacy-only, never a hash preimage.
 //!
 //! Also frozen: receipt-choke chain lines, ORL1 receipt id + frame
 //! bytes, GO-50 lock pin + term-set digest. No ontology label is
@@ -96,12 +109,12 @@ fn s0_shared_corpus_all_canonicalizers_byte_identical() {
             "{name} manifest checked"
         );
         assert_eq!(
-            ref_guards::replay::canonical_json(&v),
+            ref_guards::replay::canonical_json(&v).unwrap(),
             *bytes,
             "{name} guards"
         );
         assert_eq!(
-            ref_device_discovery::canonical_json(&v),
+            ref_device_discovery::canonical_json(&v).unwrap(),
             *bytes,
             "{name} device-discovery"
         );
@@ -123,7 +136,7 @@ fn s0_shared_corpus_all_canonicalizers_byte_identical() {
             "{name} hash_value_checked"
         );
         assert_eq!(
-            ref_guards::replay::canonical_hash(&v),
+            ref_guards::replay::canonical_hash(&v).unwrap(),
             *sha,
             "{name} guards hash"
         );
@@ -146,24 +159,18 @@ fn s0_shared_corpus_all_canonicalizers_byte_identical() {
 }
 
 #[test]
-fn s0_enumerated_divergences() {
-    // D1: \b/\f escaping. Manifest's own escaper emits \u0008/\u000c;
-    // the serde-escaper trio (pl/guards/device) emits \b/\f. Same
-    // value, different preimage, different digest — S2 must pick one
-    // and enumerate the break. Frozen both ways.
+fn s2_d1_d2_breaks_explicit() {
+    // D1 GOLDEN UPDATE: all four now emit serde/pl \\b/\\f bytes.
+    // Former manifest bytes {"s":"\\u0008\\u000c\\u0001\\u001f"}
+    // (sha 97c6a70f…) are RETIRED; unified sha is d619571d… (the
+    // former pl/guards/device digest, unchanged for those three).
     let v = parse("{\"s\":\"\\b\\f\\u0001\\u001f\"}");
-    assert_eq!(
-        organelle_manifest::canonical_json(&v),
-        "{\"s\":\"\\u0008\\u000c\\u0001\\u001f\"}"
-    );
-    assert_eq!(
-        ontology_core::sha256_hex(organelle_manifest::canonical_json(&v).as_bytes()),
-        "97c6a70ff86044f1f8b83a82dcb179e9d943c7f1655e06dd740fac040a2cb87a"
-    );
     for bytes in [
+        organelle_manifest::canonical_json(&v),
+        organelle_manifest::canonical_json_checked(&v).unwrap(),
         pl::canon::canonical_any(&v).unwrap(),
-        ref_guards::replay::canonical_json(&v),
-        ref_device_discovery::canonical_json(&v),
+        ref_guards::replay::canonical_json(&v).unwrap(),
+        ref_device_discovery::canonical_json(&v).unwrap(),
     ] {
         assert_eq!(bytes, "{\"s\":\"\\b\\f\\u0001\\u001f\"}");
         assert_eq!(
@@ -172,9 +179,10 @@ fn s0_enumerated_divergences() {
         );
     }
 
-    // D2: float / u64>i64 domain. pl + manifest-checked refuse;
-    // manifest-legacy, guards, device accept with these exact bytes.
-    for (input, bytes, sha) in [
+    // D2 GOLDEN UPDATE: float / u64>i64 prior-accepts now refused by
+    // EVERY hashing/signing canonicalizer. Legacy manifest rendering
+    // bytes frozen as legacy-only (comparison, never hashed).
+    for (input, legacy_bytes, legacy_sha) in [
         (
             r#"{"x":1.5}"#,
             r#"{"x":1.5}"#,
@@ -190,32 +198,114 @@ fn s0_enumerated_divergences() {
             r#"{"x":18446744073709551615}"#,
             "207895f66f4aae21568d39806dcd943674f5b149ed9db27e45a633e640ffd897",
         ),
+        // Nested refusals, not just top-level.
+        (r#"{"x":[1,{"y":2.0}]}"#, r#"{"x":[1,{"y":2.0}]}"#, ""),
+        (r#"[9223372036854775808]"#, r#"[9223372036854775808]"#, ""),
     ] {
         let v = parse(input);
-        assert!(pl::canon::canonical_any(&v).is_err(), "{input} pl refuses");
+        assert!(pl::canon::canonical_any(&v).is_err(), "{input} pl");
         assert!(
             organelle_manifest::canonical_json_checked(&v).is_err(),
-            "{input} manifest-checked refuses"
+            "{input} manifest-checked"
         );
-        assert_eq!(
-            organelle_manifest::canonical_json(&v),
-            bytes,
-            "{input} manifest legacy"
+        assert!(
+            organelle_manifest::hash_value_checked(&v).is_err(),
+            "{input} manifest hash checked"
         );
-        assert_eq!(
-            ref_guards::replay::canonical_json(&v),
-            bytes,
+        assert!(
+            ref_guards::replay::canonical_json(&v).is_err(),
             "{input} guards"
         );
-        assert_eq!(
-            ref_device_discovery::canonical_json(&v),
-            bytes,
+        assert!(
+            ref_guards::replay::canonical_hash(&v).is_err(),
+            "{input} guards hash"
+        );
+        assert!(
+            ref_device_discovery::canonical_json(&v).is_err(),
             "{input} device"
         );
         assert_eq!(
-            ontology_core::sha256_hex(bytes.as_bytes()),
-            sha,
-            "{input} golden"
+            organelle_manifest::canonical_json(&v),
+            legacy_bytes,
+            "{input} manifest legacy rendering only"
+        );
+        if !legacy_sha.is_empty() {
+            assert_eq!(
+                ontology_core::sha256_hex(legacy_bytes.as_bytes()),
+                legacy_sha,
+                "{input} retired legacy golden"
+            );
+        }
+    }
+}
+
+#[test]
+fn s2_differential_generated_corpus() {
+    // Deterministic generated corpus (fixed LCG, no RNG dep):
+    // nested values, control/unicode strings, i64 edges. All four
+    // canonicalizers byte-identical; injecting a float anywhere
+    // makes every checked canonicalizer refuse (negative control).
+    let mut state: u64 = 0x5eed_cafe;
+    let mut next = move || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 33) as u32
+    };
+    fn gen(next: &mut impl FnMut() -> u32, depth: u32) -> Value {
+        match next() % if depth == 0 { 5 } else { 7 } {
+            0 => Value::Null,
+            1 => Value::Bool(next() % 2 == 0),
+            2 => serde_json::json!((next() as i64) - (1i64 << 31)),
+            3 => {
+                let pool = [
+                    "",
+                    "x",
+                    "héllo",
+                    "\u{8}\u{c}\n\t\"\\",
+                    "\u{1}\u{1f}\u{7f}",
+                    "é\u{1f600}",
+                ];
+                Value::String(pool[(next() as usize) % pool.len()].into())
+            }
+            4 => serde_json::json!([i64::MIN, 0, i64::MAX][(next() as usize) % 3]),
+            5 => Value::Array((0..next() % 4).map(|_| gen(next, depth - 1)).collect()),
+            _ => {
+                let mut m = serde_json::Map::new();
+                for i in 0..next() % 4 {
+                    m.insert(format!("k{}_{}", next() % 7, i), gen(next, depth - 1));
+                }
+                Value::Object(m)
+            }
+        }
+    }
+    for case in 0..256 {
+        let v = gen(&mut next, 3);
+        let want = organelle_manifest::canonical_json_checked(&v).unwrap();
+        assert_eq!(organelle_manifest::canonical_json(&v), want, "{case}");
+        assert_eq!(pl::canon::canonical_any(&v).unwrap(), want, "{case} pl");
+        assert_eq!(
+            ref_guards::replay::canonical_json(&v).unwrap(),
+            want,
+            "{case} guards"
+        );
+        assert_eq!(
+            ref_device_discovery::canonical_json(&v).unwrap(),
+            want,
+            "{case} device"
+        );
+        assert_eq!(
+            ref_guards::replay::canonical_hash(&v).unwrap(),
+            organelle_manifest::hash_value_checked(&v).unwrap(),
+            "{case} hash"
+        );
+        // Negative control: same value wrapped with a float refuses.
+        let bad = serde_json::json!({"v": v, "f": 1.5});
+        assert!(pl::canon::canonical_any(&bad).is_err(), "{case}");
+        assert!(ref_guards::replay::canonical_hash(&bad).is_err(), "{case}");
+        assert!(
+            ref_device_discovery::canonical_json(&bad).is_err(),
+            "{case}"
         );
     }
 }

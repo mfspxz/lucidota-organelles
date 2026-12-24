@@ -42,6 +42,7 @@ fn config(dir: &Path) -> ProductionConfig {
         allow_unreconciled_effects: false,
         pl_ledger_path: None,
         wreck_seal_key: None,
+        vc_trust: None,
         evidence_store: EvidenceStore::Empty,
     }
 }

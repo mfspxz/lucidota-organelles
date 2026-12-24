@@ -44,6 +44,7 @@ fn config(dir: &Path, profile: Profile) -> ProductionConfig {
         allow_unreconciled_effects: false,
         pl_ledger_path: Some(dir.join("pl-ledger.jsonl")),
         wreck_seal_key: Some([0xab; 32]),
+        vc_trust: None,
         evidence_store: EvidenceStore::Empty,
     }
 }

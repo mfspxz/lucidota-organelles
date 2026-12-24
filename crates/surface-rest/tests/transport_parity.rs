@@ -32,6 +32,7 @@ fn config(root: &Path, profile: Profile, allow_unreconciled: bool) -> Production
         allow_unreconciled_effects: allow_unreconciled,
         pl_ledger_path: Some(root.join("pl-ledger.jsonl")),
         wreck_seal_key: Some([0xab; 32]),
+        vc_trust: None,
         evidence_store: EvidenceStore::Empty,
     }
 }
