@@ -39,6 +39,7 @@ fn config(dir: &Path, profile: Profile) -> ProductionConfig {
         write_roots: vec![dir.to_path_buf()],
         egress_allowlist: Vec::new(),
         receipt_log_path: dir.join("receipts.log"),
+        replay_log_path: dir.join("replay.log"),
         effect_log_path: dir.join("effects.jsonl"),
         allow_unreconciled_effects: false,
         pl_ledger_path: Some(dir.join("pl-ledger.jsonl")),

@@ -92,6 +92,7 @@ impl Mcp {
             .env("ORGANELLE_WRITE_ROOTS", &root)
             .env("ORGANELLE_RECEIPT_LOG", &receipt_log)
             .env("ORGANELLE_EFFECT_LOG", &effect_log)
+            .env("ORGANELLE_REPLAY_LOG", root.join("replay.log"))
             .env("ORGANELLE_EGRESS_ALLOWLIST", "none")
             .env("NOTIFY_OUTBOX", &outbox)
             .env("FILE_CAS_DIR", &cas)

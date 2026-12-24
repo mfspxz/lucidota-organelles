@@ -27,6 +27,7 @@ fn config(root: &Path, profile: Profile, allow_unreconciled: bool) -> Production
         write_roots: vec![root.to_path_buf()],
         egress_allowlist: vec![],
         receipt_log_path: root.join("receipts.log"),
+        replay_log_path: root.join("replay.log"),
         effect_log_path: root.join("effects.log"),
         allow_unreconciled_effects: allow_unreconciled,
         pl_ledger_path: Some(root.join("pl-ledger.jsonl")),

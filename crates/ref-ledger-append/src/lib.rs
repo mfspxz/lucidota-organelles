@@ -5,6 +5,16 @@
 //! declared write roots (P1 lane 3): no roots configured = deny, `..`
 //! traversal and symlink escapes denied, and the organelle writes to the
 //! canonical path the host returns (never re-derived from raw input).
+//!
+//! E2E consumer spec F1/F3/F7: the line is `sync_all`'d (parent dir
+//! synced on create) BEFORE Ok returns, so the durable receipt never
+//! claims an append the ledger lost. An entry carrying a non-empty
+//! string `idempotency_key` dedups against the existing ledger: a
+//! retry returns the original `entry_hash` with `duplicate: true`
+//! and appends no second line. Scan-and-append is atomic under a
+//! per-path in-process lock (concurrent same-key callers get exactly
+//! one line); cross-process writers to one ledger are out of scope
+//! (single host owns the write root).
 
 use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
 use organelle_manifest::{
@@ -12,7 +22,10 @@ use organelle_manifest::{
     MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
 };
 use serde_json::Value;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 fn manifest() -> OrganelleManifest {
     OrganelleManifest {
@@ -46,6 +59,67 @@ fn manifest() -> OrganelleManifest {
     }
 }
 
+/// Per-path locks making idempotency scan-and-append atomic (F7).
+fn path_lock(path: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap();
+    guard
+        .entry(path.to_path_buf())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+/// Writer seam so the F1 sync-before-Ok order is unit-testable with a
+/// recording double (kill -9 between append and return is not
+/// observable from inside the process).
+trait SyncWriter {
+    fn write_line(&mut self, bytes: &[u8]) -> std::io::Result<()>;
+    fn sync(&mut self) -> std::io::Result<()>;
+}
+
+impl SyncWriter for std::fs::File {
+    fn write_line(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.write_all(bytes)
+    }
+    fn sync(&mut self) -> std::io::Result<()> {
+        self.sync_all()
+    }
+}
+
+/// F1: write then sync; Ok only after the sync completes.
+fn append_and_sync<W: SyncWriter>(w: &mut W, line: &str) -> std::io::Result<()> {
+    w.write_line(line.as_bytes())?;
+    w.sync()
+}
+
+fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            std::fs::File::open(parent)?.sync_all()
+        }
+        _ => Ok(()),
+    }
+}
+
+/// F3: find an existing line whose entry carries `key`; returns its
+/// entry_hash (sha256 of the canonical line incl. newline, matching
+/// the append path). Unparseable lines are skipped for dedup but
+/// never rewritten.
+fn find_idempotent(path: &Path, key: &str) -> Option<String> {
+    let contents = std::fs::read_to_string(path).ok()?;
+    for line in contents.lines() {
+        if let Ok(v) = serde_json::from_str::<Value>(line) {
+            if v["idempotency_key"].as_str() == Some(key) {
+                return Some(organelle_manifest::sha256_hex(
+                    format!("{line}\n").as_bytes(),
+                ));
+            }
+        }
+    }
+    None
+}
+
 pub struct LedgerAppend {
     manifest: OrganelleManifest,
 }
@@ -77,22 +151,45 @@ impl Organelle for LedgerAppend {
         let approved = host.approve_write_path(path)?;
         let line = organelle_manifest::canonical_json(&input["entry"]) + "\n";
         let entry_hash = organelle_manifest::sha256_hex(line.as_bytes());
+        let idem_key = input["entry"]["idempotency_key"]
+            .as_str()
+            .filter(|k| !k.is_empty())
+            .map(|k| k.to_string());
+        // F7: scan-and-append atomic per ledger path.
+        let lock = path_lock(&approved);
+        let _guard = lock.lock().unwrap();
+        if let Some(key) = &idem_key {
+            if let Some(original) = find_idempotent(&approved, key) {
+                return Ok(serde_json::json!({
+                    "ok": true,
+                    "path": approved.to_string_lossy(),
+                    "bytes_written": 0,
+                    "entry_hash": original,
+                    "created": false,
+                    "duplicate": true,
+                }));
+            }
+        }
         let existed = approved.exists();
-        std::fs::OpenOptions::new()
+        let mut file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&approved)
-            .and_then(|mut f| {
-                use std::io::Write;
-                f.write_all(line.as_bytes())
-            })
             .map_err(|e| OrganelleError::failed(format!("append failed: {e}")))?;
+        // F1: sync before Ok (and parent dir on create).
+        append_and_sync(&mut file, &line)
+            .map_err(|e| OrganelleError::failed(format!("append failed: {e}")))?;
+        if !existed {
+            sync_parent_dir(&approved)
+                .map_err(|e| OrganelleError::failed(format!("append dir sync failed: {e}")))?;
+        }
         Ok(serde_json::json!({
             "ok": true,
             "path": approved.to_string_lossy(),
             "bytes_written": line.len(),
             "entry_hash": entry_hash,
             "created": !existed,
+            "duplicate": false,
         }))
     }
 }
@@ -267,6 +364,84 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(e.verdict, organelle_host::CallVerdict::Denied);
+    }
+
+    #[test]
+    fn f1_sync_called_before_ok() {
+        #[derive(Default)]
+        struct Double {
+            events: Vec<&'static str>,
+            fail_sync: bool,
+        }
+        impl SyncWriter for Double {
+            fn write_line(&mut self, _b: &[u8]) -> std::io::Result<()> {
+                self.events.push("write");
+                Ok(())
+            }
+            fn sync(&mut self) -> std::io::Result<()> {
+                self.events.push("sync");
+                if self.fail_sync {
+                    Err(std::io::Error::new(std::io::ErrorKind::Other, "sync boom"))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        let mut d = Double::default();
+        append_and_sync(&mut d, "{}\n").unwrap();
+        assert_eq!(d.events, vec!["write", "sync"]);
+        // Negative control: sync failure is an error, never Ok.
+        let mut d2 = Double { fail_sync: true, ..Default::default() };
+        assert!(append_and_sync(&mut d2, "{}\n").is_err());
+    }
+
+    #[test]
+    fn f3_idempotent_retry_one_line_same_hash() {
+        let path = tmp_path("idem");
+        let _ = std::fs::remove_file(&path);
+        let h = rooted_host();
+        h.register(organelle()).unwrap();
+        let ctx = CallContext::new("test", vec!["ledger.write".to_string()]);
+        let call = |key: &str| {
+            h.call(&ctx, "la", "append", serde_json::json!({
+                "entry": {"v": 1, "idempotency_key": key}, "ledger_path": path}))
+                .unwrap().output
+        };
+        let first = call("k-1");
+        let retry = call("k-1");
+        assert_eq!(retry["duplicate"], serde_json::json!(true));
+        assert_eq!(retry["entry_hash"], first["entry_hash"]);
+        assert_eq!(retry["bytes_written"], serde_json::json!(0));
+        // Negative control: different key appends a second line.
+        let other = call("k-2");
+        assert_eq!(other["duplicate"], serde_json::json!(false));
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 2);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn f7_concurrent_same_key_exactly_one_line() {
+        let path = tmp_path("idem-conc");
+        let _ = std::fs::remove_file(&path);
+        let h = rooted_host();
+        h.register(organelle()).unwrap();
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            let h = h.clone();
+            let path = path.clone();
+            handles.push(std::thread::spawn(move || {
+                let ctx = CallContext::new("test", vec!["ledger.write".to_string()]);
+                h.call(&ctx, "la", "append", serde_json::json!({
+                    "entry": {"v": 1, "idempotency_key": "same"}, "ledger_path": path}))
+                    .unwrap().output
+            }));
+        }
+        let outs: Vec<Value> = handles.into_iter().map(|t| t.join().unwrap()).collect();
+        assert_eq!(outs.iter().filter(|o| o["duplicate"] == serde_json::json!(false)).count(), 1);
+        let hash = outs[0]["entry_hash"].clone();
+        assert!(outs.iter().all(|o| o["entry_hash"] == hash));
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 1);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

@@ -14,6 +14,10 @@ fn base() -> HashMap<String, String> {
             "ORGANELLE_EFFECT_LOG".into(),
             "/tmp/root/effects.log".into(),
         ),
+        (
+            "ORGANELLE_REPLAY_LOG".into(),
+            "/tmp/root/replay.log".into(),
+        ),
         ("ORGANELLE_EGRESS_ALLOWLIST".into(), "none".into()),
         ("NOTIFY_OUTBOX".into(), "/tmp/root/outbox".into()),
         ("FILE_CAS_DIR".into(), "/tmp/root/cas".into()),
@@ -64,6 +68,7 @@ fn bad_profile_and_missing_required_refused() {
         "ORGANELLE_WRITE_ROOTS",
         "ORGANELLE_RECEIPT_LOG",
         "ORGANELLE_EFFECT_LOG",
+        "ORGANELLE_REPLAY_LOG",
         "ORGANELLE_EGRESS_ALLOWLIST",
         "NOTIFY_OUTBOX",
         "FILE_CAS_DIR",

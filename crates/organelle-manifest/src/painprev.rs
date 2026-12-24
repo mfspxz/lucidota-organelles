@@ -1009,7 +1009,9 @@ mod tests {
 
     #[test]
     fn am09_payload_preflight_unreadable_tree_fails_closed() {
-        let missing = std::env::temp_dir().join("am09-adapter-no-such-tree");
+        let missing =
+            std::env::temp_dir().join(format!("am09-adapter-no-such-tree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&missing);
         let script = missing.join("payload.py");
         let allow: BTreeSet<String> = ["json"].iter().map(|s| s.to_string()).collect();
         let errs =

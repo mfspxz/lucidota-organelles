@@ -397,7 +397,11 @@ impl Receipt {
         body
     }
 
-    fn compute_id(&self) -> String {
+    /// Recompute the content-addressed id from the canonical body.
+    /// Public so an offline verifier consumer (e2e-consumer `verify`)
+    /// can check a durable ORL1 record without trusting the host
+    /// process (spec F5/row 229). Golden-vector pinned downstream.
+    pub fn compute_id(&self) -> String {
         sha256_hex(canonical_json(&self.body_json()).as_bytes())
     }
 }
@@ -598,6 +602,15 @@ struct HostInner {
     /// pair. Freshness is per registered version: a newly registered
     /// version starts fresh (its store is the new instance's).
     state_fresh: HashSet<(String, String)>,
+    /// F6: canonical paths of host-owned audit infrastructure
+    /// (receipt log, effect log, durable replay store + quarantine
+    /// sidecars). Organelle writes resolving to these are denied in
+    /// `approve_write_path*` even under an approved root with a
+    /// legitimate grant: a `ledger.write` holder must not append
+    /// into the audit logs it is audited by.
+    protected_paths: Vec<PathBuf>,
+    /// F2: durable replay store attached (startup-only, once).
+    durable_replay: bool,
 }
 
 /// F6-H4: removes the typed-outcome stash entry for one trace id
@@ -674,6 +687,8 @@ impl Host {
                 annotations: Vec::new(),
                 surfaces: painprev::SurfaceRegistry::new(),
                 state_fresh: HashSet::new(),
+                protected_paths: Vec::new(),
+                durable_replay: false,
             }),
         })
     }
@@ -886,6 +901,7 @@ impl Host {
                 }
             }
         }
+        Self::protect_path(&mut inner, &path);
         Ok(recovery.outcome)
     }
 
@@ -939,6 +955,7 @@ impl Host {
         let unknown = log.unknown_keys();
         inner.effect_seq = inner.effect_seq.max(log.max_host_seq());
         inner.effect_log = Some(log);
+        Self::protect_path(&mut inner, &path);
         Ok(unknown)
     }
 
@@ -950,6 +967,40 @@ impl Host {
             .effect_log
             .as_ref()
             .map(|l| l.path.clone())
+    }
+
+    /// F6: register a host-owned path as protected from organelle
+    /// writes (exact canonical path + `.quarantine` sidecar).
+    fn protect_path(inner: &mut HostInner, path: &PathBuf) {
+        for cand in [path.clone(), PathBuf::from(format!("{}.quarantine", path.display()))] {
+            if !inner.protected_paths.contains(&cand) {
+                inner.protected_paths.push(cand);
+            }
+        }
+    }
+
+    /// F2: attach the durable single-use replay store at `raw`
+    /// (under an approved write root). Startup-only, once, before
+    /// serving: spent jtis then survive restart under a stable
+    /// grant key. The path becomes F6-protected. Refuses a second
+    /// attach rather than silently swapping stores mid-flight.
+    pub fn enable_durable_replay(&self, raw: &str) -> Result<PathBuf, String> {
+        let mut inner = self.inner.write().unwrap();
+        if inner.durable_replay {
+            return Err("durable replay store already enabled".to_string());
+        }
+        let path = policy::resolve_write_path(&inner.write_roots, raw)?;
+        let store = authority::FileReplayStore::open(&path)
+            .map_err(|e| format!("replay store open {}: {e}", path.display()))?;
+        inner.authority.set_replay_store(Box::new(store));
+        inner.durable_replay = true;
+        Self::protect_path(&mut inner, &path);
+        Ok(path)
+    }
+
+    /// Whether the durable replay store is attached (F2).
+    pub fn durable_replay_enabled(&self) -> bool {
+        self.inner.read().unwrap().durable_replay
     }
 
     /// UNKNOWN effect keys currently outstanding (reserved, never
@@ -2681,8 +2732,18 @@ impl HostRef for Host {
     }
 
     fn approve_write_path(&self, raw: &str) -> Result<PathBuf, OrganelleError> {
-        let roots = self.inner.read().unwrap().write_roots.clone();
-        policy::resolve_write_path(&roots, raw).map_err(OrganelleError::denied)
+        let (roots, protected) = {
+            let inner = self.inner.read().unwrap();
+            (inner.write_roots.clone(), inner.protected_paths.clone())
+        };
+        let resolved = policy::resolve_write_path(&roots, raw).map_err(OrganelleError::denied)?;
+        if protected.contains(&resolved) {
+            return Err(OrganelleError::denied(format!(
+                "write denied: {} is a protected host audit path (F6)",
+                resolved.display()
+            )));
+        }
+        Ok(resolved)
     }
 
     fn approve_write_path_for(&self, caller: &str, raw: &str) -> Result<PathBuf, OrganelleError> {
@@ -2697,8 +2758,15 @@ impl HostRef for Host {
                 .collect();
             (inner.write_roots.clone(), own, foreign)
         };
-        policy::resolve_write_path_scoped(&global, own.as_deref(), &foreign, raw)
-            .map_err(OrganelleError::denied)
+        let resolved = policy::resolve_write_path_scoped(&global, own.as_deref(), &foreign, raw)
+            .map_err(OrganelleError::denied)?;
+        if self.inner.read().unwrap().protected_paths.contains(&resolved) {
+            return Err(OrganelleError::denied(format!(
+                "write denied: {} is a protected host audit path (F6)",
+                resolved.display()
+            )));
+        }
+        Ok(resolved)
     }
 
     fn approve_egress(&self, url: &str) -> Result<(), OrganelleError> {

@@ -43,6 +43,7 @@ members = [
     "crates/surface-rest",
     "crates/organelle-equivalence",
     "crates/organelle-composition",
+    "crates/e2e-consumer",
     "crates/claim-reconciler",
     "crates/ref-template-engine",
     "crates/ref-ontology-terms",

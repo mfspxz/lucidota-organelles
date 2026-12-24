@@ -44,6 +44,8 @@ pub enum ComposeError {
     BadKeyMaterial,
     #[error("signature does not verify — artifact was altered or signed by another key")]
     SignatureInvalid,
+    #[error("signer is not the pinned trust root for this role")]
+    UnpinnedSigner,
 }
 
 /// A pt-forged gate verdict signed by a pt-keystore role key.
@@ -238,4 +240,24 @@ pub fn verify_signed_verdict_bound(
     )
     .map_err(|_| ComposeError::SignatureInvalid)?;
     serde_json::from_str(&sv.verdict_json).map_err(|e| ComposeError::Serde(e.to_string()))
+}
+
+/// Authenticated bound verification (Wave 3 row 30): the enclosed
+/// pubkey is NEVER trusted. Caller pins the enrolled signer pubkey
+/// (hex) + role out-of-band; a self-signed verdict from any other key
+/// refuses as `UnpinnedSigner` before signature/context checks.
+/// This is the only form consumers may use for authorization.
+pub fn verify_signed_verdict_bound_pinned(
+    sv: &SignedVerdictBound,
+    expected: &VerdictBinding,
+    now: u64,
+    pinned_role: KeyRole,
+    pinned_pubkey_hex: &str,
+) -> Result<GateVerdict, ComposeError> {
+    if sv.signer_role != pinned_role
+        || !sv.signer_pubkey.eq_ignore_ascii_case(pinned_pubkey_hex.trim())
+    {
+        return Err(ComposeError::UnpinnedSigner);
+    }
+    verify_signed_verdict_bound(sv, expected, now)
 }

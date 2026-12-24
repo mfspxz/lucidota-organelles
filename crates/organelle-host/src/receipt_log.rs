@@ -927,8 +927,14 @@ mod effect_state_tests {
     use super::*;
 
     fn tmp_path(tag: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("lucidota-host-effects-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "lucidota-host-effects-{}-{}",
+            std::process::id(),
+            {
+                static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            }
+        ));
         let _ = std::fs::create_dir_all(&dir);
         dir.join(format!("{tag}.jsonl"))
     }
@@ -1130,8 +1136,14 @@ mod receipt_log_tests {
     use super::*;
 
     fn tmp_path(tag: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("lucidota-host-receipts-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "lucidota-host-receipts-{}-{}",
+            std::process::id(),
+            {
+                static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            }
+        ));
         let _ = std::fs::create_dir_all(&dir);
         dir.join(format!("{tag}.orl1"))
     }

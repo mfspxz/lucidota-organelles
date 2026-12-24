@@ -266,6 +266,12 @@ impl GrantAuthority {
     /// Full form: operator key, its epoch, and the replay store. Epoch
     /// advancement / key custody is the operator's (row 5 gate); verify
     /// accepts this epoch and the previous one only.
+    /// Swap in a durable replay store (F2 startup attach; host
+    /// refuses a second attach). Key/epoch unchanged.
+    pub fn set_replay_store(&mut self, replay: Box<dyn ReplayStore>) {
+        self.replay = replay;
+    }
+
     pub fn with_key_epoch_and_replay_store(
         key: [u8; 32],
         epoch: u64,

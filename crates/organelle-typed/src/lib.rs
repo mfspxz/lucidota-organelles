@@ -2033,7 +2033,11 @@ mod tests {
     }
 
     fn temp_dir(name: &str) -> PathBuf {
-        let p = std::env::temp_dir().join(format!("go50-f3-{name}-{}", std::process::id()));
+        // Unique per call, not just per process: pid+name collides across
+        // concurrent test binaries and stale dirs from killed runs.
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!("go50-f3-{name}-{}-{seq}", std::process::id()));
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         p

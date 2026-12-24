@@ -1,0 +1,510 @@
+//! e2e-consumer — the smallest real production consumer (spec:
+//! aggravated-98-wave2/e2e-consumer-spec.md, F1–F7).
+//!
+//! Three operator/consumer moves, no new authority:
+//! - `mint` (F4, operator side, offline): issue an audience-scoped
+//!   grant with the SAME `GrantAuthority` + key the surface bins
+//!   verify with. CUSTODY GATE: key generation/storage/rotation is
+//!   the operator's (Zack, rows 1/5/21) — this crate never generates,
+//!   stores, or logs a key. The key arrives via `--key-file`
+//!   (refused if group/world-readable) or `ORGANELLE_GRANT_KEY` env,
+//!   never argv (argv is world-readable via /proc). Minting is not
+//!   receipted (offline); operator audit of minting is UNKNOWN/out
+//!   of scope v1, named in the spec.
+//! - `append`: POST to a running `organelle-rest` over loopback
+//!   exactly as an external integrator would. The call path does
+//!   NOT link the host; authority is the Bearer grant alone.
+//! - `verify` (F5, independent, offline): parse the ORL1 receipt
+//!   log itself, recompute every receipt id, check `prev` linkage
+//!   and seq monotonicity, locate the target receipt, and
+//!   optionally check the ledger line + anchor. Without an anchor,
+//!   tail truncation is UNDETECTABLE and verify says so loudly.
+//!   Canonicalization is shared code with the host (spec §4a) —
+//!   independence here is process/trust, not code; a golden-vector
+//!   test pins receipt ids so a canon change breaks loudly.
+
+use organelle_host::{CallVerdict, GrantAuthority, Receipt, ReceiptAnchor};
+use serde_json::Value;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::Path;
+use std::time::Duration;
+
+// ---------------------------------------------------------------- mint (F4)
+
+/// Load the 32-byte grant key from a file (preferred) or env.
+/// Custody gate: no generation, no storage, no logging; a key file
+/// readable by group/other is refused.
+pub fn load_grant_key(key_file: Option<&Path>) -> Result<[u8; 32], String> {
+    let hex_key = match key_file {
+        Some(path) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(path)
+                    .map_err(|e| format!("key file {}: {e}", path.display()))?
+                    .permissions()
+                    .mode();
+                if mode & 0o077 != 0 {
+                    return Err(format!(
+                        "key file {} is group/world-accessible (mode {:o}); \
+                         custody gate: chmod 600 it first",
+                        path.display(),
+                        mode & 0o777
+                    ));
+                }
+            }
+            std::fs::read_to_string(path)
+                .map_err(|e| format!("key file {}: {e}", path.display()))?
+        }
+        None => std::env::var("ORGANELLE_GRANT_KEY").map_err(|_| {
+            "no grant key: pass --key-file or set ORGANELLE_GRANT_KEY \
+             (custody is the operator's; this tool never generates one)"
+                .to_string()
+        })?,
+    };
+    let bytes = hex::decode(hex_key.trim())
+        .map_err(|_| "grant key must be 64 hex chars (32 bytes)".to_string())?;
+    if bytes.len() != 32 {
+        return Err("grant key must be 64 hex chars (32 bytes)".into());
+    }
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&bytes);
+    Ok(key)
+}
+
+/// Issue an audience-scoped grant. Single-use unless the operator
+/// explicitly asks multi-use.
+pub fn mint(
+    key: [u8; 32],
+    caller: &str,
+    codon: &str,
+    caps: Vec<String>,
+    ttl_secs: u64,
+    single_use: bool,
+) -> String {
+    let authority = GrantAuthority::with_key(key);
+    if single_use {
+        authority.issue_single_use_scoped(caller, codon, caps, ttl_secs)
+    } else {
+        authority.issue_scoped(caller, codon, caps, ttl_secs)
+    }
+}
+
+// -------------------------------------------------------------- append (wire)
+
+fn parse_loopback_base(base: &str) -> Result<(String, u16), String> {
+    let rest = base
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("base must be http://127.0.0.1:<port>, got {base:?}"))?;
+    let rest = rest.trim_end_matches('/');
+    let (host, port) = rest
+        .rsplit_once(':')
+        .ok_or_else(|| format!("base must carry a port, got {base:?}"))?;
+    if host != "127.0.0.1" && host != "localhost" && host != "[::1]" {
+        return Err(format!(
+            "refusing non-loopback base {host:?}: beyond-loopback exposure \
+             is a deployment decision (TLS/proxy), not a consumer default"
+        ));
+    }
+    let port: u16 = port
+        .parse()
+        .map_err(|_| format!("base port must be 0-65535, got {port:?}"))?;
+    Ok((
+        host.trim_matches(|c| c == '[' || c == ']').to_string(),
+        port,
+    ))
+}
+
+/// One raw HTTP/1.1 POST to `/api/organelle/call`. Returns
+/// (status, parsed JSON body). Denial is a receipted outcome in the
+/// body, not a transport error.
+pub fn call_raw(
+    base: &str,
+    grant: Option<&str>,
+    caller: &str,
+    codon: &str,
+    op: &str,
+    input: Value,
+) -> Result<(u16, Value), String> {
+    let (host, port) = parse_loopback_base(base)?;
+    let body = serde_json::json!({
+        "caller": caller, "codon": codon, "op": op, "input": input
+    })
+    .to_string();
+    let mut req = format!(
+        "POST /api/organelle/call HTTP/1.1\r\nHost: {host}:{port}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\
+         Connection: close\r\n",
+        body.len()
+    );
+    if let Some(g) = grant {
+        req.push_str(&format!("Authorization: Bearer {g}\r\n"));
+    }
+    req.push_str("\r\n");
+    req.push_str(&body);
+    let mut stream = TcpStream::connect((host.as_str(), port))
+        .map_err(|e| format!("connect {host}:{port}: {e}"))?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .map_err(|e| e.to_string())?;
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("write request: {e}"))?;
+    let mut raw = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("read response: {e}"))?;
+    let text = String::from_utf8_lossy(&raw);
+    let (head, resp_body) = text
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| "malformed HTTP response (no header terminator)".to_string())?;
+    let status: u16 = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| format!("malformed HTTP status line: {head:?}"))?;
+    // Chunked transfer: reassemble (surface-rest sends
+    // Content-Length today; an external integrator must not care).
+    let decoded;
+    let body_text: &str = if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        decoded = decode_chunked(resp_body);
+        &decoded
+    } else {
+        resp_body
+    };
+    let value: Value = serde_json::from_str(body_text.trim())
+        .map_err(|e| format!("response body is not JSON ({e}): {body_text:?}"))?;
+    Ok((status, value))
+}
+
+fn decode_chunked(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    loop {
+        let Some((size_line, after)) = rest.split_once("\r\n") else {
+            break;
+        };
+        let Ok(size) = usize::from_str_radix(size_line.trim(), 16) else {
+            break;
+        };
+        if size == 0 || after.len() < size {
+            break;
+        }
+        out.push_str(&after[..size]);
+        rest = after[size..].strip_prefix("\r\n").unwrap_or(&after[size..]);
+    }
+    out
+}
+
+/// The consumer append: entry (+ idempotency key merged in) to the
+/// `la` organelle. Returns (status, body) untouched for the caller
+/// to judge; `body["receipt"]` is the receipt id either way.
+pub fn append(
+    base: &str,
+    grant: Option<&str>,
+    caller: &str,
+    ledger_path: &str,
+    mut entry: Value,
+    idempotency_key: Option<&str>,
+) -> Result<(u16, Value), String> {
+    if let Some(key) = idempotency_key {
+        if !entry.is_object() {
+            return Err("entry must be a JSON object to carry an idempotency key".into());
+        }
+        entry["idempotency_key"] = Value::String(key.to_string());
+    }
+    call_raw(
+        base,
+        grant,
+        caller,
+        "la",
+        "append",
+        serde_json::json!({"entry": entry, "ledger_path": ledger_path}),
+    )
+}
+
+// -------------------------------------------------------------- verify (F5)
+
+/// Parse an ORL1 receipt log and verify the whole chain: framing,
+/// id recomputation, `prev` linkage (GENESIS first), seq strictly
+/// increasing by 1. Any deviation is Err — fail closed, no partial
+/// trust. A torn tail is corruption to the offline verifier (the
+/// host's recovery repair is the host's business, not silently
+/// accepted here).
+pub fn load_verified_chain(path: &Path) -> Result<Vec<Receipt>, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("receipt log {}: {e}", path.display()))?;
+    let mut receipts = Vec::new();
+    let mut off = 0usize;
+    while off < bytes.len() {
+        if bytes.len() - off < 12 {
+            return Err(format!(
+                "truncated record header at offset {off} ({} bytes left)",
+                bytes.len() - off
+            ));
+        }
+        if &bytes[off..off + 4] != b"ORL1" {
+            return Err(format!("bad magic at offset {off}: not an ORL1 record"));
+        }
+        let len = u64::from_le_bytes(bytes[off + 4..off + 12].try_into().unwrap()) as usize;
+        if len > 64 * 1024 * 1024 {
+            return Err(format!("record at offset {off} exceeds 64MiB cap ({len})"));
+        }
+        let start = off + 12;
+        let end = start
+            .checked_add(len)
+            .filter(|e| *e <= bytes.len())
+            .ok_or_else(|| format!("truncated record body at offset {off}"))?;
+        let receipt: Receipt = serde_json::from_slice(&bytes[start..end])
+            .map_err(|e| format!("record at offset {off} does not parse: {e}"))?;
+        if receipt.compute_id() != receipt.id {
+            return Err(format!(
+                "receipt id mismatch at seq {}: stored {}, recomputed {} (tamper or canon drift)",
+                receipt.seq,
+                receipt.id,
+                receipt.compute_id()
+            ));
+        }
+        match receipts.last() {
+            None => {
+                if receipt.prev != "GENESIS" {
+                    return Err(format!(
+                        "first receipt seq {} prev is {:?}, not GENESIS (splice/truncation)",
+                        receipt.seq, receipt.prev
+                    ));
+                }
+            }
+            Some(prev) => {
+                let prev: &Receipt = prev;
+                if receipt.prev != prev.id {
+                    return Err(format!(
+                        "prev-link broken at seq {}: prev {}, previous id {} (splice)",
+                        receipt.seq, receipt.prev, prev.id
+                    ));
+                }
+                if receipt.seq != prev.seq + 1 {
+                    return Err(format!(
+                        "seq not monotonic at {} (previous {})",
+                        receipt.seq, prev.seq
+                    ));
+                }
+            }
+        }
+        receipts.push(receipt);
+        off = end;
+    }
+    Ok(receipts)
+}
+
+/// What the append claim asserts; every present field is checked.
+#[derive(Default)]
+pub struct Claim<'a> {
+    pub receipt_id: &'a str,
+    pub caller: Option<&'a str>,
+    pub codon: Option<&'a str>,
+    pub op: Option<&'a str>,
+    pub verdict: Option<CallVerdict>,
+    pub capability: Option<&'a str>,
+    /// Ledger file + expected entry_hash (+ idempotency key): the
+    /// line must exist, hash-match, and carry the key.
+    pub ledger: Option<(&'a Path, &'a str, Option<&'a str>)>,
+    pub anchor: Option<&'a ReceiptAnchor>,
+}
+
+/// Verify a claim against the durable log, offline. Returns the
+/// located receipt on success.
+pub fn verify_claim(log_path: &Path, claim: &Claim) -> Result<Receipt, String> {
+    let chain = load_verified_chain(log_path)?;
+    if let Some(anchor) = claim.anchor {
+        check_anchor(&chain, anchor)?;
+    }
+    let receipt = chain
+        .iter()
+        .find(|r| r.id == claim.receipt_id)
+        .ok_or_else(|| {
+            format!(
+                "receipt {} not in log ({} records)",
+                claim.receipt_id,
+                chain.len()
+            )
+        })?
+        .clone();
+    let mut bad = Vec::new();
+    if let Some(c) = claim.caller {
+        if receipt.caller != c {
+            bad.push(format!("caller {} != claimed {c}", receipt.caller));
+        }
+    }
+    if let Some(c) = claim.codon {
+        if receipt.codon != c {
+            bad.push(format!("codon {} != claimed {c}", receipt.codon));
+        }
+    }
+    if let Some(o) = claim.op {
+        if receipt.op != o {
+            bad.push(format!("op {} != claimed {o}", receipt.op));
+        }
+    }
+    if let Some(v) = claim.verdict {
+        if receipt.verdict != v {
+            bad.push(format!("verdict {:?} != claimed {v:?}", receipt.verdict));
+        }
+    }
+    if let Some(cap) = claim.capability {
+        if !receipt.granted_capabilities.iter().any(|c| c == cap) {
+            bad.push(format!(
+                "granted_capabilities {:?} lacks {cap}",
+                receipt.granted_capabilities
+            ));
+        }
+    }
+    if let Some((ledger, entry_hash, idem)) = claim.ledger {
+        let contents = std::fs::read_to_string(ledger)
+            .map_err(|e| format!("ledger {}: {e}", ledger.display()))?;
+        let found = contents.lines().any(|line| {
+            organelle_manifest::sha256_hex(format!("{line}\n").as_bytes()) == entry_hash
+                && match idem {
+                    None => true,
+                    Some(key) => serde_json::from_str::<Value>(line)
+                        .map(|v| v["idempotency_key"].as_str() == Some(key))
+                        .unwrap_or(false),
+                }
+        });
+        if !found {
+            bad.push(format!(
+                "no ledger line in {} hashes to {entry_hash}{}",
+                ledger.display(),
+                idem.map(|k| format!(" with idempotency_key {k}"))
+                    .unwrap_or_default()
+            ));
+        }
+    }
+    if bad.is_empty() {
+        Ok(receipt)
+    } else {
+        Err(bad.join("; "))
+    }
+}
+
+/// Anchor check (F5): the chain must still contain the anchored
+/// (seq, head_id) pair and at least `count` records. Detects
+/// truncation/rewind at or before the anchor; says nothing about
+/// records after it.
+pub fn check_anchor(chain: &[Receipt], anchor: &ReceiptAnchor) -> Result<(), String> {
+    if chain.len() < anchor.count {
+        return Err(format!(
+            "chain has {} records, anchor pins {}: tail truncated below anchor",
+            chain.len(),
+            anchor.count
+        ));
+    }
+    match chain.iter().find(|r| r.seq == anchor.seq) {
+        None => Err(format!(
+            "anchor seq {} not present (head seq {}): truncated/rewound or foreign anchor",
+            anchor.seq,
+            chain.last().map(|r| r.seq).unwrap_or(0)
+        )),
+        Some(r) if r.id != anchor.head_id => Err(format!(
+            "anchor mismatch at seq {}: anchor pins {}, chain has {} (rewritten)",
+            anchor.seq, anchor.head_id, r.id
+        )),
+        Some(_) => Ok(()),
+    }
+}
+
+/// Export an anchor from the durable log itself (operator side,
+/// F5): verify the chain first, then pin its head. The anchor is
+/// only as trustworthy as where the operator publishes it —
+/// out-of-band, somewhere the host operator does not control.
+pub fn anchor_from_log(log_path: &Path) -> Result<ReceiptAnchor, String> {
+    let chain = load_verified_chain(log_path)?;
+    let head = chain
+        .last()
+        .ok_or_else(|| "no receipts to anchor".to_string())?;
+    Ok(ReceiptAnchor {
+        format: 1,
+        seq: head.seq,
+        head_id: head.id.clone(),
+        count: chain.len(),
+        ts: organelle_manifest::utc_now_iso(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use organelle_host::ReceiptKind;
+    use organelle_manifest::{Transport, Valence};
+
+    fn golden_receipt() -> Receipt {
+        Receipt {
+            id: String::new(),
+            ts: "2026-12-24T00:00:00Z".to_string(),
+            seq: 1,
+            kind: ReceiptKind::Invocation,
+            codon: "la".to_string(),
+            op: "append".to_string(),
+            manifest_version: "1.0.0".to_string(),
+            caller: "golden".to_string(),
+            granted_capabilities: vec!["ledger.write".to_string()],
+            transport: Some(Transport::Rest),
+            input_hash: "a".repeat(64),
+            output_hash: "b".repeat(64),
+            verdict: CallVerdict::Ok,
+            valence: Valence::Candidate,
+            typed_outcome: None,
+            prev: "GENESIS".to_string(),
+            note: None,
+        }
+    }
+
+    /// T15: golden vector — canon drift breaks loudly here.
+    #[test]
+    fn t15_golden_vector() {
+        let r = golden_receipt();
+        // Pinned 2026-12-24 against organelles HEAD edc6896 canon.
+        assert_eq!(
+            r.compute_id(),
+            "5222074dd91fd49c6a4248b5e5e7c79b868a37bd371664429eb21a5f9e5c1f93"
+        );
+        // Negative control: one field changes, id changes.
+        let mut r2 = golden_receipt();
+        r2.caller = "other".to_string();
+        assert_ne!(r2.compute_id(), r.compute_id());
+        let mut r3 = golden_receipt();
+        r3.typed_outcome = Some(serde_json::json!({"truth": "proven"}));
+        assert_ne!(r3.compute_id(), r.compute_id());
+    }
+
+    #[test]
+    fn mint_key_custody_gate() {
+        // No key anywhere: refuse, never generate.
+        std::env::remove_var("ORGANELLE_GRANT_KEY");
+        assert!(load_grant_key(None).is_err());
+        // World-readable key file: refused.
+        let dir = std::env::temp_dir().join(format!("e2e-key-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("key.hex");
+        std::fs::write(&path, "ab".repeat(32)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(load_grant_key(Some(&path)).is_err());
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert_eq!(load_grant_key(Some(&path)).unwrap(), [0xab; 32]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_loopback_base_refused() {
+        assert!(parse_loopback_base("http://example.com:8080").is_err());
+        assert!(parse_loopback_base("https://127.0.0.1:8080").is_err());
+        assert!(parse_loopback_base("http://127.0.0.1:8080").is_ok());
+    }
+}

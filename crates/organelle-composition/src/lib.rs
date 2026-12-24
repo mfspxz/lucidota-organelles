@@ -119,6 +119,10 @@ pub struct ProductionConfig {
     /// root. Required: production invocations reserve intent before
     /// `handle()` and confirm after the receipt (M40-E2).
     pub effect_log_path: PathBuf,
+    /// Durable single-use grant replay store path; must resolve
+    /// under a write root. Required (F2): with a stable grant key,
+    /// a spent single-use grant must stay spent across restarts.
+    pub replay_log_path: PathBuf,
     /// Serve even if the effect log recovers UNKNOWN (reserved,
     /// never confirmed) effects from a previous process. Default
     /// posture is refuse-to-start until reconciled; setting this is
@@ -180,6 +184,7 @@ struct BuildParams {
     egress_allowlist: Vec<String>,
     receipt_log_path: Option<PathBuf>,
     effect_log_path: Option<PathBuf>,
+    replay_log_path: Option<PathBuf>,
     allow_unreconciled_effects: bool,
     pl_ledger_path: Option<PathBuf>,
     wreck_seal_key: Option<[u8; 32]>,
@@ -224,6 +229,7 @@ pub fn build_production_host(cfg: ProductionConfig) -> Result<Arc<Host>, String>
         egress_allowlist: cfg.egress_allowlist,
         receipt_log_path: Some(cfg.receipt_log_path),
         effect_log_path: Some(cfg.effect_log_path),
+        replay_log_path: Some(cfg.replay_log_path),
         allow_unreconciled_effects: cfg.allow_unreconciled_effects,
         pl_ledger_path: cfg.pl_ledger_path,
         wreck_seal_key: cfg.wreck_seal_key,
@@ -244,6 +250,7 @@ pub fn build_fixture_host(cfg: FixtureConfig) -> Result<Arc<Host>, String> {
         egress_allowlist: cfg.egress_allowlist,
         receipt_log_path: None,
         effect_log_path: None,
+        replay_log_path: None,
         allow_unreconciled_effects: false,
         pl_ledger_path: Some(cfg.pl_ledger_path),
         wreck_seal_key: Some(cfg.wreck_seal_key),
@@ -306,6 +313,12 @@ fn build(params: BuildParams) -> Result<Arc<Host>, String> {
                 unknown.join(", ")
             ));
         }
+    }
+    if let Some(path) = &params.replay_log_path {
+        let path_str = path
+            .to_str()
+            .ok_or_else(|| format!("replay log path is not UTF-8: {}", path.display()))?;
+        host.enable_durable_replay(path_str)?;
     }
     register_profile(
         &host,
@@ -442,7 +455,8 @@ pub struct EnvConfig {
 ///
 /// Required, no silent defaults: `ORGANELLE_WRITE_ROOTS`
 /// (colon-separated), `ORGANELLE_RECEIPT_LOG`,
-/// `ORGANELLE_EFFECT_LOG`, `ORGANELLE_EGRESS_ALLOWLIST`
+/// `ORGANELLE_EFFECT_LOG`, `ORGANELLE_REPLAY_LOG` (F2 durable
+/// single-use replay), `ORGANELLE_EGRESS_ALLOWLIST`
 /// (comma-separated patterns or literal `none` = deny-all).
 /// `ORGANELLE_PROFILE`: `full36`|`mcp13`; when unset,
 /// `default_profile` applies — `None` makes it required (MCP stdio,
@@ -588,6 +602,7 @@ pub fn production_config_from_map(
             egress_allowlist,
             receipt_log_path: PathBuf::from(required("ORGANELLE_RECEIPT_LOG")?),
             effect_log_path: PathBuf::from(required("ORGANELLE_EFFECT_LOG")?),
+            replay_log_path: PathBuf::from(required("ORGANELLE_REPLAY_LOG")?),
             allow_unreconciled_effects: get("ORGANELLE_ALLOW_UNRECONCILED_EFFECTS")
                 .map(|v| v == "1")
                 .unwrap_or(false),

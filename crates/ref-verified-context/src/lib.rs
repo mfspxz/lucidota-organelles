@@ -25,7 +25,7 @@ mod compose;
 
 pub use compose::{
     sign_verdict, sign_verdict_bound, verified_context, verify_signed_verdict,
-    verify_signed_verdict_bound, ComposeError, SignedVerdict, SignedVerdictBound, VerdictBinding,
+    verify_signed_verdict_bound, verify_signed_verdict_bound_pinned, ComposeError, SignedVerdict, SignedVerdictBound, VerdictBinding,
     BOUND_DOMAIN,
 };
 
@@ -59,25 +59,11 @@ mod organelle_impl {
                         .to_string(),
                 input_schema: serde_json::json!({
                     "type": "object",
-                    "required": ["signed_verdict", "expected_binding", "now"],
+                    "required": ["signed_verdict", "expected_binding", "now", "pinned_role", "pinned_pubkey"],
                     "properties": {
                         "signed_verdict": {"type": "object"},
                         "expected_binding": {"type": "object"},
                         "now": {"type": "integer"}
-                    }
-                }),
-                mutation_class: None,
-                required_capability: None,
-            }, Contract {
-                op: "verify_signed_verdict".to_string(),
-                description:
-                    "verify a SignedVerdict's Ed25519 signature and return the gate verdict"
-                        .to_string(),
-                input_schema: serde_json::json!({
-                    "type": "object",
-                    "required": ["signed_verdict"],
-                    "properties": {
-                        "signed_verdict": {"type": "object"}
                     }
                 }),
                 mutation_class: None,
@@ -131,23 +117,12 @@ mod organelle_impl {
                     let now = input["now"]
                         .as_u64()
                         .ok_or_else(|| OrganelleError::failed("now must be u64"))?;
-                    match super::verify_signed_verdict_bound(&sv, &expected, now) {
-                        Ok(verdict) => Ok(serde_json::json!({
-                            "valid": true,
-                            "verdict": serde_json::to_value(&verdict)
-                                .map_err(|e| OrganelleError::failed(e.to_string()))?
-                        })),
-                        Err(e) => Ok(serde_json::json!({
-                            "valid": false,
-                            "error": e.to_string()
-                        })),
-                    }
-                }
-                "verify_signed_verdict" => {
-                    let sv: super::SignedVerdict =
-                        serde_json::from_value(input["signed_verdict"].clone())
+                    let pinned_role: pt_keystore::KeyRole =
+                        serde_json::from_value(input["pinned_role"].clone())
                             .map_err(|e| OrganelleError::failed(e.to_string()))?;
-                    match super::verify_signed_verdict(&sv) {
+                    let pinned_pubkey = input["pinned_pubkey"].as_str()
+                        .ok_or_else(|| OrganelleError::failed("pinned_pubkey required: enclosed pubkey is never trusted"))?;
+                    match super::verify_signed_verdict_bound_pinned(&sv, &expected, now, pinned_role, pinned_pubkey) {
                         Ok(verdict) => Ok(serde_json::json!({
                             "valid": true,
                             "verdict": serde_json::to_value(&verdict)

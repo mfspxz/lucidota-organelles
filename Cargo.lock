@@ -772,6 +772,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "e2e-consumer"
+version = "1.0.0"
+dependencies = [
+ "hex",
+ "organelle-composition",
+ "organelle-host",
+ "organelle-manifest",
+ "serde",
+ "serde_json",
+ "surface-rest",
+]
+
+[[package]]
 name = "ed25519"
 version = "2.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

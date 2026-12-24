@@ -1,0 +1,190 @@
+//! e2e-consumer CLI: mint | append | verify | anchor.
+//! Custody gate around mint: see lib docs. Key never via argv,
+//! never generated/stored/logged here.
+
+use e2e_consumer::{anchor_from_log, append, load_grant_key, mint, verify_claim, Claim};
+use organelle_host::{CallVerdict, ReceiptAnchor};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+fn flag(args: &[String], name: &str) -> Option<String> {
+    args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
+}
+
+fn usage() -> ExitCode {
+    eprintln!(
+        "usage:\n  e2e-consumer mint --caller <id> [--codon la] --caps ledger.write[,..] \
+         [--ttl 300] [--multi-use] [--key-file <600-file>]\n  \
+         e2e-consumer append --base http://127.0.0.1:<port> --grant <token> \
+         --caller <id> --ledger <path> --entry '<json>' [--idempotency-key <k>]\n  \
+         e2e-consumer verify --receipt-log <orl1> --receipt-id <id> \
+         [--caller <id>] [--codon la] [--op append] [--verdict ok|denied|rejected|failed] \
+         [--cap ledger.write] [--ledger <jsonl> --entry-hash <hex> \
+         [--idempotency-key <k>]] [--anchor <file>]\n  \
+         e2e-consumer anchor --receipt-log <orl1> --out <file>"
+    );
+    ExitCode::from(2)
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(cmd) = args.first().map(|s| s.as_str()) else {
+        return usage();
+    };
+    match cmd {
+        "mint" => {
+            let (Some(caller), Some(caps)) = (flag(&args, "--caller"), flag(&args, "--caps"))
+            else {
+                return usage();
+            };
+            let codon = flag(&args, "--codon").unwrap_or_else(|| "la".into());
+            let ttl: u64 = flag(&args, "--ttl")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(300);
+            let single_use = !args.iter().any(|a| a == "--multi-use");
+            let key_file = flag(&args, "--key-file").map(PathBuf::from);
+            match load_grant_key(key_file.as_deref()) {
+                Ok(key) => {
+                    let caps: Vec<String> = caps.split(',').map(|s| s.trim().to_string()).collect();
+                    println!("{}", mint(key, &caller, &codon, caps, ttl, single_use));
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("mint refused: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "append" => {
+            let (Some(base), Some(caller), Some(ledger), Some(entry)) = (
+                flag(&args, "--base"),
+                flag(&args, "--caller"),
+                flag(&args, "--ledger"),
+                flag(&args, "--entry"),
+            ) else {
+                return usage();
+            };
+            let entry: serde_json::Value = match serde_json::from_str(&entry) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("--entry is not JSON: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            match append(
+                &base,
+                flag(&args, "--grant").as_deref(),
+                &caller,
+                &ledger,
+                entry,
+                flag(&args, "--idempotency-key").as_deref(),
+            ) {
+                Ok((status, body)) => {
+                    println!("{}", serde_json::to_string_pretty(&body).unwrap());
+                    if status == 200 && body["ok"] == serde_json::json!(true) {
+                        ExitCode::SUCCESS
+                    } else {
+                        eprintln!(
+                            "append not Ok (HTTP {status}); denial/failure is receipted: {}",
+                            body["receipt"].as_str().unwrap_or("<none>")
+                        );
+                        ExitCode::FAILURE
+                    }
+                }
+                Err(e) => {
+                    eprintln!("append failed: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "verify" => {
+            let (Some(log), Some(receipt_id)) =
+                (flag(&args, "--receipt-log"), flag(&args, "--receipt-id"))
+            else {
+                return usage();
+            };
+            let anchor = match flag(&args, "--anchor") {
+                Some(path) => match ReceiptAnchor::load(std::path::Path::new(&path)) {
+                    Ok(a) => Some(a),
+                    Err(e) => {
+                        eprintln!("anchor: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => {
+                    eprintln!(
+                        "WARNING: no --anchor: tail truncation of the receipt log \
+                         is UNDETECTABLE in this run"
+                    );
+                    None
+                }
+            };
+            let verdict = flag(&args, "--verdict").map(|v| match v.as_str() {
+                "ok" => CallVerdict::Ok,
+                "denied" => CallVerdict::Denied,
+                "rejected" => CallVerdict::Rejected,
+                _ => CallVerdict::Failed,
+            });
+            let ledger_path = flag(&args, "--ledger").map(PathBuf::from);
+            let entry_hash = flag(&args, "--entry-hash");
+            let idem = flag(&args, "--idempotency-key");
+            // Build claim with owned strings kept alive in locals.
+            let caller = flag(&args, "--caller");
+            let codon = flag(&args, "--codon");
+            let op = flag(&args, "--op");
+            let cap = flag(&args, "--cap");
+            let claim = Claim {
+                receipt_id: &receipt_id,
+                caller: caller.as_deref(),
+                codon: codon.as_deref(),
+                op: op.as_deref(),
+                verdict,
+                capability: cap.as_deref(),
+                ledger: match (&ledger_path, &entry_hash) {
+                    (Some(p), Some(h)) => Some((p.as_path(), h.as_str(), idem.as_deref())),
+                    _ => None,
+                },
+                anchor: anchor.as_ref(),
+            };
+            match verify_claim(std::path::Path::new(&log), &claim) {
+                Ok(r) => {
+                    println!(
+                        "PROVEN receipt {} seq {} verdict {:?} caller {} codon {} op {}",
+                        r.id, r.seq, r.verdict, r.caller, r.codon, r.op
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    println!("DISPROVEN: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "anchor" => {
+            let (Some(log), Some(out)) = (flag(&args, "--receipt-log"), flag(&args, "--out"))
+            else {
+                return usage();
+            };
+            match anchor_from_log(std::path::Path::new(&log)) {
+                Ok(anchor) => {
+                    let json = serde_json::to_string_pretty(&anchor).unwrap();
+                    if let Err(e) = std::fs::write(&out, &json) {
+                        eprintln!("anchor write {out}: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                    println!("{json}");
+                    eprintln!(
+                        "publish {out} out-of-band (somewhere the host operator \
+                         does not control) or it proves nothing"
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("anchor refused: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        _ => usage(),
+    }
+}

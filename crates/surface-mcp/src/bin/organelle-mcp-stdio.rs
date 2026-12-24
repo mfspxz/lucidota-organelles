@@ -20,6 +20,7 @@
 //! - `ORGANELLE_RECEIPT_LOG` — durable receipt log path (must resolve
 //!   under a write root).
 //! - `ORGANELLE_EFFECT_LOG` — durable effect-state log path (same).
+//! - `ORGANELLE_REPLAY_LOG` — durable single-use replay store (same, F2).
 //! - `ORGANELLE_EGRESS_ALLOWLIST` — comma-separated host patterns, or
 //!   the literal `none` for explicit deny-all egress.
 //! - `ORGANELLE_ALLOW_UNRECONCILED_EFFECTS` — optional; `1` serves
