@@ -196,6 +196,18 @@ pub fn fixed_judge(store: &dyn EvidenceResolver, c: &Claim) -> Verdict {
     }
 }
 
+/// Resolve both evidence pointers of a claim against the store
+/// (kind + scope + subject + witness binding, unexpired). This is
+/// the shell seam the `judge_v2` op composes with the lane-B core:
+/// pointer binding first, denominator judgement second, so a v2
+/// endorsement can never be minted on unresolved evidence. The
+/// claim's denominator/satisfaction fields are not read here.
+pub fn resolve_claim_pointers(store: &dyn EvidenceResolver, c: &Claim) -> Result<(), Verdict> {
+    resolve(store, &c.artifact, "artifact", c)?;
+    resolve(store, &c.probe, "probe", c)?;
+    Ok(())
+}
+
 /// Consumer mapping onto `ontology-core` epistemic states. An
 /// endorsement is an interval over a denominator, not a promotion:
 /// it stays `Claimed` at most from this judge alone (`Proven`

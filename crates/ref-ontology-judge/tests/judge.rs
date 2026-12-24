@@ -285,12 +285,14 @@ mod host_surface {
 
     #[test]
     fn granted_valid_claim_endorses() {
+        // Legacy asserted-e op is capped never-endorses (0008); endorsement
+        // requires judge_v2 derived-e. Would-be interval kept for audit.
         let host = host_with_fixture();
         let grant = host.issue_grant("test", vec!["ontology.judge".to_string()], 300);
         let out = call(&host, &grant, valid_claim_json()).expect("granted call succeeds");
         assert_eq!(
             out,
-            json!({"verdict": "endorsed", "lo_permille": 902, "hi_permille": 952})
+            json!({"verdict": "withheld", "reason": "legacy-asserted-e-not-endorsable-use-judge_v2", "would_be_lo_permille": 902, "would_be_hi_permille": 952})
         );
     }
 
