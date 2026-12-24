@@ -7,6 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+organelle-composition = { path = "../organelle-composition" }
 organelle-manifest = { workspace = true }
 organelle-host = { workspace = true }
 organelle-typed = { workspace = true }
@@ -17,3 +18,5 @@ serde_json = { workspace = true }
 ref-kv-store = { path = "../ref-kv-store" }
 ref-text-transform = { path = "../ref-text-transform" }
 ref-typed-hash = { path = "../ref-typed-hash" }
+surface-unix = { path = "../surface-unix" }
+surface-mcp = { path = "../surface-mcp" }

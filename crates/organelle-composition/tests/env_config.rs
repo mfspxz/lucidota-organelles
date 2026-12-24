@@ -1,0 +1,80 @@
+//! Patch 0006 — shared env parser: fail-closed, profile default
+//! explicit, no surface drift.
+use organelle_composition::{production_config_from_map, Profile};
+use std::collections::HashMap;
+
+fn base() -> HashMap<String, String> {
+    HashMap::from([
+        ("ORGANELLE_WRITE_ROOTS".into(), "/tmp/root".into()),
+        (
+            "ORGANELLE_RECEIPT_LOG".into(),
+            "/tmp/root/receipts.log".into(),
+        ),
+        (
+            "ORGANELLE_EFFECT_LOG".into(),
+            "/tmp/root/effects.log".into(),
+        ),
+        ("ORGANELLE_EGRESS_ALLOWLIST".into(), "none".into()),
+    ])
+}
+
+fn parse(
+    m: &HashMap<String, String>,
+    default: Option<Profile>,
+) -> Result<organelle_composition::EnvConfig, String> {
+    production_config_from_map(default, &|n| m.get(n).cloned())
+}
+
+#[test]
+fn profile_required_when_no_default() {
+    assert!(parse(&base(), None).is_err());
+}
+
+#[test]
+fn full36_default_is_flagged_not_silent() {
+    let env = parse(&base(), Some(Profile::Full36)).unwrap();
+    assert!(env.profile_was_defaulted);
+    assert_eq!(env.config.profile, Profile::Full36);
+    assert!(env.grant_key_was_random);
+    assert!(env.config.egress_allowlist.is_empty());
+}
+
+#[test]
+fn explicit_mcp13_not_defaulted() {
+    let mut m = base();
+    m.insert("ORGANELLE_PROFILE".into(), "mcp13".into());
+    let env = parse(&m, Some(Profile::Full36)).unwrap();
+    assert!(!env.profile_was_defaulted);
+    assert_eq!(env.config.profile, Profile::Mcp13);
+}
+
+#[test]
+fn bad_profile_and_missing_required_refused() {
+    let mut m = base();
+    m.insert("ORGANELLE_PROFILE".into(), "full37".into());
+    assert!(parse(&m, Some(Profile::Full36)).is_err());
+    for key in [
+        "ORGANELLE_WRITE_ROOTS",
+        "ORGANELLE_RECEIPT_LOG",
+        "ORGANELLE_EFFECT_LOG",
+        "ORGANELLE_EGRESS_ALLOWLIST",
+    ] {
+        let mut m = base();
+        m.remove(key);
+        assert!(parse(&m, Some(Profile::Full36)).is_err(), "{key}");
+    }
+}
+
+#[test]
+fn egress_empty_is_not_none_and_grant_malformed_fatal() {
+    let mut m = base();
+    m.insert("ORGANELLE_EGRESS_ALLOWLIST".into(), "".into());
+    assert!(parse(&m, Some(Profile::Full36)).is_err());
+    let mut m = base();
+    m.insert("ORGANELLE_GRANT_KEY".into(), "zz".into());
+    assert!(parse(&m, Some(Profile::Full36)).is_err());
+    let mut m = base();
+    m.insert("ORGANELLE_GRANT_KEY".into(), "ab".repeat(32));
+    let env = parse(&m, Some(Profile::Full36)).unwrap();
+    assert!(!env.grant_key_was_random);
+}

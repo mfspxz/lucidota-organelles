@@ -310,3 +310,121 @@ fn register_profile(
     reg!("oj", judge);
     Ok(())
 }
+
+/// Result of parsing production config from the environment: the
+/// config plus whether the grant key fell back to fresh random
+/// (surface must warn: grants then do not survive restarts).
+pub struct EnvConfig {
+    pub config: ProductionConfig,
+    pub grant_key_was_random: bool,
+    /// True when ORGANELLE_PROFILE was unset and the surface's
+    /// declared default profile was applied (surface must log it:
+    /// a defaulted profile is explicit in the log, never silent).
+    pub profile_was_defaulted: bool,
+}
+
+/// Shared explicit env configuration for every production surface
+/// bin (MCP stdio, REST, unix). One parser, so surfaces cannot
+/// drift on what "explicit, fail-closed" means (patch 0006).
+///
+/// Required, no silent defaults: `ORGANELLE_WRITE_ROOTS`
+/// (colon-separated), `ORGANELLE_RECEIPT_LOG`,
+/// `ORGANELLE_EFFECT_LOG`, `ORGANELLE_EGRESS_ALLOWLIST`
+/// (comma-separated patterns or literal `none` = deny-all).
+/// `ORGANELLE_PROFILE`: `full36`|`mcp13`; when unset,
+/// `default_profile` applies — `None` makes it required (MCP stdio,
+/// historical behavior), `Some(Full36)` is the REST/unix canonical
+/// default (operator ruling 2026-12-24: Full36 canonical, Mcp13
+/// compatibility), reported via `profile_was_defaulted` for logging.
+/// Optional: `ORGANELLE_ALLOW_UNRECONCILED_EFFECTS=1`,
+/// `ORGANELLE_GRANT_KEY` (64 hex; absent = random + flag, malformed
+/// = fatal). `NOTIFY_OUTBOX`/`FILE_CAS_DIR` via organelle defaults.
+pub fn production_config_from_env(
+    default_profile: Option<Profile>,
+) -> Result<EnvConfig, String> {
+    production_config_from_map(default_profile, &|name| std::env::var(name).ok())
+}
+
+/// [`production_config_from_env`] over an injectable lookup, so the
+/// parser is unit-testable without mutating process env.
+pub fn production_config_from_map(
+    default_profile: Option<Profile>,
+    get: &dyn Fn(&str) -> Option<String>,
+) -> Result<EnvConfig, String> {
+    let required = |name: &str| {
+        get(name).ok_or_else(|| format!("{name} is required (no silent default)"))
+    };
+    let (profile, profile_was_defaulted) = match get("ORGANELLE_PROFILE") {
+        Some(v) => (
+            match v.as_str() {
+                "full36" => Profile::Full36,
+                "mcp13" => Profile::Mcp13,
+                other => {
+                    return Err(format!(
+                        "ORGANELLE_PROFILE must be full36 or mcp13, got {other:?}"
+                    ))
+                }
+            },
+            false,
+        ),
+        None => match default_profile {
+            Some(p) => (p, true),
+            None => return Err("ORGANELLE_PROFILE is required (no silent default)".into()),
+        },
+    };
+    let write_roots: Vec<PathBuf> = required("ORGANELLE_WRITE_ROOTS")?
+        .split(':')
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    if write_roots.is_empty() {
+        return Err("ORGANELLE_WRITE_ROOTS must name at least one root".into());
+    }
+    let egress_raw = required("ORGANELLE_EGRESS_ALLOWLIST")?;
+    let egress_allowlist: Vec<String> = if egress_raw.trim() == "none" {
+        Vec::new()
+    } else {
+        egress_raw
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+    if egress_raw.trim() != "none" && egress_allowlist.is_empty() {
+        return Err(
+            "ORGANELLE_EGRESS_ALLOWLIST must be comma-separated patterns or the literal none"
+                .into(),
+        );
+    }
+    let (grant_key, grant_key_was_random) = match get("ORGANELLE_GRANT_KEY") {
+        None => (None, true),
+        Some(hex_key) => {
+            let bytes = hex::decode(hex_key.trim())
+                .map_err(|_| "ORGANELLE_GRANT_KEY must be 64 hex chars (32 bytes)".to_string())?;
+            if bytes.len() != 32 {
+                return Err("ORGANELLE_GRANT_KEY must be 64 hex chars (32 bytes)".into());
+            }
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&bytes);
+            (Some(key), false)
+        }
+    };
+    Ok(EnvConfig {
+        config: ProductionConfig {
+            grant_key,
+            profile,
+            outbox_dir: ref_notify::default_outbox(),
+            cas_dir: ref_file_cas::default_dir(),
+            write_roots,
+            egress_allowlist,
+            receipt_log_path: PathBuf::from(required("ORGANELLE_RECEIPT_LOG")?),
+            effect_log_path: PathBuf::from(required("ORGANELLE_EFFECT_LOG")?),
+            allow_unreconciled_effects: get("ORGANELLE_ALLOW_UNRECONCILED_EFFECTS")
+                .map(|v| v == "1")
+                .unwrap_or(false),
+            evidence_store: EvidenceStore::Empty,
+        },
+        grant_key_was_random,
+        profile_was_defaulted,
+    })
+}

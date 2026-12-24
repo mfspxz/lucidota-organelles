@@ -1663,6 +1663,7 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 name = "organelle-composition"
 version = "1.0.0"
 dependencies = [
+ "hex",
  "organelle-host",
  "ref-breaker-quota",
  "ref-cf-storage",
@@ -3178,6 +3179,7 @@ dependencies = [
 name = "surface-rest"
 version = "1.0.0"
 dependencies = [
+ "organelle-composition",
  "organelle-host",
  "organelle-manifest",
  "organelle-typed",
@@ -3186,12 +3188,16 @@ dependencies = [
  "ref-typed-hash",
  "serde",
  "serde_json",
+ "surface-mcp",
+ "surface-unix",
 ]
 
 [[package]]
 name = "surface-unix"
 version = "1.0.0"
 dependencies = [
+ "libc",
+ "organelle-composition",
  "organelle-host",
  "organelle-manifest",
  "organelle-typed",

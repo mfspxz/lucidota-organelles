@@ -15,6 +15,7 @@ fixture-store = []
 
 [dependencies]
 organelle-host = { workspace = true }
+hex = { workspace = true }
 ref-kv-store = { path = "../ref-kv-store" }
 ref-http-fetch = { path = "../ref-http-fetch" }
 ref-text-transform = { path = "../ref-text-transform" }
