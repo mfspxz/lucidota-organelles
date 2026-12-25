@@ -178,6 +178,21 @@ impl FileReplayStore {
 
 impl ReplayStore for FileReplayStore {
     fn retire(&mut self, jti: &str, exp: u64, now: u64) -> std::io::Result<bool> {
+        // NIM-296 row 1 (C1/C2): the on-disk record is `jti exp\n`. A jti
+        // containing whitespace/newline would poison the store with
+        // malformed lines (permanent fail-closed DoS) or forge extra
+        // records. Minted jtis are hex; refuse anything outside a safe
+        // token charset before touching the file.
+        if jti.is_empty()
+            || !jti
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "replay store: jti outside safe token charset",
+            ));
+        }
         let mut f = std::fs::OpenOptions::new()
             .read(true)
             .append(true)
@@ -187,6 +202,16 @@ impl ReplayStore for FileReplayStore {
             f.seek(SeekFrom::Start(0))?;
             let mut contents = String::new();
             f.read_to_string(&mut contents)?;
+            // NIM-296 row 1: an unterminated final line is a torn record
+            // (crash mid-append). Appending onto it would concatenate two
+            // records into one malformed line; skipping it could resurrect
+            // a spent jti. Fail closed until an operator repairs the tail.
+            if !contents.is_empty() && !contents.ends_with('\n') {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "replay store: unterminated (torn) final record",
+                ));
+            }
             for line in contents.lines() {
                 if line.is_empty() {
                     continue;
