@@ -14,10 +14,8 @@ use fabric_types::{FabricError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-/// Source of limit dimensions. Implemented for [`LimitSet`]; unit tests use a
-/// local stub so this module does not depend on another cell's `todo!()`
-/// bodies. (Integrator note: the `LimitSet` impl delegates to
-/// `LimitSet::get`; confirm Q1's implementation before wiring live traffic.)
+/// Source of limit dimensions. Implemented for [`LimitSet`] (delegates to
+/// `LimitSet::get`); tests may supply their own source.
 pub trait LimitSource {
     fn limit(&self, kind: LimitKind) -> Option<&QuotaLimit>;
 }
@@ -220,10 +218,10 @@ impl ReservationBook {
 mod tests {
     use super::*;
 
-    /// Local stub so tests don't depend on another cell's unfinished bodies.
-    struct StubLimits(HashMap<LimitKind, QuotaLimit>);
+    /// Test double so tests don't depend on another cell's unfinished bodies.
+    struct TestLimits(HashMap<LimitKind, QuotaLimit>);
 
-    impl StubLimits {
+    impl TestLimits {
         fn full(max: u64) -> Self {
             let mut m = HashMap::new();
             for kind in LimitSet::all_kinds() {
@@ -262,7 +260,7 @@ mod tests {
         }
     }
 
-    impl LimitSource for StubLimits {
+    impl LimitSource for TestLimits {
         fn limit(&self, kind: LimitKind) -> Option<&QuotaLimit> {
             self.0.get(&kind)
         }
@@ -280,7 +278,7 @@ mod tests {
     #[test]
     fn grants_when_headroom_exists() {
         let mut book = ReservationBook::new();
-        let limits = StubLimits::full(10_000);
+        let limits = TestLimits::full(10_000);
         match book.reserve("ep1", &limits, &est(), 1_000) {
             ReserveOutcome::Granted(r) => {
                 assert_eq!(r.id, 0);
@@ -295,7 +293,7 @@ mod tests {
     #[test]
     fn denies_when_dimension_would_be_exceeded() {
         let mut book = ReservationBook::new();
-        let tight = StubLimits::tight_requests();
+        let tight = TestLimits::tight_requests();
         let first = book.reserve("ep1", &tight, &est(), 1_000);
         assert!(matches!(first, ReserveOutcome::Granted(_)));
         // second reservation: RequestRate 1+1 > 1 -> denied naming the dimension
@@ -308,7 +306,7 @@ mod tests {
     #[test]
     fn denies_when_limit_unknown_fail_closed() {
         let mut book = ReservationBook::new();
-        let empty = StubLimits(HashMap::new());
+        let empty = TestLimits(HashMap::new());
         match book.reserve("ep1", &empty, &est(), 1_000) {
             ReserveOutcome::Denied(d) => {
                 assert_eq!(d.limit, None);
@@ -322,7 +320,7 @@ mod tests {
     #[test]
     fn reconcile_releases_and_reports_delta() {
         let mut book = ReservationBook::new();
-        let limits = StubLimits::full(10_000);
+        let limits = TestLimits::full(10_000);
         let r = match book.reserve("ep1", &limits, &est(), 1_000) {
             ReserveOutcome::Granted(r) => r,
             other => panic!("{other:?}"),
@@ -345,7 +343,7 @@ mod tests {
     #[test]
     fn release_drops_reservation_on_failure() {
         let mut book = ReservationBook::new();
-        let limits = StubLimits::tight_requests();
+        let limits = TestLimits::tight_requests();
         let r = match book.reserve("ep1", &limits, &est(), 1_000) {
             ReserveOutcome::Granted(r) => r,
             other => panic!("{other:?}"),

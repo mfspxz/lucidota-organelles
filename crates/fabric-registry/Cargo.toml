@@ -12,3 +12,6 @@ serde_json = "1"
 thiserror = "2"
 sha2 = { workspace = true }
 ontology-core = { path = "../ontology-core" }
+
+[dev-dependencies]
+fabric-types = { path = "../fabric-types" }

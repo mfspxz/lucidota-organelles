@@ -107,3 +107,91 @@ mod tests {
         assert!(store.read("0".repeat(64).as_str()).is_none());
     }
 }
+
+/// Durable JSONL-backed store: append + fsync per upsert, replay on open.
+/// Corrupt/torn lines fail closed on open (never silently dropped truth);
+/// content-hash dedup makes replay idempotent.
+pub struct FileTruthStore {
+    path: std::path::PathBuf,
+    inner: MemoryTruthStore,
+}
+
+impl FileTruthStore {
+    pub fn open(path: impl Into<std::path::PathBuf>) -> std::io::Result<Self> {
+        let path = path.into();
+        let mut inner = MemoryTruthStore::default();
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                for (n, line) in text.lines().enumerate() {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    let rec: TruthRecord = serde_json::from_str(line).map_err(|e| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("truth-store {} line {}: {e}", path.display(), n + 1),
+                        )
+                    })?;
+                    if rec.id != content_id(&rec.entity, &rec.payload) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "truth-store {} line {}: id does not match content hash",
+                                path.display(),
+                                n + 1
+                            ),
+                        ));
+                    }
+                    inner.upsert(&rec.entity, rec.payload);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        Ok(Self { path, inner })
+    }
+
+    /// Upsert durably: new content is appended and fsynced before the id
+    /// is returned; identical content is a no-op (dedup by construction).
+    pub fn upsert_durable(
+        &mut self,
+        entity: &str,
+        payload: serde_json::Value,
+    ) -> std::io::Result<String> {
+        let id = content_id(entity, &payload);
+        if self.inner.read(&id).is_some() {
+            return Ok(id);
+        }
+        let rec = TruthRecord {
+            id: id.clone(),
+            entity: entity.to_string(),
+            payload: payload.clone(),
+        };
+        let line = serde_json::to_string(&rec).map_err(std::io::Error::other)?;
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
+        writeln!(f, "{line}")?;
+        f.sync_all()?;
+        self.inner.upsert(entity, payload);
+        Ok(id)
+    }
+
+    pub fn read(&self, id: &str) -> Option<&TruthRecord> {
+        self.inner.read(id)
+    }
+    pub fn read_by_entity(&self, entity: &str) -> Vec<&TruthRecord> {
+        self.inner.read_by_entity(entity)
+    }
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+}
