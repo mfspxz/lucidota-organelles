@@ -173,12 +173,25 @@ impl LockRegistry {
     /// authored and inserted via [`LockRegistry::insert`].
     pub fn with_go50() -> Self {
         let mut r = LockRegistry::default();
-        r.insert(OntologyLock::go50());
+        r.insert(OntologyLock::go50()).expect("embedded GO-50 lock is pinned");
         r
     }
 
-    pub fn insert(&mut self, lock: OntologyLock) {
+    /// NIM-296 rows 8/9: a GO-50 lock must match the pinned term set
+    /// exactly, not merely self-report the pinned sha. Previously a
+    /// rogue lock carrying the correct sha string but arbitrary terms
+    /// silently replaced GO-50 in the registry.
+    pub fn insert(&mut self, lock: OntologyLock) -> Result<(), String> {
+        if lock.id == GO50_LOCK_ID {
+            let pinned: BTreeSet<String> = GO50_TERMS.iter().map(|t| t.to_string()).collect();
+            if lock.source_sha256 != GO50_LOCK_SHA256 || lock.terms != pinned {
+                return Err(
+                    "refusing GO-50 lock: sha/term set does not match the pinned lock".into(),
+                );
+            }
+        }
         self.locks.insert(lock.id.clone(), lock);
+        Ok(())
     }
 
     pub fn get(&self, id: &str) -> Option<&OntologyLock> {
@@ -1538,8 +1551,7 @@ impl TypedDispatcher {
                 lock.source_sha256, GO50_LOCK_SHA256
             ));
         }
-        self.locks.write().unwrap().insert(lock);
-        Ok(())
+        self.locks.write().unwrap().insert(lock)
     }
 
     /// Register a typed organelle: validate its V1 manifest against
@@ -2141,7 +2153,8 @@ mod tests {
             source: "test".to_string(),
             source_sha256: "test".to_string(),
             terms: ["GATE".to_string()].into_iter().collect(),
-        });
+        })
+        .unwrap();
         let mut m = good_v1("te");
         m.ontology.domain = vec!["GATE".to_string()];
         assert!(validate_manifest_v1(&m, &locks).is_ok());
@@ -2762,21 +2775,22 @@ mod tests {
     /// re-resolution), it does not silently keep serving.
     #[test]
     fn f6_lock_replacement_fails_next_dispatch() {
+        // NIM-296 rows 8/9 strengthened this: a GO-50 lock whose term
+        // set differs from the pinned set is now refused at insert
+        // (previously accepted, then next dispatch failed). The pinned
+        // lock remains in force, so dispatch still succeeds.
         let d = dispatcher_with_echo();
         let mut lock = OntologyLock::go50();
         lock.terms.remove("TOOL");
-        let _ = d.insert_lock(lock);
-        let err = d
+        assert!(d.insert_lock(lock).is_err(), "rogue GO-50 lock refused");
+        assert!(d
             .dispatch(InvocationEnvelope::native(
                 "test",
                 "te",
                 "echo",
                 serde_json::json!({"text": "x"}),
             ))
-            .unwrap_err();
-        assert!(
-            matches!(&err, TypedDispatchError::Denied { source, .. } if matches!(&**source, TypedDispatchError::OntologyRefused(_)))
-        );
+            .is_ok());
     }
 
     /// F6-H3: two V1 manifests for the same codon in one discovery
