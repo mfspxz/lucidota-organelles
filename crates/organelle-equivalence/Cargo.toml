@@ -70,3 +70,7 @@ receipt-choke = { path = "../receipt-choke" }
 ontology-core = { path = "../ontology-core" }
 graphapp = { path = "../graphapp" }
 wreck-protocol = { path = "../wreck-protocol" }
+
+[[bin]]
+name = "equivalence-check"
+path = "src/main.rs"
