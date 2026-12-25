@@ -71,6 +71,7 @@ members = [
     "crates/wreck-adapters",
     "crates/wreck-govern",
     "crates/wreck-ports",
+    "crates/ref-slop-scan",
 ]
 resolver = "2"
 

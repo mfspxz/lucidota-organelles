@@ -1,0 +1,9 @@
+[package]
+name = "ref-slop-scan"
+version = "0.1.0"
+edition = "2021"
+description = "Deterministic AI-slop scanner organelle: checkable design/copy/a11y rules, no LLM in hot path"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
