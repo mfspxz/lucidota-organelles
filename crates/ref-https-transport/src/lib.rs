@@ -300,6 +300,49 @@ pub fn validate(req: &HttpsRequest) -> Result<String, TransportError> {
 /// IPv6 loopback/ULA/link-local, and `localhost` names. Non-literal
 /// hostnames return false — resolution is the backend's, and DNS
 /// rebinding stays a named residual (see `allow_private_hosts`).
+/// Decode inet_aton-style numeric IPv4 forms: 1-4 dot parts, each
+/// decimal, octal (leading 0), or hex (0x). Returns None for ordinary
+/// hostnames (any part non-numeric) so DNS names are unaffected.
+fn parse_numeric_ipv4(h: &str) -> Option<std::net::Ipv4Addr> {
+    let parts: Vec<&str> = h.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut vals: Vec<u64> = Vec::new();
+    for part in &parts {
+        if part.is_empty() {
+            return None;
+        }
+        let v = if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+            u64::from_str_radix(hex, 16).ok()?
+        } else if part.len() > 1 && part.starts_with('0') {
+            u64::from_str_radix(part, 8).ok()?
+        } else if part.bytes().all(|b| b.is_ascii_digit()) {
+            part.parse::<u64>().ok()?
+        } else {
+            return None;
+        };
+        vals.push(v);
+    }
+    // inet_aton: last part fills the remaining bytes.
+    let n = vals.len();
+    for (i, v) in vals.iter().enumerate() {
+        let max = if i + 1 == n { (1u64 << (8 * (5 - n))) - 1 } else { 255 };
+        if *v > max {
+            return None;
+        }
+    }
+    let mut addr: u32 = 0;
+    for (i, v) in vals.iter().enumerate() {
+        if i + 1 == n {
+            addr |= *v as u32;
+        } else {
+            addr |= (*v as u32) << (8 * (3 - i));
+        }
+    }
+    Some(std::net::Ipv4Addr::from(addr))
+}
+
 pub fn is_private_host(host: &str) -> bool {
     let h = host.trim_end_matches('.').to_ascii_lowercase();
     if h == "localhost" || h.ends_with(".localhost") {
@@ -313,6 +356,18 @@ pub fn is_private_host(host: &str) -> bool {
             || ip.is_unspecified()
             || o[0] == 0
             || (o[0] == 100 && (64..128).contains(&o[1])); // CGNAT 100.64/10
+    }
+    // NIM-296 row 24: inet_aton numeric forms (2130706433, 0x7f000001,
+    // 0177.0.0.1, 127.1) resolve to loopback in many resolvers but do
+    // not parse as Ipv4Addr. Decode them and classify the result.
+    if let Some(ip) = parse_numeric_ipv4(&h) {
+        let o = ip.octets();
+        return ip.is_loopback()
+            || ip.is_private()
+            || ip.is_link_local()
+            || ip.is_unspecified()
+            || o[0] == 0
+            || (o[0] == 100 && (64..128).contains(&o[1]));
     }
     if let Ok(ip) = h.parse::<std::net::Ipv6Addr>() {
         let seg = ip.segments();

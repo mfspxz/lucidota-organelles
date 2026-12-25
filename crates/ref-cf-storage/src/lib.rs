@@ -355,6 +355,15 @@ pub fn validate_read_only_sql(sql: &str) -> Result<(), CfError> {
     if let Some(w) = words.iter().find(|w| MUTATION.contains(&w.as_str())) {
         return refuse(&format!("mutation/DDL keyword {w}"));
     }
+    // NIM-296 row 22: SQLite file/extension functions and pragma_*
+    // table-valued functions are reads in syntax only — load_extension
+    // is code execution, readfile/writefile are filesystem access.
+    if let Some(w) = words.iter().find(|w| {
+        matches!(w.as_str(), "LOAD_EXTENSION" | "READFILE" | "WRITEFILE")
+            || w.starts_with("PRAGMA_")
+    }) {
+        return refuse(&format!("forbidden function {w}"));
+    }
     match words.first().map(|s| s.as_str()) {
         Some("SELECT") | Some("VALUES") => Ok(()),
         Some("WITH") if words.iter().any(|w| w == "SELECT") => Ok(()),
