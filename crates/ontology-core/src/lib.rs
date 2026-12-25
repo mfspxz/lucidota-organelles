@@ -23,6 +23,32 @@ pub struct ReceiptHash(pub Digest32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EpochId(pub u64);
 
+// ---- GO-50 lock identity: THE single source (canon S3, 2026-12-24) ----
+// Transcribed verbatim from GO_ONTOLOGY_v1_LOCK.md §1 rows 1-50, pinned
+// to that file's sha256. Labels/order unchanged; no ontology semantics
+// decided here. organelle-typed re-exports these names; no second copy
+// may land. ref-ontology-terms bootstrap definitions are a DIFFERENT
+// legacy term set (4/50 overlap) and are NOT this lock.
+pub const GO50_LOCK_ID: &str = "GO-50";
+pub const GO50_LOCK_VERSION: &str = "v1";
+pub const GO50_LOCK_SOURCE: &str = "GO_ONTOLOGY_v1_LOCK.md";
+pub const GO50_LOCK_SHA256: &str =
+    "d8210a4c569a069be2daf383ff6fcd88bcbf95d447199b2882660f79f07f84c1";
+#[rustfmt::skip]
+pub const GO50_TERMS: [&str; 50] = [
+    "ENTITY", "ATTRIBUTE", "RELATIONSHIP", "FRICTION", "LEVERAGE",
+    "VISIBILITY", "ACTION", "EVENT", "TIME", "PATTERN",
+    "HYPOTHESIS", "CLAIM", "EVIDENCE", "IDENTITY", "SIGNAL",
+    "GLOW", "KIND", "TOOL", "PROCESS", "NAUGHTY",
+    "NICE", "GROUP", "OPERATOR", "MODE", "COMMENT",
+    "REALITY", "WORKING_REALITY", "CONTRADICTION", "ANCHOR", "NARRATIVE",
+    "CONTEXT", "FRAME", "LOVE", "BOUNDARY", "THRESHOLD",
+    "TRIGGER", "CONSEQUENCE", "DEPENDENCY", "CONSTRAINT", "CAPACITY",
+    "RESOURCE", "TENSION", "INFLUENCE", "TRANSITION", "STATE",
+    "PHASE", "VECTOR", "DIMENSION", "TERNARY_STATE", "ATTUNEMENT",
+];
+pub fn go50_contains(term: &str) -> bool { GO50_TERMS.contains(&term) }
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EpistemicState {
     Proven,
@@ -506,6 +532,17 @@ mod tests {
         );
         ok.prev_hash = existing.payload_hash;
         assert!(validate_merge(existing, ok).is_ok());
+    }
+    #[test]
+    fn go50_lock_single_source_frozen() {
+        assert_eq!(GO50_TERMS.len(), 50);
+        assert_eq!(GO50_TERMS[0], "ENTITY");
+        assert_eq!(GO50_TERMS[49], "ATTUNEMENT");
+        assert_eq!(sha256_hex(GO50_TERMS.join("\n").as_bytes()),
+            "44cf9af5a13d3873ba5a4eccd48f05715a1bdee19381031d9e4861c58de1d1e8");
+        assert!(go50_contains("TERNARY_STATE") && !go50_contains("OBJECT"));
+        let mut sorted = GO50_TERMS; sorted.sort_unstable();
+        assert!(sorted.windows(2).all(|w| w[0] != w[1]), "duplicate seat");
     }
     #[test]
     fn fuzz_fork() {

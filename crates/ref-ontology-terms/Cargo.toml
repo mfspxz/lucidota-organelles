@@ -20,4 +20,5 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+ontology-core = { path = "../ontology-core" }
 serde_json = { workspace = true }

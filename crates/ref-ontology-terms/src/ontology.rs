@@ -1,3 +1,9 @@
+//! Legacy bootstrap ontology definitions — NOT the GO-50 lock.
+//! Canon S3: lock identity/terms single-sourced in ontology-core;
+//! this bootstrap set overlaps it only 4/50 (EVENT/MODE/TIME/TOOL).
+//! Labels/definitions unchanged pending operator ontology decision;
+//! never validate lock bindings against this set.
+//!
 //! GO-50 Runtime Ontology Organelle — 50 core terms, 25 ObjectTypes, 25 ClientFunctions.
 //!
 //! ## GO-50 Terms (50 federation-wide interfaces)
@@ -597,6 +603,14 @@ impl OntologyStore for InMemoryOntology {
 mod tests {
     use super::*;
 
+    #[test]
+    fn bootstrap_is_not_go50_lock_s3() {
+        let o = InMemoryOntology::bootstrap_core();
+        let overlap: Vec<_> = o.all_terms().iter().map(|t| t.term.as_str())
+            .filter(|t| ontology_core::go50_contains(t)).collect();
+        assert_eq!(overlap.len(), 4, "divergence changed: {overlap:?}");
+        assert!(o.resolve("ENTITY").is_none() && o.resolve("OBJECT").is_some());
+    }
     #[test]
     fn bootstrap_50() {
         let o = InMemoryOntology::bootstrap_core();

@@ -1828,6 +1828,7 @@ dependencies = [
 name = "organelle-typed"
 version = "1.0.0"
 dependencies = [
+ "ontology-core",
  "organelle-host",
  "organelle-manifest",
  "serde",
@@ -2574,6 +2575,7 @@ dependencies = [
 name = "ref-ontology-terms"
 version = "1.0.0"
 dependencies = [
+ "ontology-core",
  "organelle-host",
  "organelle-manifest",
  "serde",
@@ -2626,6 +2628,10 @@ dependencies = [
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "ref-slop-scan"
+version = "0.1.0"
 
 [[package]]
 name = "ref-template-engine"

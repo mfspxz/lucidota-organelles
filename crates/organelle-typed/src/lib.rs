@@ -98,33 +98,11 @@ use std::sync::{Arc, Mutex, RwLock};
 // Ontology locks
 // ---------------------------------------------------------------------------
 
-/// The GO-50 global ontology lock: the 50 seats of the board, transcribed
-/// verbatim from `GO_ONTOLOGY_v1_LOCK.md` §1 (rows 1–50, in seat
-/// order). The board file itself is READ-ONLY and lives outside this repo
-/// at `go50-lab/canonical/GO_ONTOLOGY_v1_LOCK.md`; this list is the
-/// runtime's copy, pinned to the file's sha256 below.
-/// Status of the board file: RATIFIED — LOCKED, countersigned as canonical
-/// by the operator (ruling D1, 2026-11-27); the runtime validates against
-/// it as the canonical versioned artifact per the Phase 1 mission.
-pub const GO50_LOCK_ID: &str = "GO-50";
-pub const GO50_LOCK_VERSION: &str = "v1";
-pub const GO50_LOCK_SOURCE: &str = "GO_ONTOLOGY_v1_LOCK.md";
-pub const GO50_LOCK_SHA256: &str =
-    "d8210a4c569a069be2daf383ff6fcd88bcbf95d447199b2882660f79f07f84c1";
-// Rows are the board's seat rows (1-5, 6-10, ...); keep the layout.
-#[rustfmt::skip]
-pub const GO50_TERMS: [&str; 50] = [
-    "ENTITY", "ATTRIBUTE", "RELATIONSHIP", "FRICTION", "LEVERAGE",
-    "VISIBILITY", "ACTION", "EVENT", "TIME", "PATTERN",
-    "HYPOTHESIS", "CLAIM", "EVIDENCE", "IDENTITY", "SIGNAL",
-    "GLOW", "KIND", "TOOL", "PROCESS", "NAUGHTY",
-    "NICE", "GROUP", "OPERATOR", "MODE", "COMMENT",
-    "REALITY", "WORKING_REALITY", "CONTRADICTION", "ANCHOR", "NARRATIVE",
-    "CONTEXT", "FRAME", "LOVE", "BOUNDARY", "THRESHOLD",
-    "TRIGGER", "CONSEQUENCE", "DEPENDENCY", "CONSTRAINT", "CAPACITY",
-    "RESOURCE", "TENSION", "INFLUENCE", "TRANSITION", "STATE",
-    "PHASE", "VECTOR", "DIMENSION", "TERNARY_STATE", "ATTUNEMENT",
-];
+/// GO-50 lock identity lives in ontology-core (canon S3 single source);
+/// these re-exports preserve every existing name/value. Labels unchanged.
+pub use ontology_core::{
+    GO50_LOCK_ID, GO50_LOCK_SHA256, GO50_LOCK_SOURCE, GO50_LOCK_VERSION, GO50_TERMS,
+};
 
 /// Domain-ring lock id. NO canonical DO-25 lock exists for the typed
 /// fabric's domain: the only 25-term domain ontology on record is the

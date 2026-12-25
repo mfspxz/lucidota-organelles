@@ -7,6 +7,7 @@ repository.workspace = true
 description = "GO-50 Phase 1 (family F3): typed fabric — OrganelleManifestV1, ontology-lock validation, TypedOrganelle trait, JSON-erased adapter, universal dispatcher"
 
 [dependencies]
+ontology-core = { path = "../ontology-core" }
 organelle-manifest = { workspace = true }
 organelle-host = { workspace = true }
 serde = { workspace = true }
