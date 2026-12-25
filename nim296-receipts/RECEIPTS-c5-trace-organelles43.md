@@ -1,17 +1,18 @@
-# C5 TRACE integration receipt — organelles 43/93 (2026-12-24)
+# C5 TRACE integration receipt — organelles 45/95 (2026-12-24)
 
-No NIM fired. Source: nim-third-1000 quarantine/results.jsonl (93 usable TRACE of 98 TRACE, 5 error),
-mapped to C5 slots by ledger source_job; binding re-verified per slot by job id across ledger,
-calls.csv, binding-manifest (staged sha recomputed), and staged prompt Job ID + Registry identity
-(row/registry_id/owner) — 0 row mismatches in the 93. Content exceptions pinned: C5-R009 registry_id
-mismatch, C5-R026 unparseable JSON. Remaining 50 usable TRACE slots are other repos, untouched here.
+No NIM fired. Source: nim-third-1000 quarantine/results.jsonl (95 usable TRACE of 100 TRACE at finish;
+93 at lane start, R015/R017 landed mid-lane and were folded in; 5 TRACE error), mapped to C5 slots by
+ledger source_job; binding re-verified per slot by job id across ledger, calls.csv, binding-manifest
+(staged sha recomputed), and staged prompt Job ID + Registry identity (row/registry_id/owner) — 0 row
+mismatches. Content exceptions pinned: C5-R009 registry_id mismatch, C5-R026 unparseable JSON.
+Remaining 50 usable TRACE slots are other repos, untouched here.
 
 Adjudication: vs current source, transport/equivalence angle (composition registration / surface /
 typed dispatcher / equivalence harness / guardwire dispatcher+fence). Probe:
-`nim296-receipts/probe_c5_trace_organelles43.py --self-test` — 655 checks, 0 errors, negative controls
-(permuted row, bogus anchor) detected. Cargo not run: MemAvailable 543MB < 800MB build floor at probe time.
+`nim296-receipts/probe_c5_trace_organelles43.py --self-test` — 691 checks, 0 errors, negative controls
+(permuted row, bogus anchor) detected. Cargo not run: MemAvailable <800MB build floor at probe time.
 
-Result: 34 integrated + 9 integrated-blocker-receipt = 43 slots. Adjudication 37 PROVEN / 3 DISPROVEN / 3 UNKNOWN.
+Result: 36 integrated + 9 integrated-blocker-receipt = 45 slots. Adjudication 39 PROVEN / 3 DISPROVEN / 3 UNKNOWN.
 
 | slot | job | adjudication | status | blocker/residual |
 |---|---|---|---|---|
@@ -28,7 +29,9 @@ Result: 34 integrated + 9 integrated-blocker-receipt = 43 slots. Adjudication 37
 | C5-R012 | LUC-NIM-1000-0040 | PROVEN | integrated |  |
 | C5-R013 | LUC-NIM-1000-0041 | PROVEN | integrated |  |
 | C5-R014 | LUC-NIM-1000-0037 | PROVEN | integrated |  |
+| C5-R015 | LUC-NIM-1000-0113 | PROVEN | integrated | model CUSTODY_BLOCKED was excerpt-bound; integer conservation + real-entry refusal in full source |
 | C5-R016 | LUC-NIM-1000-0114 | PROVEN | integrated |  |
+| C5-R017 | LUC-NIM-1000-0115 | PROVEN | integrated |  |
 | C5-R018 | LUC-NIM-1000-0030 | PROVEN | integrated |  |
 | C5-R020 | LUC-NIM-1000-0100 | PROVEN | integrated |  |
 | C5-R021 | LUC-NIM-1000-0047 | PROVEN | integrated-blocker-receipt | operator gate: Zack key-custody decision for production credentials behind broker |
@@ -59,7 +62,7 @@ Result: 34 integrated + 9 integrated-blocker-receipt = 43 slots. Adjudication 37
 | C5-R294 | LUC-NIM-1000-0049 | PROVEN | integrated |  |
 | C5-R295 | LUC-NIM-1000-0028 | PROVEN | integrated |  |
 
-Notable corrections vs model verdicts: R003/R004/R007/R030/R283/R289 CUSTODY_BLOCKED/UNKNOWN were
+Notable corrections vs model verdicts: R003/R004/R007/R015/R030/R283/R289 CUSTODY_BLOCKED/UNKNOWN were
 excerpt-window limits, resolved against full local source. R010 model DISPROVEN reversed (hostile harness
 does cross-compare denial shapes). R037 'ALL ref organelles' and R062 'sole injection seam' DISPROVEN as
 stated (dispatcher raw-injection exception, graphapp inject). R063 citation range did not cover materialize.

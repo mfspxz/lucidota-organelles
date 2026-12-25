@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""C5 TRACE adjudication probe: 43 organelles-repo slots of the 93 usable
+"""C5 TRACE adjudication probe: 45 organelles-repo slots of the 95 usable
 third-pack TRACE landings. No NIM fired; reads quarantine + staged prompts +
 ledger + live source only.
 
@@ -45,7 +45,9 @@ T = {
  "C5-R012": ("PROVEN","integrated",ORG+"surface-rest/src/lib.rs","spawn_typed",ORG+"surface-rest/src/lib.rs","openapi_json_typed",""),
  "C5-R013": ("PROVEN","integrated",ORG+"surface-unix/src/lib.rs","TypedDispatcher",ORG+"surface-unix/src/lib.rs","deny_unknown_fields",""),
  "C5-R014": ("PROVEN","integrated",COMP,'reg!("pg", ref_policy_gate::organelle())',ORG+"ref-policy-gate/src/lib.rs","pub on_missing_input",""),
+ "C5-R015": ("PROVEN","integrated",COMP,'reg!("ps", ref_payout_split::organelle())',ORG+"ref-payout-split/src/lib.rs","RealEntryRefused","model CUSTODY_BLOCKED was excerpt-bound; integer conservation + real-entry refusal in full source"),
  "C5-R016": ("PROVEN","integrated",COMP,'reg!("dd", ref_device_discovery::organelle())',ORG+"ref-device-discovery/src/lib.rs","pub fn discover()",""),
+ "C5-R017": ("PROVEN","integrated",COMP,'reg!("gd", ref_gtfs_rt_decode::organelle())',ORG+"ref-gtfs-rt-decode/src/lib.rs","wire_errors_match_js",""),
  "C5-R018": ("PROVEN","integrated",COMP,'reg!("rr", ref_replay_registry::organelle())',ORG+"ref-replay-registry/src/lib.rs","RegistryError::Saturated",""),
  "C5-R020": ("PROVEN","integrated",COMP,'reg!("bq", ref_breaker_quota::organelle())',ORG+"ref-breaker-quota/src/lib.rs","all-or-nothing, atomic check-and-consume",""),
  "C5-R021": ("PROVEN","integrated-blocker-receipt",COMP,'reg!("cb", ref_credential_broker::organelle())',ORG+"ref-credential-broker/src/lib.rs","pub fn organelle()","operator gate: Zack key-custody decision for production credentials behind broker"),
@@ -91,10 +93,10 @@ def check(row_override=None, anchor_override=None):
     c5, calls, man, qs = load()
     usable = [q for q in qs if q["kind"] == "TRACE" and q["usable"]]
     checks += 1
-    if len(usable) != 93: errs.append(f"usable TRACE={len(usable)} != 93")
+    if len(usable) != 95: errs.append(f"usable TRACE={len(usable)} != 95")
     org = [q for q in usable if c5[q["id"]]["owner"].startswith(("organelles", "guardwire", "wave-2"))]
     checks += 1
-    if len(org) != 43 or {c5[q["id"]]["call_id"] for q in org} != set(T):
+    if len(org) != 45 or {c5[q["id"]]["call_id"] for q in org} != set(T):
         errs.append(f"organelles set={len(org)} table={len(T)} mismatch")
     for q in org:
         jid, slot = q["id"], c5[q["id"]]
@@ -153,7 +155,7 @@ if __name__ == "__main__":
         print("self-test PASS: permuted row binding and bogus anchor both detected")
     checks, errs = check()
     from collections import Counter
-    print(f"slots=43/93 usable TRACE (organelles repo) statuses={dict(Counter(v[1] for v in T.values()))} "
+    print(f"slots=45/95 usable TRACE (organelles repo) statuses={dict(Counter(v[1] for v in T.values()))} "
           f"adjudication={dict(Counter(v[0] for v in T.values()))}")
     print(f"checks={checks} errors={len(errs)}")
     for e in errs: print("ERR", e)
