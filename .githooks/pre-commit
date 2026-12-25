@@ -4,7 +4,11 @@
 # have unstaged changes (counts would describe uncommitted work).
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-if [ -n "$(git diff --name-only -- crates README.md)" ]; then
+# Residual 27: untracked files under crates/ are read by the counts
+# regen too; git diff alone missed them, so counts could describe
+# files not in the commit. Refuse those as well.
+if [ -n "$(git diff --name-only -- crates README.md)" ] || \
+   [ -n "$(git ls-files --others --exclude-standard -- crates README.md)" ]; then
   echo "pre-commit: unstaged changes under crates/ or README.md;" >&2
   echo "stage them (or stash-free: commit in parts) so README counts" >&2
   echo "describe the committed tree, then retry." >&2

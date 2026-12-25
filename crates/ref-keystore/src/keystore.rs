@@ -206,6 +206,14 @@ fn decrypt_seed(
 ) -> Result<[u8; 32], KeystoreError> {
     let salt = hex::decode(&ek.salt).map_err(|e| KeystoreError::BadKey(e.to_string()))?;
     let nonce = hex::decode(&ek.nonce).map_err(|e| KeystoreError::BadKey(e.to_string()))?;
+    if nonce.len() != 24 {
+        // XNonce::from_slice panics on a wrong-length nonce; a malformed
+        // keystore file must fail closed with an error, never panic.
+        return Err(KeystoreError::BadKey(format!(
+            "nonce must be 24 bytes, got {}",
+            nonce.len()
+        )));
+    }
     let ct = hex::decode(&ek.ciphertext).map_err(|e| KeystoreError::BadKey(e.to_string()))?;
     let mut aead_key = derive_key(passphrase, &salt, params)?;
     let cipher = XChaCha20Poly1305::new(Key::from_slice(&aead_key));
@@ -533,6 +541,19 @@ mod tests {
             tampered.sign(KeyRole::Master, b"x").is_err(),
             "a transplanted entry must fail AEAD, not silently sign with the wrong key"
         );
+    }
+
+    #[test]
+    fn malformed_nonce_length_errors_instead_of_panicking() {
+        let light = KdfParams { m_cost_kib: 4096, t_cost: 1, p_cost: 1 };
+        let ks = Keystore::create_with_params("pw", light).unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(&ks.to_json().unwrap()).unwrap();
+        v["keys"][0]["nonce"] = serde_json::json!("aabb");
+        let bad = Keystore::from_json(&serde_json::to_string(&v).unwrap(), "pw").unwrap();
+        assert!(matches!(
+            bad.sign(KeyRole::Master, b"x"),
+            Err(KeystoreError::BadKey(_))
+        ));
     }
 
     #[test]

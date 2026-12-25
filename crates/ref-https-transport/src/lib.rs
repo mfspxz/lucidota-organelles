@@ -1489,6 +1489,10 @@ mod native_tests {
     /// LIVE NETWORK TEST: a real HTTPS GET through rustls against a
     /// public endpoint.  Fails honestly if the sandbox has no egress.
     #[test]
+    #[cfg_attr(
+        not(feature = "live-tests"),
+        ignore = "live network: enable --features live-tests (or --ignored); default suite is hermetic/offline"
+    )]
     fn live_https_get_example_com() {
         let req = HttpsRequest::get("https://example.com/").timeout_ms(20_000);
         let resp = send_blocking(&req).expect("live HTTPS GET to example.com");
@@ -1499,6 +1503,10 @@ mod native_tests {
     /// LIVE NETWORK TEST: honest status mapping over real TLS — a 404
     /// comes back as a response, not a transport error.
     #[test]
+    #[cfg_attr(
+        not(feature = "live-tests"),
+        ignore = "live network: enable --features live-tests (or --ignored); default suite is hermetic/offline"
+    )]
     fn live_https_404_is_data() {
         let req = HttpsRequest::get("https://example.com/https-transport-no-such-page")
             .timeout_ms(20_000);

@@ -16,6 +16,9 @@ organelle = ["dep:organelle-manifest", "dep:organelle-host", "dep:serde", "dep:s
 # target-gated to non-wasm32 below, so this feature is a no-op switch on
 # wasm32, where the fetch-based async client is the transport.
 native = ["dep:ureq"]
+# Opt-in live-network tests (example.com). Default suite is hermetic:
+# without this feature the live tests are #[ignore]d; with it they run.
+live-tests = []
 
 [dependencies]
 futures-core = "0.3"
