@@ -24,9 +24,38 @@ pub struct TruthRecord {
     pub payload: serde_json::Value,
 }
 
+/// Canonical JSON: object keys sorted recursively, independent of
+/// serde_json's `preserve_order` feature. Without this, any dependency
+/// enabling `preserve_order` (feature unification) would silently change
+/// content IDs and break FileTruthStore replay verification.
+pub fn canonical_json(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let inner: Vec<String> = keys
+                .iter()
+                .map(|k| {
+                    format!(
+                        "{}:{}",
+                        serde_json::to_string(k).expect("string key serializes"),
+                        canonical_json(&map[*k])
+                    )
+                })
+                .collect();
+            format!("{{{}}}", inner.join(","))
+        }
+        serde_json::Value::Array(items) => {
+            let inner: Vec<String> = items.iter().map(canonical_json).collect();
+            format!("[{}]", inner.join(","))
+        }
+        other => other.to_string(),
+    }
+}
+
 /// Content-hash ID: sha256 of canonical JSON of (entity, payload).
 pub fn content_id(entity: &str, payload: &serde_json::Value) -> String {
-    let canonical = serde_json::json!({"entity": entity, "payload": payload}).to_string();
+    let canonical = canonical_json(&serde_json::json!({"entity": entity, "payload": payload}));
     hex::encode(Sha256::digest(canonical.as_bytes()))
 }
 
@@ -193,5 +222,183 @@ impl FileTruthStore {
     }
     pub fn is_empty(&self) -> bool {
         self.inner.is_empty()
+    }
+}
+
+
+// --- Organelle surface (row 37 uniformity: every ref-* capability crate
+// exposes organelle()+codon; ref-common is the shared library exception).
+use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
+use organelle_manifest::{
+    Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence,
+    MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
+};
+use std::sync::{Arc, Mutex};
+
+fn manifest() -> OrganelleManifest {
+    OrganelleManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
+        name: "truth-store".to_string(),
+        codon: "ts".to_string(),
+        version: "0.1.0".to_string(),
+        description: "candidate content-hash-ID truth store (upsert/read, dedup by construction)"
+            .to_string(),
+        contracts: vec![
+            Contract {
+                op: "upsert".to_string(),
+                description: "upsert (entity,payload); returns content-hash id".to_string(),
+                input_schema: serde_json::json!({
+                    "type": "object", "required": ["entity", "payload"]
+                }),
+                mutation_class: Some(MutationClass::Write),
+                required_capability: Some("ts.write".to_string()),
+            },
+            Contract {
+                op: "read".to_string(),
+                description: "read record by content-hash id".to_string(),
+                input_schema: serde_json::json!({
+                    "type": "object", "required": ["id"]
+                }),
+                mutation_class: None,
+                required_capability: None,
+            },
+        ],
+        authority: Authority {
+            // Per-contract override: upsert is Write+ts.write; default ReadOnly.
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Candidate,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
+        transports: Transport::all().to_vec(),
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
+    }
+}
+
+pub struct TruthStoreOrganelle {
+    manifest: OrganelleManifest,
+    store: Mutex<MemoryTruthStore>,
+}
+
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(TruthStoreOrganelle {
+        manifest: manifest(),
+        store: Mutex::new(MemoryTruthStore::default()),
+    })
+}
+
+impl Organelle for TruthStoreOrganelle {
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: serde_json::Value,
+    ) -> Result<serde_json::Value, OrganelleError> {
+        let mut store = self
+            .store
+            .lock()
+            .map_err(|_| OrganelleError::failed("truth-store lock poisoned"))?;
+        match op {
+            "upsert" => {
+                let entity = input["entity"]
+                    .as_str()
+                    .ok_or_else(|| OrganelleError::failed("upsert requires string entity"))?;
+                if input.get("payload").is_none() {
+                    return Err(OrganelleError::failed("upsert requires payload"));
+                }
+                let id = store.upsert(entity, input["payload"].clone());
+                Ok(serde_json::json!({"id": id, "len": store.len()}))
+            }
+            "read" => {
+                let id = input["id"]
+                    .as_str()
+                    .ok_or_else(|| OrganelleError::failed("read requires string id"))?;
+                match store.read(id) {
+                    Some(rec) => Ok(serde_json::json!({
+                        "found": true, "id": rec.id,
+                        "entity": rec.entity, "payload": rec.payload,
+                    })),
+                    None => Ok(serde_json::json!({"found": false, "id": id})),
+                }
+            }
+            _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod organelle_tests {
+    use super::*;
+    use organelle_host::Host;
+    use serde_json::json;
+
+    #[test]
+    fn content_id_is_key_order_independent() {
+        // Adversarial (variant B): permuted object keys, nested included,
+        // must yield the identical content id. With the dev-dependency
+        // preserve_order feature on, Value preserves insertion order, so
+        // this fails if canonical_json ever stops sorting.
+        let a: serde_json::Value =
+            serde_json::from_str(r#"{"b":1,"a":{"y":[1,2],"x":true}}"#).unwrap();
+        let b: serde_json::Value =
+            serde_json::from_str(r#"{"a":{"x":true,"y":[1,2]},"b":1}"#).unwrap();
+        assert_eq!(canonical_json(&a), r#"{"a":{"x":true,"y":[1,2]},"b":1}"#);
+        assert_eq!(content_id("e", &a), content_id("e", &b));
+        // Array order is content, not formatting: permutation must differ.
+        let c: serde_json::Value =
+            serde_json::from_str(r#"{"a":{"x":true,"y":[2,1]},"b":1}"#).unwrap();
+        assert_ne!(content_id("e", &a), content_id("e", &c));
+    }
+
+    #[test]
+    fn organelle_upsert_read_round_trip_through_host() {
+        let h = Host::new();
+        h.register(organelle()).unwrap();
+        let bare = CallContext::new("test", vec![]);
+        // Write without ts.write capability is denied by the host.
+        assert!(h
+            .call(&bare, "ts", "upsert", json!({"entity": "e", "payload": {}}))
+            .is_err());
+        let ctx = CallContext::new("test", vec!["ts.write".to_string()]);
+        let out = h
+            .call(
+                &ctx,
+                "ts",
+                "upsert",
+                json!({"entity": "pt-db", "payload": {"valence": "proven", "claim": "x"}}),
+            )
+            .unwrap()
+            .output;
+        let id = out["id"].as_str().unwrap().to_string();
+        assert_eq!(id.len(), 64);
+        // idempotent re-upsert with permuted payload keys: same id, one record
+        let out2 = h
+            .call(
+                &ctx,
+                "ts",
+                "upsert",
+                json!({"entity": "pt-db", "payload": {"claim": "x", "valence": "proven"}}),
+            )
+            .unwrap()
+            .output;
+        assert_eq!(out2["id"].as_str().unwrap(), id);
+        assert_eq!(out2["len"], json!(1));
+        let rec = h.call(&ctx, "ts", "read", json!({"id": id})).unwrap().output;
+        assert_eq!(rec["found"], json!(true));
+        assert_eq!(rec["entity"], json!("pt-db"));
+        let miss = h
+            .call(&ctx, "ts", "read", json!({"id": "0".repeat(64)}))
+            .unwrap()
+            .output;
+        assert_eq!(miss["found"], json!(false));
     }
 }

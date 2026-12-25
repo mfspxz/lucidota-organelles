@@ -5,7 +5,13 @@ edition = "2021"
 description = "Candidate organelle harvested from the recovery chat's pt-db truth-store fix (INX-012): content-hash-ID TruthStore with upsert/read round-trip."
 
 [dependencies]
+organelle-manifest = { workspace = true }
+organelle-host = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
+
+[dev-dependencies]
+# Adversarial control: prove content_id survives preserve_order unification.
+serde_json = { workspace = true, features = ["preserve_order"] }
