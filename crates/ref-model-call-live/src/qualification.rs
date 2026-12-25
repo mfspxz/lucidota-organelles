@@ -63,6 +63,7 @@ pub struct SealedCorpus {
 pub enum QualificationError {
     EmptyCorpus,
     DuplicateCase(String),
+    InvalidCase(String),
     SealMismatch { pinned: String, computed: String },
     Unprobed { lane: String, model: String },
     Stale { lane: String, model: String, age_ms: u64 },
@@ -72,6 +73,7 @@ pub enum QualificationError {
     NoQualifiedCandidate,
     AdmissionRateLimited,
     AdmissionConcurrencyLimited,
+    InvalidAdmissionLease,
 }
 
 impl fmt::Display for QualificationError {
@@ -79,6 +81,7 @@ impl fmt::Display for QualificationError {
         match self {
             Self::EmptyCorpus => write!(f, "qualification corpus is empty"),
             Self::DuplicateCase(id) => write!(f, "duplicate corpus case id: {id}"),
+            Self::InvalidCase(why) => write!(f, "invalid corpus case: {why}"),
             Self::SealMismatch { pinned, computed } => {
                 write!(f, "corpus seal mismatch: pinned {pinned}, computed {computed}")
             }
@@ -102,6 +105,9 @@ impl fmt::Display for QualificationError {
             Self::AdmissionConcurrencyLimited => {
                 write!(f, "admission concurrency limited (6 concurrent)")
             }
+            Self::InvalidAdmissionLease => {
+                write!(f, "invalid admission lease: not an outstanding lease of this Admission")
+            }
         }
     }
 }
@@ -109,45 +115,95 @@ impl std::error::Error for QualificationError {}
 
 impl SealedCorpus {
     fn compute_digest(version: &str, cases: &[CorpusCase]) -> String {
-        // Length-prefixed canonical preimage; case order is part of
-        // the seal (reordering is tampering).
-        let mut pre = Vec::new();
-        let mut push = |s: &str| {
+        // Structured canonical preimage (v2): every level is tagged
+        // and counted. v1 flattened fields with no case boundaries
+        // or counts, so distinct corpora collided — e.g. cases
+        // [(x,y,[],[]), ("required",z,[],[])] and [(x,y,[z],[])]
+        // produced the identical preimage and seal. Case order is
+        // part of the seal (reordering is tampering). Old v1 seals
+        // fail verification / corpus-match: fail closed, re-seal.
+        fn push(pre: &mut Vec<u8>, s: &str) {
             pre.extend_from_slice(&(s.len() as u64).to_be_bytes());
             pre.extend_from_slice(s.as_bytes());
-        };
-        push("organelle-qualification-corpus-v1");
-        push(version);
+        }
+        fn push_count(pre: &mut Vec<u8>, tag: &str, n: usize) {
+            push(pre, tag);
+            pre.extend_from_slice(&(n as u64).to_be_bytes());
+        }
+        let mut pre = Vec::new();
+        push(&mut pre, "organelle-qualification-corpus-v2");
+        push(&mut pre, "version");
+        push(&mut pre, version);
+        push_count(&mut pre, "cases", cases.len());
         for c in cases {
-            push(&c.id);
-            push(&c.prompt);
+            push(&mut pre, "case");
+            push(&mut pre, "id");
+            push(&mut pre, &c.id);
+            push(&mut pre, "prompt");
+            push(&mut pre, &c.prompt);
+            push_count(&mut pre, "required", c.required.len());
             for r in &c.required {
-                push("required");
-                push(r);
+                push(&mut pre, r);
             }
+            push_count(&mut pre, "forbidden", c.forbidden.len());
             for r in &c.forbidden {
-                push("forbidden");
-                push(r);
+                push(&mut pre, r);
             }
         }
         sha256_hex(&pre)
     }
 
-    pub fn seal(version: &str, cases: Vec<CorpusCase>) -> Result<Self, QualificationError> {
+    fn validate(cases: &[CorpusCase]) -> Result<(), QualificationError> {
         if cases.is_empty() {
             return Err(QualificationError::EmptyCorpus);
         }
         let mut seen = std::collections::BTreeSet::new();
-        for c in &cases {
+        for c in cases {
             if !seen.insert(c.id.clone()) {
                 return Err(QualificationError::DuplicateCase(c.id.clone()));
             }
+            // Degenerate scoring rules seal fine but prove nothing:
+            // an empty required substring always passes, an empty
+            // forbidden substring always fails, duplicates and
+            // required∩forbidden are contradictory evidence.
+            if c.id.is_empty() || c.prompt.is_empty() {
+                return Err(QualificationError::InvalidCase(format!(
+                    "case {:?} has empty id or prompt",
+                    c.id
+                )));
+            }
+            for (kind, list) in [("required", &c.required), ("forbidden", &c.forbidden)] {
+                let mut uniq = std::collections::BTreeSet::new();
+                for s in list {
+                    if s.is_empty() || !uniq.insert(s) {
+                        return Err(QualificationError::InvalidCase(format!(
+                            "case {:?} {kind} has empty or duplicate entry {s:?}",
+                            c.id
+                        )));
+                    }
+                }
+            }
+            if c.required.iter().any(|r| c.forbidden.contains(r)) {
+                return Err(QualificationError::InvalidCase(format!(
+                    "case {:?} requires and forbids the same substring",
+                    c.id
+                )));
+            }
         }
+        Ok(())
+    }
+
+    pub fn seal(version: &str, cases: Vec<CorpusCase>) -> Result<Self, QualificationError> {
+        Self::validate(&cases)?;
         let digest = Self::compute_digest(version, &cases);
         Ok(Self { version: version.to_string(), cases, digest })
     }
 
     pub fn verify_seal(&self) -> Result<(), QualificationError> {
+        // A deserialized corpus must satisfy the same invariants
+        // seal() enforces; a matching digest over an empty or
+        // duplicate-id corpus is not a seal.
+        Self::validate(&self.cases)?;
         let computed = Self::compute_digest(&self.version, &self.cases);
         if computed != self.digest {
             return Err(QualificationError::SealMismatch {
@@ -210,6 +266,12 @@ pub struct Snapshot {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct QualificationRegistry {
     pub corpus_digest: String,
+    /// Case count of the sealed corpus. A Serving snapshot only
+    /// qualifies when its cases_total equals this — 1/1 against a
+    /// 2-case corpus (or 3/3 against anything) is not evidence.
+    /// Default 0 (pre-binding serialized registries) fails closed.
+    #[serde(default)]
+    pub corpus_cases: u32,
     pub max_age_ms: u64,
     snapshots: BTreeMap<(String, String), Snapshot>,
 }
@@ -219,17 +281,19 @@ impl QualificationRegistry {
         corpus.verify_seal()?;
         Ok(Self {
             corpus_digest: corpus.digest.clone(),
+            corpus_cases: corpus.cases.len() as u32,
             max_age_ms,
             snapshots: BTreeMap::new(),
         })
     }
 
-    /// Record a snapshot. Newer replaces older; an older snapshot
-    /// never overwrites a newer one (replay of stale evidence).
+    /// Record a snapshot. Strictly newer replaces older; an older
+    /// or equal-timestamp snapshot never overwrites (replay of
+    /// stale evidence, including same-instant substitution).
     pub fn record(&mut self, snap: Snapshot) {
         let key = (snap.lane.clone(), snap.model.clone());
         match self.snapshots.get(&key) {
-            Some(old) if old.probed_at_ms > snap.probed_at_ms => {}
+            Some(old) if old.probed_at_ms >= snap.probed_at_ms => {}
             _ => {
                 self.snapshots.insert(key, snap);
             }
@@ -254,7 +318,11 @@ impl QualificationRegistry {
                 age_ms: now_ms.saturating_sub(snap.probed_at_ms),
             });
         }
-        if !snap.outcome.qualifies() {
+        let total_bound = match &snap.outcome {
+            ProbeOutcome::Serving { cases_total, .. } => *cases_total == self.corpus_cases,
+            _ => true,
+        };
+        if !total_bound || !snap.outcome.qualifies() {
             return Err(QualificationError::NotServing {
                 lane: lane.into(),
                 model: model.into(),
@@ -309,15 +377,38 @@ pub fn qualified_plan(
     Ok(plan)
 }
 
+/// One outstanding admission lease. Non-`Clone`, consumed by
+/// [`Admission::release`]: a lease can be released exactly once,
+/// only to the `Admission` that issued it. There is no tokenless
+/// release path, so no caller can release another caller's lease
+/// or double-release into a silently saturating counter.
+#[derive(Debug, PartialEq, Eq)]
+#[must_use = "an admission lease must be released via Admission::release"]
+pub struct AdmissionLease {
+    owner: u64,
+    id: u64,
+}
+
+impl AdmissionLease {
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+}
+
 /// Global admission: 40 RPM sliding window + 6 concurrent leases.
-/// Injected clock; leases release explicitly or on drop of the
-/// returned token count via [`Admission::release`].
-#[derive(Debug, Clone)]
+/// Injected clock. Deliberately not `Clone`: cloning duplicated
+/// the window/in-flight state, forking the cap into independent
+/// counters that each admitted up to the full limit. Caps are
+/// private for the same reason — a caller raising its own cap is
+/// not admission control.
+#[derive(Debug)]
 pub struct Admission {
-    pub rpm_cap: usize,
-    pub concurrent_cap: usize,
+    rpm_cap: usize,
+    concurrent_cap: usize,
     admitted_at_ms: Vec<u64>,
-    in_flight: usize,
+    owner: u64,
+    next_lease_id: u64,
+    outstanding: std::collections::BTreeSet<u64>,
 }
 
 impl Default for Admission {
@@ -328,28 +419,56 @@ impl Default for Admission {
 
 impl Admission {
     pub fn new(rpm_cap: usize, concurrent_cap: usize) -> Self {
-        Self { rpm_cap, concurrent_cap, admitted_at_ms: Vec::new(), in_flight: 0 }
+        static NEXT_OWNER: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let owner = NEXT_OWNER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self {
+            rpm_cap,
+            concurrent_cap,
+            admitted_at_ms: Vec::new(),
+            owner,
+            next_lease_id: 1,
+            outstanding: std::collections::BTreeSet::new(),
+        }
     }
 
-    pub fn admit(&mut self, now_ms: u64) -> Result<(), QualificationError> {
+    pub fn rpm_cap(&self) -> usize {
+        self.rpm_cap
+    }
+
+    pub fn concurrent_cap(&self) -> usize {
+        self.concurrent_cap
+    }
+
+    pub fn admit(&mut self, now_ms: u64) -> Result<AdmissionLease, QualificationError> {
         self.admitted_at_ms.retain(|t| now_ms.saturating_sub(*t) < 60_000);
-        if self.in_flight >= self.concurrent_cap {
+        if self.outstanding.len() >= self.concurrent_cap {
             return Err(QualificationError::AdmissionConcurrencyLimited);
         }
         if self.admitted_at_ms.len() >= self.rpm_cap {
             return Err(QualificationError::AdmissionRateLimited);
         }
+        let id = self.next_lease_id;
+        self.next_lease_id = id
+            .checked_add(1)
+            .ok_or(QualificationError::AdmissionConcurrencyLimited)?;
         self.admitted_at_ms.push(now_ms);
-        self.in_flight += 1;
+        self.outstanding.insert(id);
+        Ok(AdmissionLease { owner: self.owner, id })
+    }
+
+    /// Release exactly the lease `admit` issued. A lease from a
+    /// different `Admission` (or one already released, were that
+    /// representable) is refused and changes nothing.
+    pub fn release(&mut self, lease: AdmissionLease) -> Result<(), QualificationError> {
+        if lease.owner != self.owner || !self.outstanding.remove(&lease.id) {
+            return Err(QualificationError::InvalidAdmissionLease);
+        }
         Ok(())
     }
 
-    pub fn release(&mut self) {
-        self.in_flight = self.in_flight.saturating_sub(1);
-    }
-
     pub fn in_flight(&self) -> usize {
-        self.in_flight
+        self.outstanding.len()
     }
 }
 
@@ -361,6 +480,10 @@ pub enum Containment {
     Truncated,
     ReasoningLeak,
     WrongModel { served: String },
+    /// The provider did not identify the served model (absent or
+    /// blank). Identity unknown is not identity verified: never
+    /// `Usable`, however clean the content looks.
+    UnknownServedModel,
     Empty,
 }
 
@@ -371,11 +494,19 @@ pub fn classify_response(
     content: &str,
     reasoning_content: Option<&str>,
 ) -> Containment {
-    if let Some(served) = served_model {
-        if served != requested_model {
+    // Served-model identity: exact match, named mismatch, or
+    // unknown. Unknown (None/blank) used to skip this check and
+    // fall through to Usable on non-empty content — an unidentified
+    // model laundered as the requested one. More specific defect
+    // classes below (truncation/leak/empty) still win the label;
+    // every path is quarantined, none reaches Usable.
+    let served_unknown = match served_model {
+        Some(served) if served == requested_model => false,
+        Some(served) if !served.trim().is_empty() => {
             return Containment::WrongModel { served: served.to_string() };
         }
-    }
+        _ => true,
+    };
     if finish_reason == Some("length") {
         return Containment::Truncated;
     }
@@ -390,6 +521,9 @@ pub fn classify_response(
             return Containment::ReasoningLeak;
         }
         return Containment::Empty;
+    }
+    if served_unknown {
+        return Containment::UnknownServedModel;
     }
     Containment::Usable
 }
@@ -444,6 +578,74 @@ mod tests {
         c2.cases.reverse();
         assert!(c2.verify_seal().is_err());
         assert!(SealedCorpus::seal("v1", vec![]).is_err());
+    }
+
+    fn case(id: &str, prompt: &str, required: &[&str], forbidden: &[&str]) -> CorpusCase {
+        CorpusCase {
+            id: id.into(),
+            prompt: prompt.into(),
+            required: required.iter().map(|s| s.to_string()).collect(),
+            forbidden: forbidden.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn seal_preimage_collision_pair_differs() {
+        // The v1 collision: two cases vs one case with a required
+        // entry flattened to the same field sequence.
+        let two = SealedCorpus::seal(
+            "v1",
+            vec![case("x", "y", &[], &[]), case("required", "z", &[], &[])],
+        )
+        .unwrap();
+        let one = SealedCorpus::seal("v1", vec![case("x", "y", &["z"], &[])]).unwrap();
+        assert_ne!(two.digest, one.digest);
+        // Cross-verification: one's seal does not verify the other.
+        let mut forged = two.clone();
+        forged.digest = one.digest.clone();
+        assert!(matches!(
+            forged.verify_seal(),
+            Err(QualificationError::SealMismatch { .. })
+        ));
+        // Required/forbidden boundary and version/case regrouping.
+        let a = SealedCorpus::seal("v1", vec![case("x", "y", &["forbidden", "z"], &[])]).unwrap();
+        let b = SealedCorpus::seal("v1", vec![case("x", "y", &[], &["z"])]).unwrap();
+        assert_ne!(a.digest, b.digest);
+        // Deserialized empty / duplicate / degenerate corpora do
+        // not verify even with a self-consistent digest.
+        for bad_cases in [
+            vec![],
+            vec![case("x", "y", &[], &[]), case("x", "z", &[], &[])],
+            vec![case("x", "y", &[""], &[])],
+            vec![case("x", "y", &["a"], &["a"])],
+        ] {
+            let digest = SealedCorpus::compute_digest("v1", &bad_cases);
+            let bad = SealedCorpus { version: "v1".into(), cases: bad_cases, digest };
+            assert!(bad.verify_seal().is_err());
+            assert!(QualificationRegistry::new(&bad, 60_000).is_err());
+        }
+    }
+
+    #[test]
+    fn snapshot_total_bound_to_corpus_and_equal_ts_no_overwrite() {
+        let c = corpus(); // 2 cases
+        let mut reg = QualificationRegistry::new(&c, 60_000).unwrap();
+        for (m, passed, total) in [("one-of-one", 1, 1), ("three-of-three", 3, 3)] {
+            reg.record(snap(
+                &c,
+                m,
+                1_000,
+                ProbeOutcome::Serving { cases_passed: passed, cases_total: total, latency_ms: 1 },
+            ));
+            assert!(
+                matches!(reg.check("nim", m, 2_000), Err(QualificationError::NotServing { .. })),
+                "{m}"
+            );
+        }
+        reg.record(snap(&c, "good-120b", 1_000, serving()));
+        // Equal-timestamp substitution cannot downgrade evidence.
+        reg.record(snap(&c, "good-120b", 1_000, ProbeOutcome::Timeout));
+        assert!(reg.is_qualified("nim", "good-120b", 2_000));
     }
 
     #[test]
@@ -528,26 +730,50 @@ mod tests {
     #[test]
     fn admission_40rpm_6_concurrent() {
         let mut a = Admission::default();
+        let mut leases = Vec::new();
         for _ in 0..6 {
-            a.admit(0).unwrap();
+            leases.push(a.admit(0).unwrap());
         }
-        assert_eq!(a.admit(0), Err(QualificationError::AdmissionConcurrencyLimited));
-        for _ in 0..6 {
-            a.release();
+        assert_eq!(a.in_flight(), 6);
+        assert_eq!(a.admit(0).unwrap_err(), QualificationError::AdmissionConcurrencyLimited);
+        for lease in leases {
+            a.release(lease).unwrap();
         }
+        assert_eq!(a.in_flight(), 0);
         // Fill the minute: 6 already admitted at t=0.
         for i in 0..34 {
-            a.admit(1_000 + i).unwrap();
-            a.release();
+            let lease = a.admit(1_000 + i).unwrap();
+            a.release(lease).unwrap();
         }
-        assert_eq!(a.admit(2_000), Err(QualificationError::AdmissionRateLimited));
+        assert_eq!(a.admit(2_000).unwrap_err(), QualificationError::AdmissionRateLimited);
         // Window slides: at t=60_001 the t=0 admissions expire but
         // t>=1000 ones remain (34), so exactly 6 more fit.
         for _ in 0..6 {
-            a.admit(60_001).unwrap();
-            a.release();
+            let lease = a.admit(60_001).unwrap();
+            a.release(lease).unwrap();
         }
-        assert_eq!(a.admit(60_001), Err(QualificationError::AdmissionRateLimited));
+        assert_eq!(a.admit(60_001).unwrap_err(), QualificationError::AdmissionRateLimited);
+    }
+
+    #[test]
+    fn admission_lease_token_bound_to_issuer() {
+        // A lease releases only against its issuing Admission; a
+        // foreign lease is refused and frees nothing on either side.
+        // (Admission/AdmissionLease are non-Clone by construction —
+        // the cap cannot be forked by copying state.)
+        let mut a = Admission::new(40, 1);
+        let mut b = Admission::new(40, 1);
+        let lease_a = a.admit(0).unwrap();
+        let lease_b = b.admit(0).unwrap();
+        assert_eq!(a.release(lease_b), Err(QualificationError::InvalidAdmissionLease));
+        assert_eq!(a.in_flight(), 1);
+        assert_eq!(b.in_flight(), 1);
+        // The refused foreign lease did not consume a's slot: still capped.
+        assert_eq!(a.admit(0).unwrap_err(), QualificationError::AdmissionConcurrencyLimited);
+        a.release(lease_a).unwrap();
+        assert_eq!(a.in_flight(), 0);
+        let lease_a2 = a.admit(0).unwrap();
+        a.release(lease_a2).unwrap();
     }
 
     #[test]
@@ -573,6 +799,19 @@ mod tests {
             Containment::ReasoningLeak
         );
         assert_eq!(classify_response("m120", None, Some("stop"), " ", None), Containment::Empty);
+        // Unknown served model: clean content is still not Usable.
+        assert_eq!(
+            classify_response("m120", None, Some("stop"), "QUALIFIED", None),
+            Containment::UnknownServedModel
+        );
+        assert_eq!(
+            classify_response("m120", Some(""), Some("stop"), "QUALIFIED", None),
+            Containment::UnknownServedModel
+        );
+        assert_eq!(
+            classify_response("m120", Some("  "), None, "QUALIFIED", None),
+            Containment::UnknownServedModel
+        );
     }
 
     #[test]
