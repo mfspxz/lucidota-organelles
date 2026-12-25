@@ -34,13 +34,13 @@ Proven (recomputable).
 ## Counts (generated)
 
 <!-- BEGIN GENERATED COUNTS (scripts/readme_counts.py --write) -->
-Generated from the tree at HEAD `f6dc4fc` by `scripts/readme_counts.py --write`; `--check` fails if stale.
+Generated from the tree at HEAD `ac7631c` by `scripts/readme_counts.py --write`; `--check` fails if stale.
 
 | Metric | Count |
 |---|---|
-| Workspace crates (`crates/`) | 71 |
-| `ref-*` crates | 41 |
-| `#[test]` attributes (static count, not a pass count) | 1701 |
+| Workspace crates (`crates/`) | 72 |
+| `ref-*` crates | 42 |
+| `#[test]` attributes (static count, not a pass count) | 1722 |
 
 CI: `.github/workflows/ci.yml` (fmt, clippy `-D warnings`, workspace tests) and `pow-gate.yml` (spine crates). A passed-test number is only quoted with a run receipt naming sha and date.
 <!-- END GENERATED COUNTS -->
