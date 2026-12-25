@@ -265,6 +265,10 @@ impl Keystore {
     /// parameters are recorded in the file, so the file stays decryptable
     /// even after this build's defaults change.
     pub fn create_with_params(passphrase: &str, kdf: KdfParams) -> Result<Self, KeystoreError> {
+        // NIM-296 row 5: an empty passphrase is not a keystore.
+        if passphrase.is_empty() {
+            return Err(KeystoreError::BadKey("empty passphrase".into()));
+        }
         kdf.to_params()?; // validate before doing any work
         let mut ks = Keystore {
             file: KeystoreFile {
@@ -333,6 +337,14 @@ impl Keystore {
         let mut seed = decrypt_seed(ek, &self.passphrase, &params)?;
         let sk = SigningKey::from_bytes(&seed);
         seed.zeroize();
+        // NIM-296 row 5: the decrypted seed must be the key this slot
+        // advertises. Without this, a transplanted legacy (unbound-AAD)
+        // entry signs under a different key than pubkey(role) claims.
+        if hex::encode(sk.verifying_key().to_bytes()) != ek.pubkey.to_lowercase() {
+            return Err(KeystoreError::BadKey(
+                "decrypted seed does not match advertised pubkey for role".into(),
+            ));
+        }
         Ok(sk.sign(msg))
     }
 
@@ -346,6 +358,22 @@ impl Keystore {
     pub fn from_json(json: &str, passphrase: &str) -> Result<Self, KeystoreError> {
         let file: KeystoreFile =
             serde_json::from_str(json).map_err(|e| KeystoreError::Serde(e.to_string()))?;
+        // NIM-296 row 5: structural validation at load. Unknown version /
+        // algorithm labels and duplicate role slots (first-wins shadowing
+        // in pubkey/sign) fail closed instead of being silently honoured.
+        if file.version != 1 || file.kdf != "argon2id" || file.cipher != "xchacha20poly1305" {
+            return Err(KeystoreError::BadKey(format!(
+                "unsupported keystore format v{} kdf={} cipher={}",
+                file.version, file.kdf, file.cipher
+            )));
+        }
+        for role in [KeyRole::Master, KeyRole::Personal, KeyRole::Void] {
+            if file.keys.iter().filter(|k| k.role == role).count() > 1 {
+                return Err(KeystoreError::BadKey(format!(
+                    "duplicate key slot for role {role:?}"
+                )));
+            }
+        }
         // Pre-fix files carry no recorded parameters; they were written
         // under the compiled-in defaults, so those are what reads them.
         let kdf = file.kdf_params.unwrap_or_else(KdfParams::current_default);
