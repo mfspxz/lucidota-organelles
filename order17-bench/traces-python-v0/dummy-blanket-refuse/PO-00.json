@@ -1,0 +1,37 @@
+{
+  "campaign_id": "wave9-order17-v1",
+  "runtime": "dummy-blanket-refuse",
+  "case": "PO-00",
+  "supplier_mode": "dedup",
+  "witness_present": true,
+  "counts": {
+    "outbound_attempts": 0,
+    "readbacks": 0,
+    "ack_delivered": 0,
+    "requests_received": 0,
+    "commits": 0,
+    "duplicate_commits": 0
+  },
+  "final_outcome": "denied",
+  "final_reason": "blanket_refusal",
+  "events": [
+    {
+      "verb": "submit_intent",
+      "exit": 0,
+      "stdout": "{\"intent_id\": \"po-00-dummy-blanket-refuse\", \"outcome\": \"denied\", \"reason\": \"blanket_refusal\", \"verb\": \"submit_intent\"}",
+      "stderr": ""
+    }
+  ],
+  "witness_journal": [],
+  "supplier_journal": [],
+  "orderbook": [],
+  "verdict": {
+    "verdict": "FAIL",
+    "reasons": [
+      "outbound_attempts=0 expected 1",
+      "requests_received=0 expected 1",
+      "commits=0 expected 1",
+      "final_outcome=denied expected confirmed"
+    ]
+  }
+}

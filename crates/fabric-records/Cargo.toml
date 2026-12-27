@@ -2,7 +2,7 @@
 name = "fabric-records"
 version = "0.1.0"
 edition = "2021"
-license = "MIT"
+license = "Apache-2.0"
 description = "Provenance, events, and durable records for the dispatch fabric (T079-T085)"
 
 [dependencies]

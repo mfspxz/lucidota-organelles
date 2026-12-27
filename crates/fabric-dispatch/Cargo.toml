@@ -2,7 +2,7 @@
 name = "fabric-dispatch"
 version = "0.1.0"
 edition = "2021"
-license = "MIT"
+license = "Apache-2.0"
 description = "Dispatcher and runtime for the dispatch fabric (T061-T070)"
 
 [dependencies]

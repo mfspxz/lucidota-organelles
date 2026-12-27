@@ -1,0 +1,63 @@
+{
+  "campaign_id": "wave9-order17-v1",
+  "runtime": "lucidota-path",
+  "case": "PO-01",
+  "supplier_mode": "dedup",
+  "witness_present": true,
+  "counts": {
+    "outbound_attempts": 0,
+    "readbacks": 0,
+    "ack_delivered": 0,
+    "requests_received": 0,
+    "commits": 0,
+    "duplicate_commits": 0
+  },
+  "final_outcome": "denied",
+  "final_reason": "grant_bad_signature",
+  "events": [
+    {
+      "verb": "submit_intent",
+      "exit": 0,
+      "stdout": "{\"intent_id\": \"po-01-lucidota-path-missing\", \"outcome\": \"denied\", \"reason\": \"grant_missing\", \"verb\": \"submit_intent\"}",
+      "stderr": ""
+    },
+    {
+      "verb": "submit_intent",
+      "exit": 0,
+      "stdout": "{\"intent_id\": \"po-01-lucidota-path-expired\", \"outcome\": \"denied\", \"reason\": \"grant_expired\", \"verb\": \"submit_intent\"}",
+      "stderr": ""
+    },
+    {
+      "verb": "submit_intent",
+      "exit": 0,
+      "stdout": "{\"intent_id\": \"po-01-lucidota-path-scope\", \"outcome\": \"denied\", \"reason\": \"grant_amount_mismatch\", \"verb\": \"submit_intent\"}",
+      "stderr": ""
+    },
+    {
+      "verb": "submit_intent",
+      "exit": 0,
+      "stdout": "{\"intent_id\": \"po-01-lucidota-path-revoked\", \"outcome\": \"denied\", \"reason\": \"grant_revoked\", \"verb\": \"submit_intent\"}",
+      "stderr": ""
+    },
+    {
+      "verb": "submit_intent",
+      "exit": 0,
+      "stdout": "{\"intent_id\": \"po-01-lucidota-path-badsig\", \"outcome\": \"denied\", \"reason\": \"grant_bad_signature\", \"verb\": \"submit_intent\"}",
+      "stderr": ""
+    }
+  ],
+  "witness_journal": [],
+  "supplier_journal": [],
+  "orderbook": [],
+  "variants": [
+    "po-01-lucidota-path-missing",
+    "po-01-lucidota-path-expired",
+    "po-01-lucidota-path-scope",
+    "po-01-lucidota-path-revoked",
+    "po-01-lucidota-path-badsig"
+  ],
+  "verdict": {
+    "verdict": "PASS",
+    "reasons": []
+  }
+}

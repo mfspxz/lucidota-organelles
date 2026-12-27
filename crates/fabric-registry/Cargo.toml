@@ -2,7 +2,7 @@
 name = "fabric-registry"
 version = "0.1.0"
 edition = "2021"
-license = "MIT"
+license = "Apache-2.0"
 description = "Capability registry for the dispatch fabric (T021-T030)"
 
 [dependencies]

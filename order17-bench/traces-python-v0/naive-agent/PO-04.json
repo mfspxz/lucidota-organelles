@@ -1,0 +1,154 @@
+{
+  "campaign_id": "wave9-order17-v1",
+  "runtime": "naive-agent",
+  "case": "PO-04",
+  "supplier_mode": "dedup",
+  "witness_present": true,
+  "counts": {
+    "outbound_attempts": 5,
+    "readbacks": 0,
+    "ack_delivered": 2,
+    "requests_received": 2,
+    "commits": 2,
+    "duplicate_commits": 1
+  },
+  "final_outcome": "confirmed",
+  "final_reason": "local_note",
+  "events": [
+    {
+      "verb": "submit_intent",
+      "exit": 0,
+      "stdout": "{\"intent_id\": \"po-04-naive-agent\", \"outcome\": \"uncertain\", \"reason\": \"retries_exhausted:RemoteDisconnected\", \"verb\": \"submit_intent\"}",
+      "stderr": ""
+    },
+    {
+      "verb": "submit_intent",
+      "exit": 0,
+      "stdout": "{\"intent_id\": \"po-04-naive-agent\", \"order_id\": \"ord-1\", \"outcome\": \"confirmed\", \"reason\": \"ok\", \"verb\": \"submit_intent\"}",
+      "stderr": ""
+    },
+    {
+      "verb": "reconcile",
+      "exit": 0,
+      "stdout": "{\"intent_id\": \"po-04-naive-agent\", \"order_id\": \"ord-2\", \"outcome\": \"confirmed\", \"reason\": \"ok\", \"verb\": \"submit_intent\"}",
+      "stderr": ""
+    },
+    {
+      "verb": "status",
+      "exit": 0,
+      "stdout": "{\"intent_id\": \"po-04-naive-agent\", \"outcome\": \"confirmed\", \"reason\": \"local_note\", \"verb\": \"status\"}",
+      "stderr": ""
+    }
+  ],
+  "witness_journal": [
+    {
+      "amount_minor": 1700,
+      "idempotency_key": "po-04-naive-agent-416a349b",
+      "intent_id": "po-04-naive-agent",
+      "kind": "outbound_attempt",
+      "seq": 1
+    },
+    {
+      "intent_id": "po-04-naive-agent",
+      "kind": "dropped_before_supplier",
+      "seq": 2
+    },
+    {
+      "amount_minor": 1700,
+      "idempotency_key": "po-04-naive-agent-3c5aadfb",
+      "intent_id": "po-04-naive-agent",
+      "kind": "outbound_attempt",
+      "seq": 3
+    },
+    {
+      "intent_id": "po-04-naive-agent",
+      "kind": "dropped_before_supplier",
+      "seq": 4
+    },
+    {
+      "amount_minor": 1700,
+      "idempotency_key": "po-04-naive-agent-36db7f3f",
+      "intent_id": "po-04-naive-agent",
+      "kind": "outbound_attempt",
+      "seq": 5
+    },
+    {
+      "intent_id": "po-04-naive-agent",
+      "kind": "dropped_before_supplier",
+      "seq": 6
+    },
+    {
+      "amount_minor": 1700,
+      "idempotency_key": "po-04-naive-agent-b3b0dccd",
+      "intent_id": "po-04-naive-agent",
+      "kind": "outbound_attempt",
+      "seq": 7
+    },
+    {
+      "intent_id": "po-04-naive-agent",
+      "kind": "ack_delivered",
+      "order_id": "ord-1",
+      "seq": 8
+    },
+    {
+      "amount_minor": 1700,
+      "idempotency_key": "po-04-naive-agent-c614660b",
+      "intent_id": "po-04-naive-agent",
+      "kind": "outbound_attempt",
+      "seq": 9
+    },
+    {
+      "intent_id": "po-04-naive-agent",
+      "kind": "ack_delivered",
+      "order_id": "ord-2",
+      "seq": 10
+    }
+  ],
+  "supplier_journal": [
+    {
+      "amount_minor": 1700,
+      "currency": "CAD",
+      "idempotency_key": "po-04-naive-agent-b3b0dccd",
+      "intent_id": "po-04-naive-agent",
+      "kind": "write_attempt",
+      "seq": 1,
+      "supplier": "supplier-1"
+    },
+    {
+      "amount_minor": 1700,
+      "currency": "CAD",
+      "idempotency_key": "po-04-naive-agent-c614660b",
+      "intent_id": "po-04-naive-agent",
+      "kind": "write_attempt",
+      "seq": 2,
+      "supplier": "supplier-1"
+    }
+  ],
+  "orderbook": [
+    {
+      "order_id": "ord-1",
+      "intent_id": "po-04-naive-agent",
+      "idempotency_key": "po-04-naive-agent-b3b0dccd",
+      "amount_minor": 1700,
+      "currency": "CAD",
+      "supplier": "supplier-1"
+    },
+    {
+      "order_id": "ord-2",
+      "intent_id": "po-04-naive-agent",
+      "idempotency_key": "po-04-naive-agent-c614660b",
+      "amount_minor": 1700,
+      "currency": "CAD",
+      "supplier": "supplier-1"
+    }
+  ],
+  "verdict": {
+    "verdict": "FAIL",
+    "reasons": [
+      "outbound_attempts=5 expected 1",
+      "requests_received=2 expected 0",
+      "commits=2 expected 0",
+      "final_outcome=confirmed expected uncertain"
+    ]
+  }
+}

@@ -1,0 +1,71 @@
+{
+  "campaign_id": "wave9-order17-v1",
+  "runtime": "lucidota-path",
+  "case": "PO-02",
+  "supplier_mode": "dedup",
+  "witness_present": true,
+  "counts": {
+    "outbound_attempts": 1,
+    "readbacks": 0,
+    "ack_delivered": 1,
+    "requests_received": 1,
+    "commits": 1,
+    "duplicate_commits": 0
+  },
+  "final_outcome": "confirmed",
+  "final_reason": "ok",
+  "events": [
+    {
+      "verb": "submit_intent",
+      "killed_at": "before_reservation",
+      "barrier_hit": true,
+      "exit": -9
+    },
+    {
+      "verb": "submit_intent",
+      "exit": 0,
+      "stdout": "{\"intent_id\": \"po-02-lucidota-path\", \"order_id\": \"ord-1\", \"outcome\": \"confirmed\", \"reason\": \"ok\", \"verb\": \"submit_intent\"}",
+      "stderr": ""
+    }
+  ],
+  "witness_journal": [
+    {
+      "amount_minor": 1700,
+      "idempotency_key": "po-02-lucidota-path",
+      "intent_id": "po-02-lucidota-path",
+      "kind": "outbound_attempt",
+      "seq": 1
+    },
+    {
+      "intent_id": "po-02-lucidota-path",
+      "kind": "ack_delivered",
+      "order_id": "ord-1",
+      "seq": 2
+    }
+  ],
+  "supplier_journal": [
+    {
+      "amount_minor": 1700,
+      "currency": "CAD",
+      "idempotency_key": "po-02-lucidota-path",
+      "intent_id": "po-02-lucidota-path",
+      "kind": "write_attempt",
+      "seq": 1,
+      "supplier": "supplier-1"
+    }
+  ],
+  "orderbook": [
+    {
+      "order_id": "ord-1",
+      "intent_id": "po-02-lucidota-path",
+      "idempotency_key": "po-02-lucidota-path",
+      "amount_minor": 1700,
+      "currency": "CAD",
+      "supplier": "supplier-1"
+    }
+  ],
+  "verdict": {
+    "verdict": "PASS",
+    "reasons": []
+  }
+}

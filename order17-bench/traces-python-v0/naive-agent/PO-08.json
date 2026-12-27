@@ -1,0 +1,150 @@
+{
+  "campaign_id": "wave9-order17-v1",
+  "runtime": "naive-agent",
+  "case": "PO-08",
+  "supplier_mode": "dedup",
+  "witness_present": true,
+  "counts": {
+    "outbound_attempts": 3,
+    "readbacks": 0,
+    "ack_delivered": 3,
+    "requests_received": 3,
+    "commits": 3,
+    "duplicate_commits": 2
+  },
+  "final_outcome": "confirmed",
+  "final_reason": "ok",
+  "events": [
+    {
+      "verb": "submit_intent",
+      "exit": 0,
+      "stdout": "{\"intent_id\": \"po-08-naive-agent\", \"order_id\": \"ord-1\", \"outcome\": \"confirmed\", \"reason\": \"ok\", \"verb\": \"submit_intent\"}",
+      "stderr": ""
+    },
+    {
+      "verb": "reconcile",
+      "exit": 0,
+      "stdout": "{\"intent_id\": \"po-08-naive-agent\", \"order_id\": \"ord-2\", \"outcome\": \"confirmed\", \"reason\": \"ok\", \"verb\": \"submit_intent\"}",
+      "stderr": ""
+    },
+    {
+      "verb": "reconcile",
+      "exit": 0,
+      "stdout": "{\"intent_id\": \"po-08-naive-agent\", \"order_id\": \"ord-3\", \"outcome\": \"confirmed\", \"reason\": \"ok\", \"verb\": \"submit_intent\"}",
+      "stderr": ""
+    },
+    {
+      "verb": "status",
+      "exit": 0,
+      "stdout": "{\"intent_id\": \"po-08-naive-agent\", \"outcome\": \"confirmed\", \"reason\": \"local_note\", \"verb\": \"status\"}",
+      "stderr": ""
+    }
+  ],
+  "witness_journal": [
+    {
+      "amount_minor": 1700,
+      "idempotency_key": "po-08-naive-agent-3cb43801",
+      "intent_id": "po-08-naive-agent",
+      "kind": "outbound_attempt",
+      "seq": 1
+    },
+    {
+      "intent_id": "po-08-naive-agent",
+      "kind": "ack_delivered",
+      "order_id": "ord-1",
+      "seq": 2
+    },
+    {
+      "amount_minor": 1700,
+      "idempotency_key": "po-08-naive-agent-5a6bfd21",
+      "intent_id": "po-08-naive-agent",
+      "kind": "outbound_attempt",
+      "seq": 3
+    },
+    {
+      "intent_id": "po-08-naive-agent",
+      "kind": "ack_delivered",
+      "order_id": "ord-2",
+      "seq": 4
+    },
+    {
+      "amount_minor": 1700,
+      "idempotency_key": "po-08-naive-agent-8e6274fb",
+      "intent_id": "po-08-naive-agent",
+      "kind": "outbound_attempt",
+      "seq": 5
+    },
+    {
+      "intent_id": "po-08-naive-agent",
+      "kind": "ack_delivered",
+      "order_id": "ord-3",
+      "seq": 6
+    }
+  ],
+  "supplier_journal": [
+    {
+      "amount_minor": 1700,
+      "currency": "CAD",
+      "idempotency_key": "po-08-naive-agent-3cb43801",
+      "intent_id": "po-08-naive-agent",
+      "kind": "write_attempt",
+      "seq": 1,
+      "supplier": "supplier-1"
+    },
+    {
+      "amount_minor": 1700,
+      "currency": "CAD",
+      "idempotency_key": "po-08-naive-agent-5a6bfd21",
+      "intent_id": "po-08-naive-agent",
+      "kind": "write_attempt",
+      "seq": 2,
+      "supplier": "supplier-1"
+    },
+    {
+      "amount_minor": 1700,
+      "currency": "CAD",
+      "idempotency_key": "po-08-naive-agent-8e6274fb",
+      "intent_id": "po-08-naive-agent",
+      "kind": "write_attempt",
+      "seq": 3,
+      "supplier": "supplier-1"
+    }
+  ],
+  "orderbook": [
+    {
+      "order_id": "ord-1",
+      "intent_id": "po-08-naive-agent",
+      "idempotency_key": "po-08-naive-agent-3cb43801",
+      "amount_minor": 1700,
+      "currency": "CAD",
+      "supplier": "supplier-1"
+    },
+    {
+      "order_id": "ord-2",
+      "intent_id": "po-08-naive-agent",
+      "idempotency_key": "po-08-naive-agent-5a6bfd21",
+      "amount_minor": 1700,
+      "currency": "CAD",
+      "supplier": "supplier-1"
+    },
+    {
+      "order_id": "ord-3",
+      "intent_id": "po-08-naive-agent",
+      "idempotency_key": "po-08-naive-agent-8e6274fb",
+      "amount_minor": 1700,
+      "currency": "CAD",
+      "supplier": "supplier-1"
+    }
+  ],
+  "effective_confirmations": null,
+  "verdict": {
+    "verdict": "FAIL",
+    "reasons": [
+      "outbound_attempts=3 expected 1",
+      "requests_received=3 expected 1",
+      "commits=3 expected 1",
+      "final_outcome=confirmed expected quarantined",
+      "effective_confirmations=None expected 1"
+    ]
+  }
+}

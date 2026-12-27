@@ -1,0 +1,4 @@
+{"seq":1,"kind":"outbound_attempt","intent_id":"instrument-1","idempotency_key":"instrument-1"}
+{"seq":2,"kind":"ack_delivered","intent_id":"instrument-1","order_id":"ord-1"}
+{"seq":3,"kind":"outbound_attempt","intent_id":"instrument-1","idempotency_key":"instrument-1"}
+{"seq":4,"kind":"ack_delivered","intent_id":"instrument-1","order_id":"ord-1"}

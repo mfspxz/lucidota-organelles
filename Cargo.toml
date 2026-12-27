@@ -13,7 +13,6 @@ members = [
     "crates/ref-hash-seal",
     "crates/ref-time-oracle",
     "crates/ref-entropy-source",
-    "crates/ref-https-transport",
     "crates/ref-cf-storage",
     "crates/ref-credential-broker",
     "crates/ref-policy-gate",
@@ -28,10 +27,8 @@ members = [
     "crates/ref-replay-registry",
     "crates/ref-model-call-live",
     "crates/ref-gtfs-rt-decode",
-    "crates/ref-code-graph-parse",
     "crates/ref-payout-split",
     "crates/ref-mem0-client",
-    "crates/ref-truth-store",
     "crates/ref-geo-point",
     "crates/ref-ledger-append",
     "crates/ref-notify",
@@ -41,8 +38,6 @@ members = [
     "crates/surface-unix",
     "crates/surface-mcp",
     "crates/surface-rest",
-    "crates/organelle-equivalence",
-    "crates/organelle-composition",
     "crates/e2e-consumer",
     "crates/claim-reconciler",
     "crates/ref-template-engine",
@@ -68,13 +63,6 @@ members = [
     "crates/babel",
     "crates/lowland",
     "crates/router-capindex",
-    "crates/wreck-protocol",
-    "crates/wreck-graph",
-    "crates/wreck-governor",
-    "crates/wreck-canon",
-    "crates/wreck-adapters",
-    "crates/wreck-govern",
-    "crates/wreck-ports",
     "crates/ref-slop-scan",
     "crates/ref-pagerank",
     "crates/ref-string-sim",
@@ -244,9 +232,10 @@ members = [
     "crates/twotier",
 ]
 resolver = "2"
+exclude = ["crates/ref-https-transport", "crates/ref-code-graph-parse", "crates/organelle-equivalence", "crates/organelle-composition", "order17-bench"]
 
 [workspace.package]
-license = "MIT"
+license = "Apache-2.0"
 repository = "https://github.com/mfspxz/lucidota-organelles"
 
 [workspace.dependencies]
