@@ -1,0 +1,83 @@
+{
+ "name": "example5-dedup-claim",
+ "transport": "rest",
+ "caps": [
+  "cas.write",
+  "ledger.write"
+ ],
+ "steps": [
+  {
+   "codon": "dx",
+   "op": "normalize_url",
+   "input": {
+    "url": "HTTPS://Example.COM:443/path/?b=2&a=1#frag"
+   },
+   "expect": {
+    "url": "https://example.com/path/?a=1&b=2"
+   }
+  },
+  {
+   "codon": "dx",
+   "op": "item_id",
+   "input": {
+    "title": "Example item",
+    "url": "https://example.com/path",
+    "summary": "A newcomer dedup example"
+   }
+  },
+  {
+   "codon": "dx",
+   "op": "triple_id",
+   "input": {
+    "subject": "example5",
+    "verb": "demonstrates",
+    "object": "dedup"
+   }
+  },
+  {
+   "codon": "bc",
+   "op": "update",
+   "input": {
+    "id": "example5-claim",
+    "posterior": 0.5,
+    "evidence_id": "example5-evidence-1",
+    "likelihood_ratio": 3.0
+   },
+   "expect": {
+    "posterior": 0.75
+   }
+  },
+  {
+   "codon": "tt",
+   "op": "transform",
+   "input": {
+    "text": "Example Five Dedup Claim",
+    "mode": "slug"
+   },
+   "expect": {
+    "result": "example-five-dedup-claim"
+   }
+  },
+  {
+   "codon": "fc",
+   "op": "put",
+   "input": {
+    "content": "example5 dedup-claim: url normalized, ids minted, claim updated, see chain record"
+   }
+  },
+  {
+   "codon": "la",
+   "op": "append",
+   "input": {
+    "entry": {
+     "kind": "example5-dedup-claim"
+    },
+    "ledger_path": "__WORK__/example5-ledger.jsonl"
+   },
+   "bind": {
+    "entry.slug": "$.steps[4].output.result",
+    "entry.cas_id": "$.steps[5].output.id"
+   }
+  }
+ ]
+}

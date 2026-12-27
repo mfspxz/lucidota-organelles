@@ -1,3 +1,9 @@
+# Lucidota — Developer Preview (v0.1.0-rc1)
+
+Governed, composable Rust execution runtime. Typed capabilities, verified compositions, receipted refusal of unauthorized execution. **Developer Preview**: trust enrollment, full transport parity, crash consistency incomplete — see [COVERAGE.md](COVERAGE.md), [coverage-ledger.json](coverage-ledger.json), [RELEASE-NOTES-v0.1.0-rc1.md](RELEASE-NOTES-v0.1.0-rc1.md), [INSTALL.md](INSTALL.md). Licence: dual free-no-commercial + commercial from Zachary Cameron ([LICENCE.md](LICENCE.md)).
+
+---
+
 [Active R&D Lab] — active development, expect rough edges.
 
 # Organelles — parkwreck-organelle-host rebuild
@@ -34,13 +40,13 @@ Proven (recomputable).
 ## Counts (generated)
 
 <!-- BEGIN GENERATED COUNTS (scripts/readme_counts.py --write) -->
-Generated from the tree at HEAD `ac7631c` by `scripts/readme_counts.py --write`; `--check` fails if stale.
+Generated from the tree at HEAD `a783250` by `scripts/readme_counts.py --write`; `--check` fails if stale.
 
 | Metric | Count |
 |---|---|
-| Workspace crates (`crates/`) | 72 |
-| `ref-*` crates | 42 |
-| `#[test]` attributes (static count, not a pass count) | 1722 |
+| Workspace crates (`crates/`) | 231 |
+| `ref-*` crates | 192 |
+| `#[test]` attributes (static count, not a pass count) | 2300 |
 
 CI: `.github/workflows/ci.yml` (fmt, clippy `-D warnings`, workspace tests) and `pow-gate.yml` (spine crates). A passed-test number is only quoted with a run receipt naming sha and date.
 <!-- END GENERATED COUNTS -->

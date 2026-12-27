@@ -1,0 +1,96 @@
+{
+ "name": "example1-seal-doc",
+ "transport": "rest",
+ "caps": [
+  "cas.write",
+  "ledger.write",
+  "ts.write"
+ ],
+ "steps": [
+  {
+   "codon": "tt",
+   "op": "transform",
+   "input": {
+    "text": "Hello Organelles \u2014 Example One",
+    "mode": "slug"
+   }
+  },
+  {
+   "codon": "hs",
+   "op": "seal",
+   "input": {
+    "data": "# Hello organelles\n\nA newcomer document, sealed and stored by example 1.\n"
+   }
+  },
+  {
+   "codon": "fc",
+   "op": "put",
+   "input": {
+    "content": "# Hello organelles\n\nA newcomer document, sealed and stored by example 1.\n"
+   }
+  },
+  {
+   "codon": "la",
+   "op": "append",
+   "input": {
+    "entry": {
+     "kind": "example1-seal"
+    },
+    "ledger_path": "__WORK__/example1-ledger.jsonl"
+   },
+   "bind": {
+    "entry.slug": "$.steps[0].output.result",
+    "entry.sha256": "$.steps[1].output.sha256",
+    "entry.cas_id": "$.steps[2].output.id"
+   }
+  },
+  {
+   "codon": "fc",
+   "op": "get",
+   "input": {},
+   "bind": {
+    "id": "$.steps[2].output.id"
+   },
+   "expect": {
+    "found": true
+   }
+  },
+  {
+   "codon": "hs",
+   "op": "verify",
+   "input": {
+    "data": "# Hello organelles\n\nA newcomer document, sealed and stored by example 1.\n"
+   },
+   "bind": {
+    "sha256": "$.steps[1].output.sha256"
+   },
+   "expect": {
+    "match": true
+   }
+  },
+  {
+   "codon": "ts",
+   "op": "upsert",
+   "input": {
+    "entity": "example1-doc",
+    "payload": {}
+   },
+   "bind": {
+    "payload.slug": "$.steps[0].output.result",
+    "payload.sha256": "$.steps[1].output.sha256",
+    "payload.cas_id": "$.steps[2].output.id"
+   }
+  },
+  {
+   "codon": "ts",
+   "op": "read",
+   "input": {},
+   "bind": {
+    "id": "$.steps[6].output.id"
+   },
+   "expect": {
+    "found": true
+   }
+  }
+ ]
+}

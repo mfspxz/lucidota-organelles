@@ -1,6 +1,7 @@
 # Vendored from wreck 821438d wreck-graph/ (sovereignty build1b).
 # Path deps rewritten to organelles crates/ layout; pl resolves to crates/pl (single instance).
 [package]
+publish = false
 name = "wreck-graph"
 version = "0.1.0"
 edition = "2021"

@@ -1,5 +1,6 @@
 # Vendored/split from wreck 821438d wreck-organelles (sovereignty build1b).
 [package]
+publish = false
 name = "wreck-govern"
 version = "0.1.0"
 edition = "2021"

@@ -1,0 +1,106 @@
+{
+ "name": "example4-geo-stats",
+ "transport": "rest",
+ "caps": [
+  "cas.write",
+  "ledger.write"
+ ],
+ "steps": [
+  {
+   "codon": "gp",
+   "op": "distance",
+   "input": {
+    "lat1": 49.2827,
+    "lon1": -123.1207,
+    "lat2": 49.2606,
+    "lon2": -123.246
+   }
+  },
+  {
+   "codon": "gp",
+   "op": "in_bbox",
+   "input": {
+    "lat": 49.2827,
+    "lon": -123.1207,
+    "min_lat": 49.2,
+    "min_lon": -123.3,
+    "max_lat": 49.35,
+    "max_lon": -123.0
+   },
+   "expect": {
+    "inside": true
+   }
+  },
+  {
+   "codon": "en",
+   "op": "entropy",
+   "input": {
+    "observations": [
+     "a",
+     "a",
+     "b",
+     "c"
+    ]
+   },
+   "expect": {
+    "entropy": 1.5
+   }
+  },
+  {
+   "codon": "au",
+   "op": "auc",
+   "input": {
+    "pos": [
+     0.9,
+     0.8,
+     0.7
+    ],
+    "neg": [
+     0.2,
+     0.3,
+     0.1
+    ]
+   },
+   "expect": {
+    "auc": 1.0
+   }
+  },
+  {
+   "codon": "by",
+   "op": "posterior",
+   "input": {
+    "prior": 0.1,
+    "likelihood": 0.9,
+    "false_positive": 0.05
+   }
+  },
+  {
+   "codon": "hs",
+   "op": "seal",
+   "input": {
+    "data": "example4 geo-stats result seal"
+   }
+  },
+  {
+   "codon": "fc",
+   "op": "put",
+   "input": {
+    "content": "example4 geo-stats: distance+bbox+entropy+auc+posterior computed, see chain record"
+   }
+  },
+  {
+   "codon": "la",
+   "op": "append",
+   "input": {
+    "entry": {
+     "kind": "example4-geo-stats"
+    },
+    "ledger_path": "__WORK__/example4-ledger.jsonl"
+   },
+   "bind": {
+    "entry.seal_sha256": "$.steps[5].output.sha256",
+    "entry.cas_id": "$.steps[6].output.id"
+   }
+  }
+ ]
+}

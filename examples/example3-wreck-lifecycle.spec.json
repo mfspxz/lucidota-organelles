@@ -1,0 +1,132 @@
+{
+ "name": "example3-wreck-lifecycle",
+ "transport": "unix",
+ "caps": [
+  "wp.workspace",
+  "wp.merge"
+ ],
+ "steps": [
+  {
+   "codon": "wp",
+   "op": "workspace_init",
+   "input": {
+    "ws": "example3",
+    "files": [
+     {
+      "path": "README.md",
+      "content": "# example3 workspace\n\nBase state.\n"
+     }
+    ]
+   }
+  },
+  {
+   "codon": "wp",
+   "op": "workspace_fork",
+   "input": {
+    "ws": "example3",
+    "name": "example3-change"
+   }
+  },
+  {
+   "codon": "wp",
+   "op": "workspace_commit",
+   "input": {
+    "ws": "example3",
+    "fork": "example3-change",
+    "message": "filter discovery by declared transport",
+    "files": [
+     {
+      "path": "README.md",
+      "content": "# example3 workspace\n\nBase state.\n\nDiscovery now filters by declared transport (wp fix).\n"
+     },
+     {
+      "path": "CHANGE.md",
+      "content": "surface-mcp generate_tools skips organelles not declaring MCP transport.\n"
+     }
+    ]
+   }
+  },
+  {
+   "codon": "wp",
+   "op": "workspace_diff",
+   "input": {
+    "ws": "example3",
+    "fork": "example3-change",
+    "change_id": "example3-change"
+   }
+  },
+  {
+   "codon": "wg",
+   "op": "propose",
+   "input": {
+    "change_id": "example3-change",
+    "agent_id": "e2e-consumer-chain",
+    "task_id": "example3-newcomer",
+    "intent": "prove wp/wg composition over unix"
+   },
+   "bind": {
+    "base": "$.steps[0].output.base",
+    "head": "$.steps[2].output.head"
+   }
+  },
+  {
+   "codon": "wg",
+   "op": "decide",
+   "input": {
+    "claim": {
+     "change_id": "example3-change",
+     "agent_id": "e2e-consumer-chain",
+     "task_id": "example3-newcomer",
+     "intent": "prove wp/wg composition over unix",
+     "status": "PROPOSED",
+     "dependencies": [],
+     "scope": [
+      {
+       "kind": "file",
+       "path": "README.md"
+      },
+      {
+       "kind": "file",
+       "path": "CHANGE.md"
+      }
+     ],
+     "claims": [
+      {
+       "id": "C1",
+       "kind": "preserves_api",
+       "statement": "discovery filtering changes no call semantics"
+      }
+     ],
+     "evidence": [
+      {
+       "id": "C1-evidence",
+       "kind": "observation",
+       "reference": "C1: openapi wp paths empty in chain run",
+       "digest": "7d560e474e888ba44fd79d8e081bf14adf27aa194bc57752f3c2bd9f1e0187cf"
+      }
+     ]
+    }
+   },
+   "expect": {
+    "outcome": "accept_pending",
+    "record.policy.pass": true
+   },
+   "bind": {
+    "claim.base": "$.steps[0].output.base",
+    "claim.head": "$.steps[2].output.head",
+    "view": "$.steps[3].output"
+   }
+  },
+  {
+   "codon": "wp",
+   "op": "workspace_merge",
+   "input": {
+    "ws": "example3"
+   },
+   "bind": {
+    "claim": "$.steps[4].output",
+    "verdict_token": "$.steps[5].output.verdict_token"
+   }
+  }
+ ]
+}

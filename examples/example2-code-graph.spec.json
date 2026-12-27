@@ -1,0 +1,109 @@
+{
+ "name": "example2-code-graph",
+ "transport": "rest",
+ "caps": [
+  "graph.store",
+  "cas.write"
+ ],
+ "steps": [
+  {
+   "codon": "cg",
+   "op": "parse",
+   "input": {
+    "config": {
+     "layers": [
+      "call_graph"
+     ],
+     "max_file_bytes": 1000000,
+     "cross_file_resolution": true
+    },
+    "files": [
+     {
+      "path": "src/main.rs",
+      "crate_name": "example2",
+      "source": "pub fn greet(name: &str) -> String { format!(\"hello {name}\") }\npub fn main() { println!(\"{}\", greet(\"organelles\")); }\n"
+     }
+    ]
+   }
+  },
+  {
+   "codon": "gs",
+   "op": "declare_node",
+   "input": {
+    "class": "code-symbol",
+    "traits": []
+   },
+   "bind": {
+    "id": "$.steps[0].output.nodes.0.id"
+   }
+  },
+  {
+   "codon": "gs",
+   "op": "declare_node",
+   "input": {
+    "id": "example2-report",
+    "class": "report",
+    "traits": []
+   }
+  },
+  {
+   "codon": "gs",
+   "op": "assert",
+   "input": {
+    "subject": "example2-report",
+    "predicate": "derived_from",
+    "state": "proven",
+    "provenance": "cg.parse of src/main.rs via example2"
+   },
+   "bind": {
+    "object": "$.steps[0].output.nodes.0.id"
+   }
+  },
+  {
+   "codon": "gs",
+   "op": "neighbors",
+   "input": {
+    "node": "example2-report",
+    "direction": "out"
+   }
+  },
+  {
+   "codon": "gs",
+   "op": "stats",
+   "input": {},
+   "expect": {
+    "assertions": 1,
+    "nodes": 2
+   }
+  },
+  {
+   "codon": "tj",
+   "op": "render",
+   "input": {
+    "templates_dir": "__WORK__/templates",
+    "template": "report.md",
+    "context": {}
+   },
+   "bind": {
+    "context.first_node": "$.steps[0].output.nodes.0.id",
+    "context.stats": "$.steps[5].output"
+   }
+  },
+  {
+   "codon": "fc",
+   "op": "put",
+   "input": {},
+   "bind": {
+    "content": "$.steps[6].output.rendered"
+   }
+  },
+  {
+   "codon": "fc",
+   "op": "get",
+   "input": {},
+   "bind": {
+    "id": "$.steps[7].output.id"
+   }
+  }
+ ]
+}
