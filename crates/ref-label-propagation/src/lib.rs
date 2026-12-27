@@ -1,0 +1,195 @@
+//! ref-label-propagation (codon `lb`) — label propagation community
+//! detection (cap317, wave8): Raghavan–Albert–Kumara LPA made
+//! deterministic — synchronous rounds, weighted neighbour-label vote,
+//! ties break to the smallest label, initial label = own id. The
+//! classic async form is order-dependent (random tie-breaks); this
+//! organelle trades that for reproducibility and says so in output.
+//! Synchronous LPA can oscillate on bipartite structure: visited
+//! states are tracked and oscillation is reported, never hidden.
+//! `score` computes exact weighted modularity Q of a partition.
+//! Acquired from unmapped `algo:no-trace-label-propagation`.
+//! Fail-closed: self-edges, non-positive/non-finite weights, empty
+//! ids, partition not covering each node exactly once.
+use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
+use organelle_manifest::{Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence, MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::Arc;
+fn err(m: impl Into<String>) -> OrganelleError { OrganelleError::new("rejected", m) }
+fn node(v: &Value, what: &str) -> Result<String, OrganelleError> {
+    let s = v.as_str().ok_or_else(|| err(format!("{what}: string required")))?;
+    if s.is_empty() { return Err(err(format!("{what}: non-empty required"))); }
+    Ok(s.to_string())
+}
+struct Graph { nodes: Vec<String>, idx: BTreeMap<String, usize>,
+               adj: Vec<Vec<(usize, f64)>>, edges: Vec<(usize, usize, f64)> }
+fn parse_graph(input: &Value) -> Result<Graph, OrganelleError> {
+    let edges = input["edges"].as_array().ok_or_else(|| err("edges: array required"))?;
+    if edges.is_empty() { return Err(err("edges: non-empty required")); }
+    let mut set: BTreeSet<String> = BTreeSet::new();
+    if let Some(ns) = input.get("nodes") {
+        for n in ns.as_array().ok_or_else(|| err("nodes: array required"))? {
+            set.insert(node(n, "nodes[]")?);
+        }
+    }
+    // undirected: canonical (min,max) key, parallel edges sum weights
+    let mut wmap: BTreeMap<(String, String), f64> = BTreeMap::new();
+    for e in edges {
+        let a = node(&e["a"], "edges[].a")?;
+        let b = node(&e["b"], "edges[].b")?;
+        if a == b { return Err(err("edges[]: a != b required")); }
+        let w = match e.get("weight") {
+            Some(v) => { let w = v.as_f64().ok_or_else(|| err("edges[].weight: numeric required"))?;
+                if !w.is_finite() || w <= 0.0 { return Err(err("edges[].weight: >0 finite required")); } w }
+            None => 1.0,
+        };
+        set.insert(a.clone()); set.insert(b.clone());
+        let key = if a < b { (a, b) } else { (b, a) };
+        *wmap.entry(key).or_insert(0.0) += w;
+    }
+    let nodes: Vec<String> = set.into_iter().collect();
+    let idx: BTreeMap<String, usize> = nodes.iter().enumerate().map(|(i, n)| (n.clone(), i)).collect();
+    let mut adj = vec![Vec::new(); nodes.len()];
+    let mut elist = Vec::new();
+    for ((a, b), w) in &wmap {
+        let (ia, ib) = (idx[a], idx[b]);
+        adj[ia].push((ib, *w)); adj[ib].push((ia, *w));
+        elist.push((ia, ib, *w));
+    }
+    Ok(Graph { nodes, idx, adj, edges: elist })
+}
+pub fn communities(input: &Value) -> Result<Value, OrganelleError> {
+    let g = parse_graph(input)?;
+    let max_iter = match input.get("max_iter") {
+        Some(v) => { let m = v.as_u64().ok_or_else(|| err("max_iter: positive integer required"))?;
+            if m == 0 || m > 10000 { return Err(err("max_iter: in 1..=10000 required")); } m as usize }
+        None => 100,
+    };
+    let mut labels: Vec<String> = g.nodes.clone();
+    let mut seen: HashSet<Vec<String>> = HashSet::from([labels.clone()]);
+    let (mut rounds, mut oscillated, mut converged) = (0usize, false, false);
+    for _ in 0..max_iter {
+        rounds += 1;
+        let mut next = labels.clone();
+        for i in 0..g.nodes.len() {
+            if g.adj[i].is_empty() { continue; } // isolated node keeps own label
+            let mut votes: BTreeMap<&str, f64> = BTreeMap::new();
+            for &(j, w) in &g.adj[i] { *votes.entry(labels[j].as_str()).or_insert(0.0) += w; }
+            // max weight; BTreeMap order + strict > gives smallest-label tie-break
+            let mut best: Option<(&str, f64)> = None;
+            for (lab, w) in &votes {
+                if best.map_or(true, |(_, bw)| *w > bw) { best = Some((lab, *w)); }
+            }
+            next[i] = best.unwrap().0.to_string();
+        }
+        if next == labels { converged = true; break; }
+        if !seen.insert(next.clone()) { oscillated = true; labels = next; break; }
+        labels = next;
+    }
+    let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (n, l) in g.nodes.iter().zip(&labels) { groups.entry(l.clone()).or_default().push(n.clone()); }
+    let comms: Vec<Value> = groups.values().map(|m| serde_json::json!(m)).collect();
+    Ok(serde_json::json!({"communities": comms, "community_count": comms.len(),
+        "labels": g.nodes.iter().zip(&labels).map(|(n, l)| serde_json::json!({"node": n, "label": l})).collect::<Vec<_>>(),
+        "rounds": rounds, "converged": converged, "oscillated": oscillated,
+        "note": "deterministic synchronous LPA, smallest-label tie-break; async Raghavan form is order-dependent"}))
+}
+pub fn score(input: &Value) -> Result<Value, OrganelleError> {
+    let g = parse_graph(input)?;
+    let comms = input["communities"].as_array().ok_or_else(|| err("communities: array required"))?;
+    let mut assign: BTreeMap<String, usize> = BTreeMap::new();
+    for (ci, c) in comms.iter().enumerate() {
+        let members = c.as_array().ok_or_else(|| err("communities[]: array required"))?;
+        if members.is_empty() { return Err(err("communities[]: non-empty required")); }
+        for m in members {
+            let n = node(m, "communities[][]")?;
+            if !g.idx.contains_key(&n) { return Err(err(format!("communities: unknown node {n}"))); }
+            if assign.insert(n.clone(), ci).is_some() { return Err(err(format!("communities: node {n} twice"))); }
+        }
+    }
+    if assign.len() != g.nodes.len() { return Err(err("communities: must partition every node exactly once")); }
+    let m: f64 = g.edges.iter().map(|e| e.2).sum();
+    let mut deg = vec![0.0; g.nodes.len()];
+    for &(a, b, w) in &g.edges { deg[a] += w; deg[b] += w; }
+    let mut internal = vec![0.0; comms.len()];
+    let mut dsum = vec![0.0; comms.len()];
+    for (n, &ci) in &assign { dsum[ci] += deg[g.idx[n]]; }
+    let mut intra_w = 0.0;
+    for &(a, b, w) in &g.edges {
+        if assign[&g.nodes[a]] == assign[&g.nodes[b]] {
+            internal[assign[&g.nodes[a]]] += w; intra_w += w;
+        }
+    }
+    // Q = sum_c [ l_c/m - (d_c/2m)^2 ], l_c = internal weight counted once
+    let q: f64 = (0..comms.len()).map(|c| internal[c] / m - (dsum[c] / (2.0 * m)).powi(2)).sum();
+    Ok(serde_json::json!({"modularity": q, "community_count": comms.len(),
+        "total_weight": m, "intra_weight": intra_w, "intra_fraction": intra_w / m}))
+}
+pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    match op {
+        "communities" => communities(input),
+        "score" => score(input),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+    }
+}
+pub fn manifest() -> OrganelleManifest {
+    OrganelleManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "label-propagation".to_string(), codon: "lb".to_string(),
+        version: "1.0.0".to_string(), description: "Deterministic synchronous label-propagation communities (weighted, smallest-label tie-break, oscillation reported) + exact modularity score".to_string(),
+        contracts: vec![Contract { op: "communities".to_string(), description: "Label-propagation community partition of an undirected weighted graph".to_string(), input_schema: serde_json::json!({"type":"object","required":["edges"]}), mutation_class: None, required_capability: None },
+            Contract { op: "score".to_string(), description: "Weighted modularity Q and intra-community weight fraction of a partition".to_string(), input_schema: serde_json::json!({"type":"object","required":["edges","communities"]}), mutation_class: None, required_capability: None }],
+        authority: Authority { mutation_class: MutationClass::ReadOnly, declared_valence: Valence::Proven, required_capability: None, granted_capabilities: vec![] },
+        transports: Transport::all().to_vec(),
+        receipt_policy: ReceiptPolicy { content_addressed: true, algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
+    }
+}
+pub struct Wrapped { manifest: OrganelleManifest }
+pub fn organelle() -> Arc<dyn Organelle> { Arc::new(Wrapped { manifest: manifest() }) }
+impl Organelle for Wrapped {
+    fn manifest(&self) -> OrganelleManifest { self.manifest.clone() }
+    fn handle(&self, _c: &CallContext, _h: &dyn HostRef, op: &str, input: Value) -> Result<Value, OrganelleError> { handle_op(op, &input) }
+}
+#[cfg(test)] mod tests { use super::*;
+    fn two_triangles() -> Value { serde_json::json!({"edges":[
+        {"a":"a1","b":"a2"},{"a":"a2","b":"a3"},{"a":"a1","b":"a3"},
+        {"a":"b1","b":"b2"},{"a":"b2","b":"b3"},{"a":"b1","b":"b3"},
+        {"a":"a3","b":"b1"}]}) }
+    #[test] fn manifest_validates(){ assert!(organelle_manifest::validate_manifest_json(&serde_json::to_value(manifest()).unwrap()).is_ok()); }
+    #[test] fn finds_two_communities(){
+        let o = communities(&two_triangles()).unwrap();
+        assert_eq!(o["community_count"], 2);
+        assert_eq!(o["converged"], true);
+        assert_eq!(o["communities"], serde_json::json!([["a1","a2","a3"],["b1","b2","b3"]])); }
+    #[test] fn modularity_known_value(){
+        // two triangles + bridge: m=7, l_c=3 each, d_c=7 each
+        // Q = 2*(3/7 - (7/14)^2) = 2*(0.428571-0.25) = 0.357143
+        let mut inp = two_triangles();
+        inp["communities"] = serde_json::json!([["a1","a2","a3"],["b1","b2","b3"]]);
+        let o = score(&inp).unwrap();
+        assert!((o["modularity"].as_f64().unwrap() - 0.357142857142857).abs() < 1e-9);
+        assert!((o["intra_fraction"].as_f64().unwrap() - 6.0 / 7.0).abs() < 1e-12); }
+    #[test] fn all_in_one_modularity_zero(){
+        let mut inp = two_triangles();
+        inp["communities"] = serde_json::json!([["a1","a2","a3","b1","b2","b3"]]);
+        assert!(score(&inp).unwrap()["modularity"].as_f64().unwrap().abs() < 1e-12); }
+    #[test] fn bipartite_oscillation_reported(){
+        // single edge: synchronous labels swap forever
+        let o = communities(&serde_json::json!({"edges":[{"a":"x","b":"y"}]})).unwrap();
+        assert_eq!(o["oscillated"], true);
+        assert_eq!(o["converged"], false); }
+    #[test] fn weighted_vote_wins(){
+        let o = communities(&serde_json::json!({"edges":[
+            {"a":"hub","b":"p","weight":1.0},{"a":"hub","b":"q","weight":5.0},
+            {"a":"q","b":"r","weight":5.0},{"a":"r","b":"hub","weight":5.0}]})).unwrap();
+        assert_eq!(o["converged"], true); }
+    #[test] fn fail_closed(){
+        assert!(communities(&serde_json::json!({"edges":[]})).is_err());
+        assert!(communities(&serde_json::json!({"edges":[{"a":"x","b":"x"}]})).is_err());
+        assert!(communities(&serde_json::json!({"edges":[{"a":"x","b":"y","weight":0.0}]})).is_err());
+        let mut inp = two_triangles();
+        inp["communities"] = serde_json::json!([["a1","a2"]]); // incomplete partition
+        assert!(score(&inp).is_err());
+        inp["communities"] = serde_json::json!([["a1","a2","a3","b1","b2","b3","b3"]]);
+        assert!(score(&inp).is_err());
+        assert!(handle_op("x", &serde_json::json!({})).is_err()); }
+}

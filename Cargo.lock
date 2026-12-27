@@ -174,6 +174,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
+name = "babel"
+version = "0.1.0"
+dependencies = [
+ "organelle-host",
+ "organelle-manifest",
+ "serde_json",
+]
+
+[[package]]
 name = "base64"
 version = "0.22.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -953,6 +962,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "fabric-records"
+version = "0.1.0"
+dependencies = [
+ "fabric-types",
+ "organelle-host",
+ "organelle-manifest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "fabric-registry"
 version = "0.1.0"
 dependencies = [
@@ -968,6 +990,19 @@ dependencies = [
 name = "fabric-types"
 version = "0.1.0"
 dependencies = [
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "fabric-verify"
+version = "0.1.0"
+dependencies = [
+ "fabric-types",
+ "organelle-host",
+ "organelle-manifest",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1675,6 +1710,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
+name = "lowland"
+version = "0.1.0"
+dependencies = [
+ "organelle-host",
+ "organelle-manifest",
+ "serde_json",
+]
+
+[[package]]
 name = "luci2ota-core"
 version = "0.1.0"
 dependencies = [
@@ -1838,13 +1882,17 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 name = "organelle-composition"
 version = "1.0.0"
 dependencies = [
+ "babel",
  "canon",
  "claim-reconciler",
  "cute-city-validator",
  "fabric-dispatch",
+ "fabric-records",
+ "fabric-verify",
  "graphapp",
  "guardwire-graph",
  "hex",
+ "lowland",
  "luci2ota-core",
  "luci2ota-forge",
  "luci2ota-layer2",
@@ -1867,6 +1915,7 @@ dependencies = [
  "ref-bayes",
  "ref-bayes-claim",
  "ref-benford",
+ "ref-beta-record-linkage",
  "ref-betweenness",
  "ref-bm25",
  "ref-bocpd",
@@ -1881,6 +1930,7 @@ dependencies = [
  "ref-clifford-voronoi",
  "ref-cockpit",
  "ref-code-graph-parse",
+ "ref-collective-resolution",
  "ref-components",
  "ref-compute-router",
  "ref-contracts-vm",
@@ -1943,6 +1993,7 @@ dependencies = [
  "ref-jepa",
  "ref-json-validate",
  "ref-kan",
+ "ref-katz",
  "ref-kcore",
  "ref-keystore",
  "ref-koopman",
@@ -1952,6 +2003,7 @@ dependencies = [
  "ref-krampus-stickers",
  "ref-kv-store",
  "ref-label-foundry",
+ "ref-label-propagation",
  "ref-layer-view",
  "ref-leader-election",
  "ref-lease-queue",
@@ -2017,6 +2069,7 @@ dependencies = [
  "ref-shap",
  "ref-sheaf-cohomology",
  "ref-simhash",
+ "ref-simrank",
  "ref-slop-scan",
  "ref-sparse-wta",
  "ref-ssim",
@@ -2027,6 +2080,7 @@ dependencies = [
  "ref-subsequence-mining",
  "ref-template-engine",
  "ref-temporal-motifs",
+ "ref-temporal-network",
  "ref-ternary-router",
  "ref-text-transform",
  "ref-thanatosis",
@@ -2047,6 +2101,7 @@ dependencies = [
  "ref-workorder-compiler",
  "ref-workshare",
  "ref-xgboost",
+ "router-capindex",
  "serde",
  "serde_json",
  "twotier",
@@ -2645,6 +2700,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ref-beta-record-linkage"
+version = "1.0.0"
+dependencies = [
+ "organelle-host",
+ "organelle-manifest",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ref-betweenness"
 version = "1.0.0"
 dependencies = [
@@ -2796,6 +2861,16 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "ref-collective-resolution"
+version = "1.0.0"
+dependencies = [
+ "organelle-host",
+ "organelle-manifest",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -3486,6 +3561,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ref-katz"
+version = "1.0.0"
+dependencies = [
+ "organelle-host",
+ "organelle-manifest",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ref-kcore"
 version = "1.0.0"
 dependencies = [
@@ -3577,6 +3662,16 @@ dependencies = [
 
 [[package]]
 name = "ref-label-foundry"
+version = "1.0.0"
+dependencies = [
+ "organelle-host",
+ "organelle-manifest",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "ref-label-propagation"
 version = "1.0.0"
 dependencies = [
  "organelle-host",
@@ -4281,6 +4376,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ref-simrank"
+version = "1.0.0"
+dependencies = [
+ "organelle-host",
+ "organelle-manifest",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ref-slop-scan"
 version = "0.1.0"
 
@@ -4368,6 +4473,16 @@ dependencies = [
 
 [[package]]
 name = "ref-temporal-motifs"
+version = "1.0.0"
+dependencies = [
+ "organelle-host",
+ "organelle-manifest",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "ref-temporal-network"
 version = "1.0.0"
 dependencies = [
  "organelle-host",
@@ -4637,6 +4752,17 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "router-capindex"
+version = "0.1.0"
+dependencies = [
+ "organelle-host",
+ "organelle-manifest",
+ "rusqlite",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

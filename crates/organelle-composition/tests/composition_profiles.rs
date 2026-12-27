@@ -263,7 +263,7 @@ fn full36_registers_pl_and_mcp13_does_not() {
     assert!(full.registered_codons().iter().any(|c| c == "pf"));
     assert!(full.registered_codons().iter().any(|c| c == "wg"));
     assert!(full.registered_codons().iter().any(|c| c == "wp"));
-    assert_eq!(full.registered_codons().len(), 207);
+    assert_eq!(full.registered_codons().len(), 218);
     assert!(!mcp.registered_codons().iter().any(|c| c == "pl"));
     assert_eq!(mcp.registered_codons().len(), 13);
     cleanup(&dir_full);

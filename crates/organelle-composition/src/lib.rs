@@ -80,7 +80,7 @@ pub const MCP13_CODONS: [&str; 13] = [
 ];
 
 /// Codons registered by [`Profile::Full36`], in registration order.
-pub const FULL36_CODONS: [&str; 207] = [
+pub const FULL36_CODONS: [&str; 218] = [
     "kv", "hf", "tt", "jv", "hs", "to", "gp", "la", "nt", "se", "mc", "fc", // original 12
     "ks", "cb", "ml", "ev", "eg", "cv", // lane-9 credential + integrity-gate shells
     "bq", "cs", "cg", "dd", "ew", "es", "gs", "gd", "ht", "lq", "m0", "ot", "ps", "pg", "rr", "tj",
@@ -114,13 +114,17 @@ pub const FULL36_CODONS: [&str; 207] = [
     "gk", // night lane X rows56-60: graphapp engine/classes/selfcorrect/governor
     "dk", // night lane Y rows281/288: ref-guards decision-kernel pure primitives
     "if", "fs", "od", // wave6 cap310-312: isolation-forest/fellegi-sunter/log-odds
+    "sa", "co", "te", // wave7 cap313-315: beta-record-linkage/collective-resolution/temporal-network
+    "sp", "lb", "kz", // wave8 cap316-318: simrank/label-propagation/katz
     "l1", "l2", "l3", "l4", "fg", // wave6 registry residual: luci2ota core/layer2/layer3-policy/layer4/forge (rows 170-174/191/193-partial/194/192)
+    "fr", "fv", // wave7 registry residual: fabric-records row51 / fabric-verify row54 (fabric-types divergence was rustfmt+additive only)
+    "bb", "lw", "ci", // wave8 registry residual: babel row184 / lowland row188 / router-capindex row182 (recovered source byte-identical to scratch)
 ];
 
 /// The declared profile delta (103): codons Full36 registers that Mcp13
 /// does not. The codon-set equality test pins
 /// `registered(Full36) - registered(Mcp13) == FULL_ONLY_CODONS`.
-pub const FULL_ONLY_CODONS: [&str; 194] = [
+pub const FULL_ONLY_CODONS: [&str; 205] = [
     "ks", "cb", "ml", "ev", "eg", "cv", "bq", "cs", "cg", "dd", "ew", "es", "gs", "gd", "ht", "lq",
     "m0", "ot", "ps", "pg", "rr", "tj", "vc", "cr", "pl", "pf", "wg", "wp", "ts", "pr", "ss",
     "rf", "uf", "cu", "kc", "ld", "bw", "br", "vf", "pe", "au", "bo", "ce", "ep", "cc", "lp",
@@ -141,7 +145,11 @@ pub const FULL_ONLY_CODONS: [&str; 194] = [
     "gk", // night lane X rows56-60
     "dk", // night lane Y rows281/288
     "if", "fs", "od", // wave6 cap310-312
+    "sa", "co", "te", // wave7 cap313-315
+    "sp", "lb", "kz", // wave8 cap316-318
     "l1", "l2", "l3", "l4", "fg", // wave6 registry residual luci2ota
+    "fr", "fv", // wave7 registry residual fabric-records/verify rows 51/54
+    "bb", "lw", "ci", // wave8 registry residual babel/lowland/router-capindex rows 184/188/182
 ];
 
 /// The declared codon set for a profile, in registration order.
@@ -814,6 +822,12 @@ fn register_profile(host: &Host, params: RegisterParams) -> Result<(), String> {
         reg!("if", ref_isolation_forest::organelle());
         reg!("fs", ref_fellegi_sunter::organelle());
         reg!("od", ref_log_odds::organelle());
+        reg!("sa", ref_beta_record_linkage::organelle());
+        reg!("co", ref_collective_resolution::organelle());
+        reg!("te", ref_temporal_network::organelle());
+        reg!("sp", ref_simrank::organelle());
+        reg!("lb", ref_label_propagation::organelle());
+        reg!("kz", ref_katz::organelle());
         // wf: workflow dial presets behind the host membrane (Q4).
         // Replaces the organelle-mcp island (no grants/receipts);
         // evaluate_preset/preset_list now grant+receipt gated.
@@ -847,6 +861,17 @@ fn register_profile(host: &Host, params: RegisterParams) -> Result<(), String> {
         reg!("l3", luci2ota_layer3::organelle::organelle());
         reg!("l4", luci2ota_layer4::organelle::organelle());
         reg!("fg", luci2ota_forge::organelle::forge_organelle());
+        // fr/fv: vendored fabric-records/fabric-verify (wave7 rows
+        // 51/54). Pure/stateless-per-call surfaces only; subprocess
+        // exec and git-CLI inspection deliberately unexposed.
+        reg!("fr", fabric_records::organelle::organelle());
+        reg!("fv", fabric_verify::organelle::organelle());
+        // bb/lw/ci: vendored babel/lowland/router-capindex (wave8
+        // rows 184/188/182; recovered source byte-identical to the
+        // scratch copies the registry rows resolved to).
+        reg!("bb", babel::organelle::organelle());
+        reg!("lw", lowland::organelle::organelle());
+        reg!("ci", router_capindex::organelle::organelle());
     }
     // Ontology judge last in both profiles. Production: empty or
     // provisioned store. Fixture only via build_fixture_host.

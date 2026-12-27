@@ -93,6 +93,12 @@ ref-subjective-logic = { path = "../ref-subjective-logic" }
 ref-isolation-forest = { path = "../ref-isolation-forest" }
 ref-fellegi-sunter = { path = "../ref-fellegi-sunter" }
 ref-log-odds = { path = "../ref-log-odds" }
+ref-beta-record-linkage = { path = "../ref-beta-record-linkage" }
+ref-collective-resolution = { path = "../ref-collective-resolution" }
+ref-temporal-network = { path = "../ref-temporal-network" }
+ref-simrank = { path = "../ref-simrank" }
+ref-label-propagation = { path = "../ref-label-propagation" }
+ref-katz = { path = "../ref-katz" }
 ref-bayes = { path = "../ref-bayes" }
 ref-fold-change = { path = "../ref-fold-change" }
 ref-doomsday = { path = "../ref-doomsday" }
@@ -228,6 +234,8 @@ recursive-repr = { path = "../recursive-repr" }
 twotier = { path = "../twotier" }
 # de: fabric-dispatch durable effect log + orphan recovery (rows 49/50).
 fabric-dispatch = { path = "../fabric-dispatch" }
+fabric-verify = { path = "../fabric-verify" }
+fabric-records = { path = "../fabric-records" }
 # gk: graphapp engine/classes/selfcorrect/governor (rows 56-60);
 # governed feature carries the kernel export + organelle surface.
 graphapp = { path = "../graphapp", features = ["governed"] }
@@ -241,6 +249,11 @@ luci2ota-layer4 = { path = "../luci2ota-layer4", features = ["membrane"] }
 luci2ota-forge = { path = "../luci2ota-forge" }
 serde = { workspace = true }
 serde_json = { workspace = true }
+
+# bb/lw/ci: vendored babel/lowland/router-capindex (wave8 registry residual rows 184/188/182).
+babel = { path = "../babel", features = ["membrane"] }
+lowland = { path = "../lowland", features = ["membrane"] }
+router-capindex = { path = "../router-capindex", features = ["membrane"] }
 
 [dev-dependencies]
 organelle-host = { workspace = true }
