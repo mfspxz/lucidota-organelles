@@ -244,8 +244,7 @@ pub fn vf2_match(g: &Graph, pattern: &Pattern, cap: usize, sample_cap: usize) ->
     // Precompute candidate target nodes per pattern node (type + degree
     // pruning). Sorted ascending for deterministic enumeration.
     let mut candidates: Vec<Vec<u32>> = Vec::with_capacity(pn);
-    for p in 0..pn {
-        let pn_node = &pattern.nodes[p];
+    for pn_node in &pattern.nodes {
         let mut cands = Vec::new();
         for v in 0..g.n_nodes() {
             if let Some(types) = &pn_node.types {
