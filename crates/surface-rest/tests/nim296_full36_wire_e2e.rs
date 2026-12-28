@@ -10,6 +10,10 @@
 //! write root. Fail-closed shells (cs/m0/vc/ht egress) assert their
 //! designed refusal; provisioned/live stays ledger residual.
 //! SIGKILL restart: pre-kill receipt still resolves, chain grows.
+//! Boundary (wave11/12): row 37 (`ts`) is estate-only. Client Full36
+//! (215 labelled codons, proprietary-wreck off) must report wg/wp/ts
+//! unavailable/DENY — asserted below, ts call denied, row-37 case
+//! skipped with that label; estate Full36 (218) runs it in full.
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
@@ -722,15 +726,57 @@ fn full36_ref_rows_rest_wire_mutation_denial_sigkill_restart() {
     let (status, organelles) = srv.get("/api/organelles");
     assert_eq!(status, 200);
     let listed = organelles.to_string();
+    // Exact codon field, not substring: other manifest fields can
+    // carry a quoted "ts" without the ts organelle being registered.
+    let codons: Vec<&str> = organelles["organelles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["codon"].as_str())
+        .collect();
+    // Client vs estate labelling from the wire itself: ts absent =>
+    // client Full36 (215), wg/wp must also be absent and a ts call
+    // denied; ts present => estate Full36 (218), row 37 runs in full.
+    let client_build = !codons.contains(&"ts");
     for codon in REF_CODONS {
+        if client_build && *codon == "ts" {
+            continue;
+        }
         assert!(
-            listed.contains(&format!("\"{codon}\"")),
+            codons.contains(codon),
             "codon {codon} registered in Full36: {listed}"
+        );
+    }
+    if client_build {
+        for codon in ["wg", "wp", "ts"] {
+            assert!(
+                !codons.contains(&codon),
+                "client Full36 (215 labelled codons): {codon} unavailable/DENY, not registered: {listed}"
+            );
+        }
+        eprintln!(
+            "client Full36 (215 labelled codons): wg/wp/ts unavailable/DENY; \
+             row 37 (ts) is estate-only (218), skipped here"
+        );
+        let denied = srv.call(&call(
+            "truth-store.upsert",
+            "ts",
+            "upsert",
+            &["ts.write"],
+            json!({"entity":"lane-n","payload":{"n":37}}),
+        ));
+        assert!(
+            denied.is_err,
+            "client ts call denied: {}",
+            denied.text
         );
     }
 
     let mut first_receipt = String::new();
     for case in cases(&root) {
+        if client_build && case.row == 37 {
+            continue; // estate-only ts case, labelled above
+        }
         let mut last = None;
         for step in &case.steps {
             let out = srv.call(step);

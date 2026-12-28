@@ -14,6 +14,10 @@
 //! (cs/m0/vc/ht egress) assert their designed refusal, receipted —
 //! provisioned/live behaviour stays residual in the ledger. SIGKILL
 //! restart: receipt chain prefix preserved and growing.
+//! Boundary (wave11/12): row 37 (`ts`) is estate-only. Client Full36
+//! (215 labelled codons, proprietary-wreck off) must report wg/wp/ts
+//! unavailable/DENY — asserted below, ts call denied as unknown tool,
+//! row-37 case skipped with that label; estate Full36 (218) runs it.
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
@@ -747,11 +751,45 @@ fn full36_ref_rows_mcp_wire_mutation_denial_sigkill_restart() {
         .iter()
         .filter_map(|t| t["_meta"]["identity"]["codon"].as_str())
         .collect();
+    // Client vs estate labelling from the wire itself: ts absent =>
+    // client Full36 (215), wg/wp must also be absent and a ts call
+    // denied; ts present => estate Full36 (218), row 37 runs in full.
+    let client_build = !codons.contains(&"ts");
     for codon in REF_CODONS {
+        if client_build && *codon == "ts" {
+            continue;
+        }
         assert!(codons.contains(codon), "codon {codon} registered in Full36");
+    }
+    if client_build {
+        for codon in ["wg", "wp", "ts"] {
+            assert!(
+                !codons.contains(&codon),
+                "client Full36 (215 labelled codons): {codon} unavailable/DENY, not registered"
+            );
+        }
+        eprintln!(
+            "client Full36 (215 labelled codons): wg/wp/ts unavailable/DENY; \
+             row 37 (ts) is estate-only (218), skipped here"
+        );
+        let denied = m.request(
+            "tools/call",
+            json!({"name": "truth-store.upsert",
+                   "arguments": {"entity": "lane-n", "payload": {"n": 37},
+                                 "caller": "lane-n",
+                                 "grant": grant("lane-n", &["ts.write"])}}),
+        );
+        assert_eq!(
+            denied["error"]["code"],
+            json!(-32602),
+            "client ts call denied as unknown tool: {denied}"
+        );
     }
 
     for case in cases(&root) {
+        if client_build && case.row == 37 {
+            continue; // estate-only ts case, labelled above
+        }
         let mut last = None;
         for step in &case.steps {
             let out = m.call(step);
@@ -819,10 +857,21 @@ fn full36_ref_rows_mcp_wire_mutation_denial_sigkill_restart() {
         "denials durable in ORL1 chain"
     );
     for codon in REF_CODONS {
+        if client_build && *codon == "ts" {
+            continue; // estate-only; client asserts absence below
+        }
         assert!(
             before.iter().any(|r| r["codon"] == *codon),
             "receipt chain carries codon {codon}"
         );
+    }
+    if client_build {
+        for codon in ["wg", "wp", "ts"] {
+            assert!(
+                !before.iter().any(|r| r["codon"] == codon),
+                "client Full36 (215): no {codon} receipts, unavailable/DENY"
+            );
+        }
     }
 
     // SIGKILL restart on the same durable state.
