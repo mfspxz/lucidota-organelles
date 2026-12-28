@@ -157,28 +157,6 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
         und_typed,
     })
 }
-fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("string array required"))?
-        .iter()
-        .map(|x| {
-            x.as_str()
-                .map(|s| s.to_string())
-                .ok_or_else(|| err("string array required"))
-        })
-        .collect()
-}
-fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("number array required"))?
-        .iter()
-        .map(|x| {
-            x.as_f64()
-                .filter(|f| f.is_finite())
-                .ok_or_else(|| err("finite numbers required"))
-        })
-        .collect()
-}
 // Deterministic RNG (xorshift64*) — no external dependency, fixed seeds make
 // every run reproducible. Used for Leiden node order, betweenness source
 // sampling, and link-prediction holdout/negative sampling.
@@ -411,8 +389,8 @@ fn auc(pos: &[f64], neg: &[f64]) -> f64 {
             j += 1;
         }
         let avg_rank = (i + j + 1) as f64 / 2.0; // 1-based ranks
-        for k in i..j {
-            if all[k].1 {
+        for &(_, positive) in &all[i..j] {
+            if positive {
                 rank_sum_pos += avg_rank;
             }
         }
@@ -422,6 +400,9 @@ fn auc(pos: &[f64], neg: &[f64]) -> f64 {
     let n_neg = neg.len() as f64;
     (rank_sum_pos - n_pos * (n_pos + 1.0) / 2.0) / (n_pos * n_neg)
 }
+
+type ScoredLink = (u32, u32, f64, f64, f64, usize);
+type ScoreColumn = fn(&ScoredLink) -> f64;
 
 pub fn evaluate(g: &Graph, seed: u64) -> LinkPredEval {
     let t0 = std::time::Instant::now();
@@ -476,7 +457,7 @@ pub fn evaluate(g: &Graph, seed: u64) -> LinkPredEval {
         .count();
 
     // Score all candidates under the three models.
-    let mut scored: Vec<(u32, u32, f64, f64, f64, usize)> = Vec::with_capacity(cands.len());
+    let mut scored: Vec<ScoredLink> = Vec::with_capacity(cands.len());
     for &(a, b) in &cands {
         let (cn, aa, ra, ncn) = scores(&adj, a as usize, b as usize);
         scored.push((a, b, cn, aa, ra, ncn));
@@ -495,7 +476,7 @@ pub fn evaluate(g: &Graph, seed: u64) -> LinkPredEval {
         idx.truncate(held_in_cand * NEG_PER_POS);
         idx
     };
-    let pos_scores = |col: fn(&(u32, u32, f64, f64, f64, usize)) -> f64| -> (Vec<f64>, Vec<f64>) {
+    let pos_scores = |col: ScoreColumn| -> (Vec<f64>, Vec<f64>) {
         let pos: Vec<f64> = scored
             .iter()
             .filter(|(a, b, _, _, _, _)| held_set.contains(&(*a, *b)))
@@ -505,7 +486,7 @@ pub fn evaluate(g: &Graph, seed: u64) -> LinkPredEval {
         (pos, neg)
     };
 
-    let precision_at = |col: fn(&(u32, u32, f64, f64, f64, usize)) -> f64, k: usize| -> f64 {
+    let precision_at = |col: ScoreColumn, k: usize| -> f64 {
         let mut idx: Vec<usize> = (0..scored.len()).collect();
         idx.sort_by(|&x, &y| {
             col(&scored[y])
@@ -526,7 +507,7 @@ pub fn evaluate(g: &Graph, seed: u64) -> LinkPredEval {
     };
 
     let models = ["common-neighbours", "adamic-adar", "resource-allocation"];
-    let cols: [fn(&(u32, u32, f64, f64, f64, usize)) -> f64; 3] = [|s| s.2, |s| s.3, |s| s.4];
+    let cols: [ScoreColumn; 3] = [|s| s.2, |s| s.3, |s| s.4];
     let mut evals = Vec::new();
     for (mi, model) in models.iter().enumerate() {
         let (pos, neg) = pos_scores(cols[mi]);
@@ -572,14 +553,14 @@ pub fn predict(g: &Graph, seed: u64, date: &str, run_id: &str) -> Vec<PredictedL
     let mut rng = Rng::new(seed);
     let (cands, _skipped, _trunc) = candidates(&adj, &mut rng);
 
-    let mut scored: Vec<(u32, u32, f64, f64, f64, usize)> = Vec::with_capacity(cands.len());
+    let mut scored: Vec<ScoredLink> = Vec::with_capacity(cands.len());
     for &(a, b) in &cands {
         let (cn, aa, ra, ncn) = scores(&adj, a as usize, b as usize);
         scored.push((a, b, cn, aa, ra, ncn));
     }
 
     let models = ["common-neighbours", "adamic-adar", "resource-allocation"];
-    let cols: [fn(&(u32, u32, f64, f64, f64, usize)) -> f64; 3] = [|s| s.2, |s| s.3, |s| s.4];
+    let cols: [ScoreColumn; 3] = [|s| s.2, |s| s.3, |s| s.4];
     let mut out: Vec<PredictedLink> = Vec::new();
     // Dedup across models: keep the best (model, score) per pair by AA rank
     // order — simplest: emit per-model top lists, dedup by pair keeping the

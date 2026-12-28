@@ -21,17 +21,6 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
         })
         .collect()
 }
-fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("number array required"))?
-        .iter()
-        .map(|x| {
-            x.as_f64()
-                .filter(|f| f.is_finite())
-                .ok_or_else(|| err("finite numbers required"))
-        })
-        .collect()
-}
 
 // ---- BLAKE2b (RFC 7693), unkeyed, variable output length: exact port of
 // hashlib.blake2b(data, digest_size=8) semantics used by minhash.py. ----
@@ -85,8 +74,7 @@ fn blake2b(outlen: usize, data: &[u8]) -> Vec<u8> {
             v[c] = v[c].wrapping_add(v[d]);
             v[b] = (v[b] ^ v[c]).rotate_right(63);
         }
-        for round in 0..12 {
-            let s = &B2_SIGMA[round];
+        for s in &B2_SIGMA {
             g(&mut v, 0, 4, 8, 12, m[s[0]], m[s[1]]);
             g(&mut v, 1, 5, 9, 13, m[s[2]], m[s[3]]);
             g(&mut v, 2, 6, 10, 14, m[s[4]], m[s[5]]);

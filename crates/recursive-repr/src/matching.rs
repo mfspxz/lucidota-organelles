@@ -80,13 +80,12 @@ impl<'a> Matcher<'a> {
 
         let mut assign: Vec<Option<usize>> = vec![None; cond.node_count()];
         let mut used: Vec<bool> = vec![false; instance.node_count()];
-        self.search(cond, instance, &order, 0, &mut assign, &mut used, depth)
+        self.search((cond, instance), &order, 0, &mut assign, &mut used, depth)
     }
 
     fn search(
         &self,
-        cond: &MicroGraph,
-        inst: &MicroGraph,
+        (cond, inst): (&MicroGraph, &MicroGraph),
         order: &[usize],
         pos: usize,
         assign: &mut Vec<Option<usize>>,
@@ -107,7 +106,7 @@ impl<'a> Matcher<'a> {
             }
             assign[cn] = Some(cand);
             used[cand] = true;
-            if self.search(cond, inst, order, pos + 1, assign, used, depth) {
+            if self.search((cond, inst), order, pos + 1, assign, used, depth) {
                 return true;
             }
             assign[cn] = None;

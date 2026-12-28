@@ -142,7 +142,8 @@ fn row283_confined_run_and_probe_boundary() {
     assert_eq!(
         run.code,
         Some(0),
-        "stderr: {} report: {}",
+        "stdout bytes: {} stderr: {} report: {}",
+        run.stdout.len(),
         run.stderr,
         run.report
     );

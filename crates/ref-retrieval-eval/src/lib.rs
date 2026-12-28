@@ -36,7 +36,6 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
 use std::collections::{HashMap, HashSet};
 const RRF_K: f64 = 60.0;
 const TOP_N: usize = 50;
-const VEC_RAW_KEEP: usize = 200;
 const TIE_EPS: f32 = 1e-6;
 #[derive(Serialize, Default, Clone)]
 struct QueryResult {
@@ -77,10 +76,8 @@ struct EvalBlock {
     summary: EvalSummary,
 }
 struct ModelIndex {
-    model: String,
     dim: usize,
     ids: Vec<String>,
-    sha: Vec<String>,
     data: Vec<f32>,
 }
 
@@ -274,19 +271,6 @@ fn summarize(name: &str, seed: &str, per_query: Vec<QueryResult>) -> EvalBlock {
     }
 }
 
-fn median_usize(mut v: Vec<usize>) -> f64 {
-    if v.is_empty() {
-        return 0.0;
-    }
-    v.sort_unstable();
-    let m = v.len() / 2;
-    if v.len() % 2 == 1 {
-        v[m] as f64
-    } else {
-        (v[m - 1] + v[m]) as f64 / 2.0
-    }
-}
-
 fn id_list(v: &Value) -> Vec<String> {
     v.as_array()
         .map(|a| {
@@ -334,10 +318,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             };
             let keep = input["keep"].as_u64().unwrap_or(TOP_N as u64) as usize;
             let index = ModelIndex {
-                model: input["model"].as_str().unwrap_or("supplied").to_string(),
                 dim,
                 ids: ids.clone(),
-                sha: vec![String::new(); ids.len()],
                 data,
             };
             let top = index.top_n(qi, keep);

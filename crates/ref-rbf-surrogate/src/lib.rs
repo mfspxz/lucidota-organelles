@@ -130,7 +130,8 @@ fn solve_linear(a: &[Vec<f64>], b: &[f64]) -> Result<Vec<f64>, OrganelleError> {
     }
     Ok(m.iter().map(|row| *row.last().unwrap()).collect())
 }
-fn fit(input: &Value) -> Result<(Vec<Vec<f64>>, Vec<f64>, f64), OrganelleError> {
+type RbfFit = (Vec<Vec<f64>>, Vec<f64>, f64);
+fn fit(input: &Value) -> Result<RbfFit, OrganelleError> {
     let centers = matrix(&input["points"])?;
     let y = f64_list(&input["values"])?;
     let eps = num_or(input, "epsilon", 1.0)?;

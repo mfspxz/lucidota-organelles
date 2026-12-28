@@ -1,13 +1,12 @@
 name: pow-gate
 permissions:
   contents: read
-# Proof-of-work gate for the cute-city-core spine (4 crates) inside
-# organelles. Separate from ci.yml, whose workspace-wide
-# `clippy -- -D warnings` currently fails on pre-existing warnings in
-# non-spine crates (57 unique warning locations measured 2026-12-23).
+# Locked offline proof for the workflow host and its MCP stdio adapter.
 on: [push, pull_request]
 env:
-  CARGO_NET_OFFLINE: "false"
+  CARGO_NET_OFFLINE: "true"
+  CARGO_BUILD_JOBS: "1"
+  RUST_TEST_THREADS: "1"
 jobs:
   proof:
     runs-on: ubuntu-latest
@@ -15,9 +14,16 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
         with:
-          toolchain: stable
+          toolchain: 1.101.0
           components: clippy
-      - run: cargo fetch --locked
+      - name: Prepare locked dependencies
+        env:
+          CARGO_NET_OFFLINE: "false"
+        run: |
+          command -v jq
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          test -n "$host"
+          cargo fetch --locked --target "$host"
       - run: ./proof-cute-city.sh

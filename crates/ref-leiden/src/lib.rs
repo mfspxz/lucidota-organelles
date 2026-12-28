@@ -133,21 +133,6 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
         und_typed,
     })
 }
-fn series_from_input(input: &Value) -> Result<Vec<f64>, OrganelleError> {
-    let a = input["series"]
-        .as_array()
-        .ok_or_else(|| err("series required"))?;
-    if a.len() > 1_000_000 {
-        return Err(err("series too long"));
-    }
-    a.iter()
-        .map(|v| {
-            v.as_f64()
-                .filter(|x| x.is_finite())
-                .ok_or_else(|| err("series must be finite numbers"))
-        })
-        .collect()
-}
 // Deterministic RNG (xorshift64*) — no external dependency, fixed seeds make
 // every run reproducible. Used for Leiden node order, betweenness source
 // sampling, and link-prediction holdout/negative sampling.
@@ -266,7 +251,7 @@ impl LevelGraph {
 }
 
 /// Remap membership to dense ids 0..k, preserving first-seen order.
-fn densify(membership: &mut Vec<u32>) -> usize {
+fn densify(membership: &mut [u32]) -> usize {
     let mut map: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
     let mut next = 0u32;
     for m in membership.iter_mut() {
@@ -283,7 +268,7 @@ fn densify(membership: &mut Vec<u32>) -> usize {
 /// Greedy local-move phase on `g`, mutating `membership` in place.
 /// Returns the number of moves made. Sweeps until a full sweep moves
 /// nothing (cap 100 sweeps).
-fn local_move(g: &LevelGraph, membership: &mut Vec<u32>, gamma: f64, rng: &mut Rng) -> usize {
+fn local_move(g: &LevelGraph, membership: &mut [u32], gamma: f64, rng: &mut Rng) -> usize {
     let n = g.n();
     let two_m = 2.0 * g.total_m;
     let k = densify(membership);

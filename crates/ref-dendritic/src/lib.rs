@@ -124,14 +124,10 @@ fn gates(v: f64) -> [f64; 6] {
 }
 fn step(
     v: f64,
-    m: f64,
-    h: f64,
-    n: f64,
+    [m, h, n]: [f64; 3],
     adj: &[(f64, f64)],
     i_syn: f64,
-    c_m: f64,
-    g_l: f64,
-    e_l: f64,
+    (c_m, g_l, e_l): (f64, f64, f64),
     dt: f64,
 ) -> (f64, [f64; 3]) {
     let [am, bm, ah, bh, an, bn] = gates(v);
@@ -182,14 +178,18 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let gating = &input["gating"];
             let (v_new, g) = step(
                 num(input, "V")?,
-                gating["m"].as_f64().ok_or_else(|| err("gating.m"))?,
-                gating["h"].as_f64().ok_or_else(|| err("gating.h"))?,
-                gating["n"].as_f64().ok_or_else(|| err("gating.n"))?,
+                [
+                    gating["m"].as_f64().ok_or_else(|| err("gating.m"))?,
+                    gating["h"].as_f64().ok_or_else(|| err("gating.h"))?,
+                    gating["n"].as_f64().ok_or_else(|| err("gating.n"))?,
+                ],
                 &adj,
                 num(input, "I_syn")?,
-                num_or(input, "C_m", 1.0)?,
-                num_or(input, "g_L", 0.3)?,
-                num_or(input, "E_L", -65.0)?,
+                (
+                    num_or(input, "C_m", 1.0)?,
+                    num_or(input, "g_L", 0.3)?,
+                    num_or(input, "E_L", -65.0)?,
+                ),
                 num_or(input, "dt", 0.025)?,
             );
             Ok(serde_json::json!({"V_new": v_new,
@@ -242,18 +242,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         .and_then(|x| x.as_f64())
                         .unwrap_or(0.0);
                     let g = gating[node];
-                    let (v_new, g_new) = step(
-                        v_prev[node],
-                        g[0],
-                        g[1],
-                        g[2],
-                        &adj,
-                        i_syn,
-                        1.0,
-                        0.3,
-                        -65.0,
-                        dt,
-                    );
+                    let (v_new, g_new) = step(v_prev[node], g, &adj, i_syn, (1.0, 0.3, -65.0), dt);
                     v.insert(node.clone(), v_new);
                     gating.insert(node.clone(), g_new);
                     traces.get_mut(node).unwrap().push(v_new);

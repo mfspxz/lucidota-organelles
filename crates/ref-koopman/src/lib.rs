@@ -125,9 +125,9 @@ fn jacobi_eig(a_in: &[Vec<f64>]) -> (Vec<f64>, Vec<Vec<f64>>) {
         .collect();
     for _ in 0..200 {
         let mut off = 0.0;
-        for i in 0..n {
-            for j in i + 1..n {
-                off += a[i][j] * a[i][j];
+        for (i, row) in a.iter().enumerate() {
+            for &value in &row[i + 1..n] {
+                off += value * value;
             }
         }
         if off.sqrt() < 1e-14 {
@@ -141,20 +141,20 @@ fn jacobi_eig(a_in: &[Vec<f64>]) -> (Vec<f64>, Vec<Vec<f64>>) {
                 let theta = -0.5 * (2.0 * a[p][q]).atan2(a[p][p] - a[q][q]);
                 // Use stable rotation via tau formulation equivalent angle:
                 let (c, s) = (theta.cos(), theta.sin());
-                for k in 0..n {
-                    let (akp, akq) = (a[k][p], a[k][q]);
-                    a[k][p] = c * akp - s * akq;
-                    a[k][q] = s * akp + c * akq;
+                for row in &mut a {
+                    let (akp, akq) = (row[p], row[q]);
+                    row[p] = c * akp - s * akq;
+                    row[q] = s * akp + c * akq;
                 }
                 for k in 0..n {
                     let (apk, aqk) = (a[p][k], a[q][k]);
                     a[p][k] = c * apk - s * aqk;
                     a[q][k] = s * apk + c * aqk;
                 }
-                for k in 0..n {
-                    let (vkp, vkq) = (v[k][p], v[k][q]);
-                    v[k][p] = c * vkp - s * vkq;
-                    v[k][q] = s * vkp + c * vkq;
+                for row in &mut v {
+                    let (vkp, vkq) = (row[p], row[q]);
+                    row[p] = c * vkp - s * vkq;
+                    row[q] = s * vkp + c * vkq;
                 }
             }
         }
@@ -240,8 +240,8 @@ fn cx_eig(a_in: &[Vec<f64>]) -> (Vec<Cx>, Vec<Vec<Cx>>) {
             .collect();
         for k in 0..m - 1 {
             let mut norm = 0.0;
-            for i in k..m {
-                norm += cx_abs(b[i][k]).powi(2);
+            for row in &b[k..m] {
+                norm += cx_abs(row[k]).powi(2);
             }
             norm = norm.sqrt();
             if norm < 1e-300 {
@@ -273,14 +273,14 @@ fn cx_eig(a_in: &[Vec<f64>]) -> (Vec<Cx>, Vec<Vec<Cx>>) {
                     b[i][j] = cx_add(b[i][j], (-sub.0, -sub.1));
                 }
             }
-            for i in 0..m {
+            for row in &mut qmat {
                 let mut d: Cx = (0.0, 0.0);
                 for (idx, j) in (k..m).enumerate() {
-                    d = cx_add(d, cx_mul(qmat[i][j], u[idx]));
+                    d = cx_add(d, cx_mul(row[j], u[idx]));
                 }
                 for (idx, j) in (k..m).enumerate() {
                     let sub = cx_mul((2.0, 0.0), cx_mul(d, cx_conj(u[idx])));
-                    qmat[i][j] = cx_add(qmat[i][j], (-sub.0, -sub.1));
+                    row[j] = cx_add(row[j], (-sub.0, -sub.1));
                 }
             }
         }
@@ -342,9 +342,9 @@ fn cx_eig(a_in: &[Vec<f64>]) -> (Vec<Cx>, Vec<Vec<Cx>>) {
             }
             let mut best = row;
             let mut best_abs = cx_abs(mtx[row][col]);
-            for i in row + 1..n {
-                if cx_abs(mtx[i][col]) > best_abs {
-                    best_abs = cx_abs(mtx[i][col]);
+            for (i, candidate) in mtx.iter().enumerate().skip(row + 1) {
+                if cx_abs(candidate[col]) > best_abs {
+                    best_abs = cx_abs(candidate[col]);
                     best = i;
                 }
             }
@@ -355,8 +355,8 @@ fn cx_eig(a_in: &[Vec<f64>]) -> (Vec<Cx>, Vec<Vec<Cx>>) {
             piv_col[col] = Some(row);
             let piv = mtx[row][col];
             let inv = (piv.0 / cx_abs(piv).powi(2), -piv.1 / cx_abs(piv).powi(2));
-            for j in col..n {
-                mtx[row][j] = cx_mul(mtx[row][j], inv);
+            for value in &mut mtx[row][col..n] {
+                *value = cx_mul(*value, inv);
             }
             for i in 0..n {
                 if i != row && cx_abs(mtx[i][col]) > 0.0 {
@@ -403,11 +403,9 @@ fn cx_mat_json(m: &[Vec<Cx>]) -> Value {
             .collect::<Vec<_>>())
         .collect::<Vec<_>>())
 }
-fn dmd(
-    x: &[Vec<f64>],
-    xp: &[Vec<f64>],
-    rank: usize,
-) -> Result<(Vec<Cx>, Vec<Vec<Cx>>, Vec<Vec<Cx>>, usize), OrganelleError> {
+type DmdResult = (Vec<Cx>, Vec<Vec<Cx>>, Vec<Vec<Cx>>, usize);
+
+fn dmd(x: &[Vec<f64>], xp: &[Vec<f64>], rank: usize) -> Result<DmdResult, OrganelleError> {
     let d = x.len();
     let t = x.first().map_or(0, |r| r.len());
     if d == 0 || t == 0 || xp.len() != d {
@@ -477,8 +475,8 @@ fn dmd(
         for i in 0..r {
             for j in 0..r {
                 let mut acc: Cx = (0.0, 0.0);
-                for k in 0..d {
-                    acc = cx_add(acc, cx_mul(cx_conj(phi[k][i]), phi[k][j]));
+                for row in &phi {
+                    acc = cx_add(acc, cx_mul(cx_conj(row[i]), row[j]));
                 }
                 g[i][j] = acc;
             }
@@ -550,9 +548,9 @@ fn cx_inverse(a: &[Vec<Cx>]) -> Result<Vec<Vec<Cx>>, OrganelleError> {
     for col in 0..n {
         let mut best = col;
         let mut best_abs = cx_abs(m[col][col]);
-        for i in col + 1..n {
-            if cx_abs(m[i][col]) > best_abs {
-                best_abs = cx_abs(m[i][col]);
+        for (i, candidate) in m.iter().enumerate().skip(col + 1) {
+            if cx_abs(candidate[col]) > best_abs {
+                best_abs = cx_abs(candidate[col]);
                 best = i;
             }
         }
@@ -562,8 +560,8 @@ fn cx_inverse(a: &[Vec<Cx>]) -> Result<Vec<Vec<Cx>>, OrganelleError> {
         m.swap(col, best);
         let piv = m[col][col];
         let inv = (piv.0 / cx_abs(piv).powi(2), -piv.1 / cx_abs(piv).powi(2));
-        for j in 0..2 * n {
-            m[col][j] = cx_mul(m[col][j], inv);
+        for value in &mut m[col] {
+            *value = cx_mul(*value, inv);
         }
         for i in 0..n {
             if i != col && cx_abs(m[i][col]) > 0.0 {

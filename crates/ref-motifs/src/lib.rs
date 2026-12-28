@@ -157,28 +157,6 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
         und_typed,
     })
 }
-fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("string array required"))?
-        .iter()
-        .map(|x| {
-            x.as_str()
-                .map(|s| s.to_string())
-                .ok_or_else(|| err("string array required"))
-        })
-        .collect()
-}
-fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("number array required"))?
-        .iter()
-        .map(|x| {
-            x.as_f64()
-                .filter(|f| f.is_finite())
-                .ok_or_else(|| err("finite numbers required"))
-        })
-        .collect()
-}
 use std::collections::HashMap;
 #[derive(Debug, Clone)]
 pub struct PatternNode {
@@ -261,8 +239,7 @@ pub fn vf2_match(g: &Graph, pattern: &Pattern, cap: usize, sample_cap: usize) ->
     // Precompute candidate target nodes per pattern node (type + degree
     // pruning). Sorted ascending for deterministic enumeration.
     let mut candidates: Vec<Vec<u32>> = Vec::with_capacity(pn);
-    for p in 0..pn {
-        let pn_node = &pattern.nodes[p];
+    for pn_node in &pattern.nodes {
         let mut cands = Vec::new();
         for v in 0..g.n_nodes() {
             if let Some(types) = &pn_node.types {
@@ -344,8 +321,7 @@ pub fn vf2_match(g: &Graph, pattern: &Pattern, cap: usize, sample_cap: usize) ->
                 }
             }
         }
-        for ci in next_ci..cands.len() {
-            let t = cands[ci];
+        for (ci, &t) in cands.iter().enumerate().skip(next_ci) {
             if t < lo || t >= hi {
                 continue;
             }

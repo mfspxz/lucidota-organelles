@@ -228,8 +228,8 @@ fn fit(
     }
     let hs: Vec<u128> = points.iter().map(|p| phash(p)).collect();
     let mut k = kernel(points, &hs, ee, eh, 64.0)?;
-    for i in 0..k.len() {
-        k[i][i] += ridge;
+    for (i, row) in k.iter_mut().enumerate() {
+        row[i] += ridge;
     }
     Ok((hs, solve_linear(&k, values)?))
 }

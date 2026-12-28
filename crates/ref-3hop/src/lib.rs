@@ -22,17 +22,6 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
         })
         .collect()
 }
-fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("number array required"))?
-        .iter()
-        .map(|x| {
-            x.as_f64()
-                .filter(|f| f.is_finite())
-                .ok_or_else(|| err("finite numbers required"))
-        })
-        .collect()
-}
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 pub const HOLDOUT_SEED: u64 = 0x005E_ED20_2611_19A1;
@@ -271,9 +260,10 @@ fn score_raw_l3(c: &ScoredCandidate) -> f64 {
     c.raw_l3 as f64
 }
 
-fn three_hop_input(
-    input: &Value,
-) -> Result<(usize, Vec<(u32, u32, u8)>, Vec<String>, Vec<u32>), OrganelleError> {
+type ThreeHopInput = (usize, Vec<(u32, u32, u8)>, Vec<String>, Vec<u32>);
+type Scorer = fn(&ScoredCandidate) -> f64;
+
+fn three_hop_input(input: &Value) -> Result<ThreeHopInput, OrganelleError> {
     let n = input["n"].as_u64().ok_or_else(|| err("n required"))? as usize;
     if n > 1_000_000 {
         return Err(err("n out of range"));
@@ -368,7 +358,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     _ => return Err(err("positive must be ints")),
                 }
             }
-            let models: [(&str, fn(&ScoredCandidate) -> f64); 4] = [
+            let models: [(&str, Scorer); 4] = [
                 ("l3-norm", score_l3_norm),
                 ("l3-ra", score_l3_ra),
                 ("katz3", score_katz3),

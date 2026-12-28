@@ -11,17 +11,6 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
-fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("string array required"))?
-        .iter()
-        .map(|x| {
-            x.as_str()
-                .map(|s| s.to_string())
-                .ok_or_else(|| err("string array required"))
-        })
-        .collect()
-}
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
         .ok_or_else(|| err("number array required"))?
@@ -185,15 +174,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let examples = input["examples"]
                 .as_array()
                 .ok_or_else(|| err("examples required"))?;
-            let mut class_counts: std::collections::HashMap<i64, usize> =
-                std::collections::HashMap::new();
-            let mut feature_stats: std::collections::HashMap<
-                String,
-                (
-                    std::collections::HashMap<i64, usize>,
-                    std::collections::HashMap<i64, usize>,
-                ),
-            > = std::collections::HashMap::new();
+            type Counts = std::collections::HashMap<i64, usize>;
+            let mut class_counts = Counts::new();
+            let mut feature_stats = std::collections::HashMap::<String, (Counts, Counts)>::new();
             for ex in examples {
                 let label = ex["label"].as_i64().ok_or_else(|| err("label required"))?;
                 *class_counts.entry(label).or_insert(0) += 1;

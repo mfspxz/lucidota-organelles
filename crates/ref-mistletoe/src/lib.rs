@@ -108,7 +108,8 @@ fn norm(a: &[f64]) -> f64 {
 }
 
 use std::collections::BTreeMap;
-fn graph(input: &Value) -> Result<(Vec<String>, BTreeMap<String, Vec<String>>), OrganelleError> {
+type AdjacencyGraph = (Vec<String>, BTreeMap<String, Vec<String>>);
+fn graph(input: &Value) -> Result<AdjacencyGraph, OrganelleError> {
     let nodes = str_list(&input["nodes"])?;
     let mut adj = BTreeMap::new();
     if let Some(obj) = input["adj"].as_object() {

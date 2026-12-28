@@ -205,6 +205,7 @@ impl CorrectionStore {
         let lock_path = self.path.with_extension("jsonl.lock");
         let lock_file = OpenOptions::new()
             .create(true)
+            .truncate(false)
             .write(true)
             .open(&lock_path)?;
         lock_file.lock()?;

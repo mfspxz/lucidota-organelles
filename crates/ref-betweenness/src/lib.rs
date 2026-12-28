@@ -133,21 +133,6 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
         und_typed,
     })
 }
-fn series_from_input(input: &Value) -> Result<Vec<f64>, OrganelleError> {
-    let a = input["series"]
-        .as_array()
-        .ok_or_else(|| err("series required"))?;
-    if a.len() > 1_000_000 {
-        return Err(err("series too long"));
-    }
-    a.iter()
-        .map(|v| {
-            v.as_f64()
-                .filter(|x| x.is_finite())
-                .ok_or_else(|| err("series must be finite numbers"))
-        })
-        .collect()
-}
 // Deterministic RNG (xorshift64*) — no external dependency, fixed seeds make
 // every run reproducible. Used for Leiden node order, betweenness source
 // sampling, and link-prediction holdout/negative sampling.

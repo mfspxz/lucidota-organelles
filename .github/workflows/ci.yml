@@ -6,6 +6,12 @@ on:
   pull_request:
 env:
   CARGO_TERM_COLOR: always
+  CARGO_NET_OFFLINE: "true"
+  CARGO_BUILD_JOBS: "1"
+  RUST_TEST_THREADS: "1"
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -14,25 +20,94 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
         with:
-          toolchain: stable
+          toolchain: 1.101.0
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo check --workspace --all-targets --locked
+      - name: Populate locked dependency caches for the native target
+        env:
+          CARGO_NET_OFFLINE: "false"
+        run: |
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          test -n "$host"
+          for manifest in Cargo.toml order17-bench/Cargo.toml order17-bench/shipped-adapter/Cargo.toml; do
+            cargo fetch --locked --target "$host" --manifest-path "$manifest"
+          done
+      - name: Stage and verify frozen CANON
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          canon_dir="$(mktemp -d "$RUNNER_TEMP/canon.XXXXXXXX")"
+          pin=1fd00d6a38919df0cbd1e36c0eb85a429da0c2248fa368a851a3798e308f1896
+          files=(constitution.jsonl contracts.jsonl decisions.jsonl supersessions.jsonl)
+          for file in "${files[@]}"; do
+            src="fixtures/canon/$file"
+            if [[ ! -f "$src" || -L "$src" ]]; then
+              echo "Missing or invalid CANON fixture: $src" >&2
+              exit 66
+            fi
+            cp -- "$src" "$canon_dir/$file"
+          done
+          actual="$(cd "$canon_dir" && sha256sum "${files[@]}" | sha256sum | cut -d ' ' -f1)"
+          if [[ "$actual" != "$pin" ]]; then
+            echo "Frozen CANON digest mismatch" >&2
+            exit 65
+          fi
+          printf 'FROZEN_CANON=%s\nCANON_DIR=%s\n' "$canon_dir" "$canon_dir" >> "$GITHUB_ENV"
+      - run: cargo clippy --workspace --all-targets --locked --offline -j 1 -- -D warnings
+      - run: cargo check --workspace --all-targets --locked --offline -j 1
       - name: Hermetic test authority key (test-only, not a secret)
         run: |
           printf '%s' '000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f' > "$RUNNER_TEMP/PL_SIG_KEY.test"
           echo "PL_SIG_KEY=$RUNNER_TEMP/PL_SIG_KEY.test" >> "$GITHUB_ENV"
       - name: Adversarial suites (blocking, named)
         run: |
-          cargo test --locked -p organelle-host --test fail_closed --test grant_confinement --test receipt_omission_sweep
-          cargo test --locked -p organelle-equivalence --test comparator_mutation --test hostile_matrix
-          cargo test --locked -p pl --test wsign_guard_stress --test checkpoint_ed25519 --test durability
-      - run: cargo test --workspace --locked
-      - name: Order17 shipped-candidate prosecution
+          cargo test --locked --offline -j 1 -p organelle-host --test fail_closed --test grant_confinement --test receipt_omission_sweep
+          cargo test --locked --offline -j 1 -p organelle-equivalence --test comparator_mutation --test hostile_matrix
+          cargo test --locked --offline -j 1 -p pl --test wsign_guard_stress --test checkpoint_ed25519 --test durability
+      - run: cargo test --workspace --locked --offline -j 1
+      - name: Order17 shipped-candidate checks
+        run: ./scripts/check-order17.sh
+      - name: Verify the MCP proof on the exact release tree
+        if: github.event_name == 'push' && github.ref == 'refs/heads/release/v0.1.0-rc2'
+        run: ./proof-cute-city.sh
+      - name: Build and smoke test the Linux archive
+        if: github.event_name == 'push' && github.ref == 'refs/heads/release/v0.1.0-rc2'
+        run: ./scripts/package-client.sh "$RUNNER_TEMP/dist"
+      - name: Preserve the verified archive for publication
+        if: github.event_name == 'push' && github.ref == 'refs/heads/release/v0.1.0-rc2'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: client-rc2
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+  publish-rc2:
+    if: github.repository == 'mfspxz/lucidota-organelles' && github.event_name == 'push' && github.ref == 'refs/heads/release/v0.1.0-rc2'
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+      checks: read
+    steps:
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
+        with:
+          name: client-rc2
+      - name: Publish the tested revision once
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          cargo build --locked --manifest-path order17-bench/shipped-adapter/Cargo.toml
-          cd order17-bench && cargo run --locked --offline
+          set -euo pipefail
+          archive=lucidota-v0.1.0-rc2-x86_64-unknown-linux-gnu.tar.gz
+          sha256sum -c SHA256SUMS
+          grep -Fxq "commit $GITHUB_SHA" SOURCE
+          repo="repos/$GITHUB_REPOSITORY"
+          [[ "$(gh api "$repo/git/ref/heads/release/v0.1.0-rc2" --jq .object.sha)" == "$GITHUB_SHA" ]]
+          [[ "$(gh api "$repo/git/matching-refs/tags/v0.1.0-rc2" --jq length)" == 0 ]]
+          [[ "$(gh api "$repo/commits/$GITHUB_SHA/check-runs" --jq '[.check_runs[] | select(.name=="proof")][0].conclusion')" == success ]]
+          gh release create v0.1.0-rc2 "$archive" SHA256SUMS SOURCE --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --prerelease --title "Lucidota Organelles v0.1.0-rc2" \
+            --notes "Linux x86-64 public client. MCP, REST, Unix socket and receipt verifier. Source $GITHUB_SHA. CI evidence $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID. This prerelease excludes proprietary estate services."

@@ -133,21 +133,6 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
         und_typed,
     })
 }
-fn series_from_input(input: &Value) -> Result<Vec<f64>, OrganelleError> {
-    let a = input["series"]
-        .as_array()
-        .ok_or_else(|| err("series required"))?;
-    if a.len() > 1_000_000 {
-        return Err(err("series too long"));
-    }
-    a.iter()
-        .map(|v| {
-            v.as_f64()
-                .filter(|x| x.is_finite())
-                .ok_or_else(|| err("series must be finite numbers"))
-        })
-        .collect()
-}
 // VF2-style subgraph matching with typed pruning (R1 §1.5).
 //
 // Patterns are small undirected typed graphs: node-type constraints,
@@ -243,8 +228,7 @@ pub fn vf2_match(g: &Graph, pattern: &Pattern, cap: usize, sample_cap: usize) ->
     // Precompute candidate target nodes per pattern node (type + degree
     // pruning). Sorted ascending for deterministic enumeration.
     let mut candidates: Vec<Vec<u32>> = Vec::with_capacity(pn);
-    for p in 0..pn {
-        let pn_node = &pattern.nodes[p];
+    for pn_node in &pattern.nodes {
         let mut cands = Vec::new();
         for v in 0..g.n_nodes() {
             if let Some(types) = &pn_node.types {
@@ -326,8 +310,7 @@ pub fn vf2_match(g: &Graph, pattern: &Pattern, cap: usize, sample_cap: usize) ->
                 }
             }
         }
-        for ci in next_ci..cands.len() {
-            let t = cands[ci];
+        for (ci, &t) in cands.iter().enumerate().skip(next_ci) {
             if t < lo || t >= hi {
                 continue;
             }

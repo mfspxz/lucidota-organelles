@@ -166,7 +166,7 @@ fn call(
     }
 }
 const NONE: &[&str] = &[];
-fn cases(root: &PathBuf) -> Vec<Case> {
+fn cases(root: &std::path::Path) -> Vec<Case> {
     let templates = root.join("templates").to_string_lossy().to_string();
     let policy = json!({"on_empty":"deny","on_missing_input":"fail","gates":[
         {"name":"QUOTA","predicates":[

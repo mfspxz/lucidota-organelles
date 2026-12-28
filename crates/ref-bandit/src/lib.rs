@@ -21,17 +21,6 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
         })
         .collect()
 }
-fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("number array required"))?
-        .iter()
-        .map(|x| {
-            x.as_f64()
-                .filter(|f| f.is_finite())
-                .ok_or_else(|| err("finite numbers required"))
-        })
-        .collect()
-}
 
 // ---- CPython random.Random exact port (int seeds only; str/bytes seeds
 // hash via sha512 in CPython and are rejected at the input boundary). ----

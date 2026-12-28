@@ -874,7 +874,8 @@ pub fn check_resource_overbooking(ds: &Value) -> Vec<String> {
         );
     }
     // Insertion-ordered grouping, mirroring the Python dict.
-    let mut by_resource: Vec<(String, Vec<(Dt, Dt, i64)>)> = Vec::new();
+    type Schedule = Vec<(Dt, Dt, i64)>;
+    let mut by_resource: Vec<(String, Schedule)> = Vec::new();
     for r in table(ds, "reservations") {
         if field(r, "status") != Some(&Value::String("confirmed".into())) {
             continue;

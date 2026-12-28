@@ -53,86 +53,6 @@ impl Graph {
             .unwrap_or("?")
     }
 }
-fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
-    let n = input["n"].as_u64().ok_or_else(|| err("n required"))? as usize;
-    if n > 1_000_000 {
-        return Err(err("n out of range"));
-    }
-    let mut edges: Vec<(u32, u32, u8)> = Vec::new();
-    for e in input["edges"]
-        .as_array()
-        .ok_or_else(|| err("edges required"))?
-    {
-        let a = e
-            .as_array()
-            .filter(|a| a.len() == 2 || a.len() == 3)
-            .ok_or_else(|| err("edge must be [a,b] or [a,b,pred]"))?;
-        let (x, y) = (a[0].as_u64(), a[1].as_u64());
-        let p = if a.len() == 3 {
-            a[2].as_u64().unwrap_or(0) as u8
-        } else {
-            0
-        };
-        match (x, y) {
-            (Some(x), Some(y)) if (x as usize) < n && (y as usize) < n => {
-                if x != y {
-                    edges.push((x as u32, y as u32, p));
-                }
-            }
-            _ => return Err(err("edge out of range")),
-        }
-    }
-    edges.sort_unstable();
-    edges.dedup();
-    let types: Vec<u8> = input["node_types"]
-        .as_array()
-        .map(|a| a.iter().map(|v| v.as_u64().unwrap_or(0) as u8).collect())
-        .unwrap_or_default();
-    let ids: Vec<String> = input["node_ids"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .map(|v| v.as_str().unwrap_or("").to_string())
-                .collect()
-        })
-        .unwrap_or_default();
-    let nodes = (0..n)
-        .map(|i| NodeMeta {
-            id: ids.get(i).cloned().unwrap_or_else(|| i.to_string()),
-            graph: 0,
-            type_id: types.get(i).copied().unwrap_or(0),
-            status: String::new(),
-        })
-        .collect();
-    let type_names: Vec<String> = input["type_names"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .map(|v| v.as_str().unwrap_or("?").to_string())
-                .collect()
-        })
-        .unwrap_or_else(|| vec!["?".to_string()]);
-    let mut und_typed: Vec<Vec<(u32, u8)>> = vec![Vec::new(); n];
-    for &(s, o, p) in &edges {
-        und_typed[s as usize].push((o, p));
-        und_typed[o as usize].push((s, p));
-    }
-    let mut und_simple = Vec::with_capacity(n);
-    for adj in und_typed.iter_mut() {
-        adj.sort_unstable();
-        adj.dedup();
-        let mut simple: Vec<u32> = adj.iter().map(|&(v, _)| v).collect();
-        simple.dedup();
-        und_simple.push(simple);
-    }
-    Ok(Graph {
-        nodes,
-        type_names,
-        edges,
-        und_simple,
-        und_typed,
-    })
-}
 fn series_from_input(input: &Value) -> Result<Vec<f64>, OrganelleError> {
     let a = input["series"]
         .as_array()
@@ -467,7 +387,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 min_gap: input["min_gap"].as_u64().unwrap_or(d.min_gap as u64) as usize,
                 max_run: input["max_run"].as_u64().unwrap_or(d.max_run as u64) as usize,
             };
-            if !(cfg.lambda > 1.0) {
+            if cfg.lambda.partial_cmp(&1.0) != Some(std::cmp::Ordering::Greater) {
                 return Err(err("lambda must be > 1"));
             }
             let (cands, cp_probs) = bocpd(&y, &cfg);

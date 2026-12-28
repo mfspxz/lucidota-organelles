@@ -235,18 +235,17 @@ fn hybrid_likelihood(raw: f64, t: f64, w_c: f64, h: f64, lam: f64, alpha: f64) -
     raw * (1.0 - pruning(t, lam, alpha) * w_c * h).max(0.0)
 }
 fn bayesian_update(
-    prior_in: f64,
-    posterior_in: f64,
+    (prior_in, posterior_in): (f64, f64),
     evidence_ids: &[String],
-    ev_id: &str,
-    ev_class: &str,
-    ev_text: &str,
+    ev: &Value,
     raw_lr: f64,
     t: f64,
     class_weights: &Value,
-    lam: f64,
-    alpha: f64,
+    (lam, alpha): (f64, f64),
 ) -> (f64, Vec<String>) {
+    let ev_id = ev["id"].as_str().unwrap_or("");
+    let ev_class = ev["classification"].as_str().unwrap_or("");
+    let ev_text = ev["text"].as_str().unwrap_or("");
     let w_c = class_weights[ev_class].as_f64().unwrap_or(0.0);
     let counts: Vec<usize> = extract_features(ev_text).iter().map(|(_, c)| *c).collect();
     let ell = hybrid_likelihood(raw_lr, t, w_c, normalised(&counts), lam, alpha);
@@ -309,17 +308,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let ev = &input["evidence"];
             let ids = str_list(&hyp["evidence_ids"]).unwrap_or_default();
             let (posterior, ids) = bayesian_update(
-                hyp["prior"].as_f64().unwrap_or(0.0),
-                hyp["posterior"].as_f64().unwrap_or(0.0),
+                (
+                    hyp["prior"].as_f64().unwrap_or(0.0),
+                    hyp["posterior"].as_f64().unwrap_or(0.0),
+                ),
                 &ids,
-                ev["id"].as_str().unwrap_or(""),
-                ev["classification"].as_str().unwrap_or(""),
-                ev["text"].as_str().unwrap_or(""),
+                ev,
                 num(input, "raw_likelihood")?,
                 num(input, "t")?,
                 &input["class_weights"],
-                num_or(input, "lam", 0.9)?,
-                num_or(input, "alpha", 0.05)?,
+                (num_or(input, "lam", 0.9)?, num_or(input, "alpha", 0.05)?),
             );
             Ok(serde_json::json!({"id": hyp["id"], "prior": hyp["prior"],
                 "posterior": posterior, "evidence_ids": ids}))
@@ -380,17 +378,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     _ => unreachable!(),
                 };
                 let (p, i2) = bayesian_update(
-                    prior,
-                    posterior,
+                    (prior, posterior),
                     &ids,
-                    ev["id"].as_str().unwrap_or(""),
-                    ev["classification"].as_str().unwrap_or(""),
-                    ev["text"].as_str().unwrap_or(""),
+                    ev,
                     raw_lr,
                     ev["timestamp"].as_f64().unwrap_or(0.0),
                     &class_w,
-                    lam,
-                    alpha,
+                    (lam, alpha),
                 );
                 posterior = p;
                 ids = i2;

@@ -431,14 +431,14 @@ fn circadian(timestamps: &[f64], bins: usize, sigma: f64) -> Result<Vec<f64>, Or
         .copied()
         .collect();
     let mut smooth = vec![0.0; bins];
-    for i in 0..bins {
+    for (i, smoothed) in smooth.iter_mut().enumerate() {
         let center = bins + i;
         let mut acc = 0.0;
         for (wi, &w) in weights.iter().enumerate() {
             let pos = center as i64 + (wi as i64 - radius);
             acc += w * tripled[pos.rem_euclid(tripled.len() as i64) as usize];
         }
-        smooth[i] = acc;
+        *smoothed = acc;
     }
     let min = smooth.iter().copied().fold(f64::INFINITY, f64::min);
     let max = smooth.iter().copied().fold(f64::NEG_INFINITY, f64::max);

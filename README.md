@@ -1,6 +1,54 @@
-[Active R&D Lab] — active development, expect rough edges.
+# Lucidota Organelles · v0.1.0-rc2
 
-# Organelles — parkwreck-organelle-host rebuild
+The public Linux client runs the same Rust host over MCP stdio, loopback REST
+and Unix sockets. The fourth binary, `e2e-consumer`, verifies receipts offline.
+The client excludes the private estate services `wg`, `wp` and `ts`.
+The [CI history](https://github.com/mfspxz/lucidota-organelles/actions/workflows/ci.yml)
+records the result for each commit.
+
+## Build and verify
+
+Use Linux x86-64, Rust 1.101.0 with Clippy and rustfmt, Bash, jq, Git,
+coreutils and a native C build toolchain. Start at the repository root.
+The fetch step needs network access on a cold cache. All checks use the
+locked cache. The CANON test data and its license are in `fixtures/canon/`.
+
+```bash
+set -euo pipefail
+host="$(rustc -vV | sed -n 's/^host: //p')"
+for manifest in Cargo.toml order17-bench/Cargo.toml order17-bench/shipped-adapter/Cargo.toml; do
+  CARGO_NET_OFFLINE=false cargo fetch --locked --target "$host" --manifest-path "$manifest"
+done
+./proof-cute-city.sh
+./verify_wargod.sh
+./scripts/package-client.sh "$PWD/target/dist"
+```
+
+For an existing release, download the archive, `SOURCE` and `SHA256SUMS`
+together. Run `sha256sum -c SHA256SUMS`, extract the archive and run the
+same command inside the extracted directory. These digests check file
+integrity. They are unsigned.
+
+## Try local MCP
+
+From the extracted package, this example uses a new state directory and
+denies outbound requests. It initializes the host and tests its ping response.
+The directory retains the receipt log. A privileged call needs a host-issued
+grant. See [receipt verification](docs/VERIFIER.md) in the source repository.
+
+```bash
+state="$(mktemp -d)"
+export ORGANELLE_PROFILE=mcp13 ORGANELLE_EGRESS_ALLOWLIST=none
+export ORGANELLE_WRITE_ROOTS="$state" ORGANELLE_RECEIPT_LOG="$state/receipts"
+export ORGANELLE_EFFECT_LOG="$state/effects" ORGANELLE_REPLAY_LOG="$state/replay"
+export NOTIFY_OUTBOX="$state/outbox" FILE_CAS_DIR="$state/cas"
+./bin/organelle-mcp-stdio <<'INPUT'
+{"jsonrpc":"2.0","id":1,"method":"initialize"}
+{"jsonrpc":"2.0","id":2,"method":"ping"}
+INPUT
+```
+
+## Architecture
 
 Origin: scaffold slice **org-001 … org-024** (2026-10-07), since grown to the
 full workspace counted below. Rust-first; surfaces are std-only.
@@ -34,24 +82,16 @@ Proven (recomputable).
 ## Counts (generated)
 
 <!-- BEGIN GENERATED COUNTS (scripts/readme_counts.py --write) -->
-Generated from the tree at HEAD `ac7631c` by `scripts/readme_counts.py --write`; `--check` fails if stale.
+Generated from the tree at HEAD `1731dcc` by `scripts/readme_counts.py --write`; `--check` fails if stale.
 
 | Metric | Count |
 |---|---|
-| Workspace crates (`crates/`) | 72 |
-| `ref-*` crates | 42 |
-| `#[test]` attributes (static count, not a pass count) | 1722 |
+| Workspace crates (`crates/`) | 234 |
+| `ref-*` crates | 197 |
+| `#[test]` attributes (static count, not a pass count) | 2511 |
 
 CI: `.github/workflows/ci.yml` (fmt, clippy `-D warnings`, workspace tests) and `pow-gate.yml` (spine crates). A passed-test number is only quoted with a run receipt naming sha and date.
 <!-- END GENERATED COUNTS -->
-
-## Run
-
-```bash
-cd ~/workspace/organelles
-cargo test --offline --workspace          # everything
-cargo test --offline -p organelle-equivalence -- --nocapture   # the matrix report
-```
 
 ## Decisions (also on the ledger, seq 526…714)
 

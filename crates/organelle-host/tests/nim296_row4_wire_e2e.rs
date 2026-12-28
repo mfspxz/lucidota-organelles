@@ -15,7 +15,7 @@ fn tmpdir(tag: &str) -> PathBuf {
     d
 }
 
-fn call(state: &PathBuf, op: &str, input: &Value) -> (Option<i32>, Value) {
+fn call(state: &std::path::Path, op: &str, input: &Value) -> (Option<i32>, Value) {
     let out = Command::new(env!("CARGO_BIN_EXE_host_batch"))
         .args(["--state", &state.to_string_lossy()])
         .arg("call")
@@ -32,7 +32,7 @@ struct Serve {
     reader: BufReader<std::process::ChildStdout>,
 }
 impl Serve {
-    fn start(state: &PathBuf) -> Serve {
+    fn start(state: &std::path::Path) -> Serve {
         let mut child = Command::new(env!("CARGO_BIN_EXE_host_batch"))
             .args(["--state", &state.to_string_lossy()])
             .arg("serve")

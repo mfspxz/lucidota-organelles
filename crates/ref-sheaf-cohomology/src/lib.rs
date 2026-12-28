@@ -108,11 +108,12 @@ fn norm(a: &[f64]) -> f64 {
 }
 
 use std::collections::BTreeMap;
+type RestrictionPair = (Vec<Vec<f64>>, Vec<Vec<f64>>);
 struct Sheaf {
     nodes: Vec<String>,
     dims: BTreeMap<String, usize>,
     edges: Vec<(String, String)>,
-    restrictions: BTreeMap<(String, String), (Vec<Vec<f64>>, Vec<Vec<f64>>)>,
+    restrictions: BTreeMap<(String, String), RestrictionPair>,
 }
 fn sheaf_of(input: &Value) -> Result<Sheaf, OrganelleError> {
     let mut dims = BTreeMap::new();

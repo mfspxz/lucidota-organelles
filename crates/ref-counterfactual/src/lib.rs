@@ -49,7 +49,9 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     Ok((a[0], a[1]))
 }
 
-fn estimate(input: &Value) -> Result<(Option<f64>, Option<(f64, f64)>), OrganelleError> {
+type Estimate = (Option<f64>, Option<(f64, f64)>);
+
+fn estimate(input: &Value) -> Result<Estimate, OrganelleError> {
     let tname = input["treatment"]
         .as_str()
         .ok_or_else(|| err("treatment required"))?;

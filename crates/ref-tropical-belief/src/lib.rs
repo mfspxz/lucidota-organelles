@@ -153,7 +153,8 @@ fn t_matmul(a: &[Vec<f64>], b: &[Vec<f64>]) -> Vec<Vec<f64>> {
         })
         .collect()
 }
-fn nodes_of(input: &Value) -> Result<(Vec<String>, BTreeMap<String, (f64, f64)>), OrganelleError> {
+type OrderedNodes = (Vec<String>, BTreeMap<String, (f64, f64)>);
+fn nodes_of(input: &Value) -> Result<OrderedNodes, OrganelleError> {
     let mut order = Vec::new();
     if input.get("node_order").is_some() {
         order = str_list(&input["node_order"])?;

@@ -85,8 +85,8 @@ fn decay(input: &Value) -> Result<f64, OrganelleError> {
 fn simrank(g: &Graph, c: f64) -> (Vec<Vec<f64>>, usize, f64) {
     let n = g.nodes.len();
     let mut s = vec![vec![0.0; n]; n];
-    for i in 0..n {
-        s[i][i] = 1.0;
+    for (i, row) in s.iter_mut().enumerate() {
+        row[i] = 1.0;
     }
     let mut delta = f64::INFINITY;
     let mut iter = 0;

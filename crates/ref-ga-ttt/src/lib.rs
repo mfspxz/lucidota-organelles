@@ -188,9 +188,6 @@ fn mv_mul(a: &Mv, b: &Mv) -> Mv {
     }
     mv_clean(r)
 }
-fn mv_inner(a: &Mv, b: &Mv) -> Mv {
-    mv_scale(&mv_add(&mv_mul(a, b), &mv_mul(b, a)), 0.5)
-}
 fn mv_outer(a: &Mv, b: &Mv) -> Mv {
     mv_scale(&mv_add(&mv_mul(a, b), &mv_neg(&mv_mul(b, a))), 0.5)
 }
@@ -202,12 +199,6 @@ fn mv_reverse(a: &Mv) -> Mv {
                 if matches!(k.len() % 4, 2 | 3) { -v } else { *v },
             )
         })
-        .collect()
-}
-fn mv_grade(a: &Mv, k: usize) -> Mv {
-    a.iter()
-        .filter(|(b, _)| b.len() == k)
-        .map(|(b, v)| (b.clone(), *v))
         .collect()
 }
 fn mv_scalar(a: &Mv) -> f64 {

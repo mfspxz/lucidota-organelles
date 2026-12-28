@@ -134,21 +134,6 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
         und_typed,
     })
 }
-fn series_from_input(input: &Value) -> Result<Vec<f64>, OrganelleError> {
-    let a = input["series"]
-        .as_array()
-        .ok_or_else(|| err("series required"))?;
-    if a.len() > 1_000_000 {
-        return Err(err("series too long"));
-    }
-    a.iter()
-        .map(|v| {
-            v.as_f64()
-                .filter(|x| x.is_finite())
-                .ok_or_else(|| err("series must be finite numbers"))
-        })
-        .collect()
-}
 use std::collections::{BTreeMap, HashMap, HashSet};
 pub struct ComponentsIter {
     /// Component id per node (0..n_components), renumbered by descending size.
@@ -418,8 +403,8 @@ pub fn profile_components(
     let k = top_k.min(sizes.len());
     // Members per top component (only top-k are profiled).
     let mut members: Vec<Vec<usize>> = vec![Vec::new(); k];
-    for v in 0..n {
-        let c = comp[v] as usize;
+    for (v, &component) in comp[..n].iter().enumerate() {
+        let c = component as usize;
         if c < k {
             members[c].push(v);
         }

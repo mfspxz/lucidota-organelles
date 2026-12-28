@@ -33,7 +33,7 @@ pub fn detect(ts: &[f64], tol: f64) -> Result<Value, OrganelleError> {
     if ts.len() < 3 {
         return Err(err("detect: at least 3 timestamps required"));
     }
-    if !(tol > 0.0) || !tol.is_finite() {
+    if tol <= 0.0 || !tol.is_finite() {
         return Err(err("detect: tolerance must be positive finite"));
     }
     let mut s = ts.to_vec();
@@ -78,7 +78,7 @@ pub fn histogram(vals: &[f64], width: f64) -> Result<Value, OrganelleError> {
     if vals.is_empty() {
         return Err(err("histogram: values required"));
     }
-    if !(width > 0.0) || !width.is_finite() {
+    if width <= 0.0 || !width.is_finite() {
         return Err(err("histogram: bin_width must be positive finite"));
     }
     let mut bins: BTreeMap<i64, usize> = BTreeMap::new();

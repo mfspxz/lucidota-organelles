@@ -133,21 +133,6 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
         und_typed,
     })
 }
-fn series_from_input(input: &Value) -> Result<Vec<f64>, OrganelleError> {
-    let a = input["series"]
-        .as_array()
-        .ok_or_else(|| err("series required"))?;
-    if a.len() > 1_000_000 {
-        return Err(err("series too long"));
-    }
-    a.iter()
-        .map(|v| {
-            v.as_f64()
-                .filter(|x| x.is_finite())
-                .ok_or_else(|| err("series must be finite numbers"))
-        })
-        .collect()
-}
 // Deterministic RNG (xorshift64*) — no external dependency, fixed seeds make
 // every run reproducible. Used for Leiden node order, betweenness source
 // sampling, and link-prediction holdout/negative sampling.
@@ -308,12 +293,14 @@ pub fn find_bridges(g: &Graph) -> Vec<(u32, u32)> {
     find_bridges_from_pairs(g.n_nodes(), &undirected_pairs(g))
 }
 
+type Edge = (u32, u32, u8);
+
 /// Stratified 10% holdout by predicate, DETERMINISTIC: predicates are
 /// visited in ascending id order (BTreeMap), each shuffled with the seeded
 /// RNG. W1's version iterated a `HashMap`, whose order varies per process.
-pub fn stratified_holdout(g: &Graph, seed: u64) -> (Vec<(u32, u32, u8)>, Vec<(u32, u32, u8)>) {
+pub fn stratified_holdout(g: &Graph, seed: u64) -> (Vec<Edge>, Vec<Edge>) {
     let pairs = undirected_pairs(g);
-    let mut by_pred: BTreeMap<u8, Vec<(u32, u32, u8)>> = BTreeMap::new();
+    let mut by_pred: BTreeMap<u8, Vec<Edge>> = BTreeMap::new();
     for p in pairs {
         by_pred.entry(p.2).or_default().push(p);
     }
