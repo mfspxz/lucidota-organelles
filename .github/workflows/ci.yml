@@ -6,6 +6,12 @@ on:
   pull_request:
 env:
   CARGO_TERM_COLOR: always
+  # Runner registry starts empty; committed .cargo/config.toml sets
+  # net.offline=true for local sovereign builds, which starves CI
+  # resolution (regex not found, exit 101 before clippy compiles).
+  # Restore of the bb44b42 line dropped in 5def541; pow-gate.yml
+  # already carries the same override.
+  CARGO_NET_OFFLINE: "false"
 jobs:
   test:
     runs-on: ubuntu-latest
