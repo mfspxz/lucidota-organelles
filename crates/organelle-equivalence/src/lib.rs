@@ -575,11 +575,22 @@ impl McpAdapter {
         input: Value,
     ) -> Result<Value, String> {
         // Find the generated tool for this codon.op (same mapping as stdio).
-        let tool = self
-            .tools
-            .iter()
-            .find(|t| t.codon == codon && t.op == op)
-            .ok_or_else(|| format!("no MCP tool for {codon}.{op}"))?;
+        // A registered organelle that does not declare MCP is never
+        // advertised, so it has no generated tool; present it by its
+        // manifest name anyway — a hostile client guessing the name —
+        // so dispatch reaches the host and the refusal is the receipted
+        // "not declared" denial, as on unix/REST. Only a codon with no
+        // registered manifest at all is a harness error here.
+        let tool_name = match self.tools.iter().find(|t| t.codon == codon && t.op == op) {
+            Some(t) => t.name.clone(),
+            None => self
+                .host
+                .list_manifests()
+                .into_iter()
+                .find(|m| m.codon == codon && m.contract(op).is_some())
+                .map(|m| format!("{}.{}", m.name, op))
+                .ok_or_else(|| format!("no MCP tool for {codon}.{op}"))?,
+        };
         let id = self.next_id;
         self.next_id += 1;
         // P0: the envelope carries a host-issued grant; capabilities are
@@ -594,7 +605,7 @@ impl McpAdapter {
         }
         let msg = serde_json::json!({
             "jsonrpc": "2.0", "id": id, "method": "tools/call",
-            "params": {"name": tool.name, "arguments": args},
+            "params": {"name": tool_name, "arguments": args},
         });
         let resp = surface_mcp::dispatch(&self.host, &self.tools, &msg)
             .ok_or_else(|| "no response (notification?)".to_string())?;

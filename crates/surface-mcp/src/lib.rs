@@ -351,6 +351,28 @@ fn scoped_tools_list(host: &Host, tools: &[McpTool], params: &Value) -> Result<V
     Ok(serde_json::json!({ "tools": visible }))
 }
 
+/// Resolve a `tools/call` name that is absent from the advertised tool
+/// list because its organelle does not declare the MCP transport
+/// (`generate_tools` never advertises it). The call still reaches the
+/// host so the refusal is the host's receipted "not declared" denial —
+/// identical verdict/reason/receipt shape to the unix and REST
+/// surfaces, which address codons directly (hostile-matrix
+/// equivalence). This path can never execute: the host checks the
+/// declared transports before capability or invocation. A name with
+/// no registered manifest (e.g. Zone B `ts` in a client build, not
+/// registered at all) stays an unknown-tool protocol error.
+fn unadvertised_non_mcp(host: &Host, name: &str) -> Option<(String, String)> {
+    host.list_manifests()
+        .into_iter()
+        .filter(|m| !m.transports.contains(&organelle_manifest::Transport::Mcp))
+        .find_map(|m| {
+            m.contracts
+                .iter()
+                .find(|c| format!("{}.{}", m.name, c.op) == name)
+                .map(|c| (m.codon.clone(), c.op.clone()))
+        })
+}
+
 /// Dispatch one JSON-RPC message against the host. Returns `None` for
 /// notifications (no `id`) — the caller sends no response. Pure w.r.t. the
 /// wire: `serve_stdio` is just this function over stdin/stdout, and the
@@ -378,9 +400,14 @@ pub fn dispatch(host: &Host, tools: &[McpTool], msg: &Value) -> Option<Value> {
                 .get("arguments")
                 .cloned()
                 .unwrap_or(Value::Object(serde_json::Map::new()));
-            match tools.iter().find(|t| t.name == name) {
+            let resolved = tools
+                .iter()
+                .find(|t| t.name == name)
+                .map(|t| (t.codon.clone(), t.op.clone()))
+                .or_else(|| unadvertised_non_mcp(host, name));
+            match resolved {
                 None => rpc_error(&id, -32602, format!("unknown tool {name}")),
-                Some(tool) => {
+                Some((codon, op)) => {
                     // P0: authenticate at the transport boundary. The grant
                     // is the only source of authority; any caller-supplied
                     // `capabilities` in the arguments are ignored (stripped
@@ -401,8 +428,8 @@ pub fn dispatch(host: &Host, tools: &[McpTool], msg: &Value) -> Option<Value> {
                     let raw_schema = host
                         .list_manifests()
                         .iter()
-                        .find(|m| m.codon == tool.codon)
-                        .and_then(|m| m.contract(&tool.op))
+                        .find(|m| m.codon == codon)
+                        .and_then(|m| m.contract(&op))
                         .map(|c| c.input_schema.clone());
                     let input = match forward_arguments(raw_schema.as_ref(), &args) {
                         Ok(v) => v,
@@ -424,8 +451,8 @@ pub fn dispatch(host: &Host, tools: &[McpTool], msg: &Value) -> Option<Value> {
                         &grant,
                         caller_claim.as_deref(),
                         organelle_manifest::Transport::Mcp,
-                        &tool.codon,
-                        &tool.op,
+                        &codon,
+                        &op,
                         input,
                     ) {
                         // P1: the receipt id rides with the invocation
@@ -746,6 +773,105 @@ mod tests {
         let put = tools.iter().find(|t| t.name == "kv-store.put").unwrap();
         assert_eq!(put.codon, "kv");
         assert_eq!(put.op, "put");
+    }
+
+    /// Wave13 G0: a registered organelle that does not declare MCP is
+    /// never advertised, but a guessed-name `tools/call` must still
+    /// reach the host and return its receipted "not declared" denial
+    /// (unix/REST equivalence) — not an unreceipted unknown-tool
+    /// error. A name with no registered manifest at all (Zone B `ts`
+    /// in a client build) stays unknown-tool with no receipt.
+    #[test]
+    fn non_declared_transport_call_is_receipted_denial_not_unknown_tool() {
+        use organelle_host::{CallVerdict, Organelle, OrganelleError};
+        use organelle_manifest::{
+            Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport,
+            Valence, MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
+        };
+        struct NativeOnly;
+        impl Organelle for NativeOnly {
+            fn manifest(&self) -> OrganelleManifest {
+                OrganelleManifest {
+                    schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
+                    name: "native-only-probe".to_string(),
+                    codon: "nq".to_string(),
+                    version: "1.0.0".to_string(),
+                    description: "native transport only".to_string(),
+                    contracts: vec![Contract {
+                        op: "ping".to_string(),
+                        description: "ping".to_string(),
+                        input_schema: serde_json::json!({"type": "object"}),
+                        mutation_class: None,
+                        required_capability: None,
+                    }],
+                    authority: Authority {
+                        mutation_class: MutationClass::ReadOnly,
+                        declared_valence: Valence::Proven,
+                        required_capability: None,
+                        granted_capabilities: vec![],
+                    },
+                    transports: vec![Transport::Native],
+                    receipt_policy: ReceiptPolicy {
+                        content_addressed: true,
+                        algorithm: RECEIPT_ALGORITHM.to_string(),
+                        chain: true,
+                    },
+                }
+            }
+            fn handle(
+                &self,
+                _ctx: &organelle_host::CallContext,
+                _host: &dyn organelle_host::HostRef,
+                _op: &str,
+                _input: Value,
+            ) -> Result<Value, OrganelleError> {
+                Ok(serde_json::json!({"pong": true}))
+            }
+        }
+        let h = host();
+        h.register(Arc::new(NativeOnly)).unwrap();
+        let tools = generate_tools(&h);
+        assert!(
+            tools.iter().all(|t| t.codon != "nq"),
+            "non-MCP organelle must not be advertised"
+        );
+        let grant = h.issue_grant("test", vec![], 300);
+        let resp = dispatch(
+            &h,
+            &tools,
+            &serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "native-only-probe.ping",
+                           "arguments": {"grant": grant, "caller": "test"}},
+            }),
+        )
+        .unwrap();
+        assert!(resp.get("error").is_none(), "not a protocol error: {resp}");
+        assert_eq!(resp["result"]["isError"], true);
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("not declared"), "denial reason: {text}");
+        let receipt_id = resp["result"]["receipt"].as_str().unwrap_or("");
+        assert!(!receipt_id.is_empty(), "denial carries a receipt id");
+        let receipt = h.last_receipt().expect("receipt recorded");
+        assert_eq!(receipt.id, receipt_id);
+        assert_eq!(receipt.verdict, CallVerdict::Denied);
+        assert_eq!(receipt.codon, "nq");
+        assert_eq!(receipt.transport, Some(Transport::Mcp));
+
+        // Unregistered name: unknown tool, and no new receipt.
+        let grant = h.issue_grant("test", vec![], 300);
+        let resp = dispatch(
+            &h,
+            &tools,
+            &serde_json::json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "truth-store.upsert",
+                           "arguments": {"grant": grant, "caller": "test"}},
+            }),
+        )
+        .unwrap();
+        assert_eq!(resp["error"]["code"], -32602);
+        assert_eq!(h.last_receipt().unwrap().id, receipt_id);
     }
 
     #[test]

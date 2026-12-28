@@ -795,8 +795,17 @@ pub fn run_hostile_equivalence(
                 .is_none_or(|r| previous.as_deref() == Some(r.id.as_str()))
             {
                 rep.failed += 1;
-                rep.failures
-                    .push(format!("{}: missing or stale receipt", case.name));
+                // Name the call result too: a bare "missing or stale
+                // receipt" masked the actual refusal (wave12 stranger
+                // bundle) and left the root cause UNKNOWN.
+                let detail = match &res {
+                    Err(e) => e.clone(),
+                    Ok(_) => "call succeeded".to_string(),
+                };
+                rep.failures.push(format!(
+                    "{}: missing or stale receipt (call result: {detail})",
+                    case.name
+                ));
                 continue;
             }
             match (&case.expect, res) {
