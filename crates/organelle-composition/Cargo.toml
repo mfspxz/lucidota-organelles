@@ -5,6 +5,10 @@ edition = "2021"
 description = "The one production host constructor: profile registration sets, write roots, egress policy, durable receipt log. Surfaces compose through here, never by hand."
 license.workspace = true
 repository.workspace = true
+# Explicit workspace root: inherits workspace package/dependency
+# fields; required while this crate was workspace-excluded, kept
+# so direct --manifest-path builds resolve identically (wave11).
+workspace = "../.."
 
 [features]
 # Test-harness only: exposes FixtureConfig / build_fixture_host so the
@@ -12,6 +16,23 @@ repository.workspace = true
 # evidence store. Production surfaces must NOT enable this feature; the
 # production config type cannot express a fixture store at all.
 fixture-store = []
+# Client/estate boundary (wave11): wg/wp/ts are Zone B proprietary
+# (wreck-govern, wreck-ports, ref-truth-store) and are NOT in the
+# client tree. Default OFF: Full36 registers 215 client codons and
+# reports wg/wp/ts unavailable/DENY (see lib.rs unavailable_codons).
+# The three crates are deliberately NOT declared as optional path
+# deps in this client manifest: cargo resolves optional path/version
+# deps even when the feature is off, so declaring them breaks
+# resolution in a tree where Zone B is absent (proven wave11,
+# cargo 1.99 probe). Private estate overlay ONLY: restore the
+# declaration below and enable the feature in the estate profile:
+#   proprietary-wreck = ["dep:wreck-govern", "dep:wreck-ports", "dep:ref-truth-store"]
+#   wreck-govern = { path = "../wreck-govern", optional = true }
+#   wreck-ports = { path = "../wreck-ports", optional = true }
+#   ref-truth-store = { path = "../ref-truth-store", optional = true }
+# Enabling this feature in the client tree without that overlay is
+# a compile error by design (extern crates absent), never a stub.
+proprietary-wreck = []
 
 [dependencies]
 organelle-host = { workspace = true }
@@ -50,7 +71,8 @@ ref-payout-split = { path = "../ref-payout-split" }
 ref-policy-gate = { path = "../ref-policy-gate" }
 ref-replay-registry = { path = "../ref-replay-registry" }
 ref-template-engine = { path = "../ref-template-engine" }
-ref-truth-store = { path = "../ref-truth-store" }
+# ref-truth-store (ts): Zone B proprietary, proprietary-wreck only
+# (estate overlay declaration in [features] note above).
 ref-pagerank = { path = "../ref-pagerank" }
 ref-string-sim = { path = "../ref-string-sim" }
 ref-rank-fusion = { path = "../ref-rank-fusion" }
@@ -216,8 +238,8 @@ guardwire-graph = { path = "../guardwire-graph" }
 # build1b): cross-repo path dep collided on package pl (organelles
 # vs proof-ledger/rs via wreck-protocol). Vendored closure resolves
 # pl to crates/pl — single instance, self-contained clone.
-wreck-govern = { path = "../wreck-govern" }
-wreck-ports = { path = "../wreck-ports" }
+# wreck-govern (wg) / wreck-ports (wp): Zone B proprietary,
+# proprietary-wreck only (estate overlay declaration above).
 # Typed surface mode (Q5): dispatcher + the two typed organelles.
 organelle-typed = { workspace = true }
 ref-typed-hash = { path = "../ref-typed-hash" }

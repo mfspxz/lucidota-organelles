@@ -2089,7 +2089,6 @@ dependencies = [
  "ref-trigram-search",
  "ref-tropical-belief",
  "ref-tropical-maxplus",
- "ref-truth-store",
  "ref-ttt-linear",
  "ref-typed-commit",
  "ref-typed-hash",
@@ -2106,8 +2105,6 @@ dependencies = [
  "serde_json",
  "twotier",
  "workflow-organelle",
- "wreck-govern",
- "wreck-ports",
 ]
 
 [[package]]
@@ -2165,10 +2162,10 @@ dependencies = [
  "ref-verified-context",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "surface-mcp",
  "surface-rest",
  "surface-unix",
- "wreck-protocol",
 ]
 
 [[package]]
@@ -4572,18 +4569,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ref-truth-store"
-version = "0.1.0"
-dependencies = [
- "hex",
- "organelle-host",
- "organelle-manifest",
- "serde",
- "serde_json",
- "sha2 0.10.9",
-]
-
-[[package]]
 name = "ref-ttt-linear"
 version = "1.0.0"
 dependencies = [
@@ -5575,8 +5560,6 @@ dependencies = [
  "once_cell",
  "rustls",
  "rustls-pki-types",
- "serde",
- "serde_json",
  "url",
  "webpki-roots 0.26.11",
 ]
@@ -6069,85 +6052,6 @@ version = "0.1.0"
 dependencies = [
  "ontology-core",
  "receipt-choke",
-]
-
-[[package]]
-name = "wreck-adapters"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "ureq 2.12.1",
- "wreck-governor",
- "wreck-graph",
- "wreck-protocol",
-]
-
-[[package]]
-name = "wreck-canon"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "wreck-graph",
-]
-
-[[package]]
-name = "wreck-govern"
-version = "0.1.0"
-dependencies = [
- "organelle-host",
- "organelle-manifest",
- "serde",
- "serde_json",
- "wreck-canon",
- "wreck-governor",
- "wreck-graph",
- "wreck-protocol",
-]
-
-[[package]]
-name = "wreck-governor"
-version = "0.1.0"
-dependencies = [
- "pl",
- "serde_json",
- "wreck-graph",
- "wreck-protocol",
-]
-
-[[package]]
-name = "wreck-graph"
-version = "0.1.0"
-dependencies = [
- "ref-code-graph-parse",
- "serde",
- "serde_json",
- "wreck-protocol",
-]
-
-[[package]]
-name = "wreck-ports"
-version = "0.1.0"
-dependencies = [
- "organelle-host",
- "organelle-manifest",
- "serde",
- "serde_json",
- "tempfile",
- "wreck-adapters",
- "wreck-governor",
- "wreck-protocol",
-]
-
-[[package]]
-name = "wreck-protocol"
-version = "0.1.0"
-dependencies = [
- "ontology-core",
- "pl",
- "serde",
- "serde_json",
 ]
 
 [[package]]

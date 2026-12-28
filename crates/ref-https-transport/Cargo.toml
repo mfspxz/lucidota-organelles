@@ -5,6 +5,10 @@ edition = "2021"
 description = "Production HTTPS transport organelle (ureq/rustls native; host fetch on wasm)"
 license.workspace = true
 repository.workspace = true
+# Explicit workspace root: inherits workspace package/dependency
+# fields; required while this crate was workspace-excluded, kept
+# so direct --manifest-path builds resolve identically (wave11).
+workspace = "../.."
 
 [features]
 default = ["organelle", "native"]

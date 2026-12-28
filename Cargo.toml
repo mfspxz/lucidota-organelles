@@ -230,9 +230,21 @@ members = [
     "crates/cute-city-validator",
     "crates/recursive-repr",
     "crates/twotier",
+    # Wave11 client boundary: these four were excluded only because
+    # they path-depended on Zone B proprietary crates. With
+    # proprietary-wreck default-off (composition) and wreck-protocol
+    # replaced by sha2 (equivalence), they are plain client crates
+    # and workspace members; excluded + workspace inheritance made
+    # resolution fail and equivalence unreachable. Zone B crates
+    # (wreck-*, ref-truth-store) are absent from the client tree
+    # and are not members; estate overlay re-adds them privately.
+    "crates/ref-https-transport",
+    "crates/ref-code-graph-parse",
+    "crates/organelle-composition",
+    "crates/organelle-equivalence",
 ]
 resolver = "2"
-exclude = ["crates/ref-https-transport", "crates/ref-code-graph-parse", "crates/organelle-equivalence", "crates/organelle-composition", "order17-bench"]
+exclude = ["order17-bench"]
 
 [workspace.package]
 license = "Apache-2.0"

@@ -5,8 +5,9 @@
 //! receipts.
 
 use organelle_composition::{
-    build_production_host, profile_codons, EvidenceStore, ProductionConfig, Profile,
-    FULL_ONLY_CODONS,
+    build_production_host, profile_codons, unavailable_codons, EvidenceStore, ProductionConfig,
+    Profile, FULL36_CLIENT_CODON_COUNT, FULL36_ESTATE_CODON_COUNT, FULL_ONLY_CODONS,
+    PROPRIETARY_WRECK_CODONS, PROPRIETARY_WRECK_ENABLED,
 };
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -261,9 +262,32 @@ fn full36_registers_pl_and_mcp13_does_not() {
     let mcp = build_production_host(config(&dir_mcp, Profile::Mcp13)).unwrap();
     assert!(full.registered_codons().iter().any(|c| c == "pl"));
     assert!(full.registered_codons().iter().any(|c| c == "pf"));
-    assert!(full.registered_codons().iter().any(|c| c == "wg"));
-    assert!(full.registered_codons().iter().any(|c| c == "wp"));
-    assert_eq!(full.registered_codons().len(), 218);
+    // Wave11 client boundary: wg/wp/ts register only in estate
+    // builds (proprietary-wreck on, 218); client builds report
+    // them unavailable/DENY and register 215. Labelled counts.
+    if PROPRIETARY_WRECK_ENABLED {
+        for codon in PROPRIETARY_WRECK_CODONS {
+            assert!(
+                full.registered_codons().iter().any(|c| c == codon),
+                "estate build must register {codon}"
+            );
+        }
+        assert_eq!(full.registered_codons().len(), FULL36_ESTATE_CODON_COUNT);
+        assert!(unavailable_codons(Profile::Full36).is_empty());
+    } else {
+        for codon in PROPRIETARY_WRECK_CODONS {
+            assert!(
+                !full.registered_codons().iter().any(|c| c == codon),
+                "client build must not register {codon}"
+            );
+        }
+        assert_eq!(full.registered_codons().len(), FULL36_CLIENT_CODON_COUNT);
+        assert_eq!(
+            unavailable_codons(Profile::Full36),
+            &PROPRIETARY_WRECK_CODONS
+        );
+    }
+    assert!(unavailable_codons(Profile::Mcp13).is_empty());
     assert!(!mcp.registered_codons().iter().any(|c| c == "pl"));
     assert_eq!(mcp.registered_codons().len(), 13);
     cleanup(&dir_full);
@@ -272,11 +296,22 @@ fn full36_registers_pl_and_mcp13_does_not() {
 
 #[test]
 fn full36_refuses_without_wreck_seal_key() {
+    // Estate build: seal key required, refusal names it. Client
+    // build: no wg/wp to seal, Full36 composes without a key and
+    // wg/wp/ts are unavailable/DENY (wave11 client boundary).
     let dir = tmpdir("wg-nokey");
     let mut cfg = config(&dir, Profile::Full36);
     cfg.wreck_seal_key = None;
-    let err = build_production_host(cfg).err().expect("must refuse");
-    assert!(err.contains("wreck_seal_key"), "{err}");
+    if PROPRIETARY_WRECK_ENABLED {
+        let err = build_production_host(cfg).err().expect("must refuse");
+        assert!(err.contains("wreck_seal_key"), "{err}");
+    } else {
+        let host = build_production_host(cfg).unwrap();
+        assert_eq!(host.registered_codons().len(), FULL36_CLIENT_CODON_COUNT);
+        for codon in PROPRIETARY_WRECK_CODONS {
+            assert!(!host.registered_codons().iter().any(|c| c == codon));
+        }
+    }
     let dir_mcp = tmpdir("wg-mcp13");
     let mut cfg = config(&dir_mcp, Profile::Mcp13);
     cfg.wreck_seal_key = None;

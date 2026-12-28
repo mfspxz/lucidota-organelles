@@ -32,7 +32,17 @@
 //!   `Provisioned` — a fixture store is unrepresentable in
 //!   [`ProductionConfig`]. The harness fixture path lives behind the
 //!   `fixture-store` cargo feature ([`FixtureConfig`]), which
-//!   production surfaces must not enable.
+//!   production surfaces must not enable;
+//! - `wg`/`wp`/`ts` are Zone B proprietary (wreck-govern,
+//!   wreck-ports, ref-truth-store) behind the default-off
+//!   `proprietary-wreck` cargo feature (wave11 client boundary).
+//!   Client build (feature off): Full36 registers the 215 client
+//!   codons and reports `wg`/`wp`/`ts` explicitly unavailable/DENY
+//!   via [`unavailable_codons`] plus a startup log line — never a
+//!   stub, never counted. Estate build (feature on, private
+//!   overlay deps declared): Full36 registers all 218 estate
+//!   codons. Denominators are labelled client (215) vs estate
+//!   (218) everywhere; a bare count is not a claim.
 
 use organelle_host::{quarantine_path, EgressPolicy, Host, HostRef, RecoveryOutcome};
 
@@ -68,6 +78,10 @@ pub enum Profile {
     ///     `wg` registers only via `govern_organelle_with_key` with an
     ///     explicit seal key from controlled custody (sovereignty
     ///     build 1); no env/default key fallback in composition.
+    ///     `wg`/`wp`/`ts` register only with the `proprietary-wreck`
+    ///     feature (estate build, 218 codons); without it (client
+    ///     build, 215 codons) they are unavailable/DENY, see
+    ///     [`unavailable_codons`].
     Full36,
     /// The 13 organelles the MCP stdio bin shipped with (12 original +
     /// ontology judge).
@@ -79,8 +93,50 @@ pub const MCP13_CODONS: [&str; 13] = [
     "kv", "hf", "tt", "jv", "hs", "to", "gp", "la", "nt", "se", "mc", "fc", "oj",
 ];
 
-/// Codons registered by [`Profile::Full36`], in registration order.
-pub const FULL36_CODONS: [&str; 218] = [
+/// Zone B proprietary codons, registered only with the
+/// `proprietary-wreck` feature (estate build). In the client build
+/// they are unavailable/DENY: not registered, not stubbed, not
+/// counted in any client denominator.
+pub const PROPRIETARY_WRECK_CODONS: [&str; 3] = ["wg", "wp", "ts"];
+
+/// Whether this build carries the Zone B proprietary organelles.
+pub const PROPRIETARY_WRECK_ENABLED: bool = cfg!(feature = "proprietary-wreck");
+
+/// Full36 denominator, estate build (proprietary-wreck on).
+pub const FULL36_ESTATE_CODON_COUNT: usize = 218;
+/// Full36 denominator, client build (proprietary-wreck off):
+/// estate 218 minus wg/wp/ts. Labelled counts only — never report
+/// a Full36 count without naming client vs estate.
+pub const FULL36_CLIENT_CODON_COUNT: usize = 215;
+
+/// Const-filter the proprietary codons out of a declared codon
+/// array, preserving registration order. Panics at compile time
+/// if the output length does not match exactly.
+const fn without_proprietary_codons<const N: usize, const M: usize>(
+    src: [&'static str; N],
+) -> [&'static str; M] {
+    let mut out = [""; M];
+    let mut i = 0;
+    let mut j = 0;
+    while i < N {
+        let codon = src[i];
+        let b = codon.as_bytes();
+        let proprietary = b.len() == 2
+            && ((b[0] == b'w' && (b[1] == b'g' || b[1] == b'p')) || (b[0] == b't' && b[1] == b's'));
+        if !proprietary {
+            out[j] = codon;
+            j += 1;
+        }
+        i += 1;
+    }
+    assert!(j == M);
+    out
+}
+
+/// Codons registered by [`Profile::Full36`] in the estate build
+/// (proprietary-wreck on), in registration order. The client
+/// build's set is this minus [`PROPRIETARY_WRECK_CODONS`].
+const FULL36_CODONS_ESTATE: [&str; 218] = [
     "kv", "hf", "tt", "jv", "hs", "to", "gp", "la", "nt", "se", "mc", "fc", // original 12
     "ks", "cb", "ml", "ev", "eg", "cv", // lane-9 credential + integrity-gate shells
     "bq", "cs", "cg", "dd", "ew", "es", "gs", "gd", "ht", "lq", "m0", "ot", "ps", "pg", "rr", "tj",
@@ -121,10 +177,20 @@ pub const FULL36_CODONS: [&str; 218] = [
     "bb", "lw", "ci", // wave8 registry residual: babel row184 / lowland row188 / router-capindex row182 (recovered source byte-identical to scratch)
 ];
 
-/// The declared profile delta (103): codons Full36 registers that Mcp13
-/// does not. The codon-set equality test pins
-/// `registered(Full36) - registered(Mcp13) == FULL_ONLY_CODONS`.
-pub const FULL_ONLY_CODONS: [&str; 205] = [
+/// Codons registered by [`Profile::Full36`] in THIS build, in
+/// registration order: 218 estate (proprietary-wreck on) or 215
+/// client (off, wg/wp/ts unavailable/DENY).
+#[cfg(feature = "proprietary-wreck")]
+pub const FULL36_CODONS: [&str; 218] = FULL36_CODONS_ESTATE;
+#[cfg(not(feature = "proprietary-wreck"))]
+pub const FULL36_CODONS: [&str; 215] = without_proprietary_codons(FULL36_CODONS_ESTATE);
+
+/// The declared profile delta: codons Full36 registers that Mcp13
+/// does not, estate build (205; client build 202, wg/wp/ts out).
+/// The codon-set equality test pins
+/// `registered(Full36) - registered(Mcp13) == FULL_ONLY_CODONS`
+/// in whichever build it runs.
+const FULL_ONLY_CODONS_ESTATE: [&str; 205] = [
     "ks", "cb", "ml", "ev", "eg", "cv", "bq", "cs", "cg", "dd", "ew", "es", "gs", "gd", "ht", "lq",
     "m0", "ot", "ps", "pg", "rr", "tj", "vc", "cr", "pl", "pf", "wg", "wp", "ts", "pr", "ss",
     "rf", "uf", "cu", "kc", "ld", "bw", "br", "vf", "pe", "au", "bo", "ce", "ep", "cc", "lp",
@@ -152,11 +218,31 @@ pub const FULL_ONLY_CODONS: [&str; 205] = [
     "bb", "lw", "ci", // wave8 registry residual babel/lowland/router-capindex rows 184/188/182
 ];
 
-/// The declared codon set for a profile, in registration order.
+/// Profile delta in THIS build: 205 estate / 202 client.
+#[cfg(feature = "proprietary-wreck")]
+pub const FULL_ONLY_CODONS: [&str; 205] = FULL_ONLY_CODONS_ESTATE;
+#[cfg(not(feature = "proprietary-wreck"))]
+pub const FULL_ONLY_CODONS: [&str; 202] = without_proprietary_codons(FULL_ONLY_CODONS_ESTATE);
+
+/// The declared codon set for a profile in THIS build, in
+/// registration order (Full36: 218 estate / 215 client).
 pub fn profile_codons(profile: Profile) -> &'static [&'static str] {
     match profile {
         Profile::Full36 => &FULL36_CODONS,
         Profile::Mcp13 => &MCP13_CODONS,
+    }
+}
+
+/// Codons in the estate profile set that THIS build explicitly
+/// does not register: `wg`/`wp`/`ts` unavailable/DENY in the
+/// client build (proprietary-wreck off, Full36 only). Empty in
+/// the estate build and for Mcp13 (which never carried them).
+/// Invocation of an unavailable codon is denied as unregistered;
+/// there is no stub organelle behind these names.
+pub fn unavailable_codons(profile: Profile) -> &'static [&'static str] {
+    match profile {
+        Profile::Full36 if !PROPRIETARY_WRECK_ENABLED => &PROPRIETARY_WRECK_CODONS,
+        _ => &[],
     }
 }
 
@@ -226,10 +312,14 @@ pub struct ProductionConfig {
     /// Mcp13 does not register `pl` and may leave this `None`.
     pub pl_ledger_path: Option<PathBuf>,
     /// WRECK governor (`wg`) seal key from controlled custody.
-    /// Required iff `profile` is [`Profile::Full36`]: the
-    /// constructor refuses Full36 without it. No env/default
-    /// fallback in composition — the env parser reads
-    /// `WRECK_SEAL_KEY` (64 hex) into this field or refuses.
+    /// Required iff `profile` is [`Profile::Full36`] AND this is
+    /// an estate build (`proprietary-wreck` on): the constructor
+    /// refuses estate Full36 without it. No env/default fallback
+    /// in composition — the env parser reads `WRECK_SEAL_KEY`
+    /// (64 hex) into this field or refuses. Client build
+    /// (feature off) registers no `wg`/`wp`: the key is not
+    /// required, and a supplied key is logged as unused with
+    /// wg/wp/ts unavailable/DENY, never silently dropped.
     /// Mcp13 does not register `wg`/`wp` and may leave `None`.
     pub wreck_seal_key: Option<[u8; 32]>,
     /// Row-30 `vc` trust enrollment. `Some` registers
@@ -264,7 +354,10 @@ pub struct FixtureConfig {
     /// registers gated exactly as in production); must resolve
     /// under a write root or composition refuses.
     pub pl_ledger_path: PathBuf,
-    /// Fixture seal key for `wg` (fixture host is Full36).
+    /// Fixture seal key for `wg` (fixture host is Full36). Only
+    /// consumed in estate builds (`proprietary-wreck` on); in the
+    /// client build wg/wp/ts are unavailable/DENY and the key is
+    /// unused (field kept so harness constructors do not fork).
     pub wreck_seal_key: [u8; 32],
     pub write_roots: Vec<PathBuf>,
     pub egress_allowlist: Vec<String>,
@@ -311,9 +404,12 @@ pub fn build_production_host(cfg: ProductionConfig) -> Result<Arc<Host>, String>
                 .to_string(),
         );
     }
-    if cfg.profile == Profile::Full36 && cfg.wreck_seal_key.is_none() {
+    if PROPRIETARY_WRECK_ENABLED
+        && cfg.profile == Profile::Full36
+        && cfg.wreck_seal_key.is_none()
+    {
         return Err(
-            "production composition: wreck_seal_key is required for profile full36 (wg registers gated on an explicit seal key from controlled custody; WRECK_SEAL_KEY env, no default)"
+            "production composition: wreck_seal_key is required for profile full36 in estate builds (proprietary-wreck on; wg registers gated on an explicit seal key from controlled custody; WRECK_SEAL_KEY env, no default)"
                 .to_string(),
         );
     }
@@ -639,21 +735,43 @@ fn register_profile(host: &Host, params: RegisterParams) -> Result<(), String> {
             "pf",
             guardwire_graph::fence::organelle(pl_ledger.to_path_buf())
         );
-        // wg/wp: WRECK change governance + execution ports
-        // (sovereignty build 1). wg only via the key-carrying
+        // wg/wp/ts: Zone B proprietary (wave11 client boundary).
+        // Estate build only (proprietary-wreck feature + private
+        // overlay deps). wg/wp: WRECK change governance + execution
+        // ports (sovereignty build 1); wg only via the key-carrying
         // constructor — composition never reads WRECK_SEAL_KEY
         // itself and never defaults a key. wp ops are
         // capability-gated in-manifest (wp.workspace/wp.merge/
         // wp.tokens); workspaces are organelle-owned temp dirs.
-        let seal_key = wreck_seal_key.ok_or_else(|| {
-            "composition: wreck_seal_key is required for profile full36".to_string()
-        })?;
-        reg!("wg", wreck_govern::govern_organelle_with_key(seal_key));
-        reg!("wp", wreck_ports::ports_organelle_with_key(seal_key));
         // ts: truth-store, plain organelle (in-memory; upsert is
-        // Write+ts.write in-manifest). Was one of three organelles
-        // outside the membrane; registering closes that gap.
-        reg!("ts", ref_truth_store::organelle());
+        // Write+ts.write in-manifest).
+        #[cfg(feature = "proprietary-wreck")]
+        {
+            let seal_key = wreck_seal_key.ok_or_else(|| {
+                "composition: wreck_seal_key is required for profile full36 in estate builds (proprietary-wreck on)"
+                    .to_string()
+            })?;
+            reg!("wg", wreck_govern::govern_organelle_with_key(seal_key));
+            reg!("wp", wreck_ports::ports_organelle_with_key(seal_key));
+            reg!("ts", ref_truth_store::organelle());
+        }
+        // Client build: wg/wp/ts unavailable/DENY — not registered,
+        // no stub, invocation denied as unregistered. Labelled
+        // denominator logged at every Full36 startup; a supplied
+        // seal key is named unused, never silently dropped.
+        #[cfg(not(feature = "proprietary-wreck"))]
+        {
+            eprintln!(
+                "composition: proprietary-wreck OFF (client build): wg/wp/ts unavailable/DENY (Zone B proprietary, not registered); Full36 registers {} client codons (estate denominator {}){}",
+                FULL36_CLIENT_CODON_COUNT,
+                FULL36_ESTATE_CODON_COUNT,
+                if wreck_seal_key.is_some() {
+                    "; supplied wreck_seal_key unused"
+                } else {
+                    ""
+                }
+            );
+        }
         // Algo batch1 (all-night lane E): ReadOnly deterministic
         // algorithm organelles, no caps, no state.
         reg!("pr", ref_pagerank::organelle());
@@ -922,8 +1040,11 @@ pub struct EnvConfig {
 /// for `mcp13`, empty always refused. The constructor additionally
 /// refuses a ledger path outside the write roots.
 /// `WRECK_SEAL_KEY` (64 hex) required iff resolved profile is
-/// `full36` including defaulted; malformed always refused,
-/// including for `mcp13` when present (fail-closed custody).
+/// `full36` (including defaulted) in an estate build
+/// (`proprietary-wreck` on); in the client build it is optional
+/// (wg/wp/ts unavailable/DENY, supplied key logged unused at
+/// startup). Malformed always refused, including for `mcp13`
+/// when present (fail-closed custody).
 /// Row-30 `vc` trust (optional enrollment, fail-closed):
 /// `ORGANELLE_VC_TRUST_FILE` (path to trust JSON) XOR
 /// `ORGANELLE_VC_TRUST_JSON` (inline trust JSON); both set, empty,
@@ -1037,9 +1158,9 @@ pub fn production_config_from_map(
             key.copy_from_slice(&bytes);
             Some(key)
         }
-        None if profile == Profile::Full36 => {
+        None if profile == Profile::Full36 && PROPRIETARY_WRECK_ENABLED => {
             return Err(
-                "WRECK_SEAL_KEY is required for profile full36 (wg seal key custody, no silent default)"
+                "WRECK_SEAL_KEY is required for profile full36 in estate builds (proprietary-wreck on; wg seal key custody, no silent default)"
                     .into(),
             )
         }

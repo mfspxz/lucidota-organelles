@@ -5,6 +5,10 @@ edition = "2021"
 description = "Rust source parsing to a code graph (syn-based, tree-sitter replacement)"
 license.workspace = true
 repository.workspace = true
+# Explicit workspace root: inherits workspace package/dependency
+# fields; required while this crate was workspace-excluded, kept
+# so direct --manifest-path builds resolve identically (wave11).
+workspace = "../.."
 
 [features]
 default = ["organelle"]

@@ -30,6 +30,7 @@
 //! asserted or changed here beyond the existing pin (S3 gate).
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 fn parse(s: &str) -> Value {
     serde_json::from_str(s).unwrap()
@@ -351,7 +352,9 @@ fn s1_sha256_hex_shims_differential() {
         assert_eq!(ontology_core::sha256_hex(data), *sha);
         assert_eq!(organelle_manifest::sha256_hex(data), *sha);
         assert_eq!(ref_guards::replay::sha256_hex(data), *sha);
-        assert_eq!(wreck_protocol::sha256_hex(data), *sha);
+        // Audited sha2 crate replaces Zone B wreck_protocol::sha256_hex
+        // (wave11 client boundary); golden vectors unchanged.
+        assert_eq!(hex::encode(Sha256::digest(data)), *sha);
         assert_eq!(ontology_core::hex(&graphapp::sha256::sha256(data)), *sha);
         assert_eq!(graphapp::util::hex32(&ontology_core::sha256(data)), *sha);
     }
