@@ -7,6 +7,8 @@ use organelle_manifest::{
 use serde::Serialize;
 use serde_json::Value;
 use std::sync::Arc;
+
+type ScoreFn = fn(&ScoredCandidate) -> f64;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
@@ -22,6 +24,7 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
         })
         .collect()
 }
+#[allow(dead_code)] // template helper retained for parity/future ops
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
         .ok_or_else(|| err("number array required"))?
@@ -271,9 +274,8 @@ fn score_raw_l3(c: &ScoredCandidate) -> f64 {
     c.raw_l3 as f64
 }
 
-fn three_hop_input(
-    input: &Value,
-) -> Result<(usize, Vec<(u32, u32, u8)>, Vec<String>, Vec<u32>), OrganelleError> {
+type ThreeHopInput = (usize, Vec<(u32, u32, u8)>, Vec<String>, Vec<u32>);
+fn three_hop_input(input: &Value) -> Result<ThreeHopInput, OrganelleError> {
     let n = input["n"].as_u64().ok_or_else(|| err("n required"))? as usize;
     if n > 1_000_000 {
         return Err(err("n out of range"));
@@ -368,7 +370,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     _ => return Err(err("positive must be ints")),
                 }
             }
-            let models: [(&str, fn(&ScoredCandidate) -> f64); 4] = [
+            let models: [(&str, ScoreFn); 4] = [
                 ("l3-norm", score_l3_norm),
                 ("l3-ra", score_l3_ra),
                 ("katz3", score_katz3),

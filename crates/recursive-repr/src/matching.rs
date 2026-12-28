@@ -83,6 +83,7 @@ impl<'a> Matcher<'a> {
         self.search(cond, instance, &order, 0, &mut assign, &mut used, depth)
     }
 
+    #[allow(clippy::too_many_arguments)] // private state-step fn; param struct would be a refactor
     fn search(
         &self,
         cond: &MicroGraph,

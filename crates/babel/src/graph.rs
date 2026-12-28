@@ -112,7 +112,7 @@ impl Graph {
 /// uses a different algorithm from the cycle subject).
 pub fn partition_of(arcs: &[(u32, u32)], n: u32) -> Vec<Vec<u32>> {
     let mut parent: Vec<u32> = (0..n).collect();
-    fn find(parent: &mut Vec<u32>, mut x: u32) -> u32 {
+    fn find(parent: &mut [u32], mut x: u32) -> u32 {
         while parent[x as usize] != x {
             let p = parent[x as usize];
             parent[x as usize] = parent[p as usize];

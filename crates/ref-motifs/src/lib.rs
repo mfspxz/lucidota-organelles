@@ -157,6 +157,7 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
         und_typed,
     })
 }
+#[allow(dead_code)] // template helper retained for parity/future ops
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
     v.as_array()
         .ok_or_else(|| err("string array required"))?
@@ -168,6 +169,7 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
         })
         .collect()
 }
+#[allow(dead_code)] // template helper retained for parity/future ops
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
         .ok_or_else(|| err("number array required"))?
@@ -344,8 +346,7 @@ pub fn vf2_match(g: &Graph, pattern: &Pattern, cap: usize, sample_cap: usize) ->
                 }
             }
         }
-        for ci in next_ci..cands.len() {
-            let t = cands[ci];
+        for (ci, &t) in cands.iter().enumerate().skip(next_ci) {
             if t < lo || t >= hi {
                 continue;
             }

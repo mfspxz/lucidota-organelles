@@ -131,8 +131,8 @@ fn semiseparable(
                         .collect()
                 })
                 .collect();
-            for k in j + 1..=i {
-                p = matmul(&a_seq[k], &p);
+            for ak in a_seq.iter().take(i + 1).skip(j + 1) {
+                p = matmul(ak, &p);
             }
             // (C_i @ P @ B_j).squeeze(): C (1,state), B (state,1)
             let cp = matmul(&c_seq[i], &p);

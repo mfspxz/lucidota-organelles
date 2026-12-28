@@ -115,7 +115,7 @@ pub fn communities(input: &Value) -> Result<Value, OrganelleError> {
     for _ in 0..max_iter {
         rounds += 1;
         let mut next = labels.clone();
-        for i in 0..g.nodes.len() {
+        for (i, slot) in next.iter_mut().enumerate().take(g.nodes.len()) {
             if g.adj[i].is_empty() {
                 continue;
             } // isolated node keeps own label
@@ -130,7 +130,7 @@ pub fn communities(input: &Value) -> Result<Value, OrganelleError> {
                     best = Some((lab, *w));
                 }
             }
-            next[i] = best.unwrap().0.to_string();
+            *slot = best.unwrap().0.to_string();
         }
         if next == labels {
             converged = true;

@@ -133,6 +133,7 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
         und_typed,
     })
 }
+#[allow(dead_code)] // template helper retained for parity/future ops
 fn series_from_input(input: &Value) -> Result<Vec<f64>, OrganelleError> {
     let a = input["series"]
         .as_array()
@@ -308,10 +309,11 @@ pub fn find_bridges(g: &Graph) -> Vec<(u32, u32)> {
     find_bridges_from_pairs(g.n_nodes(), &undirected_pairs(g))
 }
 
+pub type EdgeTriple = (u32, u32, u8);
 /// Stratified 10% holdout by predicate, DETERMINISTIC: predicates are
 /// visited in ascending id order (BTreeMap), each shuffled with the seeded
 /// RNG. W1's version iterated a `HashMap`, whose order varies per process.
-pub fn stratified_holdout(g: &Graph, seed: u64) -> (Vec<(u32, u32, u8)>, Vec<(u32, u32, u8)>) {
+pub fn stratified_holdout(g: &Graph, seed: u64) -> (Vec<EdgeTriple>, Vec<EdgeTriple>) {
     let pairs = undirected_pairs(g);
     let mut by_pred: BTreeMap<u8, Vec<(u32, u32, u8)>> = BTreeMap::new();
     for p in pairs {

@@ -7,6 +7,8 @@ use organelle_manifest::{
 use serde::Serialize;
 use serde_json::Value;
 use std::sync::Arc;
+
+type ScoredLink = (u32, u32, f64, f64, f64, usize);
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
@@ -157,6 +159,7 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
         und_typed,
     })
 }
+#[allow(dead_code)] // template helper retained for parity/future ops
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
     v.as_array()
         .ok_or_else(|| err("string array required"))?
@@ -168,6 +171,7 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
         })
         .collect()
 }
+#[allow(dead_code)] // template helper retained for parity/future ops
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
         .ok_or_else(|| err("number array required"))?
@@ -411,8 +415,8 @@ fn auc(pos: &[f64], neg: &[f64]) -> f64 {
             j += 1;
         }
         let avg_rank = (i + j + 1) as f64 / 2.0; // 1-based ranks
-        for k in i..j {
-            if all[k].1 {
+        for item in all.iter().take(j).skip(i) {
+            if item.1 {
                 rank_sum_pos += avg_rank;
             }
         }
@@ -495,7 +499,7 @@ pub fn evaluate(g: &Graph, seed: u64) -> LinkPredEval {
         idx.truncate(held_in_cand * NEG_PER_POS);
         idx
     };
-    let pos_scores = |col: fn(&(u32, u32, f64, f64, f64, usize)) -> f64| -> (Vec<f64>, Vec<f64>) {
+    let pos_scores = |col: fn(&ScoredLink) -> f64| -> (Vec<f64>, Vec<f64>) {
         let pos: Vec<f64> = scored
             .iter()
             .filter(|(a, b, _, _, _, _)| held_set.contains(&(*a, *b)))
@@ -505,7 +509,7 @@ pub fn evaluate(g: &Graph, seed: u64) -> LinkPredEval {
         (pos, neg)
     };
 
-    let precision_at = |col: fn(&(u32, u32, f64, f64, f64, usize)) -> f64, k: usize| -> f64 {
+    let precision_at = |col: fn(&ScoredLink) -> f64, k: usize| -> f64 {
         let mut idx: Vec<usize> = (0..scored.len()).collect();
         idx.sort_by(|&x, &y| {
             col(&scored[y])
@@ -526,7 +530,7 @@ pub fn evaluate(g: &Graph, seed: u64) -> LinkPredEval {
     };
 
     let models = ["common-neighbours", "adamic-adar", "resource-allocation"];
-    let cols: [fn(&(u32, u32, f64, f64, f64, usize)) -> f64; 3] = [|s| s.2, |s| s.3, |s| s.4];
+    let cols: [fn(&ScoredLink) -> f64; 3] = [|s| s.2, |s| s.3, |s| s.4];
     let mut evals = Vec::new();
     for (mi, model) in models.iter().enumerate() {
         let (pos, neg) = pos_scores(cols[mi]);
@@ -579,7 +583,7 @@ pub fn predict(g: &Graph, seed: u64, date: &str, run_id: &str) -> Vec<PredictedL
     }
 
     let models = ["common-neighbours", "adamic-adar", "resource-allocation"];
-    let cols: [fn(&(u32, u32, f64, f64, f64, usize)) -> f64; 3] = [|s| s.2, |s| s.3, |s| s.4];
+    let cols: [fn(&ScoredLink) -> f64; 3] = [|s| s.2, |s| s.3, |s| s.4];
     let mut out: Vec<PredictedLink> = Vec::new();
     // Dedup across models: keep the best (model, score) per pair by AA rank
     // order — simplest: emit per-model top lists, dedup by pair keeping the

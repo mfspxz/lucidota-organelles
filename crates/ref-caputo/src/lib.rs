@@ -125,8 +125,8 @@ fn gamma_lanczos(z0: f64) -> f64 {
     }
     let z = z0 - 1.0;
     let mut x = C[0];
-    for i in 1..9 {
-        x += C[i] / (z + i as f64);
+    for (i, &c) in C.iter().enumerate().skip(1) {
+        x += c / (z + i as f64);
     }
     let t = z + 7.5;
     (2.0 * std::f64::consts::PI).sqrt() * t.powf(z + 0.5) * (-t).exp() * x

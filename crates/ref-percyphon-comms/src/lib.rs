@@ -103,7 +103,11 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
-const SIGNALS: [(&str, &[(&str, &[&str])]); 5] = [
+type SignalGroup = (
+    &'static str,
+    &'static [(&'static str, &'static [&'static str])],
+);
+const SIGNALS: [SignalGroup; 5] = [
     (
         "vpn",
         &[

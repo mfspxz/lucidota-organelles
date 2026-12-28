@@ -188,6 +188,7 @@ fn mv_mul(a: &Mv, b: &Mv) -> Mv {
     }
     mv_clean(r)
 }
+#[allow(dead_code)] // template helper retained for parity/future ops
 fn mv_inner(a: &Mv, b: &Mv) -> Mv {
     mv_scale(&mv_add(&mv_mul(a, b), &mv_mul(b, a)), 0.5)
 }
@@ -204,6 +205,7 @@ fn mv_reverse(a: &Mv) -> Mv {
         })
         .collect()
 }
+#[allow(dead_code)] // template helper retained for parity/future ops
 fn mv_grade(a: &Mv, k: usize) -> Mv {
     a.iter()
         .filter(|(b, _)| b.len() == k)

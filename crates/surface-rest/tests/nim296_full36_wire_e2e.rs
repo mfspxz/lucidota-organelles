@@ -16,7 +16,7 @@
 //! skipped with that label; estate Full36 (218) runs it in full.
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 const TEST_KEY_HEX: &str = "0000000000000000000000000000000000000000000000000000000000000000";
@@ -166,7 +166,7 @@ fn call(
     }
 }
 const NONE: &[&str] = &[];
-fn cases(root: &PathBuf) -> Vec<Case> {
+fn cases(root: &Path) -> Vec<Case> {
     let templates = root.join("templates").to_string_lossy().to_string();
     let policy = json!({"on_empty":"deny","on_missing_input":"fail","gates":[
         {"name":"QUOTA","predicates":[

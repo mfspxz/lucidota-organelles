@@ -201,14 +201,14 @@ fn solve_linear(a: &[Vec<f64>], b: &[f64]) -> Result<Vec<f64>, OrganelleError> {
         for v in m[col].iter_mut() {
             *v /= d;
         }
-        for row in 0..n {
+        let pivot_row = m[col].clone();
+        for (row, m_row) in m.iter_mut().enumerate().take(n) {
             if row == col {
                 continue;
             }
-            let factor = m[row][col];
-            for j in 0..=n {
-                let mc = m[col][j];
-                m[row][j] -= factor * mc;
+            let factor = m_row[col];
+            for (dst, &mc) in m_row.iter_mut().zip(&pivot_row).take(n + 1) {
+                *dst -= factor * mc;
             }
         }
     }
@@ -228,8 +228,8 @@ fn fit(
     }
     let hs: Vec<u128> = points.iter().map(|p| phash(p)).collect();
     let mut k = kernel(points, &hs, ee, eh, 64.0)?;
-    for i in 0..k.len() {
-        k[i][i] += ridge;
+    for (i, row) in k.iter_mut().enumerate() {
+        row[i] += ridge;
     }
     Ok((hs, solve_linear(&k, values)?))
 }

@@ -85,8 +85,8 @@ fn decay(input: &Value) -> Result<f64, OrganelleError> {
 fn simrank(g: &Graph, c: f64) -> (Vec<Vec<f64>>, usize, f64) {
     let n = g.nodes.len();
     let mut s = vec![vec![0.0; n]; n];
-    for i in 0..n {
-        s[i][i] = 1.0;
+    for (i, row) in s.iter_mut().enumerate() {
+        row[i] = 1.0;
     }
     let mut delta = f64::INFINITY;
     let mut iter = 0;
@@ -94,14 +94,14 @@ fn simrank(g: &Graph, c: f64) -> (Vec<Vec<f64>>, usize, f64) {
         iter += 1;
         let mut next = vec![vec![0.0; n]; n];
         delta = 0.0;
-        for a in 0..n {
-            next[a][a] = 1.0;
-            for b in 0..n {
+        for (a, next_row) in next.iter_mut().enumerate() {
+            next_row[a] = 1.0;
+            for (b, slot) in next_row.iter_mut().enumerate() {
                 if a == b {
                     continue;
                 }
                 if g.inn[a].is_empty() || g.inn[b].is_empty() {
-                    next[a][b] = 0.0;
+                    *slot = 0.0;
                     continue;
                 }
                 let mut sum = 0.0;
@@ -110,7 +110,7 @@ fn simrank(g: &Graph, c: f64) -> (Vec<Vec<f64>>, usize, f64) {
                         sum += s[u][v];
                     }
                 }
-                next[a][b] = c * sum / (g.inn[a].len() * g.inn[b].len()) as f64;
+                *slot = c * sum / (g.inn[a].len() * g.inn[b].len()) as f64;
             }
         }
         for a in 0..n {
@@ -147,9 +147,9 @@ pub fn similarity(input: &Value) -> Result<Value, OrganelleError> {
             }
         }
         None => {
-            for a in 0..g.nodes.len() {
-                for b in (a + 1)..g.nodes.len() {
-                    rows.push(serde_json::json!({"a": g.nodes[a], "b": g.nodes[b], "similarity": s[a][b]}));
+            for (a, (na, s_row)) in g.nodes.iter().zip(&s).enumerate() {
+                for (nb, &sim) in g.nodes.iter().zip(s_row).skip(a + 1) {
+                    rows.push(serde_json::json!({"a": na, "b": nb, "similarity": sim}));
                 }
             }
         }

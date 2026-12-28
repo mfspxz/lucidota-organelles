@@ -117,6 +117,7 @@ fn cx_abs(a: Cx) -> f64 {
     (a.0 * a.0 + a.1 * a.1).sqrt()
 }
 // Symmetric Jacobi eigendecomposition: returns (eigenvalues, V columns).
+#[allow(clippy::needless_range_loop)] // matrix coordinates: simultaneous row/col mutation
 fn jacobi_eig(a_in: &[Vec<f64>]) -> (Vec<f64>, Vec<Vec<f64>>) {
     let n = a_in.len();
     let mut a = a_in.to_vec();
@@ -164,6 +165,7 @@ fn jacobi_eig(a_in: &[Vec<f64>]) -> (Vec<f64>, Vec<Vec<f64>>) {
 // Complex QR iteration with Wilkinson shift for eigenvalues+vectors of
 // small dense real matrix. Returns (eigenvalues, W columns as rows-major
 // matrix W[row][col]).
+#[allow(clippy::needless_range_loop)] // matrix coordinates: simultaneous row/col mutation
 fn cx_eig(a_in: &[Vec<f64>]) -> (Vec<Cx>, Vec<Vec<Cx>>) {
     let n = a_in.len();
     if n == 1 {
@@ -403,11 +405,9 @@ fn cx_mat_json(m: &[Vec<Cx>]) -> Value {
             .collect::<Vec<_>>())
         .collect::<Vec<_>>())
 }
-fn dmd(
-    x: &[Vec<f64>],
-    xp: &[Vec<f64>],
-    rank: usize,
-) -> Result<(Vec<Cx>, Vec<Vec<Cx>>, Vec<Vec<Cx>>, usize), OrganelleError> {
+type DmdResult = (Vec<Cx>, Vec<Vec<Cx>>, Vec<Vec<Cx>>, usize);
+#[allow(clippy::needless_range_loop)] // matrix coordinates: Gram-matrix index arithmetic
+fn dmd(x: &[Vec<f64>], xp: &[Vec<f64>], rank: usize) -> Result<DmdResult, OrganelleError> {
     let d = x.len();
     let t = x.first().map_or(0, |r| r.len());
     if d == 0 || t == 0 || xp.len() != d {
@@ -538,6 +538,7 @@ fn dmd(
         .collect();
     Ok((eigenvalues, phi, k_approx, r))
 }
+#[allow(clippy::needless_range_loop)] // matrix coordinates: simultaneous row/col mutation
 fn cx_inverse(a: &[Vec<Cx>]) -> Result<Vec<Vec<Cx>>, OrganelleError> {
     let n = a.len();
     let mut m: Vec<Vec<Cx>> = (0..n)

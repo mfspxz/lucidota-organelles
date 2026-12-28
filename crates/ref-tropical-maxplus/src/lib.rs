@@ -151,7 +151,8 @@ fn t_matmul(a: &[Vec<f64>], b: &[Vec<f64>]) -> Vec<Vec<f64>> {
         })
         .collect()
 }
-fn layers_of(input: &Value) -> Result<Vec<(Vec<Vec<f64>>, Vec<f64>)>, OrganelleError> {
+type Layer = (Vec<Vec<f64>>, Vec<f64>);
+fn layers_of(input: &Value) -> Result<Vec<Layer>, OrganelleError> {
     input["layers"]
         .as_array()
         .ok_or_else(|| err("layers required"))?

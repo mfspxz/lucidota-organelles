@@ -126,8 +126,8 @@ fn solve(p: &Problem) -> Best {
         for c in 0..=nclusters {
             // incremental objective: weights from i to earlier members of c
             let (mut add, mut add_intra) = (0.0f64, 0usize);
-            for j in 0..i {
-                if assign[j] == c {
+            for (j, &aj) in assign.iter().enumerate().take(i) {
+                if aj == c {
                     add += p.w[j][i];
                     add_intra += 1;
                 }

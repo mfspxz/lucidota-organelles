@@ -103,13 +103,13 @@ pub fn connected_components(n: usize, edges: &[(usize, usize)]) -> ComponentsRes
     let mut comp = vec![0u32; n];
     let mut remap: HashMap<u32, u32> = HashMap::new();
     let mut sizes: Vec<usize> = Vec::new();
-    for v in 0..n {
+    for (v, slot) in comp.iter_mut().enumerate().take(n) {
         let r = find(&mut parent, v as u32);
         let id = *remap.entry(r).or_insert_with(|| {
             sizes.push(0);
             (sizes.len() - 1) as u32
         });
-        comp[v] = id;
+        *slot = id;
         sizes[id as usize] += 1;
     }
     let mut order: Vec<usize> = (0..sizes.len()).collect();

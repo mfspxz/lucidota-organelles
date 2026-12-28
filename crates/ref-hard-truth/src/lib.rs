@@ -422,12 +422,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         continue;
                     };
                     let yi = labels.iter().position(|l| l == label).unwrap();
-                    for ci in 0..labels.len() {
+                    for (ci, wci) in w.iter_mut().enumerate().take(labels.len()) {
                         let y = if ci == yi { 1.0 } else { -1.0 };
-                        let margin = y * w[ci].iter().zip(row).map(|(a, b)| a * b).sum::<f64>();
+                        let margin = y * wci.iter().zip(row).map(|(a, b)| a * b).sum::<f64>();
                         if margin < 1.0 {
-                            for j in 0..dim {
-                                w[ci][j] += 0.03 * y * row[j];
+                            for (wj, &rj) in wci.iter_mut().zip(row).take(dim) {
+                                *wj += 0.03 * y * rj;
                             }
                         }
                     }

@@ -270,11 +270,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let campaign = extra["campaign"].as_str();
             let campaign_ok = input["campaign_valid"].as_bool().unwrap_or(false);
             let mut campaign_note = String::new();
-            if campaign.is_some() && !campaign_ok {
-                campaign_note = format!(
-                    "campaign={} IGNORED: unrecognized (RT-B4)",
-                    campaign.unwrap()
-                );
+            if let Some(campaign) = campaign.filter(|_| !campaign_ok) {
+                campaign_note = format!("campaign={campaign} IGNORED: unrecognized (RT-B4)");
             }
             if value < 0.3 && csrc.is_none() && !campaign_ok {
                 feasible.retain(|f| {
@@ -352,8 +349,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     k.to_string(),
                 )
             };
-            let mut ranked: Vec<(i64, i64, f64, i64, i64, i64, i64, String)> =
-                feasible.iter().map(rank_key).collect();
+            let mut ranked: Vec<_> = feasible.iter().map(rank_key).collect();
             ranked.sort_by(|a, b| a.partial_cmp(b).unwrap());
             let best = &ranked[0];
             let best_key = best.7.clone();

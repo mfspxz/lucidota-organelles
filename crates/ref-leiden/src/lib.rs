@@ -133,6 +133,7 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
         und_typed,
     })
 }
+#[allow(dead_code)] // template helper retained for parity/future ops
 fn series_from_input(input: &Value) -> Result<Vec<f64>, OrganelleError> {
     let a = input["series"]
         .as_array()
@@ -266,7 +267,7 @@ impl LevelGraph {
 }
 
 /// Remap membership to dense ids 0..k, preserving first-seen order.
-fn densify(membership: &mut Vec<u32>) -> usize {
+fn densify(membership: &mut [u32]) -> usize {
     let mut map: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
     let mut next = 0u32;
     for m in membership.iter_mut() {
@@ -283,7 +284,7 @@ fn densify(membership: &mut Vec<u32>) -> usize {
 /// Greedy local-move phase on `g`, mutating `membership` in place.
 /// Returns the number of moves made. Sweeps until a full sweep moves
 /// nothing (cap 100 sweeps).
-fn local_move(g: &LevelGraph, membership: &mut Vec<u32>, gamma: f64, rng: &mut Rng) -> usize {
+fn local_move(g: &LevelGraph, membership: &mut [u32], gamma: f64, rng: &mut Rng) -> usize {
     let n = g.n();
     let two_m = 2.0 * g.total_m;
     let k = densify(membership);

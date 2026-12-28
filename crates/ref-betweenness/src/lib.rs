@@ -133,6 +133,7 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
         und_typed,
     })
 }
+#[allow(dead_code)] // template helper retained for parity/future ops
 fn series_from_input(input: &Value) -> Result<Vec<f64>, OrganelleError> {
     let a = input["series"]
         .as_array()

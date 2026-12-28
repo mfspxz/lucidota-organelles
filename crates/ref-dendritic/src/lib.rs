@@ -122,6 +122,7 @@ fn gates(v: f64) -> [f64; 6] {
     let beta_n = 0.125 * (-(v + 65.0) / 80.0).exp();
     [alpha_m, beta_m, alpha_h, beta_h, alpha_n, beta_n]
 }
+#[allow(clippy::too_many_arguments)] // private state-step fn; param struct would be a refactor
 fn step(
     v: f64,
     m: f64,

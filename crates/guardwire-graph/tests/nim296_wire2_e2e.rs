@@ -73,6 +73,7 @@ fn injection_request(new_value: i64) -> Value {
 struct RunOut {
     code: Option<i32>,
     report: Value,
+    #[allow(dead_code)] // retained for diagnostics/future use; not read on current paths
     stdout: String,
     stderr: String,
 }

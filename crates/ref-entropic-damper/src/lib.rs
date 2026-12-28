@@ -234,6 +234,7 @@ fn pruning(t: f64, lam: f64, alpha: f64) -> f64 {
 fn hybrid_likelihood(raw: f64, t: f64, w_c: f64, h: f64, lam: f64, alpha: f64) -> f64 {
     raw * (1.0 - pruning(t, lam, alpha) * w_c * h).max(0.0)
 }
+#[allow(clippy::too_many_arguments)] // private state-step fn; param struct would be a refactor
 fn bayesian_update(
     prior_in: f64,
     posterior_in: f64,

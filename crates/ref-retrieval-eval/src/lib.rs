@@ -36,6 +36,7 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
 use std::collections::{HashMap, HashSet};
 const RRF_K: f64 = 60.0;
 const TOP_N: usize = 50;
+#[allow(dead_code)] // retained for diagnostics/future use; not read on current paths
 const VEC_RAW_KEEP: usize = 200;
 const TIE_EPS: f32 = 1e-6;
 #[derive(Serialize, Default, Clone)]
@@ -76,6 +77,7 @@ struct EvalBlock {
     per_query: Vec<QueryResult>,
     summary: EvalSummary,
 }
+#[allow(dead_code)] // retained for diagnostics/future use; not read on current paths
 struct ModelIndex {
     model: String,
     dim: usize,
@@ -274,6 +276,7 @@ fn summarize(name: &str, seed: &str, per_query: Vec<QueryResult>) -> EvalBlock {
     }
 }
 
+#[allow(dead_code)] // retained for diagnostics/future use; not read on current paths
 fn median_usize(mut v: Vec<usize>) -> f64 {
     if v.is_empty() {
         return 0.0;

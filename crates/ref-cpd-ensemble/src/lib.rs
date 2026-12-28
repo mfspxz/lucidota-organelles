@@ -54,6 +54,7 @@ impl Graph {
             .unwrap_or("?")
     }
 }
+#[allow(dead_code)] // template helper retained for parity/future ops
 fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
     let n = input["n"].as_u64().ok_or_else(|| err("n required"))? as usize;
     if n > 1_000_000 {

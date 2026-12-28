@@ -7,10 +7,16 @@ use organelle_manifest::{
 use serde::Serialize;
 use serde_json::Value;
 use std::sync::Arc;
+
+type FeatureStats = (
+    std::collections::HashMap<i64, usize>,
+    std::collections::HashMap<i64, usize>,
+);
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
+#[allow(dead_code)] // template helper retained for parity/future ops
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
     v.as_array()
         .ok_or_else(|| err("string array required"))?
@@ -187,13 +193,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .ok_or_else(|| err("examples required"))?;
             let mut class_counts: std::collections::HashMap<i64, usize> =
                 std::collections::HashMap::new();
-            let mut feature_stats: std::collections::HashMap<
-                String,
-                (
-                    std::collections::HashMap<i64, usize>,
-                    std::collections::HashMap<i64, usize>,
-                ),
-            > = std::collections::HashMap::new();
+            let mut feature_stats: std::collections::HashMap<String, FeatureStats> =
+                std::collections::HashMap::new();
             for ex in examples {
                 let label = ex["label"].as_i64().ok_or_else(|| err("label required"))?;
                 *class_counts.entry(label).or_insert(0) += 1;

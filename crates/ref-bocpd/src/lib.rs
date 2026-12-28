@@ -53,6 +53,7 @@ impl Graph {
             .unwrap_or("?")
     }
 }
+#[allow(dead_code)] // template helper retained for parity/future ops
 fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
     let n = input["n"].as_u64().ok_or_else(|| err("n required"))? as usize;
     if n > 1_000_000 {
@@ -467,7 +468,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 min_gap: input["min_gap"].as_u64().unwrap_or(d.min_gap as u64) as usize,
                 max_run: input["max_run"].as_u64().unwrap_or(d.max_run as u64) as usize,
             };
-            if !(cfg.lambda > 1.0) {
+            if cfg.lambda.partial_cmp(&1.0) != Some(std::cmp::Ordering::Greater) {
                 return Err(err("lambda must be > 1"));
             }
             let (cands, cp_probs) = bocpd(&y, &cfg);

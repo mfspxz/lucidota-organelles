@@ -34,17 +34,17 @@ pub fn fingerprint(features: &[(String, f64)]) -> Result<Value, OrganelleError> 
         }
         let h = feature_hash(&tok.to_lowercase());
         total += w.abs();
-        for i in 0..64 {
+        for (i, vote) in votes.iter_mut().enumerate() {
             if (h >> i) & 1 == 1 {
-                votes[i] += w;
+                *vote += w;
             } else {
-                votes[i] -= w;
+                *vote -= w;
             }
         }
     }
     let mut fp = 0u64;
-    for i in 0..64 {
-        if votes[i] > 0.0 {
+    for (i, &vote) in votes.iter().enumerate() {
+        if vote > 0.0 {
             fp |= 1u64 << i;
         }
     }

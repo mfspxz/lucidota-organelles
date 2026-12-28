@@ -1182,7 +1182,8 @@ impl<'a> Ctx<'a> {
 
         // Consumption census for checks 5 (outputs) and 7 (containment):
         // (node, port) -> list of consuming (node, port, consumer kind).
-        let mut consumers: HashMap<(&str, &str), Vec<(&str, &str, NodeKind)>> = HashMap::new();
+        type Consumers<'a> = HashMap<(&'a str, &'a str), Vec<(&'a str, &'a str, NodeKind)>>;
+        let mut consumers: Consumers<'_> = HashMap::new();
         let mut exported: HashSet<(&str, &str)> = HashSet::new();
         for n in nodes {
             for p in &n.inputs {

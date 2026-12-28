@@ -134,6 +134,7 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
         und_typed,
     })
 }
+#[allow(dead_code)] // template helper retained for parity/future ops
 fn series_from_input(input: &Value) -> Result<Vec<f64>, OrganelleError> {
     let a = input["series"]
         .as_array()
@@ -418,8 +419,8 @@ pub fn profile_components(
     let k = top_k.min(sizes.len());
     // Members per top component (only top-k are profiled).
     let mut members: Vec<Vec<usize>> = vec![Vec::new(); k];
-    for v in 0..n {
-        let c = comp[v] as usize;
+    for (v, &cv) in comp.iter().enumerate().take(n) {
+        let c = cv as usize;
         if c < k {
             members[c].push(v);
         }

@@ -5,7 +5,7 @@
 //! the durable group-committed chain intact.
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 fn tmpdir(tag: &str) -> PathBuf {
@@ -15,7 +15,7 @@ fn tmpdir(tag: &str) -> PathBuf {
     d
 }
 
-fn call(state: &PathBuf, op: &str, input: &Value) -> (Option<i32>, Value) {
+fn call(state: &Path, op: &str, input: &Value) -> (Option<i32>, Value) {
     let out = Command::new(env!("CARGO_BIN_EXE_host_batch"))
         .args(["--state", &state.to_string_lossy()])
         .arg("call")
@@ -32,7 +32,7 @@ struct Serve {
     reader: BufReader<std::process::ChildStdout>,
 }
 impl Serve {
-    fn start(state: &PathBuf) -> Serve {
+    fn start(state: &Path) -> Serve {
         let mut child = Command::new(env!("CARGO_BIN_EXE_host_batch"))
             .args(["--state", &state.to_string_lossy()])
             .arg("serve")
