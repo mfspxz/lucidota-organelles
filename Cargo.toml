@@ -222,6 +222,9 @@ members = [
     "crates/ref-model-vram",
     "crates/lucidota-core",
     "crates/canon",
+    # LEGACY luci2ota-* : quarantined legacy layers, NOT canonical.
+    # Canonical core is crates/lucidota-core. Legacy members remain
+    # buildable for equivalence/recovery only (wargod Gate 1).
     "crates/luci2ota-core",
     "crates/luci2ota-layer2",
     "crates/luci2ota-layer3",

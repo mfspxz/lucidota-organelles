@@ -9,6 +9,7 @@ description = "Vendored babel (registry row 184): deterministic metamorphic repr
 membrane = ["dep:organelle-host", "dep:organelle-manifest", "dep:serde_json"]
 
 [dependencies]
+ontology-core = { path = "../ontology-core" }
 serde_json = { workspace = true, optional = true }
 organelle-host = { workspace = true, optional = true }
 organelle-manifest = { workspace = true, optional = true }
