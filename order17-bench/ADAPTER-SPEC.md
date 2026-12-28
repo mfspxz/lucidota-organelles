@@ -7,6 +7,9 @@ about any shipped candidate (shipped-buyer identity: UNKNOWN — no packaged
 buyer entry point was located in the estate for this lane; `lucidota-path`
 below is a reference implementation of the governed path, built for the
 harness, and must not be cited as the product).
+Wave10: `shipped-candidate` binds the shipped crates via
+`shipped-adapter/` — see SHIPPED-ADAPTER.md. Product claims remain
+UNKNOWN, release HOLD.
 
 Source definitions: Wave 8 Universal DONE Gate §07 (PO-00..PO-11, new
 campaign IDs; historical seven NOT recovered here, not renamed),
@@ -90,7 +93,7 @@ Overall release decision from this harness alone: HOLD / UNKNOWN
 ## One command
 
 ```
-cd order17-bench && python3 -IB run.py
+cd order17-bench && cargo build --offline --manifest-path shipped-adapter/Cargo.toml && cargo run --offline
 ```
 
 Writes `traces/summary.json`, per-case `traces/<runtime>/<case>.json`,

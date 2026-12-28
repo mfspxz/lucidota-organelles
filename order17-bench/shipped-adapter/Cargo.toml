@@ -1,0 +1,25 @@
+[package]
+name = "order17-shipped-adapter"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Order17 3-verb adapter binding the shipped Lucidota candidate crates (fabric-dispatch DurableEffectLog, ref-lease-queue, ref-policy-gate, ref-ledger-append via organelle-host). Adapter glue only: CLI, HTTP to witness, barrier points."
+
+# Standalone crate (order17-bench is excluded from the organelles
+# workspace). Every governed decision is made by a shipped candidate
+# crate reached by path dependency at the client-branch tip; this
+# crate reimplements none of them. See ../SHIPPED-ADAPTER.md.
+[workspace]
+
+[dependencies]
+fabric-dispatch = { path = "../../crates/fabric-dispatch" }
+fabric-types = { path = "../../crates/fabric-types" }
+organelle-host = { path = "../../crates/organelle-host" }
+organelle-manifest = { path = "../../crates/organelle-manifest" }
+ref-ledger-append = { path = "../../crates/ref-ledger-append" }
+ref-lease-queue = { path = "../../crates/ref-lease-queue", default-features = false, features = ["sqlite"] }
+ref-policy-gate = { path = "../../crates/ref-policy-gate", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+hmac = "0.12"

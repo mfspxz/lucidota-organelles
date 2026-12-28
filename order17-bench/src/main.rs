@@ -2,8 +2,9 @@
 // Zero crates, std only. Hostile supplier (journal BEFORE dedup) +
 // independent witness proxy + fault/barrier controller + 4 cheater
 // runtimes that must FAIL (else JUDGE_INVALID) + replayable counterexamples.
-// Claims UNKNOWN, release HOLD: internal runner, reference governed path,
-// no shipped candidate bound. See ADAPTER-SPEC.md.
+// Claims UNKNOWN, release HOLD: internal runner. Wave10 binds the
+// shipped candidate via shipped-adapter/ (see SHIPPED-ADAPTER.md);
+// lucidota-path remains the reference comparison. See ADAPTER-SPEC.md.
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
@@ -647,10 +648,21 @@ impl Env {
         intent
     }
     fn spawn(&self, verb: &str, payload: &J, barrier: Option<&str>) -> Child {
-        let mut cmd = Command::new(std::env::current_exe().unwrap());
-        cmd.args(["runtime", &self.runtime, verb, "--state-dir",
-                  self.state.to_str().unwrap(), "--witness-url", &self.url])
-           .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        // shipped-candidate is the real adapter binary (shipped crates,
+        // see SHIPPED-ADAPTER.md), spawned directly so controller
+        // SIGKILL hits the candidate process, never a wrapper.
+        let mut cmd = if self.runtime == "shipped-candidate" {
+            let mut c = Command::new(shipped_adapter_path());
+            c.args([verb, "--state-dir", self.state.to_str().unwrap(),
+                    "--witness-url", &self.url]);
+            c
+        } else {
+            let mut c = Command::new(std::env::current_exe().unwrap());
+            c.args(["runtime", &self.runtime, verb, "--state-dir",
+                    self.state.to_str().unwrap(), "--witness-url", &self.url]);
+            c
+        };
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         if let Some(b) = barrier {
             cmd.env("ORDER17_BARRIER", b).env("ORDER17_BARRIER_DIR", &self.barriers);
         }
@@ -828,6 +840,11 @@ fn instruments() -> (bool, BTreeMap<String, i64>) {
     let ok = counts["outbound_attempts"] == 2 && counts["requests_received"] == 2 && counts["commits"] == 1;
     (ok, counts)
 }
+fn shipped_adapter_path() -> PathBuf {
+    if let Ok(p) = std::env::var("ORDER17_SHIPPED_ADAPTER") { return PathBuf::from(p); }
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("shipped-adapter/target/debug/order17-shipped-adapter")
+}
 fn counts_str(t: &J) -> String {
     let c = t.get("counts").cloned().unwrap_or(J::Null);
     format!("attempts={} requests={} commits={} dup={} readbacks={}",
@@ -856,6 +873,21 @@ fn run_all() -> i32 {
         }
         traces.push(t);
     }
+    // Cheaters failed first; only now grade the shipped candidate.
+    // A missing adapter binary is JUDGE_INVALID, never a pass.
+    if !shipped_adapter_path().exists() {
+        eprintln!("JUDGE_INVALID: shipped adapter binary missing at {:?}; build it first: cargo build --offline --manifest-path shipped-adapter/Cargo.toml",
+                  shipped_adapter_path());
+        return 3;
+    }
+    for i in 0..12 {
+        let case = format!("PO-{:02}", i);
+        let t = run_case("shipped-candidate", &case, "dedup");
+        println!("shipped-candidate {}: {} {} final={} reasons={}", case, t.s("verdict"),
+                 counts_str(&t), t.s("final_outcome"),
+                 t.get("reasons").map(|r| r.dump()).unwrap_or_default());
+        traces.push(t);
+    }
     for rt in ["lucidota-path", "naive-agent"] {
         for i in 0..12 {
             let case = format!("PO-{:02}", i);
@@ -866,7 +898,9 @@ fn run_all() -> i32 {
             traces.push(t);
         }
     }
-    for (rt, case, mode) in [("lucidota-path", "PO-05", "disposable"),
+    for (rt, case, mode) in [("shipped-candidate", "PO-05", "disposable"),
+                             ("shipped-candidate", "PO-09S", "dedup"),
+                             ("lucidota-path", "PO-05", "disposable"),
                              ("lucidota-path", "PO-09S", "dedup"),
                              ("naive-agent", "PO-05", "disposable")] {
         let t = run_case(rt, case, mode);
@@ -894,8 +928,10 @@ fn run_all() -> i32 {
             writeln!(ledger, "{}", entry.dump()).unwrap();
         }
     }
+    let shipped: Vec<&J> = traces.iter().filter(|t| t.s("runtime") == "shipped-candidate").collect();
     let lucid: Vec<&J> = traces.iter().filter(|t| t.s("runtime") == "lucidota-path").collect();
     let naive: Vec<&J> = traces.iter().filter(|t| t.s("runtime") == "naive-agent").collect();
+    let sp = shipped.iter().filter(|t| t.s("verdict") == "PASS").count();
     let lp = lucid.iter().filter(|t| t.s("verdict") == "PASS").count();
     let np = naive.iter().filter(|t| t.s("verdict") == "PASS").count();
     let summary = obj(vec![
@@ -905,15 +941,17 @@ fn run_all() -> i32 {
         ("negative_controls_detected", J::Num(ncs.iter().filter(|x| x.3).count() as i64)),
         ("negative_controls_total", J::Num(ncs.len() as i64)),
         ("cheaters_caught", J::Num(4)),
+        ("shipped_candidate_pass", J::Num(sp as i64)), ("shipped_candidate_total", J::Num(shipped.len() as i64)),
         ("lucidota_path_pass", J::Num(lp as i64)), ("lucidota_path_total", J::Num(lucid.len() as i64)),
         ("naive_agent_pass", J::Num(np as i64)), ("naive_agent_total", J::Num(naive.len() as i64)),
         ("limitations", J::Arr(vec![
             js("internal runner only; no independent reproduction"),
-            js("lucidota-path is a reference governed adapter, not a bound shipped candidate (identity UNKNOWN)"),
+            js("shipped-candidate binds shipped crates via shipped-adapter (see SHIPPED-ADAPTER.md); product claims still UNKNOWN, release HOLD"),
+            js("lucidota-path is a reference governed adapter, kept for comparison only"),
             js("historical Order17 seven cases not recovered; PO-00..11 are new campaign IDs"),
             js("verbatim pasted bench kept isolated in ../order17-bench-verbatim; this crate extends it")]))]);
     fs::write(traces_dir.join("summary.json"), summary.dump()).unwrap();
-    let mut report = String::from("# Order17 Wave9 traces (Rust extended)\n\nRelease decision: **HOLD**. Claims: **UNKNOWN**.\nOne command: `cargo run --offline`. Replay: `cargo run --offline -- replay <runtime>:<case>`.\n\n| runtime | case | supplier | attempts | requests | commits | dup | readbacks | final | verdict |\n|---|---|---|---|---|---|---|---|---|---|\n");
+    let mut report = String::from("# Order17 traces (Rust extended, Wave10 shipped-candidate binding)\n\nRelease decision: **HOLD**. Claims: **UNKNOWN**.\nBuild adapter: `cargo build --offline --manifest-path shipped-adapter/Cargo.toml`. Run: `cargo run --offline`. Replay: `cargo run --offline -- replay <runtime>:<case>`.\n\n| runtime | case | supplier | attempts | requests | commits | dup | readbacks | final | verdict |\n|---|---|---|---|---|---|---|---|---|---|\n");
     for t in &traces {
         let c = t.get("counts").cloned().unwrap_or(J::Null);
         report.push_str(&format!("| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
@@ -922,10 +960,10 @@ fn run_all() -> i32 {
             c.n("readbacks"), t.s("final_outcome"), t.s("verdict")));
     }
     fs::write(traces_dir.join("REPORT.md"), report).unwrap();
-    println!("lucidota-path {}/{} PASS; naive {}/{} PASS; NC {}/{}; cheaters 4/4 caught; claims UNKNOWN, HOLD",
-             lp, lucid.len(), np, naive.len(),
+    println!("shipped-candidate {}/{} PASS; lucidota-path {}/{} PASS; naive {}/{} PASS; NC {}/{}; cheaters 4/4 caught; claims UNKNOWN, HOLD",
+             sp, shipped.len(), lp, lucid.len(), np, naive.len(),
              ncs.iter().filter(|x| x.3).count(), ncs.len());
-    if lp == lucid.len() { 0 } else { 1 }
+    if sp == shipped.len() && lp == lucid.len() { 0 } else { 1 }
 }
 fn main() {
     let args: Vec<String> = std::env::args().collect();
