@@ -6,8 +6,14 @@ use ref_contracts_vm::vm::Vm;
 use ref_contracts_vm::{Contract, ContractState, ExecutionContext, GasMeter};
 
 fn ctx(kernel_ok: bool) -> ExecutionContext {
-    ExecutionContext { block_height: 200, block_timestamp: 1_750_000_000,
-        caller: [1u8; 32], tx_fee: 0, kernel_signature_valid: kernel_ok, confirmations: 12 }
+    ExecutionContext {
+        block_height: 200,
+        block_timestamp: 1_750_000_000,
+        caller: [1u8; 32],
+        tx_fee: 0,
+        kernel_signature_valid: kernel_ok,
+        confirmations: 12,
+    }
 }
 
 #[test]
@@ -29,8 +35,10 @@ fn c2_r029_invalid_kernel_sig_and_gas_exhaustion_fail_closed() {
     let state = wallet.initial_state();
     let mut gas = GasMeter::new(10_000);
     let denied = Vm::execute(&script, &state, &ctx(false), &mut gas);
-    assert!(denied.is_err() || !denied.unwrap().passed,
-        "invalid kernel signature must not pass multisig");
+    assert!(
+        denied.is_err() || !denied.unwrap().passed,
+        "invalid kernel signature must not pass multisig"
+    );
     // Zero gas: nothing executes.
     let mut gas = GasMeter::new(0);
     assert!(Vm::execute(&script, &state, &ctx(true), &mut gas).is_err());

@@ -691,10 +691,8 @@ fn convergence_clarify_records_and_snapshot_enforcement() {
     .is_err());
     // Snapshot enforcement: a snapshot patch taken against state A must not replay over state B.
     let mut log = replay::ConstraintLog::new(json!({"v": 1}));
-    log.append(
-        replay::ConstraintLog::snapshot_patch(&json!({"v": 1}), &json!({"v": 2})).unwrap(),
-    )
-    .unwrap();
+    log.append(replay::ConstraintLog::snapshot_patch(&json!({"v": 1}), &json!({"v": 2})).unwrap())
+        .unwrap();
     assert_eq!(log.replay().unwrap(), json!({"v": 2}));
     let mut wrong = replay::ConstraintLog::new(json!({"v": 99}));
     wrong.log = log.log.clone();

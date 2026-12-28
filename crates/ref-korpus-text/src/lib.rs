@@ -10,86 +10,138 @@ use serde_json::Value;
 use std::sync::Arc;
 
 #[allow(dead_code)]
-fn err(msg: impl Into<String>) -> OrganelleError { OrganelleError::new("rejected", msg) }
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("number array required"))?
-        .iter().map(|x| x.as_f64().filter(|f| f.is_finite())
-            .ok_or_else(|| err("finite numbers required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("number array required"))?
+        .iter()
+        .map(|x| {
+            x.as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| err("finite numbers required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key].as_f64().filter(|f| f.is_finite())
+    input[key]
+        .as_f64()
+        .filter(|f| f.is_finite())
         .ok_or_else(|| err(format!("{key} required (finite number)")))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
-    if input.get(key).is_none() { Ok(default) } else { num(input, key) }
+    if input.get(key).is_none() {
+        Ok(default)
+    } else {
+        num(input, key)
+    }
 }
 #[allow(dead_code)]
 fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     let a = f64_list(v)?;
-    if a.len() != 2 { return Err(err("point must be [x, y]")); }
+    if a.len() != 2 {
+        return Err(err("point must be [x, y]"));
+    }
     Ok((a[0], a[1]))
 }
 
 #[allow(dead_code)]
 fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("matrix (array of number arrays) required"))?
-        .iter().map(|r| f64_list(r)).collect()
+    v.as_array()
+        .ok_or_else(|| err("matrix (array of number arrays) required"))?
+        .iter()
+        .map(f64_list)
+        .collect()
 }
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("string array required"))?
-        .iter().map(|x| x.as_str().map(String::from)
-            .ok_or_else(|| err("string array required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("string array required"))?
+        .iter()
+        .map(|x| {
+            x.as_str()
+                .map(String::from)
+                .ok_or_else(|| err("string array required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key].as_str().map(String::from)
+    input[key]
+        .as_str()
+        .map(String::from)
         .ok_or_else(|| err(format!("{key} required (string)")))
 }
 #[allow(dead_code)]
 fn matvec(w: &[Vec<f64>], x: &[f64]) -> Vec<f64> {
-    w.iter().map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum()).collect()
+    w.iter()
+        .map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum())
+        .collect()
 }
 #[allow(dead_code)]
 fn matmul(a: &[Vec<f64>], b: &[Vec<f64>]) -> Vec<Vec<f64>> {
-    a.iter().map(|row| (0..b.first().map_or(0, |r| r.len()))
-        .map(|j| row.iter().zip(b).map(|(x, brow)| x * brow[j]).sum())
-        .collect()).collect()
+    a.iter()
+        .map(|row| {
+            (0..b.first().map_or(0, |r| r.len()))
+                .map(|j| row.iter().zip(b).map(|(x, brow)| x * brow[j]).sum())
+                .collect()
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn transpose(a: &[Vec<f64>]) -> Vec<Vec<f64>> {
     (0..a.first().map_or(0, |r| r.len()))
-        .map(|j| a.iter().map(|row| row[j]).collect()).collect()
+        .map(|j| a.iter().map(|row| row[j]).collect())
+        .collect()
 }
 #[allow(dead_code)]
-fn dot(a: &[f64], b: &[f64]) -> f64 { a.iter().zip(b).map(|(x, y)| x * y).sum() }
-const B2_IV: [u64; 8] = [0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b,
-    0xa54ff53a5f1d36f1, 0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b,
-    0x5be0cd19137e2179];
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+const B2_IV: [u64; 8] = [
+    0x6a09e667f3bcc908,
+    0xbb67ae8584caa73b,
+    0x3c6ef372fe94f82b,
+    0xa54ff53a5f1d36f1,
+    0x510e527fade682d1,
+    0x9b05688c2b3e6c1f,
+    0x1f83d9abfb41bd6b,
+    0x5be0cd19137e2179,
+];
 const B2_SIGMA: [[usize; 16]; 12] = [
-    [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15], [14,10,4,8,9,15,13,6,1,12,0,2,11,7,5,3],
-    [11,8,12,0,5,2,15,13,10,14,3,6,7,1,9,4], [7,9,3,1,13,12,11,14,2,6,5,10,4,0,15,8],
-    [9,0,5,7,2,4,10,15,14,1,11,12,6,8,3,13], [2,12,6,10,0,11,8,3,4,13,7,5,15,14,1,9],
-    [12,5,1,15,14,13,4,10,0,7,6,3,9,2,8,11], [13,11,7,14,12,1,3,9,5,0,15,4,8,6,2,10],
-    [6,15,14,9,11,3,0,8,12,2,13,7,1,4,10,5], [10,2,8,4,7,6,1,5,15,11,9,14,3,12,13,0],
-    [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15], [14,10,4,8,9,15,13,6,1,12,0,2,11,7,5,3]];
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
+    [11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4],
+    [7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8],
+    [9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13],
+    [2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9],
+    [12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11],
+    [13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10],
+    [6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5],
+    [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0],
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
+];
 fn blake2b(outlen: usize, data: &[u8]) -> Vec<u8> {
     let mut h = B2_IV;
     h[0] ^= 0x0101_0000 ^ (outlen as u64); // keylen 0, fanout 1, depth 1
     let compress = |h: &mut [u64; 8], block: &[u8], t: u128, last: bool| {
         let mut m = [0u64; 16];
         for i in 0..16 {
-            m[i] = u64::from_le_bytes(block[i*8..i*8+8].try_into().unwrap());
+            m[i] = u64::from_le_bytes(block[i * 8..i * 8 + 8].try_into().unwrap());
         }
         let mut v = [0u64; 16];
         v[..8].copy_from_slice(h);
         v[8..].copy_from_slice(&B2_IV);
         v[12] ^= t as u64;
         v[13] ^= (t >> 64) as u64;
-        if last { v[14] = !v[14]; }
+        if last {
+            v[14] = !v[14];
+        }
         fn g(v: &mut [u64; 16], a: usize, b: usize, c: usize, d: usize, x: u64, y: u64) {
             v[a] = v[a].wrapping_add(v[b]).wrapping_add(x);
             v[d] = (v[d] ^ v[a]).rotate_right(32);
@@ -111,11 +163,18 @@ fn blake2b(outlen: usize, data: &[u8]) -> Vec<u8> {
             g(&mut v, 2, 7, 8, 13, m[s[12]], m[s[13]]);
             g(&mut v, 3, 4, 9, 14, m[s[14]], m[s[15]]);
         }
-        for i in 0..8 { h[i] ^= v[i] ^ v[i+8]; }
+        for i in 0..8 {
+            h[i] ^= v[i] ^ v[i + 8];
+        }
     };
     let mut offset = 0usize;
     while data.len() - offset > 128 {
-        compress(&mut h, &data[offset..offset+128], (offset + 128) as u128, false);
+        compress(
+            &mut h,
+            &data[offset..offset + 128],
+            (offset + 128) as u128,
+            false,
+        );
         offset += 128;
     }
     let mut block = [0u8; 128];
@@ -123,7 +182,9 @@ fn blake2b(outlen: usize, data: &[u8]) -> Vec<u8> {
     block[..rem.len()].copy_from_slice(rem);
     compress(&mut h, &block, data.len() as u128, true);
     let mut out = Vec::with_capacity(64);
-    for word in h { out.extend_from_slice(&word.to_le_bytes()); }
+    for word in h {
+        out.extend_from_slice(&word.to_le_bytes());
+    }
     out.truncate(outlen);
     out
 }
@@ -135,40 +196,67 @@ fn hash_seed_token(seed: u32, token: &str) -> u64 {
 }
 fn normalize(text: &str) -> String {
     // re.sub(r"\s+", " ", text).strip().lower()
-    text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "minhash" => {
             let text = text_of(input, "text")?;
             let k = input["k"].as_u64().unwrap_or(64) as usize;
-            if k == 0 { return Err(err("k must be positive")); }
+            if k == 0 {
+                return Err(err("k must be positive"));
+            }
             let norm = normalize(&text);
             let words: Vec<&str> = norm.split_whitespace().collect();
             let mut shingles: Vec<String> = Vec::new();
             if words.len() < 5 {
-                if !words.is_empty() { shingles.push(words.join(" ")); }
+                if !words.is_empty() {
+                    shingles.push(words.join(" "));
+                }
             } else {
-                for i in 0..words.len() - 4 { shingles.push(words[i..i + 5].join(" ")); }
+                for i in 0..words.len() - 4 {
+                    shingles.push(words[i..i + 5].join(" "));
+                }
             }
-            shingles.sort(); shingles.dedup();
+            shingles.sort();
+            shingles.dedup();
             let sig: Vec<String> = if shingles.is_empty() {
                 vec![u64::MAX.to_string(); k]
             } else {
-                (0..k as u32).map(|i| shingles.iter()
-                    .map(|t| hash_seed_token(i, t)).min().unwrap().to_string()).collect()
+                (0..k as u32)
+                    .map(|i| {
+                        shingles
+                            .iter()
+                            .map(|t| hash_seed_token(i, t))
+                            .min()
+                            .unwrap()
+                            .to_string()
+                    })
+                    .collect()
             };
             Ok(serde_json::json!({"signature": sig, "shingle_count": shingles.len()}))
         }
         "entropy" => {
             let text = text_of(input, "text")?;
-            if text.is_empty() { return Ok(serde_json::json!({"entropy": 0.0})); }
+            if text.is_empty() {
+                return Ok(serde_json::json!({"entropy": 0.0}));
+            }
             let chars: Vec<char> = text.chars().take(10000).collect();
             let mut counts: std::collections::BTreeMap<char, usize> = Default::default();
-            for c in &chars { *counts.entry(*c).or_insert(0) += 1; }
+            for c in &chars {
+                *counts.entry(*c).or_insert(0) += 1;
+            }
             let total = chars.len() as f64;
-            let entropy: f64 = -counts.values()
-                .map(|&c| { let p = c as f64 / total; p * p.log2() }).sum::<f64>();
+            let entropy: f64 = -counts
+                .values()
+                .map(|&c| {
+                    let p = c as f64 / total;
+                    p * p.log2()
+                })
+                .sum::<f64>();
             Ok(serde_json::json!({"entropy": entropy}))
         }
         "vector_literal" => {
@@ -176,8 +264,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // INT16_MAX supplied by caller; formatting exact.
             let values = f64_list(&input["values"])?;
             let max = num_or(input, "int16_max", 32767.0)?;
-            let lit = format!("[{}]", values.iter()
-                .map(|v| format!("{:.8}", v / max)).collect::<Vec<_>>().join(","));
+            let lit = format!(
+                "[{}]",
+                values
+                    .iter()
+                    .map(|v| format!("{:.8}", v / max))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
             Ok(serde_json::json!({"vector_literal": lit}))
         }
         _ => Err(err(format!("unknown op {op}"))),
@@ -187,25 +281,68 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
-        name: "korpus-text".to_string(), codon: "kt".to_string(),
-        version: "1.0.0".to_string(), description: "Reference KORPUS text math organelle (ALGOS korpus_text.py port)".to_string(),
-        contracts: vec![Contract { op: "minhash".to_string(), description: "MinHash signature of normalized text (width-5 shingles)".to_string(), input_schema: serde_json::json!({"type":"object","required":["text"]}), mutation_class: None, required_capability: None },
-Contract { op: "entropy".to_string(), description: "Shannon entropy (bits) of text chars, first 10000".to_string(), input_schema: serde_json::json!({"type":"object","required":["text"]}), mutation_class: None, required_capability: None },
-Contract { op: "vector_literal".to_string(), description: "CKDOG vector literal from supplied quantized embedding".to_string(), input_schema: serde_json::json!({"type":"object","required":["values"]}), mutation_class: None, required_capability: None }],
-        authority: Authority { mutation_class: MutationClass::ReadOnly,
-            declared_valence: Valence::Proven, required_capability: None,
-            granted_capabilities: vec![] },
+        name: "korpus-text".to_string(),
+        codon: "kt".to_string(),
+        version: "1.0.0".to_string(),
+        description: "Reference KORPUS text math organelle (ALGOS korpus_text.py port)".to_string(),
+        contracts: vec![
+            Contract {
+                op: "minhash".to_string(),
+                description: "MinHash signature of normalized text (width-5 shingles)".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["text"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "entropy".to_string(),
+                description: "Shannon entropy (bits) of text chars, first 10000".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["text"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "vector_literal".to_string(),
+                description: "CKDOG vector literal from supplied quantized embedding".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["values"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+        ],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
         transports: Transport::all().to_vec(),
-        receipt_policy: ReceiptPolicy { content_addressed: true,
-            algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
     }
 }
-pub struct Wrapped { manifest: OrganelleManifest }
-pub fn organelle() -> Arc<dyn Organelle> { Arc::new(Wrapped { manifest: manifest() }) }
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
 impl Organelle for Wrapped {
-    fn manifest(&self) -> OrganelleManifest { self.manifest.clone() }
-    fn handle(&self, _ctx: &CallContext, _host: &dyn HostRef, op: &str, input: Value)
-        -> Result<Value, OrganelleError> { handle_op(op, &input) }
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
 }
 #[cfg(test)]
 mod tests {

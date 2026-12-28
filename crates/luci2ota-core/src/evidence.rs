@@ -162,7 +162,9 @@ pub enum EvidenceError {
     PayloadLengthMismatch { claimed: u64, actual: u64 },
     #[error("identity verification error: {0}")]
     Identity(#[from] IdentityError),
-    #[error("principal escalation attempt: header claimed {claimed:?}, registry attests {attested:?}")]
+    #[error(
+        "principal escalation attempt: header claimed {claimed:?}, registry attests {attested:?}"
+    )]
     PrincipalMismatch {
         claimed: PrincipalKind,
         attested: PrincipalKind,

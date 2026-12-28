@@ -146,9 +146,11 @@ fn load_manifests(opts: &ChainOptions) -> Result<(Vec<Value>, String), String> {
     } else if let Some(base) = &opts.base {
         Ok((fetch_manifests(base)?, format!("GET {base}/api/organelles")))
     } else {
-        Err("no discovery source: pass --base (REST) or --manifests <file>; \
+        Err(
+            "no discovery source: pass --base (REST) or --manifests <file>; \
              preflight without manifests would be guessing"
-            .into())
+                .into(),
+        )
     }
 }
 
@@ -282,7 +284,9 @@ fn preflight(spec: &Value, opts: &ChainOptions) -> Result<Preflight, String> {
             .iter()
             .find(|m| m["codon"].as_str() == Some(codon))
             .ok_or_else(|| {
-                format!("step {i}: codon {codon:?} not registered on this host (discovery: {source})")
+                format!(
+                    "step {i}: codon {codon:?} not registered on this host (discovery: {source})"
+                )
             })?;
         let transports: Vec<&str> = manifest["transports"]
             .as_array()
@@ -487,16 +491,10 @@ pub fn run_chain(spec: &Value, key: [u8; 32], opts: &ChainOptions) -> Value {
                             };
                             match next {
                                 Some(v) => cur = v,
-                                None => {
-                                    return Some(format!(
-                                        "expect {path}: no such output path"
-                                    ))
-                                }
+                                None => return Some(format!("expect {path}: no such output path")),
                             }
                         }
-                        (cur != want).then(|| {
-                            format!("expect {path} == {want}, got {cur}")
-                        })
+                        (cur != want).then(|| format!("expect {path} == {want}, got {cur}"))
                     })
                 });
                 if let Some(e) = expect_error {

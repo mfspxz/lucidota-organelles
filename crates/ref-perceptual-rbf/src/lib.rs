@@ -10,85 +10,136 @@ use serde_json::Value;
 use std::sync::Arc;
 
 #[allow(dead_code)]
-fn err(msg: impl Into<String>) -> OrganelleError { OrganelleError::new("rejected", msg) }
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("number array required"))?
-        .iter().map(|x| x.as_f64().filter(|f| f.is_finite())
-            .ok_or_else(|| err("finite numbers required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("number array required"))?
+        .iter()
+        .map(|x| {
+            x.as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| err("finite numbers required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key].as_f64().filter(|f| f.is_finite())
+    input[key]
+        .as_f64()
+        .filter(|f| f.is_finite())
         .ok_or_else(|| err(format!("{key} required (finite number)")))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
-    if input.get(key).is_none() { Ok(default) } else { num(input, key) }
+    if input.get(key).is_none() {
+        Ok(default)
+    } else {
+        num(input, key)
+    }
 }
 #[allow(dead_code)]
 fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     let a = f64_list(v)?;
-    if a.len() != 2 { return Err(err("point must be [x, y]")); }
+    if a.len() != 2 {
+        return Err(err("point must be [x, y]"));
+    }
     Ok((a[0], a[1]))
 }
 
 #[allow(dead_code)]
 fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("matrix (array of number arrays) required"))?
-        .iter().map(|r| f64_list(r)).collect()
+    v.as_array()
+        .ok_or_else(|| err("matrix (array of number arrays) required"))?
+        .iter()
+        .map(f64_list)
+        .collect()
 }
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("string array required"))?
-        .iter().map(|x| x.as_str().map(String::from)
-            .ok_or_else(|| err("string array required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("string array required"))?
+        .iter()
+        .map(|x| {
+            x.as_str()
+                .map(String::from)
+                .ok_or_else(|| err("string array required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key].as_str().map(String::from)
+    input[key]
+        .as_str()
+        .map(String::from)
         .ok_or_else(|| err(format!("{key} required (string)")))
 }
 #[allow(dead_code)]
 fn matvec(w: &[Vec<f64>], x: &[f64]) -> Vec<f64> {
-    w.iter().map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum()).collect()
+    w.iter()
+        .map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum())
+        .collect()
 }
 #[allow(dead_code)]
 fn matmul(a: &[Vec<f64>], b: &[Vec<f64>]) -> Vec<Vec<f64>> {
-    a.iter().map(|row| (0..b.first().map_or(0, |r| r.len()))
-        .map(|j| row.iter().zip(b).map(|(x, brow)| x * brow[j]).sum())
-        .collect()).collect()
+    a.iter()
+        .map(|row| {
+            (0..b.first().map_or(0, |r| r.len()))
+                .map(|j| row.iter().zip(b).map(|(x, brow)| x * brow[j]).sum())
+                .collect()
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn transpose(a: &[Vec<f64>]) -> Vec<Vec<f64>> {
     (0..a.first().map_or(0, |r| r.len()))
-        .map(|j| a.iter().map(|row| row[j]).collect()).collect()
+        .map(|j| a.iter().map(|row| row[j]).collect())
+        .collect()
 }
 #[allow(dead_code)]
 fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 #[allow(dead_code)]
-fn norm(a: &[f64]) -> f64 { dot(a, a).sqrt() }
+fn norm(a: &[f64]) -> f64 {
+    dot(a, a).sqrt()
+}
 
-fn signal_scores(size: i64, status: Option<i64>, mime: &str,
-                 keyword_hits: i64, structural_links: i64) -> (f64, f64) {
+fn signal_scores(
+    size: i64,
+    status: Option<i64>,
+    mime: &str,
+    keyword_hits: i64,
+    structural_links: i64,
+) -> (f64, f64) {
     let size_bonus = ((size as f64).ln_1p() / 60.0).min(0.22);
     let status_bonus = match status {
-        Some(s) if s != 0 && (200..300).contains(&s) => 0.18, _ => -0.1 };
+        Some(s) if s != 0 && (200..300).contains(&s) => 0.18,
+        _ => -0.1,
+    };
     let mime_l = mime.to_lowercase();
-    let mime_bonus = if ["html", "json", "text", "xml"].iter()
-        .any(|x| mime_l.contains(x)) { 0.12 } else { 0.02 };
+    let mime_bonus = if ["html", "json", "text", "xml"]
+        .iter()
+        .any(|x| mime_l.contains(x))
+    {
+        0.12
+    } else {
+        0.02
+    };
     let keyword_bonus = (keyword_hits as f64 * 0.05).min(0.2);
     let structure_bonus = (structural_links as f64 * 0.01).min(0.16);
-    let signal = (0.2 + status_bonus + mime_bonus + size_bonus
-        + keyword_bonus + structure_bonus).clamp(0.0, 1.0);
-    let noise = (0.58 - keyword_bonus - structure_bonus
-        + if size < 64 { 0.12 } else { 0.0 }).clamp(0.0, 1.0);
+    let signal = (0.2 + status_bonus + mime_bonus + size_bonus + keyword_bonus + structure_bonus)
+        .clamp(0.0, 1.0);
+    let noise = (0.58 - keyword_bonus - structure_bonus + if size < 64 { 0.12 } else { 0.0 })
+        .clamp(0.0, 1.0);
     (signal, noise)
 }
 fn phash(values: &[f64]) -> u128 {
-    if values.is_empty() { return 0; }
+    if values.is_empty() {
+        return 0;
+    }
     let avg = values.iter().sum::<f64>() / values.len() as f64;
     let mut bits: u128 = 0;
     for v in values.iter().take(64) {
@@ -100,49 +151,97 @@ fn euclidean(a: &[f64], b: &[f64]) -> Result<f64, OrganelleError> {
     if a.len() != b.len() {
         return Err(err("vectors must have same dimension"));
     }
-    Ok(a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum::<f64>().sqrt())
+    Ok(a.iter()
+        .zip(b)
+        .map(|(x, y)| (x - y) * (x - y))
+        .sum::<f64>()
+        .sqrt())
 }
-fn kernel(xs: &[Vec<f64>], hs: &[u128], ee: f64, eh: f64, bits: f64)
-    -> Result<Vec<Vec<f64>>, OrganelleError> {
-    xs.iter().enumerate().map(|(i, xi)| xs.iter().enumerate().map(|(j, xj)| {
-        let eu = euclidean(xi, xj)?;
-        let ham = (hs[i] ^ hs[j]).count_ones() as f64 / bits;
-        Ok((-ee * eu * eu - eh * ham * ham).exp())
-    }).collect()).collect()
+fn kernel(
+    xs: &[Vec<f64>],
+    hs: &[u128],
+    ee: f64,
+    eh: f64,
+    bits: f64,
+) -> Result<Vec<Vec<f64>>, OrganelleError> {
+    xs.iter()
+        .enumerate()
+        .map(|(i, xi)| {
+            xs.iter()
+                .enumerate()
+                .map(|(j, xj)| {
+                    let eu = euclidean(xi, xj)?;
+                    let ham = (hs[i] ^ hs[j]).count_ones() as f64 / bits;
+                    Ok((-ee * eu * eu - eh * ham * ham).exp())
+                })
+                .collect()
+        })
+        .collect()
 }
 fn solve_linear(a: &[Vec<f64>], b: &[f64]) -> Result<Vec<f64>, OrganelleError> {
     let n = b.len();
-    let mut m: Vec<Vec<f64>> = a.iter().zip(b).map(|(row, bi)| {
-        let mut r = row.clone(); r.push(*bi); r }).collect();
+    let mut m: Vec<Vec<f64>> = a
+        .iter()
+        .zip(b)
+        .map(|(row, bi)| {
+            let mut r = row.clone();
+            r.push(*bi);
+            r
+        })
+        .collect();
     for col in 0..n {
-        let pivot = (col..n).max_by(|&r1, &r2|
-            m[r1][col].abs().partial_cmp(&m[r2][col].abs()).unwrap()).unwrap();
+        let pivot = (col..n)
+            .max_by(|&r1, &r2| m[r1][col].abs().partial_cmp(&m[r2][col].abs()).unwrap())
+            .unwrap();
         if m[pivot][col].abs() < 1e-12 {
             return Err(err("singular matrix in hybrid surrogate"));
         }
         m.swap(col, pivot);
         let d = m[col][col];
-        for v in m[col].iter_mut() { *v /= d; }
+        for v in m[col].iter_mut() {
+            *v /= d;
+        }
         for row in 0..n {
-            if row == col { continue; }
+            if row == col {
+                continue;
+            }
             let factor = m[row][col];
-            for j in 0..=n { let mc = m[col][j]; m[row][j] -= factor * mc; }
+            for j in 0..=n {
+                let mc = m[col][j];
+                m[row][j] -= factor * mc;
+            }
         }
     }
     Ok(m.iter().map(|r| r[n]).collect())
 }
-fn fit(points: &[Vec<f64>], values: &[f64], ee: f64, eh: f64, ridge: f64)
-    -> Result<(Vec<u128>, Vec<f64>), OrganelleError> {
+fn fit(
+    points: &[Vec<f64>],
+    values: &[f64],
+    ee: f64,
+    eh: f64,
+    ridge: f64,
+) -> Result<(Vec<u128>, Vec<f64>), OrganelleError> {
     if points.is_empty() || points.len() != values.len() {
-        return Err(err("points and values must be non-empty and of equal length"));
+        return Err(err(
+            "points and values must be non-empty and of equal length",
+        ));
     }
     let hs: Vec<u128> = points.iter().map(|p| phash(p)).collect();
     let mut k = kernel(points, &hs, ee, eh, 64.0)?;
-    for i in 0..k.len() { k[i][i] += ridge; }
+    for i in 0..k.len() {
+        k[i][i] += ridge;
+    }
     Ok((hs, solve_linear(&k, values)?))
 }
-fn predict(centers: &[Vec<f64>], hs: &[u128], w: &[f64], ee: f64, eh: f64,
-           x: &[f64], h: u128) -> Result<f64, OrganelleError> {
+fn predict(
+    centers: &[Vec<f64>],
+    hs: &[u128],
+    w: &[f64],
+    ee: f64,
+    eh: f64,
+    x: &[f64],
+    h: u128,
+) -> Result<f64, OrganelleError> {
     let mut s = 0.0;
     for i in 0..w.len() {
         let eu = euclidean(x, &centers[i])?;
@@ -153,9 +252,13 @@ fn predict(centers: &[Vec<f64>], hs: &[u128], w: &[f64], ee: f64, eh: f64,
 }
 fn u128_of(v: &Value) -> Result<u128, OrganelleError> {
     if let Some(s) = v.as_str() {
-        return s.parse::<u128>().map_err(|_| err("integer string required"));
+        return s
+            .parse::<u128>()
+            .map_err(|_| err("integer string required"));
     }
-    v.as_u64().map(u128::from).ok_or_else(|| err("non-negative integer required"))
+    v.as_u64()
+        .map(u128::from)
+        .ok_or_else(|| err("non-negative integer required"))
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     let ee = num_or(input, "epsilon_e", 1.0)?;
@@ -165,21 +268,37 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "signal_scores" | "decide" => {
             let size = if input.get("data").is_some() {
                 text_of(input, "data")?.len() as i64
-            } else { input["size"].as_i64().ok_or_else(|| err("size required"))? };
-            let (signal, noise) = signal_scores(size,
+            } else {
+                input["size"].as_i64().ok_or_else(|| err("size required"))?
+            };
+            let (signal, noise) = signal_scores(
+                size,
                 input["status_code"].as_i64(),
                 input["mime"].as_str().unwrap_or(""),
                 input["keyword_hits"].as_i64().unwrap_or(0),
-                input["structural_links"].as_i64().unwrap_or(0));
+                input["structural_links"].as_i64().unwrap_or(0),
+            );
             if op == "signal_scores" {
                 return Ok(serde_json::json!({"signal": signal, "noise": noise}));
             }
             let points = vec![vec![signal, noise], vec![0.0, 1.0]];
             let (hs, w) = fit(&points, &[1.0, 0.0], ee, eh, ridge)?;
-            let pred = predict(&points, &hs, &w, ee, eh,
-                               &[signal, noise], phash(&[signal, noise]))?;
-            let decision = if pred > 0.6 { "burst" }
-                else if pred < 0.4 { "standby" } else { "recover" };
+            let pred = predict(
+                &points,
+                &hs,
+                &w,
+                ee,
+                eh,
+                &[signal, noise],
+                phash(&[signal, noise]),
+            )?;
+            let decision = if pred > 0.6 {
+                "burst"
+            } else if pred < 0.4 {
+                "standby"
+            } else {
+                "recover"
+            };
             Ok(serde_json::json!({"decision": decision, "prediction": pred,
                 "signal": signal, "noise": noise}))
         }
@@ -190,9 +309,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "euclidean" => Ok(serde_json::json!({"distance": euclidean(
             &f64_list(&input["a"])?, &f64_list(&input["b"])?)?})),
         "kernel" => {
-            let hs: Vec<u128> = input["hs"].as_array()
-                .ok_or_else(|| err("hs required"))?.iter()
-                .map(u128_of).collect::<Result<_, _>>()?;
+            let hs: Vec<u128> = input["hs"]
+                .as_array()
+                .ok_or_else(|| err("hs required"))?
+                .iter()
+                .map(u128_of)
+                .collect::<Result<_, _>>()?;
             Ok(serde_json::json!({"kernel": kernel(&matrix(&input["xs"])?,
                 &hs, ee, eh, num_or(input, "bits", 64.0)?)?}))
         }
@@ -203,20 +325,29 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let values = f64_list(&input["values"])?;
             let (hs, w) = fit(&points, &values, ee, eh, ridge)?;
             let x = f64_list(&input["x"])?;
-            let h = if input.get("h").is_some() { u128_of(&input["h"])? }
-                else { phash(&x) };
+            let h = if input.get("h").is_some() {
+                u128_of(&input["h"])?
+            } else {
+                phash(&x)
+            };
             Ok(serde_json::json!({
                 "hashes": hs.iter().map(|v| v.to_string()).collect::<Vec<_>>(),
                 "weights": w,
                 "prediction": predict(&points, &hs, &w, ee, eh, &x, h)?}))
         }
         "cluster_hashes" => {
-            let items: Vec<Vec<f64>> = input["items"].as_array()
-                .ok_or_else(|| err("items required"))?.iter().map(|it| {
+            let items: Vec<Vec<f64>> = input["items"]
+                .as_array()
+                .ok_or_else(|| err("items required"))?
+                .iter()
+                .map(|it| {
                     if let Some(s) = it.as_str() {
                         Ok(s.bytes().take(64).map(|b| b as f64).collect())
-                    } else { f64_list(it) }
-                }).collect::<Result<_, _>>()?;
+                    } else {
+                        f64_list(it)
+                    }
+                })
+                .collect::<Result<_, _>>()?;
             let hashes: Vec<u128> = items.iter().map(|v| phash(v)).collect();
             let max_d = input["max_distance"].as_i64().unwrap_or(4) as u32;
             let mut clusters: Vec<Vec<usize>> = Vec::new();
@@ -224,10 +355,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 let mut placed = false;
                 for cluster in clusters.iter_mut() {
                     if (h ^ hashes[cluster[0]]).count_ones() <= max_d {
-                        cluster.push(idx); placed = true; break;
+                        cluster.push(idx);
+                        placed = true;
+                        break;
                     }
                 }
-                if !placed { clusters.push(vec![idx]); }
+                if !placed {
+                    clusters.push(vec![idx]);
+                }
             }
             Ok(serde_json::json!({"clusters": clusters,
                 "hashes": hashes.iter().map(|v| v.to_string())
@@ -240,30 +375,105 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
-        name: "perceptual-rbf".to_string(), codon: "pb".to_string(),
-        version: "1.0.0".to_string(), description: "Reference perceptual RBF kernel organelle (ALGOS perceptual_rbf_kernel.py port)".to_string(),
-        contracts: vec![Contract { op: "signal_scores".to_string(), description: "Signal/noise scores".to_string(), input_schema: serde_json::json!({"type":"object","required":["size"]}), mutation_class: None, required_capability: None },
-Contract { op: "phash".to_string(), description: "Perceptual hash of values".to_string(), input_schema: serde_json::json!({"type":"object","required":["values"]}), mutation_class: None, required_capability: None },
-Contract { op: "hamming".to_string(), description: "Hamming distance".to_string(), input_schema: serde_json::json!({"type":"object","required":["a", "b"]}), mutation_class: None, required_capability: None },
-Contract { op: "kernel".to_string(), description: "Combined euclidean+hamming kernel".to_string(), input_schema: serde_json::json!({"type":"object","required":["xs", "hs"]}), mutation_class: None, required_capability: None },
-Contract { op: "solve_linear".to_string(), description: "Gauss-Jordan solve".to_string(), input_schema: serde_json::json!({"type":"object","required":["A", "b"]}), mutation_class: None, required_capability: None },
-Contract { op: "fit_predict".to_string(), description: "Fit hybrid surrogate + predict".to_string(), input_schema: serde_json::json!({"type":"object","required":["points", "values", "x", "h"]}), mutation_class: None, required_capability: None },
-Contract { op: "decide".to_string(), description: "hybrid_decide burst/standby/recover".to_string(), input_schema: serde_json::json!({"type":"object","required":["size", "observations"]}), mutation_class: None, required_capability: None },
-Contract { op: "cluster_hashes".to_string(), description: "Cluster byte items by phash".to_string(), input_schema: serde_json::json!({"type":"object","required":["items"]}), mutation_class: None, required_capability: None }],
-        authority: Authority { mutation_class: MutationClass::ReadOnly,
-            declared_valence: Valence::Proven, required_capability: None,
-            granted_capabilities: vec![] },
+        name: "perceptual-rbf".to_string(),
+        codon: "pb".to_string(),
+        version: "1.0.0".to_string(),
+        description:
+            "Reference perceptual RBF kernel organelle (ALGOS perceptual_rbf_kernel.py port)"
+                .to_string(),
+        contracts: vec![
+            Contract {
+                op: "signal_scores".to_string(),
+                description: "Signal/noise scores".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["size"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "phash".to_string(),
+                description: "Perceptual hash of values".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["values"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "hamming".to_string(),
+                description: "Hamming distance".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["a", "b"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "kernel".to_string(),
+                description: "Combined euclidean+hamming kernel".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["xs", "hs"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "solve_linear".to_string(),
+                description: "Gauss-Jordan solve".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["A", "b"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "fit_predict".to_string(),
+                description: "Fit hybrid surrogate + predict".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["points", "values", "x", "h"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "decide".to_string(),
+                description: "hybrid_decide burst/standby/recover".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["size", "observations"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "cluster_hashes".to_string(),
+                description: "Cluster byte items by phash".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["items"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+        ],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
         transports: Transport::all().to_vec(),
-        receipt_policy: ReceiptPolicy { content_addressed: true,
-            algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
     }
 }
-pub struct Wrapped { manifest: OrganelleManifest }
-pub fn organelle() -> Arc<dyn Organelle> { Arc::new(Wrapped { manifest: manifest() }) }
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
 impl Organelle for Wrapped {
-    fn manifest(&self) -> OrganelleManifest { self.manifest.clone() }
-    fn handle(&self, _ctx: &CallContext, _host: &dyn HostRef, op: &str, input: Value)
-        -> Result<Value, OrganelleError> { handle_op(op, &input) }
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
 }
 #[cfg(test)]
 mod tests {

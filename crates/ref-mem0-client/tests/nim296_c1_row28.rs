@@ -10,7 +10,10 @@ fn row28_scope_omits_unset_and_version_is_caller_data() {
     scope.user_id = Some("u1".into());
     let v = serde_json::to_value(&scope).unwrap();
     assert_eq!(v["user_id"], "u1");
-    assert!(v.get("agent_id").is_none(), "unset scope fields must not serialize");
+    assert!(
+        v.get("agent_id").is_none(),
+        "unset scope fields must not serialize"
+    );
     assert_ne!(
         format!("{:?}", ApiVersion::V1),
         format!("{:?}", ApiVersion::V3)

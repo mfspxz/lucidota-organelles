@@ -51,8 +51,14 @@ fn c1_r009_truth_and_provenance_are_separate_fields() {
 
 #[test]
 fn c2_r009_truth_statuses_never_collapse() {
-    assert_ne!(ClaimTruth::proven("b").status, ClaimTruth::candidate("b").status);
-    assert_ne!(ClaimTruth::candidate("b").status, ClaimTruth::disproven("b").status);
+    assert_ne!(
+        ClaimTruth::proven("b").status,
+        ClaimTruth::candidate("b").status
+    );
+    assert_ne!(
+        ClaimTruth::candidate("b").status,
+        ClaimTruth::disproven("b").status
+    );
     // Serialized forms are distinct ternary values.
     let p = serde_json::to_value(ClaimTruth::proven("b")).unwrap();
     let c = serde_json::to_value(ClaimTruth::candidate("b")).unwrap();

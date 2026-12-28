@@ -40,7 +40,7 @@ pub struct MicroGraph {
 }
 
 fn words_for(n: usize) -> usize {
-    (n + 63) / 64
+    n.div_ceil(64)
 }
 
 impl MicroGraph {
@@ -154,7 +154,7 @@ impl MicroGraph {
                 for wi in 0..words {
                     let mut w = row.get(wi).copied().unwrap_or(0);
                     // Mask stray bits beyond n in the final word.
-                    if wi == words - 1 && self.nodes.len() % 64 != 0 {
+                    if wi == words - 1 && !self.nodes.len().is_multiple_of(64) {
                         w &= (1u64 << (self.nodes.len() % 64)) - 1;
                     }
                     buf.extend_from_slice(&w.to_le_bytes());
@@ -210,7 +210,10 @@ impl GraphBuilder {
     /// programming error, not data.
     pub fn edge(&mut self, rel: usize, from: usize, to: usize) -> &mut Self {
         assert!(rel < self.nrels, "relation out of range");
-        assert!(from < self.nodes.len() && to < self.nodes.len(), "node out of range");
+        assert!(
+            from < self.nodes.len() && to < self.nodes.len(),
+            "node out of range"
+        );
         self.edges.push((rel, from, to));
         self
     }

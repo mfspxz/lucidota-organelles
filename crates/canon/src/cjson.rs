@@ -63,7 +63,10 @@ fn canonical_value(v: &Value) -> Result<Value, String> {
 pub fn hash_record(v: &Value) -> Result<String, String> {
     use sha2::{Digest, Sha256};
     let c = canonical(v)?;
-    Ok(Sha256::digest(c.as_bytes()).iter().map(|b| format!("{:02x}", b)).collect())
+    Ok(Sha256::digest(c.as_bytes())
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect())
 }
 
 #[cfg(test)]

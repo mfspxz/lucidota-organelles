@@ -10,13 +10,12 @@
 //! ledger.py, proof-ledger, wreck-worker) are NOT replaced by this
 //! crate; migration is a later, separate step.
 
-
-/// Membrane adapter (feature `membrane`): registry-row wiring over this library.
-#[cfg(feature = "membrane")]
-pub mod organelle;
 pub mod claim;
 pub mod json;
 pub mod key;
+/// Membrane adapter (feature `membrane`): registry-row wiring over this library.
+#[cfg(feature = "membrane")]
+pub mod organelle;
 pub mod record;
 pub mod recovery;
 pub mod tail;

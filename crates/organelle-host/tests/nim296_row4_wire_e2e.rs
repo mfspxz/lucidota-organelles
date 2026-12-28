@@ -80,7 +80,10 @@ fn row4_group_commit_two_transports_mutation_denial_sigkill_restart() {
     // Empty batch is a receipted denial, never a vacuous ack.
     let empty = serve.ask("receipts.batch", &json!({"notes": []}));
     assert_eq!(empty["ok"], json!(false), "{empty}");
-    assert!(empty["error"].as_str().unwrap().contains("empty batch"), "{empty}");
+    assert!(
+        empty["error"].as_str().unwrap().contains("empty batch"),
+        "{empty}"
+    );
     let unknown = serve.ask("no.such.op", &json!({}));
     assert_eq!(unknown["ok"], json!(false));
 

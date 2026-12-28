@@ -8,60 +8,133 @@ use serde_json::Value;
 use std::sync::Arc;
 
 #[allow(dead_code)]
-fn err(msg: impl Into<String>) -> OrganelleError { OrganelleError::new("rejected", msg) }
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("number array required"))?
-        .iter().map(|x| x.as_f64().filter(|f| f.is_finite())
-            .ok_or_else(|| err("finite numbers required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("number array required"))?
+        .iter()
+        .map(|x| {
+            x.as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| err("finite numbers required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key].as_f64().filter(|f| f.is_finite())
+    input[key]
+        .as_f64()
+        .filter(|f| f.is_finite())
         .ok_or_else(|| err(format!("{key} required (finite number)")))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
-    if input.get(key).is_none() { Ok(default) } else { num(input, key) }
+    if input.get(key).is_none() {
+        Ok(default)
+    } else {
+        num(input, key)
+    }
 }
 #[allow(dead_code)]
 fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     let a = f64_list(v)?;
-    if a.len() != 2 { return Err(err("point must be [x, y]")); }
+    if a.len() != 2 {
+        return Err(err("point must be [x, y]"));
+    }
     Ok((a[0], a[1]))
 }
 
-#[allow(dead_code)] fn str_list(v:&Value)->Result<Vec<String>,OrganelleError>{v.as_array().ok_or_else(||err("string array required"))?.iter().map(|x|x.as_str().map(String::from).ok_or_else(||err("string array required"))).collect()}
-#[allow(dead_code)] fn text_of(input:&Value,key:&str)->Result<String,OrganelleError>{input[key].as_str().map(String::from).ok_or_else(||err(format!("{key} required (string)")))}
-#[allow(dead_code)] fn sha256_hex(b:&[u8])->String{use sha2::{Digest,Sha256};Sha256::digest(b).iter().map(|x|format!("{x:02x}")).collect()}
+#[allow(dead_code)]
+fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
+    v.as_array()
+        .ok_or_else(|| err("string array required"))?
+        .iter()
+        .map(|x| {
+            x.as_str()
+                .map(String::from)
+                .ok_or_else(|| err("string array required"))
+        })
+        .collect()
+}
+#[allow(dead_code)]
+fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
+    input[key]
+        .as_str()
+        .map(String::from)
+        .ok_or_else(|| err(format!("{key} required (string)")))
+}
+#[allow(dead_code)]
+fn sha256_hex(b: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(b)
+        .iter()
+        .map(|x| format!("{x:02x}"))
+        .collect()
+}
 
-fn canon_config(c:&str)->Result<String,OrganelleError>{let t=c.trim();
- if t.is_empty(){return Err(err(format!("config is empty after trimming, cannot canonicalize: {c}")));}
- Ok(match serde_json::from_str::<Value>(t){Ok(v)=>serde_json::to_string(&v).unwrap(),Err(_)=>t.to_string()})}
-pub fn handle_op(op:&str,input:&Value)->Result<Value,OrganelleError>{match op{
- "canonical_key"=>Ok(serde_json::json!({"model":text_of(input,"model")?.trim().to_lowercase(),
-   "config":canon_config(&text_of(input,"config")?)?})),
- "group_by_hash"=>{let mut map:std::collections::BTreeMap<String,Vec<String>>=Default::default();
-  for r in input["refs"].as_array().ok_or_else(||err("refs array"))?{
-   map.entry(r["content_sha256"].as_str().unwrap_or("").into())
-      .or_default().push(r["chunk_id"].as_str().unwrap_or("").into());}
-  let tasks:Vec<Value>=map.into_iter().map(|(h,mut m)|{m.sort();
+fn canon_config(c: &str) -> Result<String, OrganelleError> {
+    let t = c.trim();
+    if t.is_empty() {
+        return Err(err(format!(
+            "config is empty after trimming, cannot canonicalize: {c}"
+        )));
+    }
+    Ok(match serde_json::from_str::<Value>(t) {
+        Ok(v) => serde_json::to_string(&v).unwrap(),
+        Err(_) => t.to_string(),
+    })
+}
+pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    match op {
+        "canonical_key" => Ok(
+            serde_json::json!({"model":text_of(input,"model")?.trim().to_lowercase(),
+   "config":canon_config(&text_of(input,"config")?)?}),
+        ),
+        "group_by_hash" => {
+            let mut map: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+            for r in input["refs"].as_array().ok_or_else(|| err("refs array"))? {
+                map.entry(r["content_sha256"].as_str().unwrap_or("").into())
+                    .or_default()
+                    .push(r["chunk_id"].as_str().unwrap_or("").into());
+            }
+            let tasks:Vec<Value>=map.into_iter().map(|(h,mut m)|{m.sort();
    serde_json::json!({"content_sha256":h,"rep_chunk_id":m.first().cloned().unwrap_or_default(),"members":m})}).collect();
-  Ok(serde_json::json!({"tasks":tasks}))}
- "fan_out"=>{let members=str_list(&input["members"])?;
-  let rows:Vec<Value>=members.iter().map(|m|serde_json::json!({
+            Ok(serde_json::json!({"tasks":tasks}))
+        }
+        "fan_out" => {
+            let members = str_list(&input["members"])?;
+            let rows: Vec<Value> = members
+                .iter()
+                .map(|m| {
+                    serde_json::json!({
    "chunk_id":m,"content_sha256":input["content_sha256"],"model":input["model"],
    "config":input["config"],"rep_chunk_id":input["rep_chunk_id"],
-   "state":"embedded","queue_from":"blocked"})).collect();
-  Ok(serde_json::json!({"rows":rows,"count":rows.len()}))}
- "is_filtered"=>{let text=text_of(input,"text")?;let scope=input["scope"].as_str().unwrap_or("whitespace");
-  let filtered=text.trim().is_empty()||(scope=="separators"&&{let t=text.trim();
-   !t.is_empty()&&t.chars().all(|c|matches!(c,'-'|'#'|'>'|' '|'\t'|'\n'|'\r'))});
-  Ok(serde_json::json!({"filtered":filtered,"scope":scope}))}
- "constants"=>Ok(serde_json::json!({"lease_secs":600,"heartbeat_secs":60,
+   "state":"embedded","queue_from":"blocked"})
+                })
+                .collect();
+            Ok(serde_json::json!({"rows":rows,"count":rows.len()}))
+        }
+        "is_filtered" => {
+            let text = text_of(input, "text")?;
+            let scope = input["scope"].as_str().unwrap_or("whitespace");
+            let filtered = text.trim().is_empty()
+                || (scope == "separators" && {
+                    let t = text.trim();
+                    !t.is_empty()
+                        && t.chars()
+                            .all(|c| matches!(c, '-' | '#' | '>' | ' ' | '\t' | '\n' | '\r'))
+                });
+            Ok(serde_json::json!({"filtered":filtered,"scope":scope}))
+        }
+        "constants" => Ok(serde_json::json!({"lease_secs":600,"heartbeat_secs":60,
    "max_registry_attempts":3,"max_error_chars":500,"drain_batch_size":8,
    "busy_timeout_ms":30000,"max_sweep_passes":10})),
- _=>Err(err(format!("unknown op {op}")))}}
+        _ => Err(err(format!("unknown op {op}"))),
+    }
+}
 
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
@@ -81,12 +154,27 @@ Contract { op: "constants".to_string(), description: "Lease/heartbeat/batch cons
             algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
     }
 }
-pub struct Wrapped { manifest: OrganelleManifest }
-pub fn organelle() -> Arc<dyn Organelle> { Arc::new(Wrapped { manifest: manifest() }) }
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
 impl Organelle for Wrapped {
-    fn manifest(&self) -> OrganelleManifest { self.manifest.clone() }
-    fn handle(&self, _ctx: &CallContext, _host: &dyn HostRef, op: &str, input: Value)
-        -> Result<Value, OrganelleError> { handle_op(op, &input) }
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
 }
 #[cfg(test)]
 mod tests {

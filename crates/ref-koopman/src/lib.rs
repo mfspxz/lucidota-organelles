@@ -10,99 +10,154 @@ use serde_json::Value;
 use std::sync::Arc;
 
 #[allow(dead_code)]
-fn err(msg: impl Into<String>) -> OrganelleError { OrganelleError::new("rejected", msg) }
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("number array required"))?
-        .iter().map(|x| x.as_f64().filter(|f| f.is_finite())
-            .ok_or_else(|| err("finite numbers required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("number array required"))?
+        .iter()
+        .map(|x| {
+            x.as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| err("finite numbers required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key].as_f64().filter(|f| f.is_finite())
+    input[key]
+        .as_f64()
+        .filter(|f| f.is_finite())
         .ok_or_else(|| err(format!("{key} required (finite number)")))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
-    if input.get(key).is_none() { Ok(default) } else { num(input, key) }
+    if input.get(key).is_none() {
+        Ok(default)
+    } else {
+        num(input, key)
+    }
 }
 #[allow(dead_code)]
 fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     let a = f64_list(v)?;
-    if a.len() != 2 { return Err(err("point must be [x, y]")); }
+    if a.len() != 2 {
+        return Err(err("point must be [x, y]"));
+    }
     Ok((a[0], a[1]))
 }
 
 #[allow(dead_code)]
 fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("matrix (array of number arrays) required"))?
-        .iter().map(|r| f64_list(r)).collect()
+    v.as_array()
+        .ok_or_else(|| err("matrix (array of number arrays) required"))?
+        .iter()
+        .map(f64_list)
+        .collect()
 }
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("string array required"))?
-        .iter().map(|x| x.as_str().map(String::from)
-            .ok_or_else(|| err("string array required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("string array required"))?
+        .iter()
+        .map(|x| {
+            x.as_str()
+                .map(String::from)
+                .ok_or_else(|| err("string array required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key].as_str().map(String::from)
+    input[key]
+        .as_str()
+        .map(String::from)
         .ok_or_else(|| err(format!("{key} required (string)")))
 }
 #[allow(dead_code)]
 fn matvec(w: &[Vec<f64>], x: &[f64]) -> Vec<f64> {
-    w.iter().map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum()).collect()
+    w.iter()
+        .map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum())
+        .collect()
 }
 #[allow(dead_code)]
 fn matmul(a: &[Vec<f64>], b: &[Vec<f64>]) -> Vec<Vec<f64>> {
-    a.iter().map(|row| (0..b.first().map_or(0, |r| r.len()))
-        .map(|j| row.iter().zip(b).map(|(x, brow)| x * brow[j]).sum())
-        .collect()).collect()
+    a.iter()
+        .map(|row| {
+            (0..b.first().map_or(0, |r| r.len()))
+                .map(|j| row.iter().zip(b).map(|(x, brow)| x * brow[j]).sum())
+                .collect()
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn transpose(a: &[Vec<f64>]) -> Vec<Vec<f64>> {
     (0..a.first().map_or(0, |r| r.len()))
-        .map(|j| a.iter().map(|row| row[j]).collect()).collect()
+        .map(|j| a.iter().map(|row| row[j]).collect())
+        .collect()
 }
 #[allow(dead_code)]
-fn dot(a: &[f64], b: &[f64]) -> f64 { a.iter().zip(b).map(|(x, y)| x * y).sum() }
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
 
 type Cx = (f64, f64);
-fn cx_add(a: Cx, b: Cx) -> Cx { (a.0 + b.0, a.1 + b.1) }
-fn cx_mul(a: Cx, b: Cx) -> Cx { (a.0 * b.0 - a.1 * b.1, a.0 * b.1 + a.1 * b.0) }
-fn cx_conj(a: Cx) -> Cx { (a.0, -a.1) }
-fn cx_abs(a: Cx) -> f64 { (a.0 * a.0 + a.1 * a.1).sqrt() }
+fn cx_add(a: Cx, b: Cx) -> Cx {
+    (a.0 + b.0, a.1 + b.1)
+}
+fn cx_mul(a: Cx, b: Cx) -> Cx {
+    (a.0 * b.0 - a.1 * b.1, a.0 * b.1 + a.1 * b.0)
+}
+fn cx_conj(a: Cx) -> Cx {
+    (a.0, -a.1)
+}
+fn cx_abs(a: Cx) -> f64 {
+    (a.0 * a.0 + a.1 * a.1).sqrt()
+}
 // Symmetric Jacobi eigendecomposition: returns (eigenvalues, V columns).
 fn jacobi_eig(a_in: &[Vec<f64>]) -> (Vec<f64>, Vec<Vec<f64>>) {
     let n = a_in.len();
     let mut a = a_in.to_vec();
-    let mut v: Vec<Vec<f64>> = (0..n).map(|i| (0..n)
-        .map(|j| if i == j { 1.0 } else { 0.0 }).collect()).collect();
+    let mut v: Vec<Vec<f64>> = (0..n)
+        .map(|i| (0..n).map(|j| if i == j { 1.0 } else { 0.0 }).collect())
+        .collect();
     for _ in 0..200 {
         let mut off = 0.0;
-        for i in 0..n { for j in i + 1..n { off += a[i][j] * a[i][j]; } }
-        if off.sqrt() < 1e-14 { break; }
-        for p in 0..n { for q in p + 1..n {
-            if a[p][q].abs() < 1e-300 { continue; }
-            let theta = -0.5 * (2.0 * a[p][q]).atan2(a[p][p] - a[q][q]);
-            // Use stable rotation via tau formulation equivalent angle:
-            let (c, s) = (theta.cos(), theta.sin());
-            for k in 0..n {
-                let (akp, akq) = (a[k][p], a[k][q]);
-                a[k][p] = c * akp - s * akq;
-                a[k][q] = s * akp + c * akq;
+        for i in 0..n {
+            for j in i + 1..n {
+                off += a[i][j] * a[i][j];
             }
-            for k in 0..n {
-                let (apk, aqk) = (a[p][k], a[q][k]);
-                a[p][k] = c * apk - s * aqk;
-                a[q][k] = s * apk + c * aqk;
+        }
+        if off.sqrt() < 1e-14 {
+            break;
+        }
+        for p in 0..n {
+            for q in p + 1..n {
+                if a[p][q].abs() < 1e-300 {
+                    continue;
+                }
+                let theta = -0.5 * (2.0 * a[p][q]).atan2(a[p][p] - a[q][q]);
+                // Use stable rotation via tau formulation equivalent angle:
+                let (c, s) = (theta.cos(), theta.sin());
+                for k in 0..n {
+                    let (akp, akq) = (a[k][p], a[k][q]);
+                    a[k][p] = c * akp - s * akq;
+                    a[k][q] = s * akp + c * akq;
+                }
+                for k in 0..n {
+                    let (apk, aqk) = (a[p][k], a[q][k]);
+                    a[p][k] = c * apk - s * aqk;
+                    a[q][k] = s * apk + c * aqk;
+                }
+                for k in 0..n {
+                    let (vkp, vkq) = (v[k][p], v[k][q]);
+                    v[k][p] = c * vkp - s * vkq;
+                    v[k][q] = s * vkp + c * vkq;
+                }
             }
-            for k in 0..n {
-                let (vkp, vkq) = (v[k][p], v[k][q]);
-                v[k][p] = c * vkp - s * vkq;
-                v[k][q] = s * vkp + c * vkq;
-            }
-        } }
+        }
     }
     ((0..n).map(|i| a[i][i]).collect(), v)
 }
@@ -111,26 +166,41 @@ fn jacobi_eig(a_in: &[Vec<f64>]) -> (Vec<f64>, Vec<Vec<f64>>) {
 // matrix W[row][col]).
 fn cx_eig(a_in: &[Vec<f64>]) -> (Vec<Cx>, Vec<Vec<Cx>>) {
     let n = a_in.len();
-    if n == 1 { return (vec![(a_in[0][0], 0.0)], vec![vec![(1.0, 0.0)]]); }
-    let mut a: Vec<Vec<Cx>> = a_in.iter()
-        .map(|r| r.iter().map(|&x| (x, 0.0)).collect()).collect();
-    let mut vecs: Vec<Vec<Cx>> = (0..n).map(|i| (0..n)
-        .map(|j| if i == j { (1.0, 0.0) } else { (0.0, 0.0) }).collect()).collect();
+    if n == 1 {
+        return (vec![(a_in[0][0], 0.0)], vec![vec![(1.0, 0.0)]]);
+    }
+    let mut a: Vec<Vec<Cx>> = a_in
+        .iter()
+        .map(|r| r.iter().map(|&x| (x, 0.0)).collect())
+        .collect();
+    let mut vecs: Vec<Vec<Cx>> = (0..n)
+        .map(|i| {
+            (0..n)
+                .map(|j| if i == j { (1.0, 0.0) } else { (0.0, 0.0) })
+                .collect()
+        })
+        .collect();
     let mut active = n;
     let mut iter = 0;
     while active > 1 && iter < 5000 {
         iter += 1;
         // deflate tiny subdiagonals
         for i in 1..active {
-            if cx_abs(a[i][i - 1]) < 1e-13 * (cx_abs(a[i - 1][i - 1])
-                    + cx_abs(a[i][i]) + 1e-300) {
+            if cx_abs(a[i][i - 1]) < 1e-13 * (cx_abs(a[i - 1][i - 1]) + cx_abs(a[i][i]) + 1e-300) {
                 a[i][i - 1] = (0.0, 0.0);
             }
         }
-        if cx_abs(a[active - 1][active - 2]) == 0.0 { active -= 1; continue; }
+        if cx_abs(a[active - 1][active - 2]) == 0.0 {
+            active -= 1;
+            continue;
+        }
         // shift: eigenvalue of trailing 2x2 closer to a[active-1][active-1]
-        let (p, q, r, s) = (a[active - 2][active - 2], a[active - 2][active - 1],
-                            a[active - 1][active - 2], a[active - 1][active - 1]);
+        let (p, q, r, s) = (
+            a[active - 2][active - 2],
+            a[active - 2][active - 1],
+            a[active - 1][active - 2],
+            a[active - 1][active - 1],
+        );
         let tr = cx_add(p, s);
         let det = cx_add(cx_mul(p, s), (-cx_mul(q, r).0, -cx_mul(q, r).1));
         let disc = cx_add(cx_mul(tr, tr), (-4.0 * det.0, -4.0 * det.1));
@@ -141,31 +211,57 @@ fn cx_eig(a_in: &[Vec<f64>]) -> (Vec<Cx>, Vec<Vec<Cx>>) {
         };
         let e1 = ((tr.0 + sq.0) / 2.0, (tr.1 + sq.1) / 2.0);
         let e2 = ((tr.0 - sq.0) / 2.0, (tr.1 - sq.1) / 2.0);
-        let shift = if cx_abs(cx_add(e1, (-s.0, -s.1)))
-            < cx_abs(cx_add(e2, (-s.0, -s.1))) { e1 } else { e2 };
+        let shift = if cx_abs(cx_add(e1, (-s.0, -s.1))) < cx_abs(cx_add(e2, (-s.0, -s.1))) {
+            e1
+        } else {
+            e2
+        };
         // QR of (A_active - shift I) via Householder, apply RQ + shift.
         let m = active;
-        let mut b: Vec<Vec<Cx>> = (0..m).map(|i| (0..m).map(|j| {
-            let mut v = a[i][j];
-            if i == j { v = cx_add(v, (-shift.0, -shift.1)); }
-            v
-        }).collect()).collect();
-        let mut qmat: Vec<Vec<Cx>> = (0..m).map(|i| (0..m)
-            .map(|j| if i == j { (1.0, 0.0) } else { (0.0, 0.0) }).collect()).collect();
+        let mut b: Vec<Vec<Cx>> = (0..m)
+            .map(|i| {
+                (0..m)
+                    .map(|j| {
+                        let mut v = a[i][j];
+                        if i == j {
+                            v = cx_add(v, (-shift.0, -shift.1));
+                        }
+                        v
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut qmat: Vec<Vec<Cx>> = (0..m)
+            .map(|i| {
+                (0..m)
+                    .map(|j| if i == j { (1.0, 0.0) } else { (0.0, 0.0) })
+                    .collect()
+            })
+            .collect();
         for k in 0..m - 1 {
             let mut norm = 0.0;
-            for i in k..m { norm += cx_abs(b[i][k]).powi(2); }
+            for i in k..m {
+                norm += cx_abs(b[i][k]).powi(2);
+            }
             norm = norm.sqrt();
-            if norm < 1e-300 { continue; }
+            if norm < 1e-300 {
+                continue;
+            }
             let alpha = b[k][k];
             let phase = if cx_abs(alpha) > 0.0 {
                 (alpha.0 / cx_abs(alpha), alpha.1 / cx_abs(alpha))
-            } else { (1.0, 0.0) };
+            } else {
+                (1.0, 0.0)
+            };
             let mut u: Vec<Cx> = (k..m).map(|i| b[i][k]).collect();
             u[0] = cx_add(u[0], cx_mul(phase, (norm, 0.0)));
             let unorm = u.iter().map(|x| cx_abs(*x).powi(2)).sum::<f64>().sqrt();
-            if unorm < 1e-300 { continue; }
-            for x in u.iter_mut() { *x = (x.0 / unorm, x.1 / unorm); }
+            if unorm < 1e-300 {
+                continue;
+            }
+            for x in u.iter_mut() {
+                *x = (x.0 / unorm, x.1 / unorm);
+            }
             // b = (I - 2 u u^H) b ; qmat = qmat (I - 2 u u^H)
             for j in k..m {
                 let mut d: Cx = (0.0, 0.0);
@@ -190,19 +286,33 @@ fn cx_eig(a_in: &[Vec<f64>]) -> (Vec<Cx>, Vec<Vec<Cx>>) {
         }
         // a_active = R Q + shift I ; vecs_active *= Q
         let mut newa = vec![vec![(0.0, 0.0); m]; m];
-        for i in 0..m { for j in 0..m {
-            let mut acc: Cx = (0.0, 0.0);
-            for k in 0..m { acc = cx_add(acc, cx_mul(b[i][k], qmat[k][j])); }
-            if i == j { acc = cx_add(acc, shift); }
-            newa[i][j] = acc;
-        } }
-        for i in 0..m { for j in 0..m { a[i][j] = newa[i][j]; } }
+        for i in 0..m {
+            for j in 0..m {
+                let mut acc: Cx = (0.0, 0.0);
+                for k in 0..m {
+                    acc = cx_add(acc, cx_mul(b[i][k], qmat[k][j]));
+                }
+                if i == j {
+                    acc = cx_add(acc, shift);
+                }
+                newa[i][j] = acc;
+            }
+        }
+        for i in 0..m {
+            for j in 0..m {
+                a[i][j] = newa[i][j];
+            }
+        }
         let mut newv = vecs.clone();
-        for i in 0..n { for j in 0..m {
-            let mut acc: Cx = (0.0, 0.0);
-            for k in 0..m { acc = cx_add(acc, cx_mul(vecs[i][k], qmat[k][j])); }
-            newv[i][j] = acc;
-        } }
+        for i in 0..n {
+            for j in 0..m {
+                let mut acc: Cx = (0.0, 0.0);
+                for k in 0..m {
+                    acc = cx_add(acc, cx_mul(vecs[i][k], qmat[k][j]));
+                }
+                newv[i][j] = acc;
+            }
+        }
         vecs = newv;
     }
     let eigenvalues: Vec<Cx> = (0..n).map(|i| a[i][i]).collect();
@@ -211,27 +321,43 @@ fn cx_eig(a_in: &[Vec<f64>]) -> (Vec<Cx>, Vec<Vec<Cx>>) {
     // Gaussian elimination with partial pivoting per eigenvalue.
     let mut w_cols: Vec<Vec<Cx>> = Vec::new();
     for &lam in &eigenvalues {
-        let mut mtx: Vec<Vec<Cx>> = (0..n).map(|i| (0..n).map(|j| {
-            let mut v = (a_in[i][j], 0.0);
-            if i == j { v = cx_add(v, (-lam.0, -lam.1)); }
-            v
-        }).collect()).collect();
+        let mut mtx: Vec<Vec<Cx>> = (0..n)
+            .map(|i| {
+                (0..n)
+                    .map(|j| {
+                        let mut v = (a_in[i][j], 0.0);
+                        if i == j {
+                            v = cx_add(v, (-lam.0, -lam.1));
+                        }
+                        v
+                    })
+                    .collect()
+            })
+            .collect();
         let mut piv_col: Vec<Option<usize>> = vec![None; n];
         let mut row = 0usize;
         for col in 0..n {
-            if row >= n { break; }
-            let mut best = row; let mut best_abs = cx_abs(mtx[row][col]);
+            if row >= n {
+                break;
+            }
+            let mut best = row;
+            let mut best_abs = cx_abs(mtx[row][col]);
             for i in row + 1..n {
                 if cx_abs(mtx[i][col]) > best_abs {
-                    best_abs = cx_abs(mtx[i][col]); best = i;
+                    best_abs = cx_abs(mtx[i][col]);
+                    best = i;
                 }
             }
-            if best_abs < 1e-12 { continue; }
+            if best_abs < 1e-12 {
+                continue;
+            }
             mtx.swap(row, best);
             piv_col[col] = Some(row);
             let piv = mtx[row][col];
             let inv = (piv.0 / cx_abs(piv).powi(2), -piv.1 / cx_abs(piv).powi(2));
-            for j in col..n { mtx[row][j] = cx_mul(mtx[row][j], inv); }
+            for j in col..n {
+                mtx[row][j] = cx_mul(mtx[row][j], inv);
+            }
             for i in 0..n {
                 if i != row && cx_abs(mtx[i][col]) > 0.0 {
                     let f = mtx[i][col];
@@ -256,27 +382,41 @@ fn cx_eig(a_in: &[Vec<f64>]) -> (Vec<Cx>, Vec<Vec<Cx>>) {
             w[n - 1] = (1.0, 0.0);
         }
         let norm = w.iter().map(|x| cx_abs(*x).powi(2)).sum::<f64>().sqrt();
-        if norm > 0.0 { for x in w.iter_mut() { *x = (x.0 / norm, x.1 / norm); } }
+        if norm > 0.0 {
+            for x in w.iter_mut() {
+                *x = (x.0 / norm, x.1 / norm);
+            }
+        }
         w_cols.push(w);
     }
-    let w_mat: Vec<Vec<Cx>> = (0..n).map(|i| (0..n)
-        .map(|j| w_cols[j][i]).collect()).collect();
+    let w_mat: Vec<Vec<Cx>> = (0..n)
+        .map(|i| (0..n).map(|j| w_cols[j][i]).collect())
+        .collect();
     (eigenvalues, w_mat)
 }
 fn cx_mat_json(m: &[Vec<Cx>]) -> Value {
-    serde_json::json!(m.iter().map(|r| r.iter()
-        .map(|c| serde_json::json!([c.0, c.1])).collect::<Vec<_>>())
+    serde_json::json!(m
+        .iter()
+        .map(|r| r
+            .iter()
+            .map(|c| serde_json::json!([c.0, c.1]))
+            .collect::<Vec<_>>())
         .collect::<Vec<_>>())
 }
-fn dmd(x: &[Vec<f64>], xp: &[Vec<f64>], rank: usize)
-    -> Result<(Vec<Cx>, Vec<Vec<Cx>>, Vec<Vec<Cx>>, usize), OrganelleError> {
+fn dmd(
+    x: &[Vec<f64>],
+    xp: &[Vec<f64>],
+    rank: usize,
+) -> Result<(Vec<Cx>, Vec<Vec<Cx>>, Vec<Vec<Cx>>, usize), OrganelleError> {
     let d = x.len();
     let t = x.first().map_or(0, |r| r.len());
     if d == 0 || t == 0 || xp.len() != d {
         return Err(err("X/X_prime shape mismatch"));
     }
     let r = rank.min(d).min(t);
-    if r == 0 { return Err(err("rank must be positive")); }
+    if r == 0 {
+        return Err(err("rank must be positive"));
+    }
     // SVD of X via Gram eigendecomposition X X^T = U S^2 U^T.
     let gram = matmul(x, &transpose(x));
     let (evals, u_full) = jacobi_eig(&gram);
@@ -286,84 +426,145 @@ fn dmd(x: &[Vec<f64>], xp: &[Vec<f64>], rank: usize)
     let mut s = vec![0.0; r];
     for (j, &oi) in order.iter().take(r).enumerate() {
         s[j] = evals[oi].max(0.0).sqrt();
-        for i in 0..d { u[i][j] = u_full[i][oi]; }
+        for i in 0..d {
+            u[i][j] = u_full[i][oi];
+        }
     }
     if s.iter().any(|&v| v < 1e-14) {
-        return Err(err("rank-deficient X: singular value ~0 (numpy pinv path not ported)"));
+        return Err(err(
+            "rank-deficient X: singular value ~0 (numpy pinv path not ported)",
+        ));
     }
     // Vt = S^-1 U^T X  (r x T); K_tilde = U^T X' V S^-1
     let utx = matmul(&transpose(&u), x);
-    let vt: Vec<Vec<f64>> = utx.iter().enumerate()
-        .map(|(i, row)| row.iter().map(|v| v / s[i]).collect()).collect();
+    let vt: Vec<Vec<f64>> = utx
+        .iter()
+        .enumerate()
+        .map(|(i, row)| row.iter().map(|v| v / s[i]).collect())
+        .collect();
     let v = transpose(&vt);
     let mut k_tilde = matmul(&matmul(&transpose(&u), xp), &v);
     for row in k_tilde.iter_mut() {
-        for j in 0..r { row[j] /= s[j]; }
+        for j in 0..r {
+            row[j] /= s[j];
+        }
     }
     let (eigenvalues, w) = cx_eig(&k_tilde);
     // Phi = X' V S^-1 W
     let mut xpv = matmul(xp, &v);
-    for row in xpv.iter_mut() { for j in 0..r { row[j] /= s[j]; } }
-    let phi: Vec<Vec<Cx>> = (0..d).map(|i| (0..r).map(|j| {
-        let mut acc: Cx = (0.0, 0.0);
-        for k in 0..r { acc = cx_add(acc, cx_mul((xpv[i][k], 0.0), w[k][j])); }
-        acc
-    }).collect()).collect();
+    for row in xpv.iter_mut() {
+        for j in 0..r {
+            row[j] /= s[j];
+        }
+    }
+    let phi: Vec<Vec<Cx>> = (0..d)
+        .map(|i| {
+            (0..r)
+                .map(|j| {
+                    let mut acc: Cx = (0.0, 0.0);
+                    for k in 0..r {
+                        acc = cx_add(acc, cx_mul((xpv[i][k], 0.0), w[k][j]));
+                    }
+                    acc
+                })
+                .collect()
+        })
+        .collect();
     // K = Phi diag(lam) pinv(Phi); pinv via normal equations.
     let pinv: Vec<Vec<Cx>> = if r <= d {
         // (Phi^H Phi)^-1 Phi^H
         let mut g = vec![vec![(0.0, 0.0); r]; r];
-        for i in 0..r { for j in 0..r {
-            let mut acc: Cx = (0.0, 0.0);
-            for k in 0..d { acc = cx_add(acc, cx_mul(cx_conj(phi[k][i]), phi[k][j])); }
-            g[i][j] = acc;
-        } }
+        for i in 0..r {
+            for j in 0..r {
+                let mut acc: Cx = (0.0, 0.0);
+                for k in 0..d {
+                    acc = cx_add(acc, cx_mul(cx_conj(phi[k][i]), phi[k][j]));
+                }
+                g[i][j] = acc;
+            }
+        }
         let ginv = cx_inverse(&g)?;
-        (0..r).map(|i| (0..d).map(|j| {
-            let mut acc: Cx = (0.0, 0.0);
-            for k in 0..r { acc = cx_add(acc, cx_mul(ginv[i][k], cx_conj(phi[j][k]))); }
-            acc
-        }).collect()).collect()
+        (0..r)
+            .map(|i| {
+                (0..d)
+                    .map(|j| {
+                        let mut acc: Cx = (0.0, 0.0);
+                        for k in 0..r {
+                            acc = cx_add(acc, cx_mul(ginv[i][k], cx_conj(phi[j][k])));
+                        }
+                        acc
+                    })
+                    .collect()
+            })
+            .collect()
     } else {
         let mut g = vec![vec![(0.0, 0.0); d]; d];
-        for i in 0..d { for j in 0..d {
-            let mut acc: Cx = (0.0, 0.0);
-            for k in 0..r { acc = cx_add(acc, cx_mul(phi[i][k], cx_conj(phi[j][k]))); }
-            g[i][j] = acc;
-        } }
-        let ginv = cx_inverse(&g)?;
-        (0..r).map(|i| (0..d).map(|j| {
-            let mut acc: Cx = (0.0, 0.0);
-            for k in 0..d { acc = cx_add(acc, cx_mul(cx_conj(phi[k][i]), ginv[k][j])); }
-            acc
-        }).collect()).collect()
-    };
-    let k_approx: Vec<Vec<Cx>> = (0..d).map(|i| (0..d).map(|j| {
-        let mut acc: Cx = (0.0, 0.0);
-        for k in 0..r {
-            acc = cx_add(acc, cx_mul(cx_mul(phi[i][k], eigenvalues[k]), pinv[k][j]));
+        for i in 0..d {
+            for j in 0..d {
+                let mut acc: Cx = (0.0, 0.0);
+                for k in 0..r {
+                    acc = cx_add(acc, cx_mul(phi[i][k], cx_conj(phi[j][k])));
+                }
+                g[i][j] = acc;
+            }
         }
-        acc
-    }).collect()).collect();
+        let ginv = cx_inverse(&g)?;
+        (0..r)
+            .map(|i| {
+                (0..d)
+                    .map(|j| {
+                        let mut acc: Cx = (0.0, 0.0);
+                        for k in 0..d {
+                            acc = cx_add(acc, cx_mul(cx_conj(phi[k][i]), ginv[k][j]));
+                        }
+                        acc
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+    let k_approx: Vec<Vec<Cx>> = (0..d)
+        .map(|i| {
+            (0..d)
+                .map(|j| {
+                    let mut acc: Cx = (0.0, 0.0);
+                    for k in 0..r {
+                        acc = cx_add(acc, cx_mul(cx_mul(phi[i][k], eigenvalues[k]), pinv[k][j]));
+                    }
+                    acc
+                })
+                .collect()
+        })
+        .collect();
     Ok((eigenvalues, phi, k_approx, r))
 }
 fn cx_inverse(a: &[Vec<Cx>]) -> Result<Vec<Vec<Cx>>, OrganelleError> {
     let n = a.len();
-    let mut m: Vec<Vec<Cx>> = (0..n).map(|i| {
-        let mut row = a[i].to_vec();
-        row.extend((0..n).map(|j| if i == j { (1.0, 0.0) } else { (0.0, 0.0) }));
-        row
-    }).collect();
+    let mut m: Vec<Vec<Cx>> = (0..n)
+        .map(|i| {
+            let mut row = a[i].to_vec();
+            row.extend((0..n).map(|j| if i == j { (1.0, 0.0) } else { (0.0, 0.0) }));
+            row
+        })
+        .collect();
     for col in 0..n {
-        let mut best = col; let mut best_abs = cx_abs(m[col][col]);
+        let mut best = col;
+        let mut best_abs = cx_abs(m[col][col]);
         for i in col + 1..n {
-            if cx_abs(m[i][col]) > best_abs { best_abs = cx_abs(m[i][col]); best = i; }
+            if cx_abs(m[i][col]) > best_abs {
+                best_abs = cx_abs(m[i][col]);
+                best = i;
+            }
         }
-        if best_abs < 1e-300 { return Err(err("singular matrix in pinv")); }
+        if best_abs < 1e-300 {
+            return Err(err("singular matrix in pinv"));
+        }
         m.swap(col, best);
         let piv = m[col][col];
         let inv = (piv.0 / cx_abs(piv).powi(2), -piv.1 / cx_abs(piv).powi(2));
-        for j in 0..2 * n { m[col][j] = cx_mul(m[col][j], inv); }
+        for j in 0..2 * n {
+            m[col][j] = cx_mul(m[col][j], inv);
+        }
         for i in 0..n {
             if i != col && cx_abs(m[i][col]) > 0.0 {
                 let f = m[i][col];
@@ -381,12 +582,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "lift" => {
             let x = f64_list(&input["x"])?;
             let degree = input["degree"].as_i64().unwrap_or(2);
-            if degree == 1 { return Ok(serde_json::json!({"lifted": x})); }
+            if degree == 1 {
+                return Ok(serde_json::json!({"lifted": x}));
+            }
             let mut out = x.clone();
             out.extend(x.iter().map(|v| v * v));
-            for i in 0..x.len() { for j in i + 1..x.len() {
-                out.push(x[i] * x[j]);
-            } }
+            for i in 0..x.len() {
+                for j in i + 1..x.len() {
+                    out.push(x[i] * x[j]);
+                }
+            }
             Ok(serde_json::json!({"lifted": out,
                 "warning": if degree > 2 {
                     Value::String(format!(
@@ -395,16 +600,21 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "dmd" | "fit" => {
             let (x, xp, rank) = if op == "dmd" {
-                (matrix(&input["X"])?, matrix(&input["X_prime"])?,
-                 input["rank"].as_u64().unwrap_or(10) as usize)
+                (
+                    matrix(&input["X"])?,
+                    matrix(&input["X_prime"])?,
+                    input["rank"].as_u64().unwrap_or(10) as usize,
+                )
             } else {
                 let traj = matrix(&input["trajectory"])?;
                 if traj.len() < 2 {
                     return Err(err("trajectory must have at least 2 time steps"));
                 }
-                (transpose(&traj[..traj.len() - 1]),
-                 transpose(&traj[1..]),
-                 input["rank"].as_u64().unwrap_or(10) as usize)
+                (
+                    transpose(&traj[..traj.len() - 1]),
+                    transpose(&traj[1..]),
+                    input["rank"].as_u64().unwrap_or(10) as usize,
+                )
             };
             let (evals, phi, k, r) = dmd(&x, &xp, rank)?;
             Ok(serde_json::json!({
@@ -416,8 +626,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "forecast" | "reconstruction" => {
             let k = matrix(&input["K"])?;
             let forecast = |x0: &[f64], steps: usize| -> Vec<Vec<f64>> {
-                let mut x = x0.to_vec(); let mut out = Vec::new();
-                for _ in 0..steps { x = matvec(&k, &x); out.push(x.clone()); }
+                let mut x = x0.to_vec();
+                let mut out = Vec::new();
+                for _ in 0..steps {
+                    x = matvec(&k, &x);
+                    out.push(x.clone());
+                }
                 out
             };
             if op == "forecast" {
@@ -426,12 +640,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     forecast(&f64_list(&input["x0"])?, steps)}))
             } else {
                 let traj = matrix(&input["trajectory"])?;
-                if traj.len() < 2 { return Err(err("trajectory too short")); }
+                if traj.len() < 2 {
+                    return Err(err("trajectory too short"));
+                }
                 let pred = forecast(&traj[0], traj.len() - 1);
-                let mut acc = 0.0; let mut count = 0usize;
+                let mut acc = 0.0;
+                let mut count = 0usize;
                 for (p, a) in pred.iter().zip(&traj[1..]) {
                     for (pv, av) in p.iter().zip(a) {
-                        acc += (pv - av).powi(2); count += 1;
+                        acc += (pv - av).powi(2);
+                        count += 1;
                     }
                 }
                 Ok(serde_json::json!({"mse": acc / count as f64}))
@@ -444,27 +662,82 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
-        name: "koopman".to_string(), codon: "ko".to_string(),
-        version: "1.0.0".to_string(), description: "Reference Koopman/DMD organelle (ALGOS koopman_operator.py port)".to_string(),
-        contracts: vec![Contract { op: "lift".to_string(), description: "Polynomial observable lift degree 1/2".to_string(), input_schema: serde_json::json!({"type":"object","required":["x"]}), mutation_class: None, required_capability: None },
-Contract { op: "dmd".to_string(), description: "DMD eigenvalues/modes/K approx (complex as [re,im])".to_string(), input_schema: serde_json::json!({"type":"object","required":["X", "X_prime"]}), mutation_class: None, required_capability: None },
-Contract { op: "fit".to_string(), description: "Fit Koopman from trajectory".to_string(), input_schema: serde_json::json!({"type":"object","required":["trajectory"]}), mutation_class: None, required_capability: None },
-Contract { op: "forecast".to_string(), description: "Forecast with supplied real K".to_string(), input_schema: serde_json::json!({"type":"object","required":["x0", "K", "steps"]}), mutation_class: None, required_capability: None },
-Contract { op: "reconstruction".to_string(), description: "Reconstruction MSE with supplied real K".to_string(), input_schema: serde_json::json!({"type":"object","required":["trajectory", "K"]}), mutation_class: None, required_capability: None }],
-        authority: Authority { mutation_class: MutationClass::ReadOnly,
-            declared_valence: Valence::Proven, required_capability: None,
-            granted_capabilities: vec![] },
+        name: "koopman".to_string(),
+        codon: "ko".to_string(),
+        version: "1.0.0".to_string(),
+        description: "Reference Koopman/DMD organelle (ALGOS koopman_operator.py port)".to_string(),
+        contracts: vec![
+            Contract {
+                op: "lift".to_string(),
+                description: "Polynomial observable lift degree 1/2".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["x"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "dmd".to_string(),
+                description: "DMD eigenvalues/modes/K approx (complex as [re,im])".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["X", "X_prime"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "fit".to_string(),
+                description: "Fit Koopman from trajectory".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["trajectory"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "forecast".to_string(),
+                description: "Forecast with supplied real K".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["x0", "K", "steps"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "reconstruction".to_string(),
+                description: "Reconstruction MSE with supplied real K".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["trajectory", "K"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+        ],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
         transports: Transport::all().to_vec(),
-        receipt_policy: ReceiptPolicy { content_addressed: true,
-            algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
     }
 }
-pub struct Wrapped { manifest: OrganelleManifest }
-pub fn organelle() -> Arc<dyn Organelle> { Arc::new(Wrapped { manifest: manifest() }) }
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
 impl Organelle for Wrapped {
-    fn manifest(&self) -> OrganelleManifest { self.manifest.clone() }
-    fn handle(&self, _ctx: &CallContext, _host: &dyn HostRef, op: &str, input: Value)
-        -> Result<Value, OrganelleError> { handle_op(op, &input) }
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
 }
 #[cfg(test)]
 mod tests {

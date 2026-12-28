@@ -10,69 +10,109 @@ use serde_json::Value;
 use std::sync::Arc;
 
 #[allow(dead_code)]
-fn err(msg: impl Into<String>) -> OrganelleError { OrganelleError::new("rejected", msg) }
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("number array required"))?
-        .iter().map(|x| x.as_f64().filter(|f| f.is_finite())
-            .ok_or_else(|| err("finite numbers required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("number array required"))?
+        .iter()
+        .map(|x| {
+            x.as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| err("finite numbers required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key].as_f64().filter(|f| f.is_finite())
+    input[key]
+        .as_f64()
+        .filter(|f| f.is_finite())
         .ok_or_else(|| err(format!("{key} required (finite number)")))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
-    if input.get(key).is_none() { Ok(default) } else { num(input, key) }
+    if input.get(key).is_none() {
+        Ok(default)
+    } else {
+        num(input, key)
+    }
 }
 #[allow(dead_code)]
 fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     let a = f64_list(v)?;
-    if a.len() != 2 { return Err(err("point must be [x, y]")); }
+    if a.len() != 2 {
+        return Err(err("point must be [x, y]"));
+    }
     Ok((a[0], a[1]))
 }
 
 #[allow(dead_code)]
 fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("matrix (array of number arrays) required"))?
-        .iter().map(|r| f64_list(r)).collect()
+    v.as_array()
+        .ok_or_else(|| err("matrix (array of number arrays) required"))?
+        .iter()
+        .map(f64_list)
+        .collect()
 }
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("string array required"))?
-        .iter().map(|x| x.as_str().map(String::from)
-            .ok_or_else(|| err("string array required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("string array required"))?
+        .iter()
+        .map(|x| {
+            x.as_str()
+                .map(String::from)
+                .ok_or_else(|| err("string array required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key].as_str().map(String::from)
+    input[key]
+        .as_str()
+        .map(String::from)
         .ok_or_else(|| err(format!("{key} required (string)")))
 }
 #[allow(dead_code)]
 fn matvec(w: &[Vec<f64>], x: &[f64]) -> Vec<f64> {
-    w.iter().map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum()).collect()
+    w.iter()
+        .map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum())
+        .collect()
 }
 #[allow(dead_code)]
 fn matmul(a: &[Vec<f64>], b: &[Vec<f64>]) -> Vec<Vec<f64>> {
-    a.iter().map(|row| (0..b.first().map_or(0, |r| r.len()))
-        .map(|j| row.iter().zip(b).map(|(x, brow)| x * brow[j]).sum())
-        .collect()).collect()
+    a.iter()
+        .map(|row| {
+            (0..b.first().map_or(0, |r| r.len()))
+                .map(|j| row.iter().zip(b).map(|(x, brow)| x * brow[j]).sum())
+                .collect()
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn transpose(a: &[Vec<f64>]) -> Vec<Vec<f64>> {
     (0..a.first().map_or(0, |r| r.len()))
-        .map(|j| a.iter().map(|row| row[j]).collect()).collect()
+        .map(|j| a.iter().map(|row| row[j]).collect())
+        .collect()
 }
 #[allow(dead_code)]
-fn dot(a: &[f64], b: &[f64]) -> f64 { a.iter().zip(b).map(|(x, y)| x * y).sum() }
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
 
 fn merge_into(dst: &mut serde_json::Map<String, Value>, src: &Value) {
     if let Some(obj) = src.as_object() {
-        for (k, v) in obj { dst.insert(k.clone(), v.clone()); }
+        for (k, v) in obj {
+            dst.insert(k.clone(), v.clone());
+        }
     }
 }
-fn getf(m: &Value, k: &str) -> f64 { m[k].as_f64().unwrap_or(0.0) }
+fn getf(m: &Value, k: &str) -> f64 {
+    m[k].as_f64().unwrap_or(0.0)
+}
 const MASTER_MAP: [(&str, &str); 24] = [
     ("visceral_ratio", "operator_visceral_ratio"),
     ("tech_ratio", "operator_tech_ratio"),
@@ -85,15 +125,33 @@ const MASTER_MAP: [(&str, &str); 24] = [
     ("poetic_entropy", "psyche_poetic_entropy"),
     ("dissociative_index", "psyche_dissociative_index"),
     ("wrath_velocity", "psyche_wrath_velocity"),
-    ("bureaucratic_weaponization_index", "resilience_bureaucratic_weaponization_index"),
-    ("resource_exhaustion_metric", "resilience_resource_exhaustion_metric"),
-    ("swarm_orchestration_density", "resilience_swarm_orchestration_density"),
-    ("logic_crucifixion_index", "resilience_logic_crucifixion_index"),
-    ("conspiracy_grounding_ratio", "resilience_conspiracy_grounding_ratio"),
+    (
+        "bureaucratic_weaponization_index",
+        "resilience_bureaucratic_weaponization_index",
+    ),
+    (
+        "resource_exhaustion_metric",
+        "resilience_resource_exhaustion_metric",
+    ),
+    (
+        "swarm_orchestration_density",
+        "resilience_swarm_orchestration_density",
+    ),
+    (
+        "logic_crucifixion_index",
+        "resilience_logic_crucifixion_index",
+    ),
+    (
+        "conspiracy_grounding_ratio",
+        "resilience_conspiracy_grounding_ratio",
+    ),
     ("chaotic_good_tax", "resilience_chaotic_good_tax"),
     ("corporate_grit_tension", "rainmaker_corporate_grit_tension"),
     ("countdown_density", "rainmaker_countdown_density"),
-    ("asset_structuring_weight", "rainmaker_asset_structuring_weight"),
+    (
+        "asset_structuring_weight",
+        "rainmaker_asset_structuring_weight",
+    ),
     ("pitch_formatting_ratio", "rainmaker_pitch_formatting_ratio"),
     ("agent_symmetry_ratio", "telemetry_agent_symmetry_ratio"),
     ("protocol_discipline", "telemetry_protocol_discipline"),
@@ -126,7 +184,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "brain_xyz" => {
             let m = &input["master"];
-            let x = getf(m, "visceral_ratio") * 8.0 + getf(m, "ledger_density") * 6.0
+            let x = getf(m, "visceral_ratio") * 8.0
+                + getf(m, "ledger_density") * 6.0
                 + getf(m, "directive_ratio").min(8.0) / 8.0
                 + getf(m, "recursion_score") * 4.0;
             let y = getf(m, "forensic_shield_ratio") * 6.0
@@ -151,25 +210,70 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
-        name: "krampus-brainmap".to_string(), codon: "kb".to_string(),
-        version: "1.0.0".to_string(), description: "Reference Krampus brain-map projection organelle (ALGOS krampus_brainmap.py port)".to_string(),
-        contracts: vec![Contract { op: "full_features".to_string(), description: "Merge supplied extractor feature dicts in order".to_string(), input_schema: serde_json::json!({"type":"object","required":[]}), mutation_class: None, required_capability: None },
-Contract { op: "master_vector".to_string(), description: "20+ dim master vector from feature dict".to_string(), input_schema: serde_json::json!({"type":"object","required":["features"]}), mutation_class: None, required_capability: None },
-Contract { op: "brain_xyz".to_string(), description: "3-axis projection of master vector".to_string(), input_schema: serde_json::json!({"type":"object","required":["master"]}), mutation_class: None, required_capability: None }],
-        authority: Authority { mutation_class: MutationClass::ReadOnly,
-            declared_valence: Valence::Proven, required_capability: None,
-            granted_capabilities: vec![] },
+        name: "krampus-brainmap".to_string(),
+        codon: "kb".to_string(),
+        version: "1.0.0".to_string(),
+        description:
+            "Reference Krampus brain-map projection organelle (ALGOS krampus_brainmap.py port)"
+                .to_string(),
+        contracts: vec![
+            Contract {
+                op: "full_features".to_string(),
+                description: "Merge supplied extractor feature dicts in order".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":[]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "master_vector".to_string(),
+                description: "20+ dim master vector from feature dict".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["features"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "brain_xyz".to_string(),
+                description: "3-axis projection of master vector".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["master"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+        ],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
         transports: Transport::all().to_vec(),
-        receipt_policy: ReceiptPolicy { content_addressed: true,
-            algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
     }
 }
-pub struct Wrapped { manifest: OrganelleManifest }
-pub fn organelle() -> Arc<dyn Organelle> { Arc::new(Wrapped { manifest: manifest() }) }
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
 impl Organelle for Wrapped {
-    fn manifest(&self) -> OrganelleManifest { self.manifest.clone() }
-    fn handle(&self, _ctx: &CallContext, _host: &dyn HostRef, op: &str, input: Value)
-        -> Result<Value, OrganelleError> { handle_op(op, &input) }
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
 }
 #[cfg(test)]
 mod tests {

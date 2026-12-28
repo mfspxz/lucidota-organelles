@@ -176,7 +176,9 @@ pub enum ForgeError {
     Ontology(#[from] OntologyError),
     #[error("documentation build failed: {0}")]
     Doc(#[from] DocError),
-    #[error("untrusted host `{node}` cannot be provisioned with Operator keys or master chat control")]
+    #[error(
+        "untrusted host `{node}` cannot be provisioned with Operator keys or master chat control"
+    )]
     UntrustedHostOperatorKey { node: String },
     #[error("memory budget exceeded on `{node}`: working_set={working_set_mb} MiB, est={estimated_ram_mb} MiB > RAM={ram_mb} MiB")]
     MemoryBudgetExceeded {

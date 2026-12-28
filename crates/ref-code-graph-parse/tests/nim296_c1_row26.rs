@@ -5,7 +5,12 @@ use ref_code_graph_parse::{parse_files, Layer, ParseConfig, SourceFile};
 use std::collections::BTreeSet;
 
 fn cfg(max: usize) -> ParseConfig {
-    ParseConfig::new([Layer::CallGraph].into_iter().collect::<BTreeSet<_>>(), max, true).unwrap()
+    ParseConfig::new(
+        [Layer::CallGraph].into_iter().collect::<BTreeSet<_>>(),
+        max,
+        true,
+    )
+    .unwrap()
 }
 
 #[test]

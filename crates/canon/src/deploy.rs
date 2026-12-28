@@ -86,23 +86,25 @@ fn binary_sha256() -> String {
     // sha2 over it exceeded the 30s chain client timeout (wave5 laneE).
     // Provenance field only (verify never decides on it); value unchanged.
     static CACHE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| {
-        use std::io::Read;
-        let mut f = match std::env::current_exe().and_then(std::fs::File::open) {
-            Ok(f) => f,
-            Err(_) => return "unknown".to_string(),
-        };
-        let mut h = Sha256::new();
-        let mut buf = [0u8; 65536];
-        loop {
-            match f.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => h.update(&buf[..n]),
+    CACHE
+        .get_or_init(|| {
+            use std::io::Read;
+            let mut f = match std::env::current_exe().and_then(std::fs::File::open) {
+                Ok(f) => f,
                 Err(_) => return "unknown".to_string(),
+            };
+            let mut h = Sha256::new();
+            let mut buf = [0u8; 65536];
+            loop {
+                match f.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => h.update(&buf[..n]),
+                    Err(_) => return "unknown".to_string(),
+                }
             }
-        }
-        hex(&h.finalize())
-    }).clone()
+            hex(&h.finalize())
+        })
+        .clone()
 }
 
 /// Pre-warm the binary-hash cache off the request path (membrane host

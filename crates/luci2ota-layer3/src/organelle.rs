@@ -20,8 +20,13 @@ fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
 fn policy(input: &Value) -> Result<DefaultDenyPolicy, OrganelleError> {
-    serde_json::from_value(input.get("policy").cloned().ok_or_else(|| err("policy required"))?)
-        .map_err(|e| err(format!("policy: {e}")))
+    serde_json::from_value(
+        input
+            .get("policy")
+            .cloned()
+            .ok_or_else(|| err("policy required"))?,
+    )
+    .map_err(|e| err(format!("policy: {e}")))
 }
 
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
@@ -30,14 +35,18 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let p = policy(input)?;
             match p.validate() {
                 Ok(()) => Ok(json!({"valid": true, "subject": p.subject})),
-                Err(e) => Ok(json!({"valid": false, "subject": p.subject, "reason": e.to_string()})),
+                Err(e) => {
+                    Ok(json!({"valid": false, "subject": p.subject, "reason": e.to_string()}))
+                }
             }
         }
         "policy_permits" => {
             let p = policy(input)?;
             p.validate().map_err(|e| err(e.to_string()))?;
             let tool: Option<AllowlistedMcpTool> = match input.get("tool") {
-                Some(t) => Some(serde_json::from_value(t.clone()).map_err(|e| err(format!("tool: {e}")))?),
+                Some(t) => {
+                    Some(serde_json::from_value(t.clone()).map_err(|e| err(format!("tool: {e}")))?)
+                }
                 None => None,
             };
             Ok(json!({
@@ -48,7 +57,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "deny_all" => {
             let subject = input["subject"].as_str().unwrap_or("unassigned-agent");
             let principal: PrincipalKind = match input.get("principal") {
-                Some(v) => serde_json::from_value(v.clone()).map_err(|e| err(format!("principal: {e}")))?,
+                Some(v) => {
+                    serde_json::from_value(v.clone()).map_err(|e| err(format!("principal: {e}")))?
+                }
                 None => PrincipalKind::DelegatedAgent,
             };
             let p = DefaultDenyPolicy::deny_all(subject, principal);
@@ -99,13 +110,21 @@ pub struct Wrapped {
     manifest: OrganelleManifest,
 }
 pub fn organelle() -> Arc<dyn Organelle> {
-    Arc::new(Wrapped { manifest: manifest() })
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
 }
 impl Organelle for Wrapped {
     fn manifest(&self) -> OrganelleManifest {
         self.manifest.clone()
     }
-    fn handle(&self, _c: &CallContext, _h: &dyn HostRef, op: &str, input: Value) -> Result<Value, OrganelleError> {
+    fn handle(
+        &self,
+        _c: &CallContext,
+        _h: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
         handle_op(op, &input)
     }
 }
@@ -115,19 +134,29 @@ mod tests {
     use super::*;
     #[test]
     fn manifest_validates() {
-        assert!(organelle_manifest::validate_manifest_json(&serde_json::to_value(manifest()).unwrap()).is_ok());
+        assert!(organelle_manifest::validate_manifest_json(
+            &serde_json::to_value(manifest()).unwrap()
+        )
+        .is_ok());
     }
     #[test]
     fn deny_all_permits_nothing_and_bad_policy_rejected() {
         let p = handle_op("deny_all", &json!({"subject": "agent-1"})).unwrap();
         let v = handle_op("policy_validate", &json!({"policy": p})).unwrap();
         assert_eq!(v["valid"], true);
-        let permits = handle_op("policy_permits", &json!({"policy": p, "tool": "search_partition", "partition": "x"})).unwrap();
+        let permits = handle_op(
+            "policy_permits",
+            &json!({"policy": p, "tool": "search_partition", "partition": "x"}),
+        )
+        .unwrap();
         assert_eq!(permits["permits_tool"], false);
         assert_eq!(permits["permits_partition"], false);
         let mut bad = p.clone();
         bad["allow_raw_shell"] = json!(true);
-        assert_eq!(handle_op("policy_validate", &json!({"policy": bad})).unwrap()["valid"], false);
+        assert_eq!(
+            handle_op("policy_validate", &json!({"policy": bad})).unwrap()["valid"],
+            false
+        );
         assert!(handle_op("nope", &json!({})).is_err());
     }
 }

@@ -64,10 +64,9 @@ pub fn decode_key(input: KeyInput) -> Result<Vec<u8>, KeyError> {
                 return Err(KeyError::OddHexLength);
             }
             let mut out = Vec::with_capacity(bytes.len() / 2);
-            for (i, pair) in bytes.chunks_exact(2).enumerate() {
+            for (i, pair) in bytes.as_chunks::<2>().0.iter().enumerate() {
                 let hi = hex_val(pair[0]).ok_or(KeyError::NonHexCharacter { index: i * 2 })?;
-                let lo =
-                    hex_val(pair[1]).ok_or(KeyError::NonHexCharacter { index: i * 2 + 1 })?;
+                let lo = hex_val(pair[1]).ok_or(KeyError::NonHexCharacter { index: i * 2 + 1 })?;
                 out.push((hi << 4) | lo);
             }
             if out.len() > MAX_KEY_BYTES {
@@ -95,8 +94,7 @@ mod tests {
     // input, verbatim: the 64-char hex string whose intended bytes
     // the old code collapsed to {0..9}. Post-fix it must install the
     // exact intended 32 bytes (32 bytes, 30 distinct values, 0 zeros).
-    const REPRO_HEX: &str =
-        "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+    const REPRO_HEX: &str = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
     const REPRO_BYTES: [u8; 32] = [
         0x9f, 0x86, 0xd0, 0x81, 0x88, 0x4c, 0x7d, 0x65, 0x9a, 0x2f, 0xea, 0xa0, 0xc5, 0x5a, 0xd0,
         0x15, 0xa3, 0xbf, 0x4f, 0x1b, 0x2b, 0x0b, 0x82, 0x2c, 0xd1, 0x5d, 0x6c, 0x15, 0xb0, 0xf0,
@@ -140,10 +138,7 @@ mod tests {
     // and by construction nothing is returned to install).
     #[test]
     fn malformed_strings_fail_closed() {
-        assert_eq!(
-            decode_key(KeyInput::Text("")),
-            Err(KeyError::Empty)
-        );
+        assert_eq!(decode_key(KeyInput::Text("")), Err(KeyError::Empty));
         assert_eq!(
             decode_key(KeyInput::Text("zz")),
             Err(KeyError::NonHexCharacter { index: 0 })
@@ -153,7 +148,9 @@ mod tests {
             Err(KeyError::OddHexLength)
         );
         assert_eq!(
-            decode_key(KeyInput::Text("9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a0g")),
+            decode_key(KeyInput::Text(
+                "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a0g"
+            )),
             Err(KeyError::NonHexCharacter { index: 63 })
         );
         // The collapsed-key shape itself: a string of decimal digits

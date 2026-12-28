@@ -128,8 +128,19 @@ fn row61_host_boundary_ceiling_two_transports_denial_replay() {
     // File transport: principals registered, grant issued+verified
     // inside ceiling, run completes.
     let file_run = run_dispatcher(&base, "file", &full, false);
-    assert_eq!(file_run.code, Some(0), "stderr: {} report: {}", file_run.stderr, file_run.report);
-    assert_eq!(file_run.report["verdict"], json!("COMPLETED"), "{}", file_run.report);
+    assert_eq!(
+        file_run.code,
+        Some(0),
+        "stderr: {} report: {}",
+        file_run.stderr,
+        file_run.report
+    );
+    assert_eq!(
+        file_run.report["verdict"],
+        json!("COMPLETED"),
+        "{}",
+        file_run.report
+    );
 
     // Stdin transport, fresh state: equal stable identity.
     let stdin_run = run_dispatcher(&base, "stdin", &full, true);
@@ -139,22 +150,35 @@ fn row61_host_boundary_ceiling_two_transports_denial_replay() {
         file_run.report["admission_record_hash"],
         stdin_run.report["admission_record_hash"]
     );
-    assert_eq!(file_run.report["op_identity"], stdin_run.report["op_identity"]);
+    assert_eq!(
+        file_run.report["op_identity"],
+        stdin_run.report["op_identity"]
+    );
 
     // Comparator mutation / ceiling denial: operator ceiling without
     // `promote` — assembly refused, exit 2, denial receipted in the
     // ledger chain (not just stderr).
     let narrowed = host_config(json!(["packet.mint", "ledger.write"]));
     let denied = run_dispatcher(&base, "narrowed", &narrowed, false);
-    assert_eq!(denied.code, Some(2), "report {} stderr {}", denied.report, denied.stderr);
+    assert_eq!(
+        denied.code,
+        Some(2),
+        "report {} stderr {}",
+        denied.report,
+        denied.stderr
+    );
     assert!(
-        denied.stderr.contains("no promotion capability in its ceiling"),
+        denied
+            .stderr
+            .contains("no promotion capability in its ceiling"),
         "stderr: {}",
         denied.stderr
     );
     assert!(
         denied.ledger.contains("\"outcome\":\"Denied\"")
-            && denied.ledger.contains("no promotion capability in its ceiling"),
+            && denied
+                .ledger
+                .contains("no promotion capability in its ceiling"),
         "denial receipted in ledger: {}",
         denied.ledger
     );
@@ -163,7 +187,12 @@ fn row61_host_boundary_ceiling_two_transports_denial_replay() {
     // identity, no second effect.
     let replay = run_dispatcher(&base, "file", &full, false);
     assert_eq!(replay.code, Some(0), "stderr: {}", replay.stderr);
-    assert_eq!(replay.report["verdict"], json!("ALREADY_PERFORMED"), "{}", replay.report);
+    assert_eq!(
+        replay.report["verdict"],
+        json!("ALREADY_PERFORMED"),
+        "{}",
+        replay.report
+    );
     assert_eq!(replay.report["op_identity"], file_run.report["op_identity"]);
 
     let _ = std::fs::remove_dir_all(&base);

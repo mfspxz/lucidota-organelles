@@ -748,9 +748,15 @@ impl Organelle for ReplayRegistryOrganelle {
                 // `scope_caller` is the declared field (`caller` collides
                 // with the MCP envelope); legacy `caller` still accepted
                 // where the transport keeps envelope and input separate.
-                let scoped = ["domain", "scope_caller", "caller", "purpose", "artifact_digest"]
-                    .iter()
-                    .any(|f| input.get(f).is_some());
+                let scoped = [
+                    "domain",
+                    "scope_caller",
+                    "caller",
+                    "purpose",
+                    "artifact_digest",
+                ]
+                .iter()
+                .any(|f| input.get(f).is_some());
                 let verdict = if scoped {
                     let scope_caller = input
                         .get("scope_caller")
@@ -758,10 +764,7 @@ impl Organelle for ReplayRegistryOrganelle {
                         .and_then(|v| v.as_str())
                         .filter(|s| !s.is_empty())
                         .ok_or_else(|| {
-                            OrganelleError::new(
-                                "rejected",
-                                "missing required input: scope_caller",
-                            )
+                            OrganelleError::new("rejected", "missing required input: scope_caller")
                         })?;
                     let scope = SealScope::new(
                         &req_str(&input, "domain")?,

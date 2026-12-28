@@ -10,26 +10,42 @@ use serde_json::Value;
 use std::sync::Arc;
 
 #[allow(dead_code)]
-fn err(msg: impl Into<String>) -> OrganelleError { OrganelleError::new("rejected", msg) }
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("number array required"))?
-        .iter().map(|x| x.as_f64().filter(|f| f.is_finite())
-            .ok_or_else(|| err("finite numbers required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("number array required"))?
+        .iter()
+        .map(|x| {
+            x.as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| err("finite numbers required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key].as_f64().filter(|f| f.is_finite())
+    input[key]
+        .as_f64()
+        .filter(|f| f.is_finite())
         .ok_or_else(|| err(format!("{key} required (finite number)")))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
-    if input.get(key).is_none() { Ok(default) } else { num(input, key) }
+    if input.get(key).is_none() {
+        Ok(default)
+    } else {
+        num(input, key)
+    }
 }
 #[allow(dead_code)]
 fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     let a = f64_list(v)?;
-    if a.len() != 2 { return Err(err("point must be [x, y]")); }
+    if a.len() != 2 {
+        return Err(err("point must be [x, y]"));
+    }
     Ok((a[0], a[1]))
 }
 
@@ -37,16 +53,25 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "aggregate" => {
             let mut votes: Vec<(String, Vec<i64>)> = Vec::new();
-            for batch in input["batches"].as_array()
-                .ok_or_else(|| err("batches array required"))? {
-                for r in batch.as_array().ok_or_else(|| err("batch arrays required"))? {
+            for batch in input["batches"]
+                .as_array()
+                .ok_or_else(|| err("batches array required"))?
+            {
+                for r in batch
+                    .as_array()
+                    .ok_or_else(|| err("batch arrays required"))?
+                {
                     let label = r["label"].as_i64().ok_or_else(|| err("label required"))?;
                     if label == 0 || label == 1 {
-                        let doc = r["doc_id"].as_str()
-                            .ok_or_else(|| err("doc_id required"))?.to_string();
+                        let doc = r["doc_id"]
+                            .as_str()
+                            .ok_or_else(|| err("doc_id required"))?
+                            .to_string();
                         if let Some(v) = votes.iter_mut().find(|(d, _)| *d == doc) {
                             v.1.push(label);
-                        } else { votes.push((doc, vec![label])); }
+                        } else {
+                            votes.push((doc, vec![label]));
+                        }
                     }
                 }
             }
@@ -59,8 +84,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }).collect::<Vec<_>>()}))
         }
         "errors" => {
-            let docs = input["docs"].as_array().ok_or_else(|| err("docs array required"))?;
-            let given = input["given"].as_array().ok_or_else(|| err("given array required"))?;
+            let docs = input["docs"]
+                .as_array()
+                .ok_or_else(|| err("docs array required"))?;
+            let given = input["given"]
+                .as_array()
+                .ok_or_else(|| err("given array required"))?;
             let probs = f64_list(&input["probs"])?;
             if docs.len() != given.len() || given.len() != probs.len() {
                 return Err(err("length mismatch"));
@@ -80,8 +109,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         "suggested_label": 1 - g, "error_probability": errp}));
                 }
             }
-            errs.sort_by(|a, b| b["error_probability"].as_f64().unwrap()
-                .partial_cmp(&a["error_probability"].as_f64().unwrap()).unwrap());
+            errs.sort_by(|a, b| {
+                b["error_probability"]
+                    .as_f64()
+                    .unwrap()
+                    .partial_cmp(&a["error_probability"].as_f64().unwrap())
+                    .unwrap()
+            });
             Ok(serde_json::json!({"errors": errs}))
         }
         _ => Err(err(format!("unknown op {op}"))),
@@ -91,24 +125,61 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
-        name: "label-foundry".to_string(), codon: "lf".to_string(),
-        version: "1.0.0".to_string(), description: "Reference label foundry organelle (ALGOS label_foundry.py port)".to_string(),
-        contracts: vec![Contract { op: "aggregate".to_string(), description: "Majority-vote weak-supervision aggregation".to_string(), input_schema: serde_json::json!({"type":"object","required":["batches"]}), mutation_class: None, required_capability: None },
-Contract { op: "errors".to_string(), description: "Find label errors by model probability".to_string(), input_schema: serde_json::json!({"type":"object","required":["docs", "given", "probs"]}), mutation_class: None, required_capability: None }],
-        authority: Authority { mutation_class: MutationClass::ReadOnly,
-            declared_valence: Valence::Proven, required_capability: None,
-            granted_capabilities: vec![] },
+        name: "label-foundry".to_string(),
+        codon: "lf".to_string(),
+        version: "1.0.0".to_string(),
+        description: "Reference label foundry organelle (ALGOS label_foundry.py port)".to_string(),
+        contracts: vec![
+            Contract {
+                op: "aggregate".to_string(),
+                description: "Majority-vote weak-supervision aggregation".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["batches"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "errors".to_string(),
+                description: "Find label errors by model probability".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["docs", "given", "probs"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+        ],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
         transports: Transport::all().to_vec(),
-        receipt_policy: ReceiptPolicy { content_addressed: true,
-            algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
     }
 }
-pub struct Wrapped { manifest: OrganelleManifest }
-pub fn organelle() -> Arc<dyn Organelle> { Arc::new(Wrapped { manifest: manifest() }) }
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
 impl Organelle for Wrapped {
-    fn manifest(&self) -> OrganelleManifest { self.manifest.clone() }
-    fn handle(&self, _ctx: &CallContext, _host: &dyn HostRef, op: &str, input: Value)
-        -> Result<Value, OrganelleError> { handle_op(op, &input) }
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
 }
 #[cfg(test)]
 mod tests {

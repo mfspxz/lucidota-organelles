@@ -287,8 +287,7 @@ fn main() -> ExitCode {
             }
         }
         "chain" => {
-            let (Some(spec_path), Some(out)) = (flag(&args, "--spec"), flag(&args, "--out"))
-            else {
+            let (Some(spec_path), Some(out)) = (flag(&args, "--spec"), flag(&args, "--out")) else {
                 return usage();
             };
             if argv_carries_grant(&args) {

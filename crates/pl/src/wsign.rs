@@ -161,7 +161,10 @@ fn load_signing_key() -> Result<SigningKey> {
 }
 
 fn load_verify_key(path: Option<&str>) -> Result<VerifyingKey> {
-    let p = match path { Some(p) => PathBuf::from(p), None => pubkey_path()? };
+    let p = match path {
+        Some(p) => PathBuf::from(p),
+        None => pubkey_path()?,
+    };
     let raw =
         std::fs::read_to_string(&p).with_context(|| format!("reading pubkey {}", p.display()))?;
     let bytes = hex_decode(&raw)?;
@@ -365,12 +368,14 @@ mod tests {
         assert!(err.contains("WSIG_PUBKEY"), "{err}");
         assert!(err.contains("WSIG_MANIFEST"), "{err}");
         // Empty counts as missing.
-        assert!(WsignPaths::from_vars(|n| Some(if n == "WSIG_KEY" {
-            "  ".into()
-        } else {
-            "/x".into()
-        }))
-        .is_err());
+        assert!(
+            WsignPaths::from_vars(|n| Some(if n == "WSIG_KEY" {
+                "  ".into()
+            } else {
+                "/x".into()
+            }))
+            .is_err()
+        );
         let ok = WsignPaths::from_vars(|n| Some(format!("/cfg/{n}"))).unwrap();
         assert_eq!(ok.key, PathBuf::from("/cfg/WSIG_KEY"));
         assert_eq!(ok.pubkey, PathBuf::from("/cfg/WSIG_PUBKEY"));

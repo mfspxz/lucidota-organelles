@@ -76,7 +76,7 @@ pub fn run_op(op: &str, input: &Value) -> Result<Value, String> {
             } else {
                 Ok(json!({
                     "fleet_name": bundle.fleet_name,
-                    "bundle_digest": serde_json::to_value(&bundle.bundle_digest).unwrap(),
+                    "bundle_digest": serde_json::to_value(bundle.bundle_digest).unwrap(),
                     "files": bundle.files.keys().collect::<Vec<_>>(),
                     "mesh_sync_peers": bundle.mesh_sync_peers,
                 }))

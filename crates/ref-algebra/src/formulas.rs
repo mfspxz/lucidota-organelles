@@ -109,7 +109,14 @@ impl BaseViabilityInputs {
         labour_day: Input,
         energy_day: Input,
     ) -> Result<BaseViabilityInputs, AlgebraError> {
-        for i in [&rides, &fare, &rent_day, &licence_day, &labour_day, &energy_day] {
+        for i in [
+            &rides,
+            &fare,
+            &rent_day,
+            &licence_day,
+            &labour_day,
+            &energy_day,
+        ] {
             check_non_negative(i)?;
         }
         Ok(BaseViabilityInputs {
@@ -598,8 +605,7 @@ pub fn accumulation(
         Derived {
             name: "steps_unknown".to_string(),
             val: Val::known(steps_unknown as f64, "count"),
-            note: "Number of steps whose EV is NotKnown (unknown gain or unknown cap)."
-                .to_string(),
+            note: "Number of steps whose EV is NotKnown (unknown gain or unknown cap).".to_string(),
         },
     ];
     FormulaResult {

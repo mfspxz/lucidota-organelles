@@ -14,10 +14,7 @@ fn base() -> HashMap<String, String> {
             "ORGANELLE_EFFECT_LOG".into(),
             "/tmp/root/effects.log".into(),
         ),
-        (
-            "ORGANELLE_REPLAY_LOG".into(),
-            "/tmp/root/replay.log".into(),
-        ),
+        ("ORGANELLE_REPLAY_LOG".into(), "/tmp/root/replay.log".into()),
         ("ORGANELLE_EGRESS_ALLOWLIST".into(), "none".into()),
         ("NOTIFY_OUTBOX".into(), "/tmp/root/outbox".into()),
         ("FILE_CAS_DIR".into(), "/tmp/root/cas".into()),

@@ -136,7 +136,9 @@ pub fn recommend_node_profile(hw: &NodeHardware, cloud_peer_present: bool) -> No
                 format!("{}-mcp", hw.name),
                 PrincipalKind::DelegatedAgent,
             );
-            vm_policy.readable_partitions.insert(format!("{}-partition", hw.name));
+            vm_policy
+                .readable_partitions
+                .insert(format!("{}-partition", hw.name));
             vm_policy.allowlisted_tools = BTreeSet::from([
                 AllowlistedMcpTool::DropEvidence,
                 AllowlistedMcpTool::SearchPartition,
@@ -396,8 +398,14 @@ pub fn generate_fleet_bundle(fleet: &FleetSpec) -> Result<DeploymentBundle, Forg
     );
     // Unified Dual-Recall Documentation (Human Recall + Machine Recall)
     files.insert("docs/MANUAL.md".into(), manual_md);
-    files.insert("docs/human/manual.html".into(), compiled_manual.render_human_html());
-    files.insert("docs/machine/llms.txt".into(), compiled_manual.render_llms_txt());
+    files.insert(
+        "docs/human/manual.html".into(),
+        compiled_manual.render_human_html(),
+    );
+    files.insert(
+        "docs/machine/llms.txt".into(),
+        compiled_manual.render_llms_txt(),
+    );
     files.insert(
         "docs/machine/graph.json".into(),
         compiled_manual.render_machine_graph_json(),
@@ -426,9 +434,7 @@ fn emit_linux_spine(node: &NodeDeploymentSpec, files: &mut BTreeMap<String, Stri
     };
     files.insert(
         format!("{prefix}/build.sh"),
-        format!(
-            "#!/usr/bin/env bash\nset -euo pipefail\n{build_cmd}\n"
-        ),
+        format!("#!/usr/bin/env bash\nset -euo pipefail\n{build_cmd}\n"),
     );
     files.insert(
         format!("{prefix}/luci2ota.service"),

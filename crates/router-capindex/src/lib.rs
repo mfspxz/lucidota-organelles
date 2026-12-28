@@ -8,7 +8,6 @@
 //! Deterministic end to end: no LLM, no clock, no randomness, no hash-map
 //! iteration in any output path. Same inputs -> byte-identical outputs.
 
-
 /// Membrane adapter (feature `membrane`): registry-row wiring over this library.
 #[cfg(feature = "membrane")]
 pub mod organelle;
@@ -43,10 +42,7 @@ impl TypeExpr {
     /// Parse the canonical string form: `Digest`, `Proposal<Text>`, ...
     pub fn parse(s: &str) -> Result<TypeExpr, String> {
         let s = s.trim();
-        for (prefix, ctor) in [
-            ("Proposal<", 0u8),
-            ("Verified<", 1u8),
-        ] {
+        for (prefix, ctor) in [("Proposal<", 0u8), ("Verified<", 1u8)] {
             if let Some(rest) = s.strip_prefix(prefix) {
                 let inner = rest
                     .strip_suffix('>')
@@ -74,7 +70,6 @@ impl TypeExpr {
             other => return Err(format!("not in the type vocabulary: {other}")),
         })
     }
-
 }
 
 impl fmt::Display for TypeExpr {
@@ -133,7 +128,9 @@ pub fn can_feed(producer: &TypeExpr, consumer: &TypeExpr) -> Compat {
     }
     match (producer, consumer) {
         // Verified<T> source may feed a plain T target.
-        (TypeExpr::Verified(t), c) if !matches!(c, TypeExpr::Verified(_) | TypeExpr::Proposal(_)) => {
+        (TypeExpr::Verified(t), c)
+            if !matches!(c, TypeExpr::Verified(_) | TypeExpr::Proposal(_)) =>
+        {
             if t.as_ref() == c {
                 Compat::Compatible
             } else {
@@ -250,7 +247,10 @@ impl Index {
     /// Check capabilities in the index that can discharge Proposal<T> ->
     /// Verified<T> for payload type `t`.
     pub fn checks_for(&self, t: &TypeExpr) -> Vec<&Capability> {
-        self.capabilities.iter().filter(|c| is_check_for(c, t)).collect()
+        self.capabilities
+            .iter()
+            .filter(|c| is_check_for(c, t))
+            .collect()
     }
 }
 
@@ -296,18 +296,34 @@ fn contains_seq(tokens: &[String], seq: &[&str]) -> bool {
     if seq.is_empty() || seq.len() > tokens.len() {
         return false;
     }
-    tokens.windows(seq.len()).any(|w| {
-        w.iter().map(|s| s.as_str()).collect::<Vec<_>>().as_slice() == seq
-    })
+    tokens
+        .windows(seq.len())
+        .any(|w| w.iter().map(|s| s.as_str()).collect::<Vec<_>>().as_slice() == seq)
 }
 
 /// (type, keyword token sequences) — checked in this fixed order; a type is
 /// emitted at most once per section, credited to the first keyword that fires.
 const TYPE_KEYWORDS: &[(TypeExpr, &[&[&str]])] = &[
-    (TypeExpr::Digest, &[&["sha256"], &["sha", "256"], &["digest"], &["content", "hash"], &["artifact", "hash"], &["hex", "digest"]]),
+    (
+        TypeExpr::Digest,
+        &[
+            &["sha256"],
+            &["sha", "256"],
+            &["digest"],
+            &["content", "hash"],
+            &["artifact", "hash"],
+            &["hex", "digest"],
+        ],
+    ),
     (TypeExpr::Receipt, &[&["receipt"]]),
-    (TypeExpr::Verdict, &[&["verdict"], &["valence"], &["ternary"]]),
-    (TypeExpr::ErrorRecord, &[&["error", "record"], &["organelle", "error"]]),
+    (
+        TypeExpr::Verdict,
+        &[&["verdict"], &["valence"], &["ternary"]],
+    ),
+    (
+        TypeExpr::ErrorRecord,
+        &[&["error", "record"], &["organelle", "error"]],
+    ),
     (TypeExpr::Timestamp, &[&["timestamp"]]),
     (TypeExpr::Bytes, &[&["bytes"]]),
     (TypeExpr::Bool, &[&["bool"], &["boolean"]]),
@@ -337,18 +353,36 @@ fn extract_types(section: &str, section_name: &str) -> Vec<TypedPort> {
 /// sequences over PURPOSE + name + contract text. Tags are retrieval aids
 /// (candidate generation), never decisions — documented in README.md.
 const TAG_RULES: &[(&str, &[&[&str]])] = &[
-    ("verification", &[&["verdict"], &["verify"], &["verification"], &["epistemic"]]),
+    (
+        "verification",
+        &[&["verdict"], &["verify"], &["verification"], &["epistemic"]],
+    ),
     ("signing", &[&["sign"], &["signature"], &["ed25519"]]),
     ("hashing", &[&["hash"], &["sha256"], &["digest"]]),
-    ("storage", &[&["store"], &["storage"], &["cas"], &["kv"], &["sqlite"]]),
-    ("policy", &[&["policy"], &["predicate"], &["quota"], &["breaker"]]),
-    ("model_inference", &[&["model"], &["llm"], &["chat"], &["inference"]]),
-    ("transport", &[&["http"], &["fetch"], &["transport"], &["scrape"]]),
+    (
+        "storage",
+        &[&["store"], &["storage"], &["cas"], &["kv"], &["sqlite"]],
+    ),
+    (
+        "policy",
+        &[&["policy"], &["predicate"], &["quota"], &["breaker"]],
+    ),
+    (
+        "model_inference",
+        &[&["model"], &["llm"], &["chat"], &["inference"]],
+    ),
+    (
+        "transport",
+        &[&["http"], &["fetch"], &["transport"], &["scrape"]],
+    ),
     ("text", &[&["text"], &["template"], &["transform"]]),
     ("graph", &[&["graph"], &["traversal"]]),
     ("lease_queue", &[&["lease"], &["queue"]]),
     ("time", &[&["clock"], &["timestamp"], &["time"]]),
-    ("credentials", &[&["credential"], &["keystore"], &["secret"]]),
+    (
+        "credentials",
+        &[&["credential"], &["keystore"], &["secret"]],
+    ),
     ("notification", &[&["notify"], &["notification"]]),
     ("schema", &[&["schema"], &["validate"], &["validation"]]),
     ("code_analysis", &[&["parse"], &["code", "graph"]]),
@@ -437,8 +471,8 @@ fn split_clauses(section: &str) -> Vec<String> {
 }
 
 fn read_jsonl<T: for<'de> Deserialize<'de>>(path: &std::path::Path) -> Result<Vec<T>, String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let mut rows = Vec::new();
     for (i, line) in text.lines().enumerate() {
         if line.trim().is_empty() {
@@ -460,7 +494,10 @@ fn read_jsonl<T: for<'de> Deserialize<'de>>(path: &std::path::Path) -> Result<Ve
 /// contract field does not erase a stated contract (writer/reader invariant:
 /// recovery must never silently destroy valid evidence). Duplicate rows are
 /// counted in coverage, never hidden.
-pub fn build_index(registry_path: &std::path::Path, drafts_path: &std::path::Path) -> Result<Index, String> {
+pub fn build_index(
+    registry_path: &std::path::Path,
+    drafts_path: &std::path::Path,
+) -> Result<Index, String> {
     let reg_rows: Vec<RegistryRow> = read_jsonl(registry_path)?;
     let draft_rows: Vec<DraftRow> = read_jsonl(drafts_path)?;
     let drafts: BTreeMap<String, String> = draft_rows
@@ -516,14 +553,28 @@ pub fn build_index(registry_path: &std::path::Path, drafts_path: &std::path::Pat
                         Some(l) if !l.trim().is_empty() => (vec![l.clone()], true),
                         _ => (Vec::new(), false),
                     };
-                    (ContractKind::ProseOnly, false, Vec::new(), Vec::new(), f, fk)
+                    (
+                        ContractKind::ProseOnly,
+                        false,
+                        Vec::new(),
+                        Vec::new(),
+                        f,
+                        fk,
+                    )
                 }
                 None => {
                     let (f, fk) = match &row.limitations {
                         Some(l) if !l.trim().is_empty() => (vec![l.clone()], true),
                         _ => (Vec::new(), false),
                     };
-                    (ContractKind::Uncontracted, false, Vec::new(), Vec::new(), f, fk)
+                    (
+                        ContractKind::Uncontracted,
+                        false,
+                        Vec::new(),
+                        Vec::new(),
+                        f,
+                        fk,
+                    )
                 }
             },
         };
@@ -618,8 +669,8 @@ pub fn write_sqlite(index: &Index, path: &std::path::Path) -> Result<(), String>
     if path.exists() {
         std::fs::remove_file(path).map_err(|e| format!("remove {}: {e}", path.display()))?;
     }
-    let mut conn = rusqlite::Connection::open(path)
-        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    let mut conn =
+        rusqlite::Connection::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     tx.execute_batch(
         "CREATE TABLE capabilities(
@@ -647,9 +698,16 @@ pub fn write_sqlite(index: &Index, path: &std::path::Path) -> Result<(), String>
         tx.execute(
             "INSERT INTO capabilities VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
             rusqlite::params![
-                cap.id, cap.name, cap.state, cap.provider, cap.transport, kind,
-                cap.io_known as i64, cap.failure_conditions_known as i64,
-                cap.registry_contract, cap.limitations
+                cap.id,
+                cap.name,
+                cap.state,
+                cap.provider,
+                cap.transport,
+                kind,
+                cap.io_known as i64,
+                cap.failure_conditions_known as i64,
+                cap.registry_contract,
+                cap.limitations
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -695,10 +753,12 @@ pub fn write_sqlite(index: &Index, path: &std::path::Path) -> Result<(), String>
 }
 
 pub fn load_sqlite(path: &std::path::Path) -> Result<Index, String> {
-    let conn = rusqlite::Connection::open(path)
-        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    let conn =
+        rusqlite::Connection::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     let cov_json: String = conn
-        .query_row("SELECT value FROM meta WHERE key='coverage'", [], |r| r.get(0))
+        .query_row("SELECT value FROM meta WHERE key='coverage'", [], |r| {
+            r.get(0)
+        })
         .map_err(|e| e.to_string())?;
     let coverage: Coverage = serde_json::from_str(&cov_json).map_err(|e| e.to_string())?;
 
@@ -723,11 +783,23 @@ pub fn load_sqlite(path: &std::path::Path) -> Result<Index, String> {
         .map_err(|e| e.to_string())?;
     let mut caps = Vec::new();
     for row in rows {
-        let (id, name, state, provider, transport, kind, io_known, fail_known, reg_contract, limitations) =
-            row.map_err(|e| e.to_string())?;
+        let (
+            id,
+            name,
+            state,
+            provider,
+            transport,
+            kind,
+            io_known,
+            fail_known,
+            reg_contract,
+            limitations,
+        ) = row.map_err(|e| e.to_string())?;
         let ports = |dir: &str| -> Result<Vec<TypedPort>, String> {
             let mut s = conn
-                .prepare("SELECT ty, provenance FROM cap_ports WHERE id=?1 AND direction=?2 ORDER BY ty")
+                .prepare(
+                    "SELECT ty, provenance FROM cap_ports WHERE id=?1 AND direction=?2 ORDER BY ty",
+                )
                 .map_err(|e| e.to_string())?;
             let ps = s
                 .query_map(rusqlite::params![id, dir], |r| {
@@ -807,8 +879,8 @@ pub fn load_sqlite(path: &std::path::Path) -> Result<Index, String> {
 /// Candidate ids for a problem class, via the SQLite tag index — the
 /// decision-2 stage-1 shape (indexed retrieval narrows; types decide).
 pub fn sql_candidates_by_tag(path: &std::path::Path, tag: &str) -> Result<Vec<String>, String> {
-    let conn = rusqlite::Connection::open(path)
-        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    let conn =
+        rusqlite::Connection::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     let mut stmt = conn
         .prepare("SELECT id FROM cap_tags WHERE tag=?1 ORDER BY id")
         .map_err(|e| e.to_string())?;

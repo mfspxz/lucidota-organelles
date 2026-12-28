@@ -40,12 +40,8 @@ pub fn parse_manifest(text: &str) -> Manifest {
         let val = parts.next().unwrap_or("").trim();
         match key {
             "graph" => m.graphs.push(val.to_string()),
-            "subjects" => {
-                m.subjects = val.split(',').map(|s| s.trim().to_string()).collect()
-            }
-            "transforms" => {
-                m.transforms = val.split(',').map(|s| s.trim().to_string()).collect()
-            }
+            "subjects" => m.subjects = val.split(',').map(|s| s.trim().to_string()).collect(),
+            "transforms" => m.transforms = val.split(',').map(|s| s.trim().to_string()).collect(),
             "seeds" => {
                 let mut it = val.split("..");
                 m.seed_lo = it.next().unwrap().parse().unwrap();
@@ -287,7 +283,10 @@ pub fn run(manifest_path: &str, batch: Option<String>) -> i32 {
     fs::create_dir_all("fixtures").unwrap();
     let receipts_path = format!("receipts/{}.jsonl", batch);
     if fs::metadata(&receipts_path).is_ok() {
-        eprintln!("receipts file {} already exists; refusing to overwrite", receipts_path);
+        eprintln!(
+            "receipts file {} already exists; refusing to overwrite",
+            receipts_path
+        );
         return 2;
     }
     let mut receipts = fs::File::create(&receipts_path).unwrap();
@@ -517,9 +516,7 @@ pub fn run(manifest_path: &str, batch: Option<String>) -> i32 {
         crate::checker::LOSSY_NOISE_FLOOR,
         crate::checker::LOSSY_SAFETY_MARGIN
     ));
-    summary.push_str(&format!(
-        "  \"contradiction_survival\": \"NOT-EXPRESSIBLE — the three deterministic subjects have no claim representation; a contested arc is either present or absent in the graph, so no conclusion can hold a claim and its negation simultaneously. Activates with a claim-bearing subject.\",\n"
-    ));
+    summary.push_str("  \"contradiction_survival\": \"NOT-EXPRESSIBLE — the three deterministic subjects have no claim representation; a contested arc is either present or absent in the graph, so no conclusion can hold a claim and its negation simultaneously. Activates with a claim-bearing subject.\",\n");
     summary.push_str(&format!("  \"tests_per_sec\": {:.1},\n", tests_per_sec));
     summary.push_str(&format!("  \"wall_secs\": {:.3},\n", wall_secs));
     summary.push_str(&format!(
@@ -546,7 +543,10 @@ pub fn run(manifest_path: &str, batch: Option<String>) -> i32 {
             ("null".to_string(), "null".to_string())
         } else {
             (
-                format!("{}", st.residuals.iter().sum::<f64>() / st.residuals.len() as f64),
+                format!(
+                    "{}",
+                    st.residuals.iter().sum::<f64>() / st.residuals.len() as f64
+                ),
                 format!("{}", st.residuals.iter().cloned().fold(0.0f64, f64::max)),
             )
         };

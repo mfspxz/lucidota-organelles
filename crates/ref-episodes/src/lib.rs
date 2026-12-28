@@ -7,9 +7,15 @@ use organelle_manifest::{
 use serde::Serialize;
 use serde_json::Value;
 use std::sync::Arc;
-fn err(msg: impl Into<String>) -> OrganelleError { OrganelleError::new("rejected", msg) }
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
 #[derive(Debug, Clone, Copy)]
-pub struct Event { pub epoch_secs: i64, pub type_idx: usize, pub tz_unknown: bool }
+pub struct Event {
+    pub epoch_secs: i64,
+    pub type_idx: usize,
+    pub tz_unknown: bool,
+}
 // WINEPI-class episode mining (Mannila, Toivonen & Verkamo 1997) over a
 // single long event stream — the hypertimeline's shape (R2 §1.2).
 //
@@ -68,10 +74,7 @@ impl Default for EpisodeConfig {
 /// Build the per-window event-type sequences.
 /// Windows start each day from the first event day to the last; each window
 /// covers [start_day, start_day + window_days). Events must be sorted by time.
-fn build_windows(
-    events: &[Event],
-    window_days: i64,
-) -> (Vec<Vec<usize>>, i64) {
+fn build_windows(events: &[Event], window_days: i64) -> (Vec<Vec<usize>>, i64) {
     if events.is_empty() {
         return (vec![], 0);
     }
@@ -166,8 +169,7 @@ pub fn mine_episodes(
         if level.is_empty() {
             break;
         }
-        let level_set: std::collections::HashSet<Vec<usize>> =
-            level.iter().cloned().collect();
+        let level_set: std::collections::HashSet<Vec<usize>> = level.iter().cloned().collect();
         let mut next: Vec<Vec<usize>> = Vec::new();
         for prefix in &level {
             for t in 0..type_names.len() {
@@ -237,30 +239,44 @@ pub fn vocabulary(kinds: &[String]) -> (Vec<String>, HashMap<String, usize>) {
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "mine" => {
-            let type_names: Vec<String> = input["type_names"].as_array()
+            let type_names: Vec<String> = input["type_names"]
+                .as_array()
                 .ok_or_else(|| err("type_names required"))?
-                .iter().map(|v| v.as_str().unwrap_or("?").to_string()).collect();
-            let events: Vec<Event> = input["events"].as_array()
+                .iter()
+                .map(|v| v.as_str().unwrap_or("?").to_string())
+                .collect();
+            let events: Vec<Event> = input["events"]
+                .as_array()
                 .ok_or_else(|| err("events required"))?
-                .iter().map(|e| {
-                    let a = e.as_array().filter(|a| a.len() == 2)
+                .iter()
+                .map(|e| {
+                    let a = e
+                        .as_array()
+                        .filter(|a| a.len() == 2)
                         .ok_or_else(|| err("event must be [epoch_secs,type_idx]"))?;
-                    Ok(Event { epoch_secs: a[0].as_i64().ok_or_else(|| err("epoch_secs int"))?,
+                    Ok(Event {
+                        epoch_secs: a[0].as_i64().ok_or_else(|| err("epoch_secs int"))?,
                         type_idx: a[1].as_u64().ok_or_else(|| err("type_idx int"))? as usize,
-                        tz_unknown: false })
-                }).collect::<Result<_, OrganelleError>>()?;
+                        tz_unknown: false,
+                    })
+                })
+                .collect::<Result<_, OrganelleError>>()?;
             if events.iter().any(|e| e.type_idx >= type_names.len()) {
                 return Err(err("type_idx out of range"));
             }
             let d = EpisodeConfig::default();
             let cfg = EpisodeConfig {
                 window_days: input["window_days"].as_i64().unwrap_or(d.window_days),
-                min_support: input["min_support"].as_u64().unwrap_or(d.min_support as u64) as usize,
+                min_support: input["min_support"]
+                    .as_u64()
+                    .unwrap_or(d.min_support as u64) as usize,
                 max_len: input["max_len"].as_u64().unwrap_or(d.max_len as u64) as usize,
             };
             let (eps, total_windows) = mine_episodes(&events, &type_names, &cfg);
-            Ok(serde_json::json!({"episodes": serde_json::to_value(&eps).unwrap(),
-                "total_windows": total_windows, "n_events": events.len()}))
+            Ok(
+                serde_json::json!({"episodes": serde_json::to_value(&eps).unwrap(),
+                "total_windows": total_windows, "n_events": events.len()}),
+            )
         }
         _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
@@ -269,23 +285,52 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
-        name: "episodes".to_string(), codon: "ep".to_string(),
-        version: "1.0.0".to_string(), description: "Reference episode mining organelle (inventory A33)".to_string(),
-        contracts: vec![Contract { op: "mine".to_string(), description: "WINEPI episode mining over day windows; config optional".to_string(), input_schema: serde_json::json!({"type":"object","required":["events","type_names"]}), mutation_class: None, required_capability: None }],
-        authority: Authority { mutation_class: MutationClass::ReadOnly,
-            declared_valence: Valence::Proven, required_capability: None,
-            granted_capabilities: vec![] },
+        name: "episodes".to_string(),
+        codon: "ep".to_string(),
+        version: "1.0.0".to_string(),
+        description: "Reference episode mining organelle (inventory A33)".to_string(),
+        contracts: vec![Contract {
+            op: "mine".to_string(),
+            description: "WINEPI episode mining over day windows; config optional".to_string(),
+            input_schema: serde_json::json!({"type":"object","required":["events","type_names"]}),
+            mutation_class: None,
+            required_capability: None,
+        }],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
         transports: Transport::all().to_vec(),
-        receipt_policy: ReceiptPolicy { content_addressed: true,
-            algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
     }
 }
-pub struct Wrapped { manifest: OrganelleManifest }
-pub fn organelle() -> Arc<dyn Organelle> { Arc::new(Wrapped { manifest: manifest() }) }
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
 impl Organelle for Wrapped {
-    fn manifest(&self) -> OrganelleManifest { self.manifest.clone() }
-    fn handle(&self, _ctx: &CallContext, _host: &dyn HostRef, op: &str, input: Value)
-        -> Result<Value, OrganelleError> { handle_op(op, &input) }
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
 }
 #[cfg(test)]
 mod tests {

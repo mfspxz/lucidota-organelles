@@ -59,7 +59,10 @@ pub trait EventLog {
     fn append(&mut self, evidence: EvidenceBox) -> Result<(), PortError>;
 
     /// Return the latest `(local_seq, box_digest)` recorded for `device_id`.
-    fn head_for_device(&self, device_id: &DeviceId) -> Result<Option<(u64, ContentDigest)>, PortError>;
+    fn head_for_device(
+        &self,
+        device_id: &DeviceId,
+    ) -> Result<Option<(u64, ContentDigest)>, PortError>;
 
     /// Fetch a specific sealed `EvidenceBox` by its offline-safe `EvidenceId`.
     fn get(&self, id: &EvidenceId) -> Result<Option<EvidenceBox>, PortError>;
@@ -189,11 +192,8 @@ pub trait DeterministicWatcher {
 /// Swappable across: Anthropic, OpenAI, Gemini, local llama.cpp/Ollama, vLLM, or None (offline).
 pub trait LlmProvider {
     fn model_id(&self) -> &str;
-    fn respond(
-        &self,
-        prompt_context: &str,
-        parent_ids: &[EvidenceId],
-    ) -> Result<String, PortError>;
+    fn respond(&self, prompt_context: &str, parent_ids: &[EvidenceId])
+        -> Result<String, PortError>;
 }
 
 /// Port 9: Multiplexed Output Stream Sink back to UI / CLI / WebSocket / SSE.

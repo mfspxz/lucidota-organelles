@@ -1,25 +1,25 @@
 //! `luci2ota-layer2` — Ontology, Provenance Memory Graph, 95/5 Workflows, and Data Personas.
 
-
-/// Membrane adapter (feature `membrane`): registry-row wiring over this library.
-#[cfg(feature = "membrane")]
-pub mod organelle;
 pub mod convert;
 pub mod graph;
 pub mod ontology;
+/// Membrane adapter (feature `membrane`): registry-row wiring over this library.
+#[cfg(feature = "membrane")]
+pub mod organelle;
 pub mod workflow;
 pub mod workflow2;
 
+pub use convert::{convert_v1, project_v1_steps, ConversionReport, ConvertError};
 pub use graph::{EdgeKind, GraphError, KnowledgeEdge, KnowledgeNode, ProvenanceGraph};
 pub use ontology::{
     CompiledOntology, NvidiaAutoOntologyConfig, OntologyError, OntologyPreset, RingExtensionSource,
     BASIC10_TERMS, GO50_LOCK_SHA256, GO50_PUBLIC_WARNING, GO50_TERMS,
 };
 pub use workflow::{
-    AdmittedPolicy, PersonaProfile, StepKind, VerificationObligation, WorkflowError, WorkflowPolicy,
-    WorkflowSpec, WorkflowStep, WorkflowValidationRecord, DOCTRINE_DEFAULT_MAX_AI_BPS,
+    AdmittedPolicy, PersonaProfile, StepKind, VerificationObligation, WorkflowError,
+    WorkflowPolicy, WorkflowSpec, WorkflowStep, WorkflowValidationRecord,
+    DOCTRINE_DEFAULT_MAX_AI_BPS,
 };
-pub use convert::{convert_v1, project_v1_steps, ConversionReport, ConvertError};
 pub use workflow2::{
     Backoff, Budget, CarriedPort, CatchRule, ErrorClass, InputPort, LoopBound, LoopSpec,
     MergeMethod, Node, NodeKind, ObligationDecl, OutputPort, PickMethod, PortSource, Predicate,

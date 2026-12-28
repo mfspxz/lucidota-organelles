@@ -141,7 +141,8 @@ impl LifecycleState {
     pub fn transition(self, event: LifecycleEvent) -> Result<Self, LifecycleError> {
         match (self, event) {
             (
-                s @ (Self::Done { .. } | Self::ConcludedUnverified { .. } | Self::Superseded { .. }),
+                s
+                @ (Self::Done { .. } | Self::ConcludedUnverified { .. } | Self::Superseded { .. }),
                 _,
             ) => Err(LifecycleError::TerminalState(s)),
             (Self::Unassigned, LifecycleEvent::StartWorkflowDesign { draft_workflow_id }) => {
@@ -201,7 +202,10 @@ impl LifecycleState {
                 }
                 Ok(Self::Superseded { by_workflow_id })
             }
-            (current @ Self::WorkflowBuilding { .. }, LifecycleEvent::StartWorkflowDesign { .. })
+            (
+                current @ Self::WorkflowBuilding { .. },
+                LifecycleEvent::StartWorkflowDesign { .. },
+            )
             | (current @ Self::InFlight { .. }, LifecycleEvent::StartWorkflowDesign { .. })
             | (current @ Self::InFlight { .. }, LifecycleEvent::AssignWorkflow { .. }) => {
                 Err(LifecycleError::WorkflowMismatch {
@@ -236,7 +240,10 @@ mod tests {
                 note: "model answered; nothing verified it".into(),
             })
             .unwrap();
-        assert!(matches!(concluded, LifecycleState::ConcludedUnverified { .. }));
+        assert!(matches!(
+            concluded,
+            LifecycleState::ConcludedUnverified { .. }
+        ));
         assert!(!concluded.is_verified_done());
         assert!(concluded.is_accounted_for());
         assert!(concluded.is_terminal());

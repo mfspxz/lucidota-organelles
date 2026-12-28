@@ -39,7 +39,10 @@ fn c1_r001_single_use_replay_denied_despite_tag_case_malleability() {
     // jti, not transport bytes, so second presentation is still Replayed.
     let (payload, tag) = g.split_once('.').unwrap();
     let mangled = format!("{payload}.{}", tag.to_uppercase());
-    assert_eq!(a.verify(&mangled).unwrap_err().kind, GrantErrorKind::Replayed);
+    assert_eq!(
+        a.verify(&mangled).unwrap_err().kind,
+        GrantErrorKind::Replayed
+    );
     // Payload-case malleability breaks the MAC (signed over payload hex).
     let mangled2 = format!("{}.{tag}", payload.to_uppercase());
     assert_eq!(
@@ -49,7 +52,10 @@ fn c1_r001_single_use_replay_denied_despite_tag_case_malleability() {
     // Foreign key cannot verify.
     let b = GrantAuthority::with_key([12u8; 32]);
     let g2 = b.issue("alice", vec![], 300);
-    assert_eq!(a.verify(&g2).unwrap_err().kind, GrantErrorKind::InvalidSignature);
+    assert_eq!(
+        a.verify(&g2).unwrap_err().kind,
+        GrantErrorKind::InvalidSignature
+    );
 }
 
 // ---- Row 1 C2: torn tail + jti poisoning fail closed, store unpoisoned ----
@@ -58,10 +64,16 @@ fn c2_r001_torn_tail_and_poison_jti_fail_closed() {
     let path = tmp("r001");
     let mut store = FileReplayStore::open(&path).unwrap();
     assert!(store.retire("abc123", 9_999_999_999, 100).unwrap());
-    assert!(!store.retire("abc123", 9_999_999_999, 100).unwrap(), "replay");
+    assert!(
+        !store.retire("abc123", 9_999_999_999, 100).unwrap(),
+        "replay"
+    );
     // Poison attempts refused before any write.
     for bad in ["a b", "a\nb 9999999999", "", "a/b", "a\tb"] {
-        assert!(store.retire(bad, 9_999_999_999, 100).is_err(), "jti {bad:?}");
+        assert!(
+            store.retire(bad, 9_999_999_999, 100).is_err(),
+            "jti {bad:?}"
+        );
     }
     // Store still usable and unpoisoned after refused writes.
     assert!(store.retire("def456", 9_999_999_999, 100).unwrap());
@@ -117,7 +129,13 @@ impl Organelle for Probe {
     fn manifest(&self) -> OrganelleManifest {
         self.manifest.clone()
     }
-    fn handle(&self, ctx: &CallContext, _h: &dyn HostRef, op: &str, input: Value) -> Result<Value, OrganelleError> {
+    fn handle(
+        &self,
+        ctx: &CallContext,
+        _h: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
         match op {
             "ping" => Ok(serde_json::json!({"pong": input["nonce"], "caller": ctx.caller})),
             "armed" => Ok(serde_json::json!({"armed": true})),
@@ -127,7 +145,10 @@ impl Organelle for Probe {
 }
 fn host() -> Arc<Host> {
     let h = Host::new();
-    h.register(Arc::new(Probe { manifest: manifest() })).unwrap();
+    h.register(Arc::new(Probe {
+        manifest: manifest(),
+    }))
+    .unwrap();
     h
 }
 
@@ -137,18 +158,39 @@ fn c1_r002_grant_caps_only_from_verified_grant() {
     // Grant without probe.armed: peer claiming caller/caps cannot arm.
     let g = h.issue_grant("alice", vec![], 300);
     let e = h
-        .call_with_grant(&g, Some("alice"), Transport::Native, "np", "armed", serde_json::json!({"capabilities":["probe.armed"],"caller":"alice"}))
+        .call_with_grant(
+            &g,
+            Some("alice"),
+            Transport::Native,
+            "np",
+            "armed",
+            serde_json::json!({"capabilities":["probe.armed"],"caller":"alice"}),
+        )
         .unwrap_err();
     assert_eq!(e.verdict, CallVerdict::Denied);
     // Caller-claim mismatch denied even with a valid grant.
     let g2 = h.issue_grant("alice", vec!["probe.armed".into()], 300);
     let e2 = h
-        .call_with_grant(&g2, Some("mallory"), Transport::Native, "np", "armed", serde_json::json!({}))
+        .call_with_grant(
+            &g2,
+            Some("mallory"),
+            Transport::Native,
+            "np",
+            "armed",
+            serde_json::json!({}),
+        )
         .unwrap_err();
     assert_eq!(e2.verdict, CallVerdict::Denied);
     // Correct grant + claim succeeds; identity in output is grant subject.
     let ok = h
-        .call_with_grant(&g2, Some("alice"), Transport::Native, "np", "ping", serde_json::json!({"nonce":"n1"}))
+        .call_with_grant(
+            &g2,
+            Some("alice"),
+            Transport::Native,
+            "np",
+            "ping",
+            serde_json::json!({"nonce":"n1"}),
+        )
         .unwrap();
     assert_eq!(ok.output["caller"], "alice");
 }
@@ -158,9 +200,13 @@ fn c2_r002_unknown_and_malformed_never_silent() {
     let h = host();
     let ctx = CallContext::new("t", vec![]);
     let before = h.receipts().len();
-    assert!(h.call(&ctx, "zz", "ping", serde_json::json!({"nonce":"x"})).is_err());
+    assert!(h
+        .call(&ctx, "zz", "ping", serde_json::json!({"nonce":"x"}))
+        .is_err());
     assert!(h.call(&ctx, "np", "nope", serde_json::json!({})).is_err());
-    assert!(h.call(&ctx, "np", "ping", serde_json::json!({"nonce": 42})).is_err());
+    assert!(h
+        .call(&ctx, "np", "ping", serde_json::json!({"nonce": 42}))
+        .is_err());
     assert_eq!(h.receipts().len(), before + 3, "every refusal receipted");
 }
 
@@ -168,8 +214,10 @@ fn c2_r002_unknown_and_malformed_never_silent() {
 fn c1_r003_receipt_ids_recompute_and_chain() {
     let h = host();
     let ctx = CallContext::new("t", vec![]);
-    h.call(&ctx, "np", "ping", serde_json::json!({"nonce":"a"})).unwrap();
-    h.call(&ctx, "np", "ping", serde_json::json!({"nonce":"b"})).unwrap();
+    h.call(&ctx, "np", "ping", serde_json::json!({"nonce":"a"}))
+        .unwrap();
+    h.call(&ctx, "np", "ping", serde_json::json!({"nonce":"b"}))
+        .unwrap();
     let rs = h.receipts();
     assert!(rs.len() >= 2);
     for r in &rs {
@@ -185,14 +233,19 @@ fn c1_r003_receipt_ids_recompute_and_chain() {
 fn c2_r003_tampered_receipt_body_breaks_id() {
     let h = host();
     let ctx = CallContext::new("t", vec![]);
-    h.call(&ctx, "np", "ping", serde_json::json!({"nonce":"a"})).unwrap();
+    h.call(&ctx, "np", "ping", serde_json::json!({"nonce":"a"}))
+        .unwrap();
     let mut r = h.receipts().last().unwrap().clone();
     let orig = r.id.clone();
     r.caller = "mallory".into();
     assert_ne!(r.compute_id(), orig, "caller tamper must break receipt id");
     let mut r2 = h.receipts().last().unwrap().clone();
     r2.verdict = CallVerdict::Denied;
-    assert_ne!(r2.compute_id(), orig, "verdict tamper must break receipt id");
+    assert_ne!(
+        r2.compute_id(),
+        orig,
+        "verdict tamper must break receipt id"
+    );
 }
 
 // Row 4 shares receipt_log destination with row 3 in adjudication; its
@@ -202,8 +255,12 @@ fn c2_r003_tampered_receipt_body_breaks_id() {
 fn c1_r004_receipt_by_id_roundtrip_and_missing_is_none() {
     let h = host();
     let ctx = CallContext::new("t", vec![]);
-    let ok = h.call(&ctx, "np", "ping", serde_json::json!({"nonce":"z"})).unwrap();
-    let r = h.receipt_by_id(&ok.receipt_id).expect("receipt retrievable by id");
+    let ok = h
+        .call(&ctx, "np", "ping", serde_json::json!({"nonce":"z"}))
+        .unwrap();
+    let r = h
+        .receipt_by_id(&ok.receipt_id)
+        .expect("receipt retrievable by id");
     assert_eq!(r.id, ok.receipt_id);
     assert_eq!(r.compute_id(), r.id);
     assert!(h.receipt_by_id("0".repeat(64).as_str()).is_none());
@@ -214,8 +271,10 @@ fn c1_r004_receipt_by_id_roundtrip_and_missing_is_none() {
 fn c2_r004_prev_link_fields_covered_by_id() {
     let h = host();
     let ctx = CallContext::new("t", vec![]);
-    h.call(&ctx, "np", "ping", serde_json::json!({"nonce":"a"})).unwrap();
-    h.call(&ctx, "np", "ping", serde_json::json!({"nonce":"b"})).unwrap();
+    h.call(&ctx, "np", "ping", serde_json::json!({"nonce":"a"}))
+        .unwrap();
+    h.call(&ctx, "np", "ping", serde_json::json!({"nonce":"b"}))
+        .unwrap();
     let rs = h.receipts();
     let mut r = rs.last().unwrap().clone();
     // Mutating seq (chain position) must break the id: reordering or

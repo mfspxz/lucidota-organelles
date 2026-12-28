@@ -10,69 +10,325 @@ use serde_json::Value;
 use std::sync::Arc;
 
 #[allow(dead_code)]
-fn err(msg: impl Into<String>) -> OrganelleError { OrganelleError::new("rejected", msg) }
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("number array required"))?
-        .iter().map(|x| x.as_f64().filter(|f| f.is_finite())
-            .ok_or_else(|| err("finite numbers required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("number array required"))?
+        .iter()
+        .map(|x| {
+            x.as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| err("finite numbers required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key].as_f64().filter(|f| f.is_finite())
+    input[key]
+        .as_f64()
+        .filter(|f| f.is_finite())
         .ok_or_else(|| err(format!("{key} required (finite number)")))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
-    if input.get(key).is_none() { Ok(default) } else { num(input, key) }
+    if input.get(key).is_none() {
+        Ok(default)
+    } else {
+        num(input, key)
+    }
 }
 #[allow(dead_code)]
 fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     let a = f64_list(v)?;
-    if a.len() != 2 { return Err(err("point must be [x, y]")); }
+    if a.len() != 2 {
+        return Err(err("point must be [x, y]"));
+    }
     Ok((a[0], a[1]))
 }
 
 #[allow(dead_code)]
 fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("matrix (array of number arrays) required"))?
-        .iter().map(|r| f64_list(r)).collect()
+    v.as_array()
+        .ok_or_else(|| err("matrix (array of number arrays) required"))?
+        .iter()
+        .map(f64_list)
+        .collect()
 }
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("string array required"))?
-        .iter().map(|x| x.as_str().map(String::from)
-            .ok_or_else(|| err("string array required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("string array required"))?
+        .iter()
+        .map(|x| {
+            x.as_str()
+                .map(String::from)
+                .ok_or_else(|| err("string array required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key].as_str().map(String::from)
+    input[key]
+        .as_str()
+        .map(String::from)
         .ok_or_else(|| err(format!("{key} required (string)")))
 }
 #[allow(dead_code)]
 fn matvec(w: &[Vec<f64>], x: &[f64]) -> Vec<f64> {
-    w.iter().map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum()).collect()
+    w.iter()
+        .map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum())
+        .collect()
 }
 #[allow(dead_code)]
 fn matmul(a: &[Vec<f64>], b: &[Vec<f64>]) -> Vec<Vec<f64>> {
-    a.iter().map(|row| (0..b.first().map_or(0, |r| r.len()))
-        .map(|j| row.iter().zip(b).map(|(x, brow)| x * brow[j]).sum())
-        .collect()).collect()
+    a.iter()
+        .map(|row| {
+            (0..b.first().map_or(0, |r| r.len()))
+                .map(|j| row.iter().zip(b).map(|(x, brow)| x * brow[j]).sum())
+                .collect()
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn transpose(a: &[Vec<f64>]) -> Vec<Vec<f64>> {
     (0..a.first().map_or(0, |r| r.len()))
-        .map(|j| a.iter().map(|row| row[j]).collect()).collect()
+        .map(|j| a.iter().map(|row| row[j]).collect())
+        .collect()
 }
 #[allow(dead_code)]
-fn dot(a: &[f64], b: &[f64]) -> f64 { a.iter().zip(b).map(|(x, y)| x * y).sum() }
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
 
 const SIGNALS: [(&str, &[(&str, &[&str])]); 5] = [
-    ("vpn", &[("vpn_protocol", &["wireguard", "openvpn", "ikev2", "ipsec tunnel", "l2tp"]), ("vpn_service_named", &["nordvpn", "expressvpn", "mullvad", "protonvpn", "surfshark", "cyberghost", "pia vpn", "private internet access"]), ("vpn_generic", &["vpn", "virtual private network"]), ("vpn_exit_node", &["exit node", "vpn exit", "vpn gateway", "vpn server"]), ("vpn_tunnel", &["vpn tunnel", "tunneled", "tunnel endpoint"]), ("kill_switch", &["kill switch", "vpn kill"]), ("split_tunneling", &["split tunneling", "split-tunnel"])]),
-    ("proxy", &[("socks5_proxy", &["socks5", "socks 5"]), ("socks_proxy", &["socks proxy", "socks4"]), ("http_proxy", &["http_proxy", "https_proxy", "http proxy", "https proxy", "proxy server", "proxy port"]), ("reverse_proxy", &["reverse proxy", "nginx proxy", "haproxy"]), ("transparent_proxy", &["transparent proxy", "tproxy"]), ("squid_proxy", &["squid", "proxy_pass"]), ("proxy_generic", &["proxy", "proxied", "proxying"]), ("rotating_proxy", &["rotating proxy", "ip rotation", "proxy pool"])]),
-    ("burn_phone", &[("burner_explicit", &["burner phone", "burn phone", "throwaway phone", "disposable phone", "prepaid burner"]), ("prepaid_sim", &["prepaid sim", "prepaid card", "prepaid number", "pay-as-you-go", "pay as you go", "no-contract phone"]), ("temporary_number", &["temp number", "temporary number", "disposable number", "virtual number", "one-time number"]), ("second_number_app", &["google voice", "textnow", "burner app", "hushed", "talkatone", "line2", "grasshopper"]), ("sim_swap", &["sim swap", "sim replacement", "sim change"]), ("imei_change", &["imei", "device identifier", "phone swap"])]),
-    ("identity_change", &[("alias_creation", &["new alias", "create alias", "alternate identity", "fake name", "false name", "assumed name"]), ("fake_id", &["fake id", "forged id", "counterfeit id", "false document", "forged document"]), ("name_change", &["name change", "changed name", "new name", "rename"]), ("new_identity", &["new identity", "fresh identity", "clean identity", "identity change", "identity switch"]), ("persona_switch", &["persona", "sock puppet", "sockpuppet", "alt account", "alternate account", "throwaway account"]), ("dox_evasion", &["doxxing evasion", "dox proof", "anti-dox", "go dark"]), ("legend_building", &["legend", "backstory", "cover story", "cover identity"])]),
-    ("anonymous_relay", &[("tor_network", &["tor browser", "tor network", "onion routing", ".onion", "tails os", "tails linux"]), ("i2p_network", &["i2p", "invisible internet project"]), ("mixnet", &["mixnet", "mix network", "nym network", "loopix"]), ("email_relay", &["anonymous email", "temp email", "throwaway email", "guerrillamail", "mailinator", "10minutemail", "email relay", "email alias"]), ("anonymous_remailer", &["remailer", "anon mailer", "cypherpunk remailer"]), ("zero_knowledge", &["zero knowledge", "zero-knowledge", "zk proof"]), ("encrypted_messaging", &["signal app", "wickr", "briar", "session messenger", "element.io", "matrix protocol"]), ("relay_generic", &["anonymous relay", "anon relay", "relay node"])]),
+    (
+        "vpn",
+        &[
+            (
+                "vpn_protocol",
+                &["wireguard", "openvpn", "ikev2", "ipsec tunnel", "l2tp"],
+            ),
+            (
+                "vpn_service_named",
+                &[
+                    "nordvpn",
+                    "expressvpn",
+                    "mullvad",
+                    "protonvpn",
+                    "surfshark",
+                    "cyberghost",
+                    "pia vpn",
+                    "private internet access",
+                ],
+            ),
+            ("vpn_generic", &["vpn", "virtual private network"]),
+            (
+                "vpn_exit_node",
+                &["exit node", "vpn exit", "vpn gateway", "vpn server"],
+            ),
+            ("vpn_tunnel", &["vpn tunnel", "tunneled", "tunnel endpoint"]),
+            ("kill_switch", &["kill switch", "vpn kill"]),
+            ("split_tunneling", &["split tunneling", "split-tunnel"]),
+        ],
+    ),
+    (
+        "proxy",
+        &[
+            ("socks5_proxy", &["socks5", "socks 5"]),
+            ("socks_proxy", &["socks proxy", "socks4"]),
+            (
+                "http_proxy",
+                &[
+                    "http_proxy",
+                    "https_proxy",
+                    "http proxy",
+                    "https proxy",
+                    "proxy server",
+                    "proxy port",
+                ],
+            ),
+            (
+                "reverse_proxy",
+                &["reverse proxy", "nginx proxy", "haproxy"],
+            ),
+            ("transparent_proxy", &["transparent proxy", "tproxy"]),
+            ("squid_proxy", &["squid", "proxy_pass"]),
+            ("proxy_generic", &["proxy", "proxied", "proxying"]),
+            (
+                "rotating_proxy",
+                &["rotating proxy", "ip rotation", "proxy pool"],
+            ),
+        ],
+    ),
+    (
+        "burn_phone",
+        &[
+            (
+                "burner_explicit",
+                &[
+                    "burner phone",
+                    "burn phone",
+                    "throwaway phone",
+                    "disposable phone",
+                    "prepaid burner",
+                ],
+            ),
+            (
+                "prepaid_sim",
+                &[
+                    "prepaid sim",
+                    "prepaid card",
+                    "prepaid number",
+                    "pay-as-you-go",
+                    "pay as you go",
+                    "no-contract phone",
+                ],
+            ),
+            (
+                "temporary_number",
+                &[
+                    "temp number",
+                    "temporary number",
+                    "disposable number",
+                    "virtual number",
+                    "one-time number",
+                ],
+            ),
+            (
+                "second_number_app",
+                &[
+                    "google voice",
+                    "textnow",
+                    "burner app",
+                    "hushed",
+                    "talkatone",
+                    "line2",
+                    "grasshopper",
+                ],
+            ),
+            ("sim_swap", &["sim swap", "sim replacement", "sim change"]),
+            ("imei_change", &["imei", "device identifier", "phone swap"]),
+        ],
+    ),
+    (
+        "identity_change",
+        &[
+            (
+                "alias_creation",
+                &[
+                    "new alias",
+                    "create alias",
+                    "alternate identity",
+                    "fake name",
+                    "false name",
+                    "assumed name",
+                ],
+            ),
+            (
+                "fake_id",
+                &[
+                    "fake id",
+                    "forged id",
+                    "counterfeit id",
+                    "false document",
+                    "forged document",
+                ],
+            ),
+            (
+                "name_change",
+                &["name change", "changed name", "new name", "rename"],
+            ),
+            (
+                "new_identity",
+                &[
+                    "new identity",
+                    "fresh identity",
+                    "clean identity",
+                    "identity change",
+                    "identity switch",
+                ],
+            ),
+            (
+                "persona_switch",
+                &[
+                    "persona",
+                    "sock puppet",
+                    "sockpuppet",
+                    "alt account",
+                    "alternate account",
+                    "throwaway account",
+                ],
+            ),
+            (
+                "dox_evasion",
+                &["doxxing evasion", "dox proof", "anti-dox", "go dark"],
+            ),
+            (
+                "legend_building",
+                &["legend", "backstory", "cover story", "cover identity"],
+            ),
+        ],
+    ),
+    (
+        "anonymous_relay",
+        &[
+            (
+                "tor_network",
+                &[
+                    "tor browser",
+                    "tor network",
+                    "onion routing",
+                    ".onion",
+                    "tails os",
+                    "tails linux",
+                ],
+            ),
+            ("i2p_network", &["i2p", "invisible internet project"]),
+            (
+                "mixnet",
+                &["mixnet", "mix network", "nym network", "loopix"],
+            ),
+            (
+                "email_relay",
+                &[
+                    "anonymous email",
+                    "temp email",
+                    "throwaway email",
+                    "guerrillamail",
+                    "mailinator",
+                    "10minutemail",
+                    "email relay",
+                    "email alias",
+                ],
+            ),
+            (
+                "anonymous_remailer",
+                &["remailer", "anon mailer", "cypherpunk remailer"],
+            ),
+            (
+                "zero_knowledge",
+                &["zero knowledge", "zero-knowledge", "zk proof"],
+            ),
+            (
+                "encrypted_messaging",
+                &[
+                    "signal app",
+                    "wickr",
+                    "briar",
+                    "session messenger",
+                    "element.io",
+                    "matrix protocol",
+                ],
+            ),
+            (
+                "relay_generic",
+                &["anonymous relay", "anon relay", "relay node"],
+            ),
+        ],
+    ),
 ];
 fn match_signals(text_lower: &str, defs: &[(&str, &[&str])]) -> Vec<String> {
     let mut matched = Vec::new();
@@ -84,7 +340,13 @@ fn match_signals(text_lower: &str, defs: &[(&str, &[&str])]) -> Vec<String> {
     matched
 }
 fn bps(n: usize) -> i64 {
-    match n { 0 => 0, 1 => 10, 2 => 50, 3 => 69, _ => 150 }
+    match n {
+        0 => 0,
+        1 => 10,
+        2 => 50,
+        3 => 69,
+        _ => 150,
+    }
 }
 fn classify(text: &str) -> Value {
     let t = text.to_lowercase();
@@ -92,7 +354,10 @@ fn classify(text: &str) -> Value {
     let mut best_hits: Vec<String> = Vec::new();
     for (cls, defs) in SIGNALS {
         let hits = match_signals(&t, defs);
-        if hits.len() > best_hits.len() { best_class = cls; best_hits = hits; }
+        if hits.len() > best_hits.len() {
+            best_class = cls;
+            best_hits = hits;
+        }
     }
     serde_json::json!({"pattern_class": best_class,
         "confidence_bps": bps(best_hits.len()), "signals": best_hits})
@@ -126,25 +391,70 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
-        name: "percyphon-comms".to_string(), codon: "pc".to_string(),
-        version: "1.0.0".to_string(), description: "Reference Percyphon comms filter organelle (ALGOS percyphon_comms_filter.py port)".to_string(),
-        contracts: vec![Contract { op: "classify".to_string(), description: "Classify comms pattern in text".to_string(), input_schema: serde_json::json!({"type":"object","required":["text"]}), mutation_class: None, required_capability: None },
-Contract { op: "batch".to_string(), description: "Classify batch of texts".to_string(), input_schema: serde_json::json!({"type":"object","required":["texts"]}), mutation_class: None, required_capability: None },
-Contract { op: "enrich".to_string(), description: "Enrich supplied villager row with classification".to_string(), input_schema: serde_json::json!({"type":"object","required":["row", "text"]}), mutation_class: None, required_capability: None }],
-        authority: Authority { mutation_class: MutationClass::ReadOnly,
-            declared_valence: Valence::Proven, required_capability: None,
-            granted_capabilities: vec![] },
+        name: "percyphon-comms".to_string(),
+        codon: "pc".to_string(),
+        version: "1.0.0".to_string(),
+        description:
+            "Reference Percyphon comms filter organelle (ALGOS percyphon_comms_filter.py port)"
+                .to_string(),
+        contracts: vec![
+            Contract {
+                op: "classify".to_string(),
+                description: "Classify comms pattern in text".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["text"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "batch".to_string(),
+                description: "Classify batch of texts".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["texts"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "enrich".to_string(),
+                description: "Enrich supplied villager row with classification".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["row", "text"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+        ],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
         transports: Transport::all().to_vec(),
-        receipt_policy: ReceiptPolicy { content_addressed: true,
-            algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
     }
 }
-pub struct Wrapped { manifest: OrganelleManifest }
-pub fn organelle() -> Arc<dyn Organelle> { Arc::new(Wrapped { manifest: manifest() }) }
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
 impl Organelle for Wrapped {
-    fn manifest(&self) -> OrganelleManifest { self.manifest.clone() }
-    fn handle(&self, _ctx: &CallContext, _host: &dyn HostRef, op: &str, input: Value)
-        -> Result<Value, OrganelleError> { handle_op(op, &input) }
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
 }
 #[cfg(test)]
 mod tests {

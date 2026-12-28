@@ -765,11 +765,7 @@ fn full36_ref_rows_rest_wire_mutation_denial_sigkill_restart() {
             &["ts.write"],
             json!({"entity":"lane-n","payload":{"n":37}}),
         ));
-        assert!(
-            denied.is_err,
-            "client ts call denied: {}",
-            denied.text
-        );
+        assert!(denied.is_err, "client ts call denied: {}", denied.text);
     }
 
     let mut first_receipt = String::new();

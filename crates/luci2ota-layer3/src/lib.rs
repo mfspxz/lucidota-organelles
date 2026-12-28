@@ -10,7 +10,6 @@
 //! `Done` was minted by `luci2ota_core::gate::Gate::complete` and whose
 //! proof re-verifies at approval time ([`approve_mutation`]).
 
-
 /// Membrane adapter (feature `membrane`): registry-row wiring over this library.
 #[cfg(feature = "membrane")]
 pub mod organelle;
@@ -103,7 +102,8 @@ impl DefaultDenyPolicy {
         if self.allow_raw_credentials {
             return Err(PolicyError::ForbiddenPrivilege {
                 subject: self.subject.clone(),
-                reason: "Principals must use scoped CapabilityLease tokens, never raw credentials".into(),
+                reason: "Principals must use scoped CapabilityLease tokens, never raw credentials"
+                    .into(),
             });
         }
         if self.allow_raw_shell {
@@ -194,7 +194,11 @@ impl CapabilityLeaseBroker {
         required_scope: &str,
         now_ms: u64,
     ) -> Result<(), PolicyError> {
-        if lease.subject.trim().is_empty() || lease.scope.trim().is_empty() || self.revoked.contains(&lease.lease_id) || now_ms >= lease.expires_at_ms {
+        if lease.subject.trim().is_empty()
+            || lease.scope.trim().is_empty()
+            || self.revoked.contains(&lease.lease_id)
+            || now_ms >= lease.expires_at_ms
+        {
             return Err(PolicyError::InvalidLease(lease.lease_id.clone()));
         }
         let expected = self.compute_mac(
@@ -226,7 +230,12 @@ impl CapabilityLeaseBroker {
         ContentDigest::keyed_mac(
             &self.broker_secret,
             "luci2ota.lease.v2",
-            &[lease_id.as_bytes(), subject.as_bytes(), scope.as_bytes(), &exp],
+            &[
+                lease_id.as_bytes(),
+                subject.as_bytes(),
+                scope.as_bytes(),
+                &exp,
+            ],
         )
     }
 }
@@ -266,13 +275,15 @@ pub fn approve_mutation(
     obligations: &ObligationSet,
 ) -> Result<TernaryVerdict, PolicyError> {
     match state {
-        LifecycleState::Done { workflow_id, .. } => match gate.verify_done_against(state, obligations) {
-            Ok(()) => Ok(TernaryVerdict::Proven),
-            Err(_) => Err(PolicyError::MutationDenied {
-                target: workflow_id.clone(),
-                verdict: TernaryVerdict::Unknown,
-            }),
-        },
+        LifecycleState::Done { workflow_id, .. } => {
+            match gate.verify_done_against(state, obligations) {
+                Ok(()) => Ok(TernaryVerdict::Proven),
+                Err(_) => Err(PolicyError::MutationDenied {
+                    target: workflow_id.clone(),
+                    verdict: TernaryVerdict::Unknown,
+                }),
+            }
+        }
         LifecycleState::ConcludedUnverified { workflow_id, .. } => {
             Err(PolicyError::MutationDenied {
                 target: workflow_id.clone(),
@@ -300,23 +311,35 @@ mod tests {
             allow_operator_key_access: true,
             ..Default::default()
         };
-        assert!(matches!(bad.validate(), Err(PolicyError::ForbiddenPrivilege { .. })));
+        assert!(matches!(
+            bad.validate(),
+            Err(PolicyError::ForbiddenPrivilege { .. })
+        ));
 
         let bad2 = DefaultDenyPolicy {
             allow_raw_credentials: true,
             ..Default::default()
         };
-        assert!(matches!(bad2.validate(), Err(PolicyError::ForbiddenPrivilege { .. })));
+        assert!(matches!(
+            bad2.validate(),
+            Err(PolicyError::ForbiddenPrivilege { .. })
+        ));
 
         let bad3 = DefaultDenyPolicy {
             allow_raw_shell: true,
             ..Default::default()
         };
-        assert!(matches!(bad3.validate(), Err(PolicyError::ForbiddenPrivilege { .. })));
+        assert!(matches!(
+            bad3.validate(),
+            Err(PolicyError::ForbiddenPrivilege { .. })
+        ));
 
         let mut bad4 = DefaultDenyPolicy::deny_all("op", PrincipalKind::Operator);
         bad4.allow_cas_mutation = true;
-        assert!(matches!(bad4.validate(), Err(PolicyError::ForbiddenPrivilege { .. })));
+        assert!(matches!(
+            bad4.validate(),
+            Err(PolicyError::ForbiddenPrivilege { .. })
+        ));
     }
 
     #[test]
@@ -359,13 +382,13 @@ mod tests {
     }
 
     #[test]
-fn mutation_approval_requires_a_gate_minted_done() {
+    fn mutation_approval_requires_a_gate_minted_done() {
+        use ed25519_dalek::SigningKey;
         use luci2ota_core::{
             CheckerClass, DeviceId, EvidenceId, KeyRegistry, ObligationSet, ReceiptClaim,
             ReceiptIssuer, ReceiptWire, ReplaySet, SealedPolicy, SealedReceipt, WorkflowPolicy,
             COMPLETION_CLAIM,
         };
-        use ed25519_dalek::SigningKey;
 
         // LB-05 VERBATIM REGRESSION: the original attack minted this
         // exact receipt as a plain struct (check "unit-tests", target
@@ -442,9 +465,10 @@ fn mutation_approval_requires_a_gate_minted_done() {
         receipt_claim.policy_id = policy.policy_id.clone();
         receipt_claim.policy_version = policy.version;
         receipt_claim.policy_digest = policy.digest();
-        let receipt = ReceiptIssuer::new(DeviceId::new("verifier-1"), verifier_key, "verifier/1.0.0")
-            .issue(receipt_claim)
-            .unwrap();
+        let receipt =
+            ReceiptIssuer::new(DeviceId::new("verifier-1"), verifier_key, "verifier/1.0.0")
+                .issue(receipt_claim)
+                .unwrap();
         let in_flight = LifecycleState::InFlight {
             workflow_id: "pr-1".into(),
             execution_id: "exec-1".into(),
@@ -460,7 +484,10 @@ fn mutation_approval_requires_a_gate_minted_done() {
                 &mut ReplaySet::new(),
             )
             .unwrap();
-        assert_eq!(approve_mutation(&done, &gate, &obligations).unwrap(), TernaryVerdict::Proven);
+        assert_eq!(
+            approve_mutation(&done, &gate, &obligations).unwrap(),
+            TernaryVerdict::Proven
+        );
 
         // ConcludedUnverified is honest non-success: denied.
         let unverified = LifecycleState::ConcludedUnverified {
@@ -473,7 +500,8 @@ fn mutation_approval_requires_a_gate_minted_done() {
         ));
 
         // A Done whose proof was tampered with in storage: denied.
-        let mut value: serde_json::Value = serde_json::from_str(&serde_json::to_string(&done).unwrap()).unwrap();
+        let mut value: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&done).unwrap()).unwrap();
         value["proof"]["receipts"][0]["signature_hex"] = serde_json::Value::String("00".repeat(64));
         let tampered: LifecycleState = serde_json::from_value(value).unwrap();
         assert!(matches!(
@@ -540,27 +568,31 @@ fn mutation_approval_requires_a_gate_minted_done() {
             CheckerClass::Attested,
         );
         let issue = |verdict: TernaryVerdict, claim_text: &str, detail: &str| {
-            ReceiptIssuer::new(DeviceId::new("verifier-1"), verifier_key.clone(), "verifier/1.0.0")
-                .issue(ReceiptClaim {
-                    obligation_id: "completion".into(),
-                    check_name: "unit-tests".into(),
-                    claim: claim_text.into(),
-                    target: "pr-1".into(),
-                    verdict,
-                    evidence_ids: vec![EvidenceId::new(DeviceId::new("op"), 1)],
-                    evidence_digests: vec![],
-                    input_digest: input,
-                    output_digest: output,
-                    verifier_id: String::new(),
-                    verifier_version: String::new(),
-                    policy_id: policy.policy_id.clone(),
-                    policy_version: policy.version,
-                    policy_digest: policy.digest(),
-                    execution_id: "exec-1".into(),
-                    resolves: None,
-                    detail: detail.into(),
-                })
-                .unwrap()
+            ReceiptIssuer::new(
+                DeviceId::new("verifier-1"),
+                verifier_key.clone(),
+                "verifier/1.0.0",
+            )
+            .issue(ReceiptClaim {
+                obligation_id: "completion".into(),
+                check_name: "unit-tests".into(),
+                claim: claim_text.into(),
+                target: "pr-1".into(),
+                verdict,
+                evidence_ids: vec![EvidenceId::new(DeviceId::new("op"), 1)],
+                evidence_digests: vec![],
+                input_digest: input,
+                output_digest: output,
+                verifier_id: String::new(),
+                verifier_version: String::new(),
+                policy_id: policy.policy_id.clone(),
+                policy_version: policy.version,
+                policy_digest: policy.digest(),
+                execution_id: "exec-1".into(),
+                resolves: None,
+                detail: detail.into(),
+            })
+            .unwrap()
         };
         let done = gate
             .complete(
@@ -575,7 +607,10 @@ fn mutation_approval_requires_a_gate_minted_done() {
             )
             .unwrap();
         // Honest control approves.
-        assert_eq!(approve_mutation(&done, &gate, &obligations).unwrap(), TernaryVerdict::Proven);
+        assert_eq!(
+            approve_mutation(&done, &gate, &obligations).unwrap(),
+            TernaryVerdict::Proven
+        );
 
         // Fabrications: swap the proof's receipt in the serialized
         // Done; the stored combined verdict keeps claiming Proven.
@@ -623,24 +658,36 @@ fn mutation_approval_requires_a_gate_minted_done() {
     /// honest Done discharging that same set still approves.
     #[test]
     fn r201_fresh_fabrication_does_not_approve_mutation() {
+        use ed25519_dalek::SigningKey;
         use luci2ota_core::{
             DeviceId, EvidenceId, KeyRegistry, Obligation, ObligationSet, ReceiptClaim,
             ReceiptIssuer, ReplaySet, SealedPolicy, WorkflowPolicy, COMPLETION_CLAIM,
         };
-        use ed25519_dalek::SigningKey;
 
         let governor_key = SigningKey::from_bytes(&[1u8; 32]);
         let verifier_key = SigningKey::from_bytes(&[7u8; 32]);
         let attacker_key = SigningKey::from_bytes(&[9u8; 32]);
         let mut registry = KeyRegistry::new();
         registry
-            .register(DeviceId::new("governor"), governor_key.verifying_key(), PrincipalKind::Operator)
+            .register(
+                DeviceId::new("governor"),
+                governor_key.verifying_key(),
+                PrincipalKind::Operator,
+            )
             .unwrap();
         registry
-            .register(DeviceId::new("verifier-1"), verifier_key.verifying_key(), PrincipalKind::SystemService)
+            .register(
+                DeviceId::new("verifier-1"),
+                verifier_key.verifying_key(),
+                PrincipalKind::SystemService,
+            )
             .unwrap();
         registry
-            .register(DeviceId::new("attacker"), attacker_key.verifying_key(), PrincipalKind::DelegatedAgent)
+            .register(
+                DeviceId::new("attacker"),
+                attacker_key.verifying_key(),
+                PrincipalKind::DelegatedAgent,
+            )
             .unwrap();
         let gate = Gate::new(registry);
 
@@ -654,8 +701,8 @@ fn mutation_approval_requires_a_gate_minted_done() {
         let obligations = ObligationSet::new(
             "wf-never",
             "exec-never",
-            input.clone(),
-            output.clone(),
+            input,
+            output,
             &admitted,
             vec![Obligation::attested(
                 "obl-a",
@@ -677,8 +724,8 @@ fn mutation_approval_requires_a_gate_minted_done() {
                 verdict: TernaryVerdict::Proven,
                 evidence_ids: vec![EvidenceId::new(DeviceId::new("op"), 1)],
                 evidence_digests: vec![],
-                input_digest: input.clone(),
-                output_digest: output.clone(),
+                input_digest: input,
+                output_digest: output,
                 verifier_id: String::new(),
                 verifier_version: String::new(),
                 policy_id: atk_policy.policy_id.clone(),
@@ -710,27 +757,28 @@ fn mutation_approval_requires_a_gate_minted_done() {
 
         // Legitimate flow intact: an honest Done discharging the
         // supplied set approves.
-        let honest = ReceiptIssuer::new(DeviceId::new("verifier-1"), verifier_key, "verifier/1.0.0")
-            .issue(ReceiptClaim {
-                obligation_id: "obl-a".into(),
-                check_name: "check-a".into(),
-                claim: COMPLETION_CLAIM.into(),
-                target: "wf-never".into(),
-                verdict: TernaryVerdict::Proven,
-                evidence_ids: vec![EvidenceId::new(DeviceId::new("op"), 1)],
-                evidence_digests: vec![],
-                input_digest: input,
-                output_digest: output,
-                verifier_id: String::new(),
-                verifier_version: String::new(),
-                policy_id: policy.policy_id.clone(),
-                policy_version: policy.version,
-                policy_digest: policy.digest(),
-                execution_id: "exec-never".into(),
-                resolves: None,
-                detail: "honest discharge".into(),
-            })
-            .unwrap();
+        let honest =
+            ReceiptIssuer::new(DeviceId::new("verifier-1"), verifier_key, "verifier/1.0.0")
+                .issue(ReceiptClaim {
+                    obligation_id: "obl-a".into(),
+                    check_name: "check-a".into(),
+                    claim: COMPLETION_CLAIM.into(),
+                    target: "wf-never".into(),
+                    verdict: TernaryVerdict::Proven,
+                    evidence_ids: vec![EvidenceId::new(DeviceId::new("op"), 1)],
+                    evidence_digests: vec![],
+                    input_digest: input,
+                    output_digest: output,
+                    verifier_id: String::new(),
+                    verifier_version: String::new(),
+                    policy_id: policy.policy_id.clone(),
+                    policy_version: policy.version,
+                    policy_digest: policy.digest(),
+                    execution_id: "exec-never".into(),
+                    resolves: None,
+                    detail: "honest discharge".into(),
+                })
+                .unwrap();
         let done = gate
             .complete(
                 LifecycleState::InFlight {
@@ -743,7 +791,10 @@ fn mutation_approval_requires_a_gate_minted_done() {
                 &mut ReplaySet::new(),
             )
             .unwrap();
-        assert_eq!(approve_mutation(&done, &gate, &obligations).unwrap(), TernaryVerdict::Proven);
+        assert_eq!(
+            approve_mutation(&done, &gate, &obligations).unwrap(),
+            TernaryVerdict::Proven
+        );
     }
 
     /// R2-02 (Integration Wave 4): the authority-blind re-derivation
@@ -754,24 +805,36 @@ fn mutation_approval_requires_a_gate_minted_done() {
     /// against the approver's set denies on authorisation.
     #[test]
     fn r202_authority_blind_rederivation_does_not_approve_mutation() {
+        use ed25519_dalek::SigningKey;
         use luci2ota_core::{
             DeviceId, EvidenceId, KeyRegistry, Obligation, ObligationSet, ReceiptClaim,
             ReceiptIssuer, ReplaySet, SealedPolicy, WorkflowPolicy, COMPLETION_CLAIM,
         };
-        use ed25519_dalek::SigningKey;
 
         let governor_key = SigningKey::from_bytes(&[1u8; 32]);
         let verifier_key = SigningKey::from_bytes(&[7u8; 32]);
         let attacker_key = SigningKey::from_bytes(&[9u8; 32]);
         let mut registry = KeyRegistry::new();
         registry
-            .register(DeviceId::new("governor"), governor_key.verifying_key(), PrincipalKind::Operator)
+            .register(
+                DeviceId::new("governor"),
+                governor_key.verifying_key(),
+                PrincipalKind::Operator,
+            )
             .unwrap();
         registry
-            .register(DeviceId::new("verifier-1"), verifier_key.verifying_key(), PrincipalKind::SystemService)
+            .register(
+                DeviceId::new("verifier-1"),
+                verifier_key.verifying_key(),
+                PrincipalKind::SystemService,
+            )
             .unwrap();
         registry
-            .register(DeviceId::new("attacker"), attacker_key.verifying_key(), PrincipalKind::DelegatedAgent)
+            .register(
+                DeviceId::new("attacker"),
+                attacker_key.verifying_key(),
+                PrincipalKind::DelegatedAgent,
+            )
             .unwrap();
         let mut gate = Gate::new(registry);
         let transcript = ContentDigest::hash_bytes(b"the genuine transcript");
@@ -800,8 +863,8 @@ fn mutation_approval_requires_a_gate_minted_done() {
         let obligations = ObligationSet::new(
             "wf-never2",
             "exec-never2",
-            input.clone(),
-            output.clone(),
+            input,
+            output,
             &admitted,
             vec![Obligation::reproducible(
                 "obl-invented",
@@ -822,8 +885,8 @@ fn mutation_approval_requires_a_gate_minted_done() {
                 verdict: TernaryVerdict::Proven,
                 evidence_ids: vec![EvidenceId::new(DeviceId::new("op"), 1)],
                 evidence_digests: vec![transcript2],
-                input_digest: input.clone(),
-                output_digest: output.clone(),
+                input_digest: input,
+                output_digest: output,
                 verifier_id: String::new(),
                 verifier_version: String::new(),
                 policy_id: atk_policy.policy_id.clone(),
@@ -856,27 +919,28 @@ fn mutation_approval_requires_a_gate_minted_done() {
         // Legitimate flow intact: the authorised verifier's identical
         // discharge approves.
         let transcript3 = ContentDigest::hash_bytes(b"the genuine transcript");
-        let honest = ReceiptIssuer::new(DeviceId::new("verifier-1"), verifier_key, "verifier/1.0.0")
-            .issue(ReceiptClaim {
-                obligation_id: "obl-invented".into(),
-                check_name: "check-a".into(),
-                claim: COMPLETION_CLAIM.into(),
-                target: "wf-never2".into(),
-                verdict: TernaryVerdict::Proven,
-                evidence_ids: vec![EvidenceId::new(DeviceId::new("op"), 1)],
-                evidence_digests: vec![transcript3],
-                input_digest: input,
-                output_digest: output,
-                verifier_id: String::new(),
-                verifier_version: String::new(),
-                policy_id: atk_policy.policy_id.clone(),
-                policy_version: atk_policy.version,
-                policy_digest: atk_policy.digest(),
-                execution_id: "exec-never2".into(),
-                resolves: None,
-                detail: "honest discharge".into(),
-            })
-            .unwrap();
+        let honest =
+            ReceiptIssuer::new(DeviceId::new("verifier-1"), verifier_key, "verifier/1.0.0")
+                .issue(ReceiptClaim {
+                    obligation_id: "obl-invented".into(),
+                    check_name: "check-a".into(),
+                    claim: COMPLETION_CLAIM.into(),
+                    target: "wf-never2".into(),
+                    verdict: TernaryVerdict::Proven,
+                    evidence_ids: vec![EvidenceId::new(DeviceId::new("op"), 1)],
+                    evidence_digests: vec![transcript3],
+                    input_digest: input,
+                    output_digest: output,
+                    verifier_id: String::new(),
+                    verifier_version: String::new(),
+                    policy_id: atk_policy.policy_id.clone(),
+                    policy_version: atk_policy.version,
+                    policy_digest: atk_policy.digest(),
+                    execution_id: "exec-never2".into(),
+                    resolves: None,
+                    detail: "honest discharge".into(),
+                })
+                .unwrap();
         let done = gate
             .complete(
                 LifecycleState::InFlight {
@@ -889,6 +953,9 @@ fn mutation_approval_requires_a_gate_minted_done() {
                 &mut ReplaySet::new(),
             )
             .unwrap();
-        assert_eq!(approve_mutation(&done, &gate, &obligations).unwrap(), TernaryVerdict::Proven);
+        assert_eq!(
+            approve_mutation(&done, &gate, &obligations).unwrap(),
+            TernaryVerdict::Proven
+        );
     }
 }

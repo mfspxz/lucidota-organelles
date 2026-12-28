@@ -23,11 +23,9 @@ impl ContentDigest {
     pub fn parse(s: &str) -> Result<Self> {
         let hex = (s.len() >= 7 && s[..7].eq_ignore_ascii_case("sha256:"))
             .then(|| &s[7..])
-            .ok_or_else(|| {
-                fabric_types::FabricError::InvalidInput {
-                    field: "digest",
-                    reason: format!("digest must start with 'sha256:': {:?}", truncate(s)),
-                }
+            .ok_or_else(|| fabric_types::FabricError::InvalidInput {
+                field: "digest",
+                reason: format!("digest must start with 'sha256:': {:?}", truncate(s)),
             })?;
         if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(fabric_types::FabricError::InvalidInput {
@@ -35,7 +33,10 @@ impl ContentDigest {
                 reason: format!("digest must be 'sha256:' + 64 hex chars: {:?}", truncate(s)),
             });
         }
-        Ok(ContentDigest(format!("sha256:{}", hex.to_ascii_lowercase())))
+        Ok(ContentDigest(format!(
+            "sha256:{}",
+            hex.to_ascii_lowercase()
+        )))
     }
 }
 
@@ -54,7 +55,9 @@ impl ContentStore {
     /// twice returns the same digest and stores once.
     pub fn put(&mut self, bytes: &[u8]) -> ContentDigest {
         let digest = digest_bytes(bytes);
-        self.bytes.entry(digest.clone()).or_insert_with(|| bytes.to_vec());
+        self.bytes
+            .entry(digest.clone())
+            .or_insert_with(|| bytes.to_vec());
         digest
     }
 

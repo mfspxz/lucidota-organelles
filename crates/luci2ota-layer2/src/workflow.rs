@@ -65,7 +65,7 @@ pub struct WorkflowStep {
 /// exception is [`WorkflowSpec::validate`], which takes no policy at
 /// all: it enforces the doctrine-default cap compiled into this code
 /// (500 bps), a constant no caller can loosen.
-
+///
 /// Append one length-prefixed field to a digest encoding buffer, so field
 /// boundaries are unambiguous (no delimiter collisions).
 fn push_digest_field(buf: &mut Vec<u8>, bytes: &[u8]) {
@@ -149,7 +149,9 @@ pub enum WorkflowError {
     UnverifiedModelProposal(String),
     #[error("workflow `{workflow}` contains duplicate step id `{step_id}`")]
     DuplicateStepId { workflow: String, step_id: String },
-    #[error("workflow `{workflow}` VerificationCheck step `{step_id}` names no proposal to verify")]
+    #[error(
+        "workflow `{workflow}` VerificationCheck step `{step_id}` names no proposal to verify"
+    )]
     MissingVerificationTarget { workflow: String, step_id: String },
     #[error("workflow `{workflow}` step `{step_id}` names invalid verification target `{target}`")]
     InvalidVerificationTarget {
@@ -340,7 +342,7 @@ impl WorkflowSpec {
         if (ai_steps as u64) * 10_000 > u64::from(effective_cap) * (total as u64) {
             // Reported value is the exact share rounded UP (ceiling), so the
             // error never displays a bps at or below the cap it exceeded.
-            let actual_bps = ((ai_steps as u64 * 10_000 + total as u64 - 1) / total as u64) as u32;
+            let actual_bps = (ai_steps as u64 * 10_000).div_ceil(total as u64) as u32;
             return Err(WorkflowError::AiRatioExceeded {
                 workflow: self.id.clone(),
                 ai_steps,

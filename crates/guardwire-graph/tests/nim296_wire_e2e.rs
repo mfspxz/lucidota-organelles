@@ -133,8 +133,19 @@ fn row62_65_injection_two_transports_equal_identity_mutation_denial_replay() {
 
     // File transport.
     let file_run = run_dispatcher(&base, "file", &req, false, &[], &[]);
-    assert_eq!(file_run.code, Some(0), "stderr: {} report: {}", file_run.stderr, file_run.report);
-    assert_eq!(file_run.report["verdict"], json!("COMPLETED"), "{}", file_run.report);
+    assert_eq!(
+        file_run.code,
+        Some(0),
+        "stderr: {} report: {}",
+        file_run.stderr,
+        file_run.report
+    );
+    assert_eq!(
+        file_run.report["verdict"],
+        json!("COMPLETED"),
+        "{}",
+        file_run.report
+    );
     assert_eq!(file_run.report["oracle_mismatches"], json!(0));
 
     // Stdin transport, fresh state: same admission + operation identity.
@@ -145,19 +156,33 @@ fn row62_65_injection_two_transports_equal_identity_mutation_denial_replay() {
         file_run.report["admission_record_hash"],
         stdin_run.report["admission_record_hash"]
     );
-    assert_eq!(file_run.report["op_identity"], stdin_run.report["op_identity"]);
-    assert_eq!(file_run.report["final_values"], stdin_run.report["final_values"]);
+    assert_eq!(
+        file_run.report["op_identity"],
+        stdin_run.report["op_identity"]
+    );
+    assert_eq!(
+        file_run.report["final_values"],
+        stdin_run.report["final_values"]
+    );
 
     // Mutation: different correction, different identity.
     let mutated = run_dispatcher(&base, "mutated", &injection_request(100), false, &[], &[]);
     assert_eq!(mutated.code, Some(0), "stderr: {}", mutated.stderr);
-    assert_ne!(mutated.report["op_identity"], file_run.report["op_identity"]);
+    assert_ne!(
+        mutated.report["op_identity"],
+        file_run.report["op_identity"]
+    );
 
     // Replay against the file run's durable state: ALREADY_PERFORMED,
     // no second effect. (Same state dir name reuses ledger+effects.)
     let replay = run_dispatcher(&base, "file", &req, false, &[], &[]);
     assert_eq!(replay.code, Some(0), "stderr: {}", replay.stderr);
-    assert_eq!(replay.report["verdict"], json!("ALREADY_PERFORMED"), "{}", replay.report);
+    assert_eq!(
+        replay.report["verdict"],
+        json!("ALREADY_PERFORMED"),
+        "{}",
+        replay.report
+    );
 
     // Governed denial: untrusted provenance never reaches the engine.
     let denied = run_dispatcher(
@@ -169,8 +194,19 @@ fn row62_65_injection_two_transports_equal_identity_mutation_denial_replay() {
         &[],
     );
     // Last --provenance wins in the dispatcher's arg parse.
-    assert_eq!(denied.code, Some(2), "report {} stderr {}", denied.report, denied.stderr);
-    assert_eq!(denied.report["verdict"], json!("DENIED"), "{}", denied.report);
+    assert_eq!(
+        denied.code,
+        Some(2),
+        "report {} stderr {}",
+        denied.report,
+        denied.stderr
+    );
+    assert_eq!(
+        denied.report["verdict"],
+        json!("DENIED"),
+        "{}",
+        denied.report
+    );
 
     let _ = std::fs::remove_dir_all(&base);
 }
@@ -214,9 +250,20 @@ fn row63_merge_seam_completes_with_independent_evidence() {
         &["--evidence-dir", &evidence_dir.to_string_lossy()],
         &[],
     );
-    assert_eq!(run.code, Some(0), "stderr: {} report: {}", run.stderr, run.report);
+    assert_eq!(
+        run.code,
+        Some(0),
+        "stderr: {} report: {}",
+        run.stderr,
+        run.report
+    );
     assert_eq!(run.report["verdict"], json!("COMPLETED"), "{}", run.report);
-    assert_eq!(run.report["evidence_verdict"], json!("Proven"), "{}", run.report);
+    assert_eq!(
+        run.report["evidence_verdict"],
+        json!("Proven"),
+        "{}",
+        run.report
+    );
 
     let _ = std::fs::remove_dir_all(&base);
 }
@@ -235,7 +282,12 @@ fn row65_crash_after_intent_reconcile_names_orphan() {
         &[],
         &[("GUARDWIRE_DISPATCHER_CRASH_AFTER_INTENT", "1")],
     );
-    assert_ne!(crashed.code, Some(0), "crash run must not succeed: {}", crashed.report);
+    assert_ne!(
+        crashed.code,
+        Some(0),
+        "crash run must not succeed: {}",
+        crashed.report
+    );
 
     // Reconcile in a fresh process names the orphaned intent and the
     // chain still verifies.

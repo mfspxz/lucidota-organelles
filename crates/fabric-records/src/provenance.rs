@@ -235,7 +235,9 @@ fn git_read_bytes(repo: &Path, args: &[&str]) -> Result<Vec<u8>> {
         .arg(repo)
         .args(args)
         .output()
-        .map_err(|e| FabricError::TransportFailure(format!("git {} failed to spawn: {e}", args.join(" "))))?;
+        .map_err(|e| {
+            FabricError::TransportFailure(format!("git {} failed to spawn: {e}", args.join(" ")))
+        })?;
     if !out.status.success() {
         return Err(FabricError::TransportFailure(format!(
             "git {} failed: {}",
@@ -262,7 +264,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rec1-prov-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let run = |args: &[&str]| git_env(Command::new("git").args(args).current_dir(&dir)).output().unwrap();
+        let run = |args: &[&str]| {
+            git_env(Command::new("git").args(args).current_dir(&dir))
+                .output()
+                .unwrap()
+        };
         assert!(run(&["init", "-q", "-b", "master"]).status.success());
         std::fs::write(dir.join("f.txt"), "hello").unwrap();
         assert!(run(&["add", "f.txt"]).status.success());
@@ -275,14 +281,27 @@ mod tests {
         let dir = fresh_repo("clean");
         let p = capture_provenance(&dir, 1);
         assert_eq!(p.attempt, 1);
-        assert!(p.head_commit.as_ref().map(|h| h.len() == 40).unwrap_or(false));
+        assert!(p
+            .head_commit
+            .as_ref()
+            .map(|h| h.len() == 40)
+            .unwrap_or(false));
         assert!(!p.dirty);
         assert!(p.dirty_files.is_empty());
         // Digest of the empty diff: sha256 of empty bytes.
         assert_eq!(p.diff_digest, format!("sha256:{}", hex_sha256(b"")));
         assert!(p.submodules.is_empty());
-        assert!(p.tools.git.as_ref().map(|g| g.starts_with("git version")).unwrap_or(false));
-        assert!(p.capture_errors.is_empty(), "errors: {:?}", p.capture_errors);
+        assert!(p
+            .tools
+            .git
+            .as_ref()
+            .map(|g| g.starts_with("git version"))
+            .unwrap_or(false));
+        assert!(
+            p.capture_errors.is_empty(),
+            "errors: {:?}",
+            p.capture_errors
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -299,7 +318,10 @@ mod tests {
         assert_ne!(p.diff_digest, format!("sha256:{}", hex_sha256(b"")));
         // Dirty state reported, never cleaned: the file is untouched.
         assert_eq!(std::fs::read_to_string(dir.join("f.txt")).unwrap(), before);
-        assert_eq!(std::fs::read_to_string(dir.join("f.txt")).unwrap(), "modified");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("f.txt")).unwrap(),
+            "modified"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

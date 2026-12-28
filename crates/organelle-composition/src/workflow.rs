@@ -24,10 +24,9 @@ fn manifest() -> OrganelleManifest {
         name: "workflow".to_string(),
         codon: "wf".to_string(),
         version: "1.0.0".to_string(),
-        description:
-            "workflow dial presets: deterministic evaluate_preset judge + preset_list \
+        description: "workflow dial presets: deterministic evaluate_preset judge + preset_list \
              (folded in from the retired organelle-mcp island, Q4)"
-                .to_string(),
+            .to_string(),
         contracts: vec![
             Contract {
                 op: "evaluate_preset".to_string(),
@@ -95,8 +94,7 @@ fn metric(input: &Value, key: &str) -> Result<u64, OrganelleError> {
 
 fn metric_u32(input: &Value, key: &str) -> Result<u32, OrganelleError> {
     let v = metric(input, key)?;
-    u32::try_from(v)
-        .map_err(|_| OrganelleError::failed(format!("metric {key} exceeds u32 range")))
+    u32::try_from(v).map_err(|_| OrganelleError::failed(format!("metric {key} exceeds u32 range")))
 }
 
 impl Organelle for WorkflowOrganelle {
@@ -184,7 +182,9 @@ mod tests {
     fn evaluate_preset_and_list_through_host_with_receipts() {
         let h = host();
         let ctx = CallContext::new("wf-test", vec![]);
-        let list = h.call(&ctx, "wf", "preset_list", serde_json::json!({})).unwrap();
+        let list = h
+            .call(&ctx, "wf", "preset_list", serde_json::json!({}))
+            .unwrap();
         assert_eq!(list.output["presets"].as_array().unwrap().len(), 12);
         let ev = h
             .call(

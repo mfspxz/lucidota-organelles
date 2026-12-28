@@ -69,16 +69,18 @@ impl CoverageReport {
         let mut requirements: Vec<RequirementCoverage> = requirement_ids
             .iter()
             .map(|req| {
-                let rel: Vec<&PredicateOutcome> =
-                    outcomes.iter().filter(|o| &o.requirement_id == req).collect();
+                let rel: Vec<&PredicateOutcome> = outcomes
+                    .iter()
+                    .filter(|o| &o.requirement_id == req)
+                    .collect();
                 let passed: u32 = rel
                     .iter()
                     .filter(|o| {
-                        o.verdict.is_pass() && o.evidence_digest.as_ref().is_some_and(|d| !d.is_empty())
+                        o.verdict.is_pass()
+                            && o.evidence_digest.as_ref().is_some_and(|d| !d.is_empty())
                     })
                     .count() as u32;
-                let failed: u32 =
-                    rel.iter().filter(|o| o.verdict == Verdict::Fail).count() as u32;
+                let failed: u32 = rel.iter().filter(|o| o.verdict == Verdict::Fail).count() as u32;
                 let blocked: u32 =
                     rel.iter().filter(|o| o.verdict == Verdict::Blocked).count() as u32;
                 let status = if failed > 0 {

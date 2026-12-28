@@ -28,8 +28,16 @@ pub const KINDS: [(&str, &str); 4] = [
 #[derive(Debug)]
 pub enum StoreError {
     Io(String),
-    Corrupt { file: String, line: usize, msg: String },
-    Chain { file: String, line: usize, msg: String },
+    Corrupt {
+        file: String,
+        line: usize,
+        msg: String,
+    },
+    Chain {
+        file: String,
+        line: usize,
+        msg: String,
+    },
     Semantic(String),
 }
 
@@ -84,19 +92,25 @@ pub fn read_strict(kind: &str) -> Result<Vec<Map<String, Value>>, StoreError> {
             line: ln,
             msg: format!("invalid JSON: {}", e),
         })?;
-        let m = v.as_object().ok_or_else(|| StoreError::Corrupt {
-            file: fname.clone(),
-            line: ln,
-            msg: "top-level must be an object".into(),
-        })?.clone();
+        let m = v
+            .as_object()
+            .ok_or_else(|| StoreError::Corrupt {
+                file: fname.clone(),
+                line: ln,
+                msg: "top-level must be an object".into(),
+            })?
+            .clone();
         match m.get("schema").and_then(|v| v.as_i64()) {
-            Some(s) if s >= SCHEMA_MIN_READ && s <= SCHEMA => {}
+            Some(s) if (SCHEMA_MIN_READ..=SCHEMA).contains(&s) => {}
             other => {
                 return Err(StoreError::Corrupt {
                     file: fname.clone(),
                     line: ln,
-                    msg: format!("unsupported schema: {:?} (readable: {}..={})", other, SCHEMA_MIN_READ, SCHEMA),
-                })
+                    msg: format!(
+                        "unsupported schema: {:?} (readable: {}..={})",
+                        other, SCHEMA_MIN_READ, SCHEMA
+                    ),
+                });
             }
         }
         out.push(m);
@@ -111,17 +125,38 @@ pub fn read_strict(kind: &str) -> Result<Vec<Map<String, Value>>, StoreError> {
 pub fn required_fields(kind: &str) -> &'static [&'static str] {
     match kind {
         "constitution" => &[
-            "id", "statement", "scope", "authority", "enforcement_point",
-            "violation_behavior", "evidence_method", "severity", "status",
+            "id",
+            "statement",
+            "scope",
+            "authority",
+            "enforcement_point",
+            "violation_behavior",
+            "evidence_method",
+            "severity",
+            "status",
         ],
         "contracts" => &[
-            "id", "subject", "text", "inputs", "outputs", "errors",
-            "authorization", "side_effects", "determinism", "version",
-            "evidence_requirements", "status",
+            "id",
+            "subject",
+            "text",
+            "inputs",
+            "outputs",
+            "errors",
+            "authorization",
+            "side_effects",
+            "determinism",
+            "version",
+            "evidence_requirements",
+            "status",
         ],
         "decisions" => &[
-            "id", "question", "decision", "alternatives", "reason",
-            "evidence", "status",
+            "id",
+            "question",
+            "decision",
+            "alternatives",
+            "reason",
+            "evidence",
+            "status",
         ],
         "supersessions" => &["from", "to", "reason"],
         _ => &[],
@@ -134,18 +169,49 @@ pub fn required_fields(kind: &str) -> &'static [&'static str] {
 pub fn allowed_fields(kind: &str) -> &'static [&'static str] {
     match kind {
         "constitution" => &[
-            "kind", "id", "statement", "scope", "authority", "enforcement_point",
-            "violation_behavior", "evidence_method", "severity", "status",
-            "rationale", "rfc_ref", "supersedes",
+            "kind",
+            "id",
+            "statement",
+            "scope",
+            "authority",
+            "enforcement_point",
+            "violation_behavior",
+            "evidence_method",
+            "severity",
+            "status",
+            "rationale",
+            "rfc_ref",
+            "supersedes",
         ],
         "contracts" => &[
-            "kind", "id", "subject", "text", "inputs", "outputs", "errors",
-            "authorization", "side_effects", "determinism", "version",
-            "evidence_requirements", "constitution", "decisions", "status",
+            "kind",
+            "id",
+            "subject",
+            "text",
+            "inputs",
+            "outputs",
+            "errors",
+            "authorization",
+            "side_effects",
+            "determinism",
+            "version",
+            "evidence_requirements",
+            "constitution",
+            "decisions",
+            "status",
         ],
         "decisions" => &[
-            "kind", "id", "question", "title", "decision", "alternatives",
-            "reason", "evidence", "author", "status", "supersedes",
+            "kind",
+            "id",
+            "question",
+            "title",
+            "decision",
+            "alternatives",
+            "reason",
+            "evidence",
+            "author",
+            "status",
+            "supersedes",
         ],
         "supersessions" => &["kind", "from", "to", "reason"],
         _ => &[],
@@ -174,7 +240,7 @@ pub fn validate_new(kind: &str, e: &Map<String, Value>) -> Result<(), StoreError
             return Err(StoreError::Semantic(format!(
                 "{}: kind tag must be {:?}, got {:?}",
                 kind, kv, other
-            )))
+            )));
         }
     }
     let allowed = allowed_fields(kind);
@@ -208,7 +274,7 @@ pub fn validate_new(kind: &str, e: &Map<String, Value>) -> Result<(), StoreError
                 return Err(StoreError::Semantic(format!(
                     "constitution: severity must be advisory|required|non_negotiable, got {:?}",
                     other
-                )))
+                )));
             }
         }
     }
@@ -234,7 +300,11 @@ pub fn append_signed(
     append_inner(kind, e, Some(key))
 }
 
-fn append_inner(kind: &str, mut e: Map<String, Value>, sign_key: Option<&ed25519_dalek::SigningKey>) -> Result<(), StoreError> {
+fn append_inner(
+    kind: &str,
+    mut e: Map<String, Value>,
+    sign_key: Option<&ed25519_dalek::SigningKey>,
+) -> Result<(), StoreError> {
     use fs2::FileExt;
     validate_new(kind, &e)?;
     let path = file_for(kind)?;
@@ -246,16 +316,24 @@ fn append_inner(kind: &str, mut e: Map<String, Value>, sign_key: Option<&ed25519
     // the same id could both pass it before either takes the lock)
     if let Some(id) = e.get("id").and_then(|v| v.as_str()) {
         let existing = read_strict(kind)?;
-        if existing.iter().any(|r| r.get("id").and_then(|v| v.as_str()) == Some(id)) {
+        if existing
+            .iter()
+            .any(|r| r.get("id").and_then(|v| v.as_str()) == Some(id))
+        {
             return Err(StoreError::Semantic(format!(
                 "{}: id {:?} already recorded — supersede it, do not mutate",
                 kind, id
             )));
         }
     }
-    let mut f = OpenOptions::new().create(true).read(true).append(true).open(&path)
+    let mut f = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(&path)
         .map_err(|e| StoreError::Io(e.to_string()))?;
-    f.lock_exclusive().map_err(|e| StoreError::Io(format!("lock: {}", e)))?;
+    f.lock_exclusive()
+        .map_err(|e| StoreError::Io(format!("lock: {}", e)))?;
     let result = (|| -> Result<(), StoreError> {
         let text = fs::read_to_string(&path).map_err(|e| StoreError::Io(e.to_string()))?;
         if let Some(id) = e.get("id").and_then(|v| v.as_str()) {
@@ -264,13 +342,13 @@ fn append_inner(kind: &str, mut e: Map<String, Value>, sign_key: Option<&ed25519
                 if t.is_empty() {
                     continue;
                 }
-                if let Ok(v) = serde_json::from_str::<Value>(t) {
-                    if v.get("id").and_then(|x| x.as_str()) == Some(id) {
-                        return Err(StoreError::Semantic(format!(
-                            "{}: id {:?} already recorded — supersede it, do not mutate",
-                            kind, id
-                        )));
-                    }
+                if let Ok(v) = serde_json::from_str::<Value>(t)
+                    && v.get("id").and_then(|x| x.as_str()) == Some(id)
+                {
+                    return Err(StoreError::Semantic(format!(
+                        "{}: id {:?} already recorded — supersede it, do not mutate",
+                        kind, id
+                    )));
                 }
             }
         }
@@ -306,13 +384,15 @@ fn append_inner(kind: &str, mut e: Map<String, Value>, sign_key: Option<&ed25519
             e.insert("key_id".into(), Value::String(kid));
         }
         let line = cjson::canonical(&Value::Object(e)).map_err(StoreError::Io)?;
-        f.write_all(line.as_bytes()).map_err(|e| StoreError::Io(e.to_string()))?;
-        f.write_all(b"\n").map_err(|e| StoreError::Io(e.to_string()))?;
+        f.write_all(line.as_bytes())
+            .map_err(|e| StoreError::Io(e.to_string()))?;
+        f.write_all(b"\n")
+            .map_err(|e| StoreError::Io(e.to_string()))?;
         f.flush().map_err(|e| StoreError::Io(e.to_string()))?;
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
-            let r = unsafe { libc_fsync(f.as_raw_fd()) };
+            let r = libc_fsync(f.as_raw_fd());
             if r != 0 {
                 return Err(StoreError::Io("fsync failed".into()));
             }
@@ -334,21 +414,38 @@ fn libc_fsync(fd: i32) -> i32 {
 
 /// Verify hash-chain integrity of one kind file.
 pub fn verify_chain(kind: &str, entries: &[Map<String, Value>]) -> Result<usize, StoreError> {
-    let fname = file_for(kind)?.file_name().unwrap().to_string_lossy().into_owned();
+    let fname = file_for(kind)?
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
     let mut prev = GENESIS.to_string();
     for (i, e) in entries.iter().enumerate() {
         let ln = i + 1;
-        let got_prev = e.get("prev_hash").and_then(|v| v.as_str()).ok_or_else(|| StoreError::Chain {
-            file: fname.clone(),
-            line: ln,
-            msg: "missing prev_hash".into(),
-        })?;
+        let got_prev =
+            e.get("prev_hash")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| StoreError::Chain {
+                    file: fname.clone(),
+                    line: ln,
+                    msg: "missing prev_hash".into(),
+                })?;
         if got_prev != prev {
-            return Err(StoreError::Chain { file: fname.clone(), line: ln, msg: "prev_hash mismatch".into() });
+            return Err(StoreError::Chain {
+                file: fname.clone(),
+                line: ln,
+                msg: "prev_hash mismatch".into(),
+            });
         }
         let mut no_hash = e.clone();
-        let h = no_hash.remove("hash").and_then(|v| v.as_str().map(|s| s.to_string()))
-            .ok_or_else(|| StoreError::Chain { file: fname.clone(), line: ln, msg: "missing hash".into() })?;
+        let h = no_hash
+            .remove("hash")
+            .and_then(|v| v.as_str().map(|s| s.to_string()))
+            .ok_or_else(|| StoreError::Chain {
+                file: fname.clone(),
+                line: ln,
+                msg: "missing hash".into(),
+            })?;
         // Signature system fields (M07 lineage) are inserted AFTER the
         // hash is computed — exactly like `hash` itself — so they are
         // excluded from the rehash. Records without them (all pre-M07
@@ -357,7 +454,11 @@ pub fn verify_chain(kind: &str, entries: &[Map<String, Value>]) -> Result<usize,
         no_hash.remove("key_id");
         let recomputed = cjson::hash_record(&Value::Object(no_hash)).map_err(StoreError::Io)?;
         if recomputed != h {
-            return Err(StoreError::Chain { file: fname.clone(), line: ln, msg: "hash mismatch".into() });
+            return Err(StoreError::Chain {
+                file: fname.clone(),
+                line: ln,
+                msg: "hash mismatch".into(),
+            });
         }
         prev = h;
     }
@@ -372,9 +473,9 @@ pub fn effective_status(
     supersessions: &[Map<String, Value>],
     own_status: Option<&str>,
 ) -> &'static str {
-    let hit = supersessions.iter().any(|s| {
-        s.get("from").and_then(|v| v.as_str()) == Some(id)
-    });
+    let hit = supersessions
+        .iter()
+        .any(|s| s.get("from").and_then(|v| v.as_str()) == Some(id));
     if hit {
         "SUPERSEDED"
     } else {

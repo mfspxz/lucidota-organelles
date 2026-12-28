@@ -10,50 +10,85 @@ use serde_json::Value;
 use std::sync::Arc;
 
 #[allow(dead_code)]
-fn err(msg: impl Into<String>) -> OrganelleError { OrganelleError::new("rejected", msg) }
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("number array required"))?
-        .iter().map(|x| x.as_f64().filter(|f| f.is_finite())
-            .ok_or_else(|| err("finite numbers required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("number array required"))?
+        .iter()
+        .map(|x| {
+            x.as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| err("finite numbers required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key].as_f64().filter(|f| f.is_finite())
+    input[key]
+        .as_f64()
+        .filter(|f| f.is_finite())
         .ok_or_else(|| err(format!("{key} required (finite number)")))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
-    if input.get(key).is_none() { Ok(default) } else { num(input, key) }
+    if input.get(key).is_none() {
+        Ok(default)
+    } else {
+        num(input, key)
+    }
 }
 #[allow(dead_code)]
 fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     let a = f64_list(v)?;
-    if a.len() != 2 { return Err(err("point must be [x, y]")); }
+    if a.len() != 2 {
+        return Err(err("point must be [x, y]"));
+    }
     Ok((a[0], a[1]))
 }
 
 #[allow(dead_code)]
 fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("matrix (array of number arrays) required"))?
-        .iter().map(|r| f64_list(r)).collect()
+    v.as_array()
+        .ok_or_else(|| err("matrix (array of number arrays) required"))?
+        .iter()
+        .map(f64_list)
+        .collect()
 }
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("string array required"))?
-        .iter().map(|x| x.as_str().map(String::from)
-            .ok_or_else(|| err("string array required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("string array required"))?
+        .iter()
+        .map(|x| {
+            x.as_str()
+                .map(String::from)
+                .ok_or_else(|| err("string array required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key].as_str().map(String::from)
+    input[key]
+        .as_str()
+        .map(String::from)
         .ok_or_else(|| err(format!("{key} required (string)")))
 }
 
 #[derive(Clone)]
-struct Tier { name: String, ram_mb: i64, tier: String }
+struct Tier {
+    name: String,
+    ram_mb: i64,
+    tier: String,
+}
 fn builtin(name: &str) -> Option<Tier> {
-    let t = |n: &str, r: i64, t: &str| Tier { name: n.into(), ram_mb: r, tier: t.into() };
+    let t = |n: &str, r: i64, t: &str| Tier {
+        name: n.into(),
+        ram_mb: r,
+        tier: t.into(),
+    };
     match name {
         "qwen-0.5b" => Some(t("qwen-0.5b", 512, "T1")),
         "reasoning-t2" => Some(t("reasoning-t2", 3000, "T2")),
@@ -69,9 +104,11 @@ fn parse_tier(v: &Value) -> Result<Tier, OrganelleError> {
     if let Some(n) = v.as_str() {
         return builtin(n).ok_or_else(|| err(format!("unknown tier {n}")));
     }
-    Ok(Tier { name: text_of(v, "name")?,
+    Ok(Tier {
+        name: text_of(v, "name")?,
         ram_mb: v["ram_mb"].as_i64().ok_or_else(|| err("ram_mb required"))?,
-        tier: text_of(v, "tier")? })
+        tier: text_of(v, "tier")?,
+    })
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
@@ -84,36 +121,42 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let mut loaded: Vec<Tier> = Vec::new(); // dict insertion order
             let used = |l: &[Tier]| l.iter().map(|m| m.ram_mb).sum::<i64>();
             let mut results = Vec::new();
-            for a in input["actions"].as_array()
-                    .ok_or_else(|| err("actions required"))? {
+            for a in input["actions"]
+                .as_array()
+                .ok_or_else(|| err("actions required"))?
+            {
                 let act = a["action"].as_str().unwrap_or("");
                 let model = parse_tier(&a["model"])?;
                 let mut res = serde_json::json!({"action": act, "model": model.name});
                 match act {
-                    "is_loaded" => res["is_loaded"] =
-                        Value::Bool(loaded.iter().any(|m| m.name == model.name)),
+                    "is_loaded" => {
+                        res["is_loaded"] = Value::Bool(loaded.iter().any(|m| m.name == model.name))
+                    }
                     "load" | "load_with_eviction" => {
                         let mut evicted = Vec::new();
                         if act == "load_with_eviction" {
-                            while !loaded.is_empty()
-                                    && model.ram_mb + used(&loaded) > ceiling {
+                            while !loaded.is_empty() && model.ram_mb + used(&loaded) > ceiling {
                                 evicted.push(loaded.remove(0).name);
                             }
                         }
                         res["evicted"] = serde_json::json!(evicted);
-                        let failure = if model.tier == "T3"
-                                && loaded.iter().any(|m| m.tier == "T2") {
+                        let failure = if model.tier == "T3" && loaded.iter().any(|m| m.tier == "T2")
+                        {
                             Some("T3 mutually exclusive with T2 resident")
                         } else if model.ram_mb + used(&loaded) > ceiling {
                             Some("RAM ceiling exceeded")
-                        } else { None };
+                        } else {
+                            None
+                        };
                         match failure {
                             Some(e) => res["error"] = Value::String(e.into()),
                             None => {
-                                if let Some(slot) = loaded.iter_mut()
-                                        .find(|m| m.name == model.name) {
+                                if let Some(slot) = loaded.iter_mut().find(|m| m.name == model.name)
+                                {
                                     *slot = model; // dict reassign keeps order
-                                } else { loaded.push(model); }
+                                } else {
+                                    loaded.push(model);
+                                }
                                 res["loaded"] = Value::Bool(true);
                             }
                         }
@@ -134,24 +177,61 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
-        name: "model-pool".to_string(), codon: "mp".to_string(),
-        version: "1.0.0".to_string(), description: "Reference model pool organelle (ALGOS model_pool.py port)".to_string(),
-        contracts: vec![Contract { op: "tiers".to_string(), description: "Built-in ModelTier constants".to_string(), input_schema: serde_json::json!({"type":"object","required":[]}), mutation_class: None, required_capability: None },
-Contract { op: "simulate".to_string(), description: "Load/evict/is_loaded sequence, state in/out".to_string(), input_schema: serde_json::json!({"type":"object","required":["actions"]}), mutation_class: None, required_capability: None }],
-        authority: Authority { mutation_class: MutationClass::ReadOnly,
-            declared_valence: Valence::Proven, required_capability: None,
-            granted_capabilities: vec![] },
+        name: "model-pool".to_string(),
+        codon: "mp".to_string(),
+        version: "1.0.0".to_string(),
+        description: "Reference model pool organelle (ALGOS model_pool.py port)".to_string(),
+        contracts: vec![
+            Contract {
+                op: "tiers".to_string(),
+                description: "Built-in ModelTier constants".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":[]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "simulate".to_string(),
+                description: "Load/evict/is_loaded sequence, state in/out".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["actions"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+        ],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
         transports: Transport::all().to_vec(),
-        receipt_policy: ReceiptPolicy { content_addressed: true,
-            algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
     }
 }
-pub struct Wrapped { manifest: OrganelleManifest }
-pub fn organelle() -> Arc<dyn Organelle> { Arc::new(Wrapped { manifest: manifest() }) }
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
 impl Organelle for Wrapped {
-    fn manifest(&self) -> OrganelleManifest { self.manifest.clone() }
-    fn handle(&self, _ctx: &CallContext, _host: &dyn HostRef, op: &str, input: Value)
-        -> Result<Value, OrganelleError> { handle_op(op, &input) }
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
 }
 #[cfg(test)]
 mod tests {

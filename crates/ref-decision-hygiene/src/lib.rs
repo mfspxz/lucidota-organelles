@@ -10,43 +10,70 @@ use serde_json::Value;
 use std::sync::Arc;
 
 #[allow(dead_code)]
-fn err(msg: impl Into<String>) -> OrganelleError { OrganelleError::new("rejected", msg) }
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("number array required"))?
-        .iter().map(|x| x.as_f64().filter(|f| f.is_finite())
-            .ok_or_else(|| err("finite numbers required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("number array required"))?
+        .iter()
+        .map(|x| {
+            x.as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| err("finite numbers required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key].as_f64().filter(|f| f.is_finite())
+    input[key]
+        .as_f64()
+        .filter(|f| f.is_finite())
         .ok_or_else(|| err(format!("{key} required (finite number)")))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
-    if input.get(key).is_none() { Ok(default) } else { num(input, key) }
+    if input.get(key).is_none() {
+        Ok(default)
+    } else {
+        num(input, key)
+    }
 }
 #[allow(dead_code)]
 fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     let a = f64_list(v)?;
-    if a.len() != 2 { return Err(err("point must be [x, y]")); }
+    if a.len() != 2 {
+        return Err(err("point must be [x, y]"));
+    }
     Ok((a[0], a[1]))
 }
 
 #[allow(dead_code)]
 fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("matrix (array of number arrays) required"))?
-        .iter().map(|r| f64_list(r)).collect()
+    v.as_array()
+        .ok_or_else(|| err("matrix (array of number arrays) required"))?
+        .iter()
+        .map(f64_list)
+        .collect()
 }
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("string array required"))?
-        .iter().map(|x| x.as_str().map(String::from)
-            .ok_or_else(|| err("string array required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("string array required"))?
+        .iter()
+        .map(|x| {
+            x.as_str()
+                .map(String::from)
+                .ok_or_else(|| err("string array required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key].as_str().map(String::from)
+    input[key]
+        .as_str()
+        .map(String::from)
         .ok_or_else(|| err(format!("{key} required (string)")))
 }
 
@@ -59,41 +86,58 @@ fn py_round(x: f64, ndigits: i32) -> f64 {
 // Mini matcher for the source patterns: \b(?:alt|...)\b, re.I, findall
 // semantics (leftmost, alt order, non-overlapping). Alt syntax supported:
 // literal chars, \s+ \s? \$? \d+ [- ]?  (all that the source uses).
-fn is_word(c: char) -> bool { c.is_alphanumeric() || c == '_' }
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
 fn match_alt(pat: &[char], text: &[char], mut ti: usize) -> Option<usize> {
     let mut pi = 0;
     while pi < pat.len() {
-        if pat[pi] == '\\' && pi + 2 < pat.len() + 0 && pi + 2 <= pat.len() - 1 {
+        if pat[pi] == '\\' && pi + 2 < pat.len() && pi + 2 < pat.len() {
             let (kind, quant) = (pat[pi + 1], pat[pi + 2]);
             if quant == '+' || quant == '?' {
                 let pred = |c: char| match kind {
-                    's' => c.is_whitespace(), 'd' => c.is_ascii_digit(),
-                    '$' => c == '$', _ => false };
+                    's' => c.is_whitespace(),
+                    'd' => c.is_ascii_digit(),
+                    '$' => c == '$',
+                    _ => false,
+                };
                 let start = ti;
                 while ti < text.len() && pred(text[ti]) {
                     ti += 1;
-                    if quant == '?' { break; }
+                    if quant == '?' {
+                        break;
+                    }
                 }
-                if quant == '+' && ti == start { return None; }
-                pi += 3; continue;
+                if quant == '+' && ti == start {
+                    return None;
+                }
+                pi += 3;
+                continue;
             }
         }
-        if pat[pi] == '[' { // [- ]? class
+        if pat[pi] == '[' {
+            // [- ]? class
             let close = pat.iter().position(|&c| c == ']')?;
             let class = &pat[pi + 1..close];
-            if ti < text.len() && class.contains(&text[ti]) { ti += 1; }
-            pi = close + 2; continue; // skip "]?"
+            if ti < text.len() && class.contains(&text[ti]) {
+                ti += 1;
+            }
+            pi = close + 2;
+            continue; // skip "]?"
         }
         if pi + 1 < pat.len() && pat[pi + 1] == '?' {
             // literal char optional, e.g. steps?
             if ti < text.len() && text[ti].eq_ignore_ascii_case(&pat[pi]) {
                 ti += 1;
             }
-            pi += 2; continue;
+            pi += 2;
+            continue;
         }
-        if ti >= text.len()
-                || !text[ti].eq_ignore_ascii_case(&pat[pi]) { return None; }
-        ti += 1; pi += 1;
+        if ti >= text.len() || !text[ti].eq_ignore_ascii_case(&pat[pi]) {
+            return None;
+        }
+        ti += 1;
+        pi += 1;
     }
     Some(ti)
 }
@@ -107,16 +151,26 @@ fn count_pattern(text: &str, alts: &[&str]) -> i64 {
             // leading \b: word-ness flips between prev char and alt head
             let prev_word = i > 0 && is_word(t[i - 1]);
             let head_word = p.first().map(|c| is_word(*c)).unwrap_or(false);
-            if prev_word == head_word { continue; }
+            if prev_word == head_word {
+                continue;
+            }
             if let Some(end) = match_alt(p, &t, i) {
                 // trailing \b
                 let last_word = end > i && is_word(t[end - 1]);
                 let next_word = end < t.len() && is_word(t[end]);
-                if last_word != next_word { matched = Some(end); break; }
+                if last_word != next_word {
+                    matched = Some(end);
+                    break;
+                }
             }
         }
-        match matched { Some(end) => { n += 1; i = end.max(i + 1); }
-                        None => i += 1 }
+        match matched {
+            Some(end) => {
+                n += 1;
+                i = end.max(i + 1);
+            }
+            None => i += 1,
+        }
     }
     n
 }
@@ -134,18 +188,25 @@ fn counts(text: &str) -> Value {
 }
 fn score(c: &Value) -> (i64, &'static str) {
     let g = |k: &str| c[k].as_i64().unwrap_or(0);
-    let positive = g("evidence_count") * 1600 + g("planning_count") * 1200
-        + g("delay_count") * 1400 + g("support_count") * 1000
-        + g("boundary_count") * 1200 + g("outcome_count") * 800;
-    let negative = g("impulsive_count") * 1500 + g("scarcity_count") * 700
-        + g("risk_count") * 1200;
+    let positive = g("evidence_count") * 1600
+        + g("planning_count") * 1200
+        + g("delay_count") * 1400
+        + g("support_count") * 1000
+        + g("boundary_count") * 1200
+        + g("outcome_count") * 800;
+    let negative = g("impulsive_count") * 1500 + g("scarcity_count") * 700 + g("risk_count") * 1200;
     let s = (positive - negative).clamp(-10000, 10000);
     let label = if g("risk_count") != 0 && s < 2500 {
         "critical_risk_or_pain_signal"
-    } else if s >= 7000 { "high_decision_hygiene" }
-    else if s >= 3000 { "improving_decision_hygiene" }
-    else if s <= -2500 { "strained_decision_context" }
-    else { "neutral_or_unclear" };
+    } else if s >= 7000 {
+        "high_decision_hygiene"
+    } else if s >= 3000 {
+        "improving_decision_hygiene"
+    } else if s <= -2500 {
+        "strained_decision_context"
+    } else {
+        "neutral_or_unclear"
+    };
     (s, label)
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
@@ -167,42 +228,58 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 collapsed.chars().take(n).collect::<String>()}))
         }
         "monthly" => {
-            let mut buckets: std::collections::BTreeMap<String, Vec<i64>> =
-                Default::default();
-            for r in input["rows"].as_array()
-                    .ok_or_else(|| err("rows required"))? {
+            let mut buckets: std::collections::BTreeMap<String, Vec<i64>> = Default::default();
+            for r in input["rows"]
+                .as_array()
+                .ok_or_else(|| err("rows required"))?
+            {
                 let key = match r["occurred_at"].as_str() {
                     Some(ts) => ts.chars().take(7).collect::<String>(),
-                    None => "unknown".into() };
-                buckets.entry(key).or_default()
+                    None => "unknown".into(),
+                };
+                buckets
+                    .entry(key)
+                    .or_default()
                     .push(r["score"].as_i64().ok_or_else(|| err("score required"))?);
             }
-            let out: Vec<Value> = buckets.iter().map(|(k, v)| {
-                let mut sorted = v.clone(); sorted.sort();
-                let m = sorted.len() / 2;
-                let median = if sorted.len() % 2 == 1 { sorted[m] as f64 }
-                    else { (sorted[m - 1] + sorted[m]) as f64 / 2.0 };
-                serde_json::json!({"month": k, "n": v.len(),
+            let out: Vec<Value> = buckets
+                .iter()
+                .map(|(k, v)| {
+                    let mut sorted = v.clone();
+                    sorted.sort();
+                    let m = sorted.len() / 2;
+                    let median = if sorted.len() % 2 == 1 {
+                        sorted[m] as f64
+                    } else {
+                        (sorted[m - 1] + sorted[m]) as f64 / 2.0
+                    };
+                    serde_json::json!({"month": k, "n": v.len(),
                     "avg_score": py_round(
                         v.iter().sum::<i64>() as f64 / v.len() as f64, 2),
                     "median_score": median })
-            }).collect();
+                })
+                .collect();
             Ok(serde_json::json!({"months": out}))
         }
         "compare_halves" => {
-            let mut dated: Vec<&Value> = input["rows"].as_array()
-                .ok_or_else(|| err("rows required"))?.iter()
-                .filter(|r| !r["occurred_at"].is_null()).collect();
-            dated.sort_by(|a, b| a["occurred_at"].as_str()
-                .cmp(&b["occurred_at"].as_str()));
+            let mut dated: Vec<&Value> = input["rows"]
+                .as_array()
+                .ok_or_else(|| err("rows required"))?
+                .iter()
+                .filter(|r| !r["occurred_at"].is_null())
+                .collect();
+            dated.sort_by(|a, b| a["occurred_at"].as_str().cmp(&b["occurred_at"].as_str()));
             if dated.len() < 2 {
                 return Ok(serde_json::json!({"available": false,
                     "reason": "need at least two dated decision signals"}));
             }
             let half = dated.len() / 2;
-            let avg = |rs: &[&Value]| rs.iter()
-                .map(|r| r["score"].as_i64().unwrap_or(0)).sum::<i64>() as f64
-                / rs.len() as f64;
+            let avg = |rs: &[&Value]| {
+                rs.iter()
+                    .map(|r| r["score"].as_i64().unwrap_or(0))
+                    .sum::<i64>() as f64
+                    / rs.len() as f64
+            };
             let (early, late) = (avg(&dated[..half]), avg(&dated[half..]));
             let delta = late - early;
             Ok(serde_json::json!({"available": true,
@@ -222,27 +299,83 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
-        name: "decision-hygiene".to_string(), codon: "dh".to_string(),
-        version: "1.0.0".to_string(), description: "Reference decision hygiene organelle (ALGOS decision_hygiene.py port)".to_string(),
-        contracts: vec![Contract { op: "counts".to_string(), description: "Regex feature counts + score/label (composition)".to_string(), input_schema: serde_json::json!({"type":"object","required":["text"]}), mutation_class: None, required_capability: None },
-Contract { op: "score".to_string(), description: "Score from feature counts".to_string(), input_schema: serde_json::json!({"type":"object","required":["counts"]}), mutation_class: None, required_capability: None },
-Contract { op: "excerpt".to_string(), description: "Whitespace-collapsed excerpt".to_string(), input_schema: serde_json::json!({"type":"object","required":["text"]}), mutation_class: None, required_capability: None },
-Contract { op: "monthly".to_string(), description: "Monthly score buckets".to_string(), input_schema: serde_json::json!({"type":"object","required":["rows"]}), mutation_class: None, required_capability: None },
-Contract { op: "compare_halves".to_string(), description: "Early vs late score comparison".to_string(), input_schema: serde_json::json!({"type":"object","required":["rows"]}), mutation_class: None, required_capability: None }],
-        authority: Authority { mutation_class: MutationClass::ReadOnly,
-            declared_valence: Valence::Proven, required_capability: None,
-            granted_capabilities: vec![] },
+        name: "decision-hygiene".to_string(),
+        codon: "dh".to_string(),
+        version: "1.0.0".to_string(),
+        description: "Reference decision hygiene organelle (ALGOS decision_hygiene.py port)"
+            .to_string(),
+        contracts: vec![
+            Contract {
+                op: "counts".to_string(),
+                description: "Regex feature counts + score/label (composition)".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["text"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "score".to_string(),
+                description: "Score from feature counts".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["counts"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "excerpt".to_string(),
+                description: "Whitespace-collapsed excerpt".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["text"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "monthly".to_string(),
+                description: "Monthly score buckets".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["rows"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "compare_halves".to_string(),
+                description: "Early vs late score comparison".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["rows"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+        ],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
         transports: Transport::all().to_vec(),
-        receipt_policy: ReceiptPolicy { content_addressed: true,
-            algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
     }
 }
-pub struct Wrapped { manifest: OrganelleManifest }
-pub fn organelle() -> Arc<dyn Organelle> { Arc::new(Wrapped { manifest: manifest() }) }
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
 impl Organelle for Wrapped {
-    fn manifest(&self) -> OrganelleManifest { self.manifest.clone() }
-    fn handle(&self, _ctx: &CallContext, _host: &dyn HostRef, op: &str, input: Value)
-        -> Result<Value, OrganelleError> { handle_op(op, &input) }
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
 }
 #[cfg(test)]
 mod tests {

@@ -189,8 +189,16 @@ mod organelle_impl {
 
         struct NoHost;
         impl HostRef for NoHost {
-            fn call_organelle(&self, _: &str, _: &str, _: &str, _: &str, _: Value)
-                -> Result<Value, OrganelleError> { Err(OrganelleError::failed("no host")) }
+            fn call_organelle(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: Value,
+            ) -> Result<Value, OrganelleError> {
+                Err(OrganelleError::failed("no host"))
+            }
             fn approve_write_path(&self, _: &str) -> Result<PathBuf, OrganelleError> {
                 Err(OrganelleError::failed("no host"))
             }
@@ -200,23 +208,41 @@ mod organelle_impl {
         }
 
         fn fast_ks() -> Keystore {
-            Keystore::create_with_params("row30-test", KdfParams {
-                m_cost_kib: 4096, t_cost: 1, p_cost: 1,
-            }).unwrap()
+            Keystore::create_with_params(
+                "row30-test",
+                KdfParams {
+                    m_cost_kib: 4096,
+                    t_cost: 1,
+                    p_cost: 1,
+                },
+            )
+            .unwrap()
         }
         fn binding() -> super::super::VerdictBinding {
             super::super::VerdictBinding {
-                purpose: "release-gate".into(), epoch: 7,
-                issued_at: 1_000, expires_at: 2_000,
-                caller: "dispatcher".into(), operation: "promote".into(),
+                purpose: "release-gate".into(),
+                epoch: 7,
+                issued_at: 1_000,
+                expires_at: 2_000,
+                caller: "dispatcher".into(),
+                operation: "promote".into(),
                 state_digest: "ab".repeat(32),
             }
         }
-        fn host_clock() -> u64 { 1_500 }
-        fn call(org: &Arc<dyn Organelle>, caller: &str, input: Value)
-            -> Result<Value, OrganelleError> {
-            org.handle(&CallContext::new(caller, vec![]), &NoHost,
-                       "verify_signed_verdict_bound", input)
+        fn host_clock() -> u64 {
+            1_500
+        }
+        fn call(
+            org: &Arc<dyn Organelle>,
+            caller: &str,
+            input: Value,
+        ) -> Result<Value, OrganelleError> {
+            org.handle(
+                &CallContext::new(caller, vec![]),
+                &NoHost,
+                "verify_signed_verdict_bound",
+                input,
+            )
         }
 
         #[test]
@@ -224,18 +250,30 @@ mod organelle_impl {
             let legit = fast_ks();
             let attacker = fast_ks();
             let verdict = pt_forged::gate(
-                "golden path regression gate passes on the proof kernel", "VERIFIED", true);
-            let real = super::super::sign_verdict_bound(
-                &legit, KeyRole::Master, binding(), &verdict).unwrap();
-            let forged = super::super::sign_verdict_bound(
-                &attacker, KeyRole::Master, binding(), &verdict).unwrap();
+                "golden path regression gate passes on the proof kernel",
+                "VERIFIED",
+                true,
+            );
+            let real =
+                super::super::sign_verdict_bound(&legit, KeyRole::Master, binding(), &verdict)
+                    .unwrap();
+            let forged =
+                super::super::sign_verdict_bound(&attacker, KeyRole::Master, binding(), &verdict)
+                    .unwrap();
 
             // Host enrolls legit pin/binding/clock by construction.
             let trust = super::super::HostVerdictTrust::with_clock(
-                KeyRole::Master, real.signer_pubkey.clone(), binding(), host_clock).unwrap();
+                KeyRole::Master,
+                real.signer_pubkey.clone(),
+                binding(),
+                host_clock,
+            )
+            .unwrap();
             let org = organelle_with_trust(trust);
-            let pkt = |sv: &super::super::SignedVerdictBound| serde_json::json!({
-                "signed_verdict": serde_json::to_value(sv).unwrap() });
+            let pkt = |sv: &super::super::SignedVerdictBound| {
+                serde_json::json!({
+                "signed_verdict": serde_json::to_value(sv).unwrap() })
+            };
 
             // Legit packet, packet-only input: valid.
             let out = call(&org, "dispatcher", pkt(&real)).unwrap();
@@ -249,8 +287,10 @@ mod organelle_impl {
             self_pin["pinned_pubkey"] = serde_json::json!(forged.signer_pubkey);
             self_pin["expected_binding"] = serde_json::to_value(binding()).unwrap();
             self_pin["now"] = serde_json::json!(1_500);
-            assert!(call(&org, "dispatcher", self_pin).is_err(),
-                    "caller-supplied trust fields must be rejected");
+            assert!(
+                call(&org, "dispatcher", self_pin).is_err(),
+                "caller-supplied trust fields must be rejected"
+            );
 
             // Attacker packet alone: host pin refuses it.
             let out = call(&org, "dispatcher", pkt(&forged)).unwrap();
@@ -258,13 +298,18 @@ mod organelle_impl {
 
             // Each trust field individually is rejected, even with a
             // legit packet (no partial caller control of the boundary).
-            for (k, v) in [("now", serde_json::json!(1_500)),
-                           ("pinned_pubkey", serde_json::json!(real.signer_pubkey)),
-                           ("pinned_role", serde_json::json!("Master")),
-                           ("expected_binding", serde_json::to_value(binding()).unwrap())] {
+            for (k, v) in [
+                ("now", serde_json::json!(1_500)),
+                ("pinned_pubkey", serde_json::json!(real.signer_pubkey)),
+                ("pinned_role", serde_json::json!("Master")),
+                ("expected_binding", serde_json::to_value(binding()).unwrap()),
+            ] {
                 let mut input = pkt(&real);
                 input[k] = v;
-                assert!(call(&org, "dispatcher", input).is_err(), "{k} must be rejected");
+                assert!(
+                    call(&org, "dispatcher", input).is_err(),
+                    "{k} must be rejected"
+                );
             }
 
             // Host-bound caller identity must match enrolled binding.
@@ -279,19 +324,34 @@ mod organelle_impl {
         fn row30_host_clock_governs_expiry() {
             let legit = fast_ks();
             let verdict = pt_forged::gate(
-                "golden path regression gate passes on the proof kernel", "VERIFIED", true);
-            let real = super::super::sign_verdict_bound(
-                &legit, KeyRole::Master, binding(), &verdict).unwrap();
-            fn late_clock() -> u64 { 2_500 } // host time past expiry
+                "golden path regression gate passes on the proof kernel",
+                "VERIFIED",
+                true,
+            );
+            let real =
+                super::super::sign_verdict_bound(&legit, KeyRole::Master, binding(), &verdict)
+                    .unwrap();
+            fn late_clock() -> u64 {
+                2_500
+            } // host time past expiry
             let trust = super::super::HostVerdictTrust::with_clock(
-                KeyRole::Master, real.signer_pubkey.clone(), binding(), late_clock).unwrap();
+                KeyRole::Master,
+                real.signer_pubkey.clone(),
+                binding(),
+                late_clock,
+            )
+            .unwrap();
             let org = organelle_with_trust(trust);
-            let out = call(&org, "dispatcher", serde_json::json!({
-                "signed_verdict": serde_json::to_value(&real).unwrap() })).unwrap();
+            let out = call(
+                &org,
+                "dispatcher",
+                serde_json::json!({
+                "signed_verdict": serde_json::to_value(&real).unwrap() }),
+            )
+            .unwrap();
             assert_eq!(out["valid"], serde_json::json!(false), "{out}");
             // Bad enrollment refused at construction.
-            assert!(super::super::HostVerdictTrust::new(
-                KeyRole::Master, "zz", binding()).is_err());
+            assert!(super::super::HostVerdictTrust::new(KeyRole::Master, "zz", binding()).is_err());
         }
     }
 }

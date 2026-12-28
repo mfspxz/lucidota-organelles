@@ -10,69 +10,108 @@ use serde_json::Value;
 use std::sync::Arc;
 
 #[allow(dead_code)]
-fn err(msg: impl Into<String>) -> OrganelleError { OrganelleError::new("rejected", msg) }
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("number array required"))?
-        .iter().map(|x| x.as_f64().filter(|f| f.is_finite())
-            .ok_or_else(|| err("finite numbers required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("number array required"))?
+        .iter()
+        .map(|x| {
+            x.as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| err("finite numbers required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key].as_f64().filter(|f| f.is_finite())
+    input[key]
+        .as_f64()
+        .filter(|f| f.is_finite())
         .ok_or_else(|| err(format!("{key} required (finite number)")))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
-    if input.get(key).is_none() { Ok(default) } else { num(input, key) }
+    if input.get(key).is_none() {
+        Ok(default)
+    } else {
+        num(input, key)
+    }
 }
 #[allow(dead_code)]
 fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     let a = f64_list(v)?;
-    if a.len() != 2 { return Err(err("point must be [x, y]")); }
+    if a.len() != 2 {
+        return Err(err("point must be [x, y]"));
+    }
     Ok((a[0], a[1]))
 }
 
 fn key_of(e: &Value, key: &str) -> String {
-    match &e[key] { Value::String(s) => s.clone(), Value::Null => String::new(),
-                    v => v.to_string() }
+    match &e[key] {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        v => v.to_string(),
+    }
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "sessionize" => {
             let gap = num_or(input, "gap_seconds", 1800.0)?;
-            let mut events: Vec<Value> = input["events"].as_array()
-                .ok_or_else(|| err("events array required"))?.clone();
-            events.sort_by(|a, b| a["t"].as_f64().unwrap_or(0.0)
-                .partial_cmp(&b["t"].as_f64().unwrap_or(0.0)).unwrap());
-            let (mut sessions, mut cur, mut last): (Vec<Vec<Value>>, Vec<Value>, Option<f64>)
-                = (vec![], vec![], None);
+            let mut events: Vec<Value> = input["events"]
+                .as_array()
+                .ok_or_else(|| err("events array required"))?
+                .clone();
+            events.sort_by(|a, b| {
+                a["t"]
+                    .as_f64()
+                    .unwrap_or(0.0)
+                    .partial_cmp(&b["t"].as_f64().unwrap_or(0.0))
+                    .unwrap()
+            });
+            let (mut sessions, mut cur, mut last): (Vec<Vec<Value>>, Vec<Value>, Option<f64>) =
+                (vec![], vec![], None);
             for e in events {
                 let t = e["t"].as_f64().unwrap_or(0.0);
                 if !cur.is_empty() && last.map(|l| t - l > gap).unwrap_or(false) {
                     sessions.push(std::mem::take(&mut cur));
                 }
-                cur.push(e); last = Some(t);
+                cur.push(e);
+                last = Some(t);
             }
-            if !cur.is_empty() { sessions.push(cur); }
+            if !cur.is_empty() {
+                sessions.push(cur);
+            }
             Ok(serde_json::json!({"sessions": sessions,
                 "n_sessions": sessions.len(),
                 "sizes": sessions.iter().map(|s| s.len()).collect::<Vec<_>>()}))
         }
         "bursts" => {
             let key = input["key"].as_str().unwrap_or("type");
-            let events = input["events"].as_array()
+            let events = input["events"]
+                .as_array()
                 .ok_or_else(|| err("events array required"))?;
             let mut counts: Vec<(String, i64)> = Vec::new();
             for e in events {
                 let k = key_of(e, key);
-                if let Some(c) = counts.iter_mut().find(|(n, _)| *n == k) { c.1 += 1; }
-                else { counts.push((k, 1)); }
+                if let Some(c) = counts.iter_mut().find(|(n, _)| *n == k) {
+                    c.1 += 1;
+                } else {
+                    counts.push((k, 1));
+                }
             }
-            if counts.is_empty() { return Ok(serde_json::json!({"bursts": []})); }
+            if counts.is_empty() {
+                return Ok(serde_json::json!({"bursts": []}));
+            }
             let mean = counts.iter().map(|c| c.1 as f64).sum::<f64>() / counts.len() as f64;
-            let sd_raw = (counts.iter().map(|c| (c.1 as f64 - mean).powi(2))
-                .sum::<f64>() / counts.len() as f64).sqrt();
+            let sd_raw = (counts
+                .iter()
+                .map(|c| (c.1 as f64 - mean).powi(2))
+                .sum::<f64>()
+                / counts.len() as f64)
+                .sqrt();
             let sd = if sd_raw == 0.0 { 1.0 } else { sd_raw };
             Ok(serde_json::json!({"bursts": counts.iter()
                 .filter(|c| c.1 as f64 >= mean)
@@ -84,13 +123,21 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let key = input["key"].as_str().unwrap_or("type");
             let min_support = input["min_support"].as_i64().unwrap_or(2);
             let mut counts: Vec<(Vec<String>, i64)> = Vec::new();
-            for s in input["sessions"].as_array()
-                .ok_or_else(|| err("sessions array required"))? {
-                let pattern: Vec<String> = s.as_array()
+            for s in input["sessions"]
+                .as_array()
+                .ok_or_else(|| err("sessions array required"))?
+            {
+                let pattern: Vec<String> = s
+                    .as_array()
                     .ok_or_else(|| err("session arrays required"))?
-                    .iter().map(|e| key_of(e, key)).collect();
-                if let Some(c) = counts.iter_mut().find(|(p, _)| *p == pattern) { c.1 += 1; }
-                else { counts.push((pattern, 1)); }
+                    .iter()
+                    .map(|e| key_of(e, key))
+                    .collect();
+                if let Some(c) = counts.iter_mut().find(|(p, _)| *p == pattern) {
+                    c.1 += 1;
+                } else {
+                    counts.push((pattern, 1));
+                }
             }
             Ok(serde_json::json!({"motifs": counts.iter()
                 .filter(|c| c.1 >= min_support)
@@ -104,25 +151,69 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
-        name: "temporal-motifs".to_string(), codon: "tm".to_string(),
-        version: "1.0.0".to_string(), description: "Reference temporal motifs organelle (ALGOS temporal_motifs.py port)".to_string(),
-        contracts: vec![Contract { op: "sessionize".to_string(), description: "Split events into sessions by time gap".to_string(), input_schema: serde_json::json!({"type":"object","required":["events"]}), mutation_class: None, required_capability: None },
-Contract { op: "bursts".to_string(), description: "Burst z-scores per key value".to_string(), input_schema: serde_json::json!({"type":"object","required":["events"]}), mutation_class: None, required_capability: None },
-Contract { op: "motifs".to_string(), description: "Session pattern support mining".to_string(), input_schema: serde_json::json!({"type":"object","required":["sessions"]}), mutation_class: None, required_capability: None }],
-        authority: Authority { mutation_class: MutationClass::ReadOnly,
-            declared_valence: Valence::Proven, required_capability: None,
-            granted_capabilities: vec![] },
+        name: "temporal-motifs".to_string(),
+        codon: "tm".to_string(),
+        version: "1.0.0".to_string(),
+        description: "Reference temporal motifs organelle (ALGOS temporal_motifs.py port)"
+            .to_string(),
+        contracts: vec![
+            Contract {
+                op: "sessionize".to_string(),
+                description: "Split events into sessions by time gap".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["events"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "bursts".to_string(),
+                description: "Burst z-scores per key value".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["events"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "motifs".to_string(),
+                description: "Session pattern support mining".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["sessions"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+        ],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
         transports: Transport::all().to_vec(),
-        receipt_policy: ReceiptPolicy { content_addressed: true,
-            algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
     }
 }
-pub struct Wrapped { manifest: OrganelleManifest }
-pub fn organelle() -> Arc<dyn Organelle> { Arc::new(Wrapped { manifest: manifest() }) }
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
 impl Organelle for Wrapped {
-    fn manifest(&self) -> OrganelleManifest { self.manifest.clone() }
-    fn handle(&self, _ctx: &CallContext, _host: &dyn HostRef, op: &str, input: Value)
-        -> Result<Value, OrganelleError> { handle_op(op, &input) }
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
 }
 #[cfg(test)]
 mod tests {

@@ -64,12 +64,33 @@ pub enum QualificationError {
     EmptyCorpus,
     DuplicateCase(String),
     InvalidCase(String),
-    SealMismatch { pinned: String, computed: String },
-    Unprobed { lane: String, model: String },
-    Stale { lane: String, model: String, age_ms: u64 },
-    CorpusMismatch { lane: String, model: String },
-    NotServing { lane: String, model: String, outcome: String },
-    PinRefused { lane: String, model: String, reason: String },
+    SealMismatch {
+        pinned: String,
+        computed: String,
+    },
+    Unprobed {
+        lane: String,
+        model: String,
+    },
+    Stale {
+        lane: String,
+        model: String,
+        age_ms: u64,
+    },
+    CorpusMismatch {
+        lane: String,
+        model: String,
+    },
+    NotServing {
+        lane: String,
+        model: String,
+        outcome: String,
+    },
+    PinRefused {
+        lane: String,
+        model: String,
+        reason: String,
+    },
     NoQualifiedCandidate,
     AdmissionRateLimited,
     AdmissionConcurrencyLimited,
@@ -83,21 +104,42 @@ impl fmt::Display for QualificationError {
             Self::DuplicateCase(id) => write!(f, "duplicate corpus case id: {id}"),
             Self::InvalidCase(why) => write!(f, "invalid corpus case: {why}"),
             Self::SealMismatch { pinned, computed } => {
-                write!(f, "corpus seal mismatch: pinned {pinned}, computed {computed}")
+                write!(
+                    f,
+                    "corpus seal mismatch: pinned {pinned}, computed {computed}"
+                )
             }
             Self::Unprobed { lane, model } => {
                 write!(f, "unprobed model hard-rejected: {lane}/{model}")
             }
-            Self::Stale { lane, model, age_ms } => {
-                write!(f, "stale snapshot hard-rejected: {lane}/{model} age {age_ms}ms")
+            Self::Stale {
+                lane,
+                model,
+                age_ms,
+            } => {
+                write!(
+                    f,
+                    "stale snapshot hard-rejected: {lane}/{model} age {age_ms}ms"
+                )
             }
             Self::CorpusMismatch { lane, model } => {
                 write!(f, "snapshot corpus mismatch hard-rejected: {lane}/{model}")
             }
-            Self::NotServing { lane, model, outcome } => {
-                write!(f, "not serving hard-rejected: {lane}/{model} outcome {outcome}")
+            Self::NotServing {
+                lane,
+                model,
+                outcome,
+            } => {
+                write!(
+                    f,
+                    "not serving hard-rejected: {lane}/{model} outcome {outcome}"
+                )
             }
-            Self::PinRefused { lane, model, reason } => {
+            Self::PinRefused {
+                lane,
+                model,
+                reason,
+            } => {
                 write!(f, "pin refused, no substitution: {lane}/{model}: {reason}")
             }
             Self::NoQualifiedCandidate => write!(f, "no qualified candidate"),
@@ -106,7 +148,10 @@ impl fmt::Display for QualificationError {
                 write!(f, "admission concurrency limited (6 concurrent)")
             }
             Self::InvalidAdmissionLease => {
-                write!(f, "invalid admission lease: not an outstanding lease of this Admission")
+                write!(
+                    f,
+                    "invalid admission lease: not an outstanding lease of this Admission"
+                )
             }
         }
     }
@@ -196,7 +241,11 @@ impl SealedCorpus {
     pub fn seal(version: &str, cases: Vec<CorpusCase>) -> Result<Self, QualificationError> {
         Self::validate(&cases)?;
         let digest = Self::compute_digest(version, &cases);
-        Ok(Self { version: version.to_string(), cases, digest })
+        Ok(Self {
+            version: version.to_string(),
+            cases,
+            digest,
+        })
     }
 
     pub fn verify_seal(&self) -> Result<(), QualificationError> {
@@ -222,19 +271,33 @@ impl SealedCorpus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum ProbeOutcome {
-    Serving { cases_passed: u32, cases_total: u32, latency_ms: u64 },
-    Unavailable { http: u16 },
+    Serving {
+        cases_passed: u32,
+        cases_total: u32,
+        latency_ms: u64,
+    },
+    Unavailable {
+        http: u16,
+    },
     Timeout,
     Truncated,
     ReasoningLeak,
-    WrongModel { served: String },
-    TransportError { message: String },
+    WrongModel {
+        served: String,
+    },
+    TransportError {
+        message: String,
+    },
 }
 
 impl ProbeOutcome {
     fn label(&self) -> String {
         match self {
-            Self::Serving { cases_passed, cases_total, .. } => {
+            Self::Serving {
+                cases_passed,
+                cases_total,
+                ..
+            } => {
                 format!("serving {cases_passed}/{cases_total}")
             }
             Self::Unavailable { http } => format!("unavailable http {http}"),
@@ -300,10 +363,19 @@ impl QualificationRegistry {
         }
     }
 
-    pub fn check(&self, lane: &str, model: &str, now_ms: u64) -> Result<&Snapshot, QualificationError> {
-        let snap = self.snapshots.get(&(lane.to_string(), model.to_string())).ok_or_else(|| {
-            QualificationError::Unprobed { lane: lane.into(), model: model.into() }
-        })?;
+    pub fn check(
+        &self,
+        lane: &str,
+        model: &str,
+        now_ms: u64,
+    ) -> Result<&Snapshot, QualificationError> {
+        let snap = self
+            .snapshots
+            .get(&(lane.to_string(), model.to_string()))
+            .ok_or_else(|| QualificationError::Unprobed {
+                lane: lane.into(),
+                model: model.into(),
+            })?;
         if snap.corpus_digest != self.corpus_digest {
             return Err(QualificationError::CorpusMismatch {
                 lane: lane.into(),
@@ -419,8 +491,7 @@ impl Default for Admission {
 
 impl Admission {
     pub fn new(rpm_cap: usize, concurrent_cap: usize) -> Self {
-        static NEXT_OWNER: std::sync::atomic::AtomicU64 =
-            std::sync::atomic::AtomicU64::new(1);
+        static NEXT_OWNER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let owner = NEXT_OWNER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Self {
             rpm_cap,
@@ -441,7 +512,8 @@ impl Admission {
     }
 
     pub fn admit(&mut self, now_ms: u64) -> Result<AdmissionLease, QualificationError> {
-        self.admitted_at_ms.retain(|t| now_ms.saturating_sub(*t) < 60_000);
+        self.admitted_at_ms
+            .retain(|t| now_ms.saturating_sub(*t) < 60_000);
         if self.outstanding.len() >= self.concurrent_cap {
             return Err(QualificationError::AdmissionConcurrencyLimited);
         }
@@ -454,7 +526,10 @@ impl Admission {
             .ok_or(QualificationError::AdmissionConcurrencyLimited)?;
         self.admitted_at_ms.push(now_ms);
         self.outstanding.insert(id);
-        Ok(AdmissionLease { owner: self.owner, id })
+        Ok(AdmissionLease {
+            owner: self.owner,
+            id,
+        })
     }
 
     /// Release exactly the lease `admit` issued. A lease from a
@@ -479,7 +554,9 @@ pub enum Containment {
     Usable,
     Truncated,
     ReasoningLeak,
-    WrongModel { served: String },
+    WrongModel {
+        served: String,
+    },
     /// The provider did not identify the served model (absent or
     /// blank). Identity unknown is not identity verified: never
     /// `Usable`, however clean the content looks.
@@ -503,21 +580,31 @@ pub fn classify_response(
     let served_unknown = match served_model {
         Some(served) if served == requested_model => false,
         Some(served) if !served.trim().is_empty() => {
-            return Containment::WrongModel { served: served.to_string() };
+            return Containment::WrongModel {
+                served: served.to_string(),
+            };
         }
         _ => true,
     };
     if finish_reason == Some("length") {
         return Containment::Truncated;
     }
-    let leak_markers = ["<think>", "</think>", "chain-of-thought", "reasoning_content"];
+    let leak_markers = [
+        "<think>",
+        "</think>",
+        "chain-of-thought",
+        "reasoning_content",
+    ];
     if leak_markers.iter().any(|m| content.contains(m)) {
         return Containment::ReasoningLeak;
     }
     if content.trim().is_empty() {
         // Reasoning-only response: the NIM reasoning-model habit.
         // It is a leak class, not an answer.
-        if reasoning_content.map(|r| !r.trim().is_empty()).unwrap_or(false) {
+        if reasoning_content
+            .map(|r| !r.trim().is_empty())
+            .unwrap_or(false)
+        {
             return Containment::ReasoningLeak;
         }
         return Containment::Empty;
@@ -564,7 +651,11 @@ mod tests {
     }
 
     fn serving() -> ProbeOutcome {
-        ProbeOutcome::Serving { cases_passed: 2, cases_total: 2, latency_ms: 100 }
+        ProbeOutcome::Serving {
+            cases_passed: 2,
+            cases_total: 2,
+            latency_ms: 100,
+        }
     }
 
     #[test]
@@ -572,7 +663,10 @@ mod tests {
         let mut c = corpus();
         assert!(c.verify_seal().is_ok());
         c.cases[0].required = vec!["anything".into()];
-        assert!(matches!(c.verify_seal(), Err(QualificationError::SealMismatch { .. })));
+        assert!(matches!(
+            c.verify_seal(),
+            Err(QualificationError::SealMismatch { .. })
+        ));
         // Reorder is tampering too.
         let mut c2 = corpus();
         c2.cases.reverse();
@@ -620,7 +714,11 @@ mod tests {
             vec![case("x", "y", &["a"], &["a"])],
         ] {
             let digest = SealedCorpus::compute_digest("v1", &bad_cases);
-            let bad = SealedCorpus { version: "v1".into(), cases: bad_cases, digest };
+            let bad = SealedCorpus {
+                version: "v1".into(),
+                cases: bad_cases,
+                digest,
+            };
             assert!(bad.verify_seal().is_err());
             assert!(QualificationRegistry::new(&bad, 60_000).is_err());
         }
@@ -635,10 +733,17 @@ mod tests {
                 &c,
                 m,
                 1_000,
-                ProbeOutcome::Serving { cases_passed: passed, cases_total: total, latency_ms: 1 },
+                ProbeOutcome::Serving {
+                    cases_passed: passed,
+                    cases_total: total,
+                    latency_ms: 1,
+                },
             ));
             assert!(
-                matches!(reg.check("nim", m, 2_000), Err(QualificationError::NotServing { .. })),
+                matches!(
+                    reg.check("nim", m, 2_000),
+                    Err(QualificationError::NotServing { .. })
+                ),
                 "{m}"
             );
         }
@@ -682,11 +787,21 @@ mod tests {
             ("slow", ProbeOutcome::Timeout),
             ("trunc", ProbeOutcome::Truncated),
             ("leak", ProbeOutcome::ReasoningLeak),
-            ("partial", ProbeOutcome::Serving { cases_passed: 1, cases_total: 2, latency_ms: 1 }),
+            (
+                "partial",
+                ProbeOutcome::Serving {
+                    cases_passed: 1,
+                    cases_total: 2,
+                    latency_ms: 1,
+                },
+            ),
         ] {
             reg.record(snap(&c, m, 1_000, o));
             assert!(
-                matches!(reg.check("nim", m, 2_000), Err(QualificationError::NotServing { .. })),
+                matches!(
+                    reg.check("nim", m, 2_000),
+                    Err(QualificationError::NotServing { .. })
+                ),
                 "{m}"
             );
         }
@@ -700,10 +815,21 @@ mod tests {
         let c = corpus();
         let mut reg = QualificationRegistry::new(&c, 60_000).unwrap();
         reg.record(snap(&c, "good-120b", 1_000, serving()));
-        reg.record(snap(&c, "dead-550b", 1_000, ProbeOutcome::Unavailable { http: 404 }));
+        reg.record(snap(
+            &c,
+            "dead-550b",
+            1_000,
+            ProbeOutcome::Unavailable { http: 404 },
+        ));
         let candidates = vec![
-            Candidate { lane: "nim".into(), model: "dead-550b".into() },
-            Candidate { lane: "nim".into(), model: "good-120b".into() },
+            Candidate {
+                lane: "nim".into(),
+                model: "dead-550b".into(),
+            },
+            Candidate {
+                lane: "nim".into(),
+                model: "good-120b".into(),
+            },
         ];
         // Pinned dead model refused even though a qualified
         // fallback exists in the list.
@@ -714,11 +840,17 @@ mod tests {
         ));
         // Pinned qualified = exactly that one.
         let pin = candidates[1].clone();
-        assert_eq!(qualified_plan(&reg, &candidates, Some(&pin), 2_000).unwrap(), vec![pin]);
+        assert_eq!(
+            qualified_plan(&reg, &candidates, Some(&pin), 2_000).unwrap(),
+            vec![pin]
+        );
         // Unpinned: ordered qualified-only.
         assert_eq!(
             qualified_plan(&reg, &candidates, None, 2_000).unwrap(),
-            vec![Candidate { lane: "nim".into(), model: "good-120b".into() }]
+            vec![Candidate {
+                lane: "nim".into(),
+                model: "good-120b".into()
+            }]
         );
         // None qualified = loud empty.
         assert!(matches!(
@@ -735,7 +867,10 @@ mod tests {
             leases.push(a.admit(0).unwrap());
         }
         assert_eq!(a.in_flight(), 6);
-        assert_eq!(a.admit(0).unwrap_err(), QualificationError::AdmissionConcurrencyLimited);
+        assert_eq!(
+            a.admit(0).unwrap_err(),
+            QualificationError::AdmissionConcurrencyLimited
+        );
         for lease in leases {
             a.release(lease).unwrap();
         }
@@ -745,14 +880,20 @@ mod tests {
             let lease = a.admit(1_000 + i).unwrap();
             a.release(lease).unwrap();
         }
-        assert_eq!(a.admit(2_000).unwrap_err(), QualificationError::AdmissionRateLimited);
+        assert_eq!(
+            a.admit(2_000).unwrap_err(),
+            QualificationError::AdmissionRateLimited
+        );
         // Window slides: at t=60_001 the t=0 admissions expire but
         // t>=1000 ones remain (34), so exactly 6 more fit.
         for _ in 0..6 {
             let lease = a.admit(60_001).unwrap();
             a.release(lease).unwrap();
         }
-        assert_eq!(a.admit(60_001).unwrap_err(), QualificationError::AdmissionRateLimited);
+        assert_eq!(
+            a.admit(60_001).unwrap_err(),
+            QualificationError::AdmissionRateLimited
+        );
     }
 
     #[test]
@@ -765,11 +906,17 @@ mod tests {
         let mut b = Admission::new(40, 1);
         let lease_a = a.admit(0).unwrap();
         let lease_b = b.admit(0).unwrap();
-        assert_eq!(a.release(lease_b), Err(QualificationError::InvalidAdmissionLease));
+        assert_eq!(
+            a.release(lease_b),
+            Err(QualificationError::InvalidAdmissionLease)
+        );
         assert_eq!(a.in_flight(), 1);
         assert_eq!(b.in_flight(), 1);
         // The refused foreign lease did not consume a's slot: still capped.
-        assert_eq!(a.admit(0).unwrap_err(), QualificationError::AdmissionConcurrencyLimited);
+        assert_eq!(
+            a.admit(0).unwrap_err(),
+            QualificationError::AdmissionConcurrencyLimited
+        );
         a.release(lease_a).unwrap();
         assert_eq!(a.in_flight(), 0);
         let lease_a2 = a.admit(0).unwrap();
@@ -784,7 +931,9 @@ mod tests {
         );
         assert_eq!(
             classify_response("m120", Some("m30"), Some("stop"), "hi", None),
-            Containment::WrongModel { served: "m30".into() }
+            Containment::WrongModel {
+                served: "m30".into()
+            }
         );
         assert_eq!(
             classify_response("m120", None, Some("length"), "partial", None),
@@ -798,7 +947,10 @@ mod tests {
             classify_response("m120", None, Some("stop"), "<think>x</think>hi", None),
             Containment::ReasoningLeak
         );
-        assert_eq!(classify_response("m120", None, Some("stop"), " ", None), Containment::Empty);
+        assert_eq!(
+            classify_response("m120", None, Some("stop"), " ", None),
+            Containment::Empty
+        );
         // Unknown served model: clean content is still not Usable.
         assert_eq!(
             classify_response("m120", None, Some("stop"), "QUALIFIED", None),

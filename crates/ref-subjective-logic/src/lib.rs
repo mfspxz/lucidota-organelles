@@ -7,38 +7,79 @@
 //! fusion undefined in the theory, reported not faked). Identical
 //! dogmatic opinions fuse to themselves.
 use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
-use organelle_manifest::{Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence, MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM};
+use organelle_manifest::{
+    Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence,
+    MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
+};
 use serde_json::Value;
 use std::sync::Arc;
-fn err(m: impl Into<String>) -> OrganelleError { OrganelleError::new("rejected", m) }
+fn err(m: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", m)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Opinion { pub b: f64, pub d: f64, pub u: f64, pub a: f64 }
+pub struct Opinion {
+    pub b: f64,
+    pub d: f64,
+    pub u: f64,
+    pub a: f64,
+}
 impl Opinion {
-    pub fn expectation(&self) -> f64 { self.b + self.a * self.u }
-    pub fn to_json(&self) -> Value { serde_json::json!(
+    pub fn expectation(&self) -> f64 {
+        self.b + self.a * self.u
+    }
+    pub fn to_json(&self) -> Value {
+        serde_json::json!(
         {"belief": self.b, "disbelief": self.d, "uncertainty": self.u,
-         "base_rate": self.a, "expectation": self.expectation()}) }
+         "base_rate": self.a, "expectation": self.expectation()})
+    }
 }
 pub fn parse_opinion(v: &Value, what: &str) -> Result<Opinion, OrganelleError> {
-    let get = |k: &str| v[k].as_f64().ok_or_else(|| err(format!("{what}.{k}: numeric required")));
-    let o = Opinion { b: get("belief")?, d: get("disbelief")?, u: get("uncertainty")?, a: get("base_rate")? };
-    for (k, x) in [("belief", o.b), ("disbelief", o.d), ("uncertainty", o.u), ("base_rate", o.a)] {
-        if !x.is_finite() || !(0.0..=1.0).contains(&x) { return Err(err(format!("{what}.{k}: [0,1] required"))); }
+    let get = |k: &str| {
+        v[k].as_f64()
+            .ok_or_else(|| err(format!("{what}.{k}: numeric required")))
+    };
+    let o = Opinion {
+        b: get("belief")?,
+        d: get("disbelief")?,
+        u: get("uncertainty")?,
+        a: get("base_rate")?,
+    };
+    for (k, x) in [
+        ("belief", o.b),
+        ("disbelief", o.d),
+        ("uncertainty", o.u),
+        ("base_rate", o.a),
+    ] {
+        if !x.is_finite() || !(0.0..=1.0).contains(&x) {
+            return Err(err(format!("{what}.{k}: [0,1] required")));
+        }
     }
-    if (o.b + o.d + o.u - 1.0).abs() > 1e-9 { return Err(err(format!("{what}: belief+disbelief+uncertainty must = 1"))); }
+    if (o.b + o.d + o.u - 1.0).abs() > 1e-9 {
+        return Err(err(format!(
+            "{what}: belief+disbelief+uncertainty must = 1"
+        )));
+    }
     Ok(o)
 }
 /// Cumulative fusion (Jøsang): independent evidence adds, uncertainty shrinks.
 pub fn fuse(x: Opinion, y: Opinion) -> Result<Opinion, OrganelleError> {
     let denom = x.u + y.u - x.u * y.u;
-    if denom == 0.0 { // both dogmatic
-        if (x.b - y.b).abs() < 1e-12 && (x.d - y.d).abs() < 1e-12 { return Ok(x); }
-        return Err(err("fuse: conflicting dogmatic opinions (u=0 both) — fusion undefined"));
+    if denom == 0.0 {
+        // both dogmatic
+        if (x.b - y.b).abs() < 1e-12 && (x.d - y.d).abs() < 1e-12 {
+            return Ok(x);
+        }
+        return Err(err(
+            "fuse: conflicting dogmatic opinions (u=0 both) — fusion undefined",
+        ));
     }
     let a_denom = x.u + y.u - 2.0 * x.u * y.u;
-    let a = if a_denom == 0.0 { (x.a + y.a) / 2.0 }
-        else { (x.a * y.u + y.a * x.u - (x.a + y.a) * x.u * y.u) / a_denom };
+    let a = if a_denom == 0.0 {
+        (x.a + y.a) / 2.0
+    } else {
+        (x.a * y.u + y.a * x.u - (x.a + y.a) * x.u * y.u) / a_denom
+    };
     Ok(Opinion {
         b: (x.b * y.u + y.b * x.u) / denom,
         d: (x.d * y.u + y.d * x.u) / denom,
@@ -48,8 +89,12 @@ pub fn fuse(x: Opinion, y: Opinion) -> Result<Opinion, OrganelleError> {
 }
 /// Trust discounting: trust opinion about source applied to source's opinion.
 pub fn discount(trust: Opinion, o: Opinion) -> Opinion {
-    Opinion { b: trust.b * o.b, d: trust.b * o.d,
-              u: trust.d + trust.u + trust.b * o.u, a: o.a }
+    Opinion {
+        b: trust.b * o.b,
+        d: trust.b * o.d,
+        u: trust.d + trust.u + trust.b * o.u,
+        a: o.a,
+    }
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
@@ -70,49 +115,119 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 }
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
-        schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "subjective-logic".to_string(), codon: "sj".to_string(),
-        version: "1.0.0".to_string(), description: "Josang subjective logic: cumulative fusion, trust discounting".to_string(),
-        contracts: vec![Contract { op: "fuse".to_string(), description: "Cumulative fusion of two binomial opinions".to_string(), input_schema: serde_json::json!({"type":"object","required":["a","b"]}), mutation_class: None, required_capability: None },
-            Contract { op: "discount".to_string(), description: "Trust-discount an opinion".to_string(), input_schema: serde_json::json!({"type":"object","required":["trust","opinion"]}), mutation_class: None, required_capability: None }],
-        authority: Authority { mutation_class: MutationClass::ReadOnly, declared_valence: Valence::Proven, required_capability: None, granted_capabilities: vec![] },
+        schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
+        name: "subjective-logic".to_string(),
+        codon: "sj".to_string(),
+        version: "1.0.0".to_string(),
+        description: "Josang subjective logic: cumulative fusion, trust discounting".to_string(),
+        contracts: vec![
+            Contract {
+                op: "fuse".to_string(),
+                description: "Cumulative fusion of two binomial opinions".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["a","b"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "discount".to_string(),
+                description: "Trust-discount an opinion".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["trust","opinion"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+        ],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
         transports: Transport::all().to_vec(),
-        receipt_policy: ReceiptPolicy { content_addressed: true, algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
     }
 }
-pub struct Wrapped { manifest: OrganelleManifest }
-pub fn organelle() -> Arc<dyn Organelle> { Arc::new(Wrapped { manifest: manifest() }) }
-impl Organelle for Wrapped {
-    fn manifest(&self) -> OrganelleManifest { self.manifest.clone() }
-    fn handle(&self, _c: &CallContext, _h: &dyn HostRef, op: &str, input: Value) -> Result<Value, OrganelleError> { handle_op(op, &input) }
+pub struct Wrapped {
+    manifest: OrganelleManifest,
 }
-#[cfg(test)] mod tests { use super::*;
-    fn op(b: f64, d: f64, u: f64, a: f64) -> Opinion { Opinion { b, d, u, a } }
-    #[test] fn manifest_validates(){ assert!(organelle_manifest::validate_manifest_json(&serde_json::to_value(manifest()).unwrap()).is_ok()); }
-    #[test] fn fuse_vacuous_is_identity(){ // u=1 opinion adds no evidence
-        let x = op(0.6, 0.2, 0.2, 0.5); let f = fuse(x, op(0.0, 0.0, 1.0, 0.5)).unwrap();
-        assert!((f.b - 0.6).abs() < 1e-12 && (f.u - 0.2).abs() < 1e-12); }
-    #[test] fn fuse_agreeing_shrinks_uncertainty(){
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
+impl Organelle for Wrapped {
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _c: &CallContext,
+        _h: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn op(b: f64, d: f64, u: f64, a: f64) -> Opinion {
+        Opinion { b, d, u, a }
+    }
+    #[test]
+    fn manifest_validates() {
+        assert!(organelle_manifest::validate_manifest_json(
+            &serde_json::to_value(manifest()).unwrap()
+        )
+        .is_ok());
+    }
+    #[test]
+    fn fuse_vacuous_is_identity() {
+        // u=1 opinion adds no evidence
+        let x = op(0.6, 0.2, 0.2, 0.5);
+        let f = fuse(x, op(0.0, 0.0, 1.0, 0.5)).unwrap();
+        assert!((f.b - 0.6).abs() < 1e-12 && (f.u - 0.2).abs() < 1e-12);
+    }
+    #[test]
+    fn fuse_agreeing_shrinks_uncertainty() {
         let f = fuse(op(0.8, 0.0, 0.2, 0.5), op(0.8, 0.0, 0.2, 0.5)).unwrap();
         // denom=.36, b=.32/.36=.888.., u=.04/.36=.111..
-        assert!((f.b - 0.32/0.36).abs() < 1e-12); assert!((f.u - 0.04/0.36).abs() < 1e-12);
-        assert!((f.b + f.d + f.u - 1.0).abs() < 1e-12); }
-    #[test] fn fuse_conflicting_balances(){
+        assert!((f.b - 0.32 / 0.36).abs() < 1e-12);
+        assert!((f.u - 0.04 / 0.36).abs() < 1e-12);
+        assert!((f.b + f.d + f.u - 1.0).abs() < 1e-12);
+    }
+    #[test]
+    fn fuse_conflicting_balances() {
         let f = fuse(op(0.9, 0.0, 0.1, 0.5), op(0.0, 0.9, 0.1, 0.5)).unwrap();
-        assert!((f.b - f.d).abs() < 1e-12); assert!((f.expectation() - 0.5).abs() < 1e-9); }
-    #[test] fn discount_full_and_zero_trust(){
+        assert!((f.b - f.d).abs() < 1e-12);
+        assert!((f.expectation() - 0.5).abs() < 1e-9);
+    }
+    #[test]
+    fn discount_full_and_zero_trust() {
         let o = op(0.8, 0.1, 0.1, 0.3);
-        let full = discount(op(1.0, 0.0, 0.0, 0.5), o); assert!((full.b - 0.8).abs() < 1e-12);
+        let full = discount(op(1.0, 0.0, 0.0, 0.5), o);
+        assert!((full.b - 0.8).abs() < 1e-12);
         let none = discount(op(0.0, 1.0, 0.0, 0.5), o);
-        assert_eq!(none.b, 0.0); assert!((none.u - 1.0).abs() < 1e-12); // vacuous
+        assert_eq!(none.b, 0.0);
+        assert!((none.u - 1.0).abs() < 1e-12); // vacuous
         let half = discount(op(0.5, 0.0, 0.5, 0.5), o);
-        assert!((half.b + half.d + half.u - 1.0).abs() < 1e-12); }
-    #[test] fn dogmatic_conflict_rejected_identical_ok(){
-        assert!(fuse(op(1.0,0.0,0.0,0.5), op(0.0,1.0,0.0,0.5)).is_err());
-        assert!(fuse(op(1.0,0.0,0.0,0.5), op(1.0,0.0,0.0,0.5)).is_ok()); }
-    #[test] fn fail_closed(){
+        assert!((half.b + half.d + half.u - 1.0).abs() < 1e-12);
+    }
+    #[test]
+    fn dogmatic_conflict_rejected_identical_ok() {
+        assert!(fuse(op(1.0, 0.0, 0.0, 0.5), op(0.0, 1.0, 0.0, 0.5)).is_err());
+        assert!(fuse(op(1.0, 0.0, 0.0, 0.5), op(1.0, 0.0, 0.0, 0.5)).is_ok());
+    }
+    #[test]
+    fn fail_closed() {
         assert!(handle_op("fuse", &serde_json::json!({"a":{"belief":0.5,"disbelief":0.5,"uncertainty":0.5,"base_rate":0.5},
             "b":{"belief":0.5,"disbelief":0.0,"uncertainty":0.5,"base_rate":0.5}})).is_err()); // sum 1.5
         assert!(handle_op("discount", &serde_json::json!({"trust":{"belief":2.0,"disbelief":0.0,"uncertainty":0.0,"base_rate":0.5},
             "opinion":{"belief":0.5,"disbelief":0.0,"uncertainty":0.5,"base_rate":0.5}})).is_err());
-        assert!(handle_op("x", &serde_json::json!({})).is_err()); }
+        assert!(handle_op("x", &serde_json::json!({})).is_err());
+    }
 }

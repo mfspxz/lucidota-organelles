@@ -12,12 +12,14 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 
-const TEST_GRANT_KEY_HEX: &str =
-    "0000000000000000000000000000000000000000000000000000000000000000";
+const TEST_GRANT_KEY_HEX: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 fn grant(caller: &str, caps: &[&str]) -> String {
-    organelle_host::Host::with_grant_key([0u8; 32])
-        .issue_grant(caller, caps.iter().map(|s| s.to_string()).collect(), 300)
+    organelle_host::Host::with_grant_key([0u8; 32]).issue_grant(
+        caller,
+        caps.iter().map(|s| s.to_string()).collect(),
+        300,
+    )
 }
 
 struct UnixSrv {
@@ -68,8 +70,7 @@ impl UnixSrv {
         let mut reader = BufReader::new(stream);
         let mut resp = String::new();
         reader.read_line(&mut resp).unwrap();
-        serde_json::from_str(resp.trim())
-            .unwrap_or_else(|_| panic!("unix resp not JSON: {resp}"))
+        serde_json::from_str(resp.trim()).unwrap_or_else(|_| panic!("unix resp not JSON: {resp}"))
     }
     fn call(&self, id: u64, grant: &str, codon: &str, op: &str, input: Value) -> Value {
         self.raw(
@@ -126,7 +127,10 @@ fn row13_unix_wire_denial_smuggled_field_sigkill_restart() {
         json!({"key": "a", "value": 1}),
     );
     assert_eq!(denied["ok"], json!(false), "{denied}");
-    assert!(!denied["receipt"].as_str().unwrap_or("").is_empty(), "{denied}");
+    assert!(
+        !denied["receipt"].as_str().unwrap_or("").is_empty(),
+        "{denied}"
+    );
 
     // Smuggled field: deny_unknown_fields wire protocol rejects,
     // server keeps serving afterwards.

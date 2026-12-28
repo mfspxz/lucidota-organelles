@@ -7,7 +7,9 @@ use organelle_manifest::{
 use serde::Serialize;
 use serde_json::Value;
 use std::sync::Arc;
-fn err(msg: impl Into<String>) -> OrganelleError { OrganelleError::new("rejected", msg) }
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
 
 // ---- Graph shim: same fields/methods the ported code uses, built from
 // explicit (n, edges[, node_types, type_names, node_ids]) input. ----
@@ -20,31 +22,56 @@ pub const PRED_CONTAINS_LINK: u8 = 3;
 pub const PRED_IMPORTS: u8 = 4;
 pub const PRED_CONTAINS: u8 = 5;
 pub fn predicate_name(id: u8) -> &'static str {
-    match id { 0 => "defines", 1 => "listed_in", 2 => "parent",
-        3 => "contains_link", 4 => "imports", 5 => "contains", _ => "?" }
+    match id {
+        0 => "defines",
+        1 => "listed_in",
+        2 => "parent",
+        3 => "contains_link",
+        4 => "imports",
+        5 => "contains",
+        _ => "?",
+    }
 }
 pub fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut s = String::with_capacity(bytes.len() * 2);
-    for &b in bytes { s.push(HEX[(b >> 4) as usize] as char); s.push(HEX[(b & 15) as usize] as char); }
+    for &b in bytes {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 15) as usize] as char);
+    }
     s
 }
 #[derive(Debug, Clone)]
-pub struct NodeMeta { pub id: String, pub graph: u8, pub type_id: u8, pub status: String }
+pub struct NodeMeta {
+    pub id: String,
+    pub graph: u8,
+    pub type_id: u8,
+    pub status: String,
+}
 pub struct Graph {
-    pub nodes: Vec<NodeMeta>, pub type_names: Vec<String>,
+    pub nodes: Vec<NodeMeta>,
+    pub type_names: Vec<String>,
     pub edges: Vec<(u32, u32, u8)>,
-    pub und_simple: Vec<Vec<u32>>, pub und_typed: Vec<Vec<(u32, u8)>>,
+    pub und_simple: Vec<Vec<u32>>,
+    pub und_typed: Vec<Vec<(u32, u8)>>,
 }
 impl Graph {
-    pub fn n_nodes(&self) -> usize { self.nodes.len() }
-    pub fn und_degree(&self, v: usize) -> usize { self.und_simple[v].len() }
+    pub fn n_nodes(&self) -> usize {
+        self.nodes.len()
+    }
+    pub fn und_degree(&self, v: usize) -> usize {
+        self.und_simple[v].len()
+    }
     pub fn type_name(&self, v: usize) -> &str {
-        self.type_names.get(self.nodes[v].type_id as usize).map(|s| s.as_str()).unwrap_or("?")
+        self.type_names
+            .get(self.nodes[v].type_id as usize)
+            .map(|s| s.as_str())
+            .unwrap_or("?")
     }
     pub fn edge_stable_id(subject: &str, predicate: &str, object: &str) -> String {
         use sha2::Digest;
-        let canon = serde_json::json!({"object": object, "predicate": predicate, "subject": subject});
+        let canon =
+            serde_json::json!({"object": object, "predicate": predicate, "subject": subject});
         let mut h = sha2::Sha256::new();
         h.update(canon.to_string().as_bytes());
         hex_encode(&h.finalize())
@@ -52,53 +79,105 @@ impl Graph {
 }
 fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
     let n = input["n"].as_u64().ok_or_else(|| err("n required"))? as usize;
-    if n > 1_000_000 { return Err(err("n out of range")); }
+    if n > 1_000_000 {
+        return Err(err("n out of range"));
+    }
     let mut edges: Vec<(u32, u32, u8)> = Vec::new();
-    for e in input["edges"].as_array().ok_or_else(|| err("edges required"))? {
-        let a = e.as_array().filter(|a| a.len() == 2 || a.len() == 3)
+    for e in input["edges"]
+        .as_array()
+        .ok_or_else(|| err("edges required"))?
+    {
+        let a = e
+            .as_array()
+            .filter(|a| a.len() == 2 || a.len() == 3)
             .ok_or_else(|| err("edge must be [a,b] or [a,b,pred]"))?;
         let (x, y) = (a[0].as_u64(), a[1].as_u64());
-        let p = if a.len() == 3 { a[2].as_u64().unwrap_or(0) as u8 } else { 0 };
+        let p = if a.len() == 3 {
+            a[2].as_u64().unwrap_or(0) as u8
+        } else {
+            0
+        };
         match (x, y) {
             (Some(x), Some(y)) if (x as usize) < n && (y as usize) < n => {
-                if x != y { edges.push((x as u32, y as u32, p)); }
+                if x != y {
+                    edges.push((x as u32, y as u32, p));
+                }
             }
             _ => return Err(err("edge out of range")),
         }
     }
-    edges.sort_unstable(); edges.dedup();
-    let types: Vec<u8> = input["node_types"].as_array()
+    edges.sort_unstable();
+    edges.dedup();
+    let types: Vec<u8> = input["node_types"]
+        .as_array()
         .map(|a| a.iter().map(|v| v.as_u64().unwrap_or(0) as u8).collect())
         .unwrap_or_default();
-    let ids: Vec<String> = input["node_ids"].as_array()
-        .map(|a| a.iter().map(|v| v.as_str().unwrap_or("").to_string()).collect())
+    let ids: Vec<String> = input["node_ids"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|v| v.as_str().unwrap_or("").to_string())
+                .collect()
+        })
         .unwrap_or_default();
-    let nodes = (0..n).map(|i| NodeMeta {
-        id: ids.get(i).cloned().unwrap_or_else(|| i.to_string()),
-        graph: 0, type_id: types.get(i).copied().unwrap_or(0), status: String::new(),
-    }).collect();
-    let type_names: Vec<String> = input["type_names"].as_array()
-        .map(|a| a.iter().map(|v| v.as_str().unwrap_or("?").to_string()).collect())
+    let nodes = (0..n)
+        .map(|i| NodeMeta {
+            id: ids.get(i).cloned().unwrap_or_else(|| i.to_string()),
+            graph: 0,
+            type_id: types.get(i).copied().unwrap_or(0),
+            status: String::new(),
+        })
+        .collect();
+    let type_names: Vec<String> = input["type_names"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|v| v.as_str().unwrap_or("?").to_string())
+                .collect()
+        })
         .unwrap_or_else(|| vec!["?".to_string()]);
     let mut und_typed: Vec<Vec<(u32, u8)>> = vec![Vec::new(); n];
-    for &(s, o, p) in &edges { und_typed[s as usize].push((o, p)); und_typed[o as usize].push((s, p)); }
+    for &(s, o, p) in &edges {
+        und_typed[s as usize].push((o, p));
+        und_typed[o as usize].push((s, p));
+    }
     let mut und_simple = Vec::with_capacity(n);
     for adj in und_typed.iter_mut() {
-        adj.sort_unstable(); adj.dedup();
+        adj.sort_unstable();
+        adj.dedup();
         let mut simple: Vec<u32> = adj.iter().map(|&(v, _)| v).collect();
-        simple.dedup(); und_simple.push(simple);
+        simple.dedup();
+        und_simple.push(simple);
     }
-    Ok(Graph { nodes, type_names, edges, und_simple, und_typed })
+    Ok(Graph {
+        nodes,
+        type_names,
+        edges,
+        und_simple,
+        und_typed,
+    })
 }
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("string array required"))?
-        .iter().map(|x| x.as_str().map(|s| s.to_string())
-            .ok_or_else(|| err("string array required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("string array required"))?
+        .iter()
+        .map(|x| {
+            x.as_str()
+                .map(|s| s.to_string())
+                .ok_or_else(|| err("string array required"))
+        })
+        .collect()
 }
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("number array required"))?
-        .iter().map(|x| x.as_f64().filter(|f| f.is_finite())
-            .ok_or_else(|| err("finite numbers required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("number array required"))?
+        .iter()
+        .map(|x| {
+            x.as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| err("finite numbers required"))
+        })
+        .collect()
 }
 use std::collections::HashMap;
 #[derive(Debug, Clone)]
@@ -165,7 +244,12 @@ pub fn vf2_match(g: &Graph, pattern: &Pattern, cap: usize, sample_cap: usize) ->
         let da = pattern.neighbours(a).len();
         let db = pattern.neighbours(b).len();
         db.cmp(&da)
-            .then(pattern.nodes[b].types.is_some().cmp(&pattern.nodes[a].types.is_some()))
+            .then(
+                pattern.nodes[b]
+                    .types
+                    .is_some()
+                    .cmp(&pattern.nodes[a].types.is_some()),
+            )
             .then(a.cmp(&b))
     });
     // Position of each pattern node in the visit order.
@@ -343,13 +427,7 @@ fn intersect_sorted(a: &[u32], b: &[u32]) -> Vec<u32> {
 /// Feasibility of mapping pattern node `p` to target `t`, given the current
 /// partial mapping: adjacency (with predicate) to mapped neighbours,
 /// anti-edges to mapped non-neighbours.
-fn feasible(
-    g: &Graph,
-    pattern: &Pattern,
-    mapping: &[Option<u32>],
-    p: usize,
-    t: u32,
-) -> bool {
+fn feasible(g: &Graph, pattern: &Pattern, mapping: &[Option<u32>], p: usize, t: u32) -> bool {
     let t_adj = &g.und_typed[t as usize];
     let t_simple = &g.und_simple[t as usize];
     // Neighbours already mapped must be adjacent (predicate-respecting).
@@ -404,7 +482,11 @@ fn node_types(g: &Graph, names: &[&str]) -> Vec<u8> {
 fn samples_to_ids(g: &Graph, samples: Vec<Vec<u32>>) -> Vec<Vec<String>> {
     samples
         .into_iter()
-        .map(|m| m.into_iter().map(|v| g.nodes[v as usize].id.clone()).collect())
+        .map(|m| {
+            m.into_iter()
+                .map(|v| g.nodes[v as usize].id.clone())
+                .collect()
+        })
         .collect()
 }
 
@@ -439,12 +521,7 @@ pub fn motif_triangle(g: &Graph) -> MotifReceipt {
 
 /// Exact wedge count: sum over hub nodes of C(spokes, 2) for the given
 /// (hub type, spoke type, predicates) shape.
-fn wedge_count_exact(
-    g: &Graph,
-    hub_types: &[u8],
-    spoke_types: &[u8],
-    preds: &[u8],
-) -> u64 {
+fn wedge_count_exact(g: &Graph, hub_types: &[u8], spoke_types: &[u8], preds: &[u8]) -> u64 {
     let mut total: u64 = 0;
     for v in 0..g.n_nodes() {
         if !hub_types.contains(&g.nodes[v].type_id) {
@@ -469,9 +546,18 @@ pub fn motif_common_neighbor(g: &Graph) -> MotifReceipt {
     // VF2 enumeration for instances (capped) + cross-check when complete.
     let pat = Pattern {
         nodes: vec![
-            PatternNode { types: Some(docs.clone()), min_degree: None },
-            PatternNode { types: Some(folders.clone()), min_degree: None },
-            PatternNode { types: Some(docs.clone()), min_degree: None },
+            PatternNode {
+                types: Some(docs.clone()),
+                min_degree: None,
+            },
+            PatternNode {
+                types: Some(folders.clone()),
+                min_degree: None,
+            },
+            PatternNode {
+                types: Some(docs.clone()),
+                min_degree: None,
+            },
         ],
         edges: vec![(0, 1, None), (1, 2, None)],
         non_edges: vec![],
@@ -499,7 +585,10 @@ pub fn motif_common_neighbor(g: &Graph) -> MotifReceipt {
         vf2_truncated: r.truncated,
         samples: samples_to_ids(g, r.samples),
         seconds: t0.elapsed().as_secs_f64(),
-        notes: format!("two documents sharing one folder (listed_in or parent). {}", cross),
+        notes: format!(
+            "two documents sharing one folder (listed_in or parent). {}",
+            cross
+        ),
     }
 }
 
@@ -583,7 +672,10 @@ pub fn motif_path_through_hub(g: &Graph) -> MotifReceipt {
     let pat = Pattern {
         nodes: vec![
             any(),
-            PatternNode { types: None, min_degree: Some(HUB_MIN_DEGREE) },
+            PatternNode {
+                types: None,
+                min_degree: Some(HUB_MIN_DEGREE),
+            },
             any(),
         ],
         edges: vec![(0, 1, None), (1, 2, None)],
@@ -678,7 +770,8 @@ pub fn motif_time_window(g: &Graph, ts: &HashMap<u32, Vec<(String, i64)>>) -> Ti
         .count();
 
     // Earliest provider timestamp per node (one representative time).
-    let rep_time = |v: u32| -> Option<i64> { ts.get(&v).and_then(|v| v.iter().map(|(_, t)| *t).min()) };
+    let rep_time =
+        |v: u32| -> Option<i64> { ts.get(&v).and_then(|v| v.iter().map(|(_, t)| *t).min()) };
 
     let mut pairs_within = 0u64;
     let mut wedges_both = 0u64;
@@ -759,15 +852,25 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "path_through_hub" => Ok(receipt_json(&motif_path_through_hub(&g), sample_cap)),
         "broker_stats" => {
             let top_n = input["top_n"].as_u64().unwrap_or(10) as usize;
-            Ok(serde_json::json!({"brokers": serde_json::to_value(broker_stats(&g, top_n)).unwrap()}))
+            Ok(
+                serde_json::json!({"brokers": serde_json::to_value(broker_stats(&g, top_n)).unwrap()}),
+            )
         }
         "time_window" => {
             let mut ts: HashMap<u32, Vec<(String, i64)>> = HashMap::new();
-            for t in input["timestamps"].as_array().ok_or_else(|| err("timestamps required"))? {
-                let a = t.as_array().filter(|a| a.len() == 3)
+            for t in input["timestamps"]
+                .as_array()
+                .ok_or_else(|| err("timestamps required"))?
+            {
+                let a = t
+                    .as_array()
+                    .filter(|a| a.len() == 3)
                     .ok_or_else(|| err("timestamp [node,kind,epoch_secs]"))?;
-                let node = a[0].as_u64().filter(|&v| (v as usize) < g.n_nodes())
-                    .ok_or_else(|| err("timestamp node out of range"))? as u32;
+                let node = a[0]
+                    .as_u64()
+                    .filter(|&v| (v as usize) < g.n_nodes())
+                    .ok_or_else(|| err("timestamp node out of range"))?
+                    as u32;
                 let kind = a[1].as_str().unwrap_or("").to_string();
                 let epoch = a[2].as_i64().ok_or_else(|| err("epoch_secs int"))?;
                 ts.entry(node).or_default().push((kind, epoch));
@@ -776,10 +879,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let samples: Vec<Value> = r.samples.iter().take(sample_cap)
                 .map(|(a, b, f, dt)| serde_json::json!({"doc_a": a, "doc_b": b, "folder": f, "dt_secs": dt}))
                 .collect();
-            Ok(serde_json::json!({"pairs_within_window": r.pairs_within_window,
+            Ok(
+                serde_json::json!({"pairs_within_window": r.pairs_within_window,
                 "wedges_with_both_timestamped": r.wedges_with_both_timestamped,
                 "doc_nodes_with_timestamp": r.doc_nodes_with_timestamp,
-                "doc_nodes_total": r.doc_nodes_total, "samples": samples}))
+                "doc_nodes_total": r.doc_nodes_total, "samples": samples}),
+            )
         }
         _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
@@ -788,29 +893,99 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
-        name: "motifs".to_string(), codon: "mo".to_string(),
-        version: "1.0.0".to_string(), description: "Reference motif counting organelle (inventory A13)".to_string(),
-        contracts: vec![Contract { op: "triangle".to_string(), description: "A13 triangle motif count + samples (VF2 monotone)".to_string(), input_schema: serde_json::json!({"type":"object","required":["n","edges"]}), mutation_class: None, required_capability: None },
-Contract { op: "common_neighbor".to_string(), description: "A13 doc-folder-doc wedge, combinatorial exact + VF2 cross-check".to_string(), input_schema: serde_json::json!({"type":"object","required":["n","edges"]}), mutation_class: None, required_capability: None },
-Contract { op: "star3".to_string(), description: "A13 star-3 exact count + VF2 samples".to_string(), input_schema: serde_json::json!({"type":"object","required":["n","edges"]}), mutation_class: None, required_capability: None },
-Contract { op: "broker_star3".to_string(), description: "A13 broker star-3 (non-adjacent leaves), VF2 count/lower bound".to_string(), input_schema: serde_json::json!({"type":"object","required":["n","edges"]}), mutation_class: None, required_capability: None },
-Contract { op: "path_through_hub".to_string(), description: "A13 A-H-B paths with deg(H)>=100, exact + VF2 samples".to_string(), input_schema: serde_json::json!({"type":"object","required":["n","edges"]}), mutation_class: None, required_capability: None },
-Contract { op: "broker_stats".to_string(), description: "A13 broker fraction for top hubs; top_n optional".to_string(), input_schema: serde_json::json!({"type":"object","required":["n","edges"]}), mutation_class: None, required_capability: None },
-Contract { op: "time_window".to_string(), description: "A13 doc-folder-doc co-occurrence within 24h from supplied timestamps".to_string(), input_schema: serde_json::json!({"type":"object","required":["n","edges","timestamps"]}), mutation_class: None, required_capability: None }],
-        authority: Authority { mutation_class: MutationClass::ReadOnly,
-            declared_valence: Valence::Proven, required_capability: None,
-            granted_capabilities: vec![] },
+        name: "motifs".to_string(),
+        codon: "mo".to_string(),
+        version: "1.0.0".to_string(),
+        description: "Reference motif counting organelle (inventory A13)".to_string(),
+        contracts: vec![
+            Contract {
+                op: "triangle".to_string(),
+                description: "A13 triangle motif count + samples (VF2 monotone)".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["n","edges"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "common_neighbor".to_string(),
+                description: "A13 doc-folder-doc wedge, combinatorial exact + VF2 cross-check"
+                    .to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["n","edges"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "star3".to_string(),
+                description: "A13 star-3 exact count + VF2 samples".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["n","edges"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "broker_star3".to_string(),
+                description: "A13 broker star-3 (non-adjacent leaves), VF2 count/lower bound"
+                    .to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["n","edges"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "path_through_hub".to_string(),
+                description: "A13 A-H-B paths with deg(H)>=100, exact + VF2 samples".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["n","edges"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "broker_stats".to_string(),
+                description: "A13 broker fraction for top hubs; top_n optional".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["n","edges"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "time_window".to_string(),
+                description: "A13 doc-folder-doc co-occurrence within 24h from supplied timestamps"
+                    .to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["n","edges","timestamps"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+        ],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
         transports: Transport::all().to_vec(),
-        receipt_policy: ReceiptPolicy { content_addressed: true,
-            algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
     }
 }
-pub struct Wrapped { manifest: OrganelleManifest }
-pub fn organelle() -> Arc<dyn Organelle> { Arc::new(Wrapped { manifest: manifest() }) }
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
 impl Organelle for Wrapped {
-    fn manifest(&self) -> OrganelleManifest { self.manifest.clone() }
-    fn handle(&self, _ctx: &CallContext, _host: &dyn HostRef, op: &str, input: Value)
-        -> Result<Value, OrganelleError> { handle_op(op, &input) }
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
 }
 #[cfg(test)]
 mod tests {

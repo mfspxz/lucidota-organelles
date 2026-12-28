@@ -88,8 +88,7 @@ impl VerificationCache {
                 .entries
                 .iter()
                 .min_by(|a, b| {
-                    a.1
-                         .1
+                    a.1 .1
                         .cmp(&b.1 .1)
                         .then_with(|| a.0.source_digest.cmp(&b.0.source_digest))
                 })

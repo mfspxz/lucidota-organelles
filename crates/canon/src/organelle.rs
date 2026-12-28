@@ -16,18 +16,26 @@
 
 use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
 use organelle_manifest::{
-    Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence,
-    MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
+    Authority, Contract, MANIFEST_SCHEMA_VERSION, MutationClass, OrganelleManifest,
+    RECEIPT_ALGORITHM, ReceiptPolicy, Transport, Valence,
 };
 use serde_json::{Map, Value};
 use std::sync::Arc;
 
-use crate::{api::Canon, bm25, context, deploy, store};
 use crate::store::StoreError;
+use crate::{api::Canon, bm25, context, deploy, store};
 
 /// Mirrors main.rs SEARCH_FIELDS (the fields `canon search` matches).
 const SEARCH_FIELDS: &[&str] = &[
-    "id", "text", "statement", "title", "subject", "decision", "from", "to", "reason",
+    "id",
+    "text",
+    "statement",
+    "title",
+    "subject",
+    "decision",
+    "from",
+    "to",
+    "reason",
 ];
 
 fn strf(e: &Map<String, Value>, k: &str) -> String {
@@ -50,11 +58,23 @@ fn open_canon() -> Result<Canon, OrganelleError> {
 }
 
 fn contract(op: &str, description: &str, schema: Value) -> Contract {
-    Contract { op: op.to_string(), description: description.to_string(), input_schema: schema, mutation_class: None, required_capability: None }
+    Contract {
+        op: op.to_string(),
+        description: description.to_string(),
+        input_schema: schema,
+        mutation_class: None,
+        required_capability: None,
+    }
 }
 
 fn contract_gated(op: &str, description: &str, schema: Value, cap: &str) -> Contract {
-    Contract { op: op.to_string(), description: description.to_string(), input_schema: schema, mutation_class: Some(MutationClass::Write), required_capability: Some(cap.to_string()) }
+    Contract {
+        op: op.to_string(),
+        description: description.to_string(),
+        input_schema: schema,
+        mutation_class: Some(MutationClass::Write),
+        required_capability: Some(cap.to_string()),
+    }
 }
 
 fn obj_schema(props: Value, required: &[&str]) -> Value {
@@ -111,7 +131,9 @@ pub struct CanonOrganelle {
 
 pub fn organelle() -> Arc<dyn Organelle> {
     deploy::prewarm_binary_hash();
-    Arc::new(CanonOrganelle { manifest: manifest() })
+    Arc::new(CanonOrganelle {
+        manifest: manifest(),
+    })
 }
 
 impl Organelle for CanonOrganelle {
@@ -119,7 +141,13 @@ impl Organelle for CanonOrganelle {
         self.manifest.clone()
     }
 
-    fn handle(&self, _ctx: &CallContext, _host: &dyn HostRef, op: &str, input: Value) -> Result<Value, OrganelleError> {
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
         match op {
             "verify" => {
                 let c = open_canon()?;
@@ -134,7 +162,9 @@ impl Organelle for CanonOrganelle {
                 let c = open_canon()?;
                 let id = str_in(&input, "id")?;
                 match c.by_id(&id) {
-                    Some((kind, rec)) => Ok(serde_json::json!({"found": true, "kind": kind, "record": rec})),
+                    Some((kind, rec)) => {
+                        Ok(serde_json::json!({"found": true, "kind": kind, "record": rec}))
+                    }
                     None => Ok(serde_json::json!({"found": false, "id": id})),
                 }
             }
@@ -144,7 +174,11 @@ impl Organelle for CanonOrganelle {
                 let mut docs: Vec<(String, Map<String, Value>, Vec<String>)> = Vec::new();
                 for (kind, _) in store::KINDS {
                     for e in store::read_strict(kind).map_err(store_err)? {
-                        let text = SEARCH_FIELDS.iter().map(|k| strf(&e, k)).collect::<Vec<_>>().join(" ");
+                        let text = SEARCH_FIELDS
+                            .iter()
+                            .map(|k| strf(&e, k))
+                            .collect::<Vec<_>>()
+                            .join(" ");
                         docs.push((kind.to_string(), e, bm25::tokenize(&text)));
                     }
                 }
@@ -163,11 +197,17 @@ impl Organelle for CanonOrganelle {
                     return Err(OrganelleError::failed(format!("unknown kind {kind:?}")));
                 }
                 let recs: Vec<&Map<String, Value>> = c.active(&kind);
-                Ok(serde_json::to_value(recs).map_err(|e| OrganelleError::failed(e.to_string()))?)
+                Ok(
+                    serde_json::to_value(recs)
+                        .map_err(|e| OrganelleError::failed(e.to_string()))?,
+                )
             }
             "add" => {
                 let kind = str_in(&input, "kind")?;
-                let entry = input.get("entry").and_then(|v| v.as_object()).cloned()
+                let entry = input
+                    .get("entry")
+                    .and_then(|v| v.as_object())
+                    .cloned()
                     .ok_or_else(|| OrganelleError::failed("entry must be an object"))?;
                 store::append(&kind, entry).map_err(store_err)?;
                 Ok(serde_json::json!({"appended": true, "kind": kind}))
@@ -236,18 +276,25 @@ mod tests {
     #[test]
     fn rust_manifest_matches_static_json() {
         let from_rust = serde_json::to_value(manifest()).unwrap();
-        assert_eq!(from_rust, manifest_json(), "Rust manifest() and organelles/*.json must agree");
+        assert_eq!(
+            from_rust,
+            manifest_json(),
+            "Rust manifest() and organelles/*.json must agree"
+        );
     }
 
     #[test]
     fn registers_and_serves_through_host_with_receipts() {
         use_test_store();
         let host = Host::new();
-        host.register(organelle()).expect("registration must succeed");
+        host.register(organelle())
+            .expect("registration must succeed");
         let ctx = CallContext::new("cn-test", vec!["cn.write".to_string()]);
 
         // verify against an empty store: chains trivially hold
-        let v = host.call(&ctx, "cn", "verify", serde_json::json!({})).expect("verify");
+        let v = host
+            .call(&ctx, "cn", "verify", serde_json::json!({}))
+            .expect("verify");
         assert_eq!(v.output["verified"], true);
 
         // fail-closed write then read-back (real store::append path, schema-2 valid)
@@ -258,16 +305,24 @@ mod tests {
             "evidence": ["cargo test"], "status": "active",
         });
         // If validation rejects, the test surfaces the real schema demand.
-        let add_res = host.call(&ctx, "cn", "add",
-            serde_json::json!({"kind": "decisions", "entry": entry}));
+        let add_res = host.call(
+            &ctx,
+            "cn",
+            "add",
+            serde_json::json!({"kind": "decisions", "entry": entry}),
+        );
         match add_res {
             Ok(r) => {
                 assert_eq!(r.output["appended"], true);
-                let g = host.call(&ctx, "cn", "get", serde_json::json!({"id": "TEST-1"})).expect("get");
+                let g = host
+                    .call(&ctx, "cn", "get", serde_json::json!({"id": "TEST-1"}))
+                    .expect("get");
                 assert_eq!(g.output["found"], true);
                 assert_eq!(g.output["kind"], "decisions");
-                let s = host.call(&ctx, "cn", "search", serde_json::json!({"query": "green"})).expect("search");
-                assert!(s.output["hits"].as_array().unwrap().len() >= 1);
+                let s = host
+                    .call(&ctx, "cn", "search", serde_json::json!({"query": "green"}))
+                    .expect("search");
+                assert!(!s.output["hits"].as_array().unwrap().is_empty());
             }
             Err(e) => {
                 // schema-2 validation is strict; record the real demand, don't fake it
@@ -276,30 +331,56 @@ mod tests {
         }
 
         // unknown id -> clean miss, still receipted
-        let miss = host.call(&ctx, "cn", "get", serde_json::json!({"id": "NOPE"})).expect("miss");
+        let miss = host
+            .call(&ctx, "cn", "get", serde_json::json!({"id": "NOPE"}))
+            .expect("miss");
         assert_eq!(miss.output["found"], false);
 
         // context_receipt: deterministic body+hash over the test store
-        let cr = host.call(&ctx, "cn", "context_receipt",
-            serde_json::json!({"project": "wave5-test"})).expect("context_receipt");
+        let cr = host
+            .call(
+                &ctx,
+                "cn",
+                "context_receipt",
+                serde_json::json!({"project": "wave5-test"}),
+            )
+            .expect("context_receipt");
         assert_eq!(cr.output["context_hash"].as_str().unwrap().len(), 64);
         assert!(cr.output["body"].as_str().unwrap().contains("wave5-test"));
 
         // deploy_issue/verify roundtrip with an ephemeral TEST key file
         let key_path = TEST_DIR.get().unwrap().path().join("deploy-test.key");
         std::fs::write(&key_path, "11".repeat(32)).unwrap();
-        let ctx2 = CallContext::new("cn-test", vec!["cn.write".to_string(), "cn.deploy".to_string()]);
+        let ctx2 = CallContext::new(
+            "cn-test",
+            vec!["cn.write".to_string(), "cn.deploy".to_string()],
+        );
         let issued = host.call(&ctx2, "cn", "deploy_issue",
             serde_json::json!({"operator_name": "wave5-test", "key_path": key_path.to_str().unwrap()}))
             .expect("deploy_issue");
         let manifest = issued.output["manifest"].as_str().unwrap().to_string();
         assert!(manifest.contains("TEST-KEY"), "TEST-KEY stamp preserved");
-        let verified = host.call(&ctx, "cn", "deploy_verify",
-            serde_json::json!({"manifest": manifest})).expect("deploy_verify");
-        assert_eq!(verified.output["verdict"], "MATCH", "{:?}", verified.output["detail"]);
+        let verified = host
+            .call(
+                &ctx,
+                "cn",
+                "deploy_verify",
+                serde_json::json!({"manifest": manifest}),
+            )
+            .expect("deploy_verify");
+        assert_eq!(
+            verified.output["verdict"], "MATCH",
+            "{:?}",
+            verified.output["detail"]
+        );
         // tampered manifest must not MATCH
-        let bad = host.call(&ctx, "cn", "deploy_verify",
-            serde_json::json!({"manifest": "{\"signature\":\"00\",\"public_key\":\"00\"}"}))
+        let bad = host
+            .call(
+                &ctx,
+                "cn",
+                "deploy_verify",
+                serde_json::json!({"manifest": "{\"signature\":\"00\",\"public_key\":\"00\"}"}),
+            )
             .expect("deploy_verify bad");
         assert_eq!(bad.output["verdict"], "UNKNOWN");
 

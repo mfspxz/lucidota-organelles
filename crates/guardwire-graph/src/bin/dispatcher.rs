@@ -1514,7 +1514,6 @@ fn main() -> ExitCode {
     }
 }
 
-
 /// Rows 290/291 production consumer: normalize one provider failure
 /// through the adapter tables into the typed ToolError contract and
 /// print the agent projection (developer fields absent by
@@ -1554,9 +1553,8 @@ fn provider_error_mode(args: &Args) -> ExitCode {
             )
         }
         None => {
-            let detail = format!(
-                "provider {provider:?} status {status} unplaced by adapter tables"
-            );
+            let detail =
+                format!("provider {provider:?} status {status} unplaced by adapter tables");
             (
                 false,
                 json!({"ok": false, "provider": provider, "status": status,
@@ -1567,7 +1565,10 @@ fn provider_error_mode(args: &Args) -> ExitCode {
     };
     if let Some(ledger) = &args.ledger {
         let sink = ReceiptSink::new(ledger);
-        let principal = args.principal.clone().unwrap_or_else(|| "dispatcher".into());
+        let principal = args
+            .principal
+            .clone()
+            .unwrap_or_else(|| "dispatcher".into());
         let run_id = format!("provider-error-{provider}-{status}");
         if let Err(e) = sink.record_pipeline_outcome(&run_id, &principal, word, &body.to_string()) {
             eprintln!("dispatcher provider-error: recording outcome: {e}");
@@ -1575,7 +1576,11 @@ fn provider_error_mode(args: &Args) -> ExitCode {
         }
     }
     println!("{body}");
-    if ok { ExitCode::SUCCESS } else { ExitCode::from(2) }
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(2)
+    }
 }
 
 /// The boundary a host config declares, read minimally by the

@@ -1,7 +1,7 @@
 //! ref-union-find (codon `uf`) — inventory A22 union-find clustering
 //! (pattern-analysis-10x/waves/w2/rust/src/cluster.rs:12-83, verbatim logic)
 //! + A06 connected components (waves/w1/src/analytics.rs:59-110, adapted
-//! Graph->(n,edges); size-desc renumbering unchanged). ReadOnly, Proven.
+//!   Graph->(n,edges); size-desc renumbering unchanged). ReadOnly, Proven.
 use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
 use organelle_manifest::{
     Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence,

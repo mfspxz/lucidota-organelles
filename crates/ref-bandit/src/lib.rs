@@ -4,39 +4,66 @@ use organelle_manifest::{
     Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence,
     MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
 };
-use serde::Serialize;
 use serde_json::Value;
 use std::sync::Arc;
-fn err(msg: impl Into<String>) -> OrganelleError { OrganelleError::new("rejected", msg) }
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
 
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("string array required"))?
-        .iter().map(|x| x.as_str().map(|s| s.to_string())
-            .ok_or_else(|| err("string array required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("string array required"))?
+        .iter()
+        .map(|x| {
+            x.as_str()
+                .map(|s| s.to_string())
+                .ok_or_else(|| err("string array required"))
+        })
+        .collect()
 }
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("number array required"))?
-        .iter().map(|x| x.as_f64().filter(|f| f.is_finite())
-            .ok_or_else(|| err("finite numbers required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("number array required"))?
+        .iter()
+        .map(|x| {
+            x.as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| err("finite numbers required"))
+        })
+        .collect()
 }
 
 // ---- CPython random.Random exact port (int seeds only; str/bytes seeds
 // hash via sha512 in CPython and are rejected at the input boundary). ----
-pub struct PyRandom { mt: [u32; 624], idx: usize, gauss_next: Option<f64> }
+pub struct PyRandom {
+    mt: [u32; 624],
+    idx: usize,
+    gauss_next: Option<f64>,
+}
 impl PyRandom {
     pub fn new(seed: i128) -> Self {
-        let mut r = PyRandom { mt: [0; 624], idx: 624, gauss_next: None };
+        let mut r = PyRandom {
+            mt: [0; 624],
+            idx: 624,
+            gauss_next: None,
+        };
         let mut key: Vec<u32> = Vec::new();
         let mut s = seed.unsigned_abs();
-        if s == 0 { key.push(0); }
-        while s > 0 { key.push((s & 0xffff_ffff) as u32); s >>= 32; }
+        if s == 0 {
+            key.push(0);
+        }
+        while s > 0 {
+            key.push((s & 0xffff_ffff) as u32);
+            s >>= 32;
+        }
         r.init_by_array(&key);
         r
     }
     fn init_genrand(&mut self, s: u32) {
         self.mt[0] = s;
         for i in 1..624 {
-            self.mt[i] = 1812433253u32.wrapping_mul(self.mt[i-1] ^ (self.mt[i-1] >> 30))
+            self.mt[i] = 1812433253u32
+                .wrapping_mul(self.mt[i - 1] ^ (self.mt[i - 1] >> 30))
                 .wrapping_add(i as u32);
         }
         self.idx = 624;
@@ -45,37 +72,55 @@ impl PyRandom {
         self.init_genrand(19650218);
         let (mut i, mut j) = (1usize, 0usize);
         for _ in 0..624.max(key.len()) {
-            self.mt[i] = (self.mt[i] ^ ((self.mt[i-1] ^ (self.mt[i-1] >> 30)).wrapping_mul(1664525)))
-                .wrapping_add(key[j]).wrapping_add(j as u32);
-            i += 1; j += 1;
-            if i >= 624 { self.mt[0] = self.mt[623]; i = 1; }
-            if j >= key.len() { j = 0; }
+            self.mt[i] = (self.mt[i]
+                ^ ((self.mt[i - 1] ^ (self.mt[i - 1] >> 30)).wrapping_mul(1664525)))
+            .wrapping_add(key[j])
+            .wrapping_add(j as u32);
+            i += 1;
+            j += 1;
+            if i >= 624 {
+                self.mt[0] = self.mt[623];
+                i = 1;
+            }
+            if j >= key.len() {
+                j = 0;
+            }
         }
         for _ in 0..623 {
-            self.mt[i] = (self.mt[i] ^ ((self.mt[i-1] ^ (self.mt[i-1] >> 30)).wrapping_mul(1566083941)))
-                .wrapping_sub(i as u32);
+            self.mt[i] = (self.mt[i]
+                ^ ((self.mt[i - 1] ^ (self.mt[i - 1] >> 30)).wrapping_mul(1566083941)))
+            .wrapping_sub(i as u32);
             i += 1;
-            if i >= 624 { self.mt[0] = self.mt[623]; i = 1; }
+            if i >= 624 {
+                self.mt[0] = self.mt[623];
+                i = 1;
+            }
         }
         self.mt[0] = 0x8000_0000;
     }
     pub fn genrand_uint32(&mut self) -> u32 {
         if self.idx >= 624 {
             for i in 0..624 {
-                let y = (self.mt[i] & 0x8000_0000) | (self.mt[(i+1) % 624] & 0x7fff_ffff);
-                self.mt[i] = self.mt[(i+397) % 624] ^ (y >> 1)
-                    ^ if y & 1 == 1 { 0x9908_b0df } else { 0 };
+                let y = (self.mt[i] & 0x8000_0000) | (self.mt[(i + 1) % 624] & 0x7fff_ffff);
+                self.mt[i] =
+                    self.mt[(i + 397) % 624] ^ (y >> 1) ^ if y & 1 == 1 { 0x9908_b0df } else { 0 };
             }
             self.idx = 0;
         }
         let mut y = self.mt[self.idx];
         self.idx += 1;
-        y ^= y >> 11; y ^= (y << 7) & 0x9d2c_5680; y ^= (y << 15) & 0xefc6_0000; y ^= y >> 18;
+        y ^= y >> 11;
+        y ^= (y << 7) & 0x9d2c_5680;
+        y ^= (y << 15) & 0xefc6_0000;
+        y ^= y >> 18;
         y
     }
     pub fn getrandbits(&mut self, k: u32) -> u64 {
-        if k <= 32 { (self.genrand_uint32() >> (32 - k)) as u64 }
-        else { ((self.genrand_uint32() as u64) << 32) | self.genrand_uint32() as u64 }
+        if k <= 32 {
+            (self.genrand_uint32() >> (32 - k)) as u64
+        } else {
+            ((self.genrand_uint32() as u64) << 32) | self.genrand_uint32() as u64
+        }
     }
     pub fn random(&mut self) -> f64 {
         let a = (self.genrand_uint32() >> 5) as f64;
@@ -83,11 +128,18 @@ impl PyRandom {
         (a * 67108864.0 + b) / 9007199254740992.0
     }
     pub fn randbelow(&mut self, n: usize) -> usize {
-        let k = (usize::BITS - n.leading_zeros()) as u32;
-        loop { let r = self.getrandbits(k) as usize; if r < n { return r; } }
+        let k = usize::BITS - n.leading_zeros();
+        loop {
+            let r = self.getrandbits(k) as usize;
+            if r < n {
+                return r;
+            }
+        }
     }
     pub fn gauss(&mut self, mu: f64, sigma: f64) -> f64 {
-        if let Some(z) = self.gauss_next.take() { return mu + z * sigma; }
+        if let Some(z) = self.gauss_next.take() {
+            return mu + z * sigma;
+        }
         let z = self.random() * std::f64::consts::TAU;
         let g2rad = (-2.0 * (1.0 - self.random()).ln()).sqrt();
         self.gauss_next = Some(z.sin() * g2rad);
@@ -101,13 +153,17 @@ impl PyRandom {
             let ccc = alpha + ainv;
             loop {
                 let u1 = self.random();
-                if !(1e-7 < u1 && u1 < 0.9999999) { continue; }
+                if !(1e-7 < u1 && u1 < 0.9999999) {
+                    continue;
+                }
                 let u2 = 1.0 - self.random();
                 let v = (u1 / (1.0 - u1)).ln() / ainv;
                 let x = alpha * v.exp();
                 let z = u1 * u1 * u2;
                 let r = bbb + ccc * v - x;
-                if r + SG_MAGICCONST - 4.5 * z >= 0.0 || r >= z.ln() { return x * beta; }
+                if r + SG_MAGICCONST - 4.5 * z >= 0.0 || r >= z.ln() {
+                    return x * beta;
+                }
             }
         } else if alpha == 1.0 {
             -(1.0 - self.random()).ln() * beta
@@ -116,16 +172,29 @@ impl PyRandom {
                 let u = self.random();
                 let b = (std::f64::consts::E + alpha) / std::f64::consts::E;
                 let p = b * u;
-                let x = if p <= 1.0 { p.powf(1.0 / alpha) } else { -((b - p) / alpha).ln() };
+                let x = if p <= 1.0 {
+                    p.powf(1.0 / alpha)
+                } else {
+                    -((b - p) / alpha).ln()
+                };
                 let u1 = self.random();
-                if p > 1.0 { if u1 <= x.powf(alpha - 1.0) { return x * beta; } }
-                else if u1 <= (-x).exp() { return x * beta; }
+                if p > 1.0 {
+                    if u1 <= x.powf(alpha - 1.0) {
+                        return x * beta;
+                    }
+                } else if u1 <= (-x).exp() {
+                    return x * beta;
+                }
             }
         }
     }
     pub fn betavariate(&mut self, alpha: f64, beta: f64) -> f64 {
         let y = self.gammavariate(alpha, 1.0);
-        if y != 0.0 { y / (y + self.gammavariate(beta, 1.0)) } else { 0.0 }
+        if y != 0.0 {
+            y / (y + self.gammavariate(beta, 1.0))
+        } else {
+            0.0
+        }
     }
 }
 
@@ -138,7 +207,10 @@ fn policy_from(input: &Value) -> Policy {
     if let Some(o) = input["policy"].as_object() {
         for (k, v) in o {
             if let Some(a) = v.as_array().filter(|a| a.len() == 2) {
-                p.insert(k.clone(), [a[0].as_f64().unwrap_or(0.0), a[1].as_f64().unwrap_or(0.0)]);
+                p.insert(
+                    k.clone(),
+                    [a[0].as_f64().unwrap_or(0.0), a[1].as_f64().unwrap_or(0.0)],
+                );
             }
         }
     }
@@ -146,32 +218,48 @@ fn policy_from(input: &Value) -> Policy {
 }
 fn reward(policy: &Policy, a: &str) -> f64 {
     let s = policy.get(a).copied().unwrap_or([0.0, 0.0]);
-    if s[1] != 0.0 { s[0] / s[1] } else { 0.0 }
+    if s[1] != 0.0 {
+        s[0] / s[1]
+    } else {
+        0.0
+    }
 }
 fn policy_json(policy: &Policy) -> Value {
     let mut keys: Vec<&String> = policy.keys().collect();
     keys.sort();
     let mut o = serde_json::Map::new();
-    for k in keys { o.insert(k.clone(), serde_json::json!(policy[k])); }
+    for k in keys {
+        o.insert(k.clone(), serde_json::json!(policy[k]));
+    }
     Value::Object(o)
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     let mut policy = policy_from(input);
     match op {
         "update" => {
-            for u in input["updates"].as_array().ok_or_else(|| err("updates required"))? {
-                let action = u["action_id"].as_str().ok_or_else(|| err("action_id required"))?;
+            for u in input["updates"]
+                .as_array()
+                .ok_or_else(|| err("updates required"))?
+            {
+                let action = u["action_id"]
+                    .as_str()
+                    .ok_or_else(|| err("action_id required"))?;
                 let r = u["reward"].as_f64().ok_or_else(|| err("reward required"))?;
                 let s = policy.entry(action.to_string()).or_insert([0.0, 0.0]);
-                s[0] += r; s[1] += 1.0;
+                s[0] += r;
+                s[1] += 1.0;
             }
-            let rewards: serde_json::Map<String, Value> = policy.keys()
-                .map(|k| (k.clone(), serde_json::json!(reward(&policy, k)))).collect();
+            let rewards: serde_json::Map<String, Value> = policy
+                .keys()
+                .map(|k| (k.clone(), serde_json::json!(reward(&policy, k))))
+                .collect();
             Ok(serde_json::json!({"policy": policy_json(&policy), "rewards": rewards}))
         }
         "select" => {
             let actions = str_list(&input["actions"])?;
-            if actions.is_empty() { return Err(err("actions required")); }
+            if actions.is_empty() {
+                return Err(err("actions required"));
+            }
             let algorithm = input["algorithm"].as_str().unwrap_or("linucb");
             let epsilon = input["epsilon"].as_f64().unwrap_or(0.1);
             let seed = input["seed"].as_i64().unwrap_or(7);
@@ -191,8 +279,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 best.unwrap().0
             } else {
                 let scale = match input["context"].as_object() {
-                    Some(o) if !o.is_empty() => o.values()
-                        .map(|v| { let x = v.as_f64().unwrap_or(0.0); x * x }).sum::<f64>().sqrt(),
+                    Some(o) if !o.is_empty() => o
+                        .values()
+                        .map(|v| {
+                            let x = v.as_f64().unwrap_or(0.0);
+                            x * x
+                        })
+                        .sum::<f64>()
+                        .sqrt(),
                     _ => 1.0,
                 };
                 let mut best: Option<(String, f64)> = None;
@@ -231,12 +325,27 @@ Contract { op: "select".to_string(), description: "LinUCB-lite/Thompson/epsilon-
             algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
     }
 }
-pub struct Wrapped { manifest: OrganelleManifest }
-pub fn organelle() -> Arc<dyn Organelle> { Arc::new(Wrapped { manifest: manifest() }) }
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
 impl Organelle for Wrapped {
-    fn manifest(&self) -> OrganelleManifest { self.manifest.clone() }
-    fn handle(&self, _ctx: &CallContext, _host: &dyn HostRef, op: &str, input: Value)
-        -> Result<Value, OrganelleError> { handle_op(op, &input) }
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
 }
 #[cfg(test)]
 mod tests {

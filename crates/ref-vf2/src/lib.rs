@@ -4,77 +4,149 @@ use organelle_manifest::{
     Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence,
     MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
 };
-use serde::Serialize;
 use serde_json::Value;
 use std::sync::Arc;
-fn err(msg: impl Into<String>) -> OrganelleError { OrganelleError::new("rejected", msg) }
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
 
 // ---- Graph shim: same fields/methods the ported code uses, built from
 // explicit (n, edges[, node_types, type_names, node_ids]) input. ----
 pub const GRAPH_CODE: u8 = 0;
 pub const GRAPH_KNOWLEDGE: u8 = 1;
 pub fn predicate_name(id: u8) -> &'static str {
-    match id { 0 => "defines", 1 => "listed_in", 2 => "parent",
-        3 => "contains_link", 4 => "imports", 5 => "contains", _ => "?" }
+    match id {
+        0 => "defines",
+        1 => "listed_in",
+        2 => "parent",
+        3 => "contains_link",
+        4 => "imports",
+        5 => "contains",
+        _ => "?",
+    }
 }
 #[derive(Debug, Clone)]
-pub struct NodeMeta { pub id: String, pub graph: u8, pub type_id: u8, pub status: String }
+pub struct NodeMeta {
+    pub id: String,
+    pub graph: u8,
+    pub type_id: u8,
+    pub status: String,
+}
 pub struct Graph {
-    pub nodes: Vec<NodeMeta>, pub type_names: Vec<String>,
+    pub nodes: Vec<NodeMeta>,
+    pub type_names: Vec<String>,
     pub edges: Vec<(u32, u32, u8)>,
-    pub und_simple: Vec<Vec<u32>>, pub und_typed: Vec<Vec<(u32, u8)>>,
+    pub und_simple: Vec<Vec<u32>>,
+    pub und_typed: Vec<Vec<(u32, u8)>>,
 }
 impl Graph {
-    pub fn n_nodes(&self) -> usize { self.nodes.len() }
-    pub fn und_degree(&self, v: usize) -> usize { self.und_simple[v].len() }
+    pub fn n_nodes(&self) -> usize {
+        self.nodes.len()
+    }
+    pub fn und_degree(&self, v: usize) -> usize {
+        self.und_simple[v].len()
+    }
     pub fn type_name(&self, v: usize) -> &str {
-        self.type_names.get(self.nodes[v].type_id as usize).map(|s| s.as_str()).unwrap_or("?")
+        self.type_names
+            .get(self.nodes[v].type_id as usize)
+            .map(|s| s.as_str())
+            .unwrap_or("?")
     }
 }
 fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
     let n = input["n"].as_u64().ok_or_else(|| err("n required"))? as usize;
-    if n > 1_000_000 { return Err(err("n out of range")); }
+    if n > 1_000_000 {
+        return Err(err("n out of range"));
+    }
     let mut edges: Vec<(u32, u32, u8)> = Vec::new();
-    for e in input["edges"].as_array().ok_or_else(|| err("edges required"))? {
-        let a = e.as_array().filter(|a| a.len() == 2 || a.len() == 3)
+    for e in input["edges"]
+        .as_array()
+        .ok_or_else(|| err("edges required"))?
+    {
+        let a = e
+            .as_array()
+            .filter(|a| a.len() == 2 || a.len() == 3)
             .ok_or_else(|| err("edge must be [a,b] or [a,b,pred]"))?;
         let (x, y) = (a[0].as_u64(), a[1].as_u64());
-        let p = if a.len() == 3 { a[2].as_u64().unwrap_or(0) as u8 } else { 0 };
+        let p = if a.len() == 3 {
+            a[2].as_u64().unwrap_or(0) as u8
+        } else {
+            0
+        };
         match (x, y) {
             (Some(x), Some(y)) if (x as usize) < n && (y as usize) < n => {
-                if x != y { edges.push((x as u32, y as u32, p)); }
+                if x != y {
+                    edges.push((x as u32, y as u32, p));
+                }
             }
             _ => return Err(err("edge out of range")),
         }
     }
-    edges.sort_unstable(); edges.dedup();
-    let types: Vec<u8> = input["node_types"].as_array()
+    edges.sort_unstable();
+    edges.dedup();
+    let types: Vec<u8> = input["node_types"]
+        .as_array()
         .map(|a| a.iter().map(|v| v.as_u64().unwrap_or(0) as u8).collect())
         .unwrap_or_default();
-    let ids: Vec<String> = input["node_ids"].as_array()
-        .map(|a| a.iter().map(|v| v.as_str().unwrap_or("").to_string()).collect())
+    let ids: Vec<String> = input["node_ids"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|v| v.as_str().unwrap_or("").to_string())
+                .collect()
+        })
         .unwrap_or_default();
-    let nodes = (0..n).map(|i| NodeMeta {
-        id: ids.get(i).cloned().unwrap_or_else(|| i.to_string()),
-        graph: 0, type_id: types.get(i).copied().unwrap_or(0), status: String::new(),
-    }).collect();
-    let type_names: Vec<String> = input["type_names"].as_array()
-        .map(|a| a.iter().map(|v| v.as_str().unwrap_or("?").to_string()).collect())
+    let nodes = (0..n)
+        .map(|i| NodeMeta {
+            id: ids.get(i).cloned().unwrap_or_else(|| i.to_string()),
+            graph: 0,
+            type_id: types.get(i).copied().unwrap_or(0),
+            status: String::new(),
+        })
+        .collect();
+    let type_names: Vec<String> = input["type_names"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|v| v.as_str().unwrap_or("?").to_string())
+                .collect()
+        })
         .unwrap_or_else(|| vec!["?".to_string()]);
     let mut und_typed: Vec<Vec<(u32, u8)>> = vec![Vec::new(); n];
-    for &(s, o, p) in &edges { und_typed[s as usize].push((o, p)); und_typed[o as usize].push((s, p)); }
+    for &(s, o, p) in &edges {
+        und_typed[s as usize].push((o, p));
+        und_typed[o as usize].push((s, p));
+    }
     let mut und_simple = Vec::with_capacity(n);
     for adj in und_typed.iter_mut() {
-        adj.sort_unstable(); adj.dedup();
+        adj.sort_unstable();
+        adj.dedup();
         let mut simple: Vec<u32> = adj.iter().map(|&(v, _)| v).collect();
-        simple.dedup(); und_simple.push(simple);
+        simple.dedup();
+        und_simple.push(simple);
     }
-    Ok(Graph { nodes, type_names, edges, und_simple, und_typed })
+    Ok(Graph {
+        nodes,
+        type_names,
+        edges,
+        und_simple,
+        und_typed,
+    })
 }
 fn series_from_input(input: &Value) -> Result<Vec<f64>, OrganelleError> {
-    let a = input["series"].as_array().ok_or_else(|| err("series required"))?;
-    if a.len() > 1_000_000 { return Err(err("series too long")); }
-    a.iter().map(|v| v.as_f64().filter(|x| x.is_finite()).ok_or_else(|| err("series must be finite numbers"))).collect()
+    let a = input["series"]
+        .as_array()
+        .ok_or_else(|| err("series required"))?;
+    if a.len() > 1_000_000 {
+        return Err(err("series too long"));
+    }
+    a.iter()
+        .map(|v| {
+            v.as_f64()
+                .filter(|x| x.is_finite())
+                .ok_or_else(|| err("series must be finite numbers"))
+        })
+        .collect()
 }
 // VF2-style subgraph matching with typed pruning (R1 §1.5).
 //
@@ -89,7 +161,6 @@ fn series_from_input(input: &Value) -> Result<Vec<f64>, OrganelleError> {
 // neighbours (with predicate match when constrained), anti-edges, and
 // monotone order. Pattern nodes are visited in a static order (degree
 // desc, then constraint count desc) computed once.
-
 
 #[derive(Debug, Clone)]
 pub struct PatternNode {
@@ -155,7 +226,12 @@ pub fn vf2_match(g: &Graph, pattern: &Pattern, cap: usize, sample_cap: usize) ->
         let da = pattern.neighbours(a).len();
         let db = pattern.neighbours(b).len();
         db.cmp(&da)
-            .then(pattern.nodes[b].types.is_some().cmp(&pattern.nodes[a].types.is_some()))
+            .then(
+                pattern.nodes[b]
+                    .types
+                    .is_some()
+                    .cmp(&pattern.nodes[a].types.is_some()),
+            )
             .then(a.cmp(&b))
     });
     // Position of each pattern node in the visit order.
@@ -333,13 +409,7 @@ fn intersect_sorted(a: &[u32], b: &[u32]) -> Vec<u32> {
 /// Feasibility of mapping pattern node `p` to target `t`, given the current
 /// partial mapping: adjacency (with predicate) to mapped neighbours,
 /// anti-edges to mapped non-neighbours.
-fn feasible(
-    g: &Graph,
-    pattern: &Pattern,
-    mapping: &[Option<u32>],
-    p: usize,
-    t: u32,
-) -> bool {
+fn feasible(g: &Graph, pattern: &Pattern, mapping: &[Option<u32>], p: usize, t: u32) -> bool {
     let t_adj = &g.und_typed[t as usize];
     let t_simple = &g.und_simple[t as usize];
     // Neighbours already mapped must be adjacent (predicate-respecting).
@@ -369,30 +439,67 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "match" => {
             let g = graph_from_input(input)?;
             let pat = &input["pattern"];
-            let nodes = pat["nodes"].as_array().ok_or_else(|| err("pattern.nodes required"))?;
-            if nodes.is_empty() || nodes.len() > 16 { return Err(err("pattern 1..=16 nodes")); }
+            let nodes = pat["nodes"]
+                .as_array()
+                .ok_or_else(|| err("pattern.nodes required"))?;
+            if nodes.is_empty() || nodes.len() > 16 {
+                return Err(err("pattern 1..=16 nodes"));
+            }
             let pattern = Pattern {
-                nodes: nodes.iter().map(|nd| PatternNode {
-                    types: nd["types"].as_array().map(|a| a.iter().map(|v| v.as_u64().unwrap_or(0) as u8).collect()),
-                    min_degree: nd["min_degree"].as_u64().map(|v| v as usize),
-                }).collect(),
-                edges: pat["edges"].as_array().map(|a| a.iter().filter_map(|e| {
-                    let e = e.as_array()?; Some((e[0].as_u64()? as usize, e[1].as_u64()? as usize,
-                        e.get(2).and_then(|v| v.as_u64()).map(|v| v as u8)))
-                }).collect()).unwrap_or_default(),
-                non_edges: pat["non_edges"].as_array().map(|a| a.iter().filter_map(|e| {
-                    let e = e.as_array()?; Some((e[0].as_u64()? as usize, e[1].as_u64()? as usize))
-                }).collect()).unwrap_or_default(),
+                nodes: nodes
+                    .iter()
+                    .map(|nd| PatternNode {
+                        types: nd["types"]
+                            .as_array()
+                            .map(|a| a.iter().map(|v| v.as_u64().unwrap_or(0) as u8).collect()),
+                        min_degree: nd["min_degree"].as_u64().map(|v| v as usize),
+                    })
+                    .collect(),
+                edges: pat["edges"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|e| {
+                                let e = e.as_array()?;
+                                Some((
+                                    e[0].as_u64()? as usize,
+                                    e[1].as_u64()? as usize,
+                                    e.get(2).and_then(|v| v.as_u64()).map(|v| v as u8),
+                                ))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                non_edges: pat["non_edges"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|e| {
+                                let e = e.as_array()?;
+                                Some((e[0].as_u64()? as usize, e[1].as_u64()? as usize))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
                 monotone: pat["monotone"].as_bool().unwrap_or(false),
             };
-            if pattern.edges.iter().any(|&(a, b, _)| a >= nodes.len() || b >= nodes.len())
-                || pattern.non_edges.iter().any(|&(a, b)| a >= nodes.len() || b >= nodes.len()) {
+            if pattern
+                .edges
+                .iter()
+                .any(|&(a, b, _)| a >= nodes.len() || b >= nodes.len())
+                || pattern
+                    .non_edges
+                    .iter()
+                    .any(|&(a, b)| a >= nodes.len() || b >= nodes.len())
+            {
                 return Err(err("pattern edge out of range"));
             }
             let cap = input["cap"].as_u64().unwrap_or(100_000) as usize;
             let sample_cap = input["sample_cap"].as_u64().unwrap_or(10) as usize;
             let r = vf2_match(&g, &pattern, cap, sample_cap);
-            Ok(serde_json::json!({"count": r.count, "truncated": r.truncated, "samples": r.samples}))
+            Ok(
+                serde_json::json!({"count": r.count, "truncated": r.truncated, "samples": r.samples}),
+            )
         }
         _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
@@ -401,23 +508,53 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
-        name: "vf2".to_string(), codon: "vf".to_string(),
-        version: "1.0.0".to_string(), description: "Reference VF2 subgraph matching organelle (inventory A12)".to_string(),
-        contracts: vec![Contract { op: "match".to_string(), description: "VF2 typed subgraph match count+samples; cap/sample_cap optional".to_string(), input_schema: serde_json::json!({"type":"object","required":["n","edges","pattern"]}), mutation_class: None, required_capability: None }],
-        authority: Authority { mutation_class: MutationClass::ReadOnly,
-            declared_valence: Valence::Proven, required_capability: None,
-            granted_capabilities: vec![] },
+        name: "vf2".to_string(),
+        codon: "vf".to_string(),
+        version: "1.0.0".to_string(),
+        description: "Reference VF2 subgraph matching organelle (inventory A12)".to_string(),
+        contracts: vec![Contract {
+            op: "match".to_string(),
+            description: "VF2 typed subgraph match count+samples; cap/sample_cap optional"
+                .to_string(),
+            input_schema: serde_json::json!({"type":"object","required":["n","edges","pattern"]}),
+            mutation_class: None,
+            required_capability: None,
+        }],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
         transports: Transport::all().to_vec(),
-        receipt_policy: ReceiptPolicy { content_addressed: true,
-            algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
     }
 }
-pub struct Wrapped { manifest: OrganelleManifest }
-pub fn organelle() -> Arc<dyn Organelle> { Arc::new(Wrapped { manifest: manifest() }) }
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
 impl Organelle for Wrapped {
-    fn manifest(&self) -> OrganelleManifest { self.manifest.clone() }
-    fn handle(&self, _ctx: &CallContext, _host: &dyn HostRef, op: &str, input: Value)
-        -> Result<Value, OrganelleError> { handle_op(op, &input) }
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
 }
 #[cfg(test)]
 mod tests {

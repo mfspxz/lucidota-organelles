@@ -8,14 +8,24 @@ fn c1_r035_commit_id_deterministic_and_chained() {
     assert_eq!(id.len(), 64);
     // Child commit binds parent id.
     let vh2 = value_hash_for(&serde_json::json!({"n":2})).unwrap();
-    assert_ne!(commit_id_for("k", &vh2, &id), commit_id_for("k", &vh2, "genesis"));
+    assert_ne!(
+        commit_id_for("k", &vh2, &id),
+        commit_id_for("k", &vh2, "genesis")
+    );
 }
 #[test]
 fn c2_r035_any_field_change_changes_commit_id() {
     let vh = value_hash_for(&serde_json::json!({"n":1})).unwrap();
     let base = commit_id_for("k", &vh, "p");
     assert_ne!(base, commit_id_for("k2", &vh, "p"));
-    assert_ne!(base, commit_id_for("k", &value_hash_for(&serde_json::json!({"n":2})).unwrap(), "p"));
+    assert_ne!(
+        base,
+        commit_id_for(
+            "k",
+            &value_hash_for(&serde_json::json!({"n":2})).unwrap(),
+            "p"
+        )
+    );
     assert_ne!(base, commit_id_for("k", &vh, "p2"));
     // Field-boundary forgery: ("ab","c") vs ("a","bc") as key/parent.
     assert_ne!(commit_id_for("ab", &vh, "c"), commit_id_for("a", &vh, "bc"));

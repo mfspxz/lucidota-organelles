@@ -606,8 +606,12 @@ mod tests {
     #[test]
     fn bootstrap_is_not_go50_lock_s3() {
         let o = InMemoryOntology::bootstrap_core();
-        let overlap: Vec<_> = o.all_terms().iter().map(|t| t.term.as_str())
-            .filter(|t| ontology_core::go50_contains(t)).collect();
+        let overlap: Vec<_> = o
+            .all_terms()
+            .iter()
+            .map(|t| t.term.as_str())
+            .filter(|t| ontology_core::go50_contains(t))
+            .collect();
         assert_eq!(overlap.len(), 4, "divergence changed: {overlap:?}");
         assert!(o.resolve("ENTITY").is_none() && o.resolve("OBJECT").is_some());
     }

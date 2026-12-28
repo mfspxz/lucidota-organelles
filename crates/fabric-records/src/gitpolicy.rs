@@ -242,7 +242,9 @@ impl GitInspector {
             .arg(repo)
             .args(args)
             .output()
-            .map_err(|e| FabricError::TransportFailure(format!("git {} failed: {e}", args.join(" "))))?;
+            .map_err(|e| {
+                FabricError::TransportFailure(format!("git {} failed: {e}", args.join(" ")))
+            })?;
         if !out.status.success() {
             return Err(FabricError::TransportFailure(format!(
                 "git {} failed: {}",
@@ -260,7 +262,9 @@ fn reject_option_injection(value: &str) -> Result<()> {
     if value.starts_with('-') || value.is_empty() {
         return Err(FabricError::InvalidInput {
             field: "git_argument",
-            reason: format!("refusing git argument that looks like an option or is empty: '{value}'"),
+            reason: format!(
+                "refusing git argument that looks like an option or is empty: '{value}'"
+            ),
         });
     }
     Ok(())
@@ -443,7 +447,8 @@ mod tests {
     // --- GitInspector tests against throwaway repos ---
 
     fn fresh_repo(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("rec1-gitpolicy-{name}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("rec1-gitpolicy-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let run = |args: &[&str]| {

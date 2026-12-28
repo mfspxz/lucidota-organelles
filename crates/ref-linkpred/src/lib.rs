@@ -7,7 +7,9 @@ use organelle_manifest::{
 use serde::Serialize;
 use serde_json::Value;
 use std::sync::Arc;
-fn err(msg: impl Into<String>) -> OrganelleError { OrganelleError::new("rejected", msg) }
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
 
 // ---- Graph shim: same fields/methods the ported code uses, built from
 // explicit (n, edges[, node_types, type_names, node_ids]) input. ----
@@ -20,31 +22,56 @@ pub const PRED_CONTAINS_LINK: u8 = 3;
 pub const PRED_IMPORTS: u8 = 4;
 pub const PRED_CONTAINS: u8 = 5;
 pub fn predicate_name(id: u8) -> &'static str {
-    match id { 0 => "defines", 1 => "listed_in", 2 => "parent",
-        3 => "contains_link", 4 => "imports", 5 => "contains", _ => "?" }
+    match id {
+        0 => "defines",
+        1 => "listed_in",
+        2 => "parent",
+        3 => "contains_link",
+        4 => "imports",
+        5 => "contains",
+        _ => "?",
+    }
 }
 pub fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut s = String::with_capacity(bytes.len() * 2);
-    for &b in bytes { s.push(HEX[(b >> 4) as usize] as char); s.push(HEX[(b & 15) as usize] as char); }
+    for &b in bytes {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 15) as usize] as char);
+    }
     s
 }
 #[derive(Debug, Clone)]
-pub struct NodeMeta { pub id: String, pub graph: u8, pub type_id: u8, pub status: String }
+pub struct NodeMeta {
+    pub id: String,
+    pub graph: u8,
+    pub type_id: u8,
+    pub status: String,
+}
 pub struct Graph {
-    pub nodes: Vec<NodeMeta>, pub type_names: Vec<String>,
+    pub nodes: Vec<NodeMeta>,
+    pub type_names: Vec<String>,
     pub edges: Vec<(u32, u32, u8)>,
-    pub und_simple: Vec<Vec<u32>>, pub und_typed: Vec<Vec<(u32, u8)>>,
+    pub und_simple: Vec<Vec<u32>>,
+    pub und_typed: Vec<Vec<(u32, u8)>>,
 }
 impl Graph {
-    pub fn n_nodes(&self) -> usize { self.nodes.len() }
-    pub fn und_degree(&self, v: usize) -> usize { self.und_simple[v].len() }
+    pub fn n_nodes(&self) -> usize {
+        self.nodes.len()
+    }
+    pub fn und_degree(&self, v: usize) -> usize {
+        self.und_simple[v].len()
+    }
     pub fn type_name(&self, v: usize) -> &str {
-        self.type_names.get(self.nodes[v].type_id as usize).map(|s| s.as_str()).unwrap_or("?")
+        self.type_names
+            .get(self.nodes[v].type_id as usize)
+            .map(|s| s.as_str())
+            .unwrap_or("?")
     }
     pub fn edge_stable_id(subject: &str, predicate: &str, object: &str) -> String {
         use sha2::Digest;
-        let canon = serde_json::json!({"object": object, "predicate": predicate, "subject": subject});
+        let canon =
+            serde_json::json!({"object": object, "predicate": predicate, "subject": subject});
         let mut h = sha2::Sha256::new();
         h.update(canon.to_string().as_bytes());
         hex_encode(&h.finalize())
@@ -52,53 +79,105 @@ impl Graph {
 }
 fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
     let n = input["n"].as_u64().ok_or_else(|| err("n required"))? as usize;
-    if n > 1_000_000 { return Err(err("n out of range")); }
+    if n > 1_000_000 {
+        return Err(err("n out of range"));
+    }
     let mut edges: Vec<(u32, u32, u8)> = Vec::new();
-    for e in input["edges"].as_array().ok_or_else(|| err("edges required"))? {
-        let a = e.as_array().filter(|a| a.len() == 2 || a.len() == 3)
+    for e in input["edges"]
+        .as_array()
+        .ok_or_else(|| err("edges required"))?
+    {
+        let a = e
+            .as_array()
+            .filter(|a| a.len() == 2 || a.len() == 3)
             .ok_or_else(|| err("edge must be [a,b] or [a,b,pred]"))?;
         let (x, y) = (a[0].as_u64(), a[1].as_u64());
-        let p = if a.len() == 3 { a[2].as_u64().unwrap_or(0) as u8 } else { 0 };
+        let p = if a.len() == 3 {
+            a[2].as_u64().unwrap_or(0) as u8
+        } else {
+            0
+        };
         match (x, y) {
             (Some(x), Some(y)) if (x as usize) < n && (y as usize) < n => {
-                if x != y { edges.push((x as u32, y as u32, p)); }
+                if x != y {
+                    edges.push((x as u32, y as u32, p));
+                }
             }
             _ => return Err(err("edge out of range")),
         }
     }
-    edges.sort_unstable(); edges.dedup();
-    let types: Vec<u8> = input["node_types"].as_array()
+    edges.sort_unstable();
+    edges.dedup();
+    let types: Vec<u8> = input["node_types"]
+        .as_array()
         .map(|a| a.iter().map(|v| v.as_u64().unwrap_or(0) as u8).collect())
         .unwrap_or_default();
-    let ids: Vec<String> = input["node_ids"].as_array()
-        .map(|a| a.iter().map(|v| v.as_str().unwrap_or("").to_string()).collect())
+    let ids: Vec<String> = input["node_ids"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|v| v.as_str().unwrap_or("").to_string())
+                .collect()
+        })
         .unwrap_or_default();
-    let nodes = (0..n).map(|i| NodeMeta {
-        id: ids.get(i).cloned().unwrap_or_else(|| i.to_string()),
-        graph: 0, type_id: types.get(i).copied().unwrap_or(0), status: String::new(),
-    }).collect();
-    let type_names: Vec<String> = input["type_names"].as_array()
-        .map(|a| a.iter().map(|v| v.as_str().unwrap_or("?").to_string()).collect())
+    let nodes = (0..n)
+        .map(|i| NodeMeta {
+            id: ids.get(i).cloned().unwrap_or_else(|| i.to_string()),
+            graph: 0,
+            type_id: types.get(i).copied().unwrap_or(0),
+            status: String::new(),
+        })
+        .collect();
+    let type_names: Vec<String> = input["type_names"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|v| v.as_str().unwrap_or("?").to_string())
+                .collect()
+        })
         .unwrap_or_else(|| vec!["?".to_string()]);
     let mut und_typed: Vec<Vec<(u32, u8)>> = vec![Vec::new(); n];
-    for &(s, o, p) in &edges { und_typed[s as usize].push((o, p)); und_typed[o as usize].push((s, p)); }
+    for &(s, o, p) in &edges {
+        und_typed[s as usize].push((o, p));
+        und_typed[o as usize].push((s, p));
+    }
     let mut und_simple = Vec::with_capacity(n);
     for adj in und_typed.iter_mut() {
-        adj.sort_unstable(); adj.dedup();
+        adj.sort_unstable();
+        adj.dedup();
         let mut simple: Vec<u32> = adj.iter().map(|&(v, _)| v).collect();
-        simple.dedup(); und_simple.push(simple);
+        simple.dedup();
+        und_simple.push(simple);
     }
-    Ok(Graph { nodes, type_names, edges, und_simple, und_typed })
+    Ok(Graph {
+        nodes,
+        type_names,
+        edges,
+        und_simple,
+        und_typed,
+    })
 }
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("string array required"))?
-        .iter().map(|x| x.as_str().map(|s| s.to_string())
-            .ok_or_else(|| err("string array required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("string array required"))?
+        .iter()
+        .map(|x| {
+            x.as_str()
+                .map(|s| s.to_string())
+                .ok_or_else(|| err("string array required"))
+        })
+        .collect()
 }
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("number array required"))?
-        .iter().map(|x| x.as_f64().filter(|f| f.is_finite())
-            .ok_or_else(|| err("finite numbers required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("number array required"))?
+        .iter()
+        .map(|x| {
+            x.as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| err("finite numbers required"))
+        })
+        .collect()
 }
 // Deterministic RNG (xorshift64*) — no external dependency, fixed seeds make
 // every run reproducible. Used for Leiden node order, betweenness source
@@ -271,10 +350,7 @@ fn scores(adj: &[Vec<u32>], a: usize, b: usize) -> (f64, f64, f64, usize) {
 
 /// Generate 2-hop candidate pairs (non-adjacent) with degree + total caps.
 /// Returns (candidates, skipped_hub_pairs, truncated).
-fn candidates(
-    adj: &[Vec<u32>],
-    rng: &mut Rng,
-) -> (Vec<(u32, u32)>, u64, bool) {
+fn candidates(adj: &[Vec<u32>], rng: &mut Rng) -> (Vec<(u32, u32)>, u64, bool) {
     let n = adj.len();
     let mut set: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
     let mut skipped: u64 = 0;
@@ -298,7 +374,11 @@ fn candidates(
                 if w == u || is_adjacent(adj, u, w) {
                     continue;
                 }
-                let (a, b) = if u < w { (u as u32, w as u32) } else { (w as u32, u as u32) };
+                let (a, b) = if u < w {
+                    (u as u32, w as u32)
+                } else {
+                    (w as u32, u as u32)
+                };
                 set.insert((a, b));
                 if set.len() >= CAND_CAP {
                     return (set.into_iter().collect(), skipped, true);
@@ -446,8 +526,7 @@ pub fn evaluate(g: &Graph, seed: u64) -> LinkPredEval {
     };
 
     let models = ["common-neighbours", "adamic-adar", "resource-allocation"];
-    let cols: [fn(&(u32, u32, f64, f64, f64, usize)) -> f64; 3] =
-        [|s| s.2, |s| s.3, |s| s.4];
+    let cols: [fn(&(u32, u32, f64, f64, f64, usize)) -> f64; 3] = [|s| s.2, |s| s.3, |s| s.4];
     let mut evals = Vec::new();
     for (mi, model) in models.iter().enumerate() {
         let (pos, neg) = pos_scores(cols[mi]);
@@ -486,12 +565,7 @@ pub fn evaluate(g: &Graph, seed: u64) -> LinkPredEval {
 }
 
 /// Full-graph predictions: top-N per model over 2-hop candidates.
-pub fn predict(
-    g: &Graph,
-    seed: u64,
-    date: &str,
-    run_id: &str,
-) -> Vec<PredictedLink> {
+pub fn predict(g: &Graph, seed: u64, date: &str, run_id: &str) -> Vec<PredictedLink> {
     let n = g.n_nodes();
     let pairs = undirected_pairs(g);
     let adj = build_adj(n, &pairs);
@@ -505,8 +579,7 @@ pub fn predict(
     }
 
     let models = ["common-neighbours", "adamic-adar", "resource-allocation"];
-    let cols: [fn(&(u32, u32, f64, f64, f64, usize)) -> f64; 3] =
-        [|s| s.2, |s| s.3, |s| s.4];
+    let cols: [fn(&(u32, u32, f64, f64, f64, usize)) -> f64; 3] = [|s| s.2, |s| s.3, |s| s.4];
     let mut out: Vec<PredictedLink> = Vec::new();
     // Dedup across models: keep the best (model, score) per pair by AA rank
     // order — simplest: emit per-model top lists, dedup by pair keeping the
@@ -560,11 +633,19 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let pairs = undirected_pairs(&g);
             let adj = build_adj(g.n_nodes(), &pairs);
             let mut out = Vec::new();
-            for p in input["pairs"].as_array().ok_or_else(|| err("pairs required"))? {
-                let a = p.as_array().filter(|a| a.len() == 2).ok_or_else(|| err("pair [a,b]"))?;
+            for p in input["pairs"]
+                .as_array()
+                .ok_or_else(|| err("pairs required"))?
+            {
+                let a = p
+                    .as_array()
+                    .filter(|a| a.len() == 2)
+                    .ok_or_else(|| err("pair [a,b]"))?;
                 let (x, y) = (a[0].as_u64(), a[1].as_u64());
                 match (x, y) {
-                    (Some(x), Some(y)) if (x as usize) < g.n_nodes() && (y as usize) < g.n_nodes() => {
+                    (Some(x), Some(y))
+                        if (x as usize) < g.n_nodes() && (y as usize) < g.n_nodes() =>
+                    {
                         let (cn, aa, ra, ncn) = scores(&adj, x as usize, y as usize);
                         out.push(serde_json::json!({"a": x, "b": y, "cn": cn,
                             "adamic_adar": aa, "resource_allocation": ra, "common_neighbours": ncn,
@@ -582,8 +663,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let (mut cands, skipped, truncated) = candidates(&adj, &mut rng);
             cands.sort_unstable();
             let sample_cap = input["sample_cap"].as_u64().unwrap_or(20) as usize;
-            let sample: Vec<Value> = cands.iter().take(sample_cap)
-                .map(|&(a, b)| serde_json::json!([a, b])).collect();
+            let sample: Vec<Value> = cands
+                .iter()
+                .take(sample_cap)
+                .map(|&(a, b)| serde_json::json!([a, b]))
+                .collect();
             Ok(serde_json::json!({"n_candidates": cands.len(),
                 "n_skipped_hub": skipped, "truncated": truncated, "sample": sample}))
         }
@@ -597,8 +681,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let date = input["date"].as_str().unwrap_or("unspecified");
             let run_id = input["run_id"].as_str().unwrap_or("unspecified");
             let preds = predict(&g, seed, date, run_id);
-            Ok(serde_json::json!({"predictions": serde_json::to_value(&preds).unwrap(),
-                "n_predictions": preds.len()}))
+            Ok(
+                serde_json::json!({"predictions": serde_json::to_value(&preds).unwrap(),
+                "n_predictions": preds.len()}),
+            )
         }
         _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
@@ -607,26 +693,81 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
-        name: "linkpred".to_string(), codon: "lp".to_string(),
-        version: "1.0.0".to_string(), description: "Reference 2-hop link prediction organelle (inventory A10, A11)".to_string(),
-        contracts: vec![Contract { op: "scores".to_string(), description: "A10 CN/Adamic-Adar/resource-allocation for explicit pairs".to_string(), input_schema: serde_json::json!({"type":"object","required":["n","edges","pairs"]}), mutation_class: None, required_capability: None },
-Contract { op: "candidates".to_string(), description: "A11 hub-capped 2-hop candidate generation; seed/sample_cap optional".to_string(), input_schema: serde_json::json!({"type":"object","required":["n","edges"]}), mutation_class: None, required_capability: None },
-Contract { op: "evaluate".to_string(), description: "Stratified 10% holdout eval: AUC + precision@k per model; seed optional".to_string(), input_schema: serde_json::json!({"type":"object","required":["n","edges"]}), mutation_class: None, required_capability: None },
-Contract { op: "predict".to_string(), description: "Top-200 per model PREDICTED_LINK hypotheses; seed/date/run_id optional".to_string(), input_schema: serde_json::json!({"type":"object","required":["n","edges"]}), mutation_class: None, required_capability: None }],
-        authority: Authority { mutation_class: MutationClass::ReadOnly,
-            declared_valence: Valence::Proven, required_capability: None,
-            granted_capabilities: vec![] },
+        name: "linkpred".to_string(),
+        codon: "lp".to_string(),
+        version: "1.0.0".to_string(),
+        description: "Reference 2-hop link prediction organelle (inventory A10, A11)".to_string(),
+        contracts: vec![
+            Contract {
+                op: "scores".to_string(),
+                description: "A10 CN/Adamic-Adar/resource-allocation for explicit pairs"
+                    .to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["n","edges","pairs"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "candidates".to_string(),
+                description: "A11 hub-capped 2-hop candidate generation; seed/sample_cap optional"
+                    .to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["n","edges"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "evaluate".to_string(),
+                description:
+                    "Stratified 10% holdout eval: AUC + precision@k per model; seed optional"
+                        .to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["n","edges"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "predict".to_string(),
+                description:
+                    "Top-200 per model PREDICTED_LINK hypotheses; seed/date/run_id optional"
+                        .to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["n","edges"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+        ],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
         transports: Transport::all().to_vec(),
-        receipt_policy: ReceiptPolicy { content_addressed: true,
-            algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
     }
 }
-pub struct Wrapped { manifest: OrganelleManifest }
-pub fn organelle() -> Arc<dyn Organelle> { Arc::new(Wrapped { manifest: manifest() }) }
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
 impl Organelle for Wrapped {
-    fn manifest(&self) -> OrganelleManifest { self.manifest.clone() }
-    fn handle(&self, _ctx: &CallContext, _host: &dyn HostRef, op: &str, input: Value)
-        -> Result<Value, OrganelleError> { handle_op(op, &input) }
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
 }
 #[cfg(test)]
 mod tests {

@@ -55,7 +55,7 @@ fn fail<T>(where_: impl Into<String>, detail: impl Into<String>) -> Result<T, Co
 }
 
 fn pascal(name: &str) -> String {
-    name.split(|c: char| c == '-' || c == '_')
+    name.split(['-', '_'])
         .filter(|s| !s.is_empty())
         .map(|s| {
             let mut chars = s.chars();
@@ -159,7 +159,11 @@ pub fn convert_v1(
                 def.get("type").and_then(Value::as_str).unwrap_or(""),
                 &format!("workflow output {name}"),
             )?;
-            let source = parse_source(def.get("outputSource").and_then(Value::as_str).unwrap_or(""));
+            let source = parse_source(
+                def.get("outputSource")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+            );
             if let PortSource::NodeOutput { node, port } = &source {
                 boundary_types.insert((node.clone(), port.clone()), ty.clone());
             }
@@ -173,7 +177,11 @@ pub fn convert_v1(
 
     // Composition (subworkflow) map: run-<stage> -> spec id.
     let mut subworkflows: BTreeMap<String, String> = BTreeMap::new();
-    if let Some(stages) = ext.get("composition").and_then(|c| c.get("stages")).and_then(Value::as_array) {
+    if let Some(stages) = ext
+        .get("composition")
+        .and_then(|c| c.get("stages"))
+        .and_then(Value::as_array)
+    {
         for st in stages {
             if let (Some(stage), Some(spec_id)) = (
                 st.get("stage").and_then(Value::as_str),
@@ -193,15 +201,27 @@ pub fn convert_v1(
     let mut step_kind: BTreeMap<String, String> = BTreeMap::new();
     let mut step_verifies: BTreeMap<String, String> = BTreeMap::new();
     for s in steps {
-        let sid = s.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
-        let kind = s.get("kind").and_then(Value::as_str).unwrap_or_default().to_string();
+        let sid = s
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let kind = s
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
         if let Some(v) = s.get("verifies").and_then(Value::as_str) {
             step_verifies.insert(sid.clone(), v.to_string());
         }
         step_kind.insert(sid.clone(), kind);
     }
     for s in steps {
-        let sid = s.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+        let sid = s
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
         let kind = step_kind[&sid].clone();
         let outs = ext_steps
             .get(&sid)
@@ -262,7 +282,11 @@ pub fn convert_v1(
     // Second pass: build nodes in v1 step order.
     let mut nodes: Vec<Node> = Vec::new();
     for s in steps {
-        let sid = s.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+        let sid = s
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
         let kind_str = step_kind[&sid].clone();
         let kind = match kind_str.as_str() {
             "deterministic_op" => NodeKind::Op,
@@ -303,7 +327,11 @@ pub fn convert_v1(
                     }
                 };
                 in_ports.push(InputPort {
-                    name: if is_subject { "subject".to_string() } else { pname.clone() },
+                    name: if is_subject {
+                        "subject".to_string()
+                    } else {
+                        pname.clone()
+                    },
                     ty,
                     default: None,
                     sources: vec![source],
@@ -390,10 +418,21 @@ pub fn convert_v1(
     // Obligations (rule 4): Obligation nodes + verdict extraction
     // where the probe has no Verdict output.
     let mut extra_nodes: Vec<Node> = Vec::new();
-    if let Some(obs) = ext.get("verification_obligations").and_then(Value::as_array) {
+    if let Some(obs) = ext
+        .get("verification_obligations")
+        .and_then(Value::as_array)
+    {
         for o in obs {
-            let oid = o.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
-            let probe = o.get("probe_step").and_then(Value::as_str).unwrap_or_default().to_string();
+            let oid = o
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let probe = o
+                .get("probe_step")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
             let probe_node = nodes
                 .iter()
                 .find(|n| n.id == probe)
@@ -411,13 +450,16 @@ pub fn convert_v1(
             } else {
                 let extract_id = format!("{probe}-verdict");
                 if !extra_nodes.iter().any(|n| n.id == extract_id) {
-                    let probe_out = probe_node
-                        .outputs
-                        .first()
-                        .ok_or_else(|| ConvertError::Failure {
-                            where_: oid.clone(),
-                            detail: format!("probe step `{probe}` has no output to extract a verdict from"),
-                        })?;
+                    let probe_out =
+                        probe_node
+                            .outputs
+                            .first()
+                            .ok_or_else(|| ConvertError::Failure {
+                                where_: oid.clone(),
+                                detail: format!(
+                                    "probe step `{probe}` has no output to extract a verdict from"
+                                ),
+                            })?;
                     extra_nodes.push(Node {
                         id: extract_id.clone(),
                         kind: NodeKind::Op,
@@ -538,9 +580,7 @@ pub fn convert_v1(
             for o in &mut n.outputs {
                 if !o.terminal && !consumed.contains(&(n.id.clone(), o.name.clone())) {
                     o.terminal = true;
-                    report
-                        .terminal_outputs
-                        .push(format!("{}/{}", n.id, o.name));
+                    report.terminal_outputs.push(format!("{}/{}", n.id, o.name));
                 }
             }
         }
@@ -614,10 +654,12 @@ pub fn project_v1_steps(spec: &WorkflowSpecV2) -> Vec<(String, String, Option<St
             }
             .to_string();
             let verifies = if n.kind == NodeKind::Check {
-                n.input("subject").and_then(|p| p.sources.first()).and_then(|s| match s {
-                    PortSource::NodeOutput { node, .. } => Some(node.clone()),
-                    _ => None,
-                })
+                n.input("subject")
+                    .and_then(|p| p.sources.first())
+                    .and_then(|s| match s {
+                        PortSource::NodeOutput { node, .. } => Some(node.clone()),
+                        _ => None,
+                    })
             } else {
                 None
             };

@@ -10,31 +10,49 @@ use serde_json::Value;
 use std::sync::Arc;
 
 #[allow(dead_code)]
-fn err(msg: impl Into<String>) -> OrganelleError { OrganelleError::new("rejected", msg) }
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("number array required"))?
-        .iter().map(|x| x.as_f64().filter(|f| f.is_finite())
-            .ok_or_else(|| err("finite numbers required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("number array required"))?
+        .iter()
+        .map(|x| {
+            x.as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| err("finite numbers required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key].as_f64().filter(|f| f.is_finite())
+    input[key]
+        .as_f64()
+        .filter(|f| f.is_finite())
         .ok_or_else(|| err(format!("{key} required (finite number)")))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
-    if input.get(key).is_none() { Ok(default) } else { num(input, key) }
+    if input.get(key).is_none() {
+        Ok(default)
+    } else {
+        num(input, key)
+    }
 }
 #[allow(dead_code)]
 fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     let a = f64_list(v)?;
-    if a.len() != 2 { return Err(err("point must be [x, y]")); }
+    if a.len() != 2 {
+        return Err(err("point must be [x, y]"));
+    }
     Ok((a[0], a[1]))
 }
 
 pub fn gaussian_beam(theta: f64, center: f64, width: f64) -> Result<f64, OrganelleError> {
-    if width <= 0.0 { return Err(err("width must be positive")); }
+    if width <= 0.0 {
+        return Err(err("width must be positive"));
+    }
     let z = (theta - center) / width;
     Ok((-0.5 * z * z).exp())
 }
@@ -52,13 +70,24 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             num_or(input, "eps", 1e-12)?)?})),
         "best_angle" => {
             let cands = f64_list(&input["candidates"])?;
-            if cands.is_empty() { return Err(err("candidates required")); }
+            if cands.is_empty() {
+                return Err(err("candidates required"));
+            }
             let (center, width) = (num(input, "center")?, num(input, "width")?);
             let mut best = cands[0];
-            let mut best_key = (fisher_score(best, center, width, 1e-12)?, -(best - center).abs());
+            let mut best_key = (
+                fisher_score(best, center, width, 1e-12)?,
+                -(best - center).abs(),
+            );
             for t in &cands[1..] {
-                let key = (fisher_score(*t, center, width, 1e-12)?, -(*t - center).abs());
-                if key > best_key { best = *t; best_key = key; }
+                let key = (
+                    fisher_score(*t, center, width, 1e-12)?,
+                    -(*t - center).abs(),
+                );
+                if key > best_key {
+                    best = *t;
+                    best_key = key;
+                }
             }
             Ok(serde_json::json!({"theta": best, "score": best_key.0}))
         }
@@ -69,25 +98,69 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
-        name: "fisher".to_string(), codon: "fi".to_string(),
-        version: "1.0.0".to_string(), description: "Reference Fisher localization organelle (ALGOS fisher_localization.py port)".to_string(),
-        contracts: vec![Contract { op: "beam".to_string(), description: "Gaussian beam intensity".to_string(), input_schema: serde_json::json!({"type":"object","required":["theta", "center", "width"]}), mutation_class: None, required_capability: None },
-Contract { op: "score".to_string(), description: "Fisher score".to_string(), input_schema: serde_json::json!({"type":"object","required":["theta", "center", "width"]}), mutation_class: None, required_capability: None },
-Contract { op: "best_angle".to_string(), description: "Candidate maximizing Fisher score".to_string(), input_schema: serde_json::json!({"type":"object","required":["candidates", "center", "width"]}), mutation_class: None, required_capability: None }],
-        authority: Authority { mutation_class: MutationClass::ReadOnly,
-            declared_valence: Valence::Proven, required_capability: None,
-            granted_capabilities: vec![] },
+        name: "fisher".to_string(),
+        codon: "fi".to_string(),
+        version: "1.0.0".to_string(),
+        description: "Reference Fisher localization organelle (ALGOS fisher_localization.py port)"
+            .to_string(),
+        contracts: vec![
+            Contract {
+                op: "beam".to_string(),
+                description: "Gaussian beam intensity".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["theta", "center", "width"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "score".to_string(),
+                description: "Fisher score".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["theta", "center", "width"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "best_angle".to_string(),
+                description: "Candidate maximizing Fisher score".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["candidates", "center", "width"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+        ],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
         transports: Transport::all().to_vec(),
-        receipt_policy: ReceiptPolicy { content_addressed: true,
-            algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
     }
 }
-pub struct Wrapped { manifest: OrganelleManifest }
-pub fn organelle() -> Arc<dyn Organelle> { Arc::new(Wrapped { manifest: manifest() }) }
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
 impl Organelle for Wrapped {
-    fn manifest(&self) -> OrganelleManifest { self.manifest.clone() }
-    fn handle(&self, _ctx: &CallContext, _host: &dyn HostRef, op: &str, input: Value)
-        -> Result<Value, OrganelleError> { handle_op(op, &input) }
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
 }
 #[cfg(test)]
 mod tests {

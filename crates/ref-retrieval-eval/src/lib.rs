@@ -7,17 +7,31 @@ use organelle_manifest::{
 use serde::Serialize;
 use serde_json::Value;
 use std::sync::Arc;
-fn err(msg: impl Into<String>) -> OrganelleError { OrganelleError::new("rejected", msg) }
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
 
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("string array required"))?
-        .iter().map(|x| x.as_str().map(|s| s.to_string())
-            .ok_or_else(|| err("string array required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("string array required"))?
+        .iter()
+        .map(|x| {
+            x.as_str()
+                .map(|s| s.to_string())
+                .ok_or_else(|| err("string array required"))
+        })
+        .collect()
 }
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("number array required"))?
-        .iter().map(|x| x.as_f64().filter(|f| f.is_finite())
-            .ok_or_else(|| err("finite numbers required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("number array required"))?
+        .iter()
+        .map(|x| {
+            x.as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| err("finite numbers required"))
+        })
+        .collect()
 }
 use std::collections::{HashMap, HashSet};
 const RRF_K: f64 = 60.0;
@@ -80,7 +94,7 @@ impl ModelIndex {
         let q = self.get(qi);
         let dim = self.dim;
         let mut scored: Vec<(usize, f32)> = (0..self.ids.len())
-                        .map(|i| {
+            .map(|i| {
                 let v = self.get(i);
                 let mut dot = 0f32;
                 for d in 0..dim {
@@ -119,7 +133,7 @@ impl ModelIndex {
         let threshold = self_dot - TIE_EPS;
         let self_id = &self.ids[qi];
         let (tie_n, smaller_n) = (0..self.ids.len())
-                        .map(|i| {
+            .map(|i| {
                 let v = self.get(i);
                 let mut dot = 0f32;
                 for d in 0..dim {
@@ -172,27 +186,28 @@ pub struct HitSummary {
 impl HitSummary {
     pub fn from_ranks(ranks: &[Option<usize>]) -> Self {
         let n = ranks.len();
-        let mut s = HitSummary { n, ..Default::default() };
+        let mut s = HitSummary {
+            n,
+            ..Default::default()
+        };
         let mut rr_sum = 0.0;
         let mut hit_ranks: Vec<f64> = Vec::new();
-        for r in ranks {
-            if let Some(r) = r {
-                let r = *r;
-                if r <= 1 {
-                    s.hit_at_1 += 1;
-                }
-                if r <= 5 {
-                    s.hit_at_5 += 1;
-                }
-                if r <= 10 {
-                    s.hit_at_10 += 1;
-                }
-                if r <= 50 {
-                    s.hit_at_50 += 1;
-                }
-                rr_sum += 1.0 / r as f64;
-                hit_ranks.push(r as f64);
+        for r in ranks.iter().flatten() {
+            let r = *r;
+            if r <= 1 {
+                s.hit_at_1 += 1;
             }
+            if r <= 5 {
+                s.hit_at_5 += 1;
+            }
+            if r <= 10 {
+                s.hit_at_10 += 1;
+            }
+            if r <= 50 {
+                s.hit_at_50 += 1;
+            }
+            rr_sum += 1.0 / r as f64;
+            hit_ranks.push(r as f64);
         }
         s.mrr = if n > 0 { rr_sum / n as f64 } else { 0.0 };
         s.mean_hit_rank = if hit_ranks.is_empty() {
@@ -228,8 +243,16 @@ fn summarize(name: &str, seed: &str, per_query: Vec<QueryResult>) -> EvalBlock {
         .filter(|r| r.oracle_in_pool && r.rank_rrf_dedup.map(|rk| rk > 10).unwrap_or(true))
         .count() as f64
         / n.max(1.0);
-    let mean_top10_distinct = per_query.iter().map(|r| r.vector_top10_distinct_texts as f64).sum::<f64>() / n.max(1.0);
-    let mean_top50_distinct = per_query.iter().map(|r| r.vector_top50_distinct_texts as f64).sum::<f64>() / n.max(1.0);
+    let mean_top10_distinct = per_query
+        .iter()
+        .map(|r| r.vector_top10_distinct_texts as f64)
+        .sum::<f64>()
+        / n.max(1.0);
+    let mean_top50_distinct = per_query
+        .iter()
+        .map(|r| r.vector_top50_distinct_texts as f64)
+        .sum::<f64>()
+        / n.max(1.0);
     EvalBlock {
         name: name.to_string(),
         eval_seed: seed.to_string(),
@@ -265,63 +288,103 @@ fn median_usize(mut v: Vec<usize>) -> f64 {
 }
 
 fn id_list(v: &Value) -> Vec<String> {
-    v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect()
+        })
         .unwrap_or_default()
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "self_retrieval" => {
             let ids = str_list(&input["ids"])?;
-            let rows = input["vectors"].as_array().ok_or_else(|| err("vectors required"))?;
-            if rows.len() != ids.len() || ids.is_empty() { return Err(err("ids/vectors length mismatch")); }
+            let rows = input["vectors"]
+                .as_array()
+                .ok_or_else(|| err("vectors required"))?;
+            if rows.len() != ids.len() || ids.is_empty() {
+                return Err(err("ids/vectors length mismatch"));
+            }
             let dim = rows[0].as_array().map(|a| a.len()).unwrap_or(0);
-            if dim == 0 { return Err(err("vectors must be non-empty")); }
+            if dim == 0 {
+                return Err(err("vectors must be non-empty"));
+            }
             let mut data: Vec<f32> = Vec::with_capacity(ids.len() * dim);
             for r in rows {
                 let v = f64_list(r)?;
-                if v.len() != dim { return Err(err("ragged vectors")); }
+                if v.len() != dim {
+                    return Err(err("ragged vectors"));
+                }
                 let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
-                if norm == 0.0 { return Err(err("zero vector")); }
+                if norm == 0.0 {
+                    return Err(err("zero vector"));
+                }
                 data.extend(v.iter().map(|x| (x / norm) as f32));
             }
             let qi = match input["query_index"].as_u64() {
                 Some(i) if (i as usize) < ids.len() => i as usize,
-                _ => match input["query_id"].as_str().and_then(|q| ids.iter().position(|id| id == q)) {
+                _ => match input["query_id"]
+                    .as_str()
+                    .and_then(|q| ids.iter().position(|id| id == q))
+                {
                     Some(i) => i,
                     None => return Err(err("query_index or query_id required")),
                 },
             };
             let keep = input["keep"].as_u64().unwrap_or(TOP_N as u64) as usize;
-            let index = ModelIndex { model: input["model"].as_str().unwrap_or("supplied").to_string(),
-                dim, ids: ids.clone(), sha: vec![String::new(); ids.len()], data };
+            let index = ModelIndex {
+                model: input["model"].as_str().unwrap_or("supplied").to_string(),
+                dim,
+                ids: ids.clone(),
+                sha: vec![String::new(); ids.len()],
+                data,
+            };
             let top = index.top_n(qi, keep);
             let (tie_size, self_rank) = index.tie_stats(qi);
-            Ok(serde_json::json!({"query_id": ids[qi], "dim": dim, "n_rows": ids.len(),
+            Ok(
+                serde_json::json!({"query_id": ids[qi], "dim": dim, "n_rows": ids.len(),
                 "tie_size": tie_size, "self_rank_id_asc": self_rank,
                 "top": top.iter().map(|(i, s)| serde_json::json!({"id": ids[*i], "cosine": s}))
-                    .collect::<Vec<_>>()}))
+                    .collect::<Vec<_>>()}),
+            )
         }
         "eval" => {
-            let queries = input["queries"].as_array().ok_or_else(|| err("queries required"))?;
-            let groups: HashMap<String, String> = input["groups"].as_object()
-                .map(|o| o.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string()))).collect())
+            let queries = input["queries"]
+                .as_array()
+                .ok_or_else(|| err("queries required"))?;
+            let groups: HashMap<String, String> = input["groups"]
+                .as_object()
+                .map(|o| {
+                    o.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                        .collect()
+                })
                 .unwrap_or_default();
             let group_of = |id: &str| groups.get(id).cloned().unwrap_or_else(|| id.to_string());
             let mut per_query: Vec<QueryResult> = Vec::with_capacity(queries.len());
             for q in queries {
                 let chunk_id = q["chunk_id"].as_str().unwrap_or("").to_string();
                 let answers: HashSet<String> = id_list(&q["answer_ids"]).into_iter().collect();
-                if answers.is_empty() { return Err(err("answer_ids required per query")); }
+                if answers.is_empty() {
+                    return Err(err("answer_ids required per query"));
+                }
                 let fts_p = id_list(&q["fts_phrase"]);
                 let fts_t = id_list(&q["fts_term"]);
                 let vraw_ids = id_list(&q["vector_raw"]);
-                let vdedup = ref_rank_fusion::dedup_ranking(&vraw_ids, &group_of);
+                let vdedup = ref_rank_fusion::dedup_ranking(&vraw_ids, group_of);
                 let vraw50: Vec<String> = vraw_ids.iter().take(TOP_N).cloned().collect();
                 let vdedup50: Vec<String> = vdedup.iter().take(TOP_N).cloned().collect();
-                let fused_raw: Vec<String> = ref_rank_fusion::rrf_fuse(
-                    &[fts_p.clone(), fts_t.clone(), vraw50], RRF_K).into_iter().map(|(id, _)| id).collect();
-                let fused_dedup: Vec<String> = ref_rank_fusion::rrf_fuse(
-                    &[fts_p.clone(), fts_t.clone(), vdedup50], RRF_K).into_iter().map(|(id, _)| id).collect();
+                let fused_raw: Vec<String> =
+                    ref_rank_fusion::rrf_fuse(&[fts_p.clone(), fts_t.clone(), vraw50], RRF_K)
+                        .into_iter()
+                        .map(|(id, _)| id)
+                        .collect();
+                let fused_dedup: Vec<String> =
+                    ref_rank_fusion::rrf_fuse(&[fts_p.clone(), fts_t.clone(), vdedup50], RRF_K)
+                        .into_iter()
+                        .map(|(id, _)| id)
+                        .collect();
                 let mut pool: HashSet<String> = HashSet::new();
                 pool.extend(fts_p.iter().cloned());
                 pool.extend(fts_t.iter().cloned());
@@ -337,13 +400,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     rank_rrf_raw: rank_of_answer(&fused_raw, &answers),
                     rank_rrf_dedup: rank_of_answer(&fused_dedup, &answers),
                     oracle_in_pool: pool.iter().any(|id| answers.contains(id)),
-                    vector_top10_distinct_texts: distinct_in_top(&vraw_ids, 10, &group_of),
-                    vector_top50_distinct_texts: distinct_in_top(&vraw_ids, 50, &group_of),
+                    vector_top10_distinct_texts: distinct_in_top(&vraw_ids, 10, group_of),
+                    vector_top50_distinct_texts: distinct_in_top(&vraw_ids, 50, group_of),
                 });
             }
             let block = summarize(
                 input["name"].as_str().unwrap_or("supplied"),
-                input["seed"].as_str().unwrap_or("supplied"), per_query);
+                input["seed"].as_str().unwrap_or("supplied"),
+                per_query,
+            );
             Ok(serde_json::to_value(&block).unwrap())
         }
         _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
@@ -365,12 +430,27 @@ Contract { op: "eval".to_string(), description: "A19 known-item eval: FTS phrase
             algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
     }
 }
-pub struct Wrapped { manifest: OrganelleManifest }
-pub fn organelle() -> Arc<dyn Organelle> { Arc::new(Wrapped { manifest: manifest() }) }
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
 impl Organelle for Wrapped {
-    fn manifest(&self) -> OrganelleManifest { self.manifest.clone() }
-    fn handle(&self, _ctx: &CallContext, _host: &dyn HostRef, op: &str, input: Value)
-        -> Result<Value, OrganelleError> { handle_op(op, &input) }
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
 }
 #[cfg(test)]
 mod tests {

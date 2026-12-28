@@ -47,7 +47,9 @@ pub const GO50_TERMS: [&str; 50] = [
     "RESOURCE", "TENSION", "INFLUENCE", "TRANSITION", "STATE",
     "PHASE", "VECTOR", "DIMENSION", "TERNARY_STATE", "ATTUNEMENT",
 ];
-pub fn go50_contains(term: &str) -> bool { GO50_TERMS.contains(&term) }
+pub fn go50_contains(term: &str) -> bool {
+    GO50_TERMS.contains(&term)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EpistemicState {
@@ -538,10 +540,13 @@ mod tests {
         assert_eq!(GO50_TERMS.len(), 50);
         assert_eq!(GO50_TERMS[0], "ENTITY");
         assert_eq!(GO50_TERMS[49], "ATTUNEMENT");
-        assert_eq!(sha256_hex(GO50_TERMS.join("\n").as_bytes()),
-            "44cf9af5a13d3873ba5a4eccd48f05715a1bdee19381031d9e4861c58de1d1e8");
+        assert_eq!(
+            sha256_hex(GO50_TERMS.join("\n").as_bytes()),
+            "44cf9af5a13d3873ba5a4eccd48f05715a1bdee19381031d9e4861c58de1d1e8"
+        );
         assert!(go50_contains("TERNARY_STATE") && !go50_contains("OBJECT"));
-        let mut sorted = GO50_TERMS; sorted.sort_unstable();
+        let mut sorted = GO50_TERMS;
+        sorted.sort_unstable();
         assert!(sorted.windows(2).all(|w| w[0] != w[1]), "duplicate seat");
     }
     #[test]

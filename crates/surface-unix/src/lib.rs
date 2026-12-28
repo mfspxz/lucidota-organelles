@@ -246,7 +246,7 @@ impl UnixServerHandle {
 /// live socket / non-socket / symlink refused — see `bind_socket`).
 /// Returns a handle; dropping the handle does NOT stop the server —
 /// call `shutdown()` explicitly.
-
+///
 /// Bind `path`, refusing to hijack anything live or foreign (Q8).
 /// The old unconditional `remove_file`+bind let a second server
 /// unlink a running server's socket and steal its path (root
@@ -258,9 +258,9 @@ impl UnixServerHandle {
 /// - non-socket file: refuse, file untouched.
 /// - socket that accepts a connection: live server, refuse.
 /// - socket that refuses connection: stale, unlink and bind.
-/// Residual race: between the stale check and bind another process
-/// could claim the path; bind then fails AddrInUse instead of
-/// hijacking, which is the safe direction.
+///   Residual race: between the stale check and bind another process
+///   could claim the path; bind then fails AddrInUse instead of
+///   hijacking, which is the safe direction.
 fn bind_socket(path: &Path) -> std::io::Result<UnixListener> {
     match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -888,7 +888,9 @@ mod tests {
         let h = host();
         let path = tmp_sock("q8-live");
         let srv = spawn_server(h.clone(), &path).unwrap();
-        let err = spawn_server(h.clone(), &path).err().expect("hijack refused");
+        let err = spawn_server(h.clone(), &path)
+            .err()
+            .expect("hijack refused");
         assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
         assert!(err.to_string().contains("live socket"), "{err}");
         // Typed variant is guarded identically.
@@ -897,8 +899,15 @@ mod tests {
         // First server still serves on the original path.
         let resp = UnixClient::call(
             &path,
-            &req(1, &h, "test", &[], "tt", "transform",
-                 serde_json::json!({"text": "hi", "mode": "upper"})),
+            &req(
+                1,
+                &h,
+                "test",
+                &[],
+                "tt",
+                "transform",
+                serde_json::json!({"text": "hi", "mode": "upper"}),
+            ),
         )
         .unwrap();
         assert!(resp.ok, "{resp:?}");
@@ -939,8 +948,15 @@ mod tests {
         let srv = spawn_server(h.clone(), &path).unwrap();
         let resp = UnixClient::call(
             &path,
-            &req(1, &h, "test", &[], "tt", "transform",
-                 serde_json::json!({"text": "hi", "mode": "upper"})),
+            &req(
+                1,
+                &h,
+                "test",
+                &[],
+                "tt",
+                "transform",
+                serde_json::json!({"text": "hi", "mode": "upper"}),
+            ),
         )
         .unwrap();
         assert!(resp.ok, "{resp:?}");

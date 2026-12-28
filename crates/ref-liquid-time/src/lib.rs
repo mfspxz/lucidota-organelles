@@ -10,87 +10,131 @@ use serde_json::Value;
 use std::sync::Arc;
 
 #[allow(dead_code)]
-fn err(msg: impl Into<String>) -> OrganelleError { OrganelleError::new("rejected", msg) }
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("number array required"))?
-        .iter().map(|x| x.as_f64().filter(|f| f.is_finite())
-            .ok_or_else(|| err("finite numbers required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("number array required"))?
+        .iter()
+        .map(|x| {
+            x.as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| err("finite numbers required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key].as_f64().filter(|f| f.is_finite())
+    input[key]
+        .as_f64()
+        .filter(|f| f.is_finite())
         .ok_or_else(|| err(format!("{key} required (finite number)")))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
-    if input.get(key).is_none() { Ok(default) } else { num(input, key) }
+    if input.get(key).is_none() {
+        Ok(default)
+    } else {
+        num(input, key)
+    }
 }
 #[allow(dead_code)]
 fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     let a = f64_list(v)?;
-    if a.len() != 2 { return Err(err("point must be [x, y]")); }
+    if a.len() != 2 {
+        return Err(err("point must be [x, y]"));
+    }
     Ok((a[0], a[1]))
 }
 
 #[allow(dead_code)]
 fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("matrix (array of number arrays) required"))?
-        .iter().map(|r| f64_list(r)).collect()
+    v.as_array()
+        .ok_or_else(|| err("matrix (array of number arrays) required"))?
+        .iter()
+        .map(f64_list)
+        .collect()
 }
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("string array required"))?
-        .iter().map(|x| x.as_str().map(String::from)
-            .ok_or_else(|| err("string array required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("string array required"))?
+        .iter()
+        .map(|x| {
+            x.as_str()
+                .map(String::from)
+                .ok_or_else(|| err("string array required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key].as_str().map(String::from)
+    input[key]
+        .as_str()
+        .map(String::from)
         .ok_or_else(|| err(format!("{key} required (string)")))
 }
 #[allow(dead_code)]
 fn matvec(w: &[Vec<f64>], x: &[f64]) -> Vec<f64> {
-    w.iter().map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum()).collect()
+    w.iter()
+        .map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum())
+        .collect()
 }
 #[allow(dead_code)]
 fn matmul(a: &[Vec<f64>], b: &[Vec<f64>]) -> Vec<Vec<f64>> {
-    a.iter().map(|row| (0..b.first().map_or(0, |r| r.len()))
-        .map(|j| row.iter().zip(b).map(|(x, brow)| x * brow[j]).sum())
-        .collect()).collect()
+    a.iter()
+        .map(|row| {
+            (0..b.first().map_or(0, |r| r.len()))
+                .map(|j| row.iter().zip(b).map(|(x, brow)| x * brow[j]).sum())
+                .collect()
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn transpose(a: &[Vec<f64>]) -> Vec<Vec<f64>> {
     (0..a.first().map_or(0, |r| r.len()))
-        .map(|j| a.iter().map(|row| row[j]).collect()).collect()
+        .map(|j| a.iter().map(|row| row[j]).collect())
+        .collect()
 }
 #[allow(dead_code)]
 fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 #[allow(dead_code)]
-fn norm(a: &[f64]) -> f64 { dot(a, a).sqrt() }
+fn norm(a: &[f64]) -> f64 {
+    dot(a, a).sqrt()
+}
 
 fn sigmoid1(v: f64) -> f64 {
-    if v >= 0.0 { 1.0 / (1.0 + (-v).exp()) }
-    else { v.exp() / (1.0 + v.exp()) }
+    if v >= 0.0 {
+        1.0 / (1.0 + (-v).exp())
+    } else {
+        v.exp() / (1.0 + v.exp())
+    }
 }
-fn gate(input: &Value, x: &[f64], inp: &[f64])
-    -> Result<Vec<f64>, OrganelleError> {
-    let w = matrix(&input["W"])?; let b = f64_list(&input["b"])?;
+fn gate(input: &Value, x: &[f64], inp: &[f64]) -> Result<Vec<f64>, OrganelleError> {
+    let w = matrix(&input["W"])?;
+    let b = f64_list(&input["b"])?;
     let concat: Vec<f64> = x.iter().chain(inp).cloned().collect();
-    Ok(matvec(&w, &concat).iter().zip(&b)
-        .map(|(s, bi)| sigmoid1(s + bi)).collect())
+    Ok(matvec(&w, &concat)
+        .iter()
+        .zip(&b)
+        .map(|(s, bi)| sigmoid1(s + bi))
+        .collect())
 }
-fn step(input: &Value, x: &[f64], inp: &[f64], dt: f64)
-    -> Result<(Vec<f64>, f64), OrganelleError> {
-    let tau = num(input, "tau")?; let a = f64_list(&input["A"])?;
+fn step(input: &Value, x: &[f64], inp: &[f64], dt: f64) -> Result<(Vec<f64>, f64), OrganelleError> {
+    let tau = num(input, "tau")?;
+    let a = f64_list(&input["A"])?;
     let f = gate(input, x, inp)?;
-    let x_new: Vec<f64> = x.iter().zip(&f).zip(&a)
+    let x_new: Vec<f64> = x
+        .iter()
+        .zip(&f)
+        .zip(&a)
         .map(|((xi, fi), ai)| xi + dt * (-(1.0 / tau + fi) * xi + fi * ai))
         .collect();
-    let tau_sys = f.iter().map(|fi| tau / (1.0 + tau * fi)).sum::<f64>()
-        / f.len() as f64;
+    let tau_sys = f.iter().map(|fi| tau / (1.0 + tau * fi)).sum::<f64>() / f.len() as f64;
     Ok((x_new, tau_sys))
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
@@ -102,24 +146,30 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "f" => Ok(serde_json::json!({"f": gate(input,
             &f64_list(&input["x"])?, &f64_list(&input["I"])?)?})),
         "step" => {
-            let (x_new, tau_sys) = step(input, &f64_list(&input["x"])?,
-                &f64_list(&input["I"])?, dt)?;
+            let (x_new, tau_sys) =
+                step(input, &f64_list(&input["x"])?, &f64_list(&input["I"])?, dt)?;
             Ok(serde_json::json!({"x_new": x_new, "tau_sys": tau_sys}))
         }
         "forward" => {
             let seq = matrix(&input["I_seq"])?;
             let hidden = f64_list(&input["A"])?.len();
             let mut x = if input.get("x0").is_some() {
-                f64_list(&input["x0"])? } else { vec![0.0; hidden] };
+                f64_list(&input["x0"])?
+            } else {
+                vec![0.0; hidden]
+            };
             let (mut xs, mut taus) = (Vec::new(), Vec::new());
             for inp in &seq {
                 let (nx, ts) = step(input, &x, inp, dt)?;
-                x = nx; xs.push(x.clone()); taus.push(ts);
+                x = nx;
+                xs.push(x.clone());
+                taus.push(ts);
             }
             Ok(serde_json::json!({"X": xs, "tau_sys_seq": taus}))
         }
         "init" => Err(err(
-            "numpy default_rng init not ported; supply explicit W/b/tau/A")),
+            "numpy default_rng init not ported; supply explicit W/b/tau/A",
+        )),
         _ => Err(err(format!("unknown op {op}"))),
     }
 }
@@ -127,27 +177,84 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
-        name: "liquid-time".to_string(), codon: "lt".to_string(),
-        version: "1.0.0".to_string(), description: "Reference liquid time-constant organelle (ALGOS liquid_time_constant.py port)".to_string(),
-        contracts: vec![Contract { op: "sigmoid".to_string(), description: "Stable sigmoid".to_string(), input_schema: serde_json::json!({"type":"object","required":["x"]}), mutation_class: None, required_capability: None },
-Contract { op: "f".to_string(), description: "Gate f = sigmoid(W[x;I]+b)".to_string(), input_schema: serde_json::json!({"type":"object","required":["x", "I", "W", "b"]}), mutation_class: None, required_capability: None },
-Contract { op: "step".to_string(), description: "One Euler LTC step".to_string(), input_schema: serde_json::json!({"type":"object","required":["x", "I", "W", "b", "tau", "A"]}), mutation_class: None, required_capability: None },
-Contract { op: "forward".to_string(), description: "LTC over input sequence".to_string(), input_schema: serde_json::json!({"type":"object","required":["I_seq", "W", "b", "tau", "A"]}), mutation_class: None, required_capability: None },
-Contract { op: "init".to_string(), description: "numpy RNG init (rejected)".to_string(), input_schema: serde_json::json!({"type":"object","required":[]}), mutation_class: None, required_capability: None }],
-        authority: Authority { mutation_class: MutationClass::ReadOnly,
-            declared_valence: Valence::Proven, required_capability: None,
-            granted_capabilities: vec![] },
+        name: "liquid-time".to_string(),
+        codon: "lt".to_string(),
+        version: "1.0.0".to_string(),
+        description:
+            "Reference liquid time-constant organelle (ALGOS liquid_time_constant.py port)"
+                .to_string(),
+        contracts: vec![
+            Contract {
+                op: "sigmoid".to_string(),
+                description: "Stable sigmoid".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["x"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "f".to_string(),
+                description: "Gate f = sigmoid(W[x;I]+b)".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["x", "I", "W", "b"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "step".to_string(),
+                description: "One Euler LTC step".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["x", "I", "W", "b", "tau", "A"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "forward".to_string(),
+                description: "LTC over input sequence".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["I_seq", "W", "b", "tau", "A"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "init".to_string(),
+                description: "numpy RNG init (rejected)".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":[]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+        ],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
         transports: Transport::all().to_vec(),
-        receipt_policy: ReceiptPolicy { content_addressed: true,
-            algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
     }
 }
-pub struct Wrapped { manifest: OrganelleManifest }
-pub fn organelle() -> Arc<dyn Organelle> { Arc::new(Wrapped { manifest: manifest() }) }
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
 impl Organelle for Wrapped {
-    fn manifest(&self) -> OrganelleManifest { self.manifest.clone() }
-    fn handle(&self, _ctx: &CallContext, _host: &dyn HostRef, op: &str, input: Value)
-        -> Result<Value, OrganelleError> { handle_op(op, &input) }
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
 }
 #[cfg(test)]
 mod tests {

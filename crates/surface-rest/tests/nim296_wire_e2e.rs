@@ -9,12 +9,14 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 
-const TEST_GRANT_KEY_HEX: &str =
-    "0000000000000000000000000000000000000000000000000000000000000000";
+const TEST_GRANT_KEY_HEX: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 fn grant(caller: &str, caps: &[&str]) -> String {
-    organelle_host::Host::with_grant_key([0u8; 32])
-        .issue_grant(caller, caps.iter().map(|s| s.to_string()).collect(), 300)
+    organelle_host::Host::with_grant_key([0u8; 32]).issue_grant(
+        caller,
+        caps.iter().map(|s| s.to_string()).collect(),
+        300,
+    )
 }
 
 struct Rest {
@@ -139,12 +141,18 @@ fn row12_rest_wire_denial_sigkill_restart() {
                        "input": {"key": "a", "value": 1}});
     let (status, denied) = srv.post_call(None, &gated);
     assert!(status >= 400, "{status} {denied}");
-    assert!(!denied["receipt"].as_str().unwrap_or("").is_empty(), "{denied}");
+    assert!(
+        !denied["receipt"].as_str().unwrap_or("").is_empty(),
+        "{denied}"
+    );
     let claimed = json!({"codon": "kv", "op": "put", "caller": "lane-l",
                          "capabilities": ["kv.write"],
                          "input": {"key": "a", "value": 1}});
     let (status, claimed_resp) = srv.post_call(Some(&grant("lane-l", &[])), &claimed);
-    assert!(status >= 400, "claimed caps refused: {status} {claimed_resp}");
+    assert!(
+        status >= 400,
+        "claimed caps refused: {status} {claimed_resp}"
+    );
 
     // Receipts endpoint resolves the granted call's receipt.
     let (status, receipts) = srv.get("/api/receipts?limit=50");

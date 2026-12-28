@@ -573,7 +573,11 @@ mod tests {
 
     #[test]
     fn malformed_nonce_length_errors_instead_of_panicking() {
-        let light = KdfParams { m_cost_kib: 4096, t_cost: 1, p_cost: 1 };
+        let light = KdfParams {
+            m_cost_kib: 4096,
+            t_cost: 1,
+            p_cost: 1,
+        };
         let ks = Keystore::create_with_params("pw", light).unwrap();
         let mut v: serde_json::Value = serde_json::from_str(&ks.to_json().unwrap()).unwrap();
         v["keys"][0]["nonce"] = serde_json::json!("aabb");

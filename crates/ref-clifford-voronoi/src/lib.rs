@@ -10,90 +10,145 @@ use serde_json::Value;
 use std::sync::Arc;
 
 #[allow(dead_code)]
-fn err(msg: impl Into<String>) -> OrganelleError { OrganelleError::new("rejected", msg) }
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("number array required"))?
-        .iter().map(|x| x.as_f64().filter(|f| f.is_finite())
-            .ok_or_else(|| err("finite numbers required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("number array required"))?
+        .iter()
+        .map(|x| {
+            x.as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| err("finite numbers required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key].as_f64().filter(|f| f.is_finite())
+    input[key]
+        .as_f64()
+        .filter(|f| f.is_finite())
         .ok_or_else(|| err(format!("{key} required (finite number)")))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
-    if input.get(key).is_none() { Ok(default) } else { num(input, key) }
+    if input.get(key).is_none() {
+        Ok(default)
+    } else {
+        num(input, key)
+    }
 }
 #[allow(dead_code)]
 fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     let a = f64_list(v)?;
-    if a.len() != 2 { return Err(err("point must be [x, y]")); }
+    if a.len() != 2 {
+        return Err(err("point must be [x, y]"));
+    }
     Ok((a[0], a[1]))
 }
 
 #[allow(dead_code)]
 fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("matrix (array of number arrays) required"))?
-        .iter().map(|r| f64_list(r)).collect()
+    v.as_array()
+        .ok_or_else(|| err("matrix (array of number arrays) required"))?
+        .iter()
+        .map(f64_list)
+        .collect()
 }
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("string array required"))?
-        .iter().map(|x| x.as_str().map(String::from)
-            .ok_or_else(|| err("string array required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("string array required"))?
+        .iter()
+        .map(|x| {
+            x.as_str()
+                .map(String::from)
+                .ok_or_else(|| err("string array required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key].as_str().map(String::from)
+    input[key]
+        .as_str()
+        .map(String::from)
         .ok_or_else(|| err(format!("{key} required (string)")))
 }
 #[allow(dead_code)]
 fn matvec(w: &[Vec<f64>], x: &[f64]) -> Vec<f64> {
-    w.iter().map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum()).collect()
+    w.iter()
+        .map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum())
+        .collect()
 }
 #[allow(dead_code)]
 fn matmul(a: &[Vec<f64>], b: &[Vec<f64>]) -> Vec<Vec<f64>> {
-    a.iter().map(|row| (0..b.first().map_or(0, |r| r.len()))
-        .map(|j| row.iter().zip(b).map(|(x, brow)| x * brow[j]).sum())
-        .collect()).collect()
+    a.iter()
+        .map(|row| {
+            (0..b.first().map_or(0, |r| r.len()))
+                .map(|j| row.iter().zip(b).map(|(x, brow)| x * brow[j]).sum())
+                .collect()
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn transpose(a: &[Vec<f64>]) -> Vec<Vec<f64>> {
     (0..a.first().map_or(0, |r| r.len()))
-        .map(|j| a.iter().map(|row| row[j]).collect()).collect()
+        .map(|j| a.iter().map(|row| row[j]).collect())
+        .collect()
 }
 #[allow(dead_code)]
-fn dot(a: &[f64], b: &[f64]) -> f64 { a.iter().zip(b).map(|(x, y)| x * y).sum() }
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
 
 // Multivector over Cl(n,0): components keyed by sorted blade indices.
 // JSON shape: {"n": N, "components": [[[idx,...], coef], ...]} sorted.
 use std::collections::BTreeMap;
 type Mv = BTreeMap<Vec<i64>, f64>;
 fn blade_sign(indices: &[i64]) -> (Vec<i64>, i64) {
-    let mut lst = indices.to_vec(); let mut sign: i64 = 1;
-    let mut n = lst.len(); let mut i = 0usize;
+    let mut lst = indices.to_vec();
+    let mut sign: i64 = 1;
+    let mut n = lst.len();
+    let mut i = 0usize;
     while i < n {
         let mut j = 0usize;
         while j + 1 < n.saturating_sub(i) {
-            if lst[j] > lst[j + 1] { lst.swap(j, j + 1); sign *= -1; }
-            else if lst[j] == lst[j + 1] { lst.drain(j..j + 2); n -= 2; continue; }
+            if lst[j] > lst[j + 1] {
+                lst.swap(j, j + 1);
+                sign *= -1;
+            } else if lst[j] == lst[j + 1] {
+                lst.drain(j..j + 2);
+                n -= 2;
+                continue;
+            }
             j += 1;
         }
         i += 1;
     }
     (lst, sign)
 }
-fn mv_clean(m: Mv) -> Mv { m.into_iter().filter(|(_, v)| v.abs() > 1e-15).collect() }
+fn mv_clean(m: Mv) -> Mv {
+    m.into_iter().filter(|(_, v)| v.abs() > 1e-15).collect()
+}
 fn mv_parse(v: &Value) -> Result<(Mv, i64), OrganelleError> {
     let n = v["n"].as_i64().ok_or_else(|| err("mv.n required"))?;
     let mut m = Mv::new();
-    for pair in v["components"].as_array().ok_or_else(|| err("mv.components required"))? {
-        let blade: Vec<i64> = pair[0].as_array().ok_or_else(|| err("blade array"))?
-            .iter().map(|x| x.as_i64().ok_or_else(|| err("blade int"))).collect::<Result<_, _>>()?;
+    for pair in v["components"]
+        .as_array()
+        .ok_or_else(|| err("mv.components required"))?
+    {
+        let blade: Vec<i64> = pair[0]
+            .as_array()
+            .ok_or_else(|| err("blade array"))?
+            .iter()
+            .map(|x| x.as_i64().ok_or_else(|| err("blade int")))
+            .collect::<Result<_, _>>()?;
         let coef = pair[1].as_f64().ok_or_else(|| err("coef number"))?;
-        if coef.abs() > 1e-15 { m.insert(blade, coef); }
+        if coef.abs() > 1e-15 {
+            m.insert(blade, coef);
+        }
     }
     Ok((m, n))
 }
@@ -103,44 +158,68 @@ fn mv_json(m: &Mv, n: i64) -> Value {
 }
 fn mv_add(a: &Mv, b: &Mv) -> Mv {
     let mut r = a.clone();
-    for (k, v) in b { *r.entry(k.clone()).or_insert(0.0) += v; }
+    for (k, v) in b {
+        *r.entry(k.clone()).or_insert(0.0) += v;
+    }
     mv_clean(r)
 }
-fn mv_neg(a: &Mv) -> Mv { a.iter().map(|(k, v)| (k.clone(), -v)).collect() }
+fn mv_neg(a: &Mv) -> Mv {
+    a.iter().map(|(k, v)| (k.clone(), -v)).collect()
+}
 fn mv_scale(a: &Mv, s: f64) -> Mv {
     mv_clean(a.iter().map(|(k, v)| (k.clone(), v * s)).collect())
 }
 fn mv_mul(a: &Mv, b: &Mv) -> Mv {
     let mut r = Mv::new();
-    for (ba, ca) in a { for (bb, cb) in b {
-        let combined: Vec<i64> = ba.iter().chain(bb).copied().collect();
-        let (lst, sign) = blade_sign(&combined);
-        // Python returns frozenset(lst): duplicate indices collapse.
-        let blade: Vec<i64> = lst.into_iter()
-            .collect::<std::collections::BTreeSet<_>>().into_iter().collect();
-        *r.entry(blade).or_insert(0.0) += sign as f64 * ca * cb;
-    } }
+    for (ba, ca) in a {
+        for (bb, cb) in b {
+            let combined: Vec<i64> = ba.iter().chain(bb).copied().collect();
+            let (lst, sign) = blade_sign(&combined);
+            // Python returns frozenset(lst): duplicate indices collapse.
+            let blade: Vec<i64> = lst
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            *r.entry(blade).or_insert(0.0) += sign as f64 * ca * cb;
+        }
+    }
     mv_clean(r)
 }
-fn mv_inner(a: &Mv, b: &Mv) -> Mv { mv_scale(&mv_add(&mv_mul(a, b), &mv_mul(b, a)), 0.5) }
+fn mv_inner(a: &Mv, b: &Mv) -> Mv {
+    mv_scale(&mv_add(&mv_mul(a, b), &mv_mul(b, a)), 0.5)
+}
 fn mv_outer(a: &Mv, b: &Mv) -> Mv {
     mv_scale(&mv_add(&mv_mul(a, b), &mv_neg(&mv_mul(b, a))), 0.5)
 }
 fn mv_reverse(a: &Mv) -> Mv {
-    a.iter().map(|(k, v)| (k.clone(),
-        if matches!(k.len() % 4, 2 | 3) { -v } else { *v })).collect()
+    a.iter()
+        .map(|(k, v)| {
+            (
+                k.clone(),
+                if matches!(k.len() % 4, 2 | 3) { -v } else { *v },
+            )
+        })
+        .collect()
 }
 fn mv_grade(a: &Mv, k: usize) -> Mv {
-    a.iter().filter(|(b, _)| b.len() == k).map(|(b, v)| (b.clone(), *v)).collect()
+    a.iter()
+        .filter(|(b, _)| b.len() == k)
+        .map(|(b, v)| (b.clone(), *v))
+        .collect()
 }
-fn mv_scalar(a: &Mv) -> f64 { a.get(&Vec::new()).copied().unwrap_or(0.0) }
+fn mv_scalar(a: &Mv) -> f64 {
+    a.get(&Vec::new()).copied().unwrap_or(0.0)
+}
 
 fn point_mv(p: (f64, f64)) -> Mv {
     mv_clean([(vec![1], p.0), (vec![2], p.1)].into_iter().collect())
 }
 fn mv_point(m: &Mv) -> (f64, f64) {
-    (m.get(&vec![1]).copied().unwrap_or(0.0),
-     m.get(&vec![2]).copied().unwrap_or(0.0))
+    (
+        m.get(&vec![1]).copied().unwrap_or(0.0),
+        m.get(&vec![2]).copied().unwrap_or(0.0),
+    )
 }
 fn mv_distance(a: &Mv, b: &Mv) -> f64 {
     let diff = mv_add(a, &mv_neg(b));
@@ -163,32 +242,50 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "distance" => {
             let p = point_mv(point(&input["point"])?);
-            let seeds: Vec<Mv> = input["seeds"].as_array()
-                .ok_or_else(|| err("seeds required"))?.iter()
-                .map(|s| point(s).map(point_mv)).collect::<Result<_, _>>()?;
-            if seeds.is_empty() { return Err(err("seeds required")); }
-            let distances: Vec<f64> =
-                seeds.iter().map(|s| mv_distance(&p, s)).collect();
-            let nearest = distances.iter().enumerate()
+            let seeds: Vec<Mv> = input["seeds"]
+                .as_array()
+                .ok_or_else(|| err("seeds required"))?
+                .iter()
+                .map(|s| point(s).map(point_mv))
+                .collect::<Result<_, _>>()?;
+            if seeds.is_empty() {
+                return Err(err("seeds required"));
+            }
+            let distances: Vec<f64> = seeds.iter().map(|s| mv_distance(&p, s)).collect();
+            let nearest = distances
+                .iter()
+                .enumerate()
                 .min_by(|a, b| a.1.partial_cmp(b.1).unwrap().then(a.0.cmp(&b.0)))
-                .unwrap().0;
+                .unwrap()
+                .0;
             Ok(serde_json::json!({"distances": distances, "nearest": nearest}))
         }
         "partition" => {
-            let points: Vec<(f64, f64)> = input["points"].as_array()
-                .ok_or_else(|| err("points required"))?.iter()
-                .map(|p| point(p)).collect::<Result<_, _>>()?;
-            let seeds: Vec<Mv> = input["seeds"].as_array()
-                .ok_or_else(|| err("seeds required"))?.iter()
-                .map(|s| point(s).map(point_mv)).collect::<Result<_, _>>()?;
-            if seeds.is_empty() { return Err(err("seeds required")); }
+            let points: Vec<(f64, f64)> = input["points"]
+                .as_array()
+                .ok_or_else(|| err("points required"))?
+                .iter()
+                .map(point)
+                .collect::<Result<_, _>>()?;
+            let seeds: Vec<Mv> = input["seeds"]
+                .as_array()
+                .ok_or_else(|| err("seeds required"))?
+                .iter()
+                .map(|s| point(s).map(point_mv))
+                .collect::<Result<_, _>>()?;
+            if seeds.is_empty() {
+                return Err(err("seeds required"));
+            }
             let mut regions: Vec<Vec<Value>> = vec![Vec::new(); seeds.len()];
             for p in &points {
                 let mp = point_mv(*p);
-                let idx = seeds.iter().enumerate()
+                let idx = seeds
+                    .iter()
+                    .enumerate()
                     .map(|(i, s)| (i, mv_distance(&mp, s)))
-                    .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap()
-                        .then(a.0.cmp(&b.0))).unwrap().0;
+                    .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap().then(a.0.cmp(&b.0)))
+                    .unwrap()
+                    .0;
                 regions[idx].push(serde_json::json!([p.0, p.1]));
             }
             Ok(serde_json::json!({"regions": regions}))
@@ -211,8 +308,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             let plane_norm = mv_scale(&plane, 1.0 / norm_sq.sqrt());
             let rotor = mv_add(
-                &[(Vec::new(), (angle / 2.0).cos())].into_iter().collect::<Mv>(),
-                &mv_neg(&mv_scale(&plane_norm, (angle / 2.0).sin())));
+                &[(Vec::new(), (angle / 2.0).cos())]
+                    .into_iter()
+                    .collect::<Mv>(),
+                &mv_neg(&mv_scale(&plane_norm, (angle / 2.0).sin())),
+            );
             let rotated = mv_mul(&mv_mul(&rotor, &v), &mv_reverse(&rotor));
             let (x, y) = mv_point(&rotated);
             Ok(serde_json::json!({"rotated": [x, y], "mv": mv_json(&rotated, 2)}))
@@ -238,12 +338,27 @@ Contract { op: "rotate".to_string(), description: "Rotor rotate point toward tar
             algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
     }
 }
-pub struct Wrapped { manifest: OrganelleManifest }
-pub fn organelle() -> Arc<dyn Organelle> { Arc::new(Wrapped { manifest: manifest() }) }
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
 impl Organelle for Wrapped {
-    fn manifest(&self) -> OrganelleManifest { self.manifest.clone() }
-    fn handle(&self, _ctx: &CallContext, _host: &dyn HostRef, op: &str, input: Value)
-        -> Result<Value, OrganelleError> { handle_op(op, &input) }
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
 }
 #[cfg(test)]
 mod tests {

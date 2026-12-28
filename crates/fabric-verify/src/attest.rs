@@ -103,9 +103,9 @@ fn parse_subjects(v: &serde_json::Value) -> Result<Vec<Subject>, AttestError> {
     arr.iter()
         .enumerate()
         .map(|(i, s)| {
-            let obj = s
-                .as_object()
-                .ok_or_else(|| AttestError::Malformed(format!("`subject[{i}]` must be an object")))?;
+            let obj = s.as_object().ok_or_else(|| {
+                AttestError::Malformed(format!("`subject[{i}]` must be an object"))
+            })?;
             let name = obj
                 .get("name")
                 .and_then(|n| n.as_str())
@@ -114,11 +114,15 @@ fn parse_subjects(v: &serde_json::Value) -> Result<Vec<Subject>, AttestError> {
             let digest_obj = obj
                 .get("digest")
                 .and_then(|d| d.as_object())
-                .ok_or_else(|| AttestError::Malformed(format!("`subject[{i}]` missing `digest` object")))?;
+                .ok_or_else(|| {
+                    AttestError::Malformed(format!("`subject[{i}]` missing `digest` object"))
+                })?;
             let mut digest = std::collections::HashMap::with_capacity(digest_obj.len());
             for (algo, hex) in digest_obj {
                 let hex = hex.as_str().ok_or_else(|| {
-                    AttestError::Malformed(format!("`subject[{i}]` digest `{algo}` must be a string"))
+                    AttestError::Malformed(format!(
+                        "`subject[{i}]` digest `{algo}` must be a string"
+                    ))
                 })?;
                 // A digest that is not non-empty hex can never match a real
                 // artifact; accepting it files evidence under a subject that
@@ -169,10 +173,9 @@ pub fn parse_dsse_envelope(json: &[u8]) -> Result<DsseEnvelope, AttestError> {
             .as_array()
             .ok_or_else(|| AttestError::Malformed("`signatures` must be an array".to_string()))?;
         for (i, sig) in arr.iter().enumerate() {
-            let keyid = sig
-                .get("keyid")
-                .and_then(|k| k.as_str())
-                .ok_or_else(|| AttestError::Malformed(format!("`signatures[{i}]` missing `keyid`")))?;
+            let keyid = sig.get("keyid").and_then(|k| k.as_str()).ok_or_else(|| {
+                AttestError::Malformed(format!("`signatures[{i}]` missing `keyid`"))
+            })?;
             // A keyid with no signature bytes is not an absent signature
             // (that is `signatures: []`, recorded honestly); it is a forged
             // claim of signing. DSSE requires `sig` per entry — reject
@@ -393,7 +396,10 @@ mod tests {
         let e = parse_dsse_envelope(sample_envelope().as_bytes()).unwrap();
         assert_eq!(e.payload_type, "application/vnd.in-toto+json");
         assert_eq!(e.payload, b"{\"hello\":\"world\"}");
-        assert_eq!(e.key_ids, vec!["key-aaa".to_string(), "key-bbb".to_string()]);
+        assert_eq!(
+            e.key_ids,
+            vec!["key-aaa".to_string(), "key-bbb".to_string()]
+        );
     }
 
     #[test]
@@ -483,7 +489,8 @@ mod tests {
     #[test]
     fn digest_matches_canonical_bytes() {
         let s = parse_statement(
-            r#"{"_type":"https://in-toto.io/Statement/v1","predicateType":"x","predicate":{}}"#.as_bytes(),
+            r#"{"_type":"https://in-toto.io/Statement/v1","predicateType":"x","predicate":{}}"#
+                .as_bytes(),
         )
         .unwrap();
         let d = statement_digest(&s);

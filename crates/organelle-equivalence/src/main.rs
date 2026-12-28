@@ -43,10 +43,16 @@ fn main() -> ExitCode {
         let _ = std::fs::remove_dir_all(&base);
     }
     if report.all_green() && report.cross_transport_diffs.is_empty() {
-        println!("equivalence-check: GREEN ({} assertions)", report.total_assertions());
+        println!(
+            "equivalence-check: GREEN ({} assertions)",
+            report.total_assertions()
+        );
         ExitCode::SUCCESS
     } else {
-        eprintln!("equivalence-check: RED diffs={:?}", report.cross_transport_diffs);
+        eprintln!(
+            "equivalence-check: RED diffs={:?}",
+            report.cross_transport_diffs
+        );
         ExitCode::from(1)
     }
 }

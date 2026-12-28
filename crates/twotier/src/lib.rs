@@ -119,7 +119,10 @@ pub fn route_tier(profile: &TaskProfile) -> TierDecision {
         };
     }
     if profile.multi_step_reasoning
-        || profile.task_class.trim().eq_ignore_ascii_case(TASK_CLASS_REASONING)
+        || profile
+            .task_class
+            .trim()
+            .eq_ignore_ascii_case(TASK_CLASS_REASONING)
     {
         return TierDecision {
             tier: Tier::Thinking,
@@ -144,8 +147,9 @@ pub enum VerifierVerdict {
 }
 
 /// How a fast-lane attempt finished.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AttemptStatus {
+    #[default]
     Success,
     Error,
 }
@@ -166,17 +170,14 @@ pub struct AttemptOutcome {
     pub failure_note: Option<String>,
 }
 
-impl Default for AttemptStatus {
-    fn default() -> Self {
-        AttemptStatus::Success
-    }
-}
-
 /// Why escalation was (or wasn't) chosen.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EscalationReason {
     ExecutionFailure,
-    LowConfidence { confidence: f64, threshold: f64 },
+    LowConfidence {
+        confidence: f64,
+        threshold: f64,
+    },
     VerifierRejection,
     /// Escalation budget exhausted — a second chance was already used.
     BudgetExhausted,
@@ -274,21 +275,26 @@ pub fn decide_escalation(
 /// Build the reasoning-model brief for an escalated re-run. The original
 /// brief is preserved verbatim; the failure is attached as evidence the
 /// thinking model must account for — not as truth to obey.
-pub fn escalated_brief(original_brief: &str, reason: &EscalationReason, failure_note: Option<&str>) -> String {
+pub fn escalated_brief(
+    original_brief: &str,
+    reason: &EscalationReason,
+    failure_note: Option<&str>,
+) -> String {
     let mut b = String::with_capacity(original_brief.len() + 256);
     b.push_str(original_brief);
     b.push_str("\n\n[ESCALATED from the fast lane]\n");
     b.push_str("Reason: ");
     b.push_str(reason.as_str());
     b.push('\n');
-    match reason {
-        EscalationReason::LowConfidence { confidence, threshold } => {
-            b.push_str(&format!(
-                "The fast-lane attempt reported confidence {:.3}, below the {:.3} threshold.\n",
-                confidence, threshold
-            ));
-        }
-        _ => {}
+    if let EscalationReason::LowConfidence {
+        confidence,
+        threshold,
+    } = reason
+    {
+        b.push_str(&format!(
+            "The fast-lane attempt reported confidence {:.3}, below the {:.3} threshold.\n",
+            confidence, threshold
+        ));
     }
     match failure_note {
         Some(note) if !note.trim().is_empty() => {
@@ -384,7 +390,9 @@ pub fn ledger_markdown(date: &str, entries: &[TierLedgerEntry], note: &str) -> S
     s.push_str(&format!("## {} — two-tier routing (twotier)\n", date));
     s.push_str("**Behavior:** fast lane default, thinking lane on declared ");
     s.push_str("multi-step reasoning / adversarial verification / novel problem class; ");
-    s.push_str("failure-triggered escalation (execution error, low confidence, verifier rejection); ");
+    s.push_str(
+        "failure-triggered escalation (execution error, low confidence, verifier rejection); ",
+    );
     s.push_str("one guaranteed second chance per task.\n");
     s.push_str("**Measured:** ");
     match (thinking_lane_share(entries), escalation_rate(entries)) {
@@ -408,7 +416,10 @@ pub fn ledger_markdown(date: &str, entries: &[TierLedgerEntry], note: &str) -> S
             e.task_class,
             e.tier.as_str(),
             e.escalated,
-            e.escalation_reason.as_ref().map(|r| r.as_str()).unwrap_or("none"),
+            e.escalation_reason
+                .as_ref()
+                .map(|r| r.as_str())
+                .unwrap_or("none"),
             e.final_outcome
         ));
     }
@@ -417,8 +428,10 @@ pub fn ledger_markdown(date: &str, entries: &[TierLedgerEntry], note: &str) -> S
     }
     s.push_str("\n**Evidence:** ");
     s.push_str(note);
-    s.push_str("\n**Routing:** keep fast lane as default; adjust the tier \
-        boundary only on measured lane shares and escalation rates, never on vibes.\n");
+    s.push_str(
+        "\n**Routing:** keep fast lane as default; adjust the tier \
+        boundary only on measured lane shares and escalation rates, never on vibes.\n",
+    );
     s
 }
 

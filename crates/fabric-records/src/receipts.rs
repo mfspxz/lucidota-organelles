@@ -241,8 +241,7 @@ impl ReceiptStore {
                     // must not mint a receipt on reopen.
                     if rec.status == AttemptStatus::Running
                         && !rec.evidence.is_empty()
-                        && receipt_digest
-                            == receipt_digest_fn(&task_id, attempt, &rec.evidence)
+                        && receipt_digest == receipt_digest_fn(&task_id, attempt, &rec.evidence)
                     {
                         rec.status = AttemptStatus::Committed;
                         rec.receipt_digest = Some(receipt_digest);
@@ -266,11 +265,12 @@ impl ReceiptStore {
         let seq = self.next_seq;
         self.next_seq += 1;
         let frame = op.with_seq(seq);
-        let mut line = serde_json::to_vec(&frame).map_err(|e| {
-            FabricError::MalformedOutput(format!("journal frame serialize: {}", e))
-        })?;
+        let mut line = serde_json::to_vec(&frame)
+            .map_err(|e| FabricError::MalformedOutput(format!("journal frame serialize: {}", e)))?;
         line.push(b'\n');
-        self.wal.write_all(&line).map_err(|e| io_err(e, "append journal"))?;
+        self.wal
+            .write_all(&line)
+            .map_err(|e| io_err(e, "append journal"))?;
         self.wal.flush().map_err(|e| io_err(e, "flush journal"))?;
         Ok(seq)
     }
@@ -278,7 +278,9 @@ impl ReceiptStore {
     /// Append one frame and make it durable.
     fn append_durable(&mut self, op: FrameOp) -> Result<u64> {
         let seq = self.append(op)?;
-        self.wal.sync_all().map_err(|e| io_err(e, "fsync journal"))?;
+        self.wal
+            .sync_all()
+            .map_err(|e| io_err(e, "fsync journal"))?;
         Ok(seq)
     }
 
@@ -320,10 +322,13 @@ impl ReceiptStore {
         digest: &str,
     ) -> Result<()> {
         let key = (task_id.clone(), attempt);
-        let rec = self.records.get(&key).ok_or_else(|| FabricError::InvalidInput {
-            field: "attempt",
-            reason: "unknown attempt".to_string(),
-        })?;
+        let rec = self
+            .records
+            .get(&key)
+            .ok_or_else(|| FabricError::InvalidInput {
+                field: "attempt",
+                reason: "unknown attempt".to_string(),
+            })?;
         if rec.status != AttemptStatus::Running {
             return Err(FabricError::Conflict(format!(
                 "attempt {}#{} is not running",
@@ -353,10 +358,13 @@ impl ReceiptStore {
     /// Returns the receipt digest.
     pub fn commit_attempt(&mut self, task_id: &TaskId, attempt: u32) -> Result<String> {
         let key = (task_id.clone(), attempt);
-        let rec = self.records.get(&key).ok_or_else(|| FabricError::InvalidInput {
-            field: "attempt",
-            reason: "unknown attempt".to_string(),
-        })?;
+        let rec = self
+            .records
+            .get(&key)
+            .ok_or_else(|| FabricError::InvalidInput {
+                field: "attempt",
+                reason: "unknown attempt".to_string(),
+            })?;
         if rec.status != AttemptStatus::Running {
             return Err(FabricError::Conflict(format!(
                 "attempt {}#{} is not running",
@@ -397,9 +405,7 @@ impl ReceiptStore {
             .values()
             .filter(|r| r.status == AttemptStatus::Committed)
             .collect();
-        out.sort_by(|a, b| {
-            (a.task_id.as_str(), a.attempt).cmp(&(b.task_id.as_str(), b.attempt))
-        });
+        out.sort_by(|a, b| (a.task_id.as_str(), a.attempt).cmp(&(b.task_id.as_str(), b.attempt)));
         out
     }
 }
@@ -411,8 +417,7 @@ fn committed_record_is_valid(record: &AttemptRecord) -> bool {
         || (!record.evidence.is_empty()
             && record.receipt_digest.as_deref()
                 == Some(
-                    receipt_digest_fn(&record.task_id, record.attempt, &record.evidence)
-                        .as_str(),
+                    receipt_digest_fn(&record.task_id, record.attempt, &record.evidence).as_str(),
                 ))
 }
 
@@ -434,7 +439,10 @@ fn receipt_digest_fn(task_id: &TaskId, attempt: u32, evidence: &[EvidenceRef]) -
 
 /// Frame constructors without sequence numbers (assigned at append time).
 enum FrameOp {
-    Begin { task_id: TaskId, attempt: u32 },
+    Begin {
+        task_id: TaskId,
+        attempt: u32,
+    },
     Evidence {
         task_id: TaskId,
         attempt: u32,
@@ -446,13 +454,19 @@ enum FrameOp {
         attempt: u32,
         receipt_digest: String,
     },
-    Set { record: AttemptRecord },
+    Set {
+        record: AttemptRecord,
+    },
 }
 
 impl FrameOp {
     fn with_seq(self, seq: u64) -> Frame {
         match self {
-            FrameOp::Begin { task_id, attempt } => Frame::Begin { seq, task_id, attempt },
+            FrameOp::Begin { task_id, attempt } => Frame::Begin {
+                seq,
+                task_id,
+                attempt,
+            },
             FrameOp::Evidence {
                 task_id,
                 attempt,
@@ -502,11 +516,7 @@ impl AttemptJournal for ReceiptStore {
         Ok(())
     }
 
-    fn compare_and_swap(
-        &mut self,
-        expected: &AttemptRecord,
-        new: &AttemptRecord,
-    ) -> Result<bool> {
+    fn compare_and_swap(&mut self, expected: &AttemptRecord, new: &AttemptRecord) -> Result<bool> {
         if expected.key() != new.key() {
             return Err(FabricError::InvalidInput {
                 field: "attempt",
@@ -551,8 +561,10 @@ mod tests {
         let digest = {
             let mut s = ReceiptStore::open(&dir).unwrap();
             s.begin_attempt(&task, 1).unwrap();
-            s.record_evidence(&task, 1, "out.json", "sha256:aaa").unwrap();
-            s.record_evidence(&task, 1, "log.txt", "sha256:bbb").unwrap();
+            s.record_evidence(&task, 1, "out.json", "sha256:aaa")
+                .unwrap();
+            s.record_evidence(&task, 1, "log.txt", "sha256:bbb")
+                .unwrap();
             s.commit_attempt(&task, 1).unwrap()
         };
         let s = ReceiptStore::open(&dir).unwrap();
@@ -571,9 +583,11 @@ mod tests {
         {
             let mut s = ReceiptStore::open(&dir).unwrap();
             s.begin_attempt(&task, 1).unwrap();
-            s.record_evidence(&task, 1, "out.json", "sha256:aaa").unwrap();
+            s.record_evidence(&task, 1, "out.json", "sha256:aaa")
+                .unwrap();
             s.begin_attempt(&task, 2).unwrap();
-            s.record_evidence(&task, 2, "out.json", "sha256:bbb").unwrap();
+            s.record_evidence(&task, 2, "out.json", "sha256:bbb")
+                .unwrap();
             s.commit_attempt(&task, 2).unwrap();
             // Attempt 1 is never committed: dropping the store here is the
             // simulated crash.
@@ -583,11 +597,17 @@ mod tests {
             s.get_receipt(&task, 1).is_none(),
             "uncommitted attempt must be invisible to receipt readers"
         );
-        assert!(s.get_receipt(&task, 2).is_some(), "committed receipt survives");
+        assert!(
+            s.get_receipt(&task, 2).is_some(),
+            "committed receipt survives"
+        );
         assert!(s.committed().iter().all(|r| r.attempt == 2));
         // The journal seam still exposes the begun record so orphan
         // recovery can find and cancel it.
-        let rec = s.get_attempt(&task, 1).unwrap().expect("journal sees begun");
+        let rec = s
+            .get_attempt(&task, 1)
+            .unwrap()
+            .expect("journal sees begun");
         assert_eq!(rec.status, AttemptStatus::Running);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -651,13 +671,18 @@ mod tests {
         {
             let mut s = ReceiptStore::open(&dir).unwrap();
             s.begin_attempt(&task, 1).unwrap();
-            s.record_evidence(&task, 1, "out.json", "sha256:aaa").unwrap();
+            s.record_evidence(&task, 1, "out.json", "sha256:aaa")
+                .unwrap();
             s.commit_attempt(&task, 1).unwrap();
             // Simulate a crash mid-write: append a partial frame with no
             // trailing newline and no fsync.
             use std::io::Write;
-            let mut f = OpenOptions::new().append(true).open(dir.join(WAL_NAME)).unwrap();
-            f.write_all(b"{\"op\":\"begin\",\"seq\":999,\"task_id\":\"t-tor").unwrap();
+            let mut f = OpenOptions::new()
+                .append(true)
+                .open(dir.join(WAL_NAME))
+                .unwrap();
+            f.write_all(b"{\"op\":\"begin\",\"seq\":999,\"task_id\":\"t-tor")
+                .unwrap();
         }
         let s = ReceiptStore::open(&dir).unwrap();
         assert!(s.get_receipt(&task, 1).is_some());
@@ -667,35 +692,59 @@ mod tests {
 
     #[test]
     fn receipt_digest_covers_evidence_and_is_stable() {
-        let d1 = receipt_digest_fn(&tid("t-x"), 1, &[EvidenceRef {
-            name: "a".into(),
-            digest: "sha256:1".into(),
-        }]);
-        let d2 = receipt_digest_fn(&tid("t-x"), 1, &[EvidenceRef {
-            name: "a".into(),
-            digest: "sha256:1".into(),
-        }]);
+        let d1 = receipt_digest_fn(
+            &tid("t-x"),
+            1,
+            &[EvidenceRef {
+                name: "a".into(),
+                digest: "sha256:1".into(),
+            }],
+        );
+        let d2 = receipt_digest_fn(
+            &tid("t-x"),
+            1,
+            &[EvidenceRef {
+                name: "a".into(),
+                digest: "sha256:1".into(),
+            }],
+        );
         assert_eq!(d1, d2);
-        let d3 = receipt_digest_fn(&tid("t-x"), 1, &[EvidenceRef {
-            name: "a".into(),
-            digest: "sha256:2".into(),
-        }]);
+        let d3 = receipt_digest_fn(
+            &tid("t-x"),
+            1,
+            &[EvidenceRef {
+                name: "a".into(),
+                digest: "sha256:2".into(),
+            }],
+        );
         assert_ne!(d1, d3);
         // Evidence order does not matter.
         let d4 = receipt_digest_fn(
             &tid("t-x"),
             1,
             &[
-                EvidenceRef { name: "b".into(), digest: "sha256:2".into() },
-                EvidenceRef { name: "a".into(), digest: "sha256:1".into() },
+                EvidenceRef {
+                    name: "b".into(),
+                    digest: "sha256:2".into(),
+                },
+                EvidenceRef {
+                    name: "a".into(),
+                    digest: "sha256:1".into(),
+                },
             ],
         );
         let d5 = receipt_digest_fn(
             &tid("t-x"),
             1,
             &[
-                EvidenceRef { name: "a".into(), digest: "sha256:1".into() },
-                EvidenceRef { name: "b".into(), digest: "sha256:2".into() },
+                EvidenceRef {
+                    name: "a".into(),
+                    digest: "sha256:1".into(),
+                },
+                EvidenceRef {
+                    name: "b".into(),
+                    digest: "sha256:2".into(),
+                },
             ],
         );
         assert_eq!(d4, d5);
@@ -710,7 +759,10 @@ mod tests {
             s.begin_attempt(&task, 1).unwrap();
             // Forge a commit frame directly into the WAL: no evidence.
             use std::io::Write;
-            let mut f = OpenOptions::new().append(true).open(dir.join(WAL_NAME)).unwrap();
+            let mut f = OpenOptions::new()
+                .append(true)
+                .open(dir.join(WAL_NAME))
+                .unwrap();
             f.write_all(b"{\"op\":\"commit\",\"seq\":999,\"task_id\":\"t-forged-1\",\"attempt\":1,\"receipt_digest\":\"sha256:deadbeef\"}\n").unwrap();
             // The journal seam must refuse the same forgery in-process.
             let forged = AttemptRecord {
@@ -724,7 +776,10 @@ mod tests {
             assert!(s.put_attempt(&forged).is_err());
         }
         let s = ReceiptStore::open(&dir).unwrap();
-        assert!(s.get_receipt(&task, 1).is_none(), "forged commit must not become a receipt");
+        assert!(
+            s.get_receipt(&task, 1).is_none(),
+            "forged commit must not become a receipt"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

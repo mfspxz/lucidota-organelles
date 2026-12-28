@@ -184,7 +184,9 @@ pub struct Wrapped {
     manifest: OrganelleManifest,
 }
 pub fn organelle() -> Arc<dyn Organelle> {
-    Arc::new(Wrapped { manifest: manifest() })
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
 }
 impl Organelle for Wrapped {
     fn manifest(&self) -> OrganelleManifest {
@@ -213,8 +215,14 @@ mod tests {
 
     #[test]
     fn normalization_collapses_variants() {
-        assert_eq!(normalize_id(" Capability_Gap  Detection ").unwrap(), "capability-gap-detection");
-        assert_eq!(normalize_id("capability-gap-detection").unwrap(), "capability-gap-detection");
+        assert_eq!(
+            normalize_id(" Capability_Gap  Detection ").unwrap(),
+            "capability-gap-detection"
+        );
+        assert_eq!(
+            normalize_id("capability-gap-detection").unwrap(),
+            "capability-gap-detection"
+        );
         assert!(normalize_id("  -- ").is_err());
         assert!(normalize_id("").is_err());
     }
@@ -260,7 +268,15 @@ mod tests {
     #[test]
     fn unknown_op_and_bad_input_reject() {
         assert!(handle_op("nope", &serde_json::json!({})).is_err());
-        assert!(handle_op("gap", &serde_json::json!({"required": [1], "available": []})).is_err());
-        assert!(handle_op("gap", &serde_json::json!({"required": [" "], "available": []})).is_err());
+        assert!(handle_op(
+            "gap",
+            &serde_json::json!({"required": [1], "available": []})
+        )
+        .is_err());
+        assert!(handle_op(
+            "gap",
+            &serde_json::json!({"required": [" "], "available": []})
+        )
+        .is_err());
     }
 }

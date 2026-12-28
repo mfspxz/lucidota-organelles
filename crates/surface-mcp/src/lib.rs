@@ -730,7 +730,9 @@ mod tests {
             .meta
             .as_ref()
             .map(|m| m["requirements"].get("secrets").is_none()
-                && m["identity"]["digest"].as_str().is_some_and(|d| d.len() == 64))
+                && m["identity"]["digest"]
+                    .as_str()
+                    .is_some_and(|d| d.len() == 64))
             .unwrap_or(false)));
     }
 

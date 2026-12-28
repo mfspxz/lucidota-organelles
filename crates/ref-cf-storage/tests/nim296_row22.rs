@@ -7,7 +7,7 @@ fn c1_r022_select_forms_allowed() {
         "WITH x AS (SELECT 1) SELECT * FROM x",
         "VALUES (1), (2)",
         "EXPLAIN QUERY PLAN SELECT * FROM t",
-        "SELECT 'delete me' AS note",           // keyword in literal is data
+        "SELECT 'delete me' AS note", // keyword in literal is data
         "SELECT * FROM t -- delete\nWHERE id = 1",
         "select count(*) from t;",
     ] {

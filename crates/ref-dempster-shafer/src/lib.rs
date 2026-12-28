@@ -6,70 +6,138 @@
 //! fail-closed instead of dividing by zero. Outputs combined masses,
 //! belief/plausibility per hypothesis, pignistic probabilities.
 use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
-use organelle_manifest::{Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence, MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM};
+use organelle_manifest::{
+    Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence,
+    MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
+};
 use serde_json::Value;
 use std::sync::Arc;
-fn err(m: impl Into<String>) -> OrganelleError { OrganelleError::new("rejected", m) }
+fn err(m: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", m)
+}
 use std::collections::BTreeMap;
-type Mass=BTreeMap<Vec<String>,f64>;
-fn parse_source(v:&Value,frame:&[String])->Result<Mass,OrganelleError>{
-    let obj=v.as_object().ok_or_else(||err("sources[]: object of subset->mass required"))?;
-    let mut m:Mass=BTreeMap::new(); let mut sum=0f64;
-    for (k,val) in obj {
-        let mass=val.as_f64().filter(|x|x.is_finite()&&*x>=0.0)
-            .ok_or_else(||err("mass must be finite >= 0"))?;
-        let subset:Vec<String>=if k.is_empty()||k=="theta" { frame.to_vec() } else {
-            let mut s:Vec<String>=k.split(',').map(|x|x.trim().to_string()).collect();
-            s.sort(); s.dedup();
-            if s.iter().any(|x|!frame.contains(x)) { return Err(err(format!("unknown hypothesis in subset {k}"))); }
-            s };
-        if subset.is_empty() { return Err(err("empty focal element (mass on empty set)")); }
-        *m.entry(subset).or_insert(0.0)+=mass; sum+=mass;
+type Mass = BTreeMap<Vec<String>, f64>;
+fn parse_source(v: &Value, frame: &[String]) -> Result<Mass, OrganelleError> {
+    let obj = v
+        .as_object()
+        .ok_or_else(|| err("sources[]: object of subset->mass required"))?;
+    let mut m: Mass = BTreeMap::new();
+    let mut sum = 0f64;
+    for (k, val) in obj {
+        let mass = val
+            .as_f64()
+            .filter(|x| x.is_finite() && *x >= 0.0)
+            .ok_or_else(|| err("mass must be finite >= 0"))?;
+        let subset: Vec<String> = if k.is_empty() || k == "theta" {
+            frame.to_vec()
+        } else {
+            let mut s: Vec<String> = k.split(',').map(|x| x.trim().to_string()).collect();
+            s.sort();
+            s.dedup();
+            if s.iter().any(|x| !frame.contains(x)) {
+                return Err(err(format!("unknown hypothesis in subset {k}")));
+            }
+            s
+        };
+        if subset.is_empty() {
+            return Err(err("empty focal element (mass on empty set)"));
+        }
+        *m.entry(subset).or_insert(0.0) += mass;
+        sum += mass;
     }
-    if (sum-1.0).abs()>1e-9 { return Err(err(format!("source masses must sum to 1, got {sum}"))); }
-    Ok(m.into_iter().filter(|(_,v)|*v>0.0).collect())
+    if (sum - 1.0).abs() > 1e-9 {
+        return Err(err(format!("source masses must sum to 1, got {sum}")));
+    }
+    Ok(m.into_iter().filter(|(_, v)| *v > 0.0).collect())
 }
-pub fn combine(frame:&[String],sources:&[Value])->Result<Value,OrganelleError>{
-    if frame.len()<2 { return Err(err("frame: at least 2 hypotheses required")); }
-    let mut f=frame.to_vec(); f.sort(); f.dedup();
-    if f.len()!=frame.len()||f.iter().any(|x|x.is_empty()) { return Err(err("frame: unique non-empty hypotheses")); }
-    if sources.is_empty() { return Err(err("sources required")); }
-    let mut acc=parse_source(&sources[0],&f)?;
-    let mut conflicts=Vec::new();
+pub fn combine(frame: &[String], sources: &[Value]) -> Result<Value, OrganelleError> {
+    if frame.len() < 2 {
+        return Err(err("frame: at least 2 hypotheses required"));
+    }
+    let mut f = frame.to_vec();
+    f.sort();
+    f.dedup();
+    if f.len() != frame.len() || f.iter().any(|x| x.is_empty()) {
+        return Err(err("frame: unique non-empty hypotheses"));
+    }
+    if sources.is_empty() {
+        return Err(err("sources required"));
+    }
+    let mut acc = parse_source(&sources[0], &f)?;
+    let mut conflicts = Vec::new();
     for s in &sources[1..] {
-        let other=parse_source(s,&f)?;
-        let mut next:Mass=BTreeMap::new(); let mut k=0f64;
-        for (a,ma) in &acc { for (b,mb) in &other {
-            let inter:Vec<String>=a.iter().filter(|x|b.contains(x)).cloned().collect();
-            if inter.is_empty() { k+=ma*mb; } else { *next.entry(inter).or_insert(0.0)+=ma*mb; }
-        } }
-        if k>=1.0-1e-12 { return Err(err(format!("total conflict K={k}: Dempster rule undefined"))); }
+        let other = parse_source(s, &f)?;
+        let mut next: Mass = BTreeMap::new();
+        let mut k = 0f64;
+        for (a, ma) in &acc {
+            for (b, mb) in &other {
+                let inter: Vec<String> = a.iter().filter(|x| b.contains(x)).cloned().collect();
+                if inter.is_empty() {
+                    k += ma * mb;
+                } else {
+                    *next.entry(inter).or_insert(0.0) += ma * mb;
+                }
+            }
+        }
+        if k >= 1.0 - 1e-12 {
+            return Err(err(format!(
+                "total conflict K={k}: Dempster rule undefined"
+            )));
+        }
         conflicts.push(k);
-        acc=next.into_iter().map(|(s,m)|(s,m/(1.0-k))).collect();
+        acc = next.into_iter().map(|(s, m)| (s, m / (1.0 - k))).collect();
     }
-    let masses:serde_json::Map<String,Value>=acc.iter()
-        .map(|(s,m)|(s.join(","),serde_json::json!(m))).collect();
-    let mut bel=serde_json::Map::new(); let mut pl=serde_json::Map::new(); let mut pig=serde_json::Map::new();
+    let masses: serde_json::Map<String, Value> = acc
+        .iter()
+        .map(|(s, m)| (s.join(","), serde_json::json!(m)))
+        .collect();
+    let mut bel = serde_json::Map::new();
+    let mut pl = serde_json::Map::new();
+    let mut pig = serde_json::Map::new();
     for h in &f {
-        let b:f64=acc.iter().filter(|(s,_)|s.len()==1&&&s[0]==h).map(|(_,m)|*m).sum();
-        let p:f64=acc.iter().filter(|(s,_)|s.contains(h)).map(|(_,m)|*m).sum();
-        let g:f64=acc.iter().filter(|(s,_)|s.contains(h)).map(|(s,m)|*m/s.len() as f64).sum();
-        bel.insert(h.clone(),serde_json::json!(b));
-        pl.insert(h.clone(),serde_json::json!(p));
-        pig.insert(h.clone(),serde_json::json!(g));
+        let b: f64 = acc
+            .iter()
+            .filter(|(s, _)| s.len() == 1 && &s[0] == h)
+            .map(|(_, m)| *m)
+            .sum();
+        let p: f64 = acc
+            .iter()
+            .filter(|(s, _)| s.contains(h))
+            .map(|(_, m)| *m)
+            .sum();
+        let g: f64 = acc
+            .iter()
+            .filter(|(s, _)| s.contains(h))
+            .map(|(s, m)| *m / s.len() as f64)
+            .sum();
+        bel.insert(h.clone(), serde_json::json!(b));
+        pl.insert(h.clone(), serde_json::json!(p));
+        pig.insert(h.clone(), serde_json::json!(g));
     }
-    Ok(serde_json::json!({"frame":f,"sources":sources.len(),"conflict":conflicts,
-      "masses":masses,"belief":bel,"plausibility":pl,"pignistic":pig}))
+    Ok(
+        serde_json::json!({"frame":f,"sources":sources.len(),"conflict":conflicts,
+      "masses":masses,"belief":bel,"plausibility":pl,"pignistic":pig}),
+    )
 }
-pub fn handle_op(op:&str,input:&Value)->Result<Value,OrganelleError>{
+pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
-      "combine"=>{ let frame:Vec<String>=input["frame"].as_array()
-          .ok_or_else(||err("frame: array required"))?.iter()
-          .map(|x|x.as_str().map(|s|s.to_string()).ok_or_else(||err("frame: strings only")))
-          .collect::<Result<_,_>>()?;
-        let sources=input["sources"].as_array().ok_or_else(||err("sources: array required"))?;
-        combine(&frame,sources) },
-      _=>Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        "combine" => {
+            let frame: Vec<String> = input["frame"]
+                .as_array()
+                .ok_or_else(|| err("frame: array required"))?
+                .iter()
+                .map(|x| {
+                    x.as_str()
+                        .map(|s| s.to_string())
+                        .ok_or_else(|| err("frame: strings only"))
+                })
+                .collect::<Result<_, _>>()?;
+            let sources = input["sources"]
+                .as_array()
+                .ok_or_else(|| err("sources: array required"))?;
+            combine(&frame, sources)
+        }
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 
@@ -83,36 +151,83 @@ pub fn manifest() -> OrganelleManifest {
         receipt_policy: ReceiptPolicy { content_addressed: true, algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
     }
 }
-pub struct Wrapped { manifest: OrganelleManifest }
-pub fn organelle() -> Arc<dyn Organelle> { Arc::new(Wrapped { manifest: manifest() }) }
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
 impl Organelle for Wrapped {
-    fn manifest(&self) -> OrganelleManifest { self.manifest.clone() }
-    fn handle(&self, _c: &CallContext, _h: &dyn HostRef, op: &str, input: Value) -> Result<Value, OrganelleError> { handle_op(op, &input) }
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _c: &CallContext,
+        _h: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
 }
 
-#[cfg(test)] mod tests { use super::*;
-  fn run(s:Value)->Result<Value,OrganelleError>{ handle_op("combine",&s) }
-  #[test] fn manifest_validates(){ assert!(organelle_manifest::validate_manifest_json(&serde_json::to_value(manifest()).unwrap()).is_ok()); }
-  #[test] fn classic_two_source(){ // m1(A)=.6,m1(theta)=.4 ; m2(A)=.5,m2(B)=.5
-    // K=.6*.5=.3 ; m(A)=(.3+.2)/.7=.714.., m(B)=(.2)/.7=.2857 (theta&B=.4*.5)
-    let o=run(serde_json::json!({"frame":["A","B"],"sources":[{"A":0.6,"theta":0.4},{"A":0.5,"B":0.5}]})).unwrap();
-    assert!((o["conflict"][0].as_f64().unwrap()-0.3).abs()<1e-12);
-    assert!((o["masses"]["A"].as_f64().unwrap()-0.5/0.7).abs()<1e-12);
-    assert!((o["belief"]["A"].as_f64().unwrap()-0.5/0.7).abs()<1e-12);
-    assert!((o["pignistic"]["A"].as_f64().unwrap()+o["pignistic"]["B"].as_f64().unwrap()-1.0).abs()<1e-12); }
-  #[test] fn vacuous_source_identity(){
-    let o=run(serde_json::json!({"frame":["A","B"],"sources":[{"A":0.7,"B":0.3},{"theta":1.0}]})).unwrap();
-    assert!((o["masses"]["A"].as_f64().unwrap()-0.7).abs()<1e-12);
-    assert_eq!(o["conflict"][0],0.0); }
-  #[test] fn subset_mass_bel_pl_gap(){
-    let o=run(serde_json::json!({"frame":["A","B","C"],"sources":[{"A,B":0.8,"C":0.2}]})).unwrap();
-    assert_eq!(o["belief"]["A"],0.0); assert!((o["plausibility"]["A"].as_f64().unwrap()-0.8).abs()<1e-12);
-    assert!((o["pignistic"]["A"].as_f64().unwrap()-0.4).abs()<1e-12); }
-  #[test] fn total_conflict_rejected(){
-    assert!(run(serde_json::json!({"frame":["A","B"],"sources":[{"A":1.0},{"B":1.0}]})).is_err()); }
-  #[test] fn fail_closed(){
-    assert!(run(serde_json::json!({"frame":["A"],"sources":[{"A":1.0}]})).is_err());
-    assert!(run(serde_json::json!({"frame":["A","B"],"sources":[{"A":0.5}]})).is_err());
-    assert!(run(serde_json::json!({"frame":["A","B"],"sources":[{"Z":1.0}]})).is_err());
-    assert!(handle_op("x",&serde_json::json!({})).is_err()); }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn run(s: Value) -> Result<Value, OrganelleError> {
+        handle_op("combine", &s)
+    }
+    #[test]
+    fn manifest_validates() {
+        assert!(organelle_manifest::validate_manifest_json(
+            &serde_json::to_value(manifest()).unwrap()
+        )
+        .is_ok());
+    }
+    #[test]
+    fn classic_two_source() {
+        // m1(A)=.6,m1(theta)=.4 ; m2(A)=.5,m2(B)=.5
+        // K=.6*.5=.3 ; m(A)=(.3+.2)/.7=.714.., m(B)=(.2)/.7=.2857 (theta&B=.4*.5)
+        let o=run(serde_json::json!({"frame":["A","B"],"sources":[{"A":0.6,"theta":0.4},{"A":0.5,"B":0.5}]})).unwrap();
+        assert!((o["conflict"][0].as_f64().unwrap() - 0.3).abs() < 1e-12);
+        assert!((o["masses"]["A"].as_f64().unwrap() - 0.5 / 0.7).abs() < 1e-12);
+        assert!((o["belief"]["A"].as_f64().unwrap() - 0.5 / 0.7).abs() < 1e-12);
+        assert!(
+            (o["pignistic"]["A"].as_f64().unwrap() + o["pignistic"]["B"].as_f64().unwrap() - 1.0)
+                .abs()
+                < 1e-12
+        );
+    }
+    #[test]
+    fn vacuous_source_identity() {
+        let o =
+            run(serde_json::json!({"frame":["A","B"],"sources":[{"A":0.7,"B":0.3},{"theta":1.0}]}))
+                .unwrap();
+        assert!((o["masses"]["A"].as_f64().unwrap() - 0.7).abs() < 1e-12);
+        assert_eq!(o["conflict"][0], 0.0);
+    }
+    #[test]
+    fn subset_mass_bel_pl_gap() {
+        let o = run(serde_json::json!({"frame":["A","B","C"],"sources":[{"A,B":0.8,"C":0.2}]}))
+            .unwrap();
+        assert_eq!(o["belief"]["A"], 0.0);
+        assert!((o["plausibility"]["A"].as_f64().unwrap() - 0.8).abs() < 1e-12);
+        assert!((o["pignistic"]["A"].as_f64().unwrap() - 0.4).abs() < 1e-12);
+    }
+    #[test]
+    fn total_conflict_rejected() {
+        assert!(
+            run(serde_json::json!({"frame":["A","B"],"sources":[{"A":1.0},{"B":1.0}]})).is_err()
+        );
+    }
+    #[test]
+    fn fail_closed() {
+        assert!(run(serde_json::json!({"frame":["A"],"sources":[{"A":1.0}]})).is_err());
+        assert!(run(serde_json::json!({"frame":["A","B"],"sources":[{"A":0.5}]})).is_err());
+        assert!(run(serde_json::json!({"frame":["A","B"],"sources":[{"Z":1.0}]})).is_err());
+        assert!(handle_op("x", &serde_json::json!({})).is_err());
+    }
 }

@@ -79,7 +79,10 @@ const KNOWN_OUTCOMES: &[&str] = &[
     "INFRA_ERROR",
 ];
 
-fn get_str<'a>(obj: &'a serde_json::Map<String, serde_json::Value>, field: &str) -> Option<&'a str> {
+fn get_str<'a>(
+    obj: &'a serde_json::Map<String, serde_json::Value>,
+    field: &str,
+) -> Option<&'a str> {
     obj.get(field).and_then(|v| v.as_str())
 }
 
@@ -293,15 +296,27 @@ mod tests {
         );
         assert_eq!(bd["externalParameters"]["requirementId"], "REQ-7");
         assert_eq!(bd["externalParameters"]["verdict"], "PASS");
-        assert_eq!(bd["externalParameters"]["predicates"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            bd["externalParameters"]["predicates"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
         assert_eq!(
             bd["externalParameters"]["predicates"][0]["evidenceDigests"],
             serde_json::json!(["sha256:aaa"])
         );
-        assert_eq!(bd["internalParameters"]["receiptDigest"], "fnv1a64:deadbeef");
+        assert_eq!(
+            bd["internalParameters"]["receiptDigest"],
+            "fnv1a64:deadbeef"
+        );
         let deps = bd["resolvedDependencies"].as_array().unwrap();
         assert_eq!(deps.len(), 1);
-        assert_eq!(deps[0]["uri"], "git+https://example.local/repo@refs/heads/main");
+        assert_eq!(
+            deps[0]["uri"],
+            "git+https://example.local/repo@refs/heads/main"
+        );
         assert_eq!(deps[0]["digest"]["gitCommit"], "abc123");
         let rd = &pred["runDetails"];
         assert_eq!(rd["builder"]["id"], "https://builds.example.local/fabric");
@@ -352,7 +367,10 @@ mod tests {
     #[test]
     fn predicate_missing_outcome_rejected() {
         let mut v = verdict();
-        v["predicates"][0].as_object_mut().unwrap().remove("outcome");
+        v["predicates"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("outcome");
         let err = emit_slsa_provenance(&v, &builder(), &materials()).unwrap_err();
         assert!(matches!(err, SlsaError::IncompleteVerdict(_)));
     }
@@ -377,7 +395,9 @@ mod tests {
     fn empty_builder_id_rejected() {
         let err = emit_slsa_provenance(
             &verdict(),
-            &BuilderId { id: "  ".to_string() },
+            &BuilderId {
+                id: "  ".to_string(),
+            },
             &materials(),
         )
         .unwrap_err();
@@ -397,8 +417,7 @@ mod tests {
     #[test]
     fn non_object_verdict_rejected() {
         let err =
-            emit_slsa_provenance(&serde_json::json!([1, 2]), &builder(), &materials())
-                .unwrap_err();
+            emit_slsa_provenance(&serde_json::json!([1, 2]), &builder(), &materials()).unwrap_err();
         assert!(matches!(err, SlsaError::IncompleteVerdict(_)));
     }
 }

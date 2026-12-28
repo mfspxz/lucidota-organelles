@@ -8,14 +8,35 @@
 
 /// (banned phrase, what to say instead)
 pub const BANNED: &[(&str, &str)] = &[
-    ("should now", "state what was verified, not what should happen next"),
-    ("ought to", "state what was verified, not what ought to follow"),
-    ("likely", "say what evidence exists and what remains uncertain"),
-    ("appears to be", "say what you verified or that it is unknown"),
-    ("probably worked", "report observed state — did it work or is it unknown?"),
+    (
+        "should now",
+        "state what was verified, not what should happen next",
+    ),
+    (
+        "ought to",
+        "state what was verified, not what ought to follow",
+    ),
+    (
+        "likely",
+        "say what evidence exists and what remains uncertain",
+    ),
+    (
+        "appears to be",
+        "say what you verified or that it is unknown",
+    ),
+    (
+        "probably worked",
+        "report observed state — did it work or is it unknown?",
+    ),
     ("it seems", "say what you verified or that it is unknown"),
-    ("this means it is running", "report observed state — is it running or unknown?"),
-    ("you should see", "report observed state, not what the reader should see"),
+    (
+        "this means it is running",
+        "report observed state — is it running or unknown?",
+    ),
+    (
+        "you should see",
+        "report observed state, not what the reader should see",
+    ),
 ];
 
 /// One banned-phrase hit in scanned text.

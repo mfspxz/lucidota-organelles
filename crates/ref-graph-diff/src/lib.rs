@@ -8,84 +8,211 @@ use serde_json::Value;
 use std::sync::Arc;
 
 #[allow(dead_code)]
-fn err(msg: impl Into<String>) -> OrganelleError { OrganelleError::new("rejected", msg) }
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("number array required"))?
-        .iter().map(|x| x.as_f64().filter(|f| f.is_finite())
-            .ok_or_else(|| err("finite numbers required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("number array required"))?
+        .iter()
+        .map(|x| {
+            x.as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| err("finite numbers required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key].as_f64().filter(|f| f.is_finite())
+    input[key]
+        .as_f64()
+        .filter(|f| f.is_finite())
         .ok_or_else(|| err(format!("{key} required (finite number)")))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
-    if input.get(key).is_none() { Ok(default) } else { num(input, key) }
+    if input.get(key).is_none() {
+        Ok(default)
+    } else {
+        num(input, key)
+    }
 }
 #[allow(dead_code)]
 fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     let a = f64_list(v)?;
-    if a.len() != 2 { return Err(err("point must be [x, y]")); }
+    if a.len() != 2 {
+        return Err(err("point must be [x, y]"));
+    }
     Ok((a[0], a[1]))
 }
 
-#[allow(dead_code)] fn str_list(v:&Value)->Result<Vec<String>,OrganelleError>{v.as_array().ok_or_else(||err("string array required"))?.iter().map(|x|x.as_str().map(String::from).ok_or_else(||err("string array required"))).collect()}
-#[allow(dead_code)] fn text_of(input:&Value,key:&str)->Result<String,OrganelleError>{input[key].as_str().map(String::from).ok_or_else(||err(format!("{key} required (string)")))}
-#[allow(dead_code)] fn sha256_hex(b:&[u8])->String{use sha2::{Digest,Sha256};Sha256::digest(b).iter().map(|x|format!("{x:02x}")).collect()}
+#[allow(dead_code)]
+fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
+    v.as_array()
+        .ok_or_else(|| err("string array required"))?
+        .iter()
+        .map(|x| {
+            x.as_str()
+                .map(String::from)
+                .ok_or_else(|| err("string array required"))
+        })
+        .collect()
+}
+#[allow(dead_code)]
+fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
+    input[key]
+        .as_str()
+        .map(String::from)
+        .ok_or_else(|| err(format!("{key} required (string)")))
+}
+#[allow(dead_code)]
+fn sha256_hex(b: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(b)
+        .iter()
+        .map(|x| format!("{x:02x}"))
+        .collect()
+}
 
-pub fn handle_op(op:&str,input:&Value)->Result<Value,OrganelleError>{match op{
- "diff"=>{let old=input["old"].as_object().ok_or_else(||err("old object"))?;
-  let new=input["new"].as_object().ok_or_else(||err("new object"))?;
-  // partition -> {id: [attr_hash,...]} ; classes per diff.rs header.
-  let (mut added,mut removed,mut changed,mut mult)=(Vec::new(),Vec::new(),Vec::new(),Vec::new());
-  let mut parts:Vec<String>=old.keys().chain(new.keys()).cloned().collect();
-  parts.sort();parts.dedup();
-  for part in &parts{
-   let o=old.get(part).and_then(|v|v.as_object());
-   let n=new.get(part).and_then(|v|v.as_object());
-   let mut ids:Vec<String>=Vec::new();
-   if let Some(o)=o{ids.extend(o.keys().cloned());}
-   if let Some(n)=n{ids.extend(n.keys().cloned());}
-   ids.sort();ids.dedup();
-   for id in ids{
-    let ov=o.and_then(|o|o.get(&id));let nv=n.and_then(|n|n.get(&id));
-    let key=format!("{part}:{id}");
-    match(ov,nv){(None,Some(_))=>added.push(key),(Some(_),None)=>removed.push(key),
-     (Some(a),Some(b))=>{let mut av:Vec<String>=a.as_array().map(|x|x.iter().filter_map(|v|v.as_str().map(String::from)).collect()).unwrap_or_else(||vec![a.to_string()]);
-      let mut bv:Vec<String>=b.as_array().map(|x|x.iter().filter_map(|v|v.as_str().map(String::from)).collect()).unwrap_or_else(||vec![b.to_string()]);
-      let (ac,bc)=(av.len(),bv.len());av.sort();bv.sort();
-      let mut ad=av.clone();ad.dedup();let mut bd=bv.clone();bd.dedup();
-      if ad!=bd{changed.push(key);}else if ac!=bc{mult.push(key);}}
-     _=>{}}}}
-  let identical=added.is_empty()&&removed.is_empty()&&changed.is_empty()&&mult.is_empty();
-  Ok(serde_json::json!({"identical":identical,"exit_code":if identical{0}else{2},
-   "detail_cap":200,"added":added,"removed":removed,"changed":changed,"multiplicity":mult}))}
- "exit_code"=>Ok(serde_json::json!({"exit_code":if input["identical"].as_bool().unwrap_or(false){0}else{2},"error_code":1})),
- _=>Err(err(format!("unknown op {op}")))}}
+pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    match op {
+        "diff" => {
+            let old = input["old"].as_object().ok_or_else(|| err("old object"))?;
+            let new = input["new"].as_object().ok_or_else(|| err("new object"))?;
+            // partition -> {id: [attr_hash,...]} ; classes per diff.rs header.
+            let (mut added, mut removed, mut changed, mut mult) =
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            let mut parts: Vec<String> = old.keys().chain(new.keys()).cloned().collect();
+            parts.sort();
+            parts.dedup();
+            for part in &parts {
+                let o = old.get(part).and_then(|v| v.as_object());
+                let n = new.get(part).and_then(|v| v.as_object());
+                let mut ids: Vec<String> = Vec::new();
+                if let Some(o) = o {
+                    ids.extend(o.keys().cloned());
+                }
+                if let Some(n) = n {
+                    ids.extend(n.keys().cloned());
+                }
+                ids.sort();
+                ids.dedup();
+                for id in ids {
+                    let ov = o.and_then(|o| o.get(&id));
+                    let nv = n.and_then(|n| n.get(&id));
+                    let key = format!("{part}:{id}");
+                    match (ov, nv) {
+                        (None, Some(_)) => added.push(key),
+                        (Some(_), None) => removed.push(key),
+                        (Some(a), Some(b)) => {
+                            let mut av: Vec<String> = a
+                                .as_array()
+                                .map(|x| {
+                                    x.iter()
+                                        .filter_map(|v| v.as_str().map(String::from))
+                                        .collect()
+                                })
+                                .unwrap_or_else(|| vec![a.to_string()]);
+                            let mut bv: Vec<String> = b
+                                .as_array()
+                                .map(|x| {
+                                    x.iter()
+                                        .filter_map(|v| v.as_str().map(String::from))
+                                        .collect()
+                                })
+                                .unwrap_or_else(|| vec![b.to_string()]);
+                            let (ac, bc) = (av.len(), bv.len());
+                            av.sort();
+                            bv.sort();
+                            let mut ad = av.clone();
+                            ad.dedup();
+                            let mut bd = bv.clone();
+                            bd.dedup();
+                            if ad != bd {
+                                changed.push(key);
+                            } else if ac != bc {
+                                mult.push(key);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let identical =
+                added.is_empty() && removed.is_empty() && changed.is_empty() && mult.is_empty();
+            Ok(
+                serde_json::json!({"identical":identical,"exit_code":if identical{0}else{2},
+   "detail_cap":200,"added":added,"removed":removed,"changed":changed,"multiplicity":mult}),
+            )
+        }
+        "exit_code" => Ok(
+            serde_json::json!({"exit_code":if input["identical"].as_bool().unwrap_or(false){0}else{2},"error_code":1}),
+        ),
+        _ => Err(err(format!("unknown op {op}"))),
+    }
+}
 
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
-        name: "graph-diff".to_string(), codon: "gx".to_string(),
-        version: "1.0.0".to_string(), description: "Reference graph snapshot content-hash diff (diff.rs A42 port)".to_string(),
-        contracts: vec![Contract { op: "diff".to_string(), description: "Added/removed/changed/multiplicity diff of caller-supplied partitions".to_string(), input_schema: serde_json::json!({"type":"object","required":["old", "new"]}), mutation_class: None, required_capability: None },
-Contract { op: "exit_code".to_string(), description: "Diff exit code convention".to_string(), input_schema: serde_json::json!({"type":"object","required":["identical"]}), mutation_class: None, required_capability: None }],
-        authority: Authority { mutation_class: MutationClass::ReadOnly,
-            declared_valence: Valence::Proven, required_capability: None,
-            granted_capabilities: vec![] },
+        name: "graph-diff".to_string(),
+        codon: "gx".to_string(),
+        version: "1.0.0".to_string(),
+        description: "Reference graph snapshot content-hash diff (diff.rs A42 port)".to_string(),
+        contracts: vec![
+            Contract {
+                op: "diff".to_string(),
+                description:
+                    "Added/removed/changed/multiplicity diff of caller-supplied partitions"
+                        .to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["old", "new"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "exit_code".to_string(),
+                description: "Diff exit code convention".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["identical"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+        ],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
         transports: Transport::all().to_vec(),
-        receipt_policy: ReceiptPolicy { content_addressed: true,
-            algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
     }
 }
-pub struct Wrapped { manifest: OrganelleManifest }
-pub fn organelle() -> Arc<dyn Organelle> { Arc::new(Wrapped { manifest: manifest() }) }
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
 impl Organelle for Wrapped {
-    fn manifest(&self) -> OrganelleManifest { self.manifest.clone() }
-    fn handle(&self, _ctx: &CallContext, _host: &dyn HostRef, op: &str, input: Value)
-        -> Result<Value, OrganelleError> { handle_op(op, &input) }
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
 }
 #[cfg(test)]
 mod tests {

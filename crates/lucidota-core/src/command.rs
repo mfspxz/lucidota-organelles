@@ -85,7 +85,9 @@ impl CommandHost {
                 }
                 let v = evaluate_resolved(
                     &claim,
-                    &FileEvidenceResolver { observer: "lucid-command".into() },
+                    &FileEvidenceResolver {
+                        observer: "lucid-command".into(),
+                    },
                 );
                 let verdict = match v.verdict {
                     Verdict::Proven => "Proven",
@@ -136,7 +138,11 @@ impl CommandHost {
             }
             "correct.verify" => (
                 self.store.verify_chain(),
-                if self.store.verify_chain() { "Ok" } else { "Failed" },
+                if self.store.verify_chain() {
+                    "Ok"
+                } else {
+                    "Failed"
+                },
                 json!({"valid": self.store.verify_chain(), "len": self.store.len()}),
             ),
             "lint" => {
@@ -145,11 +151,16 @@ impl CommandHost {
                 };
                 let hits: Vec<Value> = lint_text(&text)
                     .iter()
-                    .map(|h| json!({"phrase": h.phrase, "line": h.line,
-                                    "replacement": h.replacement, "context": h.context}))
+                    .map(|h| {
+                        json!({"phrase": h.phrase, "line": h.line,
+                                    "replacement": h.replacement, "context": h.context})
+                    })
                     .collect();
-                (hits.is_empty(), if hits.is_empty() { "Ok" } else { "Denied" },
-                 json!({"hits": hits}))
+                (
+                    hits.is_empty(),
+                    if hits.is_empty() { "Ok" } else { "Denied" },
+                    json!({"hits": hits}),
+                )
             }
             // Row 38: fleet supervisor with epoch fencing.
             "fleet.register" => {
@@ -164,7 +175,11 @@ impl CommandHost {
                     return rejected("fleet.enqueue requires id and payload");
                 };
                 self.supervisor.enqueue(&id, &payload);
-                (true, "Ok", json!({"queue_depth": self.supervisor.queue_depth()}))
+                (
+                    true,
+                    "Ok",
+                    json!({"queue_depth": self.supervisor.queue_depth()}),
+                )
             }
             "fleet.claim" => {
                 let Some(daemon) = s("daemon") else {
@@ -172,10 +187,16 @@ impl CommandHost {
                 };
                 let epoch = input.get("epoch").and_then(Value::as_u64);
                 match self.supervisor.claim(&daemon, epoch) {
-                    Some(task) => (true, "Ok",
-                                   json!({"task": task.id, "payload": task.payload})),
-                    None => (false, "Denied",
-                             json!("no claim: stale epoch, unregistered daemon, or empty queue")),
+                    Some(task) => (
+                        true,
+                        "Ok",
+                        json!({"task": task.id, "payload": task.payload}),
+                    ),
+                    None => (
+                        false,
+                        "Denied",
+                        json!("no claim: stale epoch, unregistered daemon, or empty queue"),
+                    ),
                 }
             }
             "fleet.complete" => {
@@ -186,8 +207,11 @@ impl CommandHost {
                 if self.supervisor.complete(&daemon, epoch, &task) {
                     (true, "Ok", json!({"completed": task}))
                 } else {
-                    (false, "Denied",
-                     json!("complete refused: stale epoch or task not held by daemon"))
+                    (
+                        false,
+                        "Denied",
+                        json!("complete refused: stale epoch or task not held by daemon"),
+                    )
                 }
             }
             "fleet.heartbeat" => {
@@ -217,10 +241,14 @@ impl CommandHost {
                     }
                 }
                 match receipt.ready_for_audit() {
-                    Ok(h) => (true, "Ok", json!({
-                        "worker_id": h.worker_id, "task": h.task,
-                        "evidence": h.evidence, "signed": false,
-                    })),
+                    Ok(h) => (
+                        true,
+                        "Ok",
+                        json!({
+                            "worker_id": h.worker_id, "task": h.task,
+                            "evidence": h.evidence, "signed": false,
+                        }),
+                    ),
                     Err(e) => (false, "Denied", json!(e.to_string())),
                 }
             }
@@ -243,6 +271,9 @@ fn receipt_hash(op: &str, input: &Value, ok: bool, body: &Value) -> String {
     let digest = Sha256::digest(&bytes);
     format!(
         "sha256:{}",
-        digest.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        digest
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
     )
 }

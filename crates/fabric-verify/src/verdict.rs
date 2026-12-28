@@ -102,10 +102,7 @@ impl VerdictBuilder {
                 reason: format!("unevaluated predicates: {}", missing[0]),
             });
         }
-        let predicates: Vec<PredicateVerdict> = self
-            .recorded
-            .into_values()
-            .collect();
+        let predicates: Vec<PredicateVerdict> = self.recorded.into_values().collect();
         let overall = if predicates.iter().any(|p| p.outcome == Verdict::Fail) {
             Verdict::Fail
         } else if predicates.iter().all(|p| p.outcome.is_pass()) {
@@ -121,8 +118,12 @@ impl VerdictBuilder {
             overall,
             receipt_digest: String::new(),
         };
-        let canonical = serde_json::to_string(&(&receipt.requirement_id, &receipt.predicates, &receipt.overall))
-            .map_err(|e| FabricError::MalformedOutput(e.to_string()))?;
+        let canonical = serde_json::to_string(&(
+            &receipt.requirement_id,
+            &receipt.predicates,
+            &receipt.overall,
+        ))
+        .map_err(|e| FabricError::MalformedOutput(e.to_string()))?;
         // SHA-256 over the canonical JSON, as documented on the field.
         // (Was FNV-1a emitting `fnv1a64:...` — bug-hunt fix 2026-11-24;
         // matches fabric-records' sha256_prefixed contract.)
@@ -149,7 +150,8 @@ mod tests {
     }
 
     fn builder() -> VerdictBuilder {
-        VerdictBuilder::expect_predicates("REQ-1", vec!["p1".to_string(), "p2".to_string()]).unwrap()
+        VerdictBuilder::expect_predicates("REQ-1", vec!["p1".to_string(), "p2".to_string()])
+            .unwrap()
     }
 
     #[test]
@@ -198,7 +200,9 @@ mod tests {
     #[test]
     fn empty_or_dup_predicate_set_rejected() {
         assert!(VerdictBuilder::expect_predicates("R", vec![]).is_err());
-        assert!(VerdictBuilder::expect_predicates("R", vec!["p".to_string(), "p".to_string()]).is_err());
+        assert!(
+            VerdictBuilder::expect_predicates("R", vec!["p".to_string(), "p".to_string()]).is_err()
+        );
     }
 
     #[test]
@@ -225,6 +229,9 @@ mod tests {
         let mut b2 = builder();
         b2.record(pv("p2", Verdict::Pass)).unwrap();
         b2.record(pv("p1", Verdict::Pass)).unwrap();
-        assert_eq!(b1.finalize().unwrap().receipt_digest, b2.finalize().unwrap().receipt_digest);
+        assert_eq!(
+            b1.finalize().unwrap().receipt_digest,
+            b2.finalize().unwrap().receipt_digest
+        );
     }
 }

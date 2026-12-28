@@ -32,12 +32,16 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn unhex(s: &str) -> Result<Vec<u8>, LineageError> {
-    if s.len() % 2 != 0 || !s.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err(LineageError::Malformed("signature is not even-length hex".into()));
+    if !s.len().is_multiple_of(2) || !s.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(LineageError::Malformed(
+            "signature is not even-length hex".into(),
+        ));
     }
     (0..s.len())
         .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|e| LineageError::Malformed(e.to_string())))
+        .map(|i| {
+            u8::from_str_radix(&s[i..i + 2], 16).map_err(|e| LineageError::Malformed(e.to_string()))
+        })
         .collect()
 }
 
@@ -52,14 +56,21 @@ fn signing_bytes(entry: &Map<String, Value>) -> Result<Vec<u8>, LineageError> {
     let mut m = entry.clone();
     m.remove("sig");
     m.remove("key_id");
-    cjson::canonical(&Value::Object(m)).map(|s| s.into_bytes()).map_err(LineageError::Canonical)
+    cjson::canonical(&Value::Object(m))
+        .map(|s| s.into_bytes())
+        .map_err(LineageError::Canonical)
 }
 
 /// Sign a chained record (it must already carry its `hash`, i.e. be in
 /// the form store::append writes). Returns (sig_hex, key_id).
-pub fn sign_entry(key: &SigningKey, entry: &Map<String, Value>) -> Result<(String, String), LineageError> {
+pub fn sign_entry(
+    key: &SigningKey,
+    entry: &Map<String, Value>,
+) -> Result<(String, String), LineageError> {
     if entry.get("hash").and_then(|v| v.as_str()).is_none() {
-        return Err(LineageError::Malformed("record carries no hash — sign only chained records".into()));
+        return Err(LineageError::Malformed(
+            "record carries no hash — sign only chained records".into(),
+        ));
     }
     let vk = key.verifying_key();
     let sig: Signature = key.sign(&signing_bytes(entry)?);
@@ -69,13 +80,23 @@ pub fn sign_entry(key: &SigningKey, entry: &Map<String, Value>) -> Result<(Strin
 #[derive(Debug, PartialEq)]
 pub enum LineageError {
     /// A signed record's signature does not verify under the key.
-    BadSignature { index: usize, id: String },
+    BadSignature {
+        index: usize,
+        id: String,
+    },
     /// A record was signed under a different key than the one given.
-    KeyMismatch { index: usize, id: String, found: String },
+    KeyMismatch {
+        index: usize,
+        id: String,
+        found: String,
+    },
     /// A record is malformed for lineage purposes.
     Malformed(String),
     /// A supersession names a record that is not in the lineage.
-    DanglingSupersession { from: String, to: String },
+    DanglingSupersession {
+        from: String,
+        to: String,
+    },
     Canonical(String),
 }
 
@@ -83,14 +104,23 @@ impl std::fmt::Display for LineageError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             LineageError::BadSignature { index, id } => {
-                write!(f, "lineage: record #{index} ({id}) signature does not verify")
+                write!(
+                    f,
+                    "lineage: record #{index} ({id}) signature does not verify"
+                )
             }
             LineageError::KeyMismatch { index, id, found } => {
-                write!(f, "lineage: record #{index} ({id}) signed under key {found}, not the verifying key")
+                write!(
+                    f,
+                    "lineage: record #{index} ({id}) signed under key {found}, not the verifying key"
+                )
             }
             LineageError::Malformed(m) => write!(f, "lineage: {m}"),
             LineageError::DanglingSupersession { from, to } => {
-                write!(f, "lineage: supersession {from} -> {to} names a record outside the lineage")
+                write!(
+                    f,
+                    "lineage: supersession {from} -> {to} names a record outside the lineage"
+                )
             }
             LineageError::Canonical(m) => write!(f, "lineage: canonicalization: {m}"),
         }
@@ -132,30 +162,48 @@ pub fn verify_lineage(
     }
     let mut report = LineageReport::default();
     for (i, e) in entries.iter().enumerate() {
-        let id = e.get("id").and_then(|v| v.as_str()).unwrap_or("<no id>").to_string();
-        match (e.get("sig").and_then(|v| v.as_str()), e.get("key_id").and_then(|v| v.as_str())) {
+        let id = e
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("<no id>")
+            .to_string();
+        match (
+            e.get("sig").and_then(|v| v.as_str()),
+            e.get("key_id").and_then(|v| v.as_str()),
+        ) {
             (Some(sig_hex), Some(kid)) => {
                 if kid != want {
-                    return Err(LineageError::KeyMismatch { index: i, id, found: kid.to_string() });
+                    return Err(LineageError::KeyMismatch {
+                        index: i,
+                        id,
+                        found: kid.to_string(),
+                    });
                 }
                 let raw = unhex(sig_hex)?;
-                let sig = Signature::from_slice(&raw)
-                    .map_err(|_| LineageError::Malformed(format!("record #{i} ({id}) signature is not 64 bytes")))?;
+                let sig = Signature::from_slice(&raw).map_err(|_| {
+                    LineageError::Malformed(format!("record #{i} ({id}) signature is not 64 bytes"))
+                })?;
                 vk.verify(&signing_bytes(e)?, &sig)
-                    .map_err(|_| LineageError::BadSignature { index: i, id: id.clone() })?;
+                    .map_err(|_| LineageError::BadSignature {
+                        index: i,
+                        id: id.clone(),
+                    })?;
                 report.verified_signed += 1;
             }
             (None, None) => report.unsigned += 1,
             _ => {
                 return Err(LineageError::Malformed(format!(
                     "record #{i} ({id}) carries only one of sig/key_id — a half-signed record is refused"
-                )))
+                )));
             }
         }
-        if let Some(to) = e.get("supersedes").and_then(|v| v.as_str()) {
-            if !ids.contains(to) {
-                return Err(LineageError::DanglingSupersession { from: id, to: to.to_string() });
-            }
+        if let Some(to) = e.get("supersedes").and_then(|v| v.as_str())
+            && !ids.contains(to)
+        {
+            return Err(LineageError::DanglingSupersession {
+                from: id,
+                to: to.to_string(),
+            });
         }
     }
     Ok(report)
@@ -171,10 +219,16 @@ pub fn check_supersessions(
         let from = s.get("from").and_then(|v| v.as_str()).unwrap_or("");
         let to = s.get("to").and_then(|v| v.as_str()).unwrap_or("");
         if !known_ids.contains(from) {
-            return Err(LineageError::DanglingSupersession { from: from.to_string(), to: to.to_string() });
+            return Err(LineageError::DanglingSupersession {
+                from: from.to_string(),
+                to: to.to_string(),
+            });
         }
         if !known_ids.contains(to) {
-            return Err(LineageError::DanglingSupersession { from: from.to_string(), to: to.to_string() });
+            return Err(LineageError::DanglingSupersession {
+                from: from.to_string(),
+                to: to.to_string(),
+            });
         }
     }
     Ok(())
@@ -226,7 +280,13 @@ mod tests {
         // The hash layer still verifies with the signature fields present.
         store::verify_chain("decisions", &entries).unwrap();
         let r = verify_lineage(&entries, &key().verifying_key(), &BTreeSet::new()).unwrap();
-        assert_eq!(r, LineageReport { verified_signed: 3, unsigned: 0 });
+        assert_eq!(
+            r,
+            LineageReport {
+                verified_signed: 3,
+                unsigned: 0
+            }
+        );
     }
 
     #[test]
@@ -250,7 +310,10 @@ mod tests {
         }
         store::verify_chain("decisions", &entries).unwrap(); // hash layer: fooled
         let err = verify_lineage(&entries, &key().verifying_key(), &BTreeSet::new()).unwrap_err();
-        assert!(matches!(err, LineageError::BadSignature { .. }), "got {err:?}");
+        assert!(
+            matches!(err, LineageError::BadSignature { .. }),
+            "got {err:?}"
+        );
     }
 
     #[test]
@@ -258,7 +321,10 @@ mod tests {
         let entries = lineage();
         let other = SigningKey::from_bytes(&[9u8; 32]);
         let err = verify_lineage(&entries, &other.verifying_key(), &BTreeSet::new()).unwrap_err();
-        assert!(matches!(err, LineageError::KeyMismatch { .. }), "got {err:?}");
+        assert!(
+            matches!(err, LineageError::KeyMismatch { .. }),
+            "got {err:?}"
+        );
 
         let mut dangling = lineage();
         dangling[2].insert("supersedes".into(), Value::String("D-GHOST".into()));
@@ -267,6 +333,9 @@ mod tests {
         dangling[2].insert("sig".into(), Value::String(sig));
         dangling[2].insert("key_id".into(), Value::String(kid));
         let err = verify_lineage(&dangling, &key().verifying_key(), &BTreeSet::new()).unwrap_err();
-        assert!(matches!(err, LineageError::DanglingSupersession { .. }), "got {err:?}");
+        assert!(
+            matches!(err, LineageError::DanglingSupersession { .. }),
+            "got {err:?}"
+        );
     }
 }

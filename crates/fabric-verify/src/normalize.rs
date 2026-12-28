@@ -180,8 +180,7 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
         let r = normalize(text);
         assert_eq!((r.passed, r.failed, r.skipped), (2, 1, 0));
         assert_eq!(r.unparsed, vec!["noise".to_string()]);
-        let outcomes: Vec<TestOutcome> =
-            r.evidence_refs.iter().map(|e| e.outcome).collect();
+        let outcomes: Vec<TestOutcome> = r.evidence_refs.iter().map(|e| e.outcome).collect();
         assert_eq!(
             outcomes,
             vec![TestOutcome::Pass, TestOutcome::Fail, TestOutcome::Pass]

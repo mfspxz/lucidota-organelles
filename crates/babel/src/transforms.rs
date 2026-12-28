@@ -32,13 +32,21 @@ impl Class {
 pub enum Aux {
     None,
     /// retained[zoom_index] = original index, ascending.
-    ZoomIn { retained: Vec<u32> },
+    ZoomIn {
+        retained: Vec<u32>,
+    },
     /// node_to_super[original index] = supernode index.
-    ZoomOut { node_to_super: Vec<u32> },
+    ZoomOut {
+        node_to_super: Vec<u32>,
+    },
     /// Number of original nodes; indices >= orig_n are injected.
-    Injected { orig_n: u32 },
+    Injected {
+        orig_n: u32,
+    },
     /// Canonical arcs that were removed.
-    Removed { arcs: Vec<(u32, u32)> },
+    Removed {
+        arcs: Vec<(u32, u32)>,
+    },
     /// The contested arc and how it was chosen.
     Contradiction {
         u: u32,
@@ -88,7 +96,7 @@ fn symbol_permutation(g: &Graph, rng: &mut Rng) -> Outcome {
 fn relocate(g: &Graph, rng: &mut Rng) -> (Graph, Vec<u32>) {
     let n = g.n();
     let p = rng.permutation(n); // p[slot] = old index placed at slot? define below
-    // We define: new_index_of_old[i] = pos where p[pos] == i.
+                                // We define: new_index_of_old[i] = pos where p[pos] == i.
     let mut new_index_of_old = vec![0u32; n as usize];
     for (slot, &old) in p.iter().enumerate() {
         new_index_of_old[old as usize] = slot as u32;
@@ -102,12 +110,7 @@ fn relocate(g: &Graph, rng: &mut Rng) -> (Graph, Vec<u32>) {
     let edges: Vec<(u32, u32)> = g
         .edges
         .iter()
-        .map(|&(u, v)| {
-            (
-                new_index_of_old[u as usize],
-                new_index_of_old[v as usize],
-            )
-        })
+        .map(|&(u, v)| (new_index_of_old[u as usize], new_index_of_old[v as usize]))
         .collect();
     let mut ng = Graph::new(labels, groups, edges);
     ng.pairs_mode = g.pairs_mode;
@@ -188,11 +191,7 @@ fn logical_rewrite(g: &Graph, _rng: &mut Rng) -> Outcome {
     } else if g.is_symmetric() {
         // Collapse symmetric arcs into stored pairs.
         let arcs = g.canonical_arcs();
-        let pairs: Vec<(u32, u32)> = arcs
-            .iter()
-            .cloned()
-            .filter(|&(u, v)| u < v)
-            .collect();
+        let pairs: Vec<(u32, u32)> = arcs.iter().cloned().filter(|&(u, v)| u < v).collect();
         out.graph.edges = pairs;
         out.graph.pairs_mode = true;
         out.graph.reversed_storage = false;
@@ -283,8 +282,14 @@ fn zoom_in(g: &Graph, rng: &mut Rng) -> Outcome {
     for (zi, &old) in retained.iter().enumerate() {
         remap[old as usize] = zi as u32;
     }
-    let labels = retained.iter().map(|&i| g.labels[i as usize].clone()).collect();
-    let groups = retained.iter().map(|&i| g.groups[i as usize].clone()).collect();
+    let labels = retained
+        .iter()
+        .map(|&i| g.labels[i as usize].clone())
+        .collect();
+    let groups = retained
+        .iter()
+        .map(|&i| g.groups[i as usize].clone())
+        .collect();
     let edges: Vec<(u32, u32)> = g
         .edges
         .iter()
@@ -319,12 +324,7 @@ fn zoom_out(g: &Graph, _rng: &mut Rng) -> Outcome {
     let mut super_arcs: Vec<(u32, u32)> = g
         .canonical_arcs()
         .iter()
-        .map(|&(u, v)| {
-            (
-                node_to_super[u as usize],
-                node_to_super[v as usize],
-            )
-        })
+        .map(|&(u, v)| (node_to_super[u as usize], node_to_super[v as usize]))
         .collect();
     super_arcs.sort_unstable();
     super_arcs.dedup();
@@ -488,18 +488,66 @@ pub struct TransformDef {
 }
 
 pub const TRANSFORMS: &[TransformDef] = &[
-    TransformDef { name: "symbol_permutation", class: Class::Reversible, apply: symbol_permutation },
-    TransformDef { name: "node_relocation", class: Class::Reversible, apply: node_relocation },
-    TransformDef { name: "serialization_shuffle", class: Class::Reversible, apply: serialization_shuffle },
-    TransformDef { name: "graph_isomorphism", class: Class::Reversible, apply: graph_isomorphism },
-    TransformDef { name: "zoom_in", class: Class::Lossy, apply: zoom_in },
-    TransformDef { name: "zoom_out", class: Class::Lossy, apply: zoom_out },
-    TransformDef { name: "context_rotation", class: Class::Reversible, apply: context_rotation },
-    TransformDef { name: "logical_rewrite", class: Class::Reversible, apply: logical_rewrite },
-    TransformDef { name: "irrelevant_subgraph_injection", class: Class::Mutation, apply: irrelevant_subgraph_injection },
-    TransformDef { name: "controlled_information_removal", class: Class::Mutation, apply: controlled_information_removal },
-    TransformDef { name: "contradictory_evidence_injection", class: Class::Mutation, apply: contradictory_evidence_injection },
-    TransformDef { name: "cross_domain_relabelling", class: Class::Reversible, apply: cross_domain_relabelling },
+    TransformDef {
+        name: "symbol_permutation",
+        class: Class::Reversible,
+        apply: symbol_permutation,
+    },
+    TransformDef {
+        name: "node_relocation",
+        class: Class::Reversible,
+        apply: node_relocation,
+    },
+    TransformDef {
+        name: "serialization_shuffle",
+        class: Class::Reversible,
+        apply: serialization_shuffle,
+    },
+    TransformDef {
+        name: "graph_isomorphism",
+        class: Class::Reversible,
+        apply: graph_isomorphism,
+    },
+    TransformDef {
+        name: "zoom_in",
+        class: Class::Lossy,
+        apply: zoom_in,
+    },
+    TransformDef {
+        name: "zoom_out",
+        class: Class::Lossy,
+        apply: zoom_out,
+    },
+    TransformDef {
+        name: "context_rotation",
+        class: Class::Reversible,
+        apply: context_rotation,
+    },
+    TransformDef {
+        name: "logical_rewrite",
+        class: Class::Reversible,
+        apply: logical_rewrite,
+    },
+    TransformDef {
+        name: "irrelevant_subgraph_injection",
+        class: Class::Mutation,
+        apply: irrelevant_subgraph_injection,
+    },
+    TransformDef {
+        name: "controlled_information_removal",
+        class: Class::Mutation,
+        apply: controlled_information_removal,
+    },
+    TransformDef {
+        name: "contradictory_evidence_injection",
+        class: Class::Mutation,
+        apply: contradictory_evidence_injection,
+    },
+    TransformDef {
+        name: "cross_domain_relabelling",
+        class: Class::Reversible,
+        apply: cross_domain_relabelling,
+    },
 ];
 
 pub fn transform_by_name(name: &str) -> Option<&'static TransformDef> {

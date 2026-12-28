@@ -69,7 +69,14 @@ mod bound_tests {
     #[test]
     fn unbound_claim_blocked_even_with_verified_status() {
         // Negative control: VERIFIED text + no binding = blocked.
-        let v = gate_bound("", "", "", "golden path regression gate passes", "VERIFIED", true);
+        let v = gate_bound(
+            "",
+            "",
+            "",
+            "golden path regression gate passes",
+            "VERIFIED",
+            true,
+        );
         assert!(!v.admitted);
         assert!(v.blockers.iter().any(|b| b == "missing_claim_id"));
         assert!(v.blockers.iter().any(|b| b == "missing_scope"));

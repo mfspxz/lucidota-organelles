@@ -14,6 +14,8 @@
 pub mod claims;
 pub mod clarify;
 pub mod invariant;
+#[cfg(feature = "membrane")]
+pub mod organelle;
 pub mod packet;
 pub mod pipeline;
 pub mod predicate;
@@ -23,5 +25,3 @@ pub mod replay;
 pub mod resource;
 pub mod taint;
 pub mod workflow;
-#[cfg(feature = "membrane")]
-pub mod organelle;

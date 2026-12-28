@@ -196,8 +196,12 @@ mod tests {
     fn pinned_key_verifies_and_wrong_key_fails() {
         let dev = DeviceId("dev-2".into());
         let mut reg = KeyRegistry::new();
-        reg.register(dev.clone(), key(3).verifying_key(), PrincipalKind::DelegatedAgent)
-            .unwrap();
+        reg.register(
+            dev.clone(),
+            key(3).verifying_key(),
+            PrincipalKind::DelegatedAgent,
+        )
+        .unwrap();
         let good = hex::encode(key(3).sign(b"m").to_bytes());
         assert_eq!(
             reg.verify_device(&dev, b"m", Some(&good)),

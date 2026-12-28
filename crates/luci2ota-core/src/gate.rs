@@ -507,7 +507,9 @@ impl ReceiptClaim {
             return Err(malformed("statement _type is not the in-toto v1 type"));
         }
         if v.get("predicateType").and_then(|t| t.as_str()) != Some(PREDICATE_TYPE) {
-            return Err(malformed("predicateType is not the verification-receipt type"));
+            return Err(malformed(
+                "predicateType is not the verification-receipt type",
+            ));
         }
         let subject = v
             .get("subject")
@@ -549,11 +551,15 @@ impl ReceiptClaim {
             .ok_or_else(|| malformed("evidence missing"))?
             .iter()
             .map(|e| {
-                let s = e.as_str().ok_or_else(|| malformed("evidence id not a string"))?;
+                let s = e
+                    .as_str()
+                    .ok_or_else(|| malformed("evidence id not a string"))?;
                 let (device, seq) = s
                     .rsplit_once(':')
                     .ok_or_else(|| malformed("evidence id not device:seq"))?;
-                let seq: u64 = seq.parse().map_err(|_| malformed("evidence seq not a number"))?;
+                let seq: u64 = seq
+                    .parse()
+                    .map_err(|_| malformed("evidence seq not a number"))?;
                 Ok(EvidenceId::new(DeviceId::new(device), seq))
             })
             .collect::<Result<Vec<_>, GateError>>()?;
@@ -574,7 +580,9 @@ impl ReceiptClaim {
                 .collect::<Result<Vec<_>, GateError>>()?,
             None => Vec::new(),
         };
-        let verifier = p.get("verifier").ok_or_else(|| malformed("verifier missing"))?;
+        let verifier = p
+            .get("verifier")
+            .ok_or_else(|| malformed("verifier missing"))?;
         let policy = p.get("policy").ok_or_else(|| malformed("policy missing"))?;
         Ok(ReceiptClaim {
             obligation_id: get_str("obligationId")?,
@@ -608,7 +616,10 @@ impl ReceiptClaim {
                 .ok_or_else(|| malformed("policy version missing"))?,
             policy_digest: digest_of(policy)?,
             execution_id: get_str("executionId")?,
-            resolves: p.get("resolves").and_then(|r| r.as_str()).map(str::to_string),
+            resolves: p
+                .get("resolves")
+                .and_then(|r| r.as_str())
+                .map(str::to_string),
             detail: get_str("detail")?,
         })
     }
@@ -909,10 +920,7 @@ impl ObligationSet {
             policy_id: policy.policy_id().to_string(),
             policy_version: policy.version(),
             policy_digest: policy.digest(),
-            obligations: obligations
-                .into_iter()
-                .map(|o| (o.id.clone(), o))
-                .collect(),
+            obligations: obligations.into_iter().map(|o| (o.id.clone(), o)).collect(),
         }
     }
 
@@ -1195,14 +1203,12 @@ impl Gate {
     /// Admit a governor-signed policy (the Cedar pattern: gate data is
     /// schema-validated first, then its authenticated identity + version
     /// + digest are checked against the pin — here the pin is the
-    /// governor's signature itself over the canonical policy bytes).
-    /// Only an Operator-attested governor key admits policy.
+    ///   governor's signature itself over the canonical policy bytes).
+    ///   Only an Operator-attested governor key admits policy.
     pub fn admit_policy(&self, sealed: &SealedPolicy) -> Result<AdmittedPolicy, GateError> {
         // Schema validation before any evaluation.
         if sealed.policy.policy_id.trim().is_empty() {
-            return Err(GateError::PolicyMalformed(
-                "policy_id is empty".to_string(),
-            ));
+            return Err(GateError::PolicyMalformed("policy_id is empty".to_string()));
         }
         if sealed.policy.version == 0 {
             return Err(GateError::PolicyMalformed(
@@ -1335,9 +1341,7 @@ impl Gate {
                 });
             }
             if claim.execution_id != obligations.execution_id {
-                return Err(GateError::BindingMismatch {
-                    field: "execution",
-                });
+                return Err(GateError::BindingMismatch { field: "execution" });
             }
             if claim.input_digest != obligations.input_digest {
                 return Err(GateError::BindingMismatch { field: "input" });
@@ -1415,12 +1419,13 @@ impl Gate {
                                 obligation: id.clone(),
                             });
                         }
-                        let checker = self.checkers.get(&obligation.required_check).ok_or_else(
-                            || GateError::CheckerUnavailable {
-                                obligation: id.clone(),
-                                check: obligation.required_check.clone(),
-                            },
-                        )?;
+                        let checker =
+                            self.checkers
+                                .get(&obligation.required_check)
+                                .ok_or_else(|| GateError::CheckerUnavailable {
+                                    obligation: id.clone(),
+                                    check: obligation.required_check.clone(),
+                                })?;
                         let derived = checker(claim);
                         if derived != claim.verdict {
                             return Err(GateError::ReDerivationMismatch {
@@ -1614,9 +1619,7 @@ pub fn recheck_done_structure(state: &LifecycleState) -> Result<(), GateError> {
             None => first = Some(claim),
             Some(f) => {
                 if claim.execution_id != f.execution_id {
-                    return Err(GateError::BindingMismatch {
-                        field: "execution",
-                    });
+                    return Err(GateError::BindingMismatch { field: "execution" });
                 }
                 if claim.input_digest != f.input_digest {
                     return Err(GateError::BindingMismatch { field: "input" });
@@ -1696,7 +1699,11 @@ mod tests {
     fn gate() -> Gate {
         let mut registry = KeyRegistry::new();
         registry
-            .register(DeviceId::new("governor"), key(1).verifying_key(), PrincipalKind::Operator)
+            .register(
+                DeviceId::new("governor"),
+                key(1).verifying_key(),
+                PrincipalKind::Operator,
+            )
             .unwrap();
         registry
             .register(
@@ -1937,7 +1944,10 @@ mod tests {
                 &mut replay,
             )
             .unwrap_err();
-        assert!(matches!(err, GateError::DuplicateSeal { .. }), "got {err:?}");
+        assert!(
+            matches!(err, GateError::DuplicateSeal { .. }),
+            "got {err:?}"
+        );
         assert!(replay.is_empty());
     }
 
@@ -2067,7 +2077,10 @@ mod tests {
                 &mut replay,
             )
             .unwrap_err();
-        assert!(matches!(err, GateError::ClaimMismatch { .. }), "got {err:?}");
+        assert!(
+            matches!(err, GateError::ClaimMismatch { .. }),
+            "got {err:?}"
+        );
         // An obligation set stating claim "other" is rejected even with
         // matching receipts: the gate pins the claim, not the caller.
         let mut set = obligations(&policy_v1());
@@ -2081,7 +2094,10 @@ mod tests {
                 &mut ReplaySet::new(),
             )
             .unwrap_err();
-        assert!(matches!(err2, GateError::ClaimMismatch { .. }), "got {err2:?}");
+        assert!(
+            matches!(err2, GateError::ClaimMismatch { .. }),
+            "got {err2:?}"
+        );
     }
 
     /// F-7 / battery PM-6: the implemented rule is BOUND-POLICY-EXACT-
@@ -2485,7 +2501,8 @@ mod tests {
             .unwrap();
         // Honest control: both belief paths accept the genuine Done.
         g.verify_done(&done_a).unwrap();
-        g.verify_done_against(&done_a, &obligations(&policy)).unwrap();
+        g.verify_done_against(&done_a, &obligations(&policy))
+            .unwrap();
 
         // Proof surgery, exactly the fabricator's capability: swap
         // the receipts inside the serialized Done, keep the stored
@@ -2500,7 +2517,12 @@ mod tests {
         };
         let disproven_a = || {
             issuer("verifier-a", 7)
-                .issue(claim("obl-a", "check-a", TernaryVerdict::Disproven, &policy))
+                .issue(claim(
+                    "obl-a",
+                    "check-a",
+                    TernaryVerdict::Disproven,
+                    &policy,
+                ))
                 .unwrap()
         };
 

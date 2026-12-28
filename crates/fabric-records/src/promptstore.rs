@@ -168,7 +168,8 @@ fn write_file_durable(path: &Path, bytes: &[u8]) -> Result<()> {
             .truncate(true)
             .open(&tmp)
             .map_err(|e| io_err(e, "open temp file"))?;
-        f.write_all(bytes).map_err(|e| io_err(e, "write temp file"))?;
+        f.write_all(bytes)
+            .map_err(|e| io_err(e, "write temp file"))?;
         f.flush().map_err(|e| io_err(e, "flush temp file"))?;
         f.sync_all().map_err(|e| io_err(e, "fsync temp file"))?;
     }
@@ -211,7 +212,14 @@ mod tests {
         // Deliberately non-UTF8 bytes: the store must not touch the content.
         let prompt: Vec<u8> = (0u8..=255).cycle().take(4096).collect();
         let rec = store
-            .store_prompt(&tid("t-p-1"), 1, &prompt, "cv-task-9", "cv-shared-3", &eid("ep-1"))
+            .store_prompt(
+                &tid("t-p-1"),
+                1,
+                &prompt,
+                "cv-task-9",
+                "cv-shared-3",
+                &eid("ep-1"),
+            )
             .unwrap();
         assert_eq!(rec.prompt_bytes_len, 4096);
         assert!(rec.prompt_digest.starts_with("sha256:"));
@@ -229,7 +237,14 @@ mod tests {
         let dir = scratch_dir();
         let store = PromptStore::open(&dir).unwrap();
         store
-            .store_prompt(&tid("t-p-2"), 1, b"original bytes", "v1", "s1", &eid("ep-1"))
+            .store_prompt(
+                &tid("t-p-2"),
+                1,
+                b"original bytes",
+                "v1",
+                "s1",
+                &eid("ep-1"),
+            )
             .unwrap();
         // Tamper with the bytes after the fact.
         fs::write(dir.join("t-p-2-a1").join(PROMPT_FILE), b"tampered bytes").unwrap();
@@ -288,7 +303,11 @@ mod tests {
         let dir = scratch_dir();
         let store = PromptStore::open(&dir).unwrap();
         let err = store.get_prompt(&tid("t-p-6"), 7).unwrap_err();
-        assert!(matches!(err, FabricError::InvalidInput { .. }), "got {:?}", err);
+        assert!(
+            matches!(err, FabricError::InvalidInput { .. }),
+            "got {:?}",
+            err
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

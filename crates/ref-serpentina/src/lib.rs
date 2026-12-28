@@ -10,36 +10,59 @@ use serde_json::Value;
 use std::sync::Arc;
 
 #[allow(dead_code)]
-fn err(msg: impl Into<String>) -> OrganelleError { OrganelleError::new("rejected", msg) }
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("number array required"))?
-        .iter().map(|x| x.as_f64().filter(|f| f.is_finite())
-            .ok_or_else(|| err("finite numbers required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("number array required"))?
+        .iter()
+        .map(|x| {
+            x.as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| err("finite numbers required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key].as_f64().filter(|f| f.is_finite())
+    input[key]
+        .as_f64()
+        .filter(|f| f.is_finite())
         .ok_or_else(|| err(format!("{key} required (finite number)")))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
-    if input.get(key).is_none() { Ok(default) } else { num(input, key) }
+    if input.get(key).is_none() {
+        Ok(default)
+    } else {
+        num(input, key)
+    }
 }
 #[allow(dead_code)]
 fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     let a = f64_list(v)?;
-    if a.len() != 2 { return Err(err("point must be [x, y]")); }
+    if a.len() != 2 {
+        return Err(err("point must be [x, y]"));
+    }
     Ok((a[0], a[1]))
 }
 
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "assess" => {
-            let (l, w, h, m) = (num(input, "length")?, num(input, "width")?,
-                                num(input, "height")?, num(input, "mass")?);
-            if l.min(w).min(h) <= 0.0 { return Err(err("dimensions must be positive")); }
-            let b = num_or(input, "b", 1.0 / 3.0)?; let k = num_or(input, "k", 0.35)?;
+            let (l, w, h, m) = (
+                num(input, "length")?,
+                num(input, "width")?,
+                num(input, "height")?,
+                num(input, "mass")?,
+            );
+            if l.min(w).min(h) <= 0.0 {
+                return Err(err("dimensions must be positive"));
+            }
+            let b = num_or(input, "b", 1.0 / 3.0)?;
+            let k = num_or(input, "k", 0.35)?;
             let lever = num_or(input, "neck_lever", 1.0)?;
             if m <= 0.0 || lever <= 0.0 {
                 return Err(err("mass and neck_lever must be positive"));
@@ -59,23 +82,56 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
-        name: "serpentina".to_string(), codon: "sr".to_string(),
-        version: "1.0.0".to_string(), description: "Reference serpentina self-righting organelle (ALGOS serpentina_self_righting.py port)".to_string(),
-        contracts: vec![Contract { op: "assess".to_string(), description: "Sphericity/flatness/righting-time/recovery-priority (labelled composition)".to_string(), input_schema: serde_json::json!({"type":"object","required":["length", "width", "height", "mass"]}), mutation_class: None, required_capability: None }],
-        authority: Authority { mutation_class: MutationClass::ReadOnly,
-            declared_valence: Valence::Proven, required_capability: None,
-            granted_capabilities: vec![] },
+        name: "serpentina".to_string(),
+        codon: "sr".to_string(),
+        version: "1.0.0".to_string(),
+        description:
+            "Reference serpentina self-righting organelle (ALGOS serpentina_self_righting.py port)"
+                .to_string(),
+        contracts: vec![Contract {
+            op: "assess".to_string(),
+            description:
+                "Sphericity/flatness/righting-time/recovery-priority (labelled composition)"
+                    .to_string(),
+            input_schema: serde_json::json!({"type":"object","required":["length", "width", "height", "mass"]}),
+            mutation_class: None,
+            required_capability: None,
+        }],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
         transports: Transport::all().to_vec(),
-        receipt_policy: ReceiptPolicy { content_addressed: true,
-            algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
     }
 }
-pub struct Wrapped { manifest: OrganelleManifest }
-pub fn organelle() -> Arc<dyn Organelle> { Arc::new(Wrapped { manifest: manifest() }) }
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
 impl Organelle for Wrapped {
-    fn manifest(&self) -> OrganelleManifest { self.manifest.clone() }
-    fn handle(&self, _ctx: &CallContext, _host: &dyn HostRef, op: &str, input: Value)
-        -> Result<Value, OrganelleError> { handle_op(op, &input) }
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
 }
 #[cfg(test)]
 mod tests {
