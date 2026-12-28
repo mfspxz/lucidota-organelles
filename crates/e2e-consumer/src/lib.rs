@@ -676,6 +676,7 @@ mod tests {
             output_hash: "b".repeat(64),
             verdict: CallVerdict::Ok,
             valence: Valence::Candidate,
+            chat: None,
             typed_outcome: None,
             prev: "GENESIS".to_string(),
             note: None,

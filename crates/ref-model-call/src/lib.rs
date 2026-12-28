@@ -30,6 +30,7 @@ fn manifest() -> OrganelleManifest {
             input_schema: serde_json::json!({
                 "type": "object", "required": ["messages"],
                 "properties": {
+                    "chat_parent_receipt_id": {"type":"string", "description":"Previous same-caller receipt. Replay its complete history plus new messages."},
                     "messages": {
                         "type": "array", "minItems": 1,
                         "items": {
@@ -237,14 +238,20 @@ impl Organelle for ModelCall {
                         if !(200..300).contains(&status) {
                             return Err(OrganelleError::failed(format!("provider http {status}")));
                         }
-                        let reply = v["choices"][0]["message"]["content"]
-                            .as_str()
-                            .unwrap_or("")
-                            .to_string();
-                        Ok(serde_json::json!({
+                        let reply =
+                            v["choices"][0]["message"]["content"]
+                                .as_str()
+                                .ok_or_else(|| {
+                                    OrganelleError::failed("provider response missing reply")
+                                })?;
+                        let mut output = serde_json::json!({
                             "reply": reply, "model": model,
                             "provider": base, "stub": false,
-                        }))
+                        });
+                        if let Some(served) = v["model"].as_str() {
+                            output["model_served"] = Value::String(served.to_owned());
+                        }
+                        Ok(output)
                     }
                     Err(e) => Err(OrganelleError::failed(e.to_string())),
                 }
@@ -336,6 +343,10 @@ mod tests {
         std::env::remove_var("MODEL_API_URL");
         assert_eq!(out["stub"], serde_json::json!(false));
         assert_eq!(out["reply"], serde_json::json!("live-reply"));
+        let chat = h.last_receipt().unwrap().chat.unwrap();
+        assert_eq!(chat.model_sent.as_deref(), Some("t"));
+        assert!(chat.model_served.is_none());
+        assert!(chat.turns[1].speaker_id.starts_with("unverified:provider:"));
     }
 
     #[test]

@@ -417,6 +417,7 @@ fn s0_orl1_receipt_golden() {
         output_hash: "762069bc07a6e1b5df123a5ae7bd91c10daa04694fbaa17fba0cd6a8dcce8f22".into(),
         verdict: organelle_host::CallVerdict::Ok,
         valence: organelle_manifest::Valence::Proven,
+        chat: None,
         typed_outcome: None,
         prev: "GENESIS".into(),
         note: None,

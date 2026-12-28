@@ -469,7 +469,7 @@ fn run_untyped_call(
     let grant = bearer_grant(req);
     let caller = body.get("caller").and_then(|c| c.as_str());
     let input = body.get("input").cloned().unwrap_or(Value::Null);
-    match host.call_with_grant(
+    let (status, mut response) = match host.call_with_grant(
         grant,
         caller,
         organelle_manifest::Transport::Rest,
@@ -482,11 +482,10 @@ fn run_untyped_call(
             // the exact receipt this invocation emitted — never from
             // a global "latest receipt" read (which cross-wires under
             // concurrency).
-            respond(
-                &mut stream,
+            (
                 200,
-                &serde_json::json!({"ok": true, "output": ok.output, "receipt": ok.receipt_id}),
-            );
+                serde_json::json!({"ok": true, "output": ok.output, "receipt": ok.receipt_id}),
+            )
         }
         Err(e) => {
             let status = match e.verdict {
@@ -495,17 +494,22 @@ fn run_untyped_call(
                 organelle_host::CallVerdict::Failed => 400,
                 organelle_host::CallVerdict::Ok => 200,
             };
-            respond(
-                &mut stream,
+            (
                 status,
-                &serde_json::json!({
+                serde_json::json!({
                     "ok": false,
                     "error": {"verdict": format!("{:?}", e.verdict), "reason": e.reason},
                     "receipt": e.receipt_id,
                 }),
-            );
+            )
+        }
+    };
+    if let Some(id) = response["receipt"].as_str() {
+        if let Some(chat) = host.chat_for_response(op, id) {
+            response["chat"] = serde_json::json!(chat);
         }
     }
+    respond(&mut stream, status, &response);
 }
 
 /// Execute a typed call through the dispatcher. Shared by

@@ -64,6 +64,7 @@ fn run_op(host: &Arc<Host>, op: &str, input: &Value) -> Result<Value, String> {
                     output_hash: "out".to_string(),
                     verdict: CallVerdict::Ok,
                     valence: Valence::Candidate,
+                    chat: None,
                     typed_outcome: None,
                     prev: String::new(),
                     note: Some(note.to_string()),

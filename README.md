@@ -48,6 +48,9 @@ export NOTIFY_OUTBOX="$state/outbox" FILE_CAS_DIR="$state/cas"
 INPUT
 ```
 
+See [chat turn receipts](docs/CHAT-TURNS.md) for speaker IDs, timestamps,
+continuations and offline inspection with `e2e-consumer turns`.
+
 ## Architecture
 
 Origin: scaffold slice **org-001 … org-024** (2026-10-07), since grown to the

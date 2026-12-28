@@ -39,6 +39,8 @@ use std::sync::{
     Arc, RwLock,
 };
 
+mod chat;
+pub use chat::{ChatRecord, ChatTurn};
 mod authority;
 pub use authority::{
     FileReplayStore, GrantAuthority, GrantError, GrantErrorKind, MemoryReplayStore, ReplayStore,
@@ -371,6 +373,10 @@ pub struct Receipt {
     /// pre-F3 receipt ids recompute exactly).
     #[serde(default)]
     pub typed_outcome: Option<Value>,
+    /// Per-message attribution for hosted chat. Omit entirely for older
+    /// records and unrelated calls, preserving their byte and ID contracts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<ChatRecord>,
     /// Previous receipt id, or "GENESIS".
     pub prev: String,
     pub note: Option<String>,
@@ -395,6 +401,9 @@ impl Receipt {
         // chains still verify after this field lands.
         if let Some(t) = &self.typed_outcome {
             body["typed_outcome"] = t.clone();
+        }
+        if let Some(chat) = &self.chat {
+            body["chat"] = serde_json::json!(chat);
         }
         body
     }
@@ -773,6 +782,9 @@ impl Host {
     ///   (complete unacked frames may be present; they were never
     ///   acknowledged).
     pub fn emit_receipts_batch(&self, mut shells: Vec<Receipt>) -> Result<Vec<String>, String> {
+        if shells.iter().any(|r| r.chat.is_some()) {
+            return Err("chat attribution is issued only by host dispatch".into());
+        }
         if shells.is_empty() {
             return Err("emit_receipts_batch: empty batch — nothing to acknowledge".to_string());
         }
@@ -843,6 +855,7 @@ impl Host {
             output_hash,
             verdict,
             valence,
+            chat: None,
             typed_outcome: None,
             prev: String::new(),
             note,
@@ -1783,6 +1796,28 @@ impl Host {
         // the handler does NOT run — executing unreserved is exactly
         // the gap this closes. Denied/rejected calls never reach here
         // and reserve nothing (no effect attempted).
+        // Bind the admitted caller, never an identity from an input message.
+        // Check continuity before any provider call or effect reservation.
+        let mut chat = if binding.op == "chat" && matches!(binding.codon.as_str(), "mc" | "ml") {
+            Some(ChatRecord::begin(self, ctx, &input).map_err(|reason| {
+                let receipt_id = self.emit_receipt(Self::receipt_shell(
+                    ReceiptKind::Invocation,
+                    &binding,
+                    &input,
+                    format!("rejected:{reason}"),
+                    CallVerdict::Rejected,
+                    Valence::Candidate,
+                    Some(reason.clone()),
+                ));
+                CallError {
+                    verdict: CallVerdict::Rejected,
+                    reason,
+                    receipt_id,
+                }
+            })?)
+        } else {
+            None
+        };
         let effect_key = match self.reserve_effect(&binding, ctx) {
             Ok(key) => key,
             Err(reason) => {
@@ -1953,6 +1988,10 @@ impl Host {
             // typed adapter recorded float provenance values.
             receipt.typed_outcome = typed_outcome.map(|t| canonical_total_value(&t));
         }
+        if let (Some(record), Ok(output)) = (&mut chat, &result) {
+            record.finish(output);
+        }
+        receipt.chat = chat;
         let receipt_id = if panic_payload.is_some() && effect_key.is_some() {
             // UNKNOWN marker carries the truth; a receipt here would
             // falsely resolve the effect. Propagate below.
@@ -3455,6 +3494,7 @@ mod tests {
                 output_hash: "out".to_string(),
                 verdict: CallVerdict::Ok,
                 valence: Valence::Candidate,
+                chat: None,
                 typed_outcome: None,
                 prev: String::new(),
                 note: Some(format!("n{i}")),

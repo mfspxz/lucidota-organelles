@@ -2755,6 +2755,7 @@ fn manifest() -> OrganelleManifest {
                 "type": "object",
                 "required": ["messages"],
                 "properties": {
+                    "chat_parent_receipt_id": {"type":"string", "description":"Previous same-caller receipt. Replay its complete history plus new messages."},
                     "messages": {
                         "type": "array", "minItems": 1,
                         "items": {
@@ -4187,6 +4188,10 @@ mod organelle_tests {
             serde_json::json!({"messages": [{"role": "user", "content": "hi"}]}),
         );
         assert!(out.is_err());
+        let chat = h.last_receipt().unwrap().chat.unwrap();
+        assert_eq!(chat.turns.len(), 1);
+        assert_eq!(chat.turns[0].role, "user");
+        assert!(chat.model_served.is_none());
     }
 
     #[test]
@@ -4231,13 +4236,14 @@ mod organelle_tests {
         );
         h.register(organelle_with_caller(Arc::new(caller))).unwrap();
         let ctx = CallContext::new("test", vec!["model.call".to_string()]);
+        let prompt = serde_json::json!("private substitution test prompt");
         let out = h
             .call(
                 &ctx,
                 "ml",
                 "chat",
                 serde_json::json!({
-                    "messages": [{"role": "user", "content": "hi"}],
+                    "messages": [{"role": "user", "content": prompt}],
                     "model": "a-model"
                 }),
             )
@@ -4249,6 +4255,39 @@ mod organelle_tests {
         assert_eq!(out["model_served"], "b-model");
         assert_eq!(out["substituted"], true);
         assert_eq!(out["stub"], false);
+
+        // The failed first lane produced no reply. Attribute the sole
+        // assistant turn to the provider that served the request.
+        let receipt = serde_json::to_value(h.last_receipt().unwrap()).unwrap();
+        let chat = &receipt["chat"];
+        assert_eq!(chat["trace_id"], ctx.trace_id);
+        assert_eq!(chat["lane"], "b");
+        assert_eq!(chat["model_sent"], out["model_sent"]);
+        assert_eq!(chat["model_served"], "b-model");
+        let turns = chat["turns"].as_array().unwrap();
+        assert_eq!(turns.len(), 2);
+        let (user, reply) = (&turns[0], &turns[1]);
+        assert_eq!(user["role"], "user");
+        assert!(user["speaker_id"].as_str().unwrap().starts_with("caller:"));
+        assert_eq!(reply["role"], "assistant");
+        assert_eq!(reply["source"], "provider");
+        assert!(reply["speaker_id"].as_str().unwrap().starts_with("model:"));
+        assert_ne!(
+            reply["turn_id"].as_str().unwrap(),
+            user["turn_id"].as_str().unwrap()
+        );
+        assert_eq!(reply["parent_turn_id"], user["turn_id"]);
+        let start = user["observed_at_ms"].as_u64().unwrap();
+        assert!(start > 0 && reply["observed_at_ms"].as_u64().unwrap() >= start);
+        let encoded = receipt.to_string();
+        for (turn, content) in [(user, &prompt), (reply, &out["reply"])] {
+            assert_eq!(
+                turn["content_hash"],
+                organelle_manifest::hash_value_total(content)
+            );
+            assert!(!encoded.contains(content.as_str().unwrap()));
+        }
+        h.verify_chain().unwrap();
     }
 
     // -- streaming -------------------------------------------------

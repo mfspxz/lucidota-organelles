@@ -23,13 +23,14 @@ for bin in organelle-mcp-stdio organelle-unix organelle-rest e2e-consumer; do
     install -m 755 "$path" "$dir/bin/$bin"
 done
 cp LICENSE README.md Cargo.lock "$dir/"
+install -Dm644 docs/CHAT-TURNS.md "$dir/docs/CHAT-TURNS.md"
 for license in crates/*/LICENSE; do
     install -Dm644 "$license" "$dir/licenses/$license"
 done
 printf 'commit %s\ntree %s\n' "$rev" "$(git rev-parse 'HEAD^{tree}')" > "$dir/SOURCE"
 rustc -vV >> "$dir/SOURCE"
 cargo -V >> "$dir/SOURCE"
-(cd "$dir" && sha256sum bin/* Cargo.lock LICENSE licenses/crates/*/LICENSE README.md SOURCE > SHA256SUMS)
+(cd "$dir" && sha256sum bin/* Cargo.lock LICENSE licenses/crates/*/LICENSE README.md docs/CHAT-TURNS.md SOURCE > SHA256SUMS)
 tar -C "$stage" -czf "$out/$name.tar.gz" "$name"
 mkdir "$stage/extracted"
 tar -C "$stage/extracted" -xzf "$out/$name.tar.gz"
@@ -40,6 +41,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize"}' \
     '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
     '{"jsonrpc":"2.0","id":3,"method":"ping"}' | \
     timeout 30 env -i ORGANELLE_PROFILE=full36 ORGANELLE_EGRESS_ALLOWLIST=none \
+    ORGANELLE_PL_LEDGER="$stage/state/ledger.jsonl" \
     ORGANELLE_WRITE_ROOTS="$stage/state" ORGANELLE_RECEIPT_LOG="$stage/state/receipts" \
     ORGANELLE_EFFECT_LOG="$stage/state/effects" ORGANELLE_REPLAY_LOG="$stage/state/replay" \
     NOTIFY_OUTBOX="$stage/state/outbox" FILE_CAS_DIR="$stage/state/cas" \

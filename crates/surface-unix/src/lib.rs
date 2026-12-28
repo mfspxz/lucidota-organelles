@@ -54,6 +54,8 @@ pub struct WireResponse {
     pub ok: bool,
     pub output: Option<Value>,
     pub error: Option<WireError>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<organelle_host::ChatRecord>,
     pub receipt: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub truth: Option<Value>,
@@ -91,6 +93,7 @@ fn handle_conn(host: Arc<Host>, stream: UnixStream) {
                     verdict: "rejected".to_string(),
                     reason: format!("malformed request: {e}"),
                 }),
+                chat: None,
                 receipt: String::new(),
                 truth: None,
                 provenance: None,
@@ -116,6 +119,7 @@ fn handle_conn(host: Arc<Host>, stream: UnixStream) {
                         ok: true,
                         output: Some(ok.output),
                         error: None,
+                        chat: host.chat_for_response(&req.op, &ok.receipt_id),
                         receipt: ok.receipt_id,
                         truth: None,
                         provenance: None,
@@ -128,6 +132,7 @@ fn handle_conn(host: Arc<Host>, stream: UnixStream) {
                             verdict: format!("{:?}", e.verdict),
                             reason: e.reason,
                         }),
+                        chat: host.chat_for_response(&req.op, &e.receipt_id),
                         receipt: e.receipt_id,
                         truth: None,
                         provenance: None,
@@ -173,6 +178,7 @@ fn handle_conn_typed(dispatcher: Arc<TypedDispatcher>, stream: UnixStream) {
                     verdict: "rejected".to_string(),
                     reason: format!("malformed request: {e}"),
                 }),
+                chat: None,
                 receipt: String::new(),
                 truth: None,
                 provenance: None,
@@ -194,6 +200,7 @@ fn handle_conn_typed(dispatcher: Arc<TypedDispatcher>, stream: UnixStream) {
                         ok: true,
                         output: Some(ok.output),
                         error: None,
+                        chat: None,
                         receipt: ok.receipt_id,
                         truth: Some(serde_json::to_value(&ok.truth).unwrap()),
                         provenance: Some(serde_json::to_value(&ok.provenance).unwrap()),
@@ -206,6 +213,7 @@ fn handle_conn_typed(dispatcher: Arc<TypedDispatcher>, stream: UnixStream) {
                             verdict: e.verdict().to_string(),
                             reason: e.to_string(),
                         }),
+                        chat: None,
                         receipt: e.receipt_id(),
                         truth: None,
                         provenance: None,
@@ -413,6 +421,60 @@ mod tests {
             op: op.into(),
             input,
         }
+    }
+
+    #[test]
+    fn chat_wire_preserves_receipted_speakers() {
+        use organelle_composition::{
+            build_production_host, EvidenceStore, ProductionConfig, Profile,
+        };
+        let dir = tmp_sock("chat-state");
+        std::fs::create_dir(&dir).unwrap();
+        let h = build_production_host(ProductionConfig {
+            grant_key: None,
+            profile: Profile::Mcp13,
+            outbox_dir: dir.join("outbox").display().to_string(),
+            cas_dir: dir.join("cas").display().to_string(),
+            write_roots: vec![dir.clone()],
+            egress_allowlist: vec![],
+            receipt_log_path: dir.join("receipts"),
+            effect_log_path: dir.join("effects"),
+            replay_log_path: dir.join("replay"),
+            allow_unreconciled_effects: false,
+            pl_ledger_path: None,
+            wreck_seal_key: None,
+            vc_trust: None,
+            provisioning: Default::default(),
+            evidence_store: EvidenceStore::Empty,
+        })
+        .unwrap();
+        let (server, mut client) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let host = h.clone();
+        let worker = thread::spawn(move || handle_conn(host, server));
+        let request = req(
+            1,
+            &h,
+            "casey",
+            &["model.call"],
+            "mc",
+            "chat",
+            serde_json::json!({"messages":[{"role":"user","content":"hello"}]}),
+        );
+        writeln!(client, "{}", serde_json::to_string(&request).unwrap()).unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let response: WireResponse = serde_json::from_reader(client).unwrap();
+        worker.join().unwrap();
+        assert!(response.ok);
+        let chat = response.chat.unwrap();
+        assert_eq!(chat.turns[0].speaker_id, "caller:casey");
+        assert_eq!(chat.turns[1].speaker_id, "stub:mc");
+        let recorded = h.receipt_by_id(&response.receipt).unwrap().chat.unwrap();
+        assert_eq!(chat.turns[1].turn_id, recorded.turns[1].turn_id);
+        drop(h);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

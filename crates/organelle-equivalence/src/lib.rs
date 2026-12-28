@@ -1946,6 +1946,7 @@ mod tests {
             output_hash: "bb".to_string(),
             verdict: CallVerdict::Ok,
             valence: Valence::Proven,
+            chat: None,
             typed_outcome: Some(serde_json::json!({
                 "truth": {"status": "proven", "basis": "test"},
                 "provenance": {

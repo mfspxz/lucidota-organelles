@@ -1209,6 +1209,7 @@ mod receipt_log_tests {
             output_hash: "sha256:output".to_string(),
             verdict: crate::CallVerdict::Ok,
             valence: organelle_manifest::Valence::Proven,
+            chat: None,
             typed_outcome: None,
             prev: prev.to_string(),
             note: Some(String::new()),

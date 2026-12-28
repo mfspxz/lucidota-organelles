@@ -20,6 +20,7 @@ fn s5_host_receipt_field_set_characterized() {
         output_hash: "11".into(),
         verdict: CallVerdict::Ok,
         valence: organelle_manifest::Valence::Proven,
+        chat: None,
         typed_outcome: None,
         prev: "GENESIS".into(),
         note: None,

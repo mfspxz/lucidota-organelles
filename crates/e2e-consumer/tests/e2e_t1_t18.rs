@@ -567,3 +567,82 @@ fn t18_concurrent_same_single_use_grant_at_most_one_ok() {
     }
     srv.stop();
 }
+
+#[test]
+fn mcp_turns_can_be_read_offline_and_changed_records_are_refused() {
+    let dir = root("chat-turns");
+    let host = build_production_host(config(&dir)).unwrap();
+    let token = host.issue_single_use_scoped_grant("casey", "mc", vec!["model.call".into()], 90);
+    let req = serde_json::json!({
+        "jsonrpc":"2.0", "method":"tools/call", "id":1,
+        "params":{"name":"model-call.chat","arguments":{
+            "caller":"casey","grant":token,
+            "messages":[{"role":"user","content":"offline demo private text"}]
+        }}
+    });
+    let resp = surface_mcp::dispatch(&host, &surface_mcp::generate_tools(&host), &req).unwrap();
+    assert_eq!(resp["result"]["isError"], false, "{resp}");
+    let id = resp["result"]["receipt"].as_str().unwrap();
+    drop(host);
+    let log = dir.join("receipts.log");
+    let inspect = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_e2e-consumer"))
+            .arg("turns")
+            .arg("--receipt-log")
+            .arg(&log)
+            .args(["--receipt-id", id])
+            .output()
+            .unwrap()
+    };
+    let result = inspect();
+    assert!(result.status.success(), "{result:?}");
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["verification"], "CHAIN-CONSISTENT");
+    assert_eq!(report["receipt_id"], id);
+    assert_eq!(report["chat"], resp["result"]["_meta"]["cc.cutecity/chat"]);
+    assert_eq!(report["chat"]["turns"][0]["speaker_id"], "caller:casey");
+    assert_eq!(report["chat"]["turns"][1]["speaker_id"], "stub:mc");
+    assert!(!report.to_string().contains("offline demo private text"));
+    // Continue on a different surface after restart. The provider receives
+    // the history, the audit log only stores the newly observed suffix.
+    let srv = start(&dir);
+    let grant = grant("casey", "mc", &["model.call"], 90, true);
+    let (status, next) = call_raw(
+        &srv.base,
+        Some(&grant),
+        "casey",
+        "mc",
+        "chat",
+        serde_json::json!({
+            "chat_parent_receipt_id": id,
+            "messages":[
+                {"role":"user","content":"offline demo private text"},
+                {"role":"assistant","content":"stub-echo: offline demo private text"},
+                {"role":"user","content":"next"}
+            ]
+        }),
+    )
+    .unwrap();
+    srv.stop();
+    assert_eq!(status, 200, "{next}");
+    assert_eq!(
+        next["chat"]["conversation_id"],
+        report["chat"]["conversation_id"]
+    );
+    assert_eq!(
+        next["chat"]["turns"][0]["parent_turn_id"],
+        report["chat"]["turns"][1]["turn_id"]
+    );
+    assert_eq!(next["chat"]["turns"][1]["ordinal"], 4);
+    let mut bytes = std::fs::read(&log).unwrap();
+    let marker = b"caller:casey";
+    let pos = bytes
+        .windows(marker.len())
+        .position(|w| w == marker)
+        .unwrap();
+    bytes[pos + marker.len() - 1] = b'x';
+    std::fs::write(&log, bytes).unwrap();
+    let changed = inspect();
+    assert!(!changed.status.success() && changed.stdout.is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}

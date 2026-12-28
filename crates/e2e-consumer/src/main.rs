@@ -1,4 +1,4 @@
-//! e2e-consumer CLI: mint | append | verify | anchor.
+//! e2e-consumer CLI: mint | append | verify | turns | anchor | chain.
 //! Custody gates around mint + anchor signing: see lib docs and
 //! ANCHOR-SIGNING.md. Keys AND grant tokens never via argv
 //! (file/env only), never generated/stored/logged here.
@@ -10,8 +10,9 @@
 
 use e2e_consumer::chain::{run_chain, ChainOptions};
 use e2e_consumer::{
-    anchor_from_log, append, argv_carries_grant, load_anchor_key, load_grant, load_grant_key, mint,
-    sign_anchor, verify_claim, verify_claim_proven, Claim, SignedAnchor, VerifyLevel,
+    anchor_from_log, append, argv_carries_grant, load_anchor_key, load_grant, load_grant_key,
+    load_verified_chain, mint, sign_anchor, verify_claim, verify_claim_proven, Claim, SignedAnchor,
+    VerifyLevel,
 };
 use organelle_host::{CallVerdict, ReceiptAnchor};
 use std::path::PathBuf;
@@ -34,6 +35,7 @@ fn usage() -> ExitCode {
          [--idempotency-key <k>]] [--anchor <file>] [--anchor-key-file <600-file>] \
          (PROVEN only with signed anchor + key + receipt seq <= anchor.seq; \
          post-anchor/unsigned/none = CHAIN-CONSISTENT)\n  \
+         e2e-consumer turns --receipt-log <orl1> --receipt-id <id> (chat metadata only, CHAIN-CONSISTENT)\n  \
          e2e-consumer anchor --receipt-log <orl1> --out <file> \
          [--anchor-key-file <600-file>] [--key-id <id>] (unsigned without key: NOT proven-capable)\n  \
          e2e-consumer chain --spec <chain.json> --out <record.json> \
@@ -128,6 +130,44 @@ fn main() -> ExitCode {
                     ExitCode::FAILURE
                 }
             }
+        }
+        "turns" => {
+            let [_, first, a, second, b] = args.as_slice() else {
+                return usage();
+            };
+            let (log, receipt_id) = match (first.as_str(), second.as_str()) {
+                ("--receipt-log", "--receipt-id") => (a, b),
+                ("--receipt-id", "--receipt-log") => (b, a),
+                _ => return usage(),
+            };
+            if log.is_empty() || receipt_id.is_empty() {
+                return usage();
+            }
+            // Verify the entire chain before emitting any metadata. Parser
+            // errors can include untrusted log content, so keep them private.
+            let Ok(chain) = load_verified_chain(std::path::Path::new(log)) else {
+                eprintln!("turns: cannot read or verify receipt log");
+                return ExitCode::FAILURE;
+            };
+            let Some(receipt) = chain.iter().find(|r| r.id == *receipt_id) else {
+                eprintln!("turns: receipt not found");
+                return ExitCode::FAILURE;
+            };
+            let Some(chat) = &receipt.chat else {
+                eprintln!("turns: receipt has no chat metadata");
+                return ExitCode::FAILURE;
+            };
+            let metadata = serde_json::json!({
+                "verification": VerifyLevel::ChainConsistent.label(),
+                "receipt_id": receipt.id,
+                "caller": receipt.caller,
+                "codon": receipt.codon,
+                "verdict": receipt.verdict,
+                "transport": receipt.transport,
+                "chat": chat,
+            });
+            println!("{metadata}");
+            ExitCode::SUCCESS
         }
         "verify" => {
             let (Some(log), Some(receipt_id)) =

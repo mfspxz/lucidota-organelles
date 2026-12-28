@@ -447,7 +447,7 @@ pub fn dispatch(host: &Host, tools: &[McpTool], msg: &Value) -> Option<Value> {
                             ));
                         }
                     };
-                    match host.call_with_grant(
+                    let mut response = match host.call_with_grant(
                         &grant,
                         caller_claim.as_deref(),
                         organelle_manifest::Transport::Mcp,
@@ -477,7 +477,14 @@ pub fn dispatch(host: &Host, tools: &[McpTool], msg: &Value) -> Option<Value> {
                                 "receipt": e.receipt_id,
                             }),
                         ),
+                    };
+                    if let Some(id) = response["result"]["receipt"].as_str() {
+                        if let Some(chat) = host.chat_for_response(&op, id) {
+                            response["result"]["_meta"] =
+                                serde_json::json!({"cc.cutecity/chat":chat});
+                        }
                     }
+                    response
                 }
             }
         }

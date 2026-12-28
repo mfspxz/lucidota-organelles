@@ -69,6 +69,7 @@ fn receipt(id: &str, transport: Transport, caps: Vec<&str>) -> Receipt {
         output_hash: "bb".repeat(32),
         verdict: CallVerdict::Ok,
         valence: Valence::Candidate,
+        chat: None,
         typed_outcome: None,
         prev: "GENESIS".into(),
         note: None,

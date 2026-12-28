@@ -110,4 +110,18 @@ jobs:
           [[ "$(gh api "$repo/commits/$GITHUB_SHA/check-runs" --jq '[.check_runs[] | select(.name=="proof")][0].conclusion')" == success ]]
           gh release create v0.1.0-rc2 "$archive" SHA256SUMS SOURCE --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" --prerelease --title "Lucidota Organelles v0.1.0-rc2" \
-            --notes "Linux x86-64 public client. MCP, REST, Unix socket and receipt verifier. Source $GITHUB_SHA. CI evidence $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID. This prerelease excludes proprietary estate services."
+            --notes "Unsigned Linux x86-64 developer preview. MCP, REST, Unix socket and offline receipt verifier. Hosted mc.chat and ml.chat include speaker identities, per-message IDs and host timestamps. See docs/CHAT-TURNS.md in the archive. Verify SHA256SUMS before extraction. Source $GITHUB_SHA. CI evidence $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID. This prerelease excludes proprietary estate services."
+          # Verify the actual published tag and files in a fresh directory.
+          check_dir=$(mktemp -d)
+          for delay in 0 2 5 10 20; do
+            sleep "$delay"
+            if gh release download v0.1.0-rc2 --repo "$GITHUB_REPOSITORY" --dir "$check_dir" --clobber &&
+               cmp SHA256SUMS "$check_dir/SHA256SUMS" && cmp SOURCE "$check_dir/SOURCE" &&
+               (cd "$check_dir" && sha256sum -c SHA256SUMS); then
+              [[ "$(gh api "$repo/git/ref/tags/v0.1.0-rc2" --jq .object.sha)" == "$GITHUB_SHA" ]]
+              cat SOURCE SHA256SUMS
+              gh release view v0.1.0-rc2 --repo "$GITHUB_REPOSITORY" --json url --jq .url
+              exit 0
+            fi
+          done
+          exit 1
