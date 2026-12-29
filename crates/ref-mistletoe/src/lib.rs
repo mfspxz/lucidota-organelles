@@ -10,75 +10,113 @@ use serde_json::Value;
 use std::sync::Arc;
 
 #[allow(dead_code)]
-fn err(msg: impl Into<String>) -> OrganelleError { OrganelleError::new("rejected", msg) }
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("number array required"))?
-        .iter().map(|x| x.as_f64().filter(|f| f.is_finite())
-            .ok_or_else(|| err("finite numbers required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("number array required"))?
+        .iter()
+        .map(|x| {
+            x.as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| err("finite numbers required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key].as_f64().filter(|f| f.is_finite())
+    input[key]
+        .as_f64()
+        .filter(|f| f.is_finite())
         .ok_or_else(|| err(format!("{key} required (finite number)")))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
-    if input.get(key).is_none() { Ok(default) } else { num(input, key) }
+    if input.get(key).is_none() {
+        Ok(default)
+    } else {
+        num(input, key)
+    }
 }
 #[allow(dead_code)]
 fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     let a = f64_list(v)?;
-    if a.len() != 2 { return Err(err("point must be [x, y]")); }
+    if a.len() != 2 {
+        return Err(err("point must be [x, y]"));
+    }
     Ok((a[0], a[1]))
 }
 
 #[allow(dead_code)]
 fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("matrix (array of number arrays) required"))?
-        .iter().map(|r| f64_list(r)).collect()
+    v.as_array()
+        .ok_or_else(|| err("matrix (array of number arrays) required"))?
+        .iter()
+        .map(f64_list)
+        .collect()
 }
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("string array required"))?
-        .iter().map(|x| x.as_str().map(String::from)
-            .ok_or_else(|| err("string array required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("string array required"))?
+        .iter()
+        .map(|x| {
+            x.as_str()
+                .map(String::from)
+                .ok_or_else(|| err("string array required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key].as_str().map(String::from)
+    input[key]
+        .as_str()
+        .map(String::from)
         .ok_or_else(|| err(format!("{key} required (string)")))
 }
 #[allow(dead_code)]
 fn matvec(w: &[Vec<f64>], x: &[f64]) -> Vec<f64> {
-    w.iter().map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum()).collect()
+    w.iter()
+        .map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum())
+        .collect()
 }
 #[allow(dead_code)]
 fn matmul(a: &[Vec<f64>], b: &[Vec<f64>]) -> Vec<Vec<f64>> {
-    a.iter().map(|row| (0..b.first().map_or(0, |r| r.len()))
-        .map(|j| row.iter().zip(b).map(|(x, brow)| x * brow[j]).sum())
-        .collect()).collect()
+    a.iter()
+        .map(|row| {
+            (0..b.first().map_or(0, |r| r.len()))
+                .map(|j| row.iter().zip(b).map(|(x, brow)| x * brow[j]).sum())
+                .collect()
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn transpose(a: &[Vec<f64>]) -> Vec<Vec<f64>> {
     (0..a.first().map_or(0, |r| r.len()))
-        .map(|j| a.iter().map(|row| row[j]).collect()).collect()
+        .map(|j| a.iter().map(|row| row[j]).collect())
+        .collect()
 }
 #[allow(dead_code)]
 fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 #[allow(dead_code)]
-fn norm(a: &[f64]) -> f64 { dot(a, a).sqrt() }
+fn norm(a: &[f64]) -> f64 {
+    dot(a, a).sqrt()
+}
 
 use std::collections::BTreeMap;
-fn graph(input: &Value)
-    -> Result<(Vec<String>, BTreeMap<String, Vec<String>>), OrganelleError> {
+type Graph = (Vec<String>, BTreeMap<String, Vec<String>>);
+fn graph(input: &Value) -> Result<Graph, OrganelleError> {
     let nodes = str_list(&input["nodes"])?;
-    let node_set: std::collections::BTreeSet<&str> =
-        nodes.iter().map(|s| s.as_str()).collect();
-    if node_set.len() != nodes.len() { return Err(err("nodes must be unique")); }
-    let obj = input["adj"].as_object()
+    let node_set: std::collections::BTreeSet<&str> = nodes.iter().map(|s| s.as_str()).collect();
+    if node_set.len() != nodes.len() {
+        return Err(err("nodes must be unique"));
+    }
+    let obj = input["adj"]
+        .as_object()
         .ok_or_else(|| err("adj object required"))?;
     let mut adj = BTreeMap::new();
     for (k, v) in obj {
@@ -93,50 +131,66 @@ fn graph(input: &Value)
     }
     Ok((nodes, adj))
 }
-fn pagerank(nodes: &[String], adj: &BTreeMap<String, Vec<String>>,
-            damping: f64, iterations: i64, tolerance: f64)
-    -> Vec<(String, f64)> {
+fn pagerank(
+    nodes: &[String],
+    adj: &BTreeMap<String, Vec<String>>,
+    damping: f64,
+    iterations: i64,
+    tolerance: f64,
+) -> Vec<(String, f64)> {
     let n = nodes.len();
-    if n == 0 { return Vec::new(); }
-    let mut rank: BTreeMap<String, f64> =
-        nodes.iter().map(|id| (id.clone(), 1.0 / n as f64)).collect();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut rank: BTreeMap<String, f64> = nodes
+        .iter()
+        .map(|id| (id.clone(), 1.0 / n as f64))
+        .collect();
     for _ in 0..iterations {
-        let dangling: f64 = nodes.iter()
-            .filter(|id| adj.get(*id).map_or(true, |a| a.is_empty()))
-            .map(|id| rank[id]).sum();
+        let dangling: f64 = nodes
+            .iter()
+            .filter(|id| adj.get(*id).is_none_or(|a| a.is_empty()))
+            .map(|id| rank[id])
+            .sum();
         let mut new_rank = BTreeMap::new();
         for nid in nodes {
             let mut incoming = 0.0;
             for nbr in adj.get(nid).cloned().unwrap_or_default() {
                 let out_deg = adj.get(&nbr).map_or(0, |a| a.len());
-                if out_deg > 0 { incoming += rank[&nbr] / out_deg as f64; }
+                if out_deg > 0 {
+                    incoming += rank[&nbr] / out_deg as f64;
+                }
             }
-            new_rank.insert(nid.clone(), (1.0 - damping) / n as f64
-                + damping * (incoming + dangling / n as f64));
+            new_rank.insert(
+                nid.clone(),
+                (1.0 - damping) / n as f64 + damping * (incoming + dangling / n as f64),
+            );
         }
-        let diff: f64 = nodes.iter()
-            .map(|id| (new_rank[id] - rank[id]).abs()).sum();
+        let diff: f64 = nodes.iter().map(|id| (new_rank[id] - rank[id]).abs()).sum();
         rank = new_rank;
-        if diff < tolerance { break; }
+        if diff < tolerance {
+            break;
+        }
     }
     let mut out: Vec<(String, f64)> = rank.into_iter().collect();
     out.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
     out
 }
-fn degree(nodes: &[String], adj: &BTreeMap<String, Vec<String>>)
-    -> Vec<(String, i64)> {
-    let mut out: Vec<(String, i64)> = nodes.iter()
+fn degree(nodes: &[String], adj: &BTreeMap<String, Vec<String>>) -> Vec<(String, i64)> {
+    let mut out: Vec<(String, i64)> = nodes
+        .iter()
         .map(|id| (id.clone(), adj.get(id).map_or(0, |a| a.len()) as i64))
         .collect();
-    out.sort_by(|a, b| b.1.cmp(&a.1));
+    out.sort_by_key(|x| std::cmp::Reverse(x.1));
     out
 }
-fn components(nodes: &[String], adj: &BTreeMap<String, Vec<String>>)
-    -> Vec<Vec<String>> {
+fn components(nodes: &[String], adj: &BTreeMap<String, Vec<String>>) -> Vec<Vec<String>> {
     let mut visited: Vec<String> = Vec::new();
     let mut comps = Vec::new();
     for start in nodes {
-        if visited.contains(start) { continue; }
+        if visited.contains(start) {
+            continue;
+        }
         let mut comp = Vec::new();
         let mut queue = vec![start.clone()];
         visited.push(start.clone());
@@ -145,17 +199,20 @@ fn components(nodes: &[String], adj: &BTreeMap<String, Vec<String>>)
             comp.push(v.clone());
             for nbr in adj.get(&v).cloned().unwrap_or_default() {
                 if !visited.contains(&nbr) {
-                    visited.push(nbr.clone()); queue.push(nbr);
+                    visited.push(nbr.clone());
+                    queue.push(nbr);
                 }
             }
         }
         comp.sort();
         comps.push(comp);
     }
-    comps.sort_by(|a, b| b.len().cmp(&a.len()));
+    comps.sort_by_key(|c| std::cmp::Reverse(c.len()));
     comps
 }
-fn py_round8(x: f64) -> f64 { (x * 1e8).round_ties_even() / 1e8 }
+fn py_round8(x: f64) -> f64 {
+    (x * 1e8).round_ties_even() / 1e8
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "pagerank" | "degree" | "components" | "scores" => {
@@ -166,18 +223,26 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             let iterations = match input.get("iterations") {
                 None => 100,
-                Some(v) => v.as_i64().filter(|i| (0..=10000).contains(i))
+                Some(v) => v
+                    .as_i64()
+                    .filter(|i| (0..=10000).contains(i))
                     .ok_or_else(|| err("iterations must be int in [0,10000]"))?,
             };
             let tolerance = num_or(input, "tolerance", 1e-6)?;
-            if tolerance < 0.0 { return Err(err("tolerance must be >= 0")); }
+            if tolerance < 0.0 {
+                return Err(err("tolerance must be >= 0"));
+            }
             let pr = pagerank(&nodes, &adj, damping, iterations, tolerance);
             let dc = degree(&nodes, &adj);
             let cc = components(&nodes, &adj);
-            let pr_obj: serde_json::Map<String, Value> = pr.iter()
-                .map(|(k, v)| (k.clone(), serde_json::json!(v))).collect();
-            let dc_obj: serde_json::Map<String, Value> = dc.iter()
-                .map(|(k, v)| (k.clone(), serde_json::json!(v))).collect();
+            let pr_obj: serde_json::Map<String, Value> = pr
+                .iter()
+                .map(|(k, v)| (k.clone(), serde_json::json!(v)))
+                .collect();
+            let dc_obj: serde_json::Map<String, Value> = dc
+                .iter()
+                .map(|(k, v)| (k.clone(), serde_json::json!(v)))
+                .collect();
             match op {
                 "pagerank" => Ok(serde_json::json!({"pagerank": pr_obj})),
                 "degree" => Ok(serde_json::json!({"degree_centrality": dc_obj})),
@@ -201,7 +266,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
         }
         "load" => Err(err(
-            "psql graph loaders not ported; supply nodes/adj explicitly")),
+            "psql graph loaders not ported; supply nodes/adj explicitly",
+        )),
         _ => Err(err(format!("unknown op {op}"))),
     }
 }
@@ -209,27 +275,83 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
-        name: "mistletoe".to_string(), codon: "mi".to_string(),
-        version: "1.0.0".to_string(), description: "Reference mistletoe graph organelle (ALGOS mistletoe_graph.py port)".to_string(),
-        contracts: vec![Contract { op: "pagerank".to_string(), description: "Mistletoe PageRank variant".to_string(), input_schema: serde_json::json!({"type":"object","required":["nodes", "adj"]}), mutation_class: None, required_capability: None },
-Contract { op: "degree".to_string(), description: "Degree centrality".to_string(), input_schema: serde_json::json!({"type":"object","required":["nodes", "adj"]}), mutation_class: None, required_capability: None },
-Contract { op: "components".to_string(), description: "Connected components".to_string(), input_schema: serde_json::json!({"type":"object","required":["nodes", "adj"]}), mutation_class: None, required_capability: None },
-Contract { op: "scores".to_string(), description: "run_mistletoe_scores composition, graph supplied".to_string(), input_schema: serde_json::json!({"type":"object","required":["nodes", "adj"]}), mutation_class: None, required_capability: None },
-Contract { op: "load".to_string(), description: "psql loaders (rejected)".to_string(), input_schema: serde_json::json!({"type":"object","required":[]}), mutation_class: None, required_capability: None }],
-        authority: Authority { mutation_class: MutationClass::ReadOnly,
-            declared_valence: Valence::Proven, required_capability: None,
-            granted_capabilities: vec![] },
+        name: "mistletoe".to_string(),
+        codon: "mi".to_string(),
+        version: "1.0.0".to_string(),
+        description: "Reference mistletoe graph organelle (ALGOS mistletoe_graph.py port)"
+            .to_string(),
+        contracts: vec![
+            Contract {
+                op: "pagerank".to_string(),
+                description: "Mistletoe PageRank variant".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["nodes", "adj"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "degree".to_string(),
+                description: "Degree centrality".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["nodes", "adj"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "components".to_string(),
+                description: "Connected components".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["nodes", "adj"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "scores".to_string(),
+                description: "run_mistletoe_scores composition, graph supplied".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["nodes", "adj"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "load".to_string(),
+                description: "psql loaders (rejected)".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":[]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+        ],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
         transports: Transport::all().to_vec(),
-        receipt_policy: ReceiptPolicy { content_addressed: true,
-            algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
     }
 }
-pub struct Wrapped { manifest: OrganelleManifest }
-pub fn organelle() -> Arc<dyn Organelle> { Arc::new(Wrapped { manifest: manifest() }) }
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
 impl Organelle for Wrapped {
-    fn manifest(&self) -> OrganelleManifest { self.manifest.clone() }
-    fn handle(&self, _ctx: &CallContext, _host: &dyn HostRef, op: &str, input: Value)
-        -> Result<Value, OrganelleError> { handle_op(op, &input) }
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
 }
 #[cfg(test)]
 mod tests {
