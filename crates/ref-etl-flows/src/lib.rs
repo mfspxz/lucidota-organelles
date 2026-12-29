@@ -78,13 +78,33 @@ fn sha256_hex(b: &[u8]) -> String {
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "accounting" => {
-            let i = input["items_in"].as_u64().unwrap_or(0);
-            let o = input["outcomes"].as_u64().unwrap_or(0);
-            let u = input["unchanged_skipped"].as_u64().unwrap_or(0);
-            Ok(serde_json::json!({"holds":i==o+u,"items_in":i,"published":o,"unchanged_skipped":u}))
+            let req_u64 = |key: &str| -> Result<u64, OrganelleError> {
+                input[key]
+                    .as_u64()
+                    .ok_or_else(|| err(format!("{key} required (non-negative integer)")))
+            };
+            let i = req_u64("items_in")?;
+            let o = req_u64("outcomes")?;
+            let u = req_u64("unchanged_skipped")?;
+            let holds = i as u128 == o as u128 + u as u128;
+            Ok(serde_json::json!({"holds":holds,"items_in":i,"published":o,"unchanged_skipped":u}))
         }
         "guard_verdict" => {
-            let checks = input["checks"].as_array().cloned().unwrap_or_default();
+            let checks = input["checks"]
+                .as_array()
+                .filter(|a| !a.is_empty())
+                .ok_or_else(|| err("checks required (non-empty array)"))?
+                .clone();
+            for c in &checks {
+                match c["status"].as_str() {
+                    Some("Passed" | "Failed" | "Unavailable" | "Simulated" | "Stub") => {}
+                    _ => {
+                        return Err(err(
+                            "check status must be Passed/Failed/Unavailable/Simulated/Stub",
+                        ))
+                    }
+                }
+            }
             let failed: Vec<Value> = checks
                 .iter()
                 .filter(|c| c["status"].as_str() == Some("Failed"))
@@ -110,7 +130,26 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"verdict":verdict,"failed":failed,"gaps":gaps}))
         }
         "harness_verdict" => {
-            let suites = input["suites"].as_array().cloned().unwrap_or_default();
+            let suites = input["suites"]
+                .as_array()
+                .filter(|a| !a.is_empty())
+                .ok_or_else(|| err("suites required (non-empty array)"))?
+                .clone();
+            for s in &suites {
+                match s["status"].as_str() {
+                    Some(
+                        "Passed" | "Failed" | "Unavailable" | "Simulated" | "Stub" | "Fabricated",
+                    ) => {}
+                    _ => return Err(err(
+                        "suite status must be Passed/Failed/Unavailable/Simulated/Stub/Fabricated",
+                    )),
+                }
+                if let Some(g) = s.get("gating") {
+                    if !g.is_boolean() {
+                        return Err(err("gating must be a boolean"));
+                    }
+                }
+            }
             let gating: Vec<Value> = suites
                 .iter()
                 .filter(|s| {

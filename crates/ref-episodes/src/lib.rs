@@ -243,8 +243,22 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .as_array()
                 .ok_or_else(|| err("type_names required"))?
                 .iter()
-                .map(|v| v.as_str().unwrap_or("?").to_string())
-                .collect();
+                .map(|v| {
+                    v.as_str()
+                        .filter(|t| !t.trim().is_empty())
+                        .map(String::from)
+                        .ok_or_else(|| err("type_names must be non-blank strings"))
+                })
+                .collect::<Result<_, OrganelleError>>()?;
+            if type_names.is_empty() || type_names.len() > 32 {
+                return Err(err("type_names must have 1..32 entries (u32 mask)"));
+            }
+            {
+                let mut seen = std::collections::HashSet::new();
+                if type_names.iter().any(|t| !seen.insert(t.clone())) {
+                    return Err(err("type_names entries must be unique"));
+                }
+            }
             let events: Vec<Event> = input["events"]
                 .as_array()
                 .ok_or_else(|| err("events required"))?
@@ -265,12 +279,39 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 return Err(err("type_idx out of range"));
             }
             let d = EpisodeConfig::default();
+            let opt_i64 = |key: &str, default: i64| -> Result<i64, OrganelleError> {
+                match input.get(key) {
+                    None => Ok(default),
+                    Some(v) => v
+                        .as_i64()
+                        .ok_or_else(|| err(format!("{key} must be an integer"))),
+                }
+            };
+            let window_days = opt_i64("window_days", d.window_days)?;
+            if !(1..=3660).contains(&window_days) {
+                return Err(err("window_days must be 1..3660"));
+            }
+            let min_support = opt_i64("min_support", d.min_support as i64)?;
+            if min_support < 1 {
+                return Err(err("min_support must be >= 1"));
+            }
+            let max_len = opt_i64("max_len", d.max_len as i64)?;
+            if !(1..=10).contains(&max_len) {
+                return Err(err("max_len must be 1..10"));
+            }
+            if let (Some(first), Some(last)) = (
+                events.iter().map(|e| e.epoch_secs).min(),
+                events.iter().map(|e| e.epoch_secs).max(),
+            ) {
+                let span_days = last.div_euclid(86_400) - first.div_euclid(86_400);
+                if span_days > 36_600 {
+                    return Err(err("event day span too large"));
+                }
+            }
             let cfg = EpisodeConfig {
-                window_days: input["window_days"].as_i64().unwrap_or(d.window_days),
-                min_support: input["min_support"]
-                    .as_u64()
-                    .unwrap_or(d.min_support as u64) as usize,
-                max_len: input["max_len"].as_u64().unwrap_or(d.max_len as u64) as usize,
+                window_days,
+                min_support: min_support as usize,
+                max_len: max_len as usize,
             };
             let (eps, total_windows) = mine_episodes(&events, &type_names, &cfg);
             Ok(

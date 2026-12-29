@@ -76,19 +76,48 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+fn opt_u64(input: &Value, key: &str, default: u64) -> Result<u64, OrganelleError> {
+    match input.get(key) {
+        None => Ok(default),
+        Some(v) => v
+            .as_u64()
+            .ok_or_else(|| err(format!("{key} must be a non-negative integer"))),
+    }
+}
+fn opt_str<'a>(input: &'a Value, key: &str, default: &'a str) -> Result<&'a str, OrganelleError> {
+    match input.get(key) {
+        None => Ok(default),
+        Some(v) => v
+            .as_str()
+            .ok_or_else(|| err(format!("{key} must be a string"))),
+    }
+}
+fn opt_bool(input: &Value, key: &str, default: bool) -> Result<bool, OrganelleError> {
+    match input.get(key) {
+        None => Ok(default),
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| err(format!("{key} must be a boolean"))),
+    }
+}
+
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "debounce_sim" => {
             // file_watch_task discrete model: event sets pending (unless in
             // post-fire cooldown); 1s tick then debounce sleep, drain,
             // fire, cooldown = fire + debounce. debounce floored at 2s.
-            let debounce_ms = (input["debounce_secs"].as_u64().unwrap_or(10).max(2) * 1000) as i64;
+            let debounce_secs = opt_u64(input, "debounce_secs", 10)?.max(2);
+            let debounce_ms = i64::try_from(debounce_secs)
+                .ok()
+                .and_then(|d| d.checked_mul(1000))
+                .ok_or_else(|| err("debounce_secs too large"))?;
             let mut events: Vec<i64> = input["events_ms"]
                 .as_array()
                 .ok_or_else(|| err("events_ms array required"))?
                 .iter()
-                .filter_map(|v| v.as_i64())
-                .collect();
+                .map(|v| v.as_i64().ok_or_else(|| err("events_ms must be integers")))
+                .collect::<Result<_, OrganelleError>>()?;
             events.sort();
             let mut fires: Vec<i64> = Vec::new();
             let mut cooldown_until = i64::MIN;
@@ -98,9 +127,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     i += 1;
                     continue;
                 }
-                let fire = events[i] + 1000 + debounce_ms;
+                let fire = events[i]
+                    .checked_add(1000)
+                    .and_then(|f| f.checked_add(debounce_ms))
+                    .ok_or_else(|| err("event time overflow"))?;
                 fires.push(fire);
-                cooldown_until = fire + debounce_ms;
+                cooldown_until = fire
+                    .checked_add(debounce_ms)
+                    .ok_or_else(|| err("event time overflow"))?;
                 while i < events.len() && events[i] <= fire {
                     i += 1;
                 }
@@ -113,9 +147,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // source_key ledger:{path}:{line_off}. Faithful quirk: empty
             // and pattern-mismatch lines do NOT advance line_off.
             let data = text_of(input, "data")?;
-            let mut off = input["offset"].as_u64().unwrap_or(0) as usize;
-            let pattern = input["pattern"].as_str().unwrap_or("");
-            let path = input["path"].as_str().unwrap_or("");
+            let mut off = usize::try_from(opt_u64(input, "offset", 0)?)
+                .map_err(|_| err("offset too large"))?;
+            let pattern = opt_str(input, "pattern", "")?;
+            let path = opt_str(input, "path", "")?;
             let len = data.len();
             let mut rotated = false;
             if len < off {
@@ -125,6 +160,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let mut fired = Vec::new();
             let mut new_off = off;
             if len > off {
+                if !data.is_char_boundary(off) {
+                    return Err(err("offset is not a char boundary"));
+                }
                 let chunk = &data[off..len];
                 let mut lines: Vec<&str> = chunk.split('\n').collect();
                 let partial = if chunk.ends_with('\n') {
@@ -152,18 +190,29 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "rotated": rotated}))
         }
         "interval_decision" => {
-            let code = input["code"].as_i64().unwrap_or(0);
-            let fire_on_exit: Vec<i64> = input["fire_on_exit"]
-                .as_array()
-                .map(|a| a.iter().filter_map(|v| v.as_i64()).collect())
-                .unwrap_or_default();
-            let on_change = input["on_change_only"].as_bool().unwrap_or(false);
+            let code = match input.get("code") {
+                None => 0,
+                Some(v) => v.as_i64().ok_or_else(|| err("code must be an integer"))?,
+            };
+            let fire_on_exit: Vec<i64> = match input.get("fire_on_exit") {
+                None => Vec::new(),
+                Some(v) => v
+                    .as_array()
+                    .ok_or_else(|| err("fire_on_exit must be an array"))?
+                    .iter()
+                    .map(|x| {
+                        x.as_i64()
+                            .ok_or_else(|| err("fire_on_exit must be integers"))
+                    })
+                    .collect::<Result<_, OrganelleError>>()?,
+            };
+            let on_change = opt_bool(input, "on_change_only", false)?;
             let output = text_of(input, "output")?;
             let hash = sha256_hex(output.as_bytes());
             let mut fire = fire_on_exit.contains(&code);
             let mut hash_written = false;
             if on_change {
-                let prev = input["prev_hash"].as_str().unwrap_or("");
+                let prev = opt_str(input, "prev_hash", "")?;
                 if prev.trim() != hash {
                     hash_written = true;
                     fire = true;
@@ -174,16 +223,23 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if code != 0 && !fire_on_exit.contains(&code) && !on_change {
                 fire = true;
             }
+            let emit_kind = opt_str(input, "emit_kind", "watch.fired")?;
+            if emit_kind.trim().is_empty() {
+                return Err(err("emit_kind must be non-blank"));
+            }
             let kind = if code != 0 && !fire_on_exit.contains(&code) {
                 "watch.error"
             } else {
-                input["emit_kind"].as_str().unwrap_or("watch.fired")
+                emit_kind
             };
             Ok(serde_json::json!({"fire": fire, "kind": kind, "hash": hash,
                 "hash_written": hash_written}))
         }
         "ignore_filter" => {
-            let ignore = str_list(&input["ignore_dirs"]).unwrap_or_default();
+            let ignore = str_list(&input["ignore_dirs"])?;
+            if ignore.iter().any(|d| d.trim().is_empty()) {
+                return Err(err("ignore_dirs entries must be non-blank"));
+            }
             let paths = str_list(&input["paths"])?;
             let skip = paths
                 .iter()
@@ -191,8 +247,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"skip": skip}))
         }
         "effective" => Ok(serde_json::json!({
-            "debounce_secs": input["debounce_secs"].as_u64().unwrap_or(10).max(2),
-            "every_secs": input["every_secs"].as_u64().unwrap_or(0).max(30),
+            "debounce_secs": opt_u64(input, "debounce_secs", 10)?.max(2),
+            "every_secs": opt_u64(input, "every_secs", 0)?.max(30),
             "ledger_poll_secs": 5})),
         _ => Err(err(format!("unknown op {op}"))),
     }

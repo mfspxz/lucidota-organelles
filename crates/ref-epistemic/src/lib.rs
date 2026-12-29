@@ -54,7 +54,7 @@ fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
     v.as_array()
         .ok_or_else(|| err("matrix (array of number arrays) required"))?
         .iter()
-        .map(|r| f64_list(r))
+        .map(f64_list)
         .collect()
 }
 #[allow(dead_code)]
@@ -92,6 +92,18 @@ fn flag(
     if !(0..=10000).contains(&bps) {
         return Err(err("confidence_bps must be 0..10000"));
     }
+    if authority.trim().is_empty() {
+        return Err(err("authority_class must be non-blank"));
+    }
+    if rationale.trim().is_empty() {
+        return Err(err("rationale must be non-blank"));
+    }
+    let generated_at = match input.get("generated_at") {
+        None => "",
+        Some(v) => v
+            .as_str()
+            .ok_or_else(|| err("generated_at must be a string"))?,
+    };
     Ok(serde_json::json!({"label": label, "confidence_bps": bps,
         "authority_class": authority,
         "rationale": rationale.chars().take(512).collect::<String>(),
@@ -99,22 +111,47 @@ fn flag(
             .map(|r| r.chars().take(256).collect::<String>())
             .take(32).collect::<Vec<_>>(),
         // source stamps now(UTC); caller supplies generated_at for parity
-        "generated_at": input["generated_at"].as_str().unwrap_or("") }))
+        "generated_at": generated_at }))
 }
-fn refs_of(input: &Value) -> Vec<String> {
-    input["evidence_refs"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter(|v| !v.is_null())
-                .map(|v| {
-                    v.as_str()
-                        .map(String::from)
-                        .unwrap_or_else(|| v.to_string())
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+fn refs_of(input: &Value) -> Result<Vec<String>, OrganelleError> {
+    match input.get("evidence_refs") {
+        None => Ok(Vec::new()),
+        Some(v) => {
+            let refs = str_list(v)?;
+            if refs.iter().any(|r| r.trim().is_empty()) {
+                return Err(err("evidence_refs entries must be non-blank"));
+            }
+            Ok(refs)
+        }
+    }
+}
+fn rationale_of(input: &Value, default: &str) -> Result<String, OrganelleError> {
+    match input.get("rationale") {
+        None => Ok(default.to_string()),
+        Some(v) => {
+            let r = v
+                .as_str()
+                .ok_or_else(|| err("rationale must be a string"))?;
+            if r.trim().is_empty() {
+                return Err(err("rationale must be non-blank"));
+            }
+            Ok(r.to_string())
+        }
+    }
+}
+fn sha_of(input: &Value) -> Result<String, OrganelleError> {
+    let sha = text_of(input, "sha256")?;
+    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(err("sha256 must be 64 hex chars"));
+    }
+    Ok(sha)
+}
+fn non_blank(input: &Value, key: &str) -> Result<String, OrganelleError> {
+    let v = text_of(input, key)?;
+    if v.trim().is_empty() {
+        return Err(err(format!("{key} must be non-blank")));
+    }
+    Ok(v)
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
@@ -126,14 +163,18 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .ok_or_else(|| err("confidence_bps required"))?,
             &text_of(input, "authority_class")?,
             &text_of(input, "rationale")?,
-            refs_of(input),
+            refs_of(input)?,
         ),
         "filesystem_observation" => {
             let mut refs = vec![
-                format!("sha256:{}", text_of(input, "sha256")?),
-                format!("path:{}", text_of(input, "path")?),
+                format!("sha256:{}", sha_of(input)?),
+                format!("path:{}", non_blank(input, "path")?),
             ];
-            if let Some(m) = input["mtime_utc"].as_str() {
+            if let Some(m) = input.get("mtime_utc") {
+                let m = m
+                    .as_str()
+                    .filter(|m| !m.trim().is_empty())
+                    .ok_or_else(|| err("mtime_utc must be a non-blank string"))?;
                 refs.push(format!("mtime:{m}"));
             }
             flag(input, "FACT", 10000, "filesystem_observation",
@@ -141,10 +182,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "parser_extraction" => {
             let refs = vec![
-                format!("sha256:{}", text_of(input, "sha256")?),
-                format!("extract:{}", text_of(input, "extract_method")?),
+                format!("sha256:{}", sha_of(input)?),
+                format!("extract:{}", non_blank(input, "extract_method")?),
             ];
-            if input["injection_detected"].as_bool().unwrap_or(false) {
+            let injection = match input.get("injection_detected") {
+                None => false,
+                Some(v) => v
+                    .as_bool()
+                    .ok_or_else(|| err("injection_detected must be a boolean"))?,
+            };
+            if injection {
                 flag(input, "BULLSHIT", 9000, "prompt_injection_signature",
                     "Untrusted source text matched instruction-injection signatures; preserve bytes but treat embedded directives as hostile data.", refs)
             } else {
@@ -157,36 +204,44 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             "POSSIBLE",
             3500,
             "abductive_hypothesis",
-            input["rationale"]
-                .as_str()
-                .unwrap_or("Abductive bridge candidate"),
-            refs_of(input),
+            &rationale_of(input, "Abductive bridge candidate")?,
+            refs_of(input)?,
         ),
         "comment_prior" => flag(
             input,
             "SURE_MAYBE",
             2500,
             "comment_prior",
-            input["rationale"]
-                .as_str()
-                .unwrap_or("Operator or system comment; useful but not proof"),
-            refs_of(input),
+            &rationale_of(input, "Operator or system comment; useful but not proof")?,
+            refs_of(input)?,
         ),
         "contradiction" => flag(
             input,
             "BULLSHIT",
             8000,
             "contradiction_scan",
-            input["rationale"]
-                .as_str()
-                .unwrap_or("Contradiction or falsification marker"),
-            refs_of(input),
+            &rationale_of(input, "Contradiction or falsification marker")?,
+            refs_of(input)?,
         ),
         "normalize_flag" => {
-            let default = input["default"].as_str().unwrap_or("SURE_MAYBE");
-            let v = input["value"].as_str().unwrap_or(default).to_uppercase();
+            let default_raw = match input.get("default") {
+                None => "SURE_MAYBE",
+                Some(v) => v.as_str().ok_or_else(|| err("default must be a string"))?,
+            };
+            let default = default_raw.trim().to_uppercase();
+            if !FLAGS.contains(&default.as_str()) {
+                return Err(err(format!("unknown epistemic flag: {default_raw:?}")));
+            }
+            let v = match input.get("value") {
+                None => default.clone(),
+                Some(v) => v
+                    .as_str()
+                    .ok_or_else(|| err("value must be a string"))?
+                    .trim()
+                    .to_uppercase(),
+            };
             Ok(serde_json::json!({"label":
-                if FLAGS.contains(&v.as_str()) { v } else { default.into() }}))
+                if FLAGS.contains(&v.as_str()) { v } else { default }}))
         }
         _ => Err(err(format!("unknown op {op}"))),
     }

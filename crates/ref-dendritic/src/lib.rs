@@ -54,7 +54,7 @@ fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
     v.as_array()
         .ok_or_else(|| err("matrix (array of number arrays) required"))?
         .iter()
-        .map(|r| f64_list(r))
+        .map(f64_list)
         .collect()
 }
 #[allow(dead_code)]
@@ -103,6 +103,28 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
+fn unit(input: &Value, key: &str) -> Result<f64, OrganelleError> {
+    let v = num(input, key)?;
+    if !(0.0..=1.0).contains(&v) {
+        return Err(err(format!("{key} must be in [0,1]")));
+    }
+    Ok(v)
+}
+fn nonneg_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
+    let v = num_or(input, key, default)?;
+    if v < 0.0 {
+        return Err(err(format!("{key} must be >= 0")));
+    }
+    Ok(v)
+}
+fn finite(v: f64, what: &str) -> Result<f64, OrganelleError> {
+    if v.is_finite() {
+        Ok(v)
+    } else {
+        Err(err(format!("{what} not finite")))
+    }
+}
+
 fn gates(v: f64) -> [f64; 6] {
     let dv_m = v + 40.0;
     let alpha_m = if dv_m.abs() < 1e-7 {
@@ -122,6 +144,7 @@ fn gates(v: f64) -> [f64; 6] {
     let beta_n = 0.125 * (-(v + 65.0) / 80.0).exp();
     [alpha_m, beta_m, alpha_h, beta_h, alpha_n, beta_n]
 }
+#[allow(clippy::too_many_arguments)]
 fn step(
     v: f64,
     m: f64,
@@ -154,15 +177,18 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "currents" => {
             let v = num(input, "V")?;
             Ok(serde_json::json!({
-                "I_Na": num_or(input, "g_Na", 120.0)? * num(input, "m")?.powi(3)
-                    * num(input, "h")? * (v - num_or(input, "E_Na", 50.0)?),
-                "I_K": num_or(input, "g_K", 36.0)? * num(input, "n")?.powi(4)
-                    * (v - num_or(input, "E_K", -77.0)?),
-                "I_L": num_or(input, "g_L", 0.3)?
-                    * (v - num_or(input, "E_L", -54.4)?)}))
+                "I_Na": finite(nonneg_or(input, "g_Na", 120.0)? * unit(input, "m")?.powi(3)
+                    * unit(input, "h")? * (v - num_or(input, "E_Na", 50.0)?), "I_Na")?,
+                "I_K": finite(nonneg_or(input, "g_K", 36.0)? * unit(input, "n")?.powi(4)
+                    * (v - num_or(input, "E_K", -77.0)?), "I_K")?,
+                "I_L": finite(nonneg_or(input, "g_L", 0.3)?
+                    * (v - num_or(input, "E_L", -54.4)?), "I_L")?}))
         }
         "gates" => {
             let g = gates(num(input, "V")?);
+            for rate in g {
+                finite(rate, "gate rate")?;
+            }
             Ok(serde_json::json!({"alpha_m": g[0], "beta_m": g[1],
                 "alpha_h": g[2], "beta_h": g[3],
                 "alpha_n": g[4], "beta_n": g[5]}))
@@ -173,37 +199,88 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .ok_or_else(|| err("adj_V required"))?
                 .iter()
                 .map(|p| {
-                    Ok((
-                        p[0].as_f64().ok_or_else(|| err("adj V"))?,
-                        p[1].as_f64().ok_or_else(|| err("adj g"))?,
-                    ))
+                    let pair = p
+                        .as_array()
+                        .filter(|a| a.len() == 2)
+                        .ok_or_else(|| err("adj_V entries must be [V, g]"))?;
+                    let vj = pair[0]
+                        .as_f64()
+                        .filter(|f| f.is_finite())
+                        .ok_or_else(|| err("adj V"))?;
+                    let gj = pair[1]
+                        .as_f64()
+                        .filter(|f| f.is_finite() && *f >= 0.0)
+                        .ok_or_else(|| err("adj g must be finite >= 0"))?;
+                    Ok((vj, gj))
                 })
                 .collect::<Result<_, OrganelleError>>()?;
             let gating = &input["gating"];
+            if !gating.is_object() {
+                return Err(err("gating object required"));
+            }
+            let c_m = num_or(input, "C_m", 1.0)?;
+            if c_m <= 0.0 {
+                return Err(err("C_m must be > 0"));
+            }
+            let dt = num_or(input, "dt", 0.025)?;
+            if dt <= 0.0 {
+                return Err(err("dt must be > 0"));
+            }
             let (v_new, g) = step(
                 num(input, "V")?,
-                gating["m"].as_f64().ok_or_else(|| err("gating.m"))?,
-                gating["h"].as_f64().ok_or_else(|| err("gating.h"))?,
-                gating["n"].as_f64().ok_or_else(|| err("gating.n"))?,
+                unit(gating, "m")?,
+                unit(gating, "h")?,
+                unit(gating, "n")?,
                 &adj,
                 num(input, "I_syn")?,
-                num_or(input, "C_m", 1.0)?,
-                num_or(input, "g_L", 0.3)?,
+                c_m,
+                nonneg_or(input, "g_L", 0.3)?,
                 num_or(input, "E_L", -65.0)?,
-                num_or(input, "dt", 0.025)?,
+                dt,
             );
-            Ok(serde_json::json!({"V_new": v_new,
+            Ok(serde_json::json!({"V_new": finite(v_new, "V_new")?,
                 "gating": {"m": g[0], "h": g[1], "n": g[2]}}))
         }
         "simulate" => {
             let nodes = str_list(&input["node_order"])?;
+            if nodes.is_empty() || nodes.iter().any(|n| n.trim().is_empty()) {
+                return Err(err("node_order must be non-empty non-blank names"));
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            if nodes.iter().any(|n| !seen.insert(n.clone())) {
+                return Err(err("node_order entries must be unique"));
+            }
             let dt = num_or(input, "dt", 0.025)?;
+            if dt <= 0.0 {
+                return Err(err("dt must be > 0"));
+            }
             let total_t = num_or(input, "T", 100.0)?;
-            let n_steps = (total_t / dt) as usize;
-            let mut v: std::collections::BTreeMap<String, f64> = nodes
-                .iter()
-                .map(|n| (n.clone(), input["V0"][n].as_f64().unwrap_or(-65.0)))
-                .collect();
+            if total_t < 0.0 {
+                return Err(err("T must be >= 0"));
+            }
+            let steps_f = total_t / dt;
+            if !steps_f.is_finite() || steps_f > 1_000_000.0 {
+                return Err(err("simulation step count too large"));
+            }
+            let n_steps = steps_f as usize;
+            for key in ["adj", "V0", "I_syn"] {
+                if let Some(v) = input.get(key) {
+                    if !v.is_object() {
+                        return Err(err(format!("{key} must be an object")));
+                    }
+                }
+            }
+            let mut v: std::collections::BTreeMap<String, f64> = std::collections::BTreeMap::new();
+            for n in &nodes {
+                let v0 = match input["V0"].get(n) {
+                    None => -65.0,
+                    Some(x) => x
+                        .as_f64()
+                        .filter(|f| f.is_finite())
+                        .ok_or_else(|| err("V0 values must be finite numbers"))?,
+                };
+                v.insert(n.clone(), v0);
+            }
             let mut gating: std::collections::BTreeMap<String, [f64; 3]> = nodes
                 .iter()
                 .map(|n| {
@@ -223,24 +300,45 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             for s in 0..n_steps {
                 let v_prev = v.clone();
                 for node in &nodes {
-                    let adj: Vec<(f64, f64)> = input["adj"][node]
-                        .as_array()
-                        .map(|a| {
-                            a.iter()
-                                .map(|p| {
-                                    (
-                                        v_prev[p[0].as_str().unwrap_or("")],
-                                        p[1].as_f64().unwrap_or(0.0),
-                                    )
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let i_syn = input["I_syn"][node]
-                        .as_array()
-                        .and_then(|a| a.get(s))
-                        .and_then(|x| x.as_f64())
-                        .unwrap_or(0.0);
+                    let mut adj: Vec<(f64, f64)> = Vec::new();
+                    if let Some(a) = input["adj"].get(node) {
+                        let a = a
+                            .as_array()
+                            .ok_or_else(|| err("adj entries must be arrays"))?;
+                        for p in a {
+                            let pair = p
+                                .as_array()
+                                .filter(|x| x.len() == 2)
+                                .ok_or_else(|| err("adj entries must be [node, g]"))?;
+                            let nb = pair[0]
+                                .as_str()
+                                .ok_or_else(|| err("adj neighbour must be a string"))?;
+                            let vj = v_prev
+                                .get(nb)
+                                .copied()
+                                .ok_or_else(|| err(format!("unknown adj neighbour {nb}")))?;
+                            let gj = pair[1]
+                                .as_f64()
+                                .filter(|f| f.is_finite() && *f >= 0.0)
+                                .ok_or_else(|| err("adj g must be finite >= 0"))?;
+                            adj.push((vj, gj));
+                        }
+                    }
+                    let i_syn = match input["I_syn"].get(node) {
+                        None => 0.0,
+                        Some(a) => {
+                            let a = a
+                                .as_array()
+                                .ok_or_else(|| err("I_syn entries must be arrays"))?;
+                            match a.get(s) {
+                                None => 0.0,
+                                Some(x) => x
+                                    .as_f64()
+                                    .filter(|f| f.is_finite())
+                                    .ok_or_else(|| err("I_syn values must be finite"))?,
+                            }
+                        }
+                    };
                     let g = gating[node];
                     let (v_new, g_new) = step(
                         v_prev[node],
@@ -254,6 +352,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         -65.0,
                         dt,
                     );
+                    finite(v_new, "V trace")?;
                     v.insert(node.clone(), v_new);
                     gating.insert(node.clone(), g_new);
                     traces.get_mut(node).unwrap().push(v_new);
@@ -265,7 +364,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let n = input["n_compartments"]
                 .as_i64()
                 .ok_or_else(|| err("n_compartments required"))?;
-            let g = num_or(input, "g_axial", 0.1)?;
+            if !(0..=100_000).contains(&n) {
+                return Err(err("n_compartments must be 0..100000"));
+            }
+            let g = nonneg_or(input, "g_axial", 0.1)?;
             let mut adj = serde_json::Map::new();
             for i in 0..n {
                 let mut nbs = Vec::new();

@@ -77,10 +77,22 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 const ADVERSARIAL_PROMPT: &str = "You are a brutally honest computational mathematician and senior engineer.\nYou have zero patience for slop, fake math, or copy-paste jobs dressed up as research.\n\nRead this hybrid algorithm code. Tear it apart. Then score it.\n\nCODE:\n{code}\n\nEVALUATION CRITERIA (be savage on each):\n1. MATHEMATICAL NOVELTY (1-10): Is there a genuine mathematical fusion, or did the LLM just paste two files together? Does a new equation or operator emerge?\n2. IMPLEMENTATION CORRECTNESS (1-10): Does the code actually implement what the docstring claims? Are the formulas right?\n3. FUSION DEPTH (1-10): Are the parent algorithms truly integrated at the mathematical level, or just coexisting in the same file?\n4. UTILITY (1-10): Could this actually be useful for something? Or is it a mathematical curiosity with no application?\n\nOUTPUT FORMAT — return ONLY valid JSON, no markdown, no commentary:\n{{\"score\": <integer 1-10, overall>, \"novelty\": <1-10>, \"correctness\": <1-10>, \"fusion\": <1-10>, \"utility\": <1-10>, \"verdict\": \"<one brutal sentence>\", \"bright_spot\": \"<one thing that is actually interesting if anything, or null>\", \"is_survivor\": <true if score>=6 else false>}}\n";
+fn score_of(v: &Value) -> Result<f64, OrganelleError> {
+    let score = v
+        .as_f64()
+        .filter(|f| f.is_finite() && f.fract() == 0.0 && (1.0..=10.0).contains(f))
+        .ok_or_else(|| err("score must be an integer 1..10"))?;
+    Ok(score)
+}
+
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "prompt" => {
-            let code: String = text_of(input, "code")?.chars().take(3000).collect();
+            let raw_code = text_of(input, "code")?;
+            if raw_code.trim().is_empty() {
+                return Err(err("code must be non-blank"));
+            }
+            let code: String = raw_code.chars().take(3000).collect();
             Ok(serde_json::json!({"model": "llama-3.3-70b-versatile",
                 "temperature": 0.3, "max_tokens": 300,
                 "prompt": ADVERSARIAL_PROMPT.replace("{{", "{").replace("}}", "}")
@@ -94,25 +106,64 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .trim()
                 .to_string();
             match serde_json::from_str::<Value>(&raw) {
-                Ok(v) => Ok(serde_json::json!({"ok": true, "result": v})),
-                Err(_) => Ok(serde_json::json!({"ok": false, "result": Value::Null})),
+                Ok(v) if v.is_object() && score_of(&v["score"]).is_ok() => {
+                    Ok(serde_json::json!({"ok": true, "result": v}))
+                }
+                _ => Ok(serde_json::json!({"ok": false, "result": Value::Null})),
             }
         }
         "decision" => {
             let r = &input["result"];
-            let score = r["score"].as_f64().unwrap_or(0.0);
-            let survivor = r["is_survivor"].as_bool().unwrap_or(false) || score >= 6.0;
+            if !r.is_object() {
+                return Err(err("result object required"));
+            }
+            let score = score_of(&r["score"])?;
+            let survivor = score >= 6.0;
+            if let Some(flag) = r.get("is_survivor") {
+                let flag = flag
+                    .as_bool()
+                    .ok_or_else(|| err("is_survivor must be a boolean"))?;
+                if flag != survivor {
+                    return Err(err("is_survivor contradicts score>=6 rule"));
+                }
+            }
+            let dst = if survivor {
+                let gen = r["gen"]
+                    .as_u64()
+                    .ok_or_else(|| err("gen required (non-negative integer)"))?;
+                let name = r["name"]
+                    .as_str()
+                    .ok_or_else(|| err("name required (string)"))?;
+                if name.is_empty()
+                    || name.contains("..")
+                    || !name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+                {
+                    return Err(err("name must be a safe file stem"));
+                }
+                Value::String(format!("gen{gen}_{name}"))
+            } else {
+                Value::Null
+            };
             Ok(serde_json::json!({"survivor": survivor, "score": score,
-                "dst": if survivor {
-                    Value::String(format!("gen{}_{}",
-                        r["gen"].as_u64().unwrap_or(0),
-                        r["name"].as_str().unwrap_or("")))
-                } else { Value::Null }}))
+                "dst": dst}))
         }
         "leaderboard" => {
             let results = input["results"]
                 .as_array()
                 .ok_or_else(|| err("results array required"))?;
+            for r in results {
+                if !r.is_object() {
+                    return Err(err("results entries must be objects"));
+                }
+                score_of(&r["score"])?;
+            }
+            if let Some(g) = input.get("generated_at") {
+                if !g.is_string() {
+                    return Err(err("generated_at must be a string"));
+                }
+            }
             let mut survivors: Vec<Value> = results
                 .iter()
                 .filter(|r| r["score"].as_f64().unwrap_or(0.0) >= 6.0)
