@@ -143,26 +143,47 @@ mod tests {
 
     #[test]
     fn rejects_attempt_zero() {
-        let err = FabricEvent::new(0, TaskId::new("T001").unwrap(), 0, EventPayload::Release {
-            reason: "x".to_string(),
-        });
+        let err = FabricEvent::new(
+            0,
+            TaskId::new("T001").unwrap(),
+            0,
+            EventPayload::Release {
+                reason: "x".to_string(),
+            },
+        );
         assert!(err.is_err());
     }
 
     #[test]
     fn canonical_json_is_stable_across_processes() {
-        let e1 = event(1234, 1, EventPayload::Verify { verdict: Verdict::Pass });
-        let e2 = event(1234, 1, EventPayload::Verify { verdict: Verdict::Pass });
+        let e1 = event(
+            1234,
+            1,
+            EventPayload::Verify {
+                verdict: Verdict::Pass,
+            },
+        );
+        let e2 = event(
+            1234,
+            1,
+            EventPayload::Verify {
+                verdict: Verdict::Pass,
+            },
+        );
         assert_eq!(e1.canonical_json(), e2.canonical_json());
     }
 
     #[test]
     fn payload_tag_uses_screaming_snake_case() {
-        let e = event(1, 1, EventPayload::Retry {
-            next_attempt: 2,
-            not_before_ms: 99,
-            reason: "timeout".to_string(),
-        });
+        let e = event(
+            1,
+            1,
+            EventPayload::Retry {
+                next_attempt: 2,
+                not_before_ms: 99,
+                reason: "timeout".to_string(),
+            },
+        );
         let v: serde_json::Value = serde_json::from_slice(&e.canonical_json()).unwrap();
         assert_eq!(v["payload"]["op"], "RETRY");
     }
@@ -170,8 +191,12 @@ mod tests {
     #[test]
     fn serde_roundtrip_for_all_payloads() {
         let payloads = vec![
-            EventPayload::Compile { prompt_digest: "sha256:abc".to_string() },
-            EventPayload::Schedule { endpoint: Some("ep-1".to_string()) },
+            EventPayload::Compile {
+                prompt_digest: "sha256:abc".to_string(),
+            },
+            EventPayload::Schedule {
+                endpoint: Some("ep-1".to_string()),
+            },
             EventPayload::Schedule { endpoint: None },
             EventPayload::Dispatch {
                 envelope_digest: "sha256:def".to_string(),
@@ -186,7 +211,9 @@ mod tests {
                 response_digest: "sha256:000".to_string(),
                 artifact_digest: None,
             },
-            EventPayload::Verify { verdict: Verdict::Pass },
+            EventPayload::Verify {
+                verdict: Verdict::Pass,
+            },
             EventPayload::Retry {
                 next_attempt: 2,
                 not_before_ms: 5000,
@@ -196,12 +223,18 @@ mod tests {
                 artifact_digest: "sha256:222".to_string(),
                 commit: "deadbeef".to_string(),
             },
-            EventPayload::Deny { reason: "QUOTA_EXHAUSTED".to_string() },
+            EventPayload::Deny {
+                reason: "QUOTA_EXHAUSTED".to_string(),
+            },
             EventPayload::ReceiptRejected {
                 cause: "receipt abc123.receipt.json fails to parse: bad json".to_string(),
             },
-            EventPayload::Recover { action: "requeued:1->2".to_string() },
-            EventPayload::Release { reason: "superseded".to_string() },
+            EventPayload::Recover {
+                action: "requeued:1->2".to_string(),
+            },
+            EventPayload::Release {
+                reason: "superseded".to_string(),
+            },
         ];
         for p in payloads {
             let e = event(7, 3, p);

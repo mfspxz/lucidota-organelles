@@ -139,7 +139,13 @@ fn row283_confined_run_and_probe_boundary() {
     // Confined child completes the governed injection (both transports
     // would re-supervise; file transport here, stdin proven in lane K).
     let run = run_dispatcher(&base.join("run"), &cfg, &injection_request(99), false, &[]);
-    assert_eq!(run.code, Some(0), "stderr: {} report: {}", run.stderr, run.report);
+    assert_eq!(
+        run.code,
+        Some(0),
+        "stderr: {} report: {}",
+        run.stderr,
+        run.report
+    );
     assert_eq!(run.report["verdict"], json!("COMPLETED"), "{}", run.report);
 
     // Probe compute under the boundary: boundary applied, work completes.
@@ -344,8 +350,14 @@ fn row290_291_provider_error_mode_typed_projection() {
 
     // Outcomes receipted in the ledger chain.
     let ledger_text = std::fs::read_to_string(&ledger).unwrap();
-    assert!(ledger_text.contains("provider-error-google-429"), "{ledger_text}");
-    assert!(ledger_text.contains("provider-error-no-such-provider-429"), "{ledger_text}");
+    assert!(
+        ledger_text.contains("provider-error-google-429"),
+        "{ledger_text}"
+    );
+    assert!(
+        ledger_text.contains("provider-error-no-such-provider-429"),
+        "{ledger_text}"
+    );
 
     let _ = std::fs::remove_dir_all(&base);
 }
@@ -361,20 +373,59 @@ fn row294_hooks_pre_denial_and_clean_run() {
     }));
     // Clean request: hook chain described in report, run completes.
     let clean = run_dispatcher(&base.join("clean"), &cfg, &injection_request(55), true, &[]);
-    assert_eq!(clean.code, Some(0), "stderr: {} report: {}", clean.stderr, clean.report);
-    assert_eq!(clean.report["verdict"], json!("COMPLETED"), "{}", clean.report);
-    assert!(clean.report.get("hooks").is_some(), "hook policy named: {}", clean.report);
+    assert_eq!(
+        clean.code,
+        Some(0),
+        "stderr: {} report: {}",
+        clean.stderr,
+        clean.report
+    );
+    assert_eq!(
+        clean.report["verdict"],
+        json!("COMPLETED"),
+        "{}",
+        clean.report
+    );
+    assert!(
+        clean.report.get("hooks").is_some(),
+        "hook policy named: {}",
+        clean.report
+    );
 
     // Forbidden field: governed hook denial exit 2, typed error (290),
     // receipted — never reaches admission/effect.
     let mut bad = injection_request(55);
     bad["grant"] = json!("smuggled");
     let denied = run_dispatcher(&base.join("denied"), &cfg, &bad, false, &[]);
-    assert_eq!(denied.code, Some(2), "report {} stderr {}", denied.report, denied.stderr);
-    assert_eq!(denied.report["verdict"], json!("DENIED"), "{}", denied.report);
-    assert!(denied.report.get("hook_violation").is_some(), "{}", denied.report);
-    assert!(denied.report["error"]["kind"].is_string(), "{}", denied.report);
-    assert_eq!(denied.report["error"]["can_retry"], json!(false), "{}", denied.report);
+    assert_eq!(
+        denied.code,
+        Some(2),
+        "report {} stderr {}",
+        denied.report,
+        denied.stderr
+    );
+    assert_eq!(
+        denied.report["verdict"],
+        json!("DENIED"),
+        "{}",
+        denied.report
+    );
+    assert!(
+        denied.report.get("hook_violation").is_some(),
+        "{}",
+        denied.report
+    );
+    assert!(
+        denied.report["error"]["kind"].is_string(),
+        "{}",
+        denied.report
+    );
+    assert_eq!(
+        denied.report["error"]["can_retry"],
+        json!(false),
+        "{}",
+        denied.report
+    );
 
     let _ = std::fs::remove_dir_all(&base);
 }

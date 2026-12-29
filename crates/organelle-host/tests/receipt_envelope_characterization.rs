@@ -30,9 +30,23 @@ fn s5_host_receipt_field_set_characterized() {
     assert_eq!(
         keys,
         [
-            "caller", "codon", "granted_capabilities", "id", "input_hash",
-            "kind", "manifest_version", "note", "op", "output_hash", "prev",
-            "seq", "transport", "ts", "typed_outcome", "valence", "verdict",
+            "caller",
+            "codon",
+            "granted_capabilities",
+            "id",
+            "input_hash",
+            "kind",
+            "manifest_version",
+            "note",
+            "op",
+            "output_hash",
+            "prev",
+            "seq",
+            "transport",
+            "ts",
+            "typed_outcome",
+            "valence",
+            "verdict",
         ]
     );
     // No envelope fields exist yet: S5 must add, never rename in place.

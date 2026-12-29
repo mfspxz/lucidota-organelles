@@ -19,7 +19,7 @@ use crate::api::Canon;
 use crate::cjson;
 use crate::store;
 use crate::{context, deploy, organelle};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 fn receipt_hash(op: &str, input: &Value, ok: bool, body: &Value) -> String {
@@ -214,7 +214,7 @@ pub fn dispatch_line(line: &str) -> Value {
         Ok(v) => v,
         Err(e) => {
             return json!({"ok": false, "verdict": "Rejected",
-                          "error": format!("malformed JSON line: {e}")})
+                          "error": format!("malformed JSON line: {e}")});
         }
     };
     let Some(op) = req.get("op").and_then(Value::as_str) else {

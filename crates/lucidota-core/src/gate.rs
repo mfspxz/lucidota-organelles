@@ -28,13 +28,25 @@ pub struct EvidenceRef {
 
 impl EvidenceRef {
     pub fn verified(pointer: &str) -> Self {
-        Self { pointer: pointer.into(), verified: true, contradicts: false }
+        Self {
+            pointer: pointer.into(),
+            verified: true,
+            contradicts: false,
+        }
     }
     pub fn unverified(pointer: &str) -> Self {
-        Self { pointer: pointer.into(), verified: false, contradicts: false }
+        Self {
+            pointer: pointer.into(),
+            verified: false,
+            contradicts: false,
+        }
     }
     pub fn contradicting(pointer: &str) -> Self {
-        Self { pointer: pointer.into(), verified: true, contradicts: true }
+        Self {
+            pointer: pointer.into(),
+            verified: true,
+            contradicts: true,
+        }
     }
 }
 
@@ -47,7 +59,10 @@ pub struct Claim {
 
 impl Claim {
     pub fn new(text: &str) -> Self {
-        Self { text: text.into(), evidence: Vec::new() }
+        Self {
+            text: text.into(),
+            evidence: Vec::new(),
+        }
     }
     pub fn with_evidence(mut self, e: EvidenceRef) -> Self {
         self.evidence.push(e);
@@ -85,9 +100,14 @@ pub struct ResolvedEvidence {
 
 impl ResolvedEvidence {
     fn complete(&self) -> bool {
-        [&self.source_revision, &self.locator, &self.digest, &self.observer]
-            .iter()
-            .all(|f| !f.trim().is_empty())
+        [
+            &self.source_revision,
+            &self.locator,
+            &self.digest,
+            &self.observer,
+        ]
+        .iter()
+        .all(|f| !f.trim().is_empty())
     }
 }
 
@@ -191,9 +211,17 @@ pub fn evaluate_resolved(claim: &Claim, resolver: &dyn EvidenceResolver) -> Gate
         }
     }
     if support > 0 {
-        GateVerdict { verdict: Verdict::Proven, claim_laundering_suspect: false, notes }
+        GateVerdict {
+            verdict: Verdict::Proven,
+            claim_laundering_suspect: false,
+            notes,
+        }
     } else {
-        GateVerdict { verdict: Verdict::Unknown, claim_laundering_suspect: false, notes }
+        GateVerdict {
+            verdict: Verdict::Unknown,
+            claim_laundering_suspect: false,
+            notes,
+        }
     }
 }
 
@@ -215,7 +243,8 @@ mod tests {
     #[test]
     fn caller_asserted_verified_never_proves() {
         // Negative control (row 39): verified=true is an assertion, not evidence.
-        let c = Claim::new("172 tests green").with_evidence(EvidenceRef::verified("cargo test log"));
+        let c =
+            Claim::new("172 tests green").with_evidence(EvidenceRef::verified("cargo test log"));
         let v = evaluate(&c);
         assert_eq!(v.verdict, Verdict::Unknown);
         assert!(!v.claim_laundering_suspect);
@@ -223,7 +252,8 @@ mod tests {
 
     #[test]
     fn unverified_evidence_stays_unknown() {
-        let c = Claim::new("probably fine").with_evidence(EvidenceRef::unverified("some guy said so"));
+        let c =
+            Claim::new("probably fine").with_evidence(EvidenceRef::unverified("some guy said so"));
         let v = evaluate(&c);
         assert_eq!(v.verdict, Verdict::Unknown);
         assert!(!v.claim_laundering_suspect);
@@ -233,7 +263,9 @@ mod tests {
     fn caller_asserted_contradiction_never_disproves() {
         let c = Claim::new("all green")
             .with_evidence(EvidenceRef::verified("pass log"))
-            .with_evidence(EvidenceRef::contradicting("failing test: token_count_snapshot"));
+            .with_evidence(EvidenceRef::contradicting(
+                "failing test: token_count_snapshot",
+            ));
         assert_eq!(evaluate(&c).verdict, Verdict::Unknown);
     }
 
@@ -270,7 +302,10 @@ mod tests {
     #[test]
     fn verified_true_unresolvable_pointer_stays_unknown() {
         let c = Claim::new("x").with_evidence(EvidenceRef::verified("nowhere"));
-        assert_eq!(evaluate_resolved(&c, &FakeResolver(None)).verdict, Verdict::Unknown);
+        assert_eq!(
+            evaluate_resolved(&c, &FakeResolver(None)).verdict,
+            Verdict::Unknown
+        );
     }
 
     #[test]
@@ -290,13 +325,18 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let f = dir.join("evidence.txt");
         std::fs::write(&f, b"observed bytes").unwrap();
-        let resolver = FileEvidenceResolver { observer: "test-host".into() };
-        let c = Claim::new("file exists")
-            .with_evidence(EvidenceRef::unverified(f.to_str().unwrap()));
+        let resolver = FileEvidenceResolver {
+            observer: "test-host".into(),
+        };
+        let c =
+            Claim::new("file exists").with_evidence(EvidenceRef::unverified(f.to_str().unwrap()));
         assert_eq!(evaluate_resolved(&c, &resolver).verdict, Verdict::Proven);
-        let missing = Claim::new("ghost")
-            .with_evidence(EvidenceRef::verified("/nonexistent/evidence-xyz"));
-        assert_eq!(evaluate_resolved(&missing, &resolver).verdict, Verdict::Unknown);
+        let missing =
+            Claim::new("ghost").with_evidence(EvidenceRef::verified("/nonexistent/evidence-xyz"));
+        assert_eq!(
+            evaluate_resolved(&missing, &resolver).verdict,
+            Verdict::Unknown
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

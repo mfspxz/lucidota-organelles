@@ -182,11 +182,7 @@ fn main() -> std::process::ExitCode {
                 }
                 let result = match serde_json::from_str::<Value>(&line) {
                     Ok(req) => match req.get("op").and_then(Value::as_str) {
-                        Some(op) => dispatch(
-                            &host,
-                            op,
-                            req.get("input").unwrap_or(&json!({})),
-                        ),
+                        Some(op) => dispatch(&host, op, req.get("input").unwrap_or(&json!({}))),
                         None => json!({"ok": false, "verdict": "Rejected",
                                        "error": "request requires string op"}),
                     },

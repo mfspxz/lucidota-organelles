@@ -17,12 +17,14 @@ use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex};
 
-const TEST_GRANT_KEY_HEX: &str =
-    "0000000000000000000000000000000000000000000000000000000000000000";
+const TEST_GRANT_KEY_HEX: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 fn grant(caller: &str, caps: &[&str]) -> String {
-    organelle_host::Host::with_grant_key([0u8; 32])
-        .issue_grant(caller, caps.iter().map(|s| s.to_string()).collect(), 300)
+    organelle_host::Host::with_grant_key([0u8; 32]).issue_grant(
+        caller,
+        caps.iter().map(|s| s.to_string()).collect(),
+        300,
+    )
 }
 
 struct Mcp {
@@ -138,7 +140,10 @@ fn rows2_3_7_11_292_295_mcp_wire_sigkill_restart() {
 
     let mut m = spawn(&root, false);
     let init = m.request("initialize", json!({}));
-    assert_eq!(init["result"]["serverInfo"]["name"], "parkwreck-organelle-host");
+    assert_eq!(
+        init["result"]["serverInfo"]["name"],
+        "parkwreck-organelle-host"
+    );
 
     // Row 11: unauthenticated discovery refused; granted list scoped.
     let unauth = m.request("tools/list", json!({}));
@@ -158,7 +163,11 @@ fn rows2_3_7_11_292_295_mcp_wire_sigkill_restart() {
             meta["identity"]["fqn"].as_str().unwrap().contains('@'),
             "{t}"
         );
-        assert_eq!(meta["identity"]["digest"].as_str().unwrap().len(), 64, "{t}");
+        assert_eq!(
+            meta["identity"]["digest"].as_str().unwrap().len(),
+            64,
+            "{t}"
+        );
         assert!(meta["behavior"]["read_only"].is_boolean(), "{t}");
         assert!(meta["requirements"].is_object(), "{t}");
         // Secrets are never asserted empty by derivation.
@@ -208,8 +217,15 @@ fn rows2_3_7_11_292_295_mcp_wire_sigkill_restart() {
         json!({"text": 123, "mode": "upper", "caller": "lane-l",
                "grant": grant("lane-l", &[])}),
     );
-    assert_eq!(schema_denied["result"]["isError"], json!(true), "{schema_denied}");
-    assert!(!schema_denied["result"]["receipt"].as_str().unwrap().is_empty());
+    assert_eq!(
+        schema_denied["result"]["isError"],
+        json!(true),
+        "{schema_denied}"
+    );
+    assert!(!schema_denied["result"]["receipt"]
+        .as_str()
+        .unwrap()
+        .is_empty());
 
     // Row 2 denial path: gated write without capability, receipted.
     let denied = m.call(
@@ -227,9 +243,14 @@ fn rows2_3_7_11_292_295_mcp_wire_sigkill_restart() {
     // Row 3: durable ORL1 log holds the chain incl. denials, and
     // the returned receipt id is in it.
     let before = orl1_receipts(&root.join("receipts.log"));
-    assert!(before.iter().any(|r| r["id"] == ok_receipt), "ok receipt durable");
     assert!(
-        before.iter().any(|r| r["verdict"] == "denied" || r["verdict"] == "Denied"),
+        before.iter().any(|r| r["id"] == ok_receipt),
+        "ok receipt durable"
+    );
+    assert!(
+        before
+            .iter()
+            .any(|r| r["verdict"] == "denied" || r["verdict"] == "Denied"),
         "denial receipt durable: {before:?}"
     );
 
@@ -242,7 +263,11 @@ fn rows2_3_7_11_292_295_mcp_wire_sigkill_restart() {
         json!({"text": "back", "mode": "upper", "caller": "lane-l",
                "grant": grant("lane-l", &[])}),
     );
-    assert_eq!(after_call["result"]["isError"], json!(false), "{after_call}");
+    assert_eq!(
+        after_call["result"]["isError"],
+        json!(false),
+        "{after_call}"
+    );
     m2.kill();
     let after = orl1_receipts(&root.join("receipts.log"));
     assert!(after.len() > before.len(), "chain grew across restart");
@@ -325,7 +350,9 @@ fn rows8_35_typed_mcp_wire_commit_get_verify() {
     m.kill();
     // Typed receipts are durable in the same ORL1 log.
     let receipts = orl1_receipts(&root.join("receipts.log"));
-    assert!(receipts.iter().any(|r| r["codon"] == "tc" && r["op"] == "commit"));
+    assert!(receipts
+        .iter()
+        .any(|r| r["codon"] == "tc" && r["op"] == "commit"));
 
     let _ = std::fs::remove_dir_all(&root);
 }

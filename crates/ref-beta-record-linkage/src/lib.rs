@@ -12,69 +12,119 @@
 //! silently invented. Fail-closed: alpha/beta <= 0 or non-finite,
 //! negative/non-integer counts, level outside (0,1), m/u outside (0,1).
 use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
-use organelle_manifest::{Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence, MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM};
+use organelle_manifest::{
+    Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence,
+    MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
+};
 use serde_json::Value;
 use std::sync::Arc;
-fn err(m: impl Into<String>) -> OrganelleError { OrganelleError::new("rejected", m) }
+fn err(m: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", m)
+}
 fn pos(v: &Value, what: &str) -> Result<f64, OrganelleError> {
-    let x = v.as_f64().ok_or_else(|| err(format!("{what}: numeric required")))?;
-    if !(x > 0.0 && x.is_finite()) { return Err(err(format!("{what}: finite >0 required"))); }
+    let x = v
+        .as_f64()
+        .ok_or_else(|| err(format!("{what}: numeric required")))?;
+    if !(x > 0.0 && x.is_finite()) {
+        return Err(err(format!("{what}: finite >0 required")));
+    }
     Ok(x)
 }
 fn prob(v: &Value, what: &str) -> Result<f64, OrganelleError> {
-    let x = v.as_f64().ok_or_else(|| err(format!("{what}: numeric required")))?;
-    if !(x > 0.0 && x < 1.0) { return Err(err(format!("{what}: (0,1) exclusive required"))); }
+    let x = v
+        .as_f64()
+        .ok_or_else(|| err(format!("{what}: numeric required")))?;
+    if !(x > 0.0 && x < 1.0) {
+        return Err(err(format!("{what}: (0,1) exclusive required")));
+    }
     Ok(x)
 }
 fn count(v: &Value, what: &str) -> Result<u64, OrganelleError> {
-    v.as_u64().ok_or_else(|| err(format!("{what}: non-negative integer required")))
+    v.as_u64()
+        .ok_or_else(|| err(format!("{what}: non-negative integer required")))
 }
 /// Lanczos log-gamma (g=7, 9 coefficients), reflection below 0.5.
 pub fn lgamma(x: f64) -> f64 {
-    const C: [f64; 9] = [0.99999999999980993, 676.5203681218851, -1259.1392167224028,
-        771.32342877765313, -176.61502916214059, 12.507343278686905,
-        -0.13857109526572012, 9.9843695780195716e-6, 1.5056327351493116e-7];
+    const C: [f64; 9] = [
+        0.99999999999980993,
+        676.5203681218851,
+        -1259.1392167224028,
+        771.32342877765313,
+        -176.61502916214059,
+        12.507343278686905,
+        -0.13857109526572012,
+        9.9843695780195716e-6,
+        1.5056327351493116e-7,
+    ];
     if x < 0.5 {
         return (std::f64::consts::PI / (std::f64::consts::PI * x).sin()).ln() - lgamma(1.0 - x);
     }
     let x = x - 1.0;
     let mut a = C[0];
-    for (i, c) in C.iter().enumerate().skip(1) { a += c / (x + i as f64); }
+    for (i, c) in C.iter().enumerate().skip(1) {
+        a += c / (x + i as f64);
+    }
     let t = x + 7.5;
     0.5 * (2.0 * std::f64::consts::PI).ln() + (x + 0.5) * t.ln() - t + a.ln()
 }
-pub fn lbeta(a: f64, b: f64) -> f64 { lgamma(a) + lgamma(b) - lgamma(a + b) }
-fn betacf(a: f64, b: f64, x: f64) -> f64 { // Lentz continued fraction
+pub fn lbeta(a: f64, b: f64) -> f64 {
+    lgamma(a) + lgamma(b) - lgamma(a + b)
+}
+fn betacf(a: f64, b: f64, x: f64) -> f64 {
+    // Lentz continued fraction
     let (mut c, mut d) = (1.0f64, 1.0 - (a + b) * x / (a + 1.0));
-    if d.abs() < 1e-300 { d = 1e-300; }
+    if d.abs() < 1e-300 {
+        d = 1e-300;
+    }
     d = 1.0 / d;
     let mut h = d;
     for m in 1..=500u32 {
         let m = m as f64;
-        for aa in [m * (b - m) * x / ((a + 2.0 * m - 1.0) * (a + 2.0 * m)),
-                   -(a + m) * (a + b + m) * x / ((a + 2.0 * m) * (a + 2.0 * m + 1.0))] {
-            d = 1.0 + aa * d; if d.abs() < 1e-300 { d = 1e-300; }
-            c = 1.0 + aa / c; if c.abs() < 1e-300 { c = 1e-300; }
-            d = 1.0 / d; h *= d * c;
-            if (d * c - 1.0).abs() < 3e-14 { return h; }
+        for aa in [
+            m * (b - m) * x / ((a + 2.0 * m - 1.0) * (a + 2.0 * m)),
+            -(a + m) * (a + b + m) * x / ((a + 2.0 * m) * (a + 2.0 * m + 1.0)),
+        ] {
+            d = 1.0 + aa * d;
+            if d.abs() < 1e-300 {
+                d = 1e-300;
+            }
+            c = 1.0 + aa / c;
+            if c.abs() < 1e-300 {
+                c = 1e-300;
+            }
+            d = 1.0 / d;
+            h *= d * c;
+            if (d * c - 1.0).abs() < 3e-14 {
+                return h;
+            }
         }
     }
     h
 }
 /// Regularized incomplete beta I_x(a,b) = Beta CDF.
 pub fn beta_cdf(x: f64, a: f64, b: f64) -> f64 {
-    if x <= 0.0 { return 0.0; }
-    if x >= 1.0 { return 1.0; }
-    let bt = (lgamma(a + b) - lgamma(a) - lgamma(b)
-        + a * x.ln() + b * (1.0 - x).ln()).exp();
-    if x < (a + 1.0) / (a + b + 2.0) { bt * betacf(a, b, x) / a }
-    else { 1.0 - bt * betacf(b, a, 1.0 - x) / b }
+    if x <= 0.0 {
+        return 0.0;
+    }
+    if x >= 1.0 {
+        return 1.0;
+    }
+    let bt = (lgamma(a + b) - lgamma(a) - lgamma(b) + a * x.ln() + b * (1.0 - x).ln()).exp();
+    if x < (a + 1.0) / (a + b + 2.0) {
+        bt * betacf(a, b, x) / a
+    } else {
+        1.0 - bt * betacf(b, a, 1.0 - x) / b
+    }
 }
 pub fn beta_quantile(p: f64, a: f64, b: f64) -> f64 {
     let (mut lo, mut hi) = (0.0f64, 1.0f64);
     for _ in 0..200 {
         let mid = 0.5 * (lo + hi);
-        if beta_cdf(mid, a, b) < p { lo = mid; } else { hi = mid; }
+        if beta_cdf(mid, a, b) < p {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
     }
     0.5 * (lo + hi)
 }
@@ -105,16 +155,26 @@ pub fn posterior(input: &Value) -> Result<Value, OrganelleError> {
 pub fn evidence(input: &Value) -> Result<Value, OrganelleError> {
     let a = pos(&input["alpha"], "alpha")?;
     let b = pos(&input["beta"], "beta")?;
-    let fields = input["fields"].as_array().ok_or_else(|| err("fields: array required"))?;
-    if fields.is_empty() { return Err(err("fields: non-empty required")); }
+    let fields = input["fields"]
+        .as_array()
+        .ok_or_else(|| err("fields: array required"))?;
+    if fields.is_empty() {
+        return Err(err("fields: non-empty required"));
+    }
     let mut log_lr = 0.0f64;
     let mut rows = Vec::with_capacity(fields.len());
     for f in fields {
-        let name = f["name"].as_str().ok_or_else(|| err("fields[].name: string required"))?;
-        if name.is_empty() { return Err(err("fields[].name: non-empty required")); }
+        let name = f["name"]
+            .as_str()
+            .ok_or_else(|| err("fields[].name: string required"))?;
+        if name.is_empty() {
+            return Err(err("fields[].name: non-empty required"));
+        }
         let m = prob(&f["m"], "fields[].m")?;
         let u = prob(&f["u"], "fields[].u")?;
-        let agree = f["agree"].as_bool().ok_or_else(|| err("fields[].agree: boolean required"))?;
+        let agree = f["agree"]
+            .as_bool()
+            .ok_or_else(|| err("fields[].agree: boolean required"))?;
         let lr = if agree { m / u } else { (1.0 - m) / (1.0 - u) };
         log_lr += lr.ln();
         rows.push(serde_json::json!({"name": name, "agree": agree, "likelihood_ratio": lr}));
@@ -123,8 +183,11 @@ pub fn evidence(input: &Value) -> Result<Value, OrganelleError> {
     let marginal = match (input.get("trials"), input.get("batch_matches")) {
         (Some(t), Some(k)) => {
             let (t, k) = (count(t, "trials")?, count(k, "batch_matches")?);
-            if k > t { return Err(err("batch_matches must be <= trials")); }
-            let log_c = lgamma(t as f64 + 1.0) - lgamma(k as f64 + 1.0) - lgamma((t - k) as f64 + 1.0);
+            if k > t {
+                return Err(err("batch_matches must be <= trials"));
+            }
+            let log_c =
+                lgamma(t as f64 + 1.0) - lgamma(k as f64 + 1.0) - lgamma((t - k) as f64 + 1.0);
             let lm = log_c + lbeta(a + k as f64, b + (t - k) as f64) - lbeta(a, b);
             serde_json::json!({"trials": t, "batch_matches": k,
                 "log_marginal": lm, "marginal": lm.exp()})
@@ -159,53 +222,108 @@ pub fn manifest() -> OrganelleManifest {
         receipt_policy: ReceiptPolicy { content_addressed: true, algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
     }
 }
-pub struct Wrapped { manifest: OrganelleManifest }
-pub fn organelle() -> Arc<dyn Organelle> { Arc::new(Wrapped { manifest: manifest() }) }
-impl Organelle for Wrapped {
-    fn manifest(&self) -> OrganelleManifest { self.manifest.clone() }
-    fn handle(&self, _c: &CallContext, _h: &dyn HostRef, op: &str, input: Value) -> Result<Value, OrganelleError> { handle_op(op, &input) }
+pub struct Wrapped {
+    manifest: OrganelleManifest,
 }
-#[cfg(test)] mod tests { use super::*;
-    fn approx(x: f64, y: f64) { assert!((x - y).abs() < 1e-10, "{x} vs {y}"); }
-    #[test] fn manifest_validates(){ assert!(organelle_manifest::validate_manifest_json(&serde_json::to_value(manifest()).unwrap()).is_ok()); }
-    #[test] fn conjugate_exact(){
-        let o = posterior(&serde_json::json!({"alpha":1.0,"beta":1.0,"matches":3,"nonmatches":1})).unwrap();
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
+impl Organelle for Wrapped {
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _c: &CallContext,
+        _h: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn approx(x: f64, y: f64) {
+        assert!((x - y).abs() < 1e-10, "{x} vs {y}");
+    }
+    #[test]
+    fn manifest_validates() {
+        assert!(organelle_manifest::validate_manifest_json(
+            &serde_json::to_value(manifest()).unwrap()
+        )
+        .is_ok());
+    }
+    #[test]
+    fn conjugate_exact() {
+        let o = posterior(&serde_json::json!({"alpha":1.0,"beta":1.0,"matches":3,"nonmatches":1}))
+            .unwrap();
         approx(o["posterior_alpha"].as_f64().unwrap(), 4.0);
-        approx(o["posterior_mean"].as_f64().unwrap(), 4.0/6.0);
+        approx(o["posterior_mean"].as_f64().unwrap(), 4.0 / 6.0);
         approx(o["posterior_mode"].as_f64().unwrap(), 0.75);
         let ci = o["credible_interval"].as_array().unwrap();
-        assert!(ci[0].as_f64().unwrap() < 4.0/6.0 && ci[1].as_f64().unwrap() > 4.0/6.0);
+        assert!(ci[0].as_f64().unwrap() < 4.0 / 6.0 && ci[1].as_f64().unwrap() > 4.0 / 6.0);
         // CI endpoints are true quantiles of Beta(4,2)
         approx(beta_cdf(ci[0].as_f64().unwrap(), 4.0, 2.0), 0.025);
-        approx(beta_cdf(ci[1].as_f64().unwrap(), 4.0, 2.0), 0.975); }
-    #[test] fn symmetric_median_and_cdf(){
+        approx(beta_cdf(ci[1].as_f64().unwrap(), 4.0, 2.0), 0.975);
+    }
+    #[test]
+    fn symmetric_median_and_cdf() {
         approx(beta_quantile(0.5, 2.0, 2.0), 0.5);
         approx(beta_cdf(0.5, 2.0, 2.0), 0.5);
         approx(beta_cdf(0.3, 1.0, 1.0), 0.3); // uniform
-        approx(beta_cdf(0.5, 1.0, 3.0), 0.875); } // 1-(1-x)^3
-    #[test] fn beta_binomial_uniform_is_one_over_n_plus_1(){
+        approx(beta_cdf(0.5, 1.0, 3.0), 0.875);
+    } // 1-(1-x)^3
+    #[test]
+    fn beta_binomial_uniform_is_one_over_n_plus_1() {
         // alpha=beta=1: P(K=k) = 1/(n+1) for every k (classic identity)
         for k in 0..=5u64 {
             let o = evidence(&serde_json::json!({"alpha":1.0,"beta":1.0,
                 "fields":[{"name":"x","m":0.9,"u":0.1,"agree":true}],
-                "trials":5,"batch_matches":k})).unwrap();
-            approx(o["beta_binomial"]["marginal"].as_f64().unwrap(), 1.0/6.0); } }
-    #[test] fn evidence_exact(){
+                "trials":5,"batch_matches":k}))
+            .unwrap();
+            approx(o["beta_binomial"]["marginal"].as_f64().unwrap(), 1.0 / 6.0);
+        }
+    }
+    #[test]
+    fn evidence_exact() {
         // prior predictive 1/(1+9)=0.1; LR 90 * (0.2/0.8)=22.5; odds=0.1/0.9*22.5=2.5
         let o = evidence(&serde_json::json!({"alpha":1.0,"beta":9.0,"fields":[
             {"name":"surname","m":0.9,"u":0.01,"agree":true},
-            {"name":"city","m":0.8,"u":0.2,"agree":false}]})).unwrap();
+            {"name":"city","m":0.8,"u":0.2,"agree":false}]}))
+        .unwrap();
         approx(o["likelihood_ratio"].as_f64().unwrap(), 22.5);
-        approx(o["posterior_match_prob"].as_f64().unwrap(), 2.5/3.5); }
-    #[test] fn lgamma_known(){ approx(lgamma(5.0), 24f64.ln()); approx(lgamma(0.5), (std::f64::consts::PI.sqrt()).ln()); }
-    #[test] fn fail_closed(){
-        assert!(posterior(&serde_json::json!({"alpha":0.0,"beta":1.0,"matches":0,"nonmatches":0})).is_err());
-        assert!(posterior(&serde_json::json!({"alpha":1.0,"beta":1.0,"matches":-1,"nonmatches":0})).is_err());
-        assert!(posterior(&serde_json::json!({"alpha":1.0,"beta":1.0,"matches":0,"nonmatches":0,"level":1.0})).is_err());
+        approx(o["posterior_match_prob"].as_f64().unwrap(), 2.5 / 3.5);
+    }
+    #[test]
+    fn lgamma_known() {
+        approx(lgamma(5.0), 24f64.ln());
+        approx(lgamma(0.5), (std::f64::consts::PI.sqrt()).ln());
+    }
+    #[test]
+    fn fail_closed() {
+        assert!(
+            posterior(&serde_json::json!({"alpha":0.0,"beta":1.0,"matches":0,"nonmatches":0}))
+                .is_err()
+        );
+        assert!(posterior(
+            &serde_json::json!({"alpha":1.0,"beta":1.0,"matches":-1,"nonmatches":0})
+        )
+        .is_err());
+        assert!(posterior(
+            &serde_json::json!({"alpha":1.0,"beta":1.0,"matches":0,"nonmatches":0,"level":1.0})
+        )
+        .is_err());
         assert!(evidence(&serde_json::json!({"alpha":1.0,"beta":1.0,"fields":[]})).is_err());
         assert!(evidence(&serde_json::json!({"alpha":1.0,"beta":1.0,
-            "fields":[{"name":"x","m":1.0,"u":0.1,"agree":true}]})).is_err());
+            "fields":[{"name":"x","m":1.0,"u":0.1,"agree":true}]}))
+        .is_err());
         assert!(evidence(&serde_json::json!({"alpha":1.0,"beta":1.0,
-            "fields":[{"name":"x","m":0.9,"u":0.1,"agree":true}],"trials":2})).is_err());
-        assert!(handle_op("x", &serde_json::json!({})).is_err()); }
+            "fields":[{"name":"x","m":0.9,"u":0.1,"agree":true}],"trials":2}))
+        .is_err());
+        assert!(handle_op("x", &serde_json::json!({})).is_err());
+    }
 }

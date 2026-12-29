@@ -10,41 +10,73 @@
 //! lexicographically smallest encoding. Acquired from unmapped
 //! `algo:1c-graph-based-collective-resolution-formulation`.
 use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
-use organelle_manifest::{Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence, MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM};
+use organelle_manifest::{
+    Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence,
+    MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
+};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
-fn err(m: impl Into<String>) -> OrganelleError { OrganelleError::new("rejected", m) }
+fn err(m: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", m)
+}
 pub const MAX_N: usize = 11;
-struct Problem { records: Vec<String>, w: Vec<Vec<f64>>, given: Vec<(usize, usize, f64)> }
+struct Problem {
+    records: Vec<String>,
+    w: Vec<Vec<f64>>,
+    given: Vec<(usize, usize, f64)>,
+}
 fn parse(input: &Value) -> Result<Problem, OrganelleError> {
-    let recs = input["records"].as_array().ok_or_else(|| err("records: array required"))?;
+    let recs = input["records"]
+        .as_array()
+        .ok_or_else(|| err("records: array required"))?;
     if recs.is_empty() || recs.len() > MAX_N {
-        return Err(err(format!("records: 1..={MAX_N} required (exact enumeration bound)")));
+        return Err(err(format!(
+            "records: 1..={MAX_N} required (exact enumeration bound)"
+        )));
     }
     let mut records = Vec::with_capacity(recs.len());
     let mut idx: HashMap<String, usize> = HashMap::new();
     for r in recs {
-        let s = r.as_str().ok_or_else(|| err("records[]: string required"))?;
-        if s.is_empty() || idx.contains_key(s) { return Err(err("records[]: non-empty unique required")); }
+        let s = r
+            .as_str()
+            .ok_or_else(|| err("records[]: string required"))?;
+        if s.is_empty() || idx.contains_key(s) {
+            return Err(err("records[]: non-empty unique required"));
+        }
         idx.insert(s.to_string(), records.len());
         records.push(s.to_string());
     }
     let n = records.len();
     let mut w = vec![vec![0.0f64; n]; n];
     let mut given = Vec::new();
-    let pairs = input["pairs"].as_array().ok_or_else(|| err("pairs: array required"))?;
+    let pairs = input["pairs"]
+        .as_array()
+        .ok_or_else(|| err("pairs: array required"))?;
     for p in pairs {
-        let a = p["a"].as_str().and_then(|s| idx.get(s)).ok_or_else(|| err("pairs[].a: known record required"))?;
-        let b = p["b"].as_str().and_then(|s| idx.get(s)).ok_or_else(|| err("pairs[].b: known record required"))?;
-        if a == b { return Err(err("pairs[]: a != b required")); }
-        let weight = p["weight"].as_f64().ok_or_else(|| err("pairs[].weight: numeric required"))?;
-        if !weight.is_finite() { return Err(err("pairs[].weight: finite required")); }
+        let a = p["a"]
+            .as_str()
+            .and_then(|s| idx.get(s))
+            .ok_or_else(|| err("pairs[].a: known record required"))?;
+        let b = p["b"]
+            .as_str()
+            .and_then(|s| idx.get(s))
+            .ok_or_else(|| err("pairs[].b: known record required"))?;
+        if a == b {
+            return Err(err("pairs[]: a != b required"));
+        }
+        let weight = p["weight"]
+            .as_f64()
+            .ok_or_else(|| err("pairs[].weight: numeric required"))?;
+        if !weight.is_finite() {
+            return Err(err("pairs[].weight: finite required"));
+        }
         let (a, b) = if a < b { (*a, *b) } else { (*b, *a) };
         if given.iter().any(|&(x, y, _)| x == a && y == b) {
             return Err(err("pairs[]: duplicate pair"));
         }
-        w[a][b] = weight; w[b][a] = weight;
+        w[a][b] = weight;
+        w[b][a] = weight;
         given.push((a, b, weight));
     }
     Ok(Problem { records, w, given })
@@ -52,21 +84,39 @@ fn parse(input: &Value) -> Result<Problem, OrganelleError> {
 fn clusters_of(records: &[String], assign: &[usize]) -> Vec<Vec<String>> {
     let k = assign.iter().max().map(|m| m + 1).unwrap_or(0);
     let mut out = vec![Vec::new(); k];
-    for (i, &c) in assign.iter().enumerate() { out[c].push(records[i].clone()); }
+    for (i, &c) in assign.iter().enumerate() {
+        out[c].push(records[i].clone());
+    }
     out
 }
-struct Best { assign: Vec<usize>, objective: f64, intra: usize, runner_up: f64, evaluated: u64 }
+struct Best {
+    assign: Vec<usize>,
+    objective: f64,
+    intra: usize,
+    runner_up: f64,
+    evaluated: u64,
+}
 fn solve(p: &Problem) -> Best {
-    fn rec(p: &Problem, i: usize, assign: &mut Vec<usize>, obj: f64, intra: usize, best: &mut Best) {
+    fn rec(
+        p: &Problem,
+        i: usize,
+        assign: &mut Vec<usize>,
+        obj: f64,
+        intra: usize,
+        best: &mut Best,
+    ) {
         if i == p.records.len() {
             best.evaluated += 1;
             let better = obj > best.objective + 1e-12
                 || ((obj - best.objective).abs() <= 1e-12
-                    && (intra < best.intra
-                        || (intra == best.intra && *assign < best.assign)));
+                    && (intra < best.intra || (intra == best.intra && *assign < best.assign)));
             if better {
-                if best.evaluated > 1 { best.runner_up = best.runner_up.max(best.objective); }
-                best.objective = obj; best.intra = intra; best.assign = assign.clone();
+                if best.evaluated > 1 {
+                    best.runner_up = best.runner_up.max(best.objective);
+                }
+                best.objective = obj;
+                best.intra = intra;
+                best.assign = assign.clone();
             } else if obj > best.runner_up {
                 best.runner_up = obj;
             }
@@ -77,66 +127,101 @@ fn solve(p: &Problem) -> Best {
             // incremental objective: weights from i to earlier members of c
             let (mut add, mut add_intra) = (0.0f64, 0usize);
             for j in 0..i {
-                if assign[j] == c { add += p.w[j][i]; add_intra += 1; }
+                if assign[j] == c {
+                    add += p.w[j][i];
+                    add_intra += 1;
+                }
             }
             assign.push(c);
             rec(p, i + 1, assign, obj + add, intra + add_intra, best);
             assign.pop();
         }
     }
-    let mut best = Best { assign: vec![], objective: f64::NEG_INFINITY, intra: usize::MAX,
-                          runner_up: f64::NEG_INFINITY, evaluated: 0 };
+    let mut best = Best {
+        assign: vec![],
+        objective: f64::NEG_INFINITY,
+        intra: usize::MAX,
+        runner_up: f64::NEG_INFINITY,
+        evaluated: 0,
+    };
     rec(p, 0, &mut Vec::new(), 0.0, 0, &mut best);
-    if best.runner_up == f64::NEG_INFINITY { best.runner_up = best.objective; }
+    if best.runner_up == f64::NEG_INFINITY {
+        best.runner_up = best.objective;
+    }
     best
 }
 fn conflicts(p: &Problem, assign: &[usize]) -> Value {
     let (mut pos_split, mut neg_together) = (Vec::new(), Vec::new());
     for &(a, b, weight) in &p.given {
         let row = serde_json::json!({"a": p.records[a], "b": p.records[b], "weight": weight});
-        if weight > 0.0 && assign[a] != assign[b] { pos_split.push(row.clone()); }
-        if weight < 0.0 && assign[a] == assign[b] { neg_together.push(row); }
+        if weight > 0.0 && assign[a] != assign[b] {
+            pos_split.push(row.clone());
+        }
+        if weight < 0.0 && assign[a] == assign[b] {
+            neg_together.push(row);
+        }
     }
     serde_json::json!({"positive_but_split": pos_split, "negative_but_together": neg_together})
 }
 pub fn resolve(input: &Value) -> Result<Value, OrganelleError> {
     let p = parse(input)?;
     let best = solve(&p);
-    Ok(serde_json::json!({"records": p.records, "clusters": clusters_of(&p.records, &best.assign),
+    Ok(
+        serde_json::json!({"records": p.records, "clusters": clusters_of(&p.records, &best.assign),
         "assignment": best.assign, "objective": best.objective,
         "runner_up_objective": best.runner_up, "margin": best.objective - best.runner_up,
         "partitions_evaluated": best.evaluated, "exact": true,
         "conflicts": conflicts(&p, &best.assign),
-        "note": "missing pairs weigh 0; ties break to fewer merges; transitivity hard-enforced"}))
+        "note": "missing pairs weigh 0; ties break to fewer merges; transitivity hard-enforced"}),
+    )
 }
 pub fn score(input: &Value) -> Result<Value, OrganelleError> {
     let p = parse(input)?;
-    let clusters = input["clusters"].as_array().ok_or_else(|| err("clusters: array required"))?;
+    let clusters = input["clusters"]
+        .as_array()
+        .ok_or_else(|| err("clusters: array required"))?;
     let mut assign = vec![usize::MAX; p.records.len()];
     for (ci, c) in clusters.iter().enumerate() {
-        let members = c.as_array().ok_or_else(|| err("clusters[]: array required"))?;
-        if members.is_empty() { return Err(err("clusters[]: non-empty required")); }
+        let members = c
+            .as_array()
+            .ok_or_else(|| err("clusters[]: array required"))?;
+        if members.is_empty() {
+            return Err(err("clusters[]: non-empty required"));
+        }
         for m in members {
-            let s = m.as_str().ok_or_else(|| err("clusters[][]: string required"))?;
-            let i = p.records.iter().position(|r| r == s)
+            let s = m
+                .as_str()
+                .ok_or_else(|| err("clusters[][]: string required"))?;
+            let i = p
+                .records
+                .iter()
+                .position(|r| r == s)
                 .ok_or_else(|| err("clusters[][]: known record required"))?;
-            if assign[i] != usize::MAX { return Err(err("clusters: record in two clusters")); }
+            if assign[i] != usize::MAX {
+                return Err(err("clusters: record in two clusters"));
+            }
             assign[i] = ci;
         }
     }
-    if assign.contains(&usize::MAX) { return Err(err("clusters: must cover every record")); }
+    if assign.contains(&usize::MAX) {
+        return Err(err("clusters: must cover every record"));
+    }
     let mut objective = 0.0;
     for i in 0..p.records.len() {
         for j in (i + 1)..p.records.len() {
-            if assign[i] == assign[j] { objective += p.w[i][j]; }
+            if assign[i] == assign[j] {
+                objective += p.w[i][j];
+            }
         }
     }
     let best = solve(&p);
-    Ok(serde_json::json!({"clusters": clusters_of(&p.records, &assign),
+    Ok(
+        serde_json::json!({"clusters": clusters_of(&p.records, &assign),
         "objective": objective, "optimal_objective": best.objective,
         "gap_to_optimal": best.objective - objective,
         "is_optimal": (best.objective - objective).abs() <= 1e-12,
-        "conflicts": conflicts(&p, &assign)}))
+        "conflicts": conflicts(&p, &assign)}),
+    )
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
@@ -156,57 +241,103 @@ pub fn manifest() -> OrganelleManifest {
         receipt_policy: ReceiptPolicy { content_addressed: true, algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
     }
 }
-pub struct Wrapped { manifest: OrganelleManifest }
-pub fn organelle() -> Arc<dyn Organelle> { Arc::new(Wrapped { manifest: manifest() }) }
-impl Organelle for Wrapped {
-    fn manifest(&self) -> OrganelleManifest { self.manifest.clone() }
-    fn handle(&self, _c: &CallContext, _h: &dyn HostRef, op: &str, input: Value) -> Result<Value, OrganelleError> { handle_op(op, &input) }
+pub struct Wrapped {
+    manifest: OrganelleManifest,
 }
-#[cfg(test)] mod tests { use super::*;
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
+impl Organelle for Wrapped {
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _c: &CallContext,
+        _h: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
     fn inp(pairs: Value) -> Value {
-        serde_json::json!({"records":["a","b","c"],"pairs":pairs}) }
-    #[test] fn manifest_validates(){ assert!(organelle_manifest::validate_manifest_json(&serde_json::to_value(manifest()).unwrap()).is_ok()); }
-    #[test] fn all_positive_one_cluster(){
+        serde_json::json!({"records":["a","b","c"],"pairs":pairs})
+    }
+    #[test]
+    fn manifest_validates() {
+        assert!(organelle_manifest::validate_manifest_json(
+            &serde_json::to_value(manifest()).unwrap()
+        )
+        .is_ok());
+    }
+    #[test]
+    fn all_positive_one_cluster() {
         let o = resolve(&inp(serde_json::json!([
             {"a":"a","b":"b","weight":2.0},{"a":"b","b":"c","weight":2.0},
-            {"a":"a","b":"c","weight":2.0}]))).unwrap();
-        assert_eq!(o["clusters"], serde_json::json!([["a","b","c"]]));
+            {"a":"a","b":"c","weight":2.0}])))
+        .unwrap();
+        assert_eq!(o["clusters"], serde_json::json!([["a", "b", "c"]]));
         assert_eq!(o["objective"], 6.0);
-        assert_eq!(o["partitions_evaluated"], 5); } // Bell(3)
-    #[test] fn transitivity_conflict_splits(){
+        assert_eq!(o["partitions_evaluated"], 5);
+    } // Bell(3)
+    #[test]
+    fn transitivity_conflict_splits() {
         // a-b and b-c attract, a-c strongly repels: optimum keeps one pair (2) not all three (-1)
         let o = resolve(&inp(serde_json::json!([
             {"a":"a","b":"b","weight":2.0},{"a":"b","b":"c","weight":2.0},
-            {"a":"a","b":"c","weight":-5.0}]))).unwrap();
+            {"a":"a","b":"c","weight":-5.0}])))
+        .unwrap();
         assert_eq!(o["objective"], 2.0);
         assert_eq!(o["clusters"].as_array().unwrap().len(), 2);
-        assert_eq!(o["conflicts"]["positive_but_split"].as_array().unwrap().len(), 1); }
-    #[test] fn no_evidence_no_merge(){
+        assert_eq!(
+            o["conflicts"]["positive_but_split"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+    #[test]
+    fn no_evidence_no_merge() {
         let o = resolve(&inp(serde_json::json!([]))).unwrap();
-        assert_eq!(o["clusters"], serde_json::json!([["a"],["b"],["c"]]));
-        assert_eq!(o["objective"], 0.0); }
-    #[test] fn score_gap(){
+        assert_eq!(o["clusters"], serde_json::json!([["a"], ["b"], ["c"]]));
+        assert_eq!(o["objective"], 0.0);
+    }
+    #[test]
+    fn score_gap() {
         let mut v = inp(serde_json::json!([
             {"a":"a","b":"b","weight":2.0},{"a":"b","b":"c","weight":2.0},
             {"a":"a","b":"c","weight":-5.0}]));
-        v["clusters"] = serde_json::json!([["a","b","c"]]);
+        v["clusters"] = serde_json::json!([["a", "b", "c"]]);
         let o = score(&v).unwrap();
         assert_eq!(o["objective"], -1.0);
         assert_eq!(o["gap_to_optimal"], 3.0);
-        assert_eq!(o["is_optimal"], false); }
-    #[test] fn bell_numbers(){
+        assert_eq!(o["is_optimal"], false);
+    }
+    #[test]
+    fn bell_numbers() {
         let recs: Vec<String> = (0..6).map(|i| i.to_string()).collect();
         let o = resolve(&serde_json::json!({"records":recs,"pairs":[]})).unwrap();
-        assert_eq!(o["partitions_evaluated"], 203); } // Bell(6)
-    #[test] fn fail_closed(){
+        assert_eq!(o["partitions_evaluated"], 203);
+    } // Bell(6)
+    #[test]
+    fn fail_closed() {
         assert!(resolve(&serde_json::json!({"records":[],"pairs":[]})).is_err());
         let big: Vec<String> = (0..12).map(|i| i.to_string()).collect();
         assert!(resolve(&serde_json::json!({"records":big,"pairs":[]})).is_err());
         assert!(resolve(&inp(serde_json::json!([{"a":"a","b":"zz","weight":1.0}]))).is_err());
         assert!(resolve(&inp(serde_json::json!([
-            {"a":"a","b":"b","weight":1.0},{"a":"b","b":"a","weight":1.0}]))).is_err());
+            {"a":"a","b":"b","weight":1.0},{"a":"b","b":"a","weight":1.0}])))
+        .is_err());
         let mut v = inp(serde_json::json!([]));
-        v["clusters"] = serde_json::json!([["a","b"]]);
+        v["clusters"] = serde_json::json!([["a", "b"]]);
         assert!(score(&v).is_err());
-        assert!(handle_op("x", &serde_json::json!({})).is_err()); }
+        assert!(handle_op("x", &serde_json::json!({})).is_err());
+    }
 }

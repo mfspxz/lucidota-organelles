@@ -56,21 +56,18 @@ impl Conclusion {
         }
         match self {
             Conclusion::Ranking(items) => {
-                let mut mapped: Vec<(u32, f64)> =
-                    items.iter().map(|(i, v)| (decode[*i as usize], *v)).collect();
-                mapped.sort_by(|a, b| {
-                    b.1.partial_cmp(&a.1)
-                        .unwrap()
-                        .then_with(|| a.0.cmp(&b.0))
-                });
+                let mut mapped: Vec<(u32, f64)> = items
+                    .iter()
+                    .map(|(i, v)| (decode[*i as usize], *v))
+                    .collect();
+                mapped.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap().then_with(|| a.0.cmp(&b.0)));
                 Conclusion::Ranking(mapped)
             }
             Conclusion::Partition(blocks) => {
                 let mut mapped: Vec<Vec<u32>> = blocks
                     .iter()
                     .map(|b| {
-                        let mut nb: Vec<u32> =
-                            b.iter().map(|i| decode[*i as usize]).collect();
+                        let mut nb: Vec<u32> = b.iter().map(|i| decode[*i as usize]).collect();
                         nb.sort_unstable();
                         nb
                     })
@@ -128,10 +125,7 @@ pub fn pagerank_full(g: &Graph) -> Vec<f64> {
         // Dangling mass, summed in ascending-value order so the sum
         // is invariant under node permutation (same multiset of
         // values -> same summation sequence -> same bits).
-        let mut dang_vals: Vec<f64> = (0..n)
-            .filter(|&u| outdeg[u] == 0)
-            .map(|u| x[u])
-            .collect();
+        let mut dang_vals: Vec<f64> = (0..n).filter(|&u| outdeg[u] == 0).map(|u| x[u]).collect();
         dang_vals.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let dangling_mass: f64 = dang_vals.iter().sum();
         let base = (1.0 - d) / n as f64 + d * dangling_mass / n as f64;
@@ -175,11 +169,7 @@ impl Subject for PageRankSubject {
         let x = pagerank_full(g);
         let mut items: Vec<(u32, f64)> =
             x.iter().enumerate().map(|(i, v)| (i as u32, *v)).collect();
-        items.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap()
-                .then_with(|| a.0.cmp(&b.0))
-        });
+        items.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap().then_with(|| a.0.cmp(&b.0)));
         Conclusion::Ranking(items)
     }
     fn full_ranks(&self, g: &Graph) -> Option<Vec<f64>> {
@@ -274,8 +264,7 @@ mod tests {
         match PageRankSubject.conclude(&g) {
             Conclusion::Ranking(items) => {
                 assert_eq!(items.len(), 34, "full ranking, not a cut");
-                let seq: Vec<u32> =
-                    items.iter().take(TOP_K).map(|(i, _)| *i).collect();
+                let seq: Vec<u32> = items.iter().take(TOP_K).map(|(i, _)| *i).collect();
                 assert_eq!(seq, vec![33, 0, 32, 2, 1, 31, 3, 23, 8, 13]);
             }
             _ => panic!("ranking expected"),
@@ -338,8 +327,17 @@ mod tests {
             }
             _ => panic!(),
         }
-        assert_eq!(CyclesSubject.conclude(&graph::path5()).canonical(), "bool:false");
-        assert_eq!(CyclesSubject.conclude(&graph::diamond()).canonical(), "bool:false");
-        assert_eq!(CyclesSubject.conclude(&graph::cycle6()).canonical(), "bool:true");
+        assert_eq!(
+            CyclesSubject.conclude(&graph::path5()).canonical(),
+            "bool:false"
+        );
+        assert_eq!(
+            CyclesSubject.conclude(&graph::diamond()).canonical(),
+            "bool:false"
+        );
+        assert_eq!(
+            CyclesSubject.conclude(&graph::cycle6()).canonical(),
+            "bool:true"
+        );
     }
 }

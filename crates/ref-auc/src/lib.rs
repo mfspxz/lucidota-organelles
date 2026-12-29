@@ -7,7 +7,9 @@ use organelle_manifest::{
 use serde::Serialize;
 use serde_json::Value;
 use std::sync::Arc;
-fn err(msg: impl Into<String>) -> OrganelleError { OrganelleError::new("rejected", msg) }
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
 
 /// Mann–Whitney AUC with average ranks for ties. NaN when either side is empty.
 pub fn auc_mann_whitney(pos: &[f64], neg: &[f64]) -> f64 {
@@ -45,12 +47,21 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "auc" => {
             let get = |k: &str| -> Result<Vec<f64>, OrganelleError> {
-                input[k].as_array().ok_or_else(|| err(format!("{k} required")))?
-                    .iter().map(|v| v.as_f64().filter(|x| x.is_finite())
-                        .ok_or_else(|| err("finite numbers required"))).collect()
+                input[k]
+                    .as_array()
+                    .ok_or_else(|| err(format!("{k} required")))?
+                    .iter()
+                    .map(|v| {
+                        v.as_f64()
+                            .filter(|x| x.is_finite())
+                            .ok_or_else(|| err("finite numbers required"))
+                    })
+                    .collect()
             };
             let (pos, neg) = (get("pos")?, get("neg")?);
-            if pos.is_empty() || neg.is_empty() { return Err(err("pos/neg must be non-empty")); }
+            if pos.is_empty() || neg.is_empty() {
+                return Err(err("pos/neg must be non-empty"));
+            }
             Ok(serde_json::json!({"auc": auc_mann_whitney(&pos, &neg),
                 "n_pos": pos.len(), "n_neg": neg.len()}))
         }
@@ -61,23 +72,52 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
-        name: "auc".to_string(), codon: "au".to_string(),
-        version: "1.0.0".to_string(), description: "Reference Mann-Whitney AUC organelle (inventory A14)".to_string(),
-        contracts: vec![Contract { op: "auc".to_string(), description: "Mann-Whitney AUC, average ranks for ties".to_string(), input_schema: serde_json::json!({"type":"object","required":["pos","neg"]}), mutation_class: None, required_capability: None }],
-        authority: Authority { mutation_class: MutationClass::ReadOnly,
-            declared_valence: Valence::Proven, required_capability: None,
-            granted_capabilities: vec![] },
+        name: "auc".to_string(),
+        codon: "au".to_string(),
+        version: "1.0.0".to_string(),
+        description: "Reference Mann-Whitney AUC organelle (inventory A14)".to_string(),
+        contracts: vec![Contract {
+            op: "auc".to_string(),
+            description: "Mann-Whitney AUC, average ranks for ties".to_string(),
+            input_schema: serde_json::json!({"type":"object","required":["pos","neg"]}),
+            mutation_class: None,
+            required_capability: None,
+        }],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
         transports: Transport::all().to_vec(),
-        receipt_policy: ReceiptPolicy { content_addressed: true,
-            algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
     }
 }
-pub struct Wrapped { manifest: OrganelleManifest }
-pub fn organelle() -> Arc<dyn Organelle> { Arc::new(Wrapped { manifest: manifest() }) }
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
 impl Organelle for Wrapped {
-    fn manifest(&self) -> OrganelleManifest { self.manifest.clone() }
-    fn handle(&self, _ctx: &CallContext, _host: &dyn HostRef, op: &str, input: Value)
-        -> Result<Value, OrganelleError> { handle_op(op, &input) }
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
 }
 #[cfg(test)]
 mod tests {

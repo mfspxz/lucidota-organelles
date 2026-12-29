@@ -87,8 +87,7 @@ fn read_config_file(env_name: &str, path: &str) -> Result<String, String> {
             meta.len()
         ));
     }
-    std::fs::read_to_string(p)
-        .map_err(|e| format!("{env_name}: cannot read {}: {e}", p.display()))
+    std::fs::read_to_string(p).map_err(|e| format!("{env_name}: cannot read {}: {e}", p.display()))
 }
 
 /// Read a secret value file: content with one trailing newline (or
@@ -163,7 +162,9 @@ fn credential_ref(
         .map_err(|e| format!("{env_name}: invalid credential ref: {e}"))
 }
 
-fn provision_cb(get: &dyn Fn(&str) -> Option<String>) -> Result<Option<Arc<dyn Organelle>>, String> {
+fn provision_cb(
+    get: &dyn Fn(&str) -> Option<String>,
+) -> Result<Option<Arc<dyn Organelle>>, String> {
     let Some(path) = get("ORGANELLE_CB_CREDENTIALS_FILE") else {
         return Ok(None);
     };
@@ -198,7 +199,9 @@ fn provision_cb(get: &dyn Fn(&str) -> Option<String>) -> Result<Option<Arc<dyn O
     )))
 }
 
-fn provision_cs(get: &dyn Fn(&str) -> Option<String>) -> Result<Option<Arc<dyn Organelle>>, String> {
+fn provision_cs(
+    get: &dyn Fn(&str) -> Option<String>,
+) -> Result<Option<Arc<dyn Organelle>>, String> {
     let account = get("CF_ACCOUNT_ID");
     let token = get("CF_API_TOKEN");
     let api_base = get("CF_API_BASE");
@@ -245,7 +248,9 @@ struct M0ConfigFile {
     api_key_file: PathBuf,
 }
 
-fn provision_m0(get: &dyn Fn(&str) -> Option<String>) -> Result<Option<Arc<dyn Organelle>>, String> {
+fn provision_m0(
+    get: &dyn Fn(&str) -> Option<String>,
+) -> Result<Option<Arc<dyn Organelle>>, String> {
     let Some(path) = get("ORGANELLE_M0_CONFIG_FILE") else {
         return Ok(None);
     };
@@ -284,7 +289,9 @@ fn provision_m0(get: &dyn Fn(&str) -> Option<String>) -> Result<Option<Arc<dyn O
     ))))
 }
 
-fn provision_ml(get: &dyn Fn(&str) -> Option<String>) -> Result<Option<Arc<dyn Organelle>>, String> {
+fn provision_ml(
+    get: &dyn Fn(&str) -> Option<String>,
+) -> Result<Option<Arc<dyn Organelle>>, String> {
     let router_path = get("ORGANELLE_ML_ROUTER_CONFIG_FILE");
     let credentials_path = get("ORGANELLE_ML_CREDENTIALS_FILE");
     let Some(router_path) = router_path else {
@@ -313,17 +320,14 @@ fn provision_ml(get: &dyn Fn(&str) -> Option<String>) -> Result<Option<Arc<dyn O
                 PlacementWire::Header { header } => {
                     if header.trim().is_empty() {
                         return Err(
-                            "ORGANELLE_ML_CREDENTIALS_FILE: placement header name is empty"
-                                .into(),
+                            "ORGANELLE_ML_CREDENTIALS_FILE: placement header name is empty".into(),
                         );
                     }
                     ref_model_call_live::AuthStyle::Header(header.clone())
                 }
             };
-            let value = read_secret_file(
-                "ORGANELLE_ML_CREDENTIALS_FILE credential file",
-                &entry.path,
-            )?;
+            let value =
+                read_secret_file("ORGANELLE_ML_CREDENTIALS_FILE credential file", &entry.path)?;
             credentials.insert(
                 credential_ref("ORGANELLE_ML_CREDENTIALS_FILE", &entry)?,
                 style,
@@ -344,7 +348,9 @@ fn provision_ml(get: &dyn Fn(&str) -> Option<String>) -> Result<Option<Arc<dyn O
     ))))
 }
 
-fn provision_dd(get: &dyn Fn(&str) -> Option<String>) -> Result<Option<Arc<dyn Organelle>>, String> {
+fn provision_dd(
+    get: &dyn Fn(&str) -> Option<String>,
+) -> Result<Option<Arc<dyn Organelle>>, String> {
     let keystore_path = get("ORGANELLE_DD_KEYSTORE_FILE");
     let passphrase_path = get("ORGANELLE_DD_KEYSTORE_PASSPHRASE_FILE");
     let role = get("ORGANELLE_DD_ROLE");
@@ -363,7 +369,10 @@ fn provision_dd(get: &dyn Fn(&str) -> Option<String>) -> Result<Option<Arc<dyn O
         return Ok(None);
     };
     if keystore_path.trim().is_empty() || passphrase_path.trim().is_empty() {
-        return Err("ORGANELLE_DD_KEYSTORE_FILE and ORGANELLE_DD_KEYSTORE_PASSPHRASE_FILE must name files".into());
+        return Err(
+            "ORGANELLE_DD_KEYSTORE_FILE and ORGANELLE_DD_KEYSTORE_PASSPHRASE_FILE must name files"
+                .into(),
+        );
     }
     let role = match role.trim() {
         "master" => ref_keystore::KeyRole::Master,
@@ -394,9 +403,7 @@ fn provision_dd(get: &dyn Fn(&str) -> Option<String>) -> Result<Option<Arc<dyn O
 /// Parse every provisioning seam from an injectable env lookup.
 /// Absent seams stay `None` (fail-closed shells); any present-but-bad
 /// seam refuses the whole composition.
-pub fn provisioning_from_map(
-    get: &dyn Fn(&str) -> Option<String>,
-) -> Result<Provisioning, String> {
+pub fn provisioning_from_map(get: &dyn Fn(&str) -> Option<String>) -> Result<Provisioning, String> {
     Ok(Provisioning {
         cb: provision_cb(get)?,
         cs: provision_cs(get)?,
@@ -416,10 +423,8 @@ mod tests {
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "provisioning-test-{}-{tag}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("provisioning-test-{}-{tag}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }

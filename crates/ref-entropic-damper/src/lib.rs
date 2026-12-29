@@ -10,80 +10,128 @@ use serde_json::Value;
 use std::sync::Arc;
 
 #[allow(dead_code)]
-fn err(msg: impl Into<String>) -> OrganelleError { OrganelleError::new("rejected", msg) }
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("number array required"))?
-        .iter().map(|x| x.as_f64().filter(|f| f.is_finite())
-            .ok_or_else(|| err("finite numbers required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("number array required"))?
+        .iter()
+        .map(|x| {
+            x.as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| err("finite numbers required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key].as_f64().filter(|f| f.is_finite())
+    input[key]
+        .as_f64()
+        .filter(|f| f.is_finite())
         .ok_or_else(|| err(format!("{key} required (finite number)")))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
-    if input.get(key).is_none() { Ok(default) } else { num(input, key) }
+    if input.get(key).is_none() {
+        Ok(default)
+    } else {
+        num(input, key)
+    }
 }
 #[allow(dead_code)]
 fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     let a = f64_list(v)?;
-    if a.len() != 2 { return Err(err("point must be [x, y]")); }
+    if a.len() != 2 {
+        return Err(err("point must be [x, y]"));
+    }
     Ok((a[0], a[1]))
 }
 
 #[allow(dead_code)]
 fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("matrix (array of number arrays) required"))?
-        .iter().map(|r| f64_list(r)).collect()
+    v.as_array()
+        .ok_or_else(|| err("matrix (array of number arrays) required"))?
+        .iter()
+        .map(|r| f64_list(r))
+        .collect()
 }
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("string array required"))?
-        .iter().map(|x| x.as_str().map(String::from)
-            .ok_or_else(|| err("string array required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("string array required"))?
+        .iter()
+        .map(|x| {
+            x.as_str()
+                .map(String::from)
+                .ok_or_else(|| err("string array required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key].as_str().map(String::from)
+    input[key]
+        .as_str()
+        .map(String::from)
         .ok_or_else(|| err(format!("{key} required (string)")))
 }
 #[allow(dead_code)]
 fn matvec(w: &[Vec<f64>], x: &[f64]) -> Vec<f64> {
-    w.iter().map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum()).collect()
+    w.iter()
+        .map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum())
+        .collect()
 }
 #[allow(dead_code)]
 fn matmul(a: &[Vec<f64>], b: &[Vec<f64>]) -> Vec<Vec<f64>> {
-    a.iter().map(|row| (0..b.first().map_or(0, |r| r.len()))
-        .map(|j| row.iter().zip(b).map(|(x, brow)| x * brow[j]).sum())
-        .collect()).collect()
+    a.iter()
+        .map(|row| {
+            (0..b.first().map_or(0, |r| r.len()))
+                .map(|j| row.iter().zip(b).map(|(x, brow)| x * brow[j]).sum())
+                .collect()
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn transpose(a: &[Vec<f64>]) -> Vec<Vec<f64>> {
     (0..a.first().map_or(0, |r| r.len()))
-        .map(|j| a.iter().map(|row| row[j]).collect()).collect()
+        .map(|j| a.iter().map(|row| row[j]).collect())
+        .collect()
 }
 #[allow(dead_code)]
-fn dot(a: &[f64], b: &[f64]) -> f64 { a.iter().zip(b).map(|(x, y)| x * y).sum() }
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
 
 // CPython random.Random (int seed) exact port, minimal subset: MT19937
 // init_by_array + random() (same code as batch3 ref-bandit/ref-hdc).
-pub struct PyRandom { mt: [u32; 624], idx: usize }
+pub struct PyRandom {
+    mt: [u32; 624],
+    idx: usize,
+}
 impl PyRandom {
     pub fn new(seed: i128) -> Self {
-        let mut r = PyRandom { mt: [0; 624], idx: 624 };
+        let mut r = PyRandom {
+            mt: [0; 624],
+            idx: 624,
+        };
         let mut key: Vec<u32> = Vec::new();
         let mut s = seed.unsigned_abs();
-        if s == 0 { key.push(0); }
-        while s > 0 { key.push((s & 0xffff_ffff) as u32); s >>= 32; }
+        if s == 0 {
+            key.push(0);
+        }
+        while s > 0 {
+            key.push((s & 0xffff_ffff) as u32);
+            s >>= 32;
+        }
         r.init_by_array(&key);
         r
     }
     fn init_genrand(&mut self, s: u32) {
         self.mt[0] = s;
         for i in 1..624 {
-            self.mt[i] = 1812433253u32.wrapping_mul(self.mt[i-1] ^ (self.mt[i-1] >> 30))
+            self.mt[i] = 1812433253u32
+                .wrapping_mul(self.mt[i - 1] ^ (self.mt[i - 1] >> 30))
                 .wrapping_add(i as u32);
         }
         self.idx = 624;
@@ -92,32 +140,47 @@ impl PyRandom {
         self.init_genrand(19650218);
         let (mut i, mut j) = (1usize, 0usize);
         for _ in 0..624.max(key.len()) {
-            self.mt[i] = (self.mt[i] ^ ((self.mt[i-1] ^ (self.mt[i-1] >> 30)).wrapping_mul(1664525)))
-                .wrapping_add(key[j]).wrapping_add(j as u32);
-            i += 1; j += 1;
-            if i >= 624 { self.mt[0] = self.mt[623]; i = 1; }
-            if j >= key.len() { j = 0; }
+            self.mt[i] = (self.mt[i]
+                ^ ((self.mt[i - 1] ^ (self.mt[i - 1] >> 30)).wrapping_mul(1664525)))
+            .wrapping_add(key[j])
+            .wrapping_add(j as u32);
+            i += 1;
+            j += 1;
+            if i >= 624 {
+                self.mt[0] = self.mt[623];
+                i = 1;
+            }
+            if j >= key.len() {
+                j = 0;
+            }
         }
         for _ in 0..623 {
-            self.mt[i] = (self.mt[i] ^ ((self.mt[i-1] ^ (self.mt[i-1] >> 30)).wrapping_mul(1566083941)))
-                .wrapping_sub(i as u32);
+            self.mt[i] = (self.mt[i]
+                ^ ((self.mt[i - 1] ^ (self.mt[i - 1] >> 30)).wrapping_mul(1566083941)))
+            .wrapping_sub(i as u32);
             i += 1;
-            if i >= 624 { self.mt[0] = self.mt[623]; i = 1; }
+            if i >= 624 {
+                self.mt[0] = self.mt[623];
+                i = 1;
+            }
         }
         self.mt[0] = 0x8000_0000;
     }
     pub fn genrand_uint32(&mut self) -> u32 {
         if self.idx >= 624 {
             for i in 0..624 {
-                let y = (self.mt[i] & 0x8000_0000) | (self.mt[(i+1) % 624] & 0x7fff_ffff);
-                self.mt[i] = self.mt[(i+397) % 624] ^ (y >> 1)
-                    ^ if y & 1 == 1 { 0x9908_b0df } else { 0 };
+                let y = (self.mt[i] & 0x8000_0000) | (self.mt[(i + 1) % 624] & 0x7fff_ffff);
+                self.mt[i] =
+                    self.mt[(i + 397) % 624] ^ (y >> 1) ^ if y & 1 == 1 { 0x9908_b0df } else { 0 };
             }
             self.idx = 0;
         }
         let mut y = self.mt[self.idx];
         self.idx += 1;
-        y ^= y >> 11; y ^= (y << 7) & 0x9d2c_5680; y ^= (y << 15) & 0xefc6_0000; y ^= y >> 18;
+        y ^= y >> 11;
+        y ^= (y << 7) & 0x9d2c_5680;
+        y ^= (y << 15) & 0xefc6_0000;
+        y ^= y >> 18;
         y
     }
     pub fn random(&mut self) -> f64 {
@@ -140,41 +203,65 @@ fn extract_features(text: &str) -> Vec<(String, usize)> {
     let mut out = Vec::new();
     for (name, pat) in FEATURE_REGEXES {
         let count = regex::Regex::new(pat).unwrap().find_iter(text).count();
-        if count > 0 { out.push((name.to_string(), count)); }
+        if count > 0 {
+            out.push((name.to_string(), count));
+        }
     }
     out
 }
 fn shannon(counts: &[usize]) -> f64 {
     let total: usize = counts.iter().sum();
-    if total == 0 { return 0.0; }
-    -counts.iter().map(|&c| {
-        let p = c as f64 / total as f64;
-        p * (p + 1e-12).ln()
-    }).sum::<f64>()
+    if total == 0 {
+        return 0.0;
+    }
+    -counts
+        .iter()
+        .map(|&c| {
+            let p = c as f64 / total as f64;
+            p * (p + 1e-12).ln()
+        })
+        .sum::<f64>()
 }
 fn normalised(counts: &[usize]) -> f64 {
-    if counts.is_empty() { return 0.0; }
+    if counts.is_empty() {
+        return 0.0;
+    }
     shannon(counts) / (FEATURE_REGEXES.len() as f64).ln()
 }
 fn pruning(t: f64, lam: f64, alpha: f64) -> f64 {
     (lam * (-alpha * t).exp()).min(1.0)
 }
-fn hybrid_likelihood(raw: f64, t: f64, w_c: f64, h: f64, lam: f64, alpha: f64)
-    -> f64 {
+fn hybrid_likelihood(raw: f64, t: f64, w_c: f64, h: f64, lam: f64, alpha: f64) -> f64 {
     raw * (1.0 - pruning(t, lam, alpha) * w_c * h).max(0.0)
 }
-fn bayesian_update(prior_in: f64, posterior_in: f64, evidence_ids: &[String],
-                   ev_id: &str, ev_class: &str, ev_text: &str,
-                   raw_lr: f64, t: f64, class_weights: &Value,
-                   lam: f64, alpha: f64) -> (f64, Vec<String>) {
+fn bayesian_update(
+    prior_in: f64,
+    posterior_in: f64,
+    evidence_ids: &[String],
+    ev_id: &str,
+    ev_class: &str,
+    ev_text: &str,
+    raw_lr: f64,
+    t: f64,
+    class_weights: &Value,
+    lam: f64,
+    alpha: f64,
+) -> (f64, Vec<String>) {
     let w_c = class_weights[ev_class].as_f64().unwrap_or(0.0);
-    let counts: Vec<usize> =
-        extract_features(ev_text).iter().map(|(_, c)| *c).collect();
+    let counts: Vec<usize> = extract_features(ev_text).iter().map(|(_, c)| *c).collect();
     let ell = hybrid_likelihood(raw_lr, t, w_c, normalised(&counts), lam, alpha);
-    let prior = if posterior_in > 0.0 { posterior_in } else { prior_in };
+    let prior = if posterior_in > 0.0 {
+        posterior_in
+    } else {
+        prior_in
+    };
     let numerator = prior * ell;
     let denominator = numerator + (1.0 - prior);
-    let posterior = if denominator != 0.0 { numerator / denominator } else { 0.0 };
+    let posterior = if denominator != 0.0 {
+        numerator / denominator
+    } else {
+        0.0
+    };
     let mut ids = evidence_ids.to_vec();
     ids.push(ev_id.to_string());
     (posterior, ids)
@@ -184,23 +271,28 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "features" => {
             let feats = extract_features(&text_of(input, "text")?);
             let counts: Vec<usize> = feats.iter().map(|(_, c)| *c).collect();
-            let obj: serde_json::Map<String, Value> = feats.iter()
-                .map(|(n, c)| (n.clone(), serde_json::json!(c))).collect();
+            let obj: serde_json::Map<String, Value> = feats
+                .iter()
+                .map(|(n, c)| (n.clone(), serde_json::json!(c)))
+                .collect();
             Ok(serde_json::json!({"features": Value::Object(obj),
                 "shannon_entropy": shannon(&counts),
                 "normalised_entropy": normalised(&counts)}))
         }
         "weights" => {
             let classes = str_list(&input["classifications"])?;
-            let mut counts: std::collections::BTreeMap<String, usize> =
-                Default::default();
-            for c in &classes { *counts.entry(c.clone()).or_insert(0) += 1; }
+            let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
+            for c in &classes {
+                *counts.entry(c.clone()).or_insert(0) += 1;
+            }
             let total = classes.len() as f64;
             let weights: serde_json::Map<String, Value> = if total == 0.0 {
                 Default::default()
             } else {
-                counts.iter().map(|(k, v)|
-                    (k.clone(), serde_json::json!(*v as f64 / total))).collect()
+                counts
+                    .iter()
+                    .map(|(k, v)| (k.clone(), serde_json::json!(*v as f64 / total)))
+                    .collect()
             };
             Ok(serde_json::json!({"weights": Value::Object(weights)}))
         }
@@ -213,62 +305,95 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 num_or(input, "entropy_factor", 0.0)?,
                 num_or(input, "lam", 0.9)?, num_or(input, "alpha", 0.05)?)})),
         "update" => {
-            let hyp = &input["hypothesis"]; let ev = &input["evidence"];
+            let hyp = &input["hypothesis"];
+            let ev = &input["evidence"];
             let ids = str_list(&hyp["evidence_ids"]).unwrap_or_default();
             let (posterior, ids) = bayesian_update(
                 hyp["prior"].as_f64().unwrap_or(0.0),
-                hyp["posterior"].as_f64().unwrap_or(0.0), &ids,
+                hyp["posterior"].as_f64().unwrap_or(0.0),
+                &ids,
                 ev["id"].as_str().unwrap_or(""),
                 ev["classification"].as_str().unwrap_or(""),
                 ev["text"].as_str().unwrap_or(""),
-                num(input, "raw_likelihood")?, num(input, "t")?,
+                num(input, "raw_likelihood")?,
+                num(input, "t")?,
                 &input["class_weights"],
-                num_or(input, "lam", 0.9)?, num_or(input, "alpha", 0.05)?);
+                num_or(input, "lam", 0.9)?,
+                num_or(input, "alpha", 0.05)?,
+            );
             Ok(serde_json::json!({"id": hyp["id"], "prior": hyp["prior"],
                 "posterior": posterior, "evidence_ids": ids}))
         }
         "sequence" => {
-            let mut evs = input["evidences"].as_array()
-                .ok_or_else(|| err("evidences required"))?.clone();
+            let mut evs = input["evidences"]
+                .as_array()
+                .ok_or_else(|| err("evidences required"))?
+                .clone();
             // Python sorted() stable by timestamp.
-            evs.sort_by(|a, b| a["timestamp"].as_f64().unwrap_or(0.0)
-                .partial_cmp(&b["timestamp"].as_f64().unwrap_or(0.0)).unwrap());
-            let mut counts: std::collections::BTreeMap<String, usize> =
-                Default::default();
+            evs.sort_by(|a, b| {
+                a["timestamp"]
+                    .as_f64()
+                    .unwrap_or(0.0)
+                    .partial_cmp(&b["timestamp"].as_f64().unwrap_or(0.0))
+                    .unwrap()
+            });
+            let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
             for e in &evs {
-                *counts.entry(e["classification"].as_str().unwrap_or("")
-                    .to_string()).or_insert(0) += 1;
+                *counts
+                    .entry(e["classification"].as_str().unwrap_or("").to_string())
+                    .or_insert(0) += 1;
             }
             let total = evs.len() as f64;
-            let class_w: Value = if total == 0.0 { serde_json::json!({}) }
-                else { Value::Object(counts.iter().map(|(k, v)|
-                    (k.clone(), serde_json::json!(*v as f64 / total))).collect()) };
+            let class_w: Value = if total == 0.0 {
+                serde_json::json!({})
+            } else {
+                Value::Object(
+                    counts
+                        .iter()
+                        .map(|(k, v)| (k.clone(), serde_json::json!(*v as f64 / total)))
+                        .collect(),
+                )
+            };
             let prior = num_or(input, "prior", 0.5)?;
             let lam = num_or(input, "lam", 0.9)?;
             let alpha = num_or(input, "alpha", 0.05)?;
-            let supplied = input.get("raw_likelihoods")
-                .and_then(|v| v.as_array()).cloned();
+            let supplied = input
+                .get("raw_likelihoods")
+                .and_then(|v| v.as_array())
+                .cloned();
             let mut rng = match input["seed"].as_i64() {
                 Some(seed) => Some(PyRandom::new(seed as i128)),
                 None if supplied.is_some() => None,
-                None => return Err(err(
-                    "seed (int) or raw_likelihoods required; unseeded rejected")),
+                None => {
+                    return Err(err(
+                        "seed (int) or raw_likelihoods required; unseeded rejected",
+                    ))
+                }
             };
             let (mut posterior, mut ids) = (prior, Vec::new());
             for (idx, ev) in evs.iter().enumerate() {
                 let raw_lr = match (&mut rng, &supplied) {
                     (Some(r), _) => 1.0 + 0.5 * r.random(),
-                    (None, Some(s)) => s[idx].as_f64()
+                    (None, Some(s)) => s[idx]
+                        .as_f64()
                         .ok_or_else(|| err("raw_likelihoods numbers required"))?,
                     _ => unreachable!(),
                 };
-                let (p, i2) = bayesian_update(prior, posterior, &ids,
+                let (p, i2) = bayesian_update(
+                    prior,
+                    posterior,
+                    &ids,
                     ev["id"].as_str().unwrap_or(""),
                     ev["classification"].as_str().unwrap_or(""),
-                    ev["text"].as_str().unwrap_or(""), raw_lr,
+                    ev["text"].as_str().unwrap_or(""),
+                    raw_lr,
                     ev["timestamp"].as_f64().unwrap_or(0.0),
-                    &class_w, lam, alpha);
-                posterior = p; ids = i2;
+                    &class_w,
+                    lam,
+                    alpha,
+                );
+                posterior = p;
+                ids = i2;
             }
             Ok(serde_json::json!({"id": input["hypothesis_id"],
                 "prior": prior, "posterior": posterior, "evidence_ids": ids}))
@@ -280,28 +405,91 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
-        name: "entropic-damper".to_string(), codon: "ed".to_string(),
-        version: "1.0.0".to_string(), description: "Reference entropic Bayes damper organelle (ALGOS entropic_bayes_damper.py port)".to_string(),
-        contracts: vec![Contract { op: "features".to_string(), description: "Regex feature-family counts + entropies".to_string(), input_schema: serde_json::json!({"type":"object","required":["text"]}), mutation_class: None, required_capability: None },
-Contract { op: "weights".to_string(), description: "Classification weights".to_string(), input_schema: serde_json::json!({"type":"object","required":["classifications"]}), mutation_class: None, required_capability: None },
-Contract { op: "pruning".to_string(), description: "Decreasing pruning probability".to_string(), input_schema: serde_json::json!({"type":"object","required":["t"]}), mutation_class: None, required_capability: None },
-Contract { op: "hybrid_likelihood".to_string(), description: "Entropy-damped likelihood".to_string(), input_schema: serde_json::json!({"type":"object","required":["raw_likelihood", "t"]}), mutation_class: None, required_capability: None },
-Contract { op: "update".to_string(), description: "Bayesian update with damped likelihood".to_string(), input_schema: serde_json::json!({"type":"object","required":["hypothesis", "evidence", "raw_likelihood", "t", "class_weights"]}), mutation_class: None, required_capability: None },
-Contract { op: "sequence".to_string(), description: "Process evidence sequence (int seed)".to_string(), input_schema: serde_json::json!({"type":"object","required":["evidences", "hypothesis_id"]}), mutation_class: None, required_capability: None }],
-        authority: Authority { mutation_class: MutationClass::ReadOnly,
-            declared_valence: Valence::Proven, required_capability: None,
-            granted_capabilities: vec![] },
+        name: "entropic-damper".to_string(),
+        codon: "ed".to_string(),
+        version: "1.0.0".to_string(),
+        description:
+            "Reference entropic Bayes damper organelle (ALGOS entropic_bayes_damper.py port)"
+                .to_string(),
+        contracts: vec![
+            Contract {
+                op: "features".to_string(),
+                description: "Regex feature-family counts + entropies".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["text"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "weights".to_string(),
+                description: "Classification weights".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["classifications"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "pruning".to_string(),
+                description: "Decreasing pruning probability".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["t"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "hybrid_likelihood".to_string(),
+                description: "Entropy-damped likelihood".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["raw_likelihood", "t"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "update".to_string(),
+                description: "Bayesian update with damped likelihood".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["hypothesis", "evidence", "raw_likelihood", "t", "class_weights"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "sequence".to_string(),
+                description: "Process evidence sequence (int seed)".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["evidences", "hypothesis_id"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+        ],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
         transports: Transport::all().to_vec(),
-        receipt_policy: ReceiptPolicy { content_addressed: true,
-            algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
     }
 }
-pub struct Wrapped { manifest: OrganelleManifest }
-pub fn organelle() -> Arc<dyn Organelle> { Arc::new(Wrapped { manifest: manifest() }) }
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
 impl Organelle for Wrapped {
-    fn manifest(&self) -> OrganelleManifest { self.manifest.clone() }
-    fn handle(&self, _ctx: &CallContext, _host: &dyn HostRef, op: &str, input: Value)
-        -> Result<Value, OrganelleError> { handle_op(op, &input) }
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
 }
 #[cfg(test)]
 mod tests {

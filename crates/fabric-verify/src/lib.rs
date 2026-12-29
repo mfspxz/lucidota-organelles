@@ -20,9 +20,9 @@ pub mod linkage;
 pub mod normalize;
 pub mod predicates;
 pub mod redact;
-pub mod slsa;
 pub mod registry;
 pub mod review;
+pub mod slsa;
 pub mod verdict;
 
 pub use registry::VerifierRegistry;

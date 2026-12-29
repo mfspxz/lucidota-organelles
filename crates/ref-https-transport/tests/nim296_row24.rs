@@ -12,16 +12,16 @@ fn c1_r024_public_https_allowed() {
 fn c2_r024_private_numeric_forms_and_injection_refused() {
     for url in [
         "https://127.0.0.1/admin",
-        "https://2130706433/admin",       // 127.0.0.1 as integer
-        "https://0x7f000001/admin",       // hex
-        "https://0177.0.0.1/admin",       // octal
-        "https://127.1/admin",            // inet_aton short form
+        "https://2130706433/admin", // 127.0.0.1 as integer
+        "https://0x7f000001/admin", // hex
+        "https://0177.0.0.1/admin", // octal
+        "https://127.1/admin",      // inet_aton short form
         "https://10.0.0.5/",
         "https://169.254.169.254/latest/meta-data/",
         "https://[::1]/",
         "https://localhost/admin",
         "https://foo.localhost/admin",
-        "http://api.example.com/",        // insecure scheme
+        "http://api.example.com/", // insecure scheme
         "ftp://api.example.com/",
         "https:///no-host",
     ] {
@@ -34,6 +34,11 @@ fn c2_r024_private_numeric_forms_and_injection_refused() {
     let req = HttpsRequest::get("https://127.0.0.1/").allow_private_hosts(true);
     assert!(validate(&req).is_ok());
     // Truncated response is not silently complete.
-    let resp = HttpsResponse { status: 200, headers: vec![], body: vec![1], truncated: true };
+    let resp = HttpsResponse {
+        status: 200,
+        headers: vec![],
+        body: vec![1],
+        truncated: true,
+    };
     assert!(resp.require_complete().is_err());
 }

@@ -1,6 +1,7 @@
 // Wave4 thin-coverage: ref-3hop had 1 manifest test / 400 src LOC.
-use ref_3hop::{auc_mann_whitney, bfs_distances, build_adj, handle_op,
-               path_weight_l3_norm, undirected_pairs};
+use ref_3hop::{
+    auc_mann_whitney, bfs_distances, build_adj, handle_op, path_weight_l3_norm, undirected_pairs,
+};
 use serde_json::json;
 
 #[test]
@@ -10,10 +11,11 @@ fn undirected_pairs_dedupes_reverse() {
 }
 #[test]
 fn bfs_distances_line_graph() {
-    let adj = build_adj(4, &undirected_pairs(&[(0,1,0),(1,2,0),(2,3,0)]));
+    let adj = build_adj(4, &undirected_pairs(&[(0, 1, 0), (1, 2, 0), (2, 3, 0)]));
     assert_eq!(bfs_distances(&adj, 0, 3), vec![0, 1, 2, 3]);
     let d = bfs_distances(&adj, 0, 1);
-    assert_eq!(d[0], 0); assert_eq!(d[1], 1);
+    assert_eq!(d[0], 0);
+    assert_eq!(d[1], 1);
     assert!(d[3] < 0 || d[3] > 1); // beyond depth: unreached sentinel
 }
 #[test]

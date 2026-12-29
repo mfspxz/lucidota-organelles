@@ -8,71 +8,205 @@ use serde_json::Value;
 use std::sync::Arc;
 
 #[allow(dead_code)]
-fn err(msg: impl Into<String>) -> OrganelleError { OrganelleError::new("rejected", msg) }
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("number array required"))?
-        .iter().map(|x| x.as_f64().filter(|f| f.is_finite())
-            .ok_or_else(|| err("finite numbers required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("number array required"))?
+        .iter()
+        .map(|x| {
+            x.as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| err("finite numbers required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key].as_f64().filter(|f| f.is_finite())
+    input[key]
+        .as_f64()
+        .filter(|f| f.is_finite())
         .ok_or_else(|| err(format!("{key} required (finite number)")))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
-    if input.get(key).is_none() { Ok(default) } else { num(input, key) }
+    if input.get(key).is_none() {
+        Ok(default)
+    } else {
+        num(input, key)
+    }
 }
 #[allow(dead_code)]
 fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     let a = f64_list(v)?;
-    if a.len() != 2 { return Err(err("point must be [x, y]")); }
+    if a.len() != 2 {
+        return Err(err("point must be [x, y]"));
+    }
     Ok((a[0], a[1]))
 }
 
-#[allow(dead_code)] fn str_list(v:&Value)->Result<Vec<String>,OrganelleError>{v.as_array().ok_or_else(||err("string array required"))?.iter().map(|x|x.as_str().map(String::from).ok_or_else(||err("string array required"))).collect()}
-#[allow(dead_code)] fn text_of(input:&Value,key:&str)->Result<String,OrganelleError>{input[key].as_str().map(String::from).ok_or_else(||err(format!("{key} required (string)")))}
-#[allow(dead_code)] fn sha256_hex(b:&[u8])->String{use sha2::{Digest,Sha256};Sha256::digest(b).iter().map(|x|format!("{x:02x}")).collect()}
+#[allow(dead_code)]
+fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
+    v.as_array()
+        .ok_or_else(|| err("string array required"))?
+        .iter()
+        .map(|x| {
+            x.as_str()
+                .map(String::from)
+                .ok_or_else(|| err("string array required"))
+        })
+        .collect()
+}
+#[allow(dead_code)]
+fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
+    input[key]
+        .as_str()
+        .map(String::from)
+        .ok_or_else(|| err(format!("{key} required (string)")))
+}
+#[allow(dead_code)]
+fn sha256_hex(b: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(b)
+        .iter()
+        .map(|x| format!("{x:02x}"))
+        .collect()
+}
 
-pub fn handle_op(op:&str,input:&Value)->Result<Value,OrganelleError>{match op{
- "accounting"=>{let i=input["items_in"].as_u64().unwrap_or(0);
-  let o=input["outcomes"].as_u64().unwrap_or(0);let u=input["unchanged_skipped"].as_u64().unwrap_or(0);
-  Ok(serde_json::json!({"holds":i==o+u,"items_in":i,"published":o,"unchanged_skipped":u}))}
- "guard_verdict"=>{let checks=input["checks"].as_array().cloned().unwrap_or_default();
-  let failed:Vec<Value>=checks.iter().filter(|c|c["status"].as_str()==Some("Failed")).cloned().collect();
-  let gaps:Vec<Value>=checks.iter().filter(|c|matches!(c["status"].as_str(),Some("Unavailable")|Some("Simulated")|Some("Stub"))).cloned().collect();
-  let verdict=if !failed.is_empty(){"Fail"}else if !gaps.is_empty(){"Incomplete"}else{"Pass"};
-  Ok(serde_json::json!({"verdict":verdict,"failed":failed,"gaps":gaps}))}
- "harness_verdict"=>{let suites=input["suites"].as_array().cloned().unwrap_or_default();
-  let gating:Vec<Value>=suites.iter().filter(|s|s["gating"].as_bool().unwrap_or(false)&&s["status"].as_str()==Some("Failed")).cloned().collect();
-  let gaps:Vec<Value>=suites.iter().filter(|s|matches!(s["status"].as_str(),Some("Stub")|Some("Simulated")|Some("Fabricated"))).cloned().collect();
-  let verdict=if !gating.is_empty(){"Blocked"}else if !gaps.is_empty(){"Incomplete"}else{"Released"};
-  Ok(serde_json::json!({"verdict":verdict,"gating_failures":gating,"gaps":gaps}))}
- _=>Err(err(format!("unknown op {op}")))}}
+pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    match op {
+        "accounting" => {
+            let i = input["items_in"].as_u64().unwrap_or(0);
+            let o = input["outcomes"].as_u64().unwrap_or(0);
+            let u = input["unchanged_skipped"].as_u64().unwrap_or(0);
+            Ok(serde_json::json!({"holds":i==o+u,"items_in":i,"published":o,"unchanged_skipped":u}))
+        }
+        "guard_verdict" => {
+            let checks = input["checks"].as_array().cloned().unwrap_or_default();
+            let failed: Vec<Value> = checks
+                .iter()
+                .filter(|c| c["status"].as_str() == Some("Failed"))
+                .cloned()
+                .collect();
+            let gaps: Vec<Value> = checks
+                .iter()
+                .filter(|c| {
+                    matches!(
+                        c["status"].as_str(),
+                        Some("Unavailable") | Some("Simulated") | Some("Stub")
+                    )
+                })
+                .cloned()
+                .collect();
+            let verdict = if !failed.is_empty() {
+                "Fail"
+            } else if !gaps.is_empty() {
+                "Incomplete"
+            } else {
+                "Pass"
+            };
+            Ok(serde_json::json!({"verdict":verdict,"failed":failed,"gaps":gaps}))
+        }
+        "harness_verdict" => {
+            let suites = input["suites"].as_array().cloned().unwrap_or_default();
+            let gating: Vec<Value> = suites
+                .iter()
+                .filter(|s| {
+                    s["gating"].as_bool().unwrap_or(false) && s["status"].as_str() == Some("Failed")
+                })
+                .cloned()
+                .collect();
+            let gaps: Vec<Value> = suites
+                .iter()
+                .filter(|s| {
+                    matches!(
+                        s["status"].as_str(),
+                        Some("Stub") | Some("Simulated") | Some("Fabricated")
+                    )
+                })
+                .cloned()
+                .collect();
+            let verdict = if !gating.is_empty() {
+                "Blocked"
+            } else if !gaps.is_empty() {
+                "Incomplete"
+            } else {
+                "Released"
+            };
+            Ok(serde_json::json!({"verdict":verdict,"gating_failures":gating,"gaps":gaps}))
+        }
+        _ => Err(err(format!("unknown op {op}"))),
+    }
+}
 
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
-        name: "etl-flows".to_string(), codon: "e6".to_string(),
-        version: "1.0.0".to_string(), description: "Reference ETL stage guard harness verdict kernels (A61 A62 A63 port)".to_string(),
-        contracts: vec![Contract { op: "accounting".to_string(), description: "Stage accounting identity items_in=outcomes+unchanged".to_string(), input_schema: serde_json::json!({"type":"object","required":["items_in", "outcomes", "unchanged_skipped"]}), mutation_class: None, required_capability: None },
-Contract { op: "guard_verdict".to_string(), description: "Guard verdict from check statuses".to_string(), input_schema: serde_json::json!({"type":"object","required":["checks"]}), mutation_class: None, required_capability: None },
-Contract { op: "harness_verdict".to_string(), description: "Harness verdict from suite statuses+gating".to_string(), input_schema: serde_json::json!({"type":"object","required":["suites"]}), mutation_class: None, required_capability: None }],
-        authority: Authority { mutation_class: MutationClass::ReadOnly,
-            declared_valence: Valence::Proven, required_capability: None,
-            granted_capabilities: vec![] },
+        name: "etl-flows".to_string(),
+        codon: "e6".to_string(),
+        version: "1.0.0".to_string(),
+        description: "Reference ETL stage guard harness verdict kernels (A61 A62 A63 port)"
+            .to_string(),
+        contracts: vec![
+            Contract {
+                op: "accounting".to_string(),
+                description: "Stage accounting identity items_in=outcomes+unchanged".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["items_in", "outcomes", "unchanged_skipped"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "guard_verdict".to_string(),
+                description: "Guard verdict from check statuses".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["checks"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "harness_verdict".to_string(),
+                description: "Harness verdict from suite statuses+gating".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["suites"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+        ],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
         transports: Transport::all().to_vec(),
-        receipt_policy: ReceiptPolicy { content_addressed: true,
-            algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
     }
 }
-pub struct Wrapped { manifest: OrganelleManifest }
-pub fn organelle() -> Arc<dyn Organelle> { Arc::new(Wrapped { manifest: manifest() }) }
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
 impl Organelle for Wrapped {
-    fn manifest(&self) -> OrganelleManifest { self.manifest.clone() }
-    fn handle(&self, _ctx: &CallContext, _host: &dyn HostRef, op: &str, input: Value)
-        -> Result<Value, OrganelleError> { handle_op(op, &input) }
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
 }
 #[cfg(test)]
 mod tests {

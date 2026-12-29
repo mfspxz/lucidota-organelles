@@ -280,7 +280,12 @@ mod tests {
         assert_eq!(b.manifest.bundle_id, "bundle-1");
         let seqs: Vec<u64> = b.manifest.entries.iter().map(|e| e.seq).collect();
         assert_eq!(seqs, vec![0, 1]);
-        let digests: Vec<&str> = b.manifest.entries.iter().map(|e| e.artifact_digest.as_str()).collect();
+        let digests: Vec<&str> = b
+            .manifest
+            .entries
+            .iter()
+            .map(|e| e.artifact_digest.as_str())
+            .collect();
         let mut sorted = digests.clone();
         sorted.sort_unstable();
         assert_eq!(digests, sorted);

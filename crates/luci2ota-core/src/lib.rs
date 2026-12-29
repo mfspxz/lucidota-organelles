@@ -1,9 +1,5 @@
 //! `luci2ota-core` — Database-agnostic, model-agnostic, evidence-first kernel for System 1.
 
-
-/// Membrane adapter (feature `membrane`): registry-row wiring over this library.
-#[cfg(feature = "membrane")]
-pub mod organelle;
 pub mod canon;
 pub mod clock;
 pub mod evidence;
@@ -11,6 +7,9 @@ pub mod gate;
 pub mod hash;
 pub mod identity;
 pub mod lifecycle;
+/// Membrane adapter (feature `membrane`): registry-row wiring over this library.
+#[cfg(feature = "membrane")]
+pub mod organelle;
 pub mod policy;
 pub mod ports;
 pub mod ternary;

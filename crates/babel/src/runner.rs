@@ -40,12 +40,8 @@ pub fn parse_manifest(text: &str) -> Manifest {
         let val = parts.next().unwrap_or("").trim();
         match key {
             "graph" => m.graphs.push(val.to_string()),
-            "subjects" => {
-                m.subjects = val.split(',').map(|s| s.trim().to_string()).collect()
-            }
-            "transforms" => {
-                m.transforms = val.split(',').map(|s| s.trim().to_string()).collect()
-            }
+            "subjects" => m.subjects = val.split(',').map(|s| s.trim().to_string()).collect(),
+            "transforms" => m.transforms = val.split(',').map(|s| s.trim().to_string()).collect(),
             "seeds" => {
                 let mut it = val.split("..");
                 m.seed_lo = it.next().unwrap().parse().unwrap();
@@ -287,7 +283,10 @@ pub fn run(manifest_path: &str, batch: Option<String>) -> i32 {
     fs::create_dir_all("fixtures").unwrap();
     let receipts_path = format!("receipts/{}.jsonl", batch);
     if fs::metadata(&receipts_path).is_ok() {
-        eprintln!("receipts file {} already exists; refusing to overwrite", receipts_path);
+        eprintln!(
+            "receipts file {} already exists; refusing to overwrite",
+            receipts_path
+        );
         return 2;
     }
     let mut receipts = fs::File::create(&receipts_path).unwrap();
@@ -546,7 +545,10 @@ pub fn run(manifest_path: &str, batch: Option<String>) -> i32 {
             ("null".to_string(), "null".to_string())
         } else {
             (
-                format!("{}", st.residuals.iter().sum::<f64>() / st.residuals.len() as f64),
+                format!(
+                    "{}",
+                    st.residuals.iter().sum::<f64>() / st.residuals.len() as f64
+                ),
                 format!("{}", st.residuals.iter().cloned().fold(0.0f64, f64::max)),
             )
         };

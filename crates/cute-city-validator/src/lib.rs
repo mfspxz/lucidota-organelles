@@ -34,7 +34,9 @@ pub fn py_truthy(v: &Value) -> bool {
         Value::Null => false,
         Value::Bool(b) => *b,
         Value::Number(n) => n.as_i64().map(|i| i != 0).unwrap_or_else(|| {
-            n.as_u64().map(|u| u != 0).unwrap_or_else(|| n.as_f64().map(|f| f != 0.0).unwrap_or(false))
+            n.as_u64()
+                .map(|u| u != 0)
+                .unwrap_or_else(|| n.as_f64().map(|f| f != 0.0).unwrap_or(false))
         }),
         Value::String(s) => !s.is_empty(),
         Value::Array(a) => !a.is_empty(),
@@ -266,7 +268,9 @@ pub fn check_workorder_done_requires_proof(ds: &Value) -> Vec<String> {
         proven.insert(vkey(field(r, "subject_work_order").unwrap_or(&Value::Null)));
     }
     for e in table(ds, "evidence") {
-        proven.insert(vkey(field(e, "supports_work_order").unwrap_or(&Value::Null)));
+        proven.insert(vkey(
+            field(e, "supports_work_order").unwrap_or(&Value::Null),
+        ));
     }
     for w in table(ds, "work_orders") {
         if field(w, "state") == Some(&Value::String("done".into()))
@@ -357,16 +361,86 @@ pub fn check_reservation_exactly_one_target_and_holder(ds: &Value) -> Vec<String
 
 /// (kind, from_type, to_type) -> (dataset key, structural field, source label)
 const STRUCTURAL: [(&str, &str, &str, &str, &str, &str); 10] = [
-    ("depends_on", "WorkOrder", "WorkOrder", "work_orders", "depends_on", "WorkOrder.depends_on[]"),
-    ("part_of", "Place", "Place", "places", "parent_place", "Place.parent_place"),
-    ("located_at", "Organization", "Place", "organizations", "home_place", "Organization.home_place"),
-    ("located_at", "Resource", "Place", "resources", "home_place", "Resource.home_place"),
-    ("supersedes", "Artifact", "Artifact", "artifacts", "supersedes", "Artifact.supersedes"),
-    ("prev_receipt", "Receipt", "Receipt", "receipts", "prev_receipt", "Receipt.prev_receipt"),
-    ("member_of", "Membership", "Organization", "memberships", "organization", "Membership.organization"),
-    ("belongs_to", "Membership", "Person", "memberships", "person", "Membership.person"),
-    ("belongs_to", "WorkOrder", "Project", "work_orders", "project", "WorkOrder.project"),
-    ("belongs_to", "Message", "Conversation", "messages", "conversation", "Message.conversation"),
+    (
+        "depends_on",
+        "WorkOrder",
+        "WorkOrder",
+        "work_orders",
+        "depends_on",
+        "WorkOrder.depends_on[]",
+    ),
+    (
+        "part_of",
+        "Place",
+        "Place",
+        "places",
+        "parent_place",
+        "Place.parent_place",
+    ),
+    (
+        "located_at",
+        "Organization",
+        "Place",
+        "organizations",
+        "home_place",
+        "Organization.home_place",
+    ),
+    (
+        "located_at",
+        "Resource",
+        "Place",
+        "resources",
+        "home_place",
+        "Resource.home_place",
+    ),
+    (
+        "supersedes",
+        "Artifact",
+        "Artifact",
+        "artifacts",
+        "supersedes",
+        "Artifact.supersedes",
+    ),
+    (
+        "prev_receipt",
+        "Receipt",
+        "Receipt",
+        "receipts",
+        "prev_receipt",
+        "Receipt.prev_receipt",
+    ),
+    (
+        "member_of",
+        "Membership",
+        "Organization",
+        "memberships",
+        "organization",
+        "Membership.organization",
+    ),
+    (
+        "belongs_to",
+        "Membership",
+        "Person",
+        "memberships",
+        "person",
+        "Membership.person",
+    ),
+    (
+        "belongs_to",
+        "WorkOrder",
+        "Project",
+        "work_orders",
+        "project",
+        "WorkOrder.project",
+    ),
+    (
+        "belongs_to",
+        "Message",
+        "Conversation",
+        "messages",
+        "conversation",
+        "Message.conversation",
+    ),
 ];
 
 const SYMMETRIC_KINDS: [&str; 1] = ["partner_of"];
@@ -465,13 +539,10 @@ pub fn collapse_report(ds: &Value) -> Vec<CollapseRow> {
             };
             let note = note.trim().to_string();
             let has_history = match field(rel, "status_history") {
-                Some(Value::Array(h)) => {
-                    h.iter().any(|s| s != &Value::String("active".into()))
-                }
+                Some(Value::Array(h)) => h.iter().any(|s| s != &Value::String("active".into())),
                 _ => false,
             };
-            let (category, action) = if field(rel, "status")
-                == Some(&Value::String("ended".into()))
+            let (category, action) = if field(rel, "status") == Some(&Value::String("ended".into()))
             {
                 let category = if !note.is_empty() || has_history {
                     "ANNOTATED_RESTATEMENT"
@@ -533,7 +604,10 @@ pub fn check_relationship_collapse(ds: &Value) -> Vec<String> {
 // reference's iterative DFS so the reported cycle path is identical.
 // ---------------------------------------------------------------------------
 
-fn find_cycle(edges: &[(String, Vec<String>)], display: &HashMap<String, String>) -> Option<Vec<String>> {
+fn find_cycle(
+    edges: &[(String, Vec<String>)],
+    display: &HashMap<String, String>,
+) -> Option<Vec<String>> {
     const WHITE: u8 = 0;
     const GREY: u8 = 1;
     const BLACK: u8 = 2;
@@ -563,7 +637,10 @@ fn find_cycle(edges: &[(String, Vec<String>)], display: &HashMap<String, String>
                     continue; // dangling ref: not this check's problem
                 }
                 if colour[nxt] == GREY {
-                    let start = path.iter().position(|p| p == nxt).expect("grey node on path");
+                    let start = path
+                        .iter()
+                        .position(|p| p == nxt)
+                        .expect("grey node on path");
                     let mut cycle: Vec<String> =
                         path[start..].iter().map(|k| display[k].clone()).collect();
                     cycle.push(display[nxt].clone());
@@ -599,10 +676,7 @@ pub fn check_graph_acyclicity(ds: &Value) -> Vec<String> {
     for w in table(ds, "work_orders") {
         let id = key_of(field(w, "id").unwrap_or(&Value::Null), &mut display);
         let deps = match field(w, "depends_on") {
-            Some(Value::Array(a)) => a
-                .iter()
-                .map(|d| key_of(d, &mut display))
-                .collect(),
+            Some(Value::Array(a)) => a.iter().map(|d| key_of(d, &mut display)).collect(),
             _ => Vec::new(),
         };
         wo_edges.push((id, deps));
@@ -736,8 +810,16 @@ fn parse_dt(value: &Value) -> Option<Dt> {
         };
         let parts: Vec<&str> = rest[1..].split(':').collect();
         let oh: i64 = parts.first()?.parse().ok()?;
-        let om: i64 = if parts.len() > 1 { parts[1].parse().ok()? } else { 0 };
-        let os: i64 = if parts.len() > 2 { parts[2].parse().ok()? } else { 0 };
+        let om: i64 = if parts.len() > 1 {
+            parts[1].parse().ok()?
+        } else {
+            0
+        };
+        let os: i64 = if parts.len() > 2 {
+            parts[2].parse().ok()?
+        } else {
+            0
+        };
         Some(sign * (oh * 3600 + om * 60 + os))
     };
     let days = days_from_civil(year, month, day);
@@ -890,10 +972,7 @@ const RECEIPT_OPTIONAL_FIELDS: [&str; 4] = [
 pub fn receipt_signing_object(r: &Value) -> Value {
     let mut obj = Map::new();
     for f in RECEIPT_SIGNING_FIELDS {
-        obj.insert(
-            f.to_string(),
-            field(r, f).cloned().unwrap_or(Value::Null),
-        );
+        obj.insert(f.to_string(), field(r, f).cloned().unwrap_or(Value::Null));
     }
     Value::Object(obj)
 }
@@ -992,9 +1071,7 @@ pub fn check_receipt_signatures(ds: &Value) -> Vec<String> {
         let rid = py_str(field(r, "id").unwrap_or(&Value::Null));
         let missing: Vec<Value> = RECEIPT_SIGNING_FIELDS
             .iter()
-            .filter(|f| {
-                field(r, f).is_none() && !RECEIPT_OPTIONAL_FIELDS.contains(f)
-            })
+            .filter(|f| field(r, f).is_none() && !RECEIPT_OPTIONAL_FIELDS.contains(f))
             .map(|f| Value::String(f.to_string()))
             .collect();
         if !missing.is_empty() {
@@ -1112,8 +1189,7 @@ fn check_receipt_chain(signed: &[&Value]) -> Vec<String> {
         if kids.len() > 1 {
             let mut sorted = kids.clone();
             sorted.sort_by(|a, b| py_str(a).cmp(&py_str(b)));
-            let prev_display =
-                py_str(&serde_json::from_str(prev_key).unwrap_or(Value::Null));
+            let prev_display = py_str(&serde_json::from_str(prev_key).unwrap_or(Value::Null));
             violations.push(format!(
                 "RECEIPT_CHAIN_LINK_BROKEN: receipts {} all claim prev_receipt={} (chain branches)",
                 py_list_repr(&sorted),

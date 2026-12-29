@@ -10,122 +10,168 @@ use serde_json::Value;
 use std::sync::Arc;
 
 #[allow(dead_code)]
-fn err(msg: impl Into<String>) -> OrganelleError { OrganelleError::new("rejected", msg) }
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("number array required"))?
-        .iter().map(|x| x.as_f64().filter(|f| f.is_finite())
-            .ok_or_else(|| err("finite numbers required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("number array required"))?
+        .iter()
+        .map(|x| {
+            x.as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| err("finite numbers required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key].as_f64().filter(|f| f.is_finite())
+    input[key]
+        .as_f64()
+        .filter(|f| f.is_finite())
         .ok_or_else(|| err(format!("{key} required (finite number)")))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
-    if input.get(key).is_none() { Ok(default) } else { num(input, key) }
+    if input.get(key).is_none() {
+        Ok(default)
+    } else {
+        num(input, key)
+    }
 }
 #[allow(dead_code)]
 fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     let a = f64_list(v)?;
-    if a.len() != 2 { return Err(err("point must be [x, y]")); }
+    if a.len() != 2 {
+        return Err(err("point must be [x, y]"));
+    }
     Ok((a[0], a[1]))
 }
 
 #[allow(dead_code)]
 fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("matrix (array of number arrays) required"))?
-        .iter().map(|r| f64_list(r)).collect()
+    v.as_array()
+        .ok_or_else(|| err("matrix (array of number arrays) required"))?
+        .iter()
+        .map(|r| f64_list(r))
+        .collect()
 }
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("string array required"))?
-        .iter().map(|x| x.as_str().map(String::from)
-            .ok_or_else(|| err("string array required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("string array required"))?
+        .iter()
+        .map(|x| {
+            x.as_str()
+                .map(String::from)
+                .ok_or_else(|| err("string array required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key].as_str().map(String::from)
+    input[key]
+        .as_str()
+        .map(String::from)
         .ok_or_else(|| err(format!("{key} required (string)")))
 }
 #[allow(dead_code)]
 fn matvec(w: &[Vec<f64>], x: &[f64]) -> Vec<f64> {
-    w.iter().map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum()).collect()
+    w.iter()
+        .map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum())
+        .collect()
 }
 #[allow(dead_code)]
 fn matmul(a: &[Vec<f64>], b: &[Vec<f64>]) -> Vec<Vec<f64>> {
-    a.iter().map(|row| (0..b.first().map_or(0, |r| r.len()))
-        .map(|j| row.iter().zip(b).map(|(x, brow)| x * brow[j]).sum())
-        .collect()).collect()
+    a.iter()
+        .map(|row| {
+            (0..b.first().map_or(0, |r| r.len()))
+                .map(|j| row.iter().zip(b).map(|(x, brow)| x * brow[j]).sum())
+                .collect()
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn transpose(a: &[Vec<f64>]) -> Vec<Vec<f64>> {
     (0..a.first().map_or(0, |r| r.len()))
-        .map(|j| a.iter().map(|row| row[j]).collect()).collect()
+        .map(|j| a.iter().map(|row| row[j]).collect())
+        .collect()
 }
 #[allow(dead_code)]
-fn dot(a: &[f64], b: &[f64]) -> f64 { a.iter().zip(b).map(|(x, y)| x * y).sum() }
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
 
 fn gamma_lanczos(z0: f64) -> f64 {
-    const C: [f64; 9] = [0.99999999999980993, 676.5203681218851,
-        -1259.1392167224028, 771.32342877765313, -176.61502916214059,
-        12.507343278686905, -0.13857109526572012, 9.9843695780195716e-6,
-        1.5056327351493116e-7];
+    const C: [f64; 9] = [
+        0.99999999999980993,
+        676.5203681218851,
+        -1259.1392167224028,
+        771.32342877765313,
+        -176.61502916214059,
+        12.507343278686905,
+        -0.13857109526572012,
+        9.9843695780195716e-6,
+        1.5056327351493116e-7,
+    ];
     if z0 < 0.5 {
         return std::f64::consts::PI
             / ((std::f64::consts::PI * z0).sin() * gamma_lanczos(1.0 - z0));
     }
     let z = z0 - 1.0;
     let mut x = C[0];
-    for i in 1..9 { x += C[i] / (z + i as f64); }
+    for i in 1..9 {
+        x += C[i] / (z + i as f64);
+    }
     let t = z + 7.5;
     (2.0 * std::f64::consts::PI).sqrt() * t.powf(z + 0.5) * (-t).exp() * x
 }
-fn caputo_weights(num_steps: usize, alpha: f64)
-    -> Result<Vec<f64>, OrganelleError> {
+fn caputo_weights(num_steps: usize, alpha: f64) -> Result<Vec<f64>, OrganelleError> {
     if !(alpha > 0.0 && alpha <= 1.0) {
         return Err(err("alpha must be in (0, 1]."));
     }
-    if num_steps == 0 { return Ok(Vec::new()); }
+    if num_steps == 0 {
+        return Ok(Vec::new());
+    }
     let t = (num_steps - 1) as f64;
     let g = gamma_lanczos(alpha);
-    let phi: Vec<f64> = (0..num_steps).map(|k| {
-        (t - k as f64).max(1e-12).powf(alpha - 1.0) / g
-    }).collect();
+    let phi: Vec<f64> = (0..num_steps)
+        .map(|k| (t - k as f64).max(1e-12).powf(alpha - 1.0) / g)
+        .collect();
     let sum: f64 = phi.iter().sum();
     Ok(phi.iter().map(|v| v / sum).collect())
 }
-fn contributions(input: &Value)
-    -> Result<(Vec<f64>, Vec<f64>), OrganelleError> {
-    let nodes = input["nodes"].as_object().ok_or_else(|| err("nodes required"))?;
-    let node_pt = |name: &str| -> Result<(f64, f64), OrganelleError> {
-        point(&nodes[name])
-    };
+fn contributions(input: &Value) -> Result<(Vec<f64>, Vec<f64>), OrganelleError> {
+    let nodes = input["nodes"]
+        .as_object()
+        .ok_or_else(|| err("nodes required"))?;
+    let node_pt = |name: &str| -> Result<(f64, f64), OrganelleError> { point(&nodes[name]) };
     let root = text_of(input, "root")?;
     let path_weight = num_or(input, "path_weight", 0.2)?;
-    let edges = input["edge_sequence"].as_array()
+    let edges = input["edge_sequence"]
+        .as_array()
         .ok_or_else(|| err("edge_sequence required"))?;
     let mut adj: std::collections::BTreeMap<String, Vec<String>> =
         nodes.keys().map(|k| (k.clone(), Vec::new())).collect();
     let (mut material, mut path) = (Vec::new(), Vec::new());
     for e in edges {
-        let (a, b) = (e[0].as_str().unwrap_or("").to_string(),
-                      e[1].as_str().unwrap_or("").to_string());
+        let (a, b) = (
+            e[0].as_str().unwrap_or("").to_string(),
+            e[1].as_str().unwrap_or("").to_string(),
+        );
         let (pa, pb) = (node_pt(&a)?, node_pt(&b)?);
         material.push((pa.0 - pb.0).hypot(pa.1 - pb.1));
         adj.entry(a.clone()).or_default().push(b.clone());
         adj.entry(b.clone()).or_default().push(a.clone());
         let mut dist: std::collections::BTreeMap<String, f64> =
             [(root.clone(), 0.0)].into_iter().collect();
-        let mut queue: std::collections::VecDeque<String> =
-            [root.clone()].into_iter().collect();
+        let mut queue: std::collections::VecDeque<String> = [root.clone()].into_iter().collect();
         while let Some(cur) = queue.pop_front() {
             for nb in adj.get(&cur).cloned().unwrap_or_default() {
                 if !dist.contains_key(&nb) {
                     let (pc, pn) = (node_pt(&cur)?, node_pt(&nb)?);
-                    dist.insert(nb.clone(),
-                        dist[&cur] + (pc.0 - pn.0).hypot(pc.1 - pn.1));
+                    dist.insert(nb.clone(), dist[&cur] + (pc.0 - pn.0).hypot(pc.1 - pn.1));
                     queue.push_back(nb);
                 }
             }
@@ -147,10 +193,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "cost" => {
             let (m, p) = contributions(input)?;
-            if m.is_empty() { return Ok(serde_json::json!({"cost": 0.0})); }
+            if m.is_empty() {
+                return Ok(serde_json::json!({"cost": 0.0}));
+            }
             let w = caputo_weights(m.len(), num_or(input, "alpha", 0.5)?)?;
-            let total: f64 = w.iter().zip(&m).zip(&p)
-                .map(|((wi, mi), pi)| wi * (mi + pi)).sum();
+            let total: f64 = w
+                .iter()
+                .zip(&m)
+                .zip(&p)
+                .map(|((wi, mi), pi)| wi * (mi + pi))
+                .sum();
             Ok(serde_json::json!({"cost": total}))
         }
         "derivative" => {
@@ -180,8 +232,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 for j in start..i {
                     let d1 = ((i - j) as f64).max(1e-12);
                     let d0 = ((i - j - 1) as f64).max(1e-12);
-                    accum += (d1.powf(-alpha) - d0.powf(-alpha))
-                        * (values[j + 1] - values[j]);
+                    accum += (d1.powf(-alpha) - d0.powf(-alpha)) * (values[j + 1] - values[j]);
                 }
                 deriv.push(accum / (gamma_val * dt.powf(alpha)));
             }
@@ -209,12 +260,27 @@ Contract { op: "derivative".to_string(), description: "Discrete Caputo derivativ
             algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
     }
 }
-pub struct Wrapped { manifest: OrganelleManifest }
-pub fn organelle() -> Arc<dyn Organelle> { Arc::new(Wrapped { manifest: manifest() }) }
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
 impl Organelle for Wrapped {
-    fn manifest(&self) -> OrganelleManifest { self.manifest.clone() }
-    fn handle(&self, _ctx: &CallContext, _host: &dyn HostRef, op: &str, input: Value)
-        -> Result<Value, OrganelleError> { handle_op(op, &input) }
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
 }
 #[cfg(test)]
 mod tests {

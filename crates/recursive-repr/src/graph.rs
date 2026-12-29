@@ -210,7 +210,10 @@ impl GraphBuilder {
     /// programming error, not data.
     pub fn edge(&mut self, rel: usize, from: usize, to: usize) -> &mut Self {
         assert!(rel < self.nrels, "relation out of range");
-        assert!(from < self.nodes.len() && to < self.nodes.len(), "node out of range");
+        assert!(
+            from < self.nodes.len() && to < self.nodes.len(),
+            "node out of range"
+        );
         self.edges.push((rel, from, to));
         self
     }

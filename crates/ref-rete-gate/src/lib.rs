@@ -10,92 +10,145 @@ use serde_json::Value;
 use std::sync::Arc;
 
 #[allow(dead_code)]
-fn err(msg: impl Into<String>) -> OrganelleError { OrganelleError::new("rejected", msg) }
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("number array required"))?
-        .iter().map(|x| x.as_f64().filter(|f| f.is_finite())
-            .ok_or_else(|| err("finite numbers required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("number array required"))?
+        .iter()
+        .map(|x| {
+            x.as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| err("finite numbers required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key].as_f64().filter(|f| f.is_finite())
+    input[key]
+        .as_f64()
+        .filter(|f| f.is_finite())
         .ok_or_else(|| err(format!("{key} required (finite number)")))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
-    if input.get(key).is_none() { Ok(default) } else { num(input, key) }
+    if input.get(key).is_none() {
+        Ok(default)
+    } else {
+        num(input, key)
+    }
 }
 #[allow(dead_code)]
 fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     let a = f64_list(v)?;
-    if a.len() != 2 { return Err(err("point must be [x, y]")); }
+    if a.len() != 2 {
+        return Err(err("point must be [x, y]"));
+    }
     Ok((a[0], a[1]))
 }
 
 #[allow(dead_code)]
 fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("matrix (array of number arrays) required"))?
-        .iter().map(|r| f64_list(r)).collect()
+    v.as_array()
+        .ok_or_else(|| err("matrix (array of number arrays) required"))?
+        .iter()
+        .map(|r| f64_list(r))
+        .collect()
 }
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("string array required"))?
-        .iter().map(|x| x.as_str().map(String::from)
-            .ok_or_else(|| err("string array required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("string array required"))?
+        .iter()
+        .map(|x| {
+            x.as_str()
+                .map(String::from)
+                .ok_or_else(|| err("string array required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key].as_str().map(String::from)
+    input[key]
+        .as_str()
+        .map(String::from)
         .ok_or_else(|| err(format!("{key} required (string)")))
 }
 #[allow(dead_code)]
 fn matvec(w: &[Vec<f64>], x: &[f64]) -> Vec<f64> {
-    w.iter().map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum()).collect()
+    w.iter()
+        .map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum())
+        .collect()
 }
 #[allow(dead_code)]
 fn matmul(a: &[Vec<f64>], b: &[Vec<f64>]) -> Vec<Vec<f64>> {
-    a.iter().map(|row| (0..b.first().map_or(0, |r| r.len()))
-        .map(|j| row.iter().zip(b).map(|(x, brow)| x * brow[j]).sum())
-        .collect()).collect()
+    a.iter()
+        .map(|row| {
+            (0..b.first().map_or(0, |r| r.len()))
+                .map(|j| row.iter().zip(b).map(|(x, brow)| x * brow[j]).sum())
+                .collect()
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn transpose(a: &[Vec<f64>]) -> Vec<Vec<f64>> {
     (0..a.first().map_or(0, |r| r.len()))
-        .map(|j| a.iter().map(|row| row[j]).collect()).collect()
+        .map(|j| a.iter().map(|row| row[j]).collect())
+        .collect()
 }
 #[allow(dead_code)]
-fn dot(a: &[f64], b: &[f64]) -> f64 { a.iter().zip(b).map(|(x, y)| x * y).sum() }
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
 
 fn sha256_hex(data: &str) -> String {
     use sha2::{Digest, Sha256};
-    let mut h = Sha256::new(); h.update(data.as_bytes());
+    let mut h = Sha256::new();
+    h.update(data.as_bytes());
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
-const B2_IV: [u64; 8] = [0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b,
-    0xa54ff53a5f1d36f1, 0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b,
-    0x5be0cd19137e2179];
+const B2_IV: [u64; 8] = [
+    0x6a09e667f3bcc908,
+    0xbb67ae8584caa73b,
+    0x3c6ef372fe94f82b,
+    0xa54ff53a5f1d36f1,
+    0x510e527fade682d1,
+    0x9b05688c2b3e6c1f,
+    0x1f83d9abfb41bd6b,
+    0x5be0cd19137e2179,
+];
 const B2_SIGMA: [[usize; 16]; 12] = [
-    [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15], [14,10,4,8,9,15,13,6,1,12,0,2,11,7,5,3],
-    [11,8,12,0,5,2,15,13,10,14,3,6,7,1,9,4], [7,9,3,1,13,12,11,14,2,6,5,10,4,0,15,8],
-    [9,0,5,7,2,4,10,15,14,1,11,12,6,8,3,13], [2,12,6,10,0,11,8,3,4,13,7,5,15,14,1,9],
-    [12,5,1,15,14,13,4,10,0,7,6,3,9,2,8,11], [13,11,7,14,12,1,3,9,5,0,15,4,8,6,2,10],
-    [6,15,14,9,11,3,0,8,12,2,13,7,1,4,10,5], [10,2,8,4,7,6,1,5,15,11,9,14,3,12,13,0],
-    [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15], [14,10,4,8,9,15,13,6,1,12,0,2,11,7,5,3]];
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
+    [11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4],
+    [7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8],
+    [9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13],
+    [2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9],
+    [12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11],
+    [13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10],
+    [6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5],
+    [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0],
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
+];
 fn blake2b(outlen: usize, data: &[u8]) -> Vec<u8> {
     let mut h = B2_IV;
     h[0] ^= 0x0101_0000 ^ (outlen as u64); // keylen 0, fanout 1, depth 1
     let compress = |h: &mut [u64; 8], block: &[u8], t: u128, last: bool| {
         let mut m = [0u64; 16];
         for i in 0..16 {
-            m[i] = u64::from_le_bytes(block[i*8..i*8+8].try_into().unwrap());
+            m[i] = u64::from_le_bytes(block[i * 8..i * 8 + 8].try_into().unwrap());
         }
         let mut v = [0u64; 16];
         v[..8].copy_from_slice(h);
         v[8..].copy_from_slice(&B2_IV);
         v[12] ^= t as u64;
         v[13] ^= (t >> 64) as u64;
-        if last { v[14] = !v[14]; }
+        if last {
+            v[14] = !v[14];
+        }
         fn g(v: &mut [u64; 16], a: usize, b: usize, c: usize, d: usize, x: u64, y: u64) {
             v[a] = v[a].wrapping_add(v[b]).wrapping_add(x);
             v[d] = (v[d] ^ v[a]).rotate_right(32);
@@ -117,11 +170,18 @@ fn blake2b(outlen: usize, data: &[u8]) -> Vec<u8> {
             g(&mut v, 2, 7, 8, 13, m[s[12]], m[s[13]]);
             g(&mut v, 3, 4, 9, 14, m[s[14]], m[s[15]]);
         }
-        for i in 0..8 { h[i] ^= v[i] ^ v[i+8]; }
+        for i in 0..8 {
+            h[i] ^= v[i] ^ v[i + 8];
+        }
     };
     let mut offset = 0usize;
     while data.len() - offset > 128 {
-        compress(&mut h, &data[offset..offset+128], (offset + 128) as u128, false);
+        compress(
+            &mut h,
+            &data[offset..offset + 128],
+            (offset + 128) as u128,
+            false,
+        );
         offset += 128;
     }
     let mut block = [0u8; 128];
@@ -129,44 +189,145 @@ fn blake2b(outlen: usize, data: &[u8]) -> Vec<u8> {
     block[..rem.len()].copy_from_slice(rem);
     compress(&mut h, &block, data.len() as u128, true);
     let mut out = Vec::with_capacity(64);
-    for word in h { out.extend_from_slice(&word.to_le_bytes()); }
+    for word in h {
+        out.extend_from_slice(&word.to_le_bytes());
+    }
     out.truncate(outlen);
     out
 }
 
-const GO25: [&str; 25] = ["ENTITY", "ATTRIBUTE", "RELATIONSHIP", "FRICTION", "LEVERAGE", "VISIBILITY", "ACTION", "EVENT", "TIME", "PATTERN", "HYPOTHESIS", "CLAIM", "EVIDENCE", "ATOMIC_ID", "SIGNAL", "GLOW", "TERM", "TOOL", "ALGORITHM", "NAUGHTY", "NICE", "GROUP", "OPERATOR", "MODE", "COMMENT"];
+const GO25: [&str; 25] = [
+    "ENTITY",
+    "ATTRIBUTE",
+    "RELATIONSHIP",
+    "FRICTION",
+    "LEVERAGE",
+    "VISIBILITY",
+    "ACTION",
+    "EVENT",
+    "TIME",
+    "PATTERN",
+    "HYPOTHESIS",
+    "CLAIM",
+    "EVIDENCE",
+    "ATOMIC_ID",
+    "SIGNAL",
+    "GLOW",
+    "TERM",
+    "TOOL",
+    "ALGORITHM",
+    "NAUGHTY",
+    "NICE",
+    "GROUP",
+    "OPERATOR",
+    "MODE",
+    "COMMENT",
+];
 const REGISTRY: [(&str, &str, f64, f64, &str); 10] = [
-    ("gliner_zero_shot", "ALGOS/gliner_zero_shot_extractor.py", 0.18, 0.0, "cpu_fairyfuse_ternary"),
-    ("minhash", "ALGOS/minhash.py", 0.05, 0.0, "cpu_fairyfuse_ternary"),
-    ("ternary_router", "ALGOS/ternary_router.py", 0.03, 0.0, "cpu_fairyfuse_ternary"),
-    ("treelite_date_router", "03_VAULT/router/treelite_router_v0.tl", 0.08, 0.0, "cpu_fairyfuse_ternary"),
-    ("temporal_motifs", "ALGOS/temporal_motifs.py", 0.06, 0.0, "cpu_fairyfuse_ternary"),
-    ("decision_hygiene", "ALGOS/decision_hygiene.py", 0.04, 0.0, "cpu_fairyfuse_ternary"),
-    ("semantic_neighbors", "ALGOS/semantic_neighbors.py", 0.07, 0.0, "cpu_fairyfuse_ternary"),
-    ("needle_classifier", "scripts/lucidota_needle_worker.py", 0.12, 0.05, "cpu_fairyfuse_ternary"),
-    ("lora_preemption", "pypeline/math/model_vram_scheduler.py", 0.16, 0.35, "gpu_q4_deepseek"),
-    ("possum_filter", "ALGOS/possum_filter.py", 0.02, 0.0, "cpu_fairyfuse_ternary"),
+    (
+        "gliner_zero_shot",
+        "ALGOS/gliner_zero_shot_extractor.py",
+        0.18,
+        0.0,
+        "cpu_fairyfuse_ternary",
+    ),
+    (
+        "minhash",
+        "ALGOS/minhash.py",
+        0.05,
+        0.0,
+        "cpu_fairyfuse_ternary",
+    ),
+    (
+        "ternary_router",
+        "ALGOS/ternary_router.py",
+        0.03,
+        0.0,
+        "cpu_fairyfuse_ternary",
+    ),
+    (
+        "treelite_date_router",
+        "03_VAULT/router/treelite_router_v0.tl",
+        0.08,
+        0.0,
+        "cpu_fairyfuse_ternary",
+    ),
+    (
+        "temporal_motifs",
+        "ALGOS/temporal_motifs.py",
+        0.06,
+        0.0,
+        "cpu_fairyfuse_ternary",
+    ),
+    (
+        "decision_hygiene",
+        "ALGOS/decision_hygiene.py",
+        0.04,
+        0.0,
+        "cpu_fairyfuse_ternary",
+    ),
+    (
+        "semantic_neighbors",
+        "ALGOS/semantic_neighbors.py",
+        0.07,
+        0.0,
+        "cpu_fairyfuse_ternary",
+    ),
+    (
+        "needle_classifier",
+        "scripts/lucidota_needle_worker.py",
+        0.12,
+        0.05,
+        "cpu_fairyfuse_ternary",
+    ),
+    (
+        "lora_preemption",
+        "pypeline/math/model_vram_scheduler.py",
+        0.16,
+        0.35,
+        "gpu_q4_deepseek",
+    ),
+    (
+        "possum_filter",
+        "ALGOS/possum_filter.py",
+        0.02,
+        0.0,
+        "cpu_fairyfuse_ternary",
+    ),
 ];
 fn registry(name: &str) -> Option<(&'static str, f64, f64, &'static str)> {
-    REGISTRY.iter().find(|(n, ..)| *n == name)
+    REGISTRY
+        .iter()
+        .find(|(n, ..)| *n == name)
         .map(|(_, p, c, v, e)| (*p, *c, *v, *e))
 }
 fn engine_for(name: &str) -> &'static str {
-    registry(name).map(|(_, _, _, e)| e).unwrap_or("cpu_fairyfuse_ternary")
+    registry(name)
+        .map(|(_, _, _, e)| e)
+        .unwrap_or("cpu_fairyfuse_ternary")
 }
 fn py_str(v: &Value) -> String {
-    match v { Value::String(s) => s.clone(), Value::Null => String::new(),
-        other => other.to_string() }
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
 }
 fn file_type(packet: &Value) -> &'static str {
-    let mut text = format!("{} {}", py_str(&packet["source_path"]),
-                           py_str(&packet["source_ref"]));
+    let mut text = format!(
+        "{} {}",
+        py_str(&packet["source_path"]),
+        py_str(&packet["source_ref"])
+    );
     let payload = &packet["payload"];
-    let extra = ["source_path", "mime_type", "file_type"].iter()
+    let extra = ["source_path", "mime_type", "file_type"]
+        .iter()
         .find_map(|k| payload[*k].as_str().filter(|s| !s.is_empty()))
         .unwrap_or("");
     text += &format!(" {extra}");
-    let suffix = if text.trim().is_empty() { String::new() } else {
+    let suffix = if text.trim().is_empty() {
+        String::new()
+    } else {
         let first = text.split_whitespace().next().unwrap_or("");
         match first.rfind('.') {
             Some(i) if !first[i..].contains('/') => first[i..].to_lowercase(),
@@ -174,53 +335,100 @@ fn file_type(packet: &Value) -> &'static str {
         }
     };
     let low = text.to_lowercase();
-    if low.contains(".pdf") || low.contains("application/pdf") { return "PDF"; }
-    if [".png", ".jpg", ".jpeg", ".gif", ".webp", ".tif", ".tiff"]
-        .contains(&suffix.as_str()) || low.starts_with("image/") { return "IMAGE"; }
+    if low.contains(".pdf") || low.contains("application/pdf") {
+        return "PDF";
+    }
+    if [".png", ".jpg", ".jpeg", ".gif", ".webp", ".tif", ".tiff"].contains(&suffix.as_str())
+        || low.starts_with("image/")
+    {
+        return "IMAGE";
+    }
     if [".json", ".jsonl"].contains(&suffix.as_str()) || low.contains("json") {
         return "JSON";
     }
-    if [".md", ".txt", ".csv", ".log", ".html", ".xml"]
-        .contains(&suffix.as_str()) || low.contains("text/") { return "TEXT"; }
+    if [".md", ".txt", ".csv", ".log", ".html", ".xml"].contains(&suffix.as_str())
+        || low.contains("text/")
+    {
+        return "TEXT";
+    }
     "BINARY_OR_UNKNOWN"
 }
 fn friction(packet: &Value) -> &'static str {
     let payload = &packet["payload"];
-    let explicit = ["telemetry_friction", "friction"].iter()
+    let explicit = ["telemetry_friction", "friction"]
+        .iter()
         .find_map(|k| payload[*k].as_str().filter(|s| !s.is_empty()))
-        .unwrap_or("").to_uppercase();
+        .unwrap_or("")
+        .to_uppercase();
     if ["HIGH", "MEDIUM", "LOW"].contains(&explicit.as_str()) {
         return match explicit.as_str() {
-            "HIGH" => "HIGH", "MEDIUM" => "MEDIUM", _ => "LOW" };
+            "HIGH" => "HIGH",
+            "MEDIUM" => "MEDIUM",
+            _ => "LOW",
+        };
     }
     let ca = &packet["compressed_activity"];
     let mut score = 0.0;
-    for key in ["friction_score", "error_count", "dead_letter_count",
-                "keystroke_burst", "mouse_delta_sum"] {
-        score += ca[key].as_f64().or_else(|| payload[key].as_f64()).unwrap_or(0.0);
+    for key in [
+        "friction_score",
+        "error_count",
+        "dead_letter_count",
+        "keystroke_burst",
+        "mouse_delta_sum",
+    ] {
+        score += ca[key]
+            .as_f64()
+            .or_else(|| payload[key].as_f64())
+            .unwrap_or(0.0);
     }
     let text = packet["text_surface"].as_str().unwrap_or("").to_lowercase();
-    if ["failed", "dead_letter", "timeout", "lock", "contradiction", "friction"]
-        .iter().any(|w| text.contains(w)) { score += 5.0; }
-    if score >= 5.0 { "HIGH" } else if score >= 1.0 { "MEDIUM" } else { "LOW" }
+    if [
+        "failed",
+        "dead_letter",
+        "timeout",
+        "lock",
+        "contradiction",
+        "friction",
+    ]
+    .iter()
+    .any(|w| text.contains(w))
+    {
+        score += 5.0;
+    }
+    if score >= 5.0 {
+        "HIGH"
+    } else if score >= 1.0 {
+        "MEDIUM"
+    } else {
+        "LOW"
+    }
 }
 fn ontology_set(packet: &Value) -> std::collections::BTreeSet<String> {
     let mut out: std::collections::BTreeSet<String> = Default::default();
     if let Some(terms) = packet["ontology_terms"].as_array() {
         for t in terms {
             if let Some(s) = t.as_str() {
-                if GO25.contains(&s) { out.insert(s.to_string()); }
+                if GO25.contains(&s) {
+                    out.insert(s.to_string());
+                }
             }
         }
     }
     let text = packet["text_surface"].as_str().unwrap_or("").to_uppercase();
-    for term in GO25 { if text.contains(term) { out.insert(term.to_string()); } }
+    for term in GO25 {
+        if text.contains(term) {
+            out.insert(term.to_string());
+        }
+    }
     if out.is_empty() {
-        out.insert("SIGNAL".into()); out.insert("COMMENT".into());
+        out.insert("SIGNAL".into());
+        out.insert("COMMENT".into());
     }
     out
 }
-fn cap_text(s: &str) -> String { s.chars().take(20_000).collect() }
+fn cap_text(s: &str) -> String {
+    s.chars().take(20_000).collect()
+}
 fn bounded_payload(payload: &Value) -> String {
     let raw = serde_json::to_string(payload).unwrap_or_default();
     raw.chars().take(8_000).collect()
@@ -233,62 +441,98 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let fr = friction(packet);
             let terms = ontology_set(packet);
             let text = cap_text(packet["text_surface"].as_str().unwrap_or(""));
-            let payload = if packet["payload"].is_null()
-                { serde_json::json!({}) } else { packet["payload"].clone() };
-            let low = format!("{text} {}", bounded_payload(&payload))
-                .to_lowercase();
+            let payload = if packet["payload"].is_null() {
+                serde_json::json!({})
+            } else {
+                packet["payload"].clone()
+            };
+            let low = format!("{text} {}", bounded_payload(&payload)).to_lowercase();
             let mut pool: Vec<String> = Vec::new();
             let mut hits: Vec<String> = Vec::new();
-            let mut add = |pool: &mut Vec<String>, hits: &mut Vec<String>,
-                           rule: &str, algos: &[&str]| {
-                hits.push(rule.to_string());
-                pool.extend(algos.iter().map(|s| s.to_string()));
-            };
+            let mut add =
+                |pool: &mut Vec<String>, hits: &mut Vec<String>, rule: &str, algos: &[&str]| {
+                    hits.push(rule.to_string());
+                    pool.extend(algos.iter().map(|s| s.to_string()));
+                };
             if packet["injection_flag"].as_bool().unwrap_or(false)
                 || low.contains("prompt-injection")
-                || low.contains("ignore previous") {
-                add(&mut pool, &mut hits, "prompt_injection_membrane",
-                    &["ternary_router", "decision_hygiene", "possum_filter"]);
+                || low.contains("ignore previous")
+            {
+                add(
+                    &mut pool,
+                    &mut hits,
+                    "prompt_injection_membrane",
+                    &["ternary_router", "decision_hygiene", "possum_filter"],
+                );
             }
             if ft == "PDF" && fr == "HIGH" {
-                add(&mut pool, &mut hits, "pdf_high_friction",
-                    &["gliner_zero_shot", "minhash", "ternary_router"]);
+                add(
+                    &mut pool,
+                    &mut hits,
+                    "pdf_high_friction",
+                    &["gliner_zero_shot", "minhash", "ternary_router"],
+                );
             }
             if low.contains("mtime_snapshot_v1") {
-                add(&mut pool, &mut hits, "fragile_mtime_snapshot",
-                    &["treelite_date_router", "temporal_motifs", "ternary_router"]);
+                add(
+                    &mut pool,
+                    &mut hits,
+                    "fragile_mtime_snapshot",
+                    &["treelite_date_router", "temporal_motifs", "ternary_router"],
+                );
             }
             if terms.contains("TIME") || terms.contains("EVENT") {
-                add(&mut pool, &mut hits, "time_event_terms",
-                    &["treelite_date_router", "temporal_motifs", "minhash"]);
+                add(
+                    &mut pool,
+                    &mut hits,
+                    "time_event_terms",
+                    &["treelite_date_router", "temporal_motifs", "minhash"],
+                );
             }
-            if terms.contains("EVIDENCE") || terms.contains("CLAIM")
-                || terms.contains("ENTITY") {
-                add(&mut pool, &mut hits, "evidence_claim_entity_terms",
-                    &["gliner_zero_shot", "minhash", "semantic_neighbors"]);
+            if terms.contains("EVIDENCE") || terms.contains("CLAIM") || terms.contains("ENTITY") {
+                add(
+                    &mut pool,
+                    &mut hits,
+                    "evidence_claim_entity_terms",
+                    &["gliner_zero_shot", "minhash", "semantic_neighbors"],
+                );
             }
-            if terms.contains("FRICTION") || terms.contains("NAUGHTY")
-                || fr == "HIGH" {
-                add(&mut pool, &mut hits, "friction_or_naughty_terms",
-                    &["decision_hygiene", "ternary_router", "possum_filter"]);
+            if terms.contains("FRICTION") || terms.contains("NAUGHTY") || fr == "HIGH" {
+                add(
+                    &mut pool,
+                    &mut hits,
+                    "friction_or_naughty_terms",
+                    &["decision_hygiene", "ternary_router", "possum_filter"],
+                );
             }
             if ft == "IMAGE" {
-                add(&mut pool, &mut hits, "image_artifact",
-                    &["semantic_neighbors", "minhash", "ternary_router"]);
+                add(
+                    &mut pool,
+                    &mut hits,
+                    "image_artifact",
+                    &["semantic_neighbors", "minhash", "ternary_router"],
+                );
             }
-            if low.contains("lora") || low.contains("adapter")
-                || low.contains("deepseek") {
-                add(&mut pool, &mut hits, "model_adapter_context",
-                    &["lora_preemption", "needle_classifier", "ternary_router"]);
+            if low.contains("lora") || low.contains("adapter") || low.contains("deepseek") {
+                add(
+                    &mut pool,
+                    &mut hits,
+                    "model_adapter_context",
+                    &["lora_preemption", "needle_classifier", "ternary_router"],
+                );
             }
             if pool.is_empty() {
-                add(&mut pool, &mut hits, "default_signal_comment",
-                    &["ternary_router", "minhash", "semantic_neighbors"]);
+                add(
+                    &mut pool,
+                    &mut hits,
+                    "default_signal_comment",
+                    &["ternary_router", "minhash", "semantic_neighbors"],
+                );
             }
             // valid_algorithms: existing_paths supplied (filesystem outside);
             // absent = all registry paths exist. Treelite path always valid.
-            let existing: Option<Vec<String>> = input.get("existing_paths")
-                .and_then(|v| str_list(v).ok());
+            let existing: Option<Vec<String>> =
+                input.get("existing_paths").and_then(|v| str_list(v).ok());
             let mut valid: Vec<String> = Vec::new();
             for name in &pool {
                 if let Some((path, _, _, _)) = registry(name) {
@@ -296,10 +540,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         Some(list) => list.iter().any(|p| p == path),
                         None => true,
                     } || path.starts_with("03_VAULT/router/treelite");
-                    if exists && !valid.contains(name) { valid.push(name.clone()); }
+                    if exists && !valid.contains(name) {
+                        valid.push(name.clone());
+                    }
                 }
             }
-            if valid.is_empty() { valid = vec!["ternary_router".into()]; }
+            if valid.is_empty() {
+                valid = vec!["ternary_router".into()];
+            }
             Ok(serde_json::json!({"pool": valid, "rule_hits": hits,
                 "features": {
                     "is_pdf": if ft == "PDF" { 1.0 } else { 0.0 },
@@ -318,25 +566,39 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let pool = str_list(&input["pool"])?;
             let selected = text_of(input, "selected_algorithm")?;
             let packet = &input["packet"];
-            let mut engines: Vec<String> =
-                pool.iter().map(|a| engine_for(a).to_string()).collect();
-            engines.sort(); engines.dedup();
+            let mut engines: Vec<String> = pool.iter().map(|a| engine_for(a).to_string()).collect();
+            engines.sort();
+            engines.dedup();
             let selected_engine = engine_for(&selected);
             let text = packet["text_surface"].as_str().unwrap_or("");
-            let payload = if packet["payload"].is_null()
-                { serde_json::json!({}) } else { packet["payload"].clone() };
-            let low = format!("{text} {}",
-                serde_json::to_string(&payload).unwrap_or_default()).to_lowercase();
+            let payload = if packet["payload"].is_null() {
+                serde_json::json!({})
+            } else {
+                packet["payload"].clone()
+            };
+            let low = format!(
+                "{text} {}",
+                serde_json::to_string(&payload).unwrap_or_default()
+            )
+            .to_lowercase();
             let activity = &packet["compressed_activity"];
             let vel_raw = ["mamba_graph_read_velocity", "mamba_read_velocity"]
-                .iter().find_map(|k| payload[*k].as_f64()
-                    .or_else(|| activity[*k].as_f64())
-                    .or_else(|| packet[*k].as_f64())).unwrap_or(0.0);
-            let maxed = ["mamba_graph_read_velocity_maxed",
-                         "mamba_read_velocity_maxed"].iter().any(|k|
-                payload[*k].as_bool().unwrap_or(false)
-                    || activity[*k].as_bool().unwrap_or(false))
-                || vel_raw >= 1.0;
+                .iter()
+                .find_map(|k| {
+                    payload[*k]
+                        .as_f64()
+                        .or_else(|| activity[*k].as_f64())
+                        .or_else(|| packet[*k].as_f64())
+                })
+                .unwrap_or(0.0);
+            let maxed = [
+                "mamba_graph_read_velocity_maxed",
+                "mamba_read_velocity_maxed",
+            ]
+            .iter()
+            .any(|k| {
+                payload[*k].as_bool().unwrap_or(false) || activity[*k].as_bool().unwrap_or(false)
+            }) || vel_raw >= 1.0;
             Ok(serde_json::json!({
                 "schema": "lucidota.rete_bandit.dual_engine_plan.v1",
                 "selected_engine": selected_engine,
@@ -362,23 +624,34 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "outbound_state": "draft_only"}))
         }
         "reward" => {
-            let packet = &input["packet"]; let result = &input["result"];
+            let packet = &input["packet"];
+            let result = &input["result"];
             let runtime_ms = num(input, "runtime_ms")?;
             let algorithm = text_of(input, "algorithm")?;
             let mut base_facts = result["fact_markers"].as_i64().unwrap_or(0);
-            if packet["epistemic_flag"].as_str() == Some("FACT") { base_facts += 1; }
+            if packet["epistemic_flag"].as_str() == Some("FACT") {
+                base_facts += 1;
+            }
             let duration_penalty = runtime_ms / 250.0;
-            let vram_penalty = result["vram_penalty"].as_f64()
+            let vram_penalty = result["vram_penalty"]
+                .as_f64()
                 .filter(|v| *v != 0.0)
                 .unwrap_or_else(|| registry(&algorithm).map_or(0.0, |(_, _, v, _)| v));
-            let engine_penalty = if engine_for(&algorithm) == "gpu_q4_deepseek"
-                { 0.04 } else { 0.005 };
-            let reward = base_facts as f64 - duration_penalty
-                - vram_penalty - engine_penalty;
-            let reason = if base_facts <= 0 { Some("zero_fact_yield") }
-                else if duration_penalty > 1.0 { Some("cpu_duration_penalty") }
-                else if vram_penalty != 0.0 { Some("vram_residency_penalty") }
-                else { None };
+            let engine_penalty = if engine_for(&algorithm) == "gpu_q4_deepseek" {
+                0.04
+            } else {
+                0.005
+            };
+            let reward = base_facts as f64 - duration_penalty - vram_penalty - engine_penalty;
+            let reason = if base_facts <= 0 {
+                Some("zero_fact_yield")
+            } else if duration_penalty > 1.0 {
+                Some("cpu_duration_penalty")
+            } else if vram_penalty != 0.0 {
+                Some("vram_residency_penalty")
+            } else {
+                None
+            };
             Ok(serde_json::json!({"facts": base_facts,
                 "reward": (reward * 1e6).round() / 1e6,
                 "penalty_reason": reason}))
@@ -386,8 +659,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "stable_hash" => {
             // json.dumps(sort_keys=True, separators=(",", ":"), default=str);
             // serde_json Map is BTreeMap (sorted) in this workspace.
-            let canonical = serde_json::to_string(&input["obj"])
-                .map_err(|e| err(e.to_string()))?;
+            let canonical = serde_json::to_string(&input["obj"]).map_err(|e| err(e.to_string()))?;
             Ok(serde_json::json!({"hash": sha256_hex(&canonical),
                 "canonical": canonical}))
         }
@@ -479,28 +751,90 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
-        name: "rete-gate".to_string(), codon: "rt".to_string(),
-        version: "1.0.0".to_string(), description: "Reference RETE bandit gate organelle (ALGOS rete_bandit_gate.py port)".to_string(),
-        contracts: vec![Contract { op: "prune".to_string(), description: "RETE prune packet to algorithm pool".to_string(), input_schema: serde_json::json!({"type":"object","required":["packet"]}), mutation_class: None, required_capability: None },
-Contract { op: "plan".to_string(), description: "Parallel dual-engine plan".to_string(), input_schema: serde_json::json!({"type":"object","required":["pool", "selected_algorithm", "packet"]}), mutation_class: None, required_capability: None },
-Contract { op: "reward".to_string(), description: "Reward/penalty calculation".to_string(), input_schema: serde_json::json!({"type":"object","required":["packet", "result", "runtime_ms", "algorithm"]}), mutation_class: None, required_capability: None },
-Contract { op: "stable_hash".to_string(), description: "SHA256 of canonical JSON".to_string(), input_schema: serde_json::json!({"type":"object","required":["obj"]}), mutation_class: None, required_capability: None },
-Contract { op: "execute".to_string(), description: "Execute subset: minhash/semantic/possum/treelite".to_string(), input_schema: serde_json::json!({"type":"object","required":["algorithm", "packet"]}), mutation_class: None, required_capability: None },
-Contract { op: "bandit_update".to_string(), description: "Bandit update from decision".to_string(), input_schema: serde_json::json!({"type":"object","required":["decision"]}), mutation_class: None, required_capability: None }],
-        authority: Authority { mutation_class: MutationClass::ReadOnly,
-            declared_valence: Valence::Proven, required_capability: None,
-            granted_capabilities: vec![] },
+        name: "rete-gate".to_string(),
+        codon: "rt".to_string(),
+        version: "1.0.0".to_string(),
+        description: "Reference RETE bandit gate organelle (ALGOS rete_bandit_gate.py port)"
+            .to_string(),
+        contracts: vec![
+            Contract {
+                op: "prune".to_string(),
+                description: "RETE prune packet to algorithm pool".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["packet"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "plan".to_string(),
+                description: "Parallel dual-engine plan".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["pool", "selected_algorithm", "packet"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "reward".to_string(),
+                description: "Reward/penalty calculation".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["packet", "result", "runtime_ms", "algorithm"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "stable_hash".to_string(),
+                description: "SHA256 of canonical JSON".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["obj"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "execute".to_string(),
+                description: "Execute subset: minhash/semantic/possum/treelite".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["algorithm", "packet"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "bandit_update".to_string(),
+                description: "Bandit update from decision".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["decision"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+        ],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
         transports: Transport::all().to_vec(),
-        receipt_policy: ReceiptPolicy { content_addressed: true,
-            algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
     }
 }
-pub struct Wrapped { manifest: OrganelleManifest }
-pub fn organelle() -> Arc<dyn Organelle> { Arc::new(Wrapped { manifest: manifest() }) }
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
 impl Organelle for Wrapped {
-    fn manifest(&self) -> OrganelleManifest { self.manifest.clone() }
-    fn handle(&self, _ctx: &CallContext, _host: &dyn HostRef, op: &str, input: Value)
-        -> Result<Value, OrganelleError> { handle_op(op, &input) }
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
 }
 #[cfg(test)]
 mod tests {

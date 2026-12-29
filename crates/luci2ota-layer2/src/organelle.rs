@@ -20,8 +20,12 @@ fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
 fn de<T: serde::de::DeserializeOwned>(v: &Value, k: &str) -> Result<T, OrganelleError> {
-    serde_json::from_value(v.get(k).cloned().ok_or_else(|| err(format!("{k} required")))?)
-        .map_err(|e| err(format!("{k}: {e}")))
+    serde_json::from_value(
+        v.get(k)
+            .cloned()
+            .ok_or_else(|| err(format!("{k} required")))?,
+    )
+    .map_err(|e| err(format!("{k}: {e}")))
 }
 fn preset(input: &Value) -> Result<OntologyPreset, OrganelleError> {
     match input.get("preset") {
@@ -54,7 +58,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "workflow_convert" => {
             let spec = input.get("spec").ok_or_else(|| err("spec required"))?;
             let budget = input["proposal_token_budget"].as_u64().unwrap_or(0);
-            let (v2, report) = crate::convert::convert_v1(spec, budget).map_err(|e| err(e.to_string()))?;
+            let (v2, report) =
+                crate::convert::convert_v1(spec, budget).map_err(|e| err(e.to_string()))?;
             Ok(json!({
                 "spec_v2": serde_json::to_value(&v2).map_err(|e| err(e.to_string()))?,
                 "report": {
@@ -68,7 +73,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         // Row 173: ontology compile + exact membership checks.
         "ontology_compile" => {
-            let compiled = CompiledOntology::compile(&preset(input)?).map_err(|e| err(e.to_string()))?;
+            let compiled =
+                CompiledOntology::compile(&preset(input)?).map_err(|e| err(e.to_string()))?;
             let checks: Vec<Value> = input["check_terms"]
                 .as_array()
                 .map(|a| {
@@ -91,7 +97,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         // Row 174: provenance graph build + contradiction scan.
         "provenance_graph" => {
-            let ontology = CompiledOntology::compile(&preset(input)?).map_err(|e| err(e.to_string()))?;
+            let ontology =
+                CompiledOntology::compile(&preset(input)?).map_err(|e| err(e.to_string()))?;
             let nodes: Vec<KnowledgeNode> = de(input, "nodes")?;
             let edges: Vec<KnowledgeEdge> = match input.get("edges") {
                 Some(_) => de(input, "edges")?,
@@ -102,7 +109,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             let mut graph = ProvenanceGraph::new();
             for n in nodes {
-                graph.insert_node(&ontology, n).map_err(|e| err(e.to_string()))?;
+                graph
+                    .insert_node(&ontology, n)
+                    .map_err(|e| err(e.to_string()))?;
             }
             for e in edges {
                 graph.insert_edge(e).map_err(|e| err(e.to_string()))?;
@@ -165,13 +174,21 @@ pub struct Wrapped {
     manifest: OrganelleManifest,
 }
 pub fn organelle() -> Arc<dyn Organelle> {
-    Arc::new(Wrapped { manifest: manifest() })
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
 }
 impl Organelle for Wrapped {
     fn manifest(&self) -> OrganelleManifest {
         self.manifest.clone()
     }
-    fn handle(&self, _c: &CallContext, _h: &dyn HostRef, op: &str, input: Value) -> Result<Value, OrganelleError> {
+    fn handle(
+        &self,
+        _c: &CallContext,
+        _h: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
         handle_op(op, &input)
     }
 }
@@ -181,29 +198,48 @@ mod tests {
     use super::*;
     #[test]
     fn manifest_validates() {
-        assert!(organelle_manifest::validate_manifest_json(&serde_json::to_value(manifest()).unwrap()).is_ok());
+        assert!(organelle_manifest::validate_manifest_json(
+            &serde_json::to_value(manifest()).unwrap()
+        )
+        .is_ok());
     }
     #[test]
     fn ops_roundtrip_and_fail_closed() {
-        let o = handle_op("ontology_compile", &json!({"check_terms": ["CLAIM", "claim"]})).unwrap();
+        let o = handle_op(
+            "ontology_compile",
+            &json!({"check_terms": ["CLAIM", "claim"]}),
+        )
+        .unwrap();
         assert_eq!(o["total_terms"], 10);
         assert_eq!(o["checks"][0]["member"], true);
         assert_eq!(o["checks"][1]["member"], false);
-        let w = handle_op("workflow1_validate", &json!({"spec": {"id": "w1", "steps": [
-            {"id": "s1", "kind": "deterministic_op", "description": "d"}]}})).unwrap();
+        let w = handle_op(
+            "workflow1_validate",
+            &json!({"spec": {"id": "w1", "steps": [
+            {"id": "s1", "kind": "deterministic_op", "description": "d"}]}}),
+        )
+        .unwrap();
         assert_eq!(w["workflow_id"], "w1");
-        let g = handle_op("provenance_graph", &json!({"nodes": [
+        let g = handle_op(
+            "provenance_graph",
+            &json!({"nodes": [
             {"id": "a", "ontology_term": "CLAIM", "label": "A", "verdict": "proven",
              "evidence_ids": [{"device_id": "vm", "local_seq": 1}]},
             {"id": "b", "ontology_term": "CLAIM", "label": "B", "verdict": "disproven",
              "evidence_ids": [{"device_id": "vm", "local_seq": 2}]}
         ], "edges": [{"from": "a", "to": "b", "kind": "contradicts",
-                      "evidence_ids": [{"device_id": "vm", "local_seq": 3}]}]})).unwrap();
+                      "evidence_ids": [{"device_id": "vm", "local_seq": 3}]}]}),
+        )
+        .unwrap();
         assert_eq!(g["contradictions"][0]["from"], "a");
         // Ungrounded node fails closed.
-        assert!(handle_op("provenance_graph", &json!({"nodes": [
+        assert!(handle_op(
+            "provenance_graph",
+            &json!({"nodes": [
             {"id": "x", "ontology_term": "CLAIM", "label": "X", "verdict": "unknown",
-             "evidence_ids": []}]})).is_err());
+             "evidence_ids": []}]})
+        )
+        .is_err());
         assert!(handle_op("nope", &json!({})).is_err());
     }
 }

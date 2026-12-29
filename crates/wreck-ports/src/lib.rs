@@ -311,7 +311,9 @@ impl PortsOrganelle {
             )
         })?;
         let token: DecisionRecord = from_json(token_v).map_err(|e| {
-            failed(format!("workspace_merge denied: malformed verdict_token: {e}"))
+            failed(format!(
+                "workspace_merge denied: malformed verdict_token: {e}"
+            ))
         })?;
         if token.verdict != Verdict::Accept {
             return Err(failed(format!(
@@ -321,8 +323,7 @@ impl PortsOrganelle {
         }
         if token.merge.is_some() {
             return Err(failed(
-                "workspace_merge denied: verdict_token already carries a merge record"
-                    .to_string(),
+                "workspace_merge denied: verdict_token already carries a merge record".to_string(),
             ));
         }
         if token.change_id != claim.change_id
@@ -361,8 +362,7 @@ impl PortsOrganelle {
             .map_err(|_| failed("verdict lock poisoned".to_string()))?;
         if !consumed.insert(token.decision_hash.clone()) {
             return Err(failed(
-                "workspace_merge denied: verdict_token already consumed (replay)"
-                    .to_string(),
+                "workspace_merge denied: verdict_token already consumed (replay)".to_string(),
             ));
         }
         Ok(())
@@ -642,7 +642,8 @@ mod tests {
             "GENESIS",
         )
         .unwrap();
-        rec.seal(key, "wreck-govern", "2026-12-26T00:00:00Z").unwrap();
+        rec.seal(key, "wreck-govern", "2026-12-26T00:00:00Z")
+            .unwrap();
         serde_json::to_value(&rec).unwrap()
     }
 
@@ -653,31 +654,54 @@ mod tests {
         host.register(ports_organelle_with_key(key)).unwrap();
         let ctx = CallContext::new("wp-q3", caps());
         let init = host
-            .call(&ctx, "wp", "workspace_init", serde_json::json!({
-                "ws": "w1", "files": [{"path": "a.txt", "content": "hello"}],
-            }))
+            .call(
+                &ctx,
+                "wp",
+                "workspace_init",
+                serde_json::json!({
+                    "ws": "w1", "files": [{"path": "a.txt", "content": "hello"}],
+                }),
+            )
             .unwrap();
         let base = init.output["base"].as_str().unwrap().to_string();
-        host.call(&ctx, "wp", "workspace_fork",
-                  serde_json::json!({"ws": "w1", "name": "chg-1"})).unwrap();
+        host.call(
+            &ctx,
+            "wp",
+            "workspace_fork",
+            serde_json::json!({"ws": "w1", "name": "chg-1"}),
+        )
+        .unwrap();
         let commit = host
-            .call(&ctx, "wp", "workspace_commit", serde_json::json!({
-                "ws": "w1", "fork": "chg-1", "message": "change a",
-                "files": [{"path": "a.txt", "content": "hello world"}],
-            }))
+            .call(
+                &ctx,
+                "wp",
+                "workspace_commit",
+                serde_json::json!({
+                    "ws": "w1", "fork": "chg-1", "message": "change a",
+                    "files": [{"path": "a.txt", "content": "hello world"}],
+                }),
+            )
             .unwrap();
         let head = commit.output["head"].as_str().unwrap().to_string();
         let claim = ChangeClaim::propose(
-            "chg-1", "agent-1", "task-1",
-            Sha::new(&base).unwrap(), Sha::new(&head).unwrap(), "test",
+            "chg-1",
+            "agent-1",
+            "task-1",
+            Sha::new(&base).unwrap(),
+            Sha::new(&head).unwrap(),
+            "test",
         )
         .unwrap();
         let claim_v = serde_json::to_value(&claim).unwrap();
 
         // No token: denied, nothing merges.
         let e = host
-            .call(&ctx, "wp", "workspace_merge",
-                  serde_json::json!({"ws": "w1", "claim": claim_v}))
+            .call(
+                &ctx,
+                "wp",
+                "workspace_merge",
+                serde_json::json!({"ws": "w1", "claim": claim_v}),
+            )
             .unwrap_err();
         // Host input-schema validation rejects first (verdict_token is
         // required in the contract); handler check is defense in depth.
@@ -686,9 +710,14 @@ mod tests {
         // Token sealed under the wrong key: denied.
         let forged = sealed_token(&claim, &[0x99u8; 32]);
         let e = host
-            .call(&ctx, "wp", "workspace_merge", serde_json::json!({
-                "ws": "w1", "claim": claim_v, "verdict_token": forged,
-            }))
+            .call(
+                &ctx,
+                "wp",
+                "workspace_merge",
+                serde_json::json!({
+                    "ws": "w1", "claim": claim_v, "verdict_token": forged,
+                }),
+            )
             .unwrap_err();
         assert!(e.reason.contains("seal does not verify"), "{}", e.reason);
 
@@ -697,26 +726,41 @@ mod tests {
         other.head = Sha::new(&"c".repeat(40)).unwrap();
         let mismatched = sealed_token(&other, &key);
         let e = host
-            .call(&ctx, "wp", "workspace_merge", serde_json::json!({
-                "ws": "w1", "claim": claim_v, "verdict_token": mismatched,
-            }))
+            .call(
+                &ctx,
+                "wp",
+                "workspace_merge",
+                serde_json::json!({
+                    "ws": "w1", "claim": claim_v, "verdict_token": mismatched,
+                }),
+            )
             .unwrap_err();
         assert!(e.reason.contains("binds"), "{}", e.reason);
 
         // Genuine sealed accept token: merges.
         let token = sealed_token(&claim, &key);
         let merged = host
-            .call(&ctx, "wp", "workspace_merge", serde_json::json!({
-                "ws": "w1", "claim": claim_v, "verdict_token": token,
-            }))
+            .call(
+                &ctx,
+                "wp",
+                "workspace_merge",
+                serde_json::json!({
+                    "ws": "w1", "claim": claim_v, "verdict_token": token,
+                }),
+            )
             .expect("sealed accept token merges");
         assert_eq!(merged.output["merge_sha"].as_str().unwrap().len(), 40);
 
         // Replay of the same token: denied.
         let e = host
-            .call(&ctx, "wp", "workspace_merge", serde_json::json!({
-                "ws": "w1", "claim": claim_v, "verdict_token": token,
-            }))
+            .call(
+                &ctx,
+                "wp",
+                "workspace_merge",
+                serde_json::json!({
+                    "ws": "w1", "claim": claim_v, "verdict_token": token,
+                }),
+            )
             .unwrap_err();
         assert!(e.reason.contains("already consumed"), "{}", e.reason);
     }
@@ -727,16 +771,24 @@ mod tests {
         host.register(ports_organelle()).unwrap();
         let ctx = CallContext::new("wp-q3-nokey", caps());
         let claim = ChangeClaim::propose(
-            "chg-1", "a", "t",
+            "chg-1",
+            "a",
+            "t",
             Sha::new(&"a".repeat(40)).unwrap(),
-            Sha::new(&"b".repeat(40)).unwrap(), "test",
+            Sha::new(&"b".repeat(40)).unwrap(),
+            "test",
         )
         .unwrap();
         let e = host
-            .call(&ctx, "wp", "workspace_merge", serde_json::json!({
-                "ws": "w1", "claim": serde_json::to_value(&claim).unwrap(),
-                "verdict_token": sealed_token(&claim, &[0x5au8; 32]),
-            }))
+            .call(
+                &ctx,
+                "wp",
+                "workspace_merge",
+                serde_json::json!({
+                    "ws": "w1", "claim": serde_json::to_value(&claim).unwrap(),
+                    "verdict_token": sealed_token(&claim, &[0x5au8; 32]),
+                }),
+            )
             .unwrap_err();
         assert!(e.reason.contains("no seal key"), "{}", e.reason);
     }

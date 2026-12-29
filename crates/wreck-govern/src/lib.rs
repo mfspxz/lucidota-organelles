@@ -422,7 +422,8 @@ mod tests {
         // sealed Accept DecisionRecord bound to the claim, verifiable
         // under the seal key, while `record` stays the unsealed draft.
         let host = Host::new();
-        host.register(govern_organelle_with_key([0xab; 32])).unwrap();
+        host.register(govern_organelle_with_key([0xab; 32]))
+            .unwrap();
         let ctx = CallContext::new("wg-q3", caps());
         let base = "a".repeat(40);
         let head = "b".repeat(40);
@@ -441,10 +442,15 @@ mod tests {
             "symbols": [], "invariants": [], "contracts": [], "dependencies": [],
         });
         let d = host
-            .call(&ctx, "wg", "decide", serde_json::json!({
-                "claim": claim, "view": view, "in_flight": [], "merged": [],
-                "ts": "2026-12-26T00:00:00Z",
-            }))
+            .call(
+                &ctx,
+                "wg",
+                "decide",
+                serde_json::json!({
+                    "claim": claim, "view": view, "in_flight": [], "merged": [],
+                    "ts": "2026-12-26T00:00:00Z",
+                }),
+            )
             .expect("decide");
         assert_eq!(d.output["outcome"], "accept_pending", "{}", d.output);
         let token: wreck_protocol::DecisionRecord =
@@ -454,7 +460,9 @@ mod tests {
         assert_eq!(token.base.as_str(), base);
         assert_eq!(token.head.as_str(), head);
         assert!(token.merge.is_none());
-        token.verify_receipt_with(&[0xab; 32]).expect("token seals verify");
+        token
+            .verify_receipt_with(&[0xab; 32])
+            .expect("token seals verify");
         assert!(token.verify_receipt_with(&[0xcd; 32]).is_err());
         // Draft record remains unsealed for complete_merge consumers.
         assert_eq!(d.output["record"]["receipt"], serde_json::json!({}));

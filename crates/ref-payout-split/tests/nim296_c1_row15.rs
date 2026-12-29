@@ -12,7 +12,9 @@ fn row15_exact_split_and_zero_weight() {
         (PartyId::new("z").unwrap(), 0),
     ])
     .unwrap();
-    let rule = RemainderRule::LargestRemainder { tie_break: TieBreak::EarliestInTable };
+    let rule = RemainderRule::LargestRemainder {
+        tie_break: TieBreak::EarliestInTable,
+    };
     let parts = compute_split(101, &table, &rule).unwrap();
     assert_eq!(parts.iter().map(|(_, c)| *c).sum::<u64>(), 101);
     assert_eq!(parts[2].1, 0, "zero-weight party must receive zero");

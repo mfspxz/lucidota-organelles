@@ -30,7 +30,10 @@ fn c1_r007_valid_manifest_validates() {
 fn c2_r007_mutating_without_capability_and_dup_op_refused() {
     let mut v = manifest_json();
     v["contracts"][1]["required_capability"] = serde_json::Value::Null;
-    assert!(validate_manifest_json(&v).is_err(), "write op without capability");
+    assert!(
+        validate_manifest_json(&v).is_err(),
+        "write op without capability"
+    );
     let mut v = manifest_json();
     v["contracts"][1]["op"] = json!("ping");
     assert!(validate_manifest_json(&v).is_err(), "duplicate op");
@@ -49,8 +52,14 @@ fn c2_r007_mutating_without_capability_and_dup_op_refused() {
 fn c1_r292_canonical_hash_key_order_invariant() {
     let a = json!({"b": 1, "a": {"d": [1, 2], "c": "x"}});
     let b = json!({"a": {"c": "x", "d": [1, 2]}, "b": 1});
-    assert_eq!(canonical_json_checked(&a).unwrap(), canonical_json_checked(&b).unwrap());
-    assert_eq!(hash_value_checked(&a).unwrap(), hash_value_checked(&b).unwrap());
+    assert_eq!(
+        canonical_json_checked(&a).unwrap(),
+        canonical_json_checked(&b).unwrap()
+    );
+    assert_eq!(
+        hash_value_checked(&a).unwrap(),
+        hash_value_checked(&b).unwrap()
+    );
     // Control chars use short escapes, not \u00XX (canon D1).
     assert_eq!(canonical_json(&json!("a\u{8}b\u{c}c")), "\"a\\bb\\fc\"");
 }
@@ -63,11 +72,23 @@ fn c2_r292_float_and_big_u64_refused_checked_total_injective() {
     // Total encoding: distinct values never collide, incl. tag forgery.
     let float = hash_value_total(&json!(1.5));
     let forged = hash_value_total(&json!({"$canon_f64_bits": "3ff8000000000000"}));
-    assert_ne!(float, forged, "caller tag object must not collide with float");
-    assert_ne!(hash_value_total(&json!(-0.0)), hash_value_total(&json!(0.0)));
-    assert_ne!(hash_value_total(&json!(u64::MAX)), hash_value_total(&json!({"$canon_u64": u64::MAX.to_string()})));
+    assert_ne!(
+        float, forged,
+        "caller tag object must not collide with float"
+    );
+    assert_ne!(
+        hash_value_total(&json!(-0.0)),
+        hash_value_total(&json!(0.0))
+    );
+    assert_ne!(
+        hash_value_total(&json!(u64::MAX)),
+        hash_value_total(&json!({"$canon_u64": u64::MAX.to_string()}))
+    );
     // In-domain digest unchanged by total encoding.
-    assert_eq!(hash_value_total(&json!({"a": 1})), hash_value_checked(&json!({"a": 1})).unwrap());
+    assert_eq!(
+        hash_value_total(&json!({"a": 1})),
+        hash_value_checked(&json!({"a": 1})).unwrap()
+    );
 }
 
 #[test]
@@ -75,7 +96,10 @@ fn c1_r295_identity_pin_and_authority_override() {
     let m = validate_manifest_json(&manifest_json()).unwrap();
     let id = m.tool_identity();
     assert_eq!(id.fqn, "probe@1.0.0");
-    let pin = ToolIdentityPin { fqn: id.fqn.clone(), digest: id.digest.clone() };
+    let pin = ToolIdentityPin {
+        fqn: id.fqn.clone(),
+        digest: id.digest.clone(),
+    };
     m.verify_identity_pin(&pin).unwrap();
     let (mc, cap) = m.authority_for("armed");
     assert_eq!(mc, MutationClass::Write);
@@ -89,11 +113,20 @@ fn c1_r295_identity_pin_and_authority_override() {
 fn c2_r295_tampered_manifest_breaks_pin() {
     let m = validate_manifest_json(&manifest_json()).unwrap();
     let id = m.tool_identity();
-    let pin = ToolIdentityPin { fqn: id.fqn, digest: id.digest };
+    let pin = ToolIdentityPin {
+        fqn: id.fqn,
+        digest: id.digest,
+    };
     let mut v = manifest_json();
     v["contracts"][1]["required_capability"] = json!("probe.other");
     let m2 = validate_manifest_json(&v).unwrap();
-    assert!(m2.verify_identity_pin(&pin).is_err(), "capability swap breaks digest pin");
-    let bad_pin = ToolIdentityPin { fqn: "probe@9.9.9".into(), digest: pin.digest.clone() };
+    assert!(
+        m2.verify_identity_pin(&pin).is_err(),
+        "capability swap breaks digest pin"
+    );
+    let bad_pin = ToolIdentityPin {
+        fqn: "probe@9.9.9".into(),
+        digest: pin.digest.clone(),
+    };
     assert!(m.verify_identity_pin(&bad_pin).is_err());
 }

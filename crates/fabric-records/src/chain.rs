@@ -42,12 +42,12 @@ impl RecordHash {
 
     /// Parse a `sha256:<64 hex>` hash. Rejects malformed input.
     pub fn parse(s: &str) -> Result<Self> {
-        let hex = s.strip_prefix("sha256:").ok_or_else(|| {
-            FabricError::InvalidInput {
+        let hex = s
+            .strip_prefix("sha256:")
+            .ok_or_else(|| FabricError::InvalidInput {
                 field: "record_hash",
                 reason: "must start with 'sha256:'".to_string(),
-            }
-        })?;
+            })?;
         if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(FabricError::InvalidInput {
                 field: "record_hash",

@@ -7,74 +7,147 @@ use organelle_manifest::{
 use serde::Serialize;
 use serde_json::Value;
 use std::sync::Arc;
-fn err(msg: impl Into<String>) -> OrganelleError { OrganelleError::new("rejected", msg) }
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
 
 // ---- Graph shim: same fields/methods the ported code uses, built from
 // explicit (n, edges[, node_types, type_names, node_ids]) input. ----
 pub const GRAPH_CODE: u8 = 0;
 pub const GRAPH_KNOWLEDGE: u8 = 1;
 pub fn predicate_name(id: u8) -> &'static str {
-    match id { 0 => "defines", 1 => "listed_in", 2 => "parent",
-        3 => "contains_link", 4 => "imports", 5 => "contains", _ => "?" }
+    match id {
+        0 => "defines",
+        1 => "listed_in",
+        2 => "parent",
+        3 => "contains_link",
+        4 => "imports",
+        5 => "contains",
+        _ => "?",
+    }
 }
 #[derive(Debug, Clone)]
-pub struct NodeMeta { pub id: String, pub graph: u8, pub type_id: u8, pub status: String }
+pub struct NodeMeta {
+    pub id: String,
+    pub graph: u8,
+    pub type_id: u8,
+    pub status: String,
+}
 pub struct Graph {
-    pub nodes: Vec<NodeMeta>, pub type_names: Vec<String>,
+    pub nodes: Vec<NodeMeta>,
+    pub type_names: Vec<String>,
     pub edges: Vec<(u32, u32, u8)>,
-    pub und_simple: Vec<Vec<u32>>, pub und_typed: Vec<Vec<(u32, u8)>>,
+    pub und_simple: Vec<Vec<u32>>,
+    pub und_typed: Vec<Vec<(u32, u8)>>,
 }
 impl Graph {
-    pub fn n_nodes(&self) -> usize { self.nodes.len() }
-    pub fn und_degree(&self, v: usize) -> usize { self.und_simple[v].len() }
+    pub fn n_nodes(&self) -> usize {
+        self.nodes.len()
+    }
+    pub fn und_degree(&self, v: usize) -> usize {
+        self.und_simple[v].len()
+    }
     pub fn type_name(&self, v: usize) -> &str {
-        self.type_names.get(self.nodes[v].type_id as usize).map(|s| s.as_str()).unwrap_or("?")
+        self.type_names
+            .get(self.nodes[v].type_id as usize)
+            .map(|s| s.as_str())
+            .unwrap_or("?")
     }
 }
 fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
     let n = input["n"].as_u64().ok_or_else(|| err("n required"))? as usize;
-    if n > 1_000_000 { return Err(err("n out of range")); }
+    if n > 1_000_000 {
+        return Err(err("n out of range"));
+    }
     let mut edges: Vec<(u32, u32, u8)> = Vec::new();
-    for e in input["edges"].as_array().ok_or_else(|| err("edges required"))? {
-        let a = e.as_array().filter(|a| a.len() == 2 || a.len() == 3)
+    for e in input["edges"]
+        .as_array()
+        .ok_or_else(|| err("edges required"))?
+    {
+        let a = e
+            .as_array()
+            .filter(|a| a.len() == 2 || a.len() == 3)
             .ok_or_else(|| err("edge must be [a,b] or [a,b,pred]"))?;
         let (x, y) = (a[0].as_u64(), a[1].as_u64());
-        let p = if a.len() == 3 { a[2].as_u64().unwrap_or(0) as u8 } else { 0 };
+        let p = if a.len() == 3 {
+            a[2].as_u64().unwrap_or(0) as u8
+        } else {
+            0
+        };
         match (x, y) {
             (Some(x), Some(y)) if (x as usize) < n && (y as usize) < n => {
-                if x != y { edges.push((x as u32, y as u32, p)); }
+                if x != y {
+                    edges.push((x as u32, y as u32, p));
+                }
             }
             _ => return Err(err("edge out of range")),
         }
     }
-    edges.sort_unstable(); edges.dedup();
-    let types: Vec<u8> = input["node_types"].as_array()
+    edges.sort_unstable();
+    edges.dedup();
+    let types: Vec<u8> = input["node_types"]
+        .as_array()
         .map(|a| a.iter().map(|v| v.as_u64().unwrap_or(0) as u8).collect())
         .unwrap_or_default();
-    let ids: Vec<String> = input["node_ids"].as_array()
-        .map(|a| a.iter().map(|v| v.as_str().unwrap_or("").to_string()).collect())
+    let ids: Vec<String> = input["node_ids"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|v| v.as_str().unwrap_or("").to_string())
+                .collect()
+        })
         .unwrap_or_default();
-    let nodes = (0..n).map(|i| NodeMeta {
-        id: ids.get(i).cloned().unwrap_or_else(|| i.to_string()),
-        graph: 0, type_id: types.get(i).copied().unwrap_or(0), status: String::new(),
-    }).collect();
-    let type_names: Vec<String> = input["type_names"].as_array()
-        .map(|a| a.iter().map(|v| v.as_str().unwrap_or("?").to_string()).collect())
+    let nodes = (0..n)
+        .map(|i| NodeMeta {
+            id: ids.get(i).cloned().unwrap_or_else(|| i.to_string()),
+            graph: 0,
+            type_id: types.get(i).copied().unwrap_or(0),
+            status: String::new(),
+        })
+        .collect();
+    let type_names: Vec<String> = input["type_names"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|v| v.as_str().unwrap_or("?").to_string())
+                .collect()
+        })
         .unwrap_or_else(|| vec!["?".to_string()]);
     let mut und_typed: Vec<Vec<(u32, u8)>> = vec![Vec::new(); n];
-    for &(s, o, p) in &edges { und_typed[s as usize].push((o, p)); und_typed[o as usize].push((s, p)); }
+    for &(s, o, p) in &edges {
+        und_typed[s as usize].push((o, p));
+        und_typed[o as usize].push((s, p));
+    }
     let mut und_simple = Vec::with_capacity(n);
     for adj in und_typed.iter_mut() {
-        adj.sort_unstable(); adj.dedup();
+        adj.sort_unstable();
+        adj.dedup();
         let mut simple: Vec<u32> = adj.iter().map(|&(v, _)| v).collect();
-        simple.dedup(); und_simple.push(simple);
+        simple.dedup();
+        und_simple.push(simple);
     }
-    Ok(Graph { nodes, type_names, edges, und_simple, und_typed })
+    Ok(Graph {
+        nodes,
+        type_names,
+        edges,
+        und_simple,
+        und_typed,
+    })
 }
 fn series_from_input(input: &Value) -> Result<Vec<f64>, OrganelleError> {
-    let a = input["series"].as_array().ok_or_else(|| err("series required"))?;
-    if a.len() > 1_000_000 { return Err(err("series too long")); }
-    a.iter().map(|v| v.as_f64().filter(|x| x.is_finite()).ok_or_else(|| err("series must be finite numbers"))).collect()
+    let a = input["series"]
+        .as_array()
+        .ok_or_else(|| err("series required"))?;
+    if a.len() > 1_000_000 {
+        return Err(err("series too long"));
+    }
+    a.iter()
+        .map(|v| {
+            v.as_f64()
+                .filter(|x| x.is_finite())
+                .ok_or_else(|| err("series must be finite numbers"))
+        })
+        .collect()
 }
 use std::collections::{BTreeMap, HashMap, HashSet};
 pub struct ComponentsIter {
@@ -394,9 +467,7 @@ pub fn profile_components(
         let mut n_leaves = 0usize;
         let mut hubs: Vec<usize> = mem.clone();
         for &v in mem {
-            *type_counts
-                .entry(g.type_name(v).to_string())
-                .or_insert(0) += 1;
+            *type_counts.entry(g.type_name(v).to_string()).or_insert(0) += 1;
             if g.nodes[v].graph == GRAPH_CODE {
                 n_code += 1;
             } else {
@@ -488,9 +559,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let g = graph_from_input(input)?;
             let r = connected_components_iterative(&g);
             let dist = size_distribution(&r.sizes);
-            let bridges: HashSet<(u32, u32)> = input["bridges"].as_array()
-                .map(|a| a.iter().filter_map(|e| { let e = e.as_array()?;
-                    Some((e[0].as_u64()? as u32, e[1].as_u64()? as u32)) }).collect())
+            let bridges: HashSet<(u32, u32)> = input["bridges"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|e| {
+                            let e = e.as_array()?;
+                            Some((e[0].as_u64()? as u32, e[1].as_u64()? as u32))
+                        })
+                        .collect()
+                })
                 .unwrap_or_default();
             let top_k = input["top_k"].as_u64().unwrap_or(5) as usize;
             let profiles = profile_components(&g, &r.comp, &r.sizes, &bridges, top_k);
@@ -518,12 +596,27 @@ pub fn manifest() -> OrganelleManifest {
             algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
     }
 }
-pub struct Wrapped { manifest: OrganelleManifest }
-pub fn organelle() -> Arc<dyn Organelle> { Arc::new(Wrapped { manifest: manifest() }) }
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
 impl Organelle for Wrapped {
-    fn manifest(&self) -> OrganelleManifest { self.manifest.clone() }
-    fn handle(&self, _ctx: &CallContext, _host: &dyn HostRef, op: &str, input: Value)
-        -> Result<Value, OrganelleError> { handle_op(op, &input) }
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
 }
 #[cfg(test)]
 mod tests {

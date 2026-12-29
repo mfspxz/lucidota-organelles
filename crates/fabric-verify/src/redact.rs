@@ -35,7 +35,10 @@ struct QuantNode {
 enum NodeKind {
     Literal(char),
     Dot,
-    Class { ranges: Vec<(char, char)>, negated: bool },
+    Class {
+        ranges: Vec<(char, char)>,
+        negated: bool,
+    },
     /// `(a|b|c)`: alternation branches, each a node sequence.
     Group(Vec<Vec<QuantNode>>),
 }
@@ -724,9 +727,11 @@ mod tests {
 
     #[test]
     fn substring_pattern_works() {
-        let r = Redactor::new(vec![
-            RedactPattern::substring("internal-host", "db.internal.local").unwrap(),
-        ])
+        let r = Redactor::new(vec![RedactPattern::substring(
+            "internal-host",
+            "db.internal.local",
+        )
+        .unwrap()])
         .unwrap();
         let out = r.redact("connect db.internal.local:5432 ok");
         assert_eq!(out.redacted, "connect [REDACTED:internal-host]:5432 ok");
@@ -748,7 +753,10 @@ mod tests {
     fn multiple_occurrences_all_redacted_and_counted() {
         let r = Redactor::new(vec![RedactPattern::substring("tok", "TOKEN").unwrap()]).unwrap();
         let out = r.redact("TOKEN a TOKEN b TOKEN");
-        assert_eq!(out.redacted, "[REDACTED:tok] a [REDACTED:tok] b [REDACTED:tok]");
+        assert_eq!(
+            out.redacted,
+            "[REDACTED:tok] a [REDACTED:tok] b [REDACTED:tok]"
+        );
         assert_eq!(out.log.entries[0].count, 3);
     }
 

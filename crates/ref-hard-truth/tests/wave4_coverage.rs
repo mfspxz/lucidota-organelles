@@ -5,8 +5,12 @@ use serde_json::json;
 #[test]
 fn softmax_sums_to_one_and_orders() {
     let r = handle_op("softmax", &json!({"scores":[1.0,2.0,3.0]})).unwrap();
-    let p: Vec<f64> = r["probabilities"].as_array().unwrap()
-        .iter().map(|v| v.as_f64().unwrap()).collect();
+    let p: Vec<f64> = r["probabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_f64().unwrap())
+        .collect();
     assert!((p.iter().sum::<f64>() - 1.0).abs() < 1e-9);
     assert!(p[0] < p[1] && p[1] < p[2]);
     let r = handle_op("softmax", &json!({"scores":[]})).unwrap();
@@ -40,7 +44,11 @@ fn stable_hash_deterministic_and_sensitive() {
 fn words_and_persona_label() {
     let r = handle_op("words", &json!({"text":"the quick brown fox"})).unwrap();
     assert!(r["words"].as_array().unwrap().len() >= 4);
-    let r = handle_op("persona_label", &json!({"text":"lucidota lucidota operator"})).unwrap();
+    let r = handle_op(
+        "persona_label",
+        &json!({"text":"lucidota lucidota operator"}),
+    )
+    .unwrap();
     assert_eq!(r["label"], "lucidota");
     let r = handle_op("persona_label", &json!({"text":"nothing here"})).unwrap();
     assert_eq!(r["label"], "");
@@ -51,4 +59,6 @@ fn lsm_score_identical_vectors_is_one() {
     assert!((r["score"].as_f64().unwrap() - 1.0).abs() < 1e-6);
 }
 #[test]
-fn unknown_op_rejected() { assert!(handle_op("nope", &json!({})).is_err()); }
+fn unknown_op_rejected() {
+    assert!(handle_op("nope", &json!({})).is_err());
+}

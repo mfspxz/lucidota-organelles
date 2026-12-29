@@ -39,7 +39,14 @@ pub struct Correction {
 }
 
 impl Correction {
-    fn compute_hash(prev_hash: &str, id: u64, ts_utc: &str, rule: &str, category: &str, source: &str) -> String {
+    fn compute_hash(
+        prev_hash: &str,
+        id: u64,
+        ts_utc: &str,
+        rule: &str,
+        category: &str,
+        source: &str,
+    ) -> String {
         let mut h = Sha256::new();
         h.update(prev_hash.as_bytes());
         h.update(id.to_be_bytes());
@@ -50,10 +57,25 @@ impl Correction {
         hex(&h.finalize())
     }
 
-    fn new(id: u64, ts: DateTime<Utc>, rule: &str, category: &str, source: &str, prev_hash: &str) -> Self {
+    fn new(
+        id: u64,
+        ts: DateTime<Utc>,
+        rule: &str,
+        category: &str,
+        source: &str,
+        prev_hash: &str,
+    ) -> Self {
         let ts_utc = ts.format("%Y-%m-%dT%H:%M:%SZ").to_string();
         let hash = Self::compute_hash(prev_hash, id, &ts_utc, rule, category, source);
-        Self { id, ts_utc, rule: rule.into(), category: category.into(), source: source.into(), prev_hash: prev_hash.into(), hash }
+        Self {
+            id,
+            ts_utc,
+            rule: rule.into(),
+            category: category.into(),
+            source: source.into(),
+            prev_hash: prev_hash.into(),
+            hash,
+        }
     }
 }
 
@@ -103,10 +125,16 @@ impl CorrectionStore {
             f.sync_all()?;
             sync_parent(path)?;
         }
-        let mut store = Self { path: path.to_path_buf(), entries: Vec::new() };
+        let mut store = Self {
+            path: path.to_path_buf(),
+            entries: Vec::new(),
+        };
         store.load()?;
         if !store.verify_chain() {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "correction chain broken — tampering or corruption"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "correction chain broken — tampering or corruption",
+            ));
         }
         Ok(store)
     }
@@ -137,7 +165,14 @@ impl CorrectionStore {
             if c.prev_hash != prev {
                 return false;
             }
-            let want = Correction::compute_hash(&c.prev_hash, c.id, &c.ts_utc, &c.rule, &c.category, &c.source);
+            let want = Correction::compute_hash(
+                &c.prev_hash,
+                c.id,
+                &c.ts_utc,
+                &c.rule,
+                &c.category,
+                &c.source,
+            );
             if want != c.hash {
                 return false;
             }
@@ -149,36 +184,64 @@ impl CorrectionStore {
     /// Append a new correction. The rule is written to disk immediately (append-only).
     pub fn add(&mut self, rule: &str, category: &str, source: &str) -> io::Result<&Correction> {
         if rule.trim().is_empty() || category.trim().is_empty() || source.trim().is_empty() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "correction rule/category/source must be non-empty"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "correction rule/category/source must be non-empty",
+            ));
         }
         self.add_at(Utc::now(), rule, category, source)
     }
 
-    fn add_at(&mut self, ts: DateTime<Utc>, rule: &str, category: &str, source: &str) -> io::Result<&Correction> {
+    fn add_at(
+        &mut self,
+        ts: DateTime<Utc>,
+        rule: &str,
+        category: &str,
+        source: &str,
+    ) -> io::Result<&Correction> {
         // Inter-process lock across reload-tail + append + fsync: two
         // writers can no longer fork the chain, and an acked correction
         // survives a crash (sync_all before return).
         let lock_path = self.path.with_extension("jsonl.lock");
-        let lock_file = OpenOptions::new().create(true).write(true).open(&lock_path)?;
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .open(&lock_path)?;
         lock_file.lock()?;
         let result = (|| {
             // Reload under the lock: another writer may have appended
             // since this store opened; id/prev must extend the real tail.
-            let mut fresh = Self { path: self.path.clone(), entries: Vec::new() };
+            let mut fresh = Self {
+                path: self.path.clone(),
+                entries: Vec::new(),
+            };
             fresh.load()?;
             if !fresh.verify_chain() {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "correction chain broken — refusing to append"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "correction chain broken — refusing to append",
+                ));
             }
             // Torn tail (crash mid-append): refuse, never concatenate onto
             // a partial line and silently fork/corrupt the chain.
             let bytes = fs::read(&self.path)?;
             if !bytes.is_empty() && !bytes.ends_with(b"\n") {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "correction store torn tail — refusing to append"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "correction store torn tail — refusing to append",
+                ));
             }
             let id = fresh.entries.len() as u64;
-            let prev_hash = fresh.entries.last().map(|c| c.hash.clone()).unwrap_or_else(|| "GENESIS".into());
+            let prev_hash = fresh
+                .entries
+                .last()
+                .map(|c| c.hash.clone())
+                .unwrap_or_else(|| "GENESIS".into());
             let c = Correction::new(id, ts, rule, category, source, &prev_hash);
-            let mut f = OpenOptions::new().create(true).append(true).open(&self.path)?;
+            let mut f = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)?;
             writeln!(f, "{}", serde_json::to_string(&c).unwrap())?;
             f.sync_all()?;
             sync_parent(&self.path)?;
@@ -260,7 +323,9 @@ mod tests {
         let (_dir, mut s) = seeded();
         let ts = Utc.with_ymd_and_hms(2026, 10, 8, 12, 0, 0).unwrap();
         let prev_last_hash = s.list().last().unwrap().hash.clone();
-        let c = s.add_at(ts, "test rule", "discipline", "unit test").unwrap();
+        let c = s
+            .add_at(ts, "test rule", "discipline", "unit test")
+            .unwrap();
         assert_eq!(c.id, 10);
         assert_eq!(c.prev_hash, prev_last_hash);
         assert_eq!(s.len(), 11);

@@ -888,7 +888,9 @@ mod tests {
         let h = host();
         let path = tmp_sock("q8-live");
         let srv = spawn_server(h.clone(), &path).unwrap();
-        let err = spawn_server(h.clone(), &path).err().expect("hijack refused");
+        let err = spawn_server(h.clone(), &path)
+            .err()
+            .expect("hijack refused");
         assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
         assert!(err.to_string().contains("live socket"), "{err}");
         // Typed variant is guarded identically.
@@ -897,8 +899,15 @@ mod tests {
         // First server still serves on the original path.
         let resp = UnixClient::call(
             &path,
-            &req(1, &h, "test", &[], "tt", "transform",
-                 serde_json::json!({"text": "hi", "mode": "upper"})),
+            &req(
+                1,
+                &h,
+                "test",
+                &[],
+                "tt",
+                "transform",
+                serde_json::json!({"text": "hi", "mode": "upper"}),
+            ),
         )
         .unwrap();
         assert!(resp.ok, "{resp:?}");
@@ -939,8 +948,15 @@ mod tests {
         let srv = spawn_server(h.clone(), &path).unwrap();
         let resp = UnixClient::call(
             &path,
-            &req(1, &h, "test", &[], "tt", "transform",
-                 serde_json::json!({"text": "hi", "mode": "upper"})),
+            &req(
+                1,
+                &h,
+                "test",
+                &[],
+                "tt",
+                "transform",
+                serde_json::json!({"text": "hi", "mode": "upper"}),
+            ),
         )
         .unwrap();
         assert!(resp.ok, "{resp:?}");

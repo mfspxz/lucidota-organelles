@@ -10,62 +10,98 @@ use serde_json::Value;
 use std::sync::Arc;
 
 #[allow(dead_code)]
-fn err(msg: impl Into<String>) -> OrganelleError { OrganelleError::new("rejected", msg) }
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("number array required"))?
-        .iter().map(|x| x.as_f64().filter(|f| f.is_finite())
-            .ok_or_else(|| err("finite numbers required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("number array required"))?
+        .iter()
+        .map(|x| {
+            x.as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| err("finite numbers required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key].as_f64().filter(|f| f.is_finite())
+    input[key]
+        .as_f64()
+        .filter(|f| f.is_finite())
         .ok_or_else(|| err(format!("{key} required (finite number)")))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
-    if input.get(key).is_none() { Ok(default) } else { num(input, key) }
+    if input.get(key).is_none() {
+        Ok(default)
+    } else {
+        num(input, key)
+    }
 }
 #[allow(dead_code)]
 fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     let a = f64_list(v)?;
-    if a.len() != 2 { return Err(err("point must be [x, y]")); }
+    if a.len() != 2 {
+        return Err(err("point must be [x, y]"));
+    }
     Ok((a[0], a[1]))
 }
 
 #[allow(dead_code)]
 fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("matrix (array of number arrays) required"))?
-        .iter().map(|r| f64_list(r)).collect()
+    v.as_array()
+        .ok_or_else(|| err("matrix (array of number arrays) required"))?
+        .iter()
+        .map(|r| f64_list(r))
+        .collect()
 }
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("string array required"))?
-        .iter().map(|x| x.as_str().map(String::from)
-            .ok_or_else(|| err("string array required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("string array required"))?
+        .iter()
+        .map(|x| {
+            x.as_str()
+                .map(String::from)
+                .ok_or_else(|| err("string array required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key].as_str().map(String::from)
+    input[key]
+        .as_str()
+        .map(String::from)
         .ok_or_else(|| err(format!("{key} required (string)")))
 }
 #[allow(dead_code)]
 fn matvec(w: &[Vec<f64>], x: &[f64]) -> Vec<f64> {
-    w.iter().map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum()).collect()
+    w.iter()
+        .map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum())
+        .collect()
 }
 #[allow(dead_code)]
 fn matmul(a: &[Vec<f64>], b: &[Vec<f64>]) -> Vec<Vec<f64>> {
-    a.iter().map(|row| (0..b.first().map_or(0, |r| r.len()))
-        .map(|j| row.iter().zip(b).map(|(x, brow)| x * brow[j]).sum())
-        .collect()).collect()
+    a.iter()
+        .map(|row| {
+            (0..b.first().map_or(0, |r| r.len()))
+                .map(|j| row.iter().zip(b).map(|(x, brow)| x * brow[j]).sum())
+                .collect()
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn transpose(a: &[Vec<f64>]) -> Vec<Vec<f64>> {
     (0..a.first().map_or(0, |r| r.len()))
-        .map(|j| a.iter().map(|row| row[j]).collect()).collect()
+        .map(|j| a.iter().map(|row| row[j]).collect())
+        .collect()
 }
 #[allow(dead_code)]
-fn dot(a: &[f64], b: &[f64]) -> f64 { a.iter().zip(b).map(|(x, y)| x * y).sum() }
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
 
 fn hoeffding_bound(r: f64, delta: f64, n: i64) -> Result<f64, OrganelleError> {
     if r <= 0.0 || !(delta > 0.0 && delta < 1.0) || n <= 0 {
@@ -73,36 +109,55 @@ fn hoeffding_bound(r: f64, delta: f64, n: i64) -> Result<f64, OrganelleError> {
     }
     Ok(((r * r * (1.0 / delta).ln()) / (2.0 * n as f64)).sqrt())
 }
-fn should_split(best: f64, second: f64, r: f64, delta: f64, n: i64, tie: f64)
-    -> Result<Value, OrganelleError> {
+fn should_split(
+    best: f64,
+    second: f64,
+    r: f64,
+    delta: f64,
+    n: i64,
+    tie: f64,
+) -> Result<Value, OrganelleError> {
     let eps = hoeffding_bound(r, delta, n)?;
     let gap = best - second;
     let split = gap > eps || eps < tie;
-    let reason = if gap > eps { "gap_exceeds_bound" }
-        else if eps < tie { "tie_threshold" } else { "wait" };
+    let reason = if gap > eps {
+        "gap_exceeds_bound"
+    } else if eps < tie {
+        "tie_threshold"
+    } else {
+        "wait"
+    };
     Ok(serde_json::json!({"should_split": split, "epsilon": eps,
         "gain_gap": gap, "reason": reason}))
 }
 fn impurity(counts: &[f64]) -> f64 {
     let total: f64 = counts.iter().sum();
-    if total == 0.0 { return 0.0; }
+    if total == 0.0 {
+        return 0.0;
+    }
     1.0 - counts.iter().map(|c| (c / total).powi(2)).sum::<f64>()
 }
 fn gain(parent: &[f64], left: &[f64], right: &[f64]) -> f64 {
     let n_parent: f64 = parent.iter().sum();
-    if n_parent == 0.0 { return 0.0; }
+    if n_parent == 0.0 {
+        return 0.0;
+    }
     impurity(parent)
         - (left.iter().sum::<f64>() / n_parent) * impurity(left)
         - (right.iter().sum::<f64>() / n_parent) * impurity(right)
 }
 fn gains(input: &Value) -> Result<Vec<(String, f64)>, OrganelleError> {
     let parent = f64_list(&input["parent"])?;
-    let splits = input["splits"].as_object().ok_or_else(|| err("splits required"))?;
+    let splits = input["splits"]
+        .as_object()
+        .ok_or_else(|| err("splits required"))?;
     // JSON object iteration sorted-key (Python insertion order adaptation).
     let mut out = Vec::new();
     for (attr, pair) in splits {
-        out.push((attr.clone(),
-                  gain(&parent, &f64_list(&pair[0])?, &f64_list(&pair[1])?)));
+        out.push((
+            attr.clone(),
+            gain(&parent, &f64_list(&pair[0])?, &f64_list(&pair[1])?),
+        ));
     }
     Ok(out)
 }
@@ -112,10 +167,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             num(input, "r")?, num(input, "delta")?,
             input["n"].as_i64().ok_or_else(|| err("n required"))?)?})),
         "should_split" => should_split(
-            num(input, "best_gain")?, num(input, "second_best_gain")?,
-            num(input, "r")?, num(input, "delta")?,
+            num(input, "best_gain")?,
+            num(input, "second_best_gain")?,
+            num(input, "r")?,
+            num(input, "delta")?,
             input["n"].as_i64().ok_or_else(|| err("n required"))?,
-            num_or(input, "tie_threshold", 0.05)?),
+            num_or(input, "tie_threshold", 0.05)?,
+        ),
         "gini_coefficient" => {
             let mut xs = f64_list(&input["values"])?;
             xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -123,10 +181,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if xs.is_empty() || sum == 0.0 {
                 return Ok(serde_json::json!({"gini": 0.0}));
             }
-            if xs[0] < 0.0 { return Err(err("values must be non-negative")); }
+            if xs[0] < 0.0 {
+                return Err(err("values must be non-negative"));
+            }
             let n = xs.len() as f64;
-            let g: f64 = xs.iter().enumerate()
-                .map(|(i, x)| (2.0 * (i + 1) as f64 - n - 1.0) * x).sum::<f64>()
+            let g: f64 = xs
+                .iter()
+                .enumerate()
+                .map(|(i, x)| (2.0 * (i + 1) as f64 - n - 1.0) * x)
+                .sum::<f64>()
                 / (n * sum);
             Ok(serde_json::json!({"gini": g}))
         }
@@ -136,8 +199,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             &f64_list(&input["parent"])?, &f64_list(&input["left"])?,
             &f64_list(&input["right"])?)})),
         "gains" => {
-            let obj: serde_json::Map<String, Value> = gains(input)?.into_iter()
-                .map(|(k, v)| (k, serde_json::json!(v))).collect();
+            let obj: serde_json::Map<String, Value> = gains(input)?
+                .into_iter()
+                .map(|(k, v)| (k, serde_json::json!(v)))
+                .collect();
             Ok(serde_json::json!({"gains": Value::Object(obj)}))
         }
         "hybrid" => {
@@ -154,13 +219,20 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let second = if sorted.len() > 1 { sorted[1].1 } else { 0.0 };
             let k = parent.len();
             let max_gain = if k > 0 { 1.0 - 1.0 / k as f64 } else { 1.0 };
-            let mut decision = should_split(best_gain, second, max_gain,
+            let mut decision = should_split(
+                best_gain,
+                second,
+                max_gain,
                 num_or(input, "delta", 1e-7)?,
                 input["n_samples"].as_i64().unwrap_or(1),
-                num_or(input, "tie_threshold", 0.05)?)?;
-            decision["chosen_attr"] = serde_json::json!(
-                if decision["should_split"].as_bool().unwrap_or(false)
-                    { best_attr } else { String::new() });
+                num_or(input, "tie_threshold", 0.05)?,
+            )?;
+            decision["chosen_attr"] =
+                serde_json::json!(if decision["should_split"].as_bool().unwrap_or(false) {
+                    best_attr
+                } else {
+                    String::new()
+                });
             Ok(decision)
         }
         "score" => {
@@ -199,12 +271,27 @@ Contract { op: "score".to_string(), description: "Gain + epsilon score".to_strin
             algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
     }
 }
-pub struct Wrapped { manifest: OrganelleManifest }
-pub fn organelle() -> Arc<dyn Organelle> { Arc::new(Wrapped { manifest: manifest() }) }
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
 impl Organelle for Wrapped {
-    fn manifest(&self) -> OrganelleManifest { self.manifest.clone() }
-    fn handle(&self, _ctx: &CallContext, _host: &dyn HostRef, op: &str, input: Value)
-        -> Result<Value, OrganelleError> { handle_op(op, &input) }
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
 }
 #[cfg(test)]
 mod tests {

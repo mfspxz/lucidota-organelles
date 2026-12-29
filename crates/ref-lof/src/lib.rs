@@ -7,120 +7,313 @@
 //! Fail-closed: k<1 or k>=n, ragged/non-finite points, exact duplicate
 //! points (reachability sum 0 => lrd undefined, reported not faked).
 use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
-use organelle_manifest::{Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence, MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM};
+use organelle_manifest::{
+    Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence,
+    MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
+};
 use serde_json::Value;
 use std::sync::Arc;
-fn err(m: impl Into<String>) -> OrganelleError { OrganelleError::new("rejected", m) }
+fn err(m: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", m)
+}
 
-pub struct Lof { pub lof: Vec<f64>, pub lrd: Vec<f64>, pub kdist: Vec<f64>, pub neighbors: Vec<Vec<usize>>, pub dist: Vec<Vec<f64>> }
+pub struct Lof {
+    pub lof: Vec<f64>,
+    pub lrd: Vec<f64>,
+    pub kdist: Vec<f64>,
+    pub neighbors: Vec<Vec<usize>>,
+    pub dist: Vec<Vec<f64>>,
+}
 pub fn parse_points(input: &Value) -> Result<(Vec<Vec<f64>>, usize), OrganelleError> {
-    let arr = input["points"].as_array().ok_or_else(|| err("points: array required"))?;
-    if arr.len() < 3 { return Err(err("points: at least 3 required")); }
-    let k = input["k"].as_u64().ok_or_else(|| err("k: integer required"))? as usize;
-    if k < 1 || k >= arr.len() { return Err(err("k: 1 <= k < n required")); }
-    let mut pts = Vec::new(); let mut dim = 0usize;
+    let arr = input["points"]
+        .as_array()
+        .ok_or_else(|| err("points: array required"))?;
+    if arr.len() < 3 {
+        return Err(err("points: at least 3 required"));
+    }
+    let k = input["k"]
+        .as_u64()
+        .ok_or_else(|| err("k: integer required"))? as usize;
+    if k < 1 || k >= arr.len() {
+        return Err(err("k: 1 <= k < n required"));
+    }
+    let mut pts = Vec::new();
+    let mut dim = 0usize;
     for p in arr {
-        let coords = p.as_array().ok_or_else(|| err("points[]: array required"))?;
-        if coords.is_empty() { return Err(err("points[]: non-empty required")); }
-        if dim == 0 { dim = coords.len(); } else if coords.len() != dim { return Err(err("points: ragged dimensions")); }
+        let coords = p
+            .as_array()
+            .ok_or_else(|| err("points[]: array required"))?;
+        if coords.is_empty() {
+            return Err(err("points[]: non-empty required"));
+        }
+        if dim == 0 {
+            dim = coords.len();
+        } else if coords.len() != dim {
+            return Err(err("points: ragged dimensions"));
+        }
         let mut v = Vec::new();
-        for c in coords { let x = c.as_f64().ok_or_else(|| err("points[][]: numeric required"))?;
-            if !x.is_finite() { return Err(err("points[][]: finite required")); } v.push(x); }
+        for c in coords {
+            let x = c
+                .as_f64()
+                .ok_or_else(|| err("points[][]: numeric required"))?;
+            if !x.is_finite() {
+                return Err(err("points[][]: finite required"));
+            }
+            v.push(x);
+        }
         pts.push(v);
     }
-    for i in 0..pts.len() { for j in i+1..pts.len() {
-        if pts[i] == pts[j] { return Err(err(format!("points: exact duplicates at {i},{j} (lrd undefined)"))); } } }
+    for i in 0..pts.len() {
+        for j in i + 1..pts.len() {
+            if pts[i] == pts[j] {
+                return Err(err(format!(
+                    "points: exact duplicates at {i},{j} (lrd undefined)"
+                )));
+            }
+        }
+    }
     Ok((pts, k))
 }
 pub fn compute(pts: &[Vec<f64>], k: usize) -> Result<Lof, OrganelleError> {
     let n = pts.len();
     let mut dist = vec![vec![0.0; n]; n];
-    for i in 0..n { for j in i+1..n {
-        let d = pts[i].iter().zip(&pts[j]).map(|(a, b)| (a - b).powi(2)).sum::<f64>().sqrt();
-        dist[i][j] = d; dist[j][i] = d;
-    } }
-    let mut kdist = vec![0.0; n]; let mut neighbors: Vec<Vec<usize>> = Vec::new();
+    for i in 0..n {
+        for j in i + 1..n {
+            let d = pts[i]
+                .iter()
+                .zip(&pts[j])
+                .map(|(a, b)| (a - b).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            dist[i][j] = d;
+            dist[j][i] = d;
+        }
+    }
+    let mut kdist = vec![0.0; n];
+    let mut neighbors: Vec<Vec<usize>> = Vec::new();
     for i in 0..n {
         let mut ds: Vec<f64> = (0..n).filter(|&j| j != i).map(|j| dist[i][j]).collect();
         ds.sort_by(|a, b| a.partial_cmp(b).unwrap());
         kdist[i] = ds[k - 1];
-        neighbors.push((0..n).filter(|&j| j != i && dist[i][j] <= kdist[i]).collect());
+        neighbors.push(
+            (0..n)
+                .filter(|&j| j != i && dist[i][j] <= kdist[i])
+                .collect(),
+        );
     }
     let mut lrd = vec![0.0; n];
     for i in 0..n {
         let s: f64 = neighbors[i].iter().map(|&o| kdist[o].max(dist[i][o])).sum();
-        if s == 0.0 { return Err(err("lrd undefined: zero reachability sum")); }
+        if s == 0.0 {
+            return Err(err("lrd undefined: zero reachability sum"));
+        }
         lrd[i] = neighbors[i].len() as f64 / s;
     }
-    let lof: Vec<f64> = (0..n).map(|i|
-        neighbors[i].iter().map(|&o| lrd[o]).sum::<f64>() / neighbors[i].len() as f64 / lrd[i]).collect();
-    Ok(Lof { lof, lrd, kdist, neighbors, dist })
+    let lof: Vec<f64> = (0..n)
+        .map(|i| {
+            neighbors[i].iter().map(|&o| lrd[o]).sum::<f64>() / neighbors[i].len() as f64 / lrd[i]
+        })
+        .collect();
+    Ok(Lof {
+        lof,
+        lrd,
+        kdist,
+        neighbors,
+        dist,
+    })
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "score" => {
-            let (pts, k) = parse_points(input)?; let r = compute(&pts, k)?;
-            let mut rows: Vec<Value> = (0..pts.len()).map(|i| serde_json::json!(
+            let (pts, k) = parse_points(input)?;
+            let r = compute(&pts, k)?;
+            let mut rows: Vec<Value> = (0..pts.len())
+                .map(|i| {
+                    serde_json::json!(
                 {"index": i, "lof": r.lof[i], "lrd": r.lrd[i], "k_distance": r.kdist[i],
-                 "neighbor_count": r.neighbors[i].len()})).collect();
-            rows.sort_by(|x, y| y["lof"].as_f64().unwrap().partial_cmp(&x["lof"].as_f64().unwrap()).unwrap()
-                .then(x["index"].as_u64().cmp(&y["index"].as_u64())));
+                 "neighbor_count": r.neighbors[i].len()})
+                })
+                .collect();
+            rows.sort_by(|x, y| {
+                y["lof"]
+                    .as_f64()
+                    .unwrap()
+                    .partial_cmp(&x["lof"].as_f64().unwrap())
+                    .unwrap()
+                    .then(x["index"].as_u64().cmp(&y["index"].as_u64()))
+            });
             Ok(serde_json::json!({"scores": rows, "n": pts.len(), "k": k,
                 "max_lof": rows[0]["lof"], "max_index": rows[0]["index"]}))
         }
         "explain" => {
-            let (pts, k) = parse_points(input)?; let r = compute(&pts, k)?;
-            let i = input["index"].as_u64().ok_or_else(|| err("index: integer required"))? as usize;
-            if i >= pts.len() { return Err(err("index: out of range")); }
-            let nb: Vec<Value> = r.neighbors[i].iter().map(|&o| serde_json::json!(
+            let (pts, k) = parse_points(input)?;
+            let r = compute(&pts, k)?;
+            let i = input["index"]
+                .as_u64()
+                .ok_or_else(|| err("index: integer required"))? as usize;
+            if i >= pts.len() {
+                return Err(err("index: out of range"));
+            }
+            let nb: Vec<Value> = r.neighbors[i]
+                .iter()
+                .map(|&o| {
+                    serde_json::json!(
                 {"index": o, "distance": r.dist[i][o], "reachability": r.kdist[o].max(r.dist[i][o]),
-                 "neighbor_k_distance": r.kdist[o], "neighbor_lrd": r.lrd[o]})).collect();
-            Ok(serde_json::json!({"index": i, "lof": r.lof[i], "lrd": r.lrd[i],
-                "k_distance": r.kdist[i], "k": k, "neighbors": nb}))
+                 "neighbor_k_distance": r.kdist[o], "neighbor_lrd": r.lrd[o]})
+                })
+                .collect();
+            Ok(
+                serde_json::json!({"index": i, "lof": r.lof[i], "lrd": r.lrd[i],
+                "k_distance": r.kdist[i], "k": k, "neighbors": nb}),
+            )
         }
         _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
-        schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "lof".to_string(), codon: "lo".to_string(),
-        version: "1.0.0".to_string(), description: "Local Outlier Factor (Breunig et al. 2000), exact euclidean".to_string(),
-        contracts: vec![Contract { op: "score".to_string(), description: "LOF score for every point".to_string(), input_schema: serde_json::json!({"type":"object","required":["points","k"]}), mutation_class: None, required_capability: None },
-            Contract { op: "explain".to_string(), description: "Neighbor/reachability breakdown for one point".to_string(), input_schema: serde_json::json!({"type":"object","required":["points","k","index"]}), mutation_class: None, required_capability: None }],
-        authority: Authority { mutation_class: MutationClass::ReadOnly, declared_valence: Valence::Proven, required_capability: None, granted_capabilities: vec![] },
+        schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
+        name: "lof".to_string(),
+        codon: "lo".to_string(),
+        version: "1.0.0".to_string(),
+        description: "Local Outlier Factor (Breunig et al. 2000), exact euclidean".to_string(),
+        contracts: vec![
+            Contract {
+                op: "score".to_string(),
+                description: "LOF score for every point".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["points","k"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "explain".to_string(),
+                description: "Neighbor/reachability breakdown for one point".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["points","k","index"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+        ],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
         transports: Transport::all().to_vec(),
-        receipt_policy: ReceiptPolicy { content_addressed: true, algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
     }
 }
-pub struct Wrapped { manifest: OrganelleManifest }
-pub fn organelle() -> Arc<dyn Organelle> { Arc::new(Wrapped { manifest: manifest() }) }
-impl Organelle for Wrapped {
-    fn manifest(&self) -> OrganelleManifest { self.manifest.clone() }
-    fn handle(&self, _c: &CallContext, _h: &dyn HostRef, op: &str, input: Value) -> Result<Value, OrganelleError> { handle_op(op, &input) }
+pub struct Wrapped {
+    manifest: OrganelleManifest,
 }
-#[cfg(test)] mod tests { use super::*;
-    fn cluster_outlier() -> Value { // tight 2D cluster + far point at index 6
-        serde_json::json!({"points":[[0.0,0.0],[0.1,0.0],[0.0,0.1],[0.1,0.1],[0.05,0.05],[0.15,0.05],[10.0,10.0]],"k":3}) }
-    #[test] fn manifest_validates(){ assert!(organelle_manifest::validate_manifest_json(&serde_json::to_value(manifest()).unwrap()).is_ok()); }
-    #[test] fn outlier_scores_highest(){ let o = handle_op("score", &cluster_outlier()).unwrap();
-        assert_eq!(o["max_index"], 6); assert!(o["max_lof"].as_f64().unwrap() > 5.0, "{}", o["max_lof"]);
-        for r in o["scores"].as_array().unwrap() { if r["index"] != 6 {
-            assert!(r["lof"].as_f64().unwrap() < 2.0); } } }
-    #[test] fn uniform_grid_lof_near_one(){ // 3x3 grid spacing 1, k=4: center lof exactly ~1
-        let mut pts = Vec::new(); for x in 0..3 { for y in 0..3 { pts.push(serde_json::json!([x as f64, y as f64])); } }
-        let o = handle_op("explain", &serde_json::json!({"points":pts,"k":4,"index":4})).unwrap();
-        assert!((o["lof"].as_f64().unwrap() - 1.0).abs() < 0.35, "{}", o["lof"]); }
-    #[test] fn explain_neighbors_match_k(){ let mut v = cluster_outlier(); v["index"] = serde_json::json!(0);
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
+impl Organelle for Wrapped {
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _c: &CallContext,
+        _h: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn cluster_outlier() -> Value {
+        // tight 2D cluster + far point at index 6
+        serde_json::json!({"points":[[0.0,0.0],[0.1,0.0],[0.0,0.1],[0.1,0.1],[0.05,0.05],[0.15,0.05],[10.0,10.0]],"k":3})
+    }
+    #[test]
+    fn manifest_validates() {
+        assert!(organelle_manifest::validate_manifest_json(
+            &serde_json::to_value(manifest()).unwrap()
+        )
+        .is_ok());
+    }
+    #[test]
+    fn outlier_scores_highest() {
+        let o = handle_op("score", &cluster_outlier()).unwrap();
+        assert_eq!(o["max_index"], 6);
+        assert!(o["max_lof"].as_f64().unwrap() > 5.0, "{}", o["max_lof"]);
+        for r in o["scores"].as_array().unwrap() {
+            if r["index"] != 6 {
+                assert!(r["lof"].as_f64().unwrap() < 2.0);
+            }
+        }
+    }
+    #[test]
+    fn uniform_grid_lof_near_one() {
+        // 3x3 grid spacing 1, k=4: center lof exactly ~1
+        let mut pts = Vec::new();
+        for x in 0..3 {
+            for y in 0..3 {
+                pts.push(serde_json::json!([x as f64, y as f64]));
+            }
+        }
+        let o = handle_op(
+            "explain",
+            &serde_json::json!({"points":pts,"k":4,"index":4}),
+        )
+        .unwrap();
+        assert!(
+            (o["lof"].as_f64().unwrap() - 1.0).abs() < 0.35,
+            "{}",
+            o["lof"]
+        );
+    }
+    #[test]
+    fn explain_neighbors_match_k() {
+        let mut v = cluster_outlier();
+        v["index"] = serde_json::json!(0);
         let o = handle_op("explain", &v).unwrap();
-        assert_eq!(o["index"], 0); assert!(o["neighbors"].as_array().unwrap().len() >= 3); }
-    #[test] fn ties_all_neighbors(){ // square corners, k=1: each corner has 2 neighbors at kdist=1 (tie)
-        let o = handle_op("score", &serde_json::json!(
-            {"points":[[0.0,0.0],[1.0,0.0],[0.0,1.0],[1.0,1.0]],"k":1})).unwrap();
-        for r in o["scores"].as_array().unwrap() { assert_eq!(r["neighbor_count"], 2);
-            assert!((r["lof"].as_f64().unwrap() - 1.0).abs() < 1e-12); } }
-    #[test] fn fail_closed(){ assert!(handle_op("score", &serde_json::json!({"points":[[0.0],[1.0]],"k":1})).is_err());
-        assert!(handle_op("score", &serde_json::json!({"points":[[0.0],[1.0],[2.0]],"k":3})).is_err());
-        assert!(handle_op("score", &serde_json::json!({"points":[[0.0],[0.0],[2.0]],"k":1})).is_err()); // duplicates
-        assert!(handle_op("score", &serde_json::json!({"points":[[0.0,1.0],[1.0],[2.0,3.0]],"k":1})).is_err()); // ragged
-        assert!(handle_op("x", &serde_json::json!({})).is_err()); }
+        assert_eq!(o["index"], 0);
+        assert!(o["neighbors"].as_array().unwrap().len() >= 3);
+    }
+    #[test]
+    fn ties_all_neighbors() {
+        // square corners, k=1: each corner has 2 neighbors at kdist=1 (tie)
+        let o = handle_op(
+            "score",
+            &serde_json::json!(
+            {"points":[[0.0,0.0],[1.0,0.0],[0.0,1.0],[1.0,1.0]],"k":1}),
+        )
+        .unwrap();
+        for r in o["scores"].as_array().unwrap() {
+            assert_eq!(r["neighbor_count"], 2);
+            assert!((r["lof"].as_f64().unwrap() - 1.0).abs() < 1e-12);
+        }
+    }
+    #[test]
+    fn fail_closed() {
+        assert!(handle_op("score", &serde_json::json!({"points":[[0.0],[1.0]],"k":1})).is_err());
+        assert!(handle_op(
+            "score",
+            &serde_json::json!({"points":[[0.0],[1.0],[2.0]],"k":3})
+        )
+        .is_err());
+        assert!(handle_op(
+            "score",
+            &serde_json::json!({"points":[[0.0],[0.0],[2.0]],"k":1})
+        )
+        .is_err()); // duplicates
+        assert!(handle_op(
+            "score",
+            &serde_json::json!({"points":[[0.0,1.0],[1.0],[2.0,3.0]],"k":1})
+        )
+        .is_err()); // ragged
+        assert!(handle_op("x", &serde_json::json!({})).is_err());
+    }
 }

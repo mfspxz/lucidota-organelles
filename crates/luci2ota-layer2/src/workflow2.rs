@@ -153,7 +153,10 @@ pub enum NodeKind {
 #[serde(deny_unknown_fields)]
 pub enum PortSource {
     WorkflowInput(String),
-    NodeOutput { node: String, port: String },
+    NodeOutput {
+        node: String,
+        port: String,
+    },
     Literal(serde_json::Value),
     /// A loop-carried port, referenceable from inside a loop body.
     LoopCarried(String),
@@ -856,7 +859,9 @@ impl<'a> Ctx<'a> {
                 workflow: self.workflow.to_string(),
                 node: from_node.to_string(),
                 port: String::new(),
-                detail: format!("literal {v} has no source type; checked against the port directly"),
+                detail: format!(
+                    "literal {v} has no source type; checked against the port directly"
+                ),
             }),
             PortSource::LoopCarried(name) => match scope {
                 Scope::LoopBody { carried } => carried
@@ -1087,7 +1092,12 @@ impl<'a> Ctx<'a> {
                 return Err(self.dup("node id", &n.id));
             }
             let mut ports: HashSet<&str> = HashSet::new();
-            for p in n.inputs.iter().map(|p| &p.name).chain(n.outputs.iter().map(|p| &p.name)) {
+            for p in n
+                .inputs
+                .iter()
+                .map(|p| &p.name)
+                .chain(n.outputs.iter().map(|p| &p.name))
+            {
                 if !ports.insert(p.as_str()) {
                     return Err(self.dup("port name", p));
                 }
@@ -1233,7 +1243,12 @@ impl<'a> Ctx<'a> {
                 }
             }
             // Schema references on this node's ports resolve.
-            for p in n.inputs.iter().map(|p| &p.ty).chain(n.outputs.iter().map(|p| &p.ty)) {
+            for p in n
+                .inputs
+                .iter()
+                .map(|p| &p.ty)
+                .chain(n.outputs.iter().map(|p| &p.ty))
+            {
                 fn refs(ctx: &Ctx, ty: &ValueType, node: &str) -> VResult<()> {
                     match ty {
                         ValueType::Record(name) => {
@@ -1320,14 +1335,10 @@ impl<'a> Ctx<'a> {
                 }
             }
             for c in &n.catch {
-                let target = by_id.get(c.to.as_str()).ok_or_else(|| {
-                    self.unknown(&n.id, "catch target", &c.to)
-                })?;
-                if !target
-                    .inputs
-                    .iter()
-                    .any(|p| p.ty == ValueType::ErrorRecord)
-                {
+                let target = by_id
+                    .get(c.to.as_str())
+                    .ok_or_else(|| self.unknown(&n.id, "catch target", &c.to))?;
+                if !target.inputs.iter().any(|p| p.ty == ValueType::ErrorRecord) {
                     return Err(WorkflowErrorV2::FailureWiring {
                         workflow: wf.clone(),
                         node: n.id.clone(),
@@ -1411,11 +1422,13 @@ impl<'a> Ctx<'a> {
                 NodeKind::Check => {
                     // §7: exactly one subject input, Proposal<T>; outputs
                     // verdict: Verdict and verified: Verified<T>, same T.
-                    let subject = n.input("subject").ok_or_else(|| WorkflowErrorV2::CheckShape {
-                        workflow: wf.clone(),
-                        node: n.id.clone(),
-                        detail: "Check node has no `subject` input port".into(),
-                    })?;
+                    let subject =
+                        n.input("subject")
+                            .ok_or_else(|| WorkflowErrorV2::CheckShape {
+                                workflow: wf.clone(),
+                                node: n.id.clone(),
+                                detail: "Check node has no `subject` input port".into(),
+                            })?;
                     let inner = match &subject.ty {
                         ValueType::Proposal(t) => (**t).clone(),
                         _ => {
@@ -1435,9 +1448,9 @@ impl<'a> Ctx<'a> {
                     }
                     match &subject.sources[0] {
                         PortSource::NodeOutput { node, port } => {
-                            let src = by_id.get(node.as_str()).ok_or_else(|| {
-                                self.unknown(&n.id, "node", node)
-                            })?;
+                            let src = by_id
+                                .get(node.as_str())
+                                .ok_or_else(|| self.unknown(&n.id, "node", node))?;
                             if src.kind != NodeKind::Proposal {
                                 return Err(WorkflowErrorV2::CheckShape {
                                     workflow: wf.clone(),
@@ -1456,11 +1469,13 @@ impl<'a> Ctx<'a> {
                             })
                         }
                     }
-                    let verdict = n.output("verdict").ok_or_else(|| WorkflowErrorV2::CheckShape {
-                        workflow: wf.clone(),
-                        node: n.id.clone(),
-                        detail: "Check node has no `verdict` output port".into(),
-                    })?;
+                    let verdict =
+                        n.output("verdict")
+                            .ok_or_else(|| WorkflowErrorV2::CheckShape {
+                                workflow: wf.clone(),
+                                node: n.id.clone(),
+                                detail: "Check node has no `verdict` output port".into(),
+                            })?;
                     if verdict.ty != ValueType::Verdict {
                         return Err(WorkflowErrorV2::CheckShape {
                             workflow: wf.clone(),
@@ -1468,7 +1483,10 @@ impl<'a> Ctx<'a> {
                             detail: "`verdict` output is not Verdict-typed".into(),
                         });
                     }
-                    let verified_ok = n.outputs.iter().any(|o| o.ty == ValueType::Verified(Box::new(inner.clone())));
+                    let verified_ok = n
+                        .outputs
+                        .iter()
+                        .any(|o| o.ty == ValueType::Verified(Box::new(inner.clone())));
                     if !verified_ok {
                         return Err(WorkflowErrorV2::CheckShape {
                             workflow: wf.clone(),
@@ -1541,7 +1559,9 @@ impl<'a> Ctx<'a> {
                                 return Err(WorkflowErrorV2::ObligationIncomplete {
                                     workflow: wf.clone(),
                                     obligation: decl.obligation_id.clone(),
-                                    detail: "`verdict_in` must be wired from exactly one Verdict output".into(),
+                                    detail:
+                                        "`verdict_in` must be wired from exactly one Verdict output"
+                                            .into(),
                                 });
                             }
                             if let Some(s) = p.sources.first() {
@@ -1550,7 +1570,8 @@ impl<'a> Ctx<'a> {
                                     return Err(WorkflowErrorV2::ObligationIncomplete {
                                         workflow: wf.clone(),
                                         obligation: decl.obligation_id.clone(),
-                                        detail: "`verdict_in` source is not a Verdict output".into(),
+                                        detail: "`verdict_in` source is not a Verdict output"
+                                            .into(),
                                     });
                                 }
                             }
@@ -1558,7 +1579,10 @@ impl<'a> Ctx<'a> {
                             // verdict_in) must be wired if mandatory.
                             if decl.mandatory {
                                 for p in &n.inputs {
-                                    if p.name != "verdict_in" && p.sources.is_empty() && p.default.is_none() {
+                                    if p.name != "verdict_in"
+                                        && p.sources.is_empty()
+                                        && p.default.is_none()
+                                    {
                                         return Err(WorkflowErrorV2::ObligationIncomplete {
                                             workflow: wf.clone(),
                                             obligation: decl.obligation_id.clone(),
@@ -1581,11 +1605,14 @@ impl<'a> Ctx<'a> {
                     }
                 }
                 NodeKind::Loop => {
-                    let l = n.loop_spec.as_ref().ok_or_else(|| WorkflowErrorV2::BudgetError {
-                        workflow: wf.clone(),
-                        node: n.id.clone(),
-                        detail: "Loop node carries no loop_spec".into(),
-                    })?;
+                    let l = n
+                        .loop_spec
+                        .as_ref()
+                        .ok_or_else(|| WorkflowErrorV2::BudgetError {
+                            workflow: wf.clone(),
+                            node: n.id.clone(),
+                            detail: "Loop node carries no loop_spec".into(),
+                        })?;
                     // Check 12 (loop part).
                     match &l.max_iterations {
                         LoopBound::Literal(v) => {
@@ -1624,7 +1651,8 @@ impl<'a> Ctx<'a> {
                                     workflow: wf.clone(),
                                     node: n.id.clone(),
                                     port: c.name.clone(),
-                                    detail: "literal `init` does not match the carried port's type".into(),
+                                    detail: "literal `init` does not match the carried port's type"
+                                        .into(),
                                 });
                             }
                         } else {
@@ -1641,15 +1669,14 @@ impl<'a> Ctx<'a> {
                         }
                         match &c.next {
                             PortSource::NodeOutput { node, port } => {
-                                let bn = l
-                                    .body
-                                    .iter()
-                                    .find(|b| &b.id == node)
-                                    .ok_or_else(|| self.unknown(&n.id, "loop body node", node))?;
-                                let bt = bn
-                                    .output(port)
-                                    .map(|p| p.ty.clone())
-                                    .ok_or_else(|| self.unknown(&n.id, "loop body output port", port))?;
+                                let bn =
+                                    l.body.iter().find(|b| &b.id == node).ok_or_else(|| {
+                                        self.unknown(&n.id, "loop body node", node)
+                                    })?;
+                                let bt =
+                                    bn.output(port).map(|p| p.ty.clone()).ok_or_else(|| {
+                                        self.unknown(&n.id, "loop body output port", port)
+                                    })?;
                                 if bt != c.ty {
                                     return Err(WorkflowErrorV2::TypeMismatch {
                                         workflow: wf.clone(),
@@ -1665,7 +1692,8 @@ impl<'a> Ctx<'a> {
                                     workflow: wf.clone(),
                                     node: n.id.clone(),
                                     port: c.name.clone(),
-                                    detail: "carried port `next` must be a loop body node's output".into(),
+                                    detail: "carried port `next` must be a loop body node's output"
+                                        .into(),
                                 })
                             }
                         }
@@ -1676,7 +1704,9 @@ impl<'a> Ctx<'a> {
                                 workflow: wf.clone(),
                                 node: n.id.clone(),
                                 port: c.name.clone(),
-                                detail: "Loop node does not emit its carried port with the carried type".into(),
+                                detail:
+                                    "Loop node does not emit its carried port with the carried type"
+                                        .into(),
                             });
                         }
                     }
@@ -1705,7 +1735,9 @@ impl<'a> Ctx<'a> {
                     // Recurse: the body is a graph of its own.
                     self.validate_graph(
                         &l.body,
-                        Scope::LoopBody { carried: &l.carried },
+                        Scope::LoopBody {
+                            carried: &l.carried,
+                        },
                     )?;
                 }
                 NodeKind::Op | NodeKind::Exit => {}
@@ -1746,9 +1778,7 @@ impl<'a> Ctx<'a> {
             Scope::LoopBody { carried } => carried
                 .iter()
                 .filter_map(|c| match &c.next {
-                    PortSource::NodeOutput { node, port } => {
-                        Some((node.as_str(), port.as_str()))
-                    }
+                    PortSource::NodeOutput { node, port } => Some((node.as_str(), port.as_str())),
                     _ => None,
                 })
                 .collect(),

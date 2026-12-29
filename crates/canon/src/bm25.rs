@@ -94,7 +94,10 @@ mod tests {
         // No stemming: "cat" matches "cat", never "cats".
         let r = rank("cat", &docs());
         assert_eq!(r.len(), 2, "only the two cat docs match: {:?}", r);
-        assert!(!r.iter().any(|(i, _)| *i == 2), "quantum doc must not match");
+        assert!(
+            !r.iter().any(|(i, _)| *i == 2),
+            "quantum doc must not match"
+        );
         // Higher tf wins at equal idf: doc with "cat cat" outranks "cat".
         let d2 = vec![
             tokenize("cat"),
@@ -114,7 +117,11 @@ mod tests {
             tokenize("quantum theory"),
         ];
         let r = rank("the quantum", &d);
-        assert_eq!(r[0].0, 2, "rare 'quantum' outranks ubiquitous 'the': {:?}", r);
+        assert_eq!(
+            r[0].0, 2,
+            "rare 'quantum' outranks ubiquitous 'the': {:?}",
+            r
+        );
     }
 
     #[test]

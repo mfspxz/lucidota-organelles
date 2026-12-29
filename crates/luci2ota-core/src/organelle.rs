@@ -23,8 +23,12 @@ fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
 fn de<T: serde::de::DeserializeOwned>(v: &Value, k: &str) -> Result<T, OrganelleError> {
-    serde_json::from_value(v.get(k).cloned().ok_or_else(|| err(format!("{k} required")))?)
-        .map_err(|e| err(format!("{k}: {e}")))
+    serde_json::from_value(
+        v.get(k)
+            .cloned()
+            .ok_or_else(|| err(format!("{k} required")))?,
+    )
+    .map_err(|e| err(format!("{k}: {e}")))
 }
 
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
@@ -37,7 +41,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 return Err(err("frames capped at 1024"));
             }
             let dial: ChattinessDial = match input.get("dial") {
-                Some(d) => serde_json::from_value(d.clone()).map_err(|e| err(format!("dial: {e}")))?,
+                Some(d) => {
+                    serde_json::from_value(d.clone()).map_err(|e| err(format!("dial: {e}")))?
+                }
                 None => ChattinessDial::Focused,
             };
             let mut q = ReadyQueue::new(max_items);
@@ -58,11 +64,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         // Row 191: HLC tick/observe (caller supplies wall time; no clock read).
         "hlc" => {
             let prev: HlcTimestamp = de(input, "prev")?;
-            let now = input["now_wall_ms"].as_u64().ok_or_else(|| err("now_wall_ms required"))?;
+            let now = input["now_wall_ms"]
+                .as_u64()
+                .ok_or_else(|| err("now_wall_ms required"))?;
             let out = match input.get("remote") {
                 Some(r) => {
-                    let remote: HlcTimestamp =
-                        serde_json::from_value(r.clone()).map_err(|e| err(format!("remote: {e}")))?;
+                    let remote: HlcTimestamp = serde_json::from_value(r.clone())
+                        .map_err(|e| err(format!("remote: {e}")))?;
                     HlcTimestamp::observe(prev, remote, now)
                 }
                 None => HlcTimestamp::tick(prev, now),
@@ -114,15 +122,22 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         // Row 191: byte-bounded working-set hydrate/evict batch.
         "working_set" => {
-            let max_bytes = input["max_bytes"].as_u64().unwrap_or(4096).clamp(1, 1_048_576) as usize;
-            let entries = input["entries"].as_array().ok_or_else(|| err("entries required"))?;
+            let max_bytes = input["max_bytes"]
+                .as_u64()
+                .unwrap_or(4096)
+                .clamp(1, 1_048_576) as usize;
+            let entries = input["entries"]
+                .as_array()
+                .ok_or_else(|| err("entries required"))?;
             if entries.len() > 256 {
                 return Err(err("entries capped at 256"));
             }
             let mut cache = WorkingSetCache::new(max_bytes);
             let mut hydrated = 0usize;
             for e in entries {
-                let text = e["text"].as_str().ok_or_else(|| err("entry.text required"))?;
+                let text = e["text"]
+                    .as_str()
+                    .ok_or_else(|| err("entry.text required"))?;
                 let signals: HydrationSignals = serde_json::from_value(
                     e.get("signals").cloned().unwrap_or_else(|| {
                         json!({"semantic_relevance":0.0,"recency":0.0,"deadline_urgency":0.0,"active_matter_match":0.0})
@@ -130,7 +145,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 )
                 .map_err(|x| err(format!("signals: {x}")))?;
                 let digest = ContentDigest::hash_bytes(text.as_bytes());
-                if cache.hydrate(digest, e["matter_id"].as_str().map(str::to_string), signals, text.as_bytes().to_vec()) {
+                if cache.hydrate(
+                    digest,
+                    e["matter_id"].as_str().map(str::to_string),
+                    signals,
+                    text.as_bytes().to_vec(),
+                ) {
                     hydrated += 1;
                 }
             }
@@ -139,7 +159,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .into_iter()
                 .map(|(d, m, score, len)| json!({"digest_hex": d.to_hex(), "matter_id": m, "score": score, "byte_len": len}))
                 .collect();
-            Ok(json!({"hydrated": hydrated, "used_bytes": cache.used_bytes(), "inventory": inventory}))
+            Ok(
+                json!({"hydrated": hydrated, "used_bytes": cache.used_bytes(), "inventory": inventory}),
+            )
         }
         _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
@@ -190,13 +212,21 @@ pub struct Wrapped {
     manifest: OrganelleManifest,
 }
 pub fn organelle() -> Arc<dyn Organelle> {
-    Arc::new(Wrapped { manifest: manifest() })
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
 }
 impl Organelle for Wrapped {
     fn manifest(&self) -> OrganelleManifest {
         self.manifest.clone()
     }
-    fn handle(&self, _c: &CallContext, _h: &dyn HostRef, op: &str, input: Value) -> Result<Value, OrganelleError> {
+    fn handle(
+        &self,
+        _c: &CallContext,
+        _h: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
         handle_op(op, &input)
     }
 }
@@ -206,7 +236,10 @@ mod tests {
     use super::*;
     #[test]
     fn manifest_validates() {
-        assert!(organelle_manifest::validate_manifest_json(&serde_json::to_value(manifest()).unwrap()).is_ok());
+        assert!(organelle_manifest::validate_manifest_json(
+            &serde_json::to_value(manifest()).unwrap()
+        )
+        .is_ok());
     }
     #[test]
     fn ops_roundtrip_and_fail_closed() {
@@ -218,10 +251,18 @@ mod tests {
         ]})).unwrap();
         assert_eq!(q["drained"][0]["text"], "hi");
         assert_eq!(q["dropped"], 1);
-        let h = handle_op("hlc", &json!({"prev": {"wall_ms": 5, "logical": 2}, "now_wall_ms": 5})).unwrap();
+        let h = handle_op(
+            "hlc",
+            &json!({"prev": {"wall_ms": 5, "logical": 2}, "now_wall_ms": 5}),
+        )
+        .unwrap();
         assert_eq!(h["logical"], 3);
-        let l = handle_op("lifecycle", &json!({"state": {"state": "unassigned"},
-            "event": {"event": "assign_workflow", "workflow_id": "w1", "execution_id": "e1"}})).unwrap();
+        let l = handle_op(
+            "lifecycle",
+            &json!({"state": {"state": "unassigned"},
+            "event": {"event": "assign_workflow", "workflow_id": "w1", "execution_id": "e1"}}),
+        )
+        .unwrap();
         assert_eq!(l["state"]["state"], "in_flight");
         assert_eq!(l["is_verified_done"], false);
         assert!(handle_op("digest", &json!({})).is_err());

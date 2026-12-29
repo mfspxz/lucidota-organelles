@@ -179,7 +179,8 @@ impl LockRegistry {
     /// authored and inserted via [`LockRegistry::insert`].
     pub fn with_go50() -> Self {
         let mut r = LockRegistry::default();
-        r.insert(OntologyLock::go50()).expect("embedded GO-50 lock is pinned");
+        r.insert(OntologyLock::go50())
+            .expect("embedded GO-50 lock is pinned");
         r
     }
 
@@ -2154,15 +2155,16 @@ mod tests {
         // mechanism. A test-only DO lock makes the same binding pass.
         // (This lock is a test fixture, NOT a canonical DO-25 lock.)
         let mut locks = LockRegistry::with_go50();
-        locks.insert(OntologyLock {
-            id: DO25_LOCK_ID.to_string(),
-            version: "test-1".to_string(),
-            status: "test-fixture".to_string(),
-            source: "test".to_string(),
-            source_sha256: "test".to_string(),
-            terms: ["GATE".to_string()].into_iter().collect(),
-        })
-        .unwrap();
+        locks
+            .insert(OntologyLock {
+                id: DO25_LOCK_ID.to_string(),
+                version: "test-1".to_string(),
+                status: "test-fixture".to_string(),
+                source: "test".to_string(),
+                source_sha256: "test".to_string(),
+                terms: ["GATE".to_string()].into_iter().collect(),
+            })
+            .unwrap();
         let mut m = good_v1("te");
         m.ontology.domain = vec!["GATE".to_string()];
         assert!(validate_manifest_v1(&m, &locks).is_ok());

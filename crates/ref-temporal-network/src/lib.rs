@@ -9,49 +9,84 @@
 //! Fail-closed: non-finite times, negative durations, empty node ids,
 //! self-events, end before start.
 use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
-use organelle_manifest::{Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence, MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM};
+use organelle_manifest::{
+    Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence,
+    MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
+};
 use serde_json::Value;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
-fn err(m: impl Into<String>) -> OrganelleError { OrganelleError::new("rejected", m) }
+fn err(m: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", m)
+}
 #[derive(Clone)]
-struct Event { from: String, to: String, time: f64, duration: f64 }
+struct Event {
+    from: String,
+    to: String,
+    time: f64,
+    duration: f64,
+}
 fn finite(v: &Value, what: &str) -> Result<f64, OrganelleError> {
-    let x = v.as_f64().ok_or_else(|| err(format!("{what}: numeric required")))?;
-    if !x.is_finite() { return Err(err(format!("{what}: finite required"))); }
+    let x = v
+        .as_f64()
+        .ok_or_else(|| err(format!("{what}: numeric required")))?;
+    if !x.is_finite() {
+        return Err(err(format!("{what}: finite required")));
+    }
     Ok(x)
 }
 fn node(v: &Value, what: &str) -> Result<String, OrganelleError> {
-    let s = v.as_str().ok_or_else(|| err(format!("{what}: string required")))?;
-    if s.is_empty() { return Err(err(format!("{what}: non-empty required"))); }
+    let s = v
+        .as_str()
+        .ok_or_else(|| err(format!("{what}: string required")))?;
+    if s.is_empty() {
+        return Err(err(format!("{what}: non-empty required")));
+    }
     Ok(s.to_string())
 }
 fn parse_events(input: &Value) -> Result<Vec<Event>, OrganelleError> {
-    let evs = input["events"].as_array().ok_or_else(|| err("events: array required"))?;
-    if evs.is_empty() { return Err(err("events: non-empty required")); }
+    let evs = input["events"]
+        .as_array()
+        .ok_or_else(|| err("events: array required"))?;
+    if evs.is_empty() {
+        return Err(err("events: non-empty required"));
+    }
     let mut out = Vec::with_capacity(evs.len());
     for e in evs {
         let from = node(&e["from"], "events[].from")?;
         let to = node(&e["to"], "events[].to")?;
-        if from == to { return Err(err("events[]: from != to required")); }
+        if from == to {
+            return Err(err("events[]: from != to required"));
+        }
         let time = finite(&e["time"], "events[].time")?;
         let duration = match e.get("duration") {
-            Some(v) => { let d = finite(v, "events[].duration")?;
-                if d < 0.0 { return Err(err("events[].duration: >=0 required")); } d }
+            Some(v) => {
+                let d = finite(v, "events[].duration")?;
+                if d < 0.0 {
+                    return Err(err("events[].duration: >=0 required"));
+                }
+                d
+            }
             None => 0.0,
         };
-        out.push(Event { from, to, time, duration });
+        out.push(Event {
+            from,
+            to,
+            time,
+            duration,
+        });
     }
     Ok(out)
 }
 /// Earliest ready-time per node + parent event index. FIFO (waiting
 /// allowed, duration >= 0) => first time a node leaves the min-heap
 /// its label is final.
-fn earliest(events: &[Event], source: &str, start: f64)
-    -> HashMap<String, (f64, Option<usize>)> {
+fn earliest(events: &[Event], source: &str, start: f64) -> HashMap<String, (f64, Option<usize>)> {
     let mut by_from: HashMap<&str, Vec<usize>> = HashMap::new();
-    for (i, e) in events.iter().enumerate() { by_from.entry(&e.from).or_default().push(i); }
+    for (i, e) in events.iter().enumerate() {
+        by_from.entry(&e.from).or_default().push(i);
+    }
     let mut best: HashMap<String, (f64, Option<usize>)> = HashMap::new();
     best.insert(source.to_string(), (start, None));
     // (ready_time bits via total_cmp wrapper, node) min-heap
@@ -59,7 +94,9 @@ fn earliest(events: &[Event], source: &str, start: f64)
     struct Key(f64, String);
     impl Eq for Key {}
     impl PartialOrd for Key {
-        fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> { Some(self.cmp(o)) }
+        fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(o))
+        }
     }
     impl Ord for Key {
         fn cmp(&self, o: &Self) -> std::cmp::Ordering {
@@ -70,11 +107,15 @@ fn earliest(events: &[Event], source: &str, start: f64)
     heap.push(Reverse(Key(start, source.to_string())));
     let mut settled: HashSet<String> = HashSet::new();
     while let Some(Reverse(Key(t, u))) = heap.pop() {
-        if !settled.insert(u.clone()) { continue; }
+        if !settled.insert(u.clone()) {
+            continue;
+        }
         if let Some(idxs) = by_from.get(u.as_str()) {
             for &i in idxs {
                 let e = &events[i];
-                if e.time < t { continue; } // departed before we were ready
+                if e.time < t {
+                    continue;
+                } // departed before we were ready
                 let arrival = e.time + e.duration;
                 let cur = best.get(&e.to).map(|v| v.0).unwrap_or(f64::INFINITY);
                 if arrival < cur {
@@ -121,29 +162,44 @@ pub fn reachable(input: &Value) -> Result<Value, OrganelleError> {
     let source = node(&input["source"], "source")?;
     let start = finite(&input["start_time"], "start_time")?;
     let end = match input.get("end_time") {
-        Some(v) => { let e = finite(v, "end_time")?;
-            if e < start { return Err(err("end_time must be >= start_time")); } e }
+        Some(v) => {
+            let e = finite(v, "end_time")?;
+            if e < start {
+                return Err(err("end_time must be >= start_time"));
+            }
+            e
+        }
         None => f64::INFINITY,
     };
     let best = earliest(&events, &source, start);
-    let mut rows: Vec<Value> = best.iter()
+    let mut rows: Vec<Value> = best
+        .iter()
         .filter(|(_, (t, _))| *t <= end)
         .map(|(n, (t, _))| serde_json::json!({"node": n, "earliest_arrival": t}))
         .collect();
-    rows.sort_by(|a, b| a["earliest_arrival"].as_f64().unwrap()
-        .total_cmp(&b["earliest_arrival"].as_f64().unwrap())
-        .then_with(|| a["node"].as_str().cmp(&b["node"].as_str())));
+    rows.sort_by(|a, b| {
+        a["earliest_arrival"]
+            .as_f64()
+            .unwrap()
+            .total_cmp(&b["earliest_arrival"].as_f64().unwrap())
+            .then_with(|| a["node"].as_str().cmp(&b["node"].as_str()))
+    });
     // Static reachability ignoring timestamps, for the temporal gap.
     let mut static_seen: HashSet<String> = HashSet::from([source.clone()]);
     let mut stack = vec![source.clone()];
     while let Some(u) = stack.pop() {
         for e in &events {
-            if e.from == u && static_seen.insert(e.to.clone()) { stack.push(e.to.clone()); }
+            if e.from == u && static_seen.insert(e.to.clone()) {
+                stack.push(e.to.clone());
+            }
         }
     }
     let temporal: HashSet<&str> = rows.iter().map(|r| r["node"].as_str().unwrap()).collect();
-    let mut static_only: Vec<&str> = static_seen.iter().map(|s| s.as_str())
-        .filter(|n| !temporal.contains(n)).collect();
+    let mut static_only: Vec<&str> = static_seen
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|n| !temporal.contains(n))
+        .collect();
     static_only.sort();
     Ok(serde_json::json!({"source": source, "start_time": start,
         "end_time": if end.is_finite() { serde_json::json!(end) } else { Value::Null },
@@ -169,50 +225,105 @@ pub fn manifest() -> OrganelleManifest {
         receipt_policy: ReceiptPolicy { content_addressed: true, algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
     }
 }
-pub struct Wrapped { manifest: OrganelleManifest }
-pub fn organelle() -> Arc<dyn Organelle> { Arc::new(Wrapped { manifest: manifest() }) }
-impl Organelle for Wrapped {
-    fn manifest(&self) -> OrganelleManifest { self.manifest.clone() }
-    fn handle(&self, _c: &CallContext, _h: &dyn HostRef, op: &str, input: Value) -> Result<Value, OrganelleError> { handle_op(op, &input) }
+pub struct Wrapped {
+    manifest: OrganelleManifest,
 }
-#[cfg(test)] mod tests { use super::*;
-    fn ev() -> Value { serde_json::json!([
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
+impl Organelle for Wrapped {
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _c: &CallContext,
+        _h: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn ev() -> Value {
+        serde_json::json!([
         {"from":"a","to":"b","time":10.0},
         {"from":"b","to":"c","time":1.0},
         {"from":"a","to":"c","time":12.0,"duration":2.0},
-        {"from":"c","to":"d","time":15.0}]) }
-    #[test] fn manifest_validates(){ assert!(organelle_manifest::validate_manifest_json(&serde_json::to_value(manifest()).unwrap()).is_ok()); }
-    #[test] fn decreasing_timestamps_not_a_path(){
+        {"from":"c","to":"d","time":15.0}])
+    }
+    #[test]
+    fn manifest_validates() {
+        assert!(organelle_manifest::validate_manifest_json(
+            &serde_json::to_value(manifest()).unwrap()
+        )
+        .is_ok());
+    }
+    #[test]
+    fn decreasing_timestamps_not_a_path() {
         // static a->b->c exists but b->c departs at 1 < arrival 10; direct a->c arrives 14
-        let o = earliest_arrival(&serde_json::json!({"events":ev(),"source":"a","target":"c","start_time":0.0})).unwrap();
+        let o = earliest_arrival(
+            &serde_json::json!({"events":ev(),"source":"a","target":"c","start_time":0.0}),
+        )
+        .unwrap();
         assert_eq!(o["reachable"], true);
         assert_eq!(o["arrival_time"], 14.0);
-        assert_eq!(o["hops"], 1); }
-    #[test] fn waiting_and_duration(){
-        let o = earliest_arrival(&serde_json::json!({"events":ev(),"source":"a","target":"d","start_time":0.0})).unwrap();
+        assert_eq!(o["hops"], 1);
+    }
+    #[test]
+    fn waiting_and_duration() {
+        let o = earliest_arrival(
+            &serde_json::json!({"events":ev(),"source":"a","target":"d","start_time":0.0}),
+        )
+        .unwrap();
         assert_eq!(o["arrival_time"], 15.0);
-        assert_eq!(o["path"].as_array().unwrap().len(), 2); }
-    #[test] fn unreachable_temporally(){
+        assert_eq!(o["path"].as_array().unwrap().len(), 2);
+    }
+    #[test]
+    fn unreachable_temporally() {
         let o = earliest_arrival(&serde_json::json!({"events":[
             {"from":"a","to":"b","time":10.0},{"from":"b","to":"c","time":1.0}],
-            "source":"a","target":"c","start_time":0.0})).unwrap();
-        assert_eq!(o["reachable"], false); }
-    #[test] fn reachable_static_gap(){
-        let o = reachable(&serde_json::json!({"events":ev(),"source":"a","start_time":0.0,"end_time":13.0})).unwrap();
+            "source":"a","target":"c","start_time":0.0}))
+        .unwrap();
+        assert_eq!(o["reachable"], false);
+    }
+    #[test]
+    fn reachable_static_gap() {
+        let o = reachable(
+            &serde_json::json!({"events":ev(),"source":"a","start_time":0.0,"end_time":13.0}),
+        )
+        .unwrap();
         // b at 10 in window; c earliest 14 > 13 and d 15: both static-only in window
         assert_eq!(o["reachable_count"], 2);
-        assert_eq!(o["static_only"], serde_json::json!(["c","d"])); }
-    #[test] fn later_departure_can_win(){
+        assert_eq!(o["static_only"], serde_json::json!(["c", "d"]));
+    }
+    #[test]
+    fn later_departure_can_win() {
         // slow early edge vs fast late edge: FIFO earliest arrival picks arrival 6 not 100
         let o = earliest_arrival(&serde_json::json!({"events":[
             {"from":"a","to":"b","time":0.0,"duration":100.0},
             {"from":"a","to":"b","time":5.0,"duration":1.0}],
-            "source":"a","target":"b","start_time":0.0})).unwrap();
-        assert_eq!(o["arrival_time"], 6.0); }
-    #[test] fn fail_closed(){
-        assert!(earliest_arrival(&serde_json::json!({"events":[],"source":"a","target":"b","start_time":0.0})).is_err());
+            "source":"a","target":"b","start_time":0.0}))
+        .unwrap();
+        assert_eq!(o["arrival_time"], 6.0);
+    }
+    #[test]
+    fn fail_closed() {
+        assert!(earliest_arrival(
+            &serde_json::json!({"events":[],"source":"a","target":"b","start_time":0.0})
+        )
+        .is_err());
         assert!(earliest_arrival(&serde_json::json!({"events":[{"from":"a","to":"a","time":0.0}],"source":"a","target":"b","start_time":0.0})).is_err());
         assert!(earliest_arrival(&serde_json::json!({"events":[{"from":"a","to":"b","time":0.0,"duration":-1.0}],"source":"a","target":"b","start_time":0.0})).is_err());
-        assert!(reachable(&serde_json::json!({"events":ev(),"source":"a","start_time":5.0,"end_time":1.0})).is_err());
-        assert!(handle_op("x", &serde_json::json!({})).is_err()); }
+        assert!(reachable(
+            &serde_json::json!({"events":ev(),"source":"a","start_time":5.0,"end_time":1.0})
+        )
+        .is_err());
+        assert!(handle_op("x", &serde_json::json!({})).is_err());
+    }
 }

@@ -279,7 +279,12 @@ impl Input {
         }
     }
 
-    pub fn not_known(name: &str, kind: NotKnownKind, reason: &str, provenance: Provenance) -> Input {
+    pub fn not_known(
+        name: &str,
+        kind: NotKnownKind,
+        reason: &str,
+        provenance: Provenance,
+    ) -> Input {
         Input {
             name: name.to_string(),
             val: Val::not_known(kind, reason),
@@ -341,8 +346,7 @@ impl Computation {
         let v = serde_json::to_value(&self).expect("Computation serialises");
         let mut obj = v.as_object().cloned().expect("Computation is an object");
         obj.remove("id");
-        let canon = serde_json::to_string(&serde_json::Value::Object(obj))
-            .expect("canonical JSON");
+        let canon = serde_json::to_string(&serde_json::Value::Object(obj)).expect("canonical JSON");
         use sha2::{Digest, Sha256};
         let mut h = Sha256::new();
         h.update(canon.as_bytes());

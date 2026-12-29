@@ -143,11 +143,13 @@ fn contracts_kernel_flag_earned_by_real_signature() {
 
 #[test]
 fn row30_bound_verdict_replay_across_context_refused() {
-    use ref_verified_context::{
-        sign_verdict_bound, verify_signed_verdict_bound, VerdictBinding,
-    };
+    use ref_verified_context::{sign_verdict_bound, verify_signed_verdict_bound, VerdictBinding};
     let ks = fast_keystore();
-    let verdict = gate("golden path regression gate passes on the proof kernel", "VERIFIED", true);
+    let verdict = gate(
+        "golden path regression gate passes on the proof kernel",
+        "VERIFIED",
+        true,
+    );
     let binding = VerdictBinding {
         purpose: "release-gate".into(),
         epoch: 7,
@@ -197,10 +199,18 @@ fn row30_self_signed_verdict_refused_by_pin() {
     };
     let legit = fast_keystore();
     let attacker = fast_keystore();
-    let verdict = gate("golden path regression gate passes on the proof kernel", "VERIFIED", true);
+    let verdict = gate(
+        "golden path regression gate passes on the proof kernel",
+        "VERIFIED",
+        true,
+    );
     let binding = VerdictBinding {
-        purpose: "release-gate".into(), epoch: 7, issued_at: 1_000, expires_at: 2_000,
-        caller: "dispatcher".into(), operation: "promote".into(),
+        purpose: "release-gate".into(),
+        epoch: 7,
+        issued_at: 1_000,
+        expires_at: 2_000,
+        caller: "dispatcher".into(),
+        operation: "promote".into(),
         state_digest: "ab".repeat(32),
     };
     let forged = sign_verdict_bound(&attacker, KeyRole::Master, binding.clone(), &verdict).unwrap();
@@ -209,7 +219,15 @@ fn row30_self_signed_verdict_refused_by_pin() {
     // ... pinned form refuses: enclosed pubkey != enrolled trust root.
     let real = sign_verdict_bound(&legit, KeyRole::Master, binding.clone(), &verdict).unwrap();
     let pin = real.signer_pubkey.clone(); // enrolled out-of-band in production
-    assert!(verify_signed_verdict_bound_pinned(&forged, &binding, 1_500, KeyRole::Master, &pin).is_err());
-    assert!(verify_signed_verdict_bound_pinned(&real, &binding, 1_500, KeyRole::Master, &pin).is_ok());
-    assert!(verify_signed_verdict_bound_pinned(&real, &binding, 1_500, KeyRole::Personal, &pin).is_err());
+    assert!(
+        verify_signed_verdict_bound_pinned(&forged, &binding, 1_500, KeyRole::Master, &pin)
+            .is_err()
+    );
+    assert!(
+        verify_signed_verdict_bound_pinned(&real, &binding, 1_500, KeyRole::Master, &pin).is_ok()
+    );
+    assert!(
+        verify_signed_verdict_bound_pinned(&real, &binding, 1_500, KeyRole::Personal, &pin)
+            .is_err()
+    );
 }

@@ -140,7 +140,8 @@ mod tests {
     fn duplicate_node_rejected_not_overwritten() {
         let ont = CompiledOntology::compile(&OntologyPreset::Basic10).unwrap();
         let mut g = ProvenanceGraph::new();
-        g.insert_node(&ont, node("n1", TernaryVerdict::Proven)).unwrap();
+        g.insert_node(&ont, node("n1", TernaryVerdict::Proven))
+            .unwrap();
         let err = g.insert_node(&ont, node("n1", TernaryVerdict::Disproven));
         assert_eq!(err, Err(GraphError::DuplicateNode("n1".to_string())));
         assert_eq!(g.get_node("n1").unwrap().verdict, TernaryVerdict::Proven);

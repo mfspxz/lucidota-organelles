@@ -9,49 +9,115 @@ use serde_json::Value;
 use std::sync::Arc;
 
 #[allow(dead_code)]
-fn err(msg: impl Into<String>) -> OrganelleError { OrganelleError::new("rejected", msg) }
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("number array required"))?
-        .iter().map(|x| x.as_f64().filter(|f| f.is_finite())
-            .ok_or_else(|| err("finite numbers required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("number array required"))?
+        .iter()
+        .map(|x| {
+            x.as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| err("finite numbers required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key].as_f64().filter(|f| f.is_finite())
+    input[key]
+        .as_f64()
+        .filter(|f| f.is_finite())
         .ok_or_else(|| err(format!("{key} required (finite number)")))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
-    if input.get(key).is_none() { Ok(default) } else { num(input, key) }
+    if input.get(key).is_none() {
+        Ok(default)
+    } else {
+        num(input, key)
+    }
 }
 #[allow(dead_code)]
 fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     let a = f64_list(v)?;
-    if a.len() != 2 { return Err(err("point must be [x, y]")); }
+    if a.len() != 2 {
+        return Err(err("point must be [x, y]"));
+    }
     Ok((a[0], a[1]))
 }
 
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("string array required"))?
-        .iter().map(|x| x.as_str().map(String::from)
-            .ok_or_else(|| err("string array required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("string array required"))?
+        .iter()
+        .map(|x| {
+            x.as_str()
+                .map(String::from)
+                .ok_or_else(|| err("string array required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key].as_str().map(String::from)
+    input[key]
+        .as_str()
+        .map(String::from)
         .ok_or_else(|| err(format!("{key} required (string)")))
 }
 #[allow(dead_code)]
 fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
-    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
-const DEFAULT_LABELS: [&str; 20] = ["Operator", "Rainmaker", "Paladin / God-Mode", "Psyche / State-Collapse", "Forensic Shield", "Infinite Sink", "Anchor Weight", "Server Wipe", "API Rate Limiting", "Environment Migration", "Cruelty Protocols", "Master’s Eye", "Chrono-Ledger", "KRAMPUSCHEWING", "KORPUS", "DIOGENES", "FairyFuse", "Job Fair Allocator", "Darwinian Surfaces", "Command Envelope Protocol"];
+const DEFAULT_LABELS: [&str; 20] = [
+    "Operator",
+    "Rainmaker",
+    "Paladin / God-Mode",
+    "Psyche / State-Collapse",
+    "Forensic Shield",
+    "Infinite Sink",
+    "Anchor Weight",
+    "Server Wipe",
+    "API Rate Limiting",
+    "Environment Migration",
+    "Cruelty Protocols",
+    "Master’s Eye",
+    "Chrono-Ledger",
+    "KRAMPUSCHEWING",
+    "KORPUS",
+    "DIOGENES",
+    "FairyFuse",
+    "Job Fair Allocator",
+    "Darwinian Surfaces",
+    "Command Envelope Protocol",
+];
 #[allow(dead_code)]
-const CODE_LABELS: [&str; 17] = ["CLASS_DEFINITION", "FUNCTION_DEFINITION", "IMPORT_STATEMENT", "DECORATOR", "DB_TABLE_NAME", "DB_SCHEMA_NAME", "API_ENDPOINT_DEFINITION", "SQL_QUERY", "CONFIG_KEY", "ENVIRONMENT_VARIABLE", "ONTOLOGY_TERM", "ERROR_EXCEPTION_TYPE", "PROTOCOL_OR_INTERFACE", "ALGORITHM_NAME", "SYSTEM_COMPONENT_NAME", "QUEUE_OR_WORKFLOW_NAME", "SCHEMA_OR_CONTRACT"];
+const CODE_LABELS: [&str; 17] = [
+    "CLASS_DEFINITION",
+    "FUNCTION_DEFINITION",
+    "IMPORT_STATEMENT",
+    "DECORATOR",
+    "DB_TABLE_NAME",
+    "DB_SCHEMA_NAME",
+    "API_ENDPOINT_DEFINITION",
+    "SQL_QUERY",
+    "CONFIG_KEY",
+    "ENVIRONMENT_VARIABLE",
+    "ONTOLOGY_TERM",
+    "ERROR_EXCEPTION_TYPE",
+    "PROTOCOL_OR_INTERFACE",
+    "ALGORITHM_NAME",
+    "SYSTEM_COMPONENT_NAME",
+    "QUEUE_OR_WORKFLOW_NAME",
+    "SCHEMA_OR_CONTRACT",
+];
 // (label, regex, word-boundary-before) extracted by AST; Python (?<!\w)
 // emulated by a preceding-char check (regex crate has no lookaround).
 const PATTERNS: [(&str, &str, bool); 32] = [
@@ -103,34 +169,53 @@ fn literal_fallback(text: &str, labels: &[String], case_sensitive: bool) -> Vec<
     let mut spans: Vec<(usize, usize, String, Value)> = Vec::new();
     let mut seen: Vec<(usize, usize, String)> = Vec::new();
     for label in labels {
-        let mut candidates = vec![label.clone(),
-            label.replace(" / ", " "), label.replace('-', " ")];
-        candidates.sort(); candidates.dedup();
+        let mut candidates = vec![
+            label.clone(),
+            label.replace(" / ", " "),
+            label.replace('-', " "),
+        ];
+        candidates.sort();
+        candidates.dedup();
         // Python: sorted(candidates, key=len, reverse=True) — stable.
         candidates.sort_by(|a, b| b.chars().count().cmp(&a.chars().count()));
         for phrase in candidates {
-            if phrase.trim().is_empty() { continue; }
+            if phrase.trim().is_empty() {
+                continue;
+            }
             let pchars: Vec<char> = phrase.chars().collect();
-            if pchars.is_empty() || pchars.len() > chars.len() { continue; }
+            if pchars.is_empty() || pchars.len() > chars.len() {
+                continue;
+            }
             for i in 0..=(chars.len() - pchars.len()) {
                 let matched = (0..pchars.len()).all(|j| {
-                    if case_sensitive { chars[i + j] == pchars[j] }
-                    else { chars[i + j].to_lowercase().eq(pchars[j].to_lowercase()) }
+                    if case_sensitive {
+                        chars[i + j] == pchars[j]
+                    } else {
+                        chars[i + j].to_lowercase().eq(pchars[j].to_lowercase())
+                    }
                 });
-                if !matched { continue; }
-                let before_ok = i == 0 || !(chars[i - 1].is_alphanumeric()
-                    || chars[i - 1] == '_');
+                if !matched {
+                    continue;
+                }
+                let before_ok = i == 0 || !(chars[i - 1].is_alphanumeric() || chars[i - 1] == '_');
                 let after = i + pchars.len();
                 let after_ok = after >= chars.len()
                     || !(chars[after].is_alphanumeric() || chars[after] == '_');
-                if !before_ok || !after_ok { continue; }
+                if !before_ok || !after_ok {
+                    continue;
+                }
                 let key = (i, after, label.clone());
-                if seen.contains(&key) { continue; }
+                if seen.contains(&key) {
+                    continue;
+                }
                 seen.push(key);
                 let matched_text: String = chars[i..after].iter().collect();
-                spans.push((i, after, label.clone(),
-                    span_json(i, after, &matched_text, label,
-                        "literal_fallback_no_gliner")));
+                spans.push((
+                    i,
+                    after,
+                    label.clone(),
+                    span_json(i, after, &matched_text, label, "literal_fallback_no_gliner"),
+                ));
             }
         }
     }
@@ -145,17 +230,26 @@ fn code_fallback(text: &str) -> Vec<Value> {
         for caps in re.captures_iter(text) {
             let m = caps.get(0).unwrap();
             if boundary {
-                let before_ok = text[..m.start()].chars().last()
+                let before_ok = text[..m.start()]
+                    .chars()
+                    .last()
                     .map_or(true, |c| !(c.is_alphanumeric() || c == '_'));
-                if !before_ok { continue; }
+                if !before_ok {
+                    continue;
+                }
             }
             let mut entity: Option<String> = None;
             for gi in 1..caps.len() {
-                if let Some(g) = caps.get(gi) { entity = Some(g.as_str().into()); break; }
+                if let Some(g) = caps.get(gi) {
+                    entity = Some(g.as_str().into());
+                    break;
+                }
             }
             if entity.as_deref().map_or(true, |e| e.trim().is_empty()) {
                 let cand = m.as_str().trim();
-                if cand.is_empty() { continue; }
+                if cand.is_empty() {
+                    continue;
+                }
                 entity = Some(cand.to_string());
             }
             let mut entity = entity.unwrap();
@@ -164,26 +258,40 @@ fn code_fallback(text: &str) -> Vec<Value> {
                 let mut import_part: Option<String> = None;
                 for gi in 1..caps.len() {
                     if let Some(g) = caps.get(gi) {
-                        if from_part.is_none() { from_part = Some(g.as_str().into()); }
-                        else { import_part = Some(g.as_str().into()); }
+                        if from_part.is_none() {
+                            from_part = Some(g.as_str().into());
+                        } else {
+                            import_part = Some(g.as_str().into());
+                        }
                     }
                 }
                 if let Some(ip) = import_part {
                     entity = match from_part {
                         Some(fp) => format!("from {fp} import {ip}"),
-                        None => format!("import {ip}") };
+                        None => format!("import {ip}"),
+                    };
                 }
             }
             let (mut start, mut end) = (m.start(), m.end());
             for gi in 1..caps.len() {
-                if let Some(g) = caps.get(gi) { start = g.start(); end = g.end(); break; }
+                if let Some(g) = caps.get(gi) {
+                    start = g.start();
+                    end = g.end();
+                    break;
+                }
             }
             let (cs, ce) = (char_offset(text, start), char_offset(text, end));
             let key = (cs, ce, label.to_string());
-            if seen.contains(&key) { continue; }
+            if seen.contains(&key) {
+                continue;
+            }
             seen.push(key);
-            spans.push((cs, ce, label.to_string(),
-                span_json(cs, ce, entity.trim(), label, "code_entity_regex_fallback")));
+            spans.push((
+                cs,
+                ce,
+                label.to_string(),
+                span_json(cs, ce, entity.trim(), label, "code_entity_regex_fallback"),
+            ));
         }
     }
     spans.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
@@ -204,8 +312,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "code_fallback" => {
             let mut spans = code_fallback(&text_of(input, "text")?);
             if let Some(labels) = input["labels"].as_array() {
-                let keep: Vec<String> = labels.iter()
-                    .filter_map(|l| l.as_str().map(String::from)).collect();
+                let keep: Vec<String> = labels
+                    .iter()
+                    .filter_map(|l| l.as_str().map(String::from))
+                    .collect();
                 spans.retain(|s| keep.iter().any(|k| k == s["label"].as_str().unwrap_or("")));
             }
             Ok(serde_json::json!({"spans": spans}))
@@ -213,11 +323,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "parse_labels" => {
             let labels: Vec<String> = match input["raw"].as_str() {
                 None | Some("") => DEFAULT_LABELS.iter().map(|s| s.to_string()).collect(),
-                Some(raw) => raw.split(',').map(|p| p.trim().to_string())
-                    .filter(|p| !p.is_empty()).collect(),
+                Some(raw) => raw
+                    .split(',')
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                    .collect(),
             };
-            Ok(serde_json::json!({"labels": labels.into_iter().take(MAX_LABELS)
-                .collect::<Vec<_>>()}))
+            Ok(
+                serde_json::json!({"labels": labels.into_iter().take(MAX_LABELS)
+                .collect::<Vec<_>>()}),
+            )
         }
         "extract" => {
             if input.get("model").map_or(false, |m| !m.is_null()) {
@@ -232,12 +347,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             labels.retain(|l| !l.trim().is_empty());
             labels.truncate(MAX_LABELS);
             let no_fallback = input["no_fallback"].as_bool().unwrap_or(false);
-            let availability = input["availability"].as_str()
+            let availability = input["availability"]
+                .as_str()
                 .unwrap_or("ModuleNotFoundError: No module named 'gliner'");
             let (spans, backend) = if no_fallback {
                 (Vec::new(), "gliner_missing_or_model_unspecified")
             } else {
-                (literal_fallback(&text, &labels, false), "literal_fallback_no_gliner")
+                (
+                    literal_fallback(&text, &labels, false),
+                    "literal_fallback_no_gliner",
+                )
             };
             let spans: Vec<Value> = spans.into_iter().take(MAX_SPANS).collect();
             Ok(serde_json::json!({
@@ -274,12 +393,27 @@ Contract { op: "extract".to_string(), description: "Fallback extract envelope (n
             algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
     }
 }
-pub struct Wrapped { manifest: OrganelleManifest }
-pub fn organelle() -> Arc<dyn Organelle> { Arc::new(Wrapped { manifest: manifest() }) }
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
 impl Organelle for Wrapped {
-    fn manifest(&self) -> OrganelleManifest { self.manifest.clone() }
-    fn handle(&self, _ctx: &CallContext, _host: &dyn HostRef, op: &str, input: Value)
-        -> Result<Value, OrganelleError> { handle_op(op, &input) }
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
 }
 #[cfg(test)]
 mod tests {

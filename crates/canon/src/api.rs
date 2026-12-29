@@ -45,7 +45,12 @@ impl Canon {
         ] {
             store::verify_chain(kind, entries)?;
         }
-        Ok(Canon { constitution, contracts, decisions, supersessions })
+        Ok(Canon {
+            constitution,
+            contracts,
+            decisions,
+            supersessions,
+        })
     }
 
     /// Open the stores and verify the SIGNED LINEAGE (M07) under `vk`,
@@ -169,7 +174,9 @@ impl Canon {
     /// it covers git revision, so treat `canon_heads` as the stable identity
     /// and `context_hash` as the full provenance fingerprint.
     pub fn snapshot(&self) -> Result<Value, StoreError> {
-        let ctx = crate::context::build("canon").map(|r| r.hash).unwrap_or_default();
+        let ctx = crate::context::build("canon")
+            .map(|r| r.hash)
+            .unwrap_or_default();
         let mut heads = Map::new();
         for (k, v) in self.heads() {
             heads.insert(k, Value::String(v));
@@ -185,7 +192,10 @@ impl Canon {
         }
         let basis = self.normative_basis(&["evidence", "receipt", "proof", "assert"]);
         let mut top = Map::new();
-        top.insert("canon_protocol".into(), Value::Number(store::PROTOCOL.into()));
+        top.insert(
+            "canon_protocol".into(),
+            Value::Number(store::PROTOCOL.into()),
+        );
         top.insert("canon_heads".into(), Value::Object(heads));
         top.insert("context_hash".into(), Value::String(ctx));
         top.insert(
@@ -193,10 +203,7 @@ impl Canon {
             Value::Array(basis.into_iter().map(Value::String).collect()),
         );
         top.insert("records".into(), Value::Object(recs));
-        top.insert(
-            "generated_at".into(),
-            Value::String(crate::time::now_iso()),
-        );
+        top.insert("generated_at".into(), Value::String(crate::time::now_iso()));
         Ok(Value::Object(top))
     }
 }

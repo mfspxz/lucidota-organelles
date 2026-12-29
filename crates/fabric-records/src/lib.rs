@@ -10,8 +10,8 @@
 pub mod chain;
 pub mod events;
 pub mod gitpolicy;
-pub mod provenance;
 pub mod promptstore;
+pub mod provenance;
 pub mod receipts;
 pub mod store;
 

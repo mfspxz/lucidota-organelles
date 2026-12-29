@@ -155,7 +155,10 @@ mod tests {
         let err = r.register(bad).unwrap_err();
         assert!(matches!(
             err,
-            FabricError::InvalidInput { field: "command", .. }
+            FabricError::InvalidInput {
+                field: "command",
+                ..
+            }
         ));
     }
 

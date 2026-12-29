@@ -24,13 +24,18 @@ pub enum StoreError {
     UnknownPattern(PatternId),
     /// A graph to be referenced contains a pattern node whose target is
     /// not (yet) in the store. Insert the target first.
-    DanglingPatternRef { referenced: PatternId },
+    DanglingPatternRef {
+        referenced: PatternId,
+    },
     /// Opaque stubs are projection output only; storing one would let
     /// hidden content into the canonical store.
     OpaqueInStoredGraph,
     /// `revise` was given an id that is not the current head of its
     /// lineage — branching histories are not silently created.
-    NotHead { id: PatternId, head: PatternId },
+    NotHead {
+        id: PatternId,
+        head: PatternId,
+    },
 }
 
 pub struct PatternStore {
@@ -136,10 +141,7 @@ impl PatternStore {
             .ok_or(StoreError::UnknownPattern(*prev_id))?;
         let head = self.head(prev_id).expect("a stored pattern has a head");
         if head != *prev_id {
-            return Err(StoreError::NotHead {
-                id: *prev_id,
-                head,
-            });
+            return Err(StoreError::NotHead { id: *prev_id, head });
         }
         self.validate_draft(&draft)?;
         let version = prev.version + 1;
@@ -222,7 +224,9 @@ pub(crate) mod testkit {
     pub const NRELS: usize = 2;
 
     pub fn empty_graph(store: &mut PatternStore) -> GraphId {
-        store.insert_graph(GraphBuilder::new(NRELS).build()).unwrap()
+        store
+            .insert_graph(GraphBuilder::new(NRELS).build())
+            .unwrap()
     }
 
     pub fn draft(conditions: GraphId, empty: GraphId) -> PatternDraft {
@@ -372,13 +376,7 @@ mod tests {
         let err = store
             .revise(&p1, draft(before.conditions, empty))
             .unwrap_err();
-        assert_eq!(
-            err,
-            StoreError::NotHead {
-                id: p1,
-                head: p1v2
-            }
-        );
+        assert_eq!(err, StoreError::NotHead { id: p1, head: p1v2 });
     }
 
     #[test]

@@ -39,7 +39,11 @@ impl Graph {
     pub fn canonical_arcs(&self) -> Vec<(u32, u32)> {
         let mut arcs: Vec<(u32, u32)> = Vec::new();
         for &(u, v) in &self.edges {
-            let (a, b) = if self.reversed_storage { (v, u) } else { (u, v) };
+            let (a, b) = if self.reversed_storage {
+                (v, u)
+            } else {
+                (u, v)
+            };
             arcs.push((a, b));
             if self.pairs_mode {
                 arcs.push((b, a));

@@ -416,9 +416,7 @@ pub fn build_signed_record_v3(
     let kid = ed_key_id(&vk);
     let prev_ck = prev_checkpoint_hash(entries);
     let ledger_id = ledger_id_of(entries);
-    let sig = sk.sign(
-        checkpoint_message_v3(&root, records, &prev_ck, &kid, &ledger_id).as_bytes(),
-    );
+    let sig = sk.sign(checkpoint_message_v3(&root, records, &prev_ck, &kid, &ledger_id).as_bytes());
     let mut m = Map::new();
     m.insert("kind".into(), json!("checkpoint"));
     m.insert("checkpoint_version".into(), json!(3));

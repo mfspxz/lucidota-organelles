@@ -9,44 +9,71 @@ use serde_json::Value;
 use std::sync::Arc;
 
 #[allow(dead_code)]
-fn err(msg: impl Into<String>) -> OrganelleError { OrganelleError::new("rejected", msg) }
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("number array required"))?
-        .iter().map(|x| x.as_f64().filter(|f| f.is_finite())
-            .ok_or_else(|| err("finite numbers required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("number array required"))?
+        .iter()
+        .map(|x| {
+            x.as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| err("finite numbers required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key].as_f64().filter(|f| f.is_finite())
+    input[key]
+        .as_f64()
+        .filter(|f| f.is_finite())
         .ok_or_else(|| err(format!("{key} required (finite number)")))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
-    if input.get(key).is_none() { Ok(default) } else { num(input, key) }
+    if input.get(key).is_none() {
+        Ok(default)
+    } else {
+        num(input, key)
+    }
 }
 #[allow(dead_code)]
 fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     let a = f64_list(v)?;
-    if a.len() != 2 { return Err(err("point must be [x, y]")); }
+    if a.len() != 2 {
+        return Err(err("point must be [x, y]"));
+    }
     Ok((a[0], a[1]))
 }
 
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("string array required"))?
-        .iter().map(|x| x.as_str().map(String::from)
-            .ok_or_else(|| err("string array required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("string array required"))?
+        .iter()
+        .map(|x| {
+            x.as_str()
+                .map(String::from)
+                .ok_or_else(|| err("string array required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key].as_str().map(String::from)
+    input[key]
+        .as_str()
+        .map(String::from)
         .ok_or_else(|| err(format!("{key} required (string)")))
 }
 #[allow(dead_code)]
 fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
-    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
@@ -55,21 +82,28 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // file_watch_task discrete model: event sets pending (unless in
             // post-fire cooldown); 1s tick then debounce sleep, drain,
             // fire, cooldown = fire + debounce. debounce floored at 2s.
-            let debounce_ms = (input["debounce_secs"].as_u64().unwrap_or(10).max(2)
-                * 1000) as i64;
-            let mut events: Vec<i64> = input["events_ms"].as_array()
+            let debounce_ms = (input["debounce_secs"].as_u64().unwrap_or(10).max(2) * 1000) as i64;
+            let mut events: Vec<i64> = input["events_ms"]
+                .as_array()
                 .ok_or_else(|| err("events_ms array required"))?
-                .iter().filter_map(|v| v.as_i64()).collect();
+                .iter()
+                .filter_map(|v| v.as_i64())
+                .collect();
             events.sort();
             let mut fires: Vec<i64> = Vec::new();
             let mut cooldown_until = i64::MIN;
             let mut i = 0;
             while i < events.len() {
-                if events[i] < cooldown_until { i += 1; continue; }
+                if events[i] < cooldown_until {
+                    i += 1;
+                    continue;
+                }
                 let fire = events[i] + 1000 + debounce_ms;
                 fires.push(fire);
                 cooldown_until = fire + debounce_ms;
-                while i < events.len() && events[i] <= fire { i += 1; }
+                while i < events.len() && events[i] <= fire {
+                    i += 1;
+                }
             }
             Ok(serde_json::json!({"fires_ms": fires,
                 "debounce_ms": debounce_ms}))
@@ -84,19 +118,29 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let path = input["path"].as_str().unwrap_or("");
             let len = data.len();
             let mut rotated = false;
-            if len < off { off = 0; rotated = true; }
+            if len < off {
+                off = 0;
+                rotated = true;
+            }
             let mut fired = Vec::new();
             let mut new_off = off;
             if len > off {
                 let chunk = &data[off..len];
                 let mut lines: Vec<&str> = chunk.split('\n').collect();
-                let partial = if chunk.ends_with('\n') { "" }
-                    else { lines.pop().unwrap_or("") };
+                let partial = if chunk.ends_with('\n') {
+                    ""
+                } else {
+                    lines.pop().unwrap_or("")
+                };
                 let consumed = len - partial.len();
                 let mut line_off = off as u64;
                 for line in lines {
-                    if line.is_empty() { continue; }
-                    if !pattern.is_empty() && !line.contains(pattern) { continue; }
+                    if line.is_empty() {
+                        continue;
+                    }
+                    if !pattern.is_empty() && !line.contains(pattern) {
+                        continue;
+                    }
                     let head: String = line.chars().take(500).collect();
                     fired.push(serde_json::json!({"line": line, "head": head,
                         "source_key": format!("ledger:{path}:{line_off}")}));
@@ -109,7 +153,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "interval_decision" => {
             let code = input["code"].as_i64().unwrap_or(0);
-            let fire_on_exit: Vec<i64> = input["fire_on_exit"].as_array()
+            let fire_on_exit: Vec<i64> = input["fire_on_exit"]
+                .as_array()
                 .map(|a| a.iter().filter_map(|v| v.as_i64()).collect())
                 .unwrap_or_default();
             let on_change = input["on_change_only"].as_bool().unwrap_or(false);
@@ -119,7 +164,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let mut hash_written = false;
             if on_change {
                 let prev = input["prev_hash"].as_str().unwrap_or("");
-                if prev.trim() != hash { hash_written = true; fire = true; }
+                if prev.trim() != hash {
+                    hash_written = true;
+                    fire = true;
+                }
             } else if fire_on_exit.is_empty() {
                 fire = true;
             }
@@ -127,16 +175,19 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 fire = true;
             }
             let kind = if code != 0 && !fire_on_exit.contains(&code) {
-                "watch.error" } else {
-                input["emit_kind"].as_str().unwrap_or("watch.fired") };
+                "watch.error"
+            } else {
+                input["emit_kind"].as_str().unwrap_or("watch.fired")
+            };
             Ok(serde_json::json!({"fire": fire, "kind": kind, "hash": hash,
                 "hash_written": hash_written}))
         }
         "ignore_filter" => {
             let ignore = str_list(&input["ignore_dirs"]).unwrap_or_default();
             let paths = str_list(&input["paths"])?;
-            let skip = paths.iter().any(|p| p.split('/')
-                .any(|c| ignore.iter().any(|d| d == c)));
+            let skip = paths
+                .iter()
+                .any(|p| p.split('/').any(|c| ignore.iter().any(|d| d == c)));
             Ok(serde_json::json!({"skip": skip}))
         }
         "effective" => Ok(serde_json::json!({
@@ -165,12 +216,27 @@ Contract { op: "effective".to_string(), description: "Debounce/interval floors".
             algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
     }
 }
-pub struct Wrapped { manifest: OrganelleManifest }
-pub fn organelle() -> Arc<dyn Organelle> { Arc::new(Wrapped { manifest: manifest() }) }
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
 impl Organelle for Wrapped {
-    fn manifest(&self) -> OrganelleManifest { self.manifest.clone() }
-    fn handle(&self, _ctx: &CallContext, _host: &dyn HostRef, op: &str, input: Value)
-        -> Result<Value, OrganelleError> { handle_op(op, &input) }
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
 }
 #[cfg(test)]
 mod tests {

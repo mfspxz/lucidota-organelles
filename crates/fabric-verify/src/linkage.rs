@@ -352,7 +352,11 @@ pub mod lineage {
                     return Err(bad("attempt", "attempt numbers are 1-based"));
                 }
             }
-            LineageEvent::GateFailed { predicate_id, verifier_id, .. } => {
+            LineageEvent::GateFailed {
+                predicate_id,
+                verifier_id,
+                ..
+            } => {
                 if !nonempty(predicate_id) {
                     return Err(bad("predicate_id", "length must be 1..=256 characters"));
                 }
@@ -407,18 +411,56 @@ pub mod lineage {
         #[test]
         fn seqs_are_dense() {
             let mut l = idx();
-            assert_eq!(l.append(LineageEvent::TaskAttempt { task_id: tid("T-1"), attempt: 1, at_ms: 1 }).unwrap(), 0);
-            assert_eq!(l.append(LineageEvent::TaskAttempt { task_id: tid("T-1"), attempt: 2, at_ms: 2 }).unwrap(), 1);
+            assert_eq!(
+                l.append(LineageEvent::TaskAttempt {
+                    task_id: tid("T-1"),
+                    attempt: 1,
+                    at_ms: 1
+                })
+                .unwrap(),
+                0
+            );
+            assert_eq!(
+                l.append(LineageEvent::TaskAttempt {
+                    task_id: tid("T-1"),
+                    attempt: 2,
+                    at_ms: 2
+                })
+                .unwrap(),
+                1
+            );
             assert_eq!(l.len(), 2);
         }
 
         #[test]
         fn lineage_of_collects_task_events_in_order() {
             let mut l = idx();
-            l.append(LineageEvent::TaskAttempt { task_id: tid("T-1"), attempt: 1, at_ms: 1 }).unwrap();
-            l.append(LineageEvent::EndpointObserved { endpoint_id: "ep".into(), latency_ms: 5, ok: true, at_ms: 2 }).unwrap();
-            l.append(LineageEvent::GateFailed { task_id: tid("T-1"), predicate_id: "p1".into(), verifier_id: "v".into(), at_ms: 3 }).unwrap();
-            l.append(LineageEvent::TaskAttempt { task_id: tid("T-2"), attempt: 1, at_ms: 4 }).unwrap();
+            l.append(LineageEvent::TaskAttempt {
+                task_id: tid("T-1"),
+                attempt: 1,
+                at_ms: 1,
+            })
+            .unwrap();
+            l.append(LineageEvent::EndpointObserved {
+                endpoint_id: "ep".into(),
+                latency_ms: 5,
+                ok: true,
+                at_ms: 2,
+            })
+            .unwrap();
+            l.append(LineageEvent::GateFailed {
+                task_id: tid("T-1"),
+                predicate_id: "p1".into(),
+                verifier_id: "v".into(),
+                at_ms: 3,
+            })
+            .unwrap();
+            l.append(LineageEvent::TaskAttempt {
+                task_id: tid("T-2"),
+                attempt: 1,
+                at_ms: 4,
+            })
+            .unwrap();
             let lin = l.lineage_of(&tid("T-1"));
             assert_eq!(lin.len(), 2);
             assert_eq!(lin[0].seq, 0);
@@ -428,8 +470,20 @@ pub mod lineage {
         #[test]
         fn failed_gates_filters() {
             let mut l = idx();
-            l.append(LineageEvent::GateFailed { task_id: tid("T-1"), predicate_id: "p1".into(), verifier_id: "v".into(), at_ms: 1 }).unwrap();
-            l.append(LineageEvent::GateFailed { task_id: tid("T-2"), predicate_id: "p2".into(), verifier_id: "v".into(), at_ms: 2 }).unwrap();
+            l.append(LineageEvent::GateFailed {
+                task_id: tid("T-1"),
+                predicate_id: "p1".into(),
+                verifier_id: "v".into(),
+                at_ms: 1,
+            })
+            .unwrap();
+            l.append(LineageEvent::GateFailed {
+                task_id: tid("T-2"),
+                predicate_id: "p2".into(),
+                verifier_id: "v".into(),
+                at_ms: 2,
+            })
+            .unwrap();
             let g = l.failed_gates(&tid("T-1"));
             assert_eq!(g.len(), 1);
             match &g[0].event {
@@ -441,9 +495,27 @@ pub mod lineage {
         #[test]
         fn endpoint_performance_aggregates() {
             let mut l = idx();
-            l.append(LineageEvent::EndpointObserved { endpoint_id: "ep".into(), latency_ms: 10, ok: true, at_ms: 1 }).unwrap();
-            l.append(LineageEvent::EndpointObserved { endpoint_id: "ep".into(), latency_ms: 30, ok: true, at_ms: 2 }).unwrap();
-            l.append(LineageEvent::EndpointObserved { endpoint_id: "ep".into(), latency_ms: 0, ok: false, at_ms: 3 }).unwrap();
+            l.append(LineageEvent::EndpointObserved {
+                endpoint_id: "ep".into(),
+                latency_ms: 10,
+                ok: true,
+                at_ms: 1,
+            })
+            .unwrap();
+            l.append(LineageEvent::EndpointObserved {
+                endpoint_id: "ep".into(),
+                latency_ms: 30,
+                ok: true,
+                at_ms: 2,
+            })
+            .unwrap();
+            l.append(LineageEvent::EndpointObserved {
+                endpoint_id: "ep".into(),
+                latency_ms: 0,
+                ok: false,
+                at_ms: 3,
+            })
+            .unwrap();
             let s = l.endpoint_performance("ep");
             assert_eq!(s.observations, 3);
             assert_eq!(s.failures, 1);
@@ -458,8 +530,20 @@ pub mod lineage {
         #[test]
         fn requirement_coverage_lists_covering_pairs() {
             let mut l = idx();
-            l.append(LineageEvent::RequirementCovered { requirement_id: "REQ-1".into(), task_id: tid("T-1"), predicate_id: "p1".into(), at_ms: 1 }).unwrap();
-            l.append(LineageEvent::RequirementCovered { requirement_id: "REQ-1".into(), task_id: tid("T-2"), predicate_id: "p2".into(), at_ms: 2 }).unwrap();
+            l.append(LineageEvent::RequirementCovered {
+                requirement_id: "REQ-1".into(),
+                task_id: tid("T-1"),
+                predicate_id: "p1".into(),
+                at_ms: 1,
+            })
+            .unwrap();
+            l.append(LineageEvent::RequirementCovered {
+                requirement_id: "REQ-1".into(),
+                task_id: tid("T-2"),
+                predicate_id: "p2".into(),
+                at_ms: 2,
+            })
+            .unwrap();
             let cov = l.requirement_coverage("REQ-1");
             assert_eq!(cov.len(), 2);
             assert_eq!(cov[0], (tid("T-1"), "p1".to_string()));
@@ -469,8 +553,18 @@ pub mod lineage {
         #[test]
         fn artifact_ancestry_walks_transitively() {
             let mut l = idx();
-            l.append(LineageEvent::ArtifactDerived { artifact_digest: "sha256:c".into(), parent_digests: vec!["sha256:b".into()], at_ms: 1 }).unwrap();
-            l.append(LineageEvent::ArtifactDerived { artifact_digest: "sha256:b".into(), parent_digests: vec!["sha256:a".into()], at_ms: 2 }).unwrap();
+            l.append(LineageEvent::ArtifactDerived {
+                artifact_digest: "sha256:c".into(),
+                parent_digests: vec!["sha256:b".into()],
+                at_ms: 1,
+            })
+            .unwrap();
+            l.append(LineageEvent::ArtifactDerived {
+                artifact_digest: "sha256:b".into(),
+                parent_digests: vec!["sha256:a".into()],
+                at_ms: 2,
+            })
+            .unwrap();
             let anc = l.artifact_ancestry("sha256:c");
             assert_eq!(anc, vec!["sha256:b".to_string(), "sha256:a".to_string()]);
         }
@@ -478,8 +572,18 @@ pub mod lineage {
         #[test]
         fn artifact_ancestry_cycle_guarded() {
             let mut l = idx();
-            l.append(LineageEvent::ArtifactDerived { artifact_digest: "sha256:x".into(), parent_digests: vec!["sha256:y".into()], at_ms: 1 }).unwrap();
-            l.append(LineageEvent::ArtifactDerived { artifact_digest: "sha256:y".into(), parent_digests: vec!["sha256:x".into()], at_ms: 2 }).unwrap();
+            l.append(LineageEvent::ArtifactDerived {
+                artifact_digest: "sha256:x".into(),
+                parent_digests: vec!["sha256:y".into()],
+                at_ms: 1,
+            })
+            .unwrap();
+            l.append(LineageEvent::ArtifactDerived {
+                artifact_digest: "sha256:y".into(),
+                parent_digests: vec!["sha256:x".into()],
+                at_ms: 2,
+            })
+            .unwrap();
             let anc = l.artifact_ancestry("sha256:x");
             assert_eq!(anc, vec!["sha256:y".to_string()]); // terminates, no repeat
         }
@@ -487,9 +591,28 @@ pub mod lineage {
         #[test]
         fn invalid_events_rejected() {
             let mut l = idx();
-            assert!(l.append(LineageEvent::TaskAttempt { task_id: tid("T-1"), attempt: 0, at_ms: 1 }).is_err());
-            assert!(l.append(LineageEvent::GateFailed { task_id: tid("T-1"), predicate_id: "".into(), verifier_id: "v".into(), at_ms: 1 }).is_err());
-            assert!(l.append(LineageEvent::ArtifactDerived { artifact_digest: "not-a-digest".into(), parent_digests: vec![], at_ms: 1 }).is_err());
+            assert!(l
+                .append(LineageEvent::TaskAttempt {
+                    task_id: tid("T-1"),
+                    attempt: 0,
+                    at_ms: 1
+                })
+                .is_err());
+            assert!(l
+                .append(LineageEvent::GateFailed {
+                    task_id: tid("T-1"),
+                    predicate_id: "".into(),
+                    verifier_id: "v".into(),
+                    at_ms: 1
+                })
+                .is_err());
+            assert!(l
+                .append(LineageEvent::ArtifactDerived {
+                    artifact_digest: "not-a-digest".into(),
+                    parent_digests: vec![],
+                    at_ms: 1
+                })
+                .is_err());
         }
     }
 }
@@ -518,7 +641,10 @@ mod tests {
         let links = idx.links_for("pred-1");
         assert_eq!(links.len(), 2);
         assert_eq!(links[0].verifier_version, "1.99.0");
-        assert_eq!(idx.latest_link("pred-1").unwrap().verifier_version, "1.100.0");
+        assert_eq!(
+            idx.latest_link("pred-1").unwrap().verifier_version,
+            "1.100.0"
+        );
         assert!(idx.links_for("unknown").is_empty());
         assert_eq!(idx.predicates(), &["pred-1".to_string()]);
     }

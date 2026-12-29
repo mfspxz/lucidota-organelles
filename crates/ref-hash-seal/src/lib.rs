@@ -163,12 +163,7 @@ mod tests {
         // Wave6 negative control: legacy path hashed floats.
         let (h, ctx) = h();
         let e = h
-            .call(
-                &ctx,
-                "hs",
-                "seal",
-                serde_json::json!({"data": {"x": 1.5}}),
-            )
+            .call(&ctx, "hs", "seal", serde_json::json!({"data": {"x": 1.5}}))
             .unwrap_err();
         assert!(e.reason.contains("floats"), "{}", e.reason);
         assert!(!e.receipt_id.is_empty());

@@ -149,7 +149,9 @@ pub enum WorkflowError {
     UnverifiedModelProposal(String),
     #[error("workflow `{workflow}` contains duplicate step id `{step_id}`")]
     DuplicateStepId { workflow: String, step_id: String },
-    #[error("workflow `{workflow}` VerificationCheck step `{step_id}` names no proposal to verify")]
+    #[error(
+        "workflow `{workflow}` VerificationCheck step `{step_id}` names no proposal to verify"
+    )]
     MissingVerificationTarget { workflow: String, step_id: String },
     #[error("workflow `{workflow}` step `{step_id}` names invalid verification target `{target}`")]
     InvalidVerificationTarget {

@@ -242,8 +242,14 @@ pub fn execute(config: &ExecConfig) -> Result<ExecOutcome> {
 
     let stdout_sink = Arc::new(CappedSink::new(config.max_output_bytes));
     let stderr_sink = Arc::new(CappedSink::new(config.max_output_bytes));
-    let out_h = drain_stream(child.stdout.take().expect("stdout piped"), Arc::clone(&stdout_sink));
-    let err_h = drain_stream(child.stderr.take().expect("stderr piped"), Arc::clone(&stderr_sink));
+    let out_h = drain_stream(
+        child.stdout.take().expect("stdout piped"),
+        Arc::clone(&stdout_sink),
+    );
+    let err_h = drain_stream(
+        child.stderr.take().expect("stderr piped"),
+        Arc::clone(&stderr_sink),
+    );
 
     let start = Instant::now();
     let deadline = Duration::from_millis(config.timeout_ms);
@@ -278,7 +284,9 @@ pub fn execute(config: &ExecConfig) -> Result<ExecOutcome> {
     let captured_bytes = (stdout.len() + stderr.len()) as u64;
 
     if timed_out || status.is_none() {
-        return Ok(ExecOutcome::InfraFailed(InfraFailure::TimeoutKilled { wall_ms }));
+        return Ok(ExecOutcome::InfraFailed(InfraFailure::TimeoutKilled {
+            wall_ms,
+        }));
     }
     let status = status.expect("checked is_some");
 
@@ -383,13 +391,11 @@ mod tests {
     #[test]
     fn output_cap_reports_infra_not_test_failure() {
         // ~1 MiB of output against a 4 KiB cap.
-        let out = execute(
-            &cfg(
-                &["sh", "-c", "head -c 1048576 /dev/zero | tr '\\0' x; exit 0"],
-                10_000,
-                4_096,
-            ),
-        )
+        let out = execute(&cfg(
+            &["sh", "-c", "head -c 1048576 /dev/zero | tr '\\0' x; exit 0"],
+            10_000,
+            4_096,
+        ))
         .unwrap();
         match out {
             ExecOutcome::InfraFailed(InfraFailure::OutputCapExceeded { capped_at_bytes }) => {
@@ -401,9 +407,11 @@ mod tests {
 
     #[test]
     fn output_exactly_at_cap_is_not_truncated() {
-        let out = execute(
-            &cfg(&["sh", "-c", "head -c 100 /dev/zero | tr '\\0' x"], 5_000, 100),
-        )
+        let out = execute(&cfg(
+            &["sh", "-c", "head -c 100 /dev/zero | tr '\\0' x"],
+            5_000,
+            100,
+        ))
         .unwrap();
         match out {
             ExecOutcome::Passed(rec) => {
@@ -416,12 +424,7 @@ mod tests {
 
     #[test]
     fn spawn_failure_is_infra() {
-        let out = execute(&cfg(
-            &["/nonexistent-program-xyz-12345"],
-            5_000,
-            65_536,
-        ))
-        .unwrap();
+        let out = execute(&cfg(&["/nonexistent-program-xyz-12345"], 5_000, 65_536)).unwrap();
         assert!(matches!(
             out,
             ExecOutcome::InfraFailed(InfraFailure::SpawnFailed { .. })
@@ -433,7 +436,11 @@ mod tests {
         std::env::set_var("FABRIC_VERIFY_TEST_SECRET_XYZ", "super-secret-value");
         // Not on the allow-list: must not reach the child.
         let c = ExecConfig {
-            argv: vec!["sh".into(), "-c".into(), "echo -n ${FABRIC_VERIFY_TEST_SECRET_XYZ-unset}".into()],
+            argv: vec![
+                "sh".into(),
+                "-c".into(),
+                "echo -n ${FABRIC_VERIFY_TEST_SECRET_XYZ-unset}".into(),
+            ],
             workdir: None,
             env_allowlist: vec![],
             timeout_ms: 5_000,
@@ -453,7 +460,11 @@ mod tests {
     fn allowlisted_env_reaches_child() {
         std::env::set_var("FABRIC_VERIFY_TEST_ALLOW_XYZ", "visible");
         let c = ExecConfig {
-            argv: vec!["sh".into(), "-c".into(), "echo -n $FABRIC_VERIFY_TEST_ALLOW_XYZ".into()],
+            argv: vec![
+                "sh".into(),
+                "-c".into(),
+                "echo -n $FABRIC_VERIFY_TEST_ALLOW_XYZ".into(),
+            ],
             workdir: None,
             env_allowlist: vec!["FABRIC_VERIFY_TEST_ALLOW_XYZ".into()],
             timeout_ms: 5_000,

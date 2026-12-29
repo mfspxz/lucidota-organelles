@@ -1032,8 +1032,12 @@ fn cmd_wsign(kv: &BTreeMap<String, String>) -> ExitCode {
                 println!(
                     "wsign keygen OK: key_id={} key={} pubkey={}",
                     kid,
-                    wsign::key_path().map(|p| p.display().to_string()).unwrap_or_default(),
-                    wsign::pubkey_path().map(|p| p.display().to_string()).unwrap_or_default()
+                    wsign::key_path()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default(),
+                    wsign::pubkey_path()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default()
                 );
                 ExitCode::from(0)
             }
@@ -1056,7 +1060,9 @@ fn cmd_wsign(kv: &BTreeMap<String, String>) -> ExitCode {
                         file,
                         r.key_id,
                         &r.sha256[..16.min(r.sha256.len())],
-                        wsign::manifest_path().map(|p| p.display().to_string()).unwrap_or_default()
+                        wsign::manifest_path()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_default()
                     );
                     ExitCode::from(0)
                 }

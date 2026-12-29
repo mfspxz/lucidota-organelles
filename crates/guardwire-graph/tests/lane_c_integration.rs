@@ -23,19 +23,31 @@ fn work_json() -> serde_json::Value {
 fn c1_r061_admission_seals_record_without_authority() {
     let admitted = admit_run_request(&work_json()).unwrap();
     assert_eq!(admitted.record["kind"], "operation");
-    assert!(admitted.record.get("hash").is_some(), "sealed: {:?}", admitted.record);
-    assert!(admitted.record.get("brief_markdown").is_none(),
-            "run text enters as digest only");
+    assert!(
+        admitted.record.get("hash").is_some(),
+        "sealed: {:?}",
+        admitted.record
+    );
+    assert!(
+        admitted.record.get("brief_markdown").is_none(),
+        "run text enters as digest only"
+    );
 }
 
 #[test]
 fn c2_r061_authority_smuggling_and_bad_digest_rejected() {
     let mut smuggled = work_json();
     smuggled["host_secret"] = json!("deadbeef");
-    assert!(admit_run_request(&smuggled).is_err(), "authority field is schema error");
+    assert!(
+        admit_run_request(&smuggled).is_err(),
+        "authority field is schema error"
+    );
     let mut bad = work_json();
     bad["operation"]["content_sha256"] = json!("xyz");
-    assert!(admit_run_request(&bad).is_err(), "non-64-hex digest rejected");
+    assert!(
+        admit_run_request(&bad).is_err(),
+        "non-64-hex digest rejected"
+    );
 }
 
 // Row 62 injection seam constants/provenance (execute covered by lib tests)
@@ -63,8 +75,11 @@ fn c1_r063_evidence_store_and_aggregation() {
     let digest = store.register("independent-issuer", b"artifact-bytes".to_vec());
     let got = store.get(&digest).unwrap();
     assert_eq!(got.issuer, "independent-issuer");
-    assert_eq!(aggregate_verdicts(&[]), Verdict::Unknown,
-               "no evidence is Unknown, never Proven");
+    assert_eq!(
+        aggregate_verdicts(&[]),
+        Verdict::Unknown,
+        "no evidence is Unknown, never Proven"
+    );
 }
 
 #[test]
@@ -87,13 +102,17 @@ fn c1_r064_r285_receipt_sink_roundtrip() {
     std::fs::create_dir_all(&dir).unwrap();
     let sink = ReceiptSink::new(dir.join("ledger.jsonl"));
     let admitted = admit_run_request(&work_json()).unwrap();
-    let r = sink.record_admission("run-1", "operator", &admitted.record).unwrap();
+    let r = sink
+        .record_admission("run-1", "operator", &admitted.record)
+        .unwrap();
     assert_eq!(r.count, 1);
     assert_eq!(sink.verify().unwrap(), 1);
     assert_eq!(sink.head().unwrap(), (Some(r.hash.clone()), 1));
     assert_eq!(sink.entries().unwrap()[0]["kind"], "run_admission");
-    assert!(!sink.seen(&r.hash).unwrap(),
-            "seen() is op-identity digest lookup, not head hash");
+    assert!(
+        !sink.seen(&r.hash).unwrap(),
+        "seen() is op-identity digest lookup, not head hash"
+    );
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -103,10 +122,16 @@ fn c2_r064_r285_legacy_actor_and_empty_principal_rejected() {
     std::fs::create_dir_all(&dir).unwrap();
     let sink = ReceiptSink::new(dir.join("ledger.jsonl"));
     let admitted = admit_run_request(&work_json()).unwrap();
-    assert!(sink.record_admission("run-1", "guardwire-graph", &admitted.record).is_err(),
-            "legacy actor may not author new receipts");
-    assert!(sink.record_admission("run-1", "", &admitted.record).is_err(),
-            "empty principal rejected");
+    assert!(
+        sink.record_admission("run-1", "guardwire-graph", &admitted.record)
+            .is_err(),
+        "legacy actor may not author new receipts"
+    );
+    assert!(
+        sink.record_admission("run-1", "", &admitted.record)
+            .is_err(),
+        "empty principal rejected"
+    );
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -117,15 +142,19 @@ fn c1_r065_r286_r288_dispatcher_refuses_without_config() {
         .arg("--help")
         .output()
         .unwrap();
-    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout),
-                       String::from_utf8_lossy(&out.stderr));
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
     // Either a usage text or a refusal naming the missing config: never a
     // silent success with no host config (production posture default).
     assert!(!text.is_empty(), "dispatcher must speak");
     if out.status.success() {
-        assert!(text.to_lowercase().contains("usage")
-                || text.to_lowercase().contains("dispatcher"),
-                "help text: {text}");
+        assert!(
+            text.to_lowercase().contains("usage") || text.to_lowercase().contains("dispatcher"),
+            "help text: {text}"
+        );
     }
 }
 
@@ -135,9 +164,11 @@ fn c2_r065_dispatcher_no_args_not_silent_success() {
         .env_remove("HOST_BOUNDARY_GRANT_KEY_HEX")
         .output()
         .unwrap();
-    assert!(!out.status.success(),
-            "no config + no grant key must not succeed: {:?}",
-            String::from_utf8_lossy(&out.stderr));
+    assert!(
+        !out.status.success(),
+        "no config + no grant key must not succeed: {:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 // Row 283 confine boundary spec (apply would confine this process; the
@@ -175,12 +206,20 @@ fn c2_r283_boundary_hardlink_preflight_rejects_missing_path() {
 fn c1_r289_worklease_claim_publish() {
     let dir = std::env::temp_dir().join(format!("lane-c-lease-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let leases = WorkLeases::open(&dir.join("leases.db"), WorkLeasePolicy {
-        lease_duration_ms: 60_000, cancel_grace_ms: 1_000, max_attempts: 3,
-    }).unwrap();
+    let leases = WorkLeases::open(
+        &dir.join("leases.db"),
+        WorkLeasePolicy {
+            lease_duration_ms: 60_000,
+            cancel_grace_ms: 1_000,
+            max_attempts: 3,
+        },
+    )
+    .unwrap();
     leases.register("work-1", json!({"x": 1})).unwrap();
     let claim = leases.claim("worker-a").unwrap().expect("claimable");
-    let item = leases.publish(&claim.lease_id, "worker-a", json!({"done": true})).unwrap();
+    let item = leases
+        .publish(&claim.lease_id, "worker-a", json!({"done": true}))
+        .unwrap();
     assert_eq!(item.id, "work-1");
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -189,14 +228,24 @@ fn c1_r289_worklease_claim_publish() {
 fn c2_r289_worklease_single_winner_and_fencing() {
     let dir = std::env::temp_dir().join(format!("lane-c-lease2-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let leases = WorkLeases::open(&dir.join("leases.db"), WorkLeasePolicy {
-        lease_duration_ms: 60_000, cancel_grace_ms: 1_000, max_attempts: 3,
-    }).unwrap();
+    let leases = WorkLeases::open(
+        &dir.join("leases.db"),
+        WorkLeasePolicy {
+            lease_duration_ms: 60_000,
+            cancel_grace_ms: 1_000,
+            max_attempts: 3,
+        },
+    )
+    .unwrap();
     leases.register("work-1", json!({})).unwrap();
     let claim = leases.claim("worker-a").unwrap().expect("first wins");
     assert!(leases.claim("worker-b").unwrap().is_none(), "single winner");
-    assert!(leases.publish(&claim.lease_id, "worker-b", json!({})).is_err(),
-            "non-holder publish fenced");
+    assert!(
+        leases
+            .publish(&claim.lease_id, "worker-b", json!({}))
+            .is_err(),
+        "non-holder publish fenced"
+    );
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -205,8 +254,8 @@ fn c2_r289_worklease_single_winner_and_fencing() {
 fn c1_r290_toolerr_kind_roundtrip() {
     let kind = ErrorKind::UpstreamRuntimeRateLimit;
     assert_eq!(ErrorKind::from_name(kind.name()), Some(kind));
-    let e = ToolError::new(ErrorKind::UpstreamRuntimeRateLimit, "slow down")
-        .with_retry_after_ms(500);
+    let e =
+        ToolError::new(ErrorKind::UpstreamRuntimeRateLimit, "slow down").with_retry_after_ms(500);
     assert!(format!("{e:?}").contains("500") || e.can_retry);
 }
 
@@ -214,10 +263,11 @@ fn c1_r290_toolerr_kind_roundtrip() {
 fn c2_r291_provider_adapter_tables() {
     assert!(provider_adapter("google").is_some());
     assert!(provider_adapter("no-such-provider").is_none());
-    assert!(map_provider_error("no-such-provider", None, Some(429), &[], 0).is_none(),
-            "unknown provider unplaced, not guessed");
-    let out = map_provider_error("google", None, Some(429), &[], 0)
-        .expect("google 429 maps");
+    assert!(
+        map_provider_error("no-such-provider", None, Some(429), &[], 0).is_none(),
+        "unknown provider unplaced, not guessed"
+    );
+    let out = map_provider_error("google", None, Some(429), &[], 0).expect("google 429 maps");
     assert!(out.can_retry, "429 retryable: {out:?}");
     let auth = map_provider_error("google", None, Some(401), &[], 0).unwrap();
     assert!(!auth.can_retry, "401 not retryable: {auth:?}");
@@ -229,7 +279,10 @@ fn c1_r294_hook_points_roundtrip() {
     for p in [HookPoint::Access, HookPoint::Pre, HookPoint::Post] {
         assert_eq!(HookPoint::from_name(p.name()), Some(p));
     }
-    assert_eq!(FailureMode::from_name("fail_closed"), Some(FailureMode::FailClosed));
+    assert_eq!(
+        FailureMode::from_name("fail_closed"),
+        Some(FailureMode::FailClosed)
+    );
 }
 
 #[test]

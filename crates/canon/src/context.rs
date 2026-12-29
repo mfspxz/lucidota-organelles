@@ -9,7 +9,10 @@ use std::collections::BTreeMap;
 use std::process::Command;
 
 fn sha_hex(s: &str) -> String {
-    Sha256::digest(s.as_bytes()).iter().map(|b| format!("{:02x}", b)).collect()
+    Sha256::digest(s.as_bytes())
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect()
 }
 
 fn short(h: &str) -> String {
@@ -17,7 +20,12 @@ fn short(h: &str) -> String {
 }
 
 fn git(dir: &std::path::Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git").arg("-C").arg(dir).args(args).output().ok()?;
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .ok()?;
     if out.status.success() {
         Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
     } else {
@@ -43,7 +51,10 @@ fn strf(e: &Map<String, Value>, k: &str) -> String {
 /// invents PL state (C5).
 fn pl_state() -> Option<Vec<BTreeMap<String, String>>> {
     let bin = std::env::var("PL_BIN").unwrap_or("/home/hatch/workspace/proof-ledger/pl".into());
-    let out = Command::new(&bin).args(["status", "--json"]).output().ok()?;
+    let out = Command::new(&bin)
+        .args(["status", "--json"])
+        .output()
+        .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -53,7 +64,10 @@ fn pl_state() -> Option<Vec<BTreeMap<String, String>>> {
     for c in arr {
         let mut m = BTreeMap::new();
         for k in ["claim_id", "implemented", "deployed", "proven", "overall"] {
-            m.insert(k.to_string(), c.get(k).and_then(|v| v.as_str()).unwrap_or("?").to_string());
+            m.insert(
+                k.to_string(),
+                c.get(k).and_then(|v| v.as_str()).unwrap_or("?").to_string(),
+            );
         }
         rows.push(m);
     }
@@ -107,7 +121,10 @@ pub fn build(project: &str) -> Result<Receipt, StoreError> {
         if ids.len() > 1 {
             let mut s = ids.clone();
             s.sort();
-            violations.push(format!("CONFLICT {:?} <-> {:?} on title {:?}", s[0], s[1], title));
+            violations.push(format!(
+                "CONFLICT {:?} <-> {:?} on title {:?}",
+                s[0], s[1], title
+            ));
         }
     }
     // V2: PL FAILED dimensions while CANON requirement stands
@@ -181,11 +198,7 @@ pub fn build(project: &str) -> Result<Receipt, StoreError> {
         // schema-2 records carry `statement`; schema-1 seeds carry `text`.
         let stmt = {
             let s = strf(p, "statement");
-            if s.is_empty() {
-                strf(p, "text")
-            } else {
-                s
-            }
+            if s.is_empty() { strf(p, "text") } else { s }
         };
         let mut line = format!("{} [{}] [{}] {}", id, strf(p, "severity"), st, stmt);
         // §56: the enforcement point is the machine-readable part — surface it.
@@ -205,7 +218,15 @@ pub fn build(project: &str) -> Result<Receipt, StoreError> {
         push(&mut b, "(none)");
     }
     for c in active_contracts {
-        push(&mut b, &format!("{} [{}] {}", strf(c, "id"), strf(c, "subject"), strf(c, "text")));
+        push(
+            &mut b,
+            &format!(
+                "{} [{}] {}",
+                strf(c, "id"),
+                strf(c, "subject"),
+                strf(c, "text")
+            ),
+        );
     }
     push(&mut b, "");
     push(&mut b, "ACTIVE DECISIONS");
@@ -231,7 +252,12 @@ pub fn build(project: &str) -> Result<Receipt, StoreError> {
     for s in &sup_list {
         push(
             &mut b,
-            &format!("{} -> {} ({})", strf(s, "from"), strf(s, "to"), strf(s, "reason")),
+            &format!(
+                "{} -> {} ({})",
+                strf(s, "from"),
+                strf(s, "to"),
+                strf(s, "reason")
+            ),
         );
     }
     push(&mut b, "");
@@ -249,7 +275,10 @@ pub fn build(project: &str) -> Result<Receipt, StoreError> {
             }
         }
         Some(_) => push(&mut b, "(no PL claims)"),
-        None => push(&mut b, "(unavailable: pl binary missing or failed — PL state UNKNOWN, not assumed)"),
+        None => push(
+            &mut b,
+            "(unavailable: pl binary missing or failed — PL state UNKNOWN, not assumed)",
+        ),
     }
     push(&mut b, "");
     push(&mut b, "OPEN VIOLATIONS");
@@ -264,10 +293,16 @@ pub fn build(project: &str) -> Result<Receipt, StoreError> {
     push(&mut b, &next_action);
     push(&mut b, "");
     push(&mut b, "AUTHORITY");
-    push(&mut b, "CANON = normative architecture (what we are required to do)");
+    push(
+        &mut b,
+        "CANON = normative architecture (what we are required to do)",
+    );
     push(&mut b, "PL = evidence/proof (what has been demonstrated)");
     push(&mut b, "GIT = source history (what source exists)");
-    push(&mut b, "AI = proposal/reasoning only (what should we do next)");
+    push(
+        &mut b,
+        "AI = proposal/reasoning only (what should we do next)",
+    );
 
     let hash = sha_hex(&b);
     Ok(Receipt { body: b, hash })

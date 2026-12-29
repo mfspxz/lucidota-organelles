@@ -327,7 +327,11 @@ fn parse_numeric_ipv4(h: &str) -> Option<std::net::Ipv4Addr> {
     // inet_aton: last part fills the remaining bytes.
     let n = vals.len();
     for (i, v) in vals.iter().enumerate() {
-        let max = if i + 1 == n { (1u64 << (8 * (5 - n))) - 1 } else { 255 };
+        let max = if i + 1 == n {
+            (1u64 << (8 * (5 - n))) - 1
+        } else {
+            255
+        };
         if *v > max {
             return None;
         }

@@ -59,10 +59,7 @@ pub enum PredicateOutcome {
 ///
 /// Pure: no I/O, deterministic. Missing required kinds yield FAIL or
 /// INCONCLUSIVE per `on_missing` — never PASS.
-pub fn evaluate(
-    predicate: &AcceptancePredicate,
-    evidence: &[EvidenceLink],
-) -> PredicateOutcome {
+pub fn evaluate(predicate: &AcceptancePredicate, evidence: &[EvidenceLink]) -> PredicateOutcome {
     let mut missing: Vec<&str> = Vec::new();
     for kind in &predicate.required_evidence_kinds {
         if !evidence.iter().any(|link| link.kind == *kind) {
@@ -107,7 +104,10 @@ mod tests {
 
     #[test]
     fn all_evidence_present_passes() {
-        let out = evaluate(&pred(&["test-report"], OnMissing::Fail), &[link("test-report")]);
+        let out = evaluate(
+            &pred(&["test-report"], OnMissing::Fail),
+            &[link("test-report")],
+        );
         assert!(matches!(out, PredicateOutcome::Pass { .. }));
     }
 

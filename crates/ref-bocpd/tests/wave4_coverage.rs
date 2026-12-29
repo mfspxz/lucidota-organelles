@@ -29,7 +29,8 @@ fn bocpd_constant_series_no_crash_finite() {
 }
 #[test]
 fn bocpd_level_shift_series_finite() {
-    let mut y = vec![0.0; 15]; y.extend(vec![10.0; 15]);
+    let mut y = vec![0.0; 15];
+    y.extend(vec![10.0; 15]);
     let cfg = BocpdConfig::default();
     let (_c, probs) = bocpd(&y, &cfg);
     assert!(!probs.is_empty());

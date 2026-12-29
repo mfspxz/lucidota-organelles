@@ -298,8 +298,7 @@ fn check_lossy(
                 (Conclusion::Ranking(_), Conclusion::Ranking(_)) => {
                     let bf = base_full.expect("ranking subject gives full ranks");
                     let mf = mutated_full.expect("ranking subject gives full ranks");
-                    let retained_mass: f64 =
-                        retained.iter().map(|&i| bf[i as usize]).sum();
+                    let retained_mass: f64 = retained.iter().map(|&i| bf[i as usize]).sum();
                     if retained.is_empty() || !retained_mass.is_finite() || retained_mass <= 0.0 {
                         // LB-13: renormalising over an empty (or
                         // zero-mass) retained set divides by zero;
@@ -374,8 +373,7 @@ fn check_lossy(
                             .iter()
                             .map(|&(u, v)| (remap[u as usize], remap[v as usize]))
                             .collect();
-                        let expected =
-                            oracle_has_cycle(&induced_remapped, retained.len() as u32);
+                        let expected = oracle_has_cycle(&induced_remapped, retained.len() as u32);
                         let residual = if *mb == expected { 0.0 } else { 1.0 };
                         lossy_verdict(
                             residual,
@@ -403,8 +401,7 @@ fn check_lossy(
                 }
                 (Conclusion::Partition(bb), Conclusion::Partition(_)) => {
                     let ids_base = block_ids(bb, n);
-                    let ids_super: Vec<i64> =
-                        node_to_super.iter().map(|&s| s as i64).collect();
+                    let ids_super: Vec<i64> = node_to_super.iter().map(|&s| s as i64).collect();
                     let items: Vec<u32> = (0..n).collect();
                     match pair_disagreement(&items, &ids_base, &ids_super) {
                         Some(residual) => lossy_verdict(
@@ -447,9 +444,7 @@ fn check_mutation(
                         .collect();
                     let mixed = mb
                         .iter()
-                        .any(|b| {
-                            b.iter().any(|&x| x < orig_n) && b.iter().any(|&x| x >= orig_n)
-                        });
+                        .any(|b| b.iter().any(|&x| x < orig_n) && b.iter().any(|&x| x >= orig_n));
                     if mixed {
                         fail("injected nodes merged into an original component".to_string())
                     } else if orig_blocks == *bb {
@@ -479,7 +474,10 @@ fn check_mutation(
                         if oracle_has_cycle(&injected_arcs, m) {
                             pass("new cycle is entirely inside the injected subgraph")
                         } else {
-                            fail("cycle appeared that is not attributable to the injected subgraph".to_string())
+                            fail(
+                                "cycle appeared that is not attributable to the injected subgraph"
+                                    .to_string(),
+                            )
                         }
                     } else {
                         pass("cycle presence unchanged by irrelevant injection")
@@ -589,7 +587,10 @@ fn check_mutation(
                     } else if mb == bb {
                         pass("partition unchanged by a cycle-closing arc (same component)")
                     } else {
-                        fail("partition changed although the contested arc is intra-component".to_string())
+                        fail(
+                            "partition changed although the contested arc is intra-component"
+                                .to_string(),
+                        )
                     }
                 }
                 (Conclusion::Bool(_), Conclusion::Bool(mb)) => {
@@ -600,7 +601,10 @@ fn check_mutation(
                     } else if *mb == expected {
                         pass("cycle verdict tracks the contested arc (independent oracle agrees)")
                     } else {
-                        fail("cycle verdict disagrees with independent oracle after contradiction".to_string())
+                        fail(
+                            "cycle verdict disagrees with independent oracle after contradiction"
+                                .to_string(),
+                        )
                     }
                 }
                 (Conclusion::Ranking(_), Conclusion::Ranking(_)) => {
@@ -611,7 +615,10 @@ fn check_mutation(
                     let mut r = if (mass - 1.0).abs() <= 1e-9 {
                         pass("rank mass conserved under contradiction; drift recorded")
                     } else {
-                        fail(format!("rank mass not conserved after contradiction: {}", mass))
+                        fail(format!(
+                            "rank mass not conserved after contradiction: {}",
+                            mass
+                        ))
                     };
                     r.drift = Some(drift);
                     r

@@ -77,7 +77,10 @@ impl ReviewRequest {
 ///   type cannot express it.
 ///
 /// Candidates are tried in order; the first identity-distinct one wins.
-pub fn dispatch_review(request: &ReviewRequest, candidates: &[Reviewer]) -> Result<ReviewAssignment> {
+pub fn dispatch_review(
+    request: &ReviewRequest,
+    candidates: &[Reviewer],
+) -> Result<ReviewAssignment> {
     request.validate()?;
     for c in candidates {
         if c.id.is_empty() || c.endpoint.is_empty() {
@@ -140,7 +143,10 @@ mod tests {
     fn payload_cannot_carry_implementer_digest() {
         let a = dispatch_review(&req("alice"), &[reviewer("bob")]).unwrap();
         let ser = serde_json::to_string(&a.payload).unwrap();
-        assert!(!ser.contains("deadbeef"), "implementer digest must not leak into payload");
+        assert!(
+            !ser.contains("deadbeef"),
+            "implementer digest must not leak into payload"
+        );
         assert!(!ser.contains("artifact"));
     }
 

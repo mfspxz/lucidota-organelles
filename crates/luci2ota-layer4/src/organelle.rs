@@ -17,7 +17,9 @@ fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
 fn compile(input: &Value) -> Result<CompiledManual, OrganelleError> {
-    let markdown = input["markdown"].as_str().ok_or_else(|| err("markdown required"))?;
+    let markdown = input["markdown"]
+        .as_str()
+        .ok_or_else(|| err("markdown required"))?;
     if markdown.len() > 1_048_576 {
         return Err(err("markdown capped at 1MiB"));
     }
@@ -53,7 +55,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "search" => {
             let m = compile(input)?;
-            let query = input["query"].as_str().ok_or_else(|| err("query required"))?;
+            let query = input["query"]
+                .as_str()
+                .ok_or_else(|| err("query required"))?;
             let hits: Vec<Value> = m
                 .search(query)
                 .into_iter()
@@ -75,11 +79,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "set_diff" => {
             let strs = |k: &str| -> Result<Vec<String>, OrganelleError> {
-                let a = input[k].as_array().ok_or_else(|| err(format!("{k} required")))?;
+                let a = input[k]
+                    .as_array()
+                    .ok_or_else(|| err(format!("{k} required")))?;
                 if a.len() > 4096 {
                     return Err(err(format!("{k} capped at 4096")));
                 }
-                Ok(a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                Ok(a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect())
             };
             let (added, removed) = crate::deterministic_set_diff(&strs("before")?, &strs("after")?);
             Ok(json!({"added": added, "removed": removed}))
@@ -131,13 +139,21 @@ pub struct Wrapped {
     manifest: OrganelleManifest,
 }
 pub fn organelle() -> Arc<dyn Organelle> {
-    Arc::new(Wrapped { manifest: manifest() })
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
 }
 impl Organelle for Wrapped {
     fn manifest(&self) -> OrganelleManifest {
         self.manifest.clone()
     }
-    fn handle(&self, _c: &CallContext, _h: &dyn HostRef, op: &str, input: Value) -> Result<Value, OrganelleError> {
+    fn handle(
+        &self,
+        _c: &CallContext,
+        _h: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
         handle_op(op, &input)
     }
 }
@@ -145,10 +161,14 @@ impl Organelle for Wrapped {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const MD: &str = "# 1 Overview\nSystem captures evidence. See → 1.1.\n\n## 1.1 Quickstart\nRun init.\n";
+    const MD: &str =
+        "# 1 Overview\nSystem captures evidence. See → 1.1.\n\n## 1.1 Quickstart\nRun init.\n";
     #[test]
     fn manifest_validates() {
-        assert!(organelle_manifest::validate_manifest_json(&serde_json::to_value(manifest()).unwrap()).is_ok());
+        assert!(organelle_manifest::validate_manifest_json(
+            &serde_json::to_value(manifest()).unwrap()
+        )
+        .is_ok());
     }
     #[test]
     fn compile_search_render_and_fail_closed() {

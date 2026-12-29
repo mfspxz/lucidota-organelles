@@ -6,49 +6,96 @@
 //! Small samples are reported, not hidden: `sample_size` + `reliable`
 //! (n>=100 heuristic flag, verdict itself is the MAD band only).
 use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
-use organelle_manifest::{Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence, MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM};
+use organelle_manifest::{
+    Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence,
+    MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
+};
 use serde_json::Value;
 use std::sync::Arc;
-fn err(m: impl Into<String>) -> OrganelleError { OrganelleError::new("rejected", m) }
+fn err(m: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", m)
+}
 
-pub fn expected() -> [f64; 9] { let mut e = [0.0; 9];
-    for d in 1..=9 { e[d-1] = (1.0 + 1.0 / d as f64).log10(); } e }
+pub fn expected() -> [f64; 9] {
+    let mut e = [0.0; 9];
+    for d in 1..=9 {
+        e[d - 1] = (1.0 + 1.0 / d as f64).log10();
+    }
+    e
+}
 pub fn first_digit(x: f64) -> Result<u8, OrganelleError> {
-    if !x.is_finite() || x == 0.0 { return Err(err("first_digit: finite non-zero required")); }
+    if !x.is_finite() || x == 0.0 {
+        return Err(err("first_digit: finite non-zero required"));
+    }
     let mut m = x.abs();
     // Scale by powers of ten; bounded because f64 exponent range is finite.
-    while m >= 10.0 { m /= 10.0; }
-    while m < 1.0 { m *= 10.0; }
+    while m >= 10.0 {
+        m /= 10.0;
+    }
+    while m < 1.0 {
+        m *= 10.0;
+    }
     let d = m.floor() as i64;
     Ok(d.clamp(1, 9) as u8) // 9.999.. float edge stays 9, never 10
 }
 pub fn analyze(numbers: &[f64]) -> Result<Value, OrganelleError> {
-    if numbers.is_empty() { return Err(err("analyze: numbers required")); }
+    if numbers.is_empty() {
+        return Err(err("analyze: numbers required"));
+    }
     let mut counts = [0usize; 9];
-    for &x in numbers { counts[(first_digit(x)? - 1) as usize] += 1; }
-    let n = numbers.len() as f64; let exp = expected();
-    let (mut chi2, mut mad) = (0.0f64, 0.0f64); let mut digits = Vec::new();
+    for &x in numbers {
+        counts[(first_digit(x)? - 1) as usize] += 1;
+    }
+    let n = numbers.len() as f64;
+    let exp = expected();
+    let (mut chi2, mut mad) = (0.0f64, 0.0f64);
+    let mut digits = Vec::new();
     for d in 1..=9 {
-        let obs = counts[d-1] as f64 / n; let e = exp[d-1];
-        chi2 += (counts[d-1] as f64 - e * n).powi(2) / (e * n);
+        let obs = counts[d - 1] as f64 / n;
+        let e = exp[d - 1];
+        chi2 += (counts[d - 1] as f64 - e * n).powi(2) / (e * n);
         mad += (obs - e).abs();
         let sd = (e * (1.0 - e) / n).sqrt();
-        let z = if sd == 0.0 { 0.0 } else { ((obs - e).abs() - 1.0 / (2.0 * n)).max(0.0) / sd };
-        digits.push(serde_json::json!({"digit":d,"count":counts[d-1],"observed":obs,
-            "expected":e,"z":z}));
+        let z = if sd == 0.0 {
+            0.0
+        } else {
+            ((obs - e).abs() - 1.0 / (2.0 * n)).max(0.0) / sd
+        };
+        digits.push(
+            serde_json::json!({"digit":d,"count":counts[d-1],"observed":obs,
+            "expected":e,"z":z}),
+        );
     }
     mad /= 9.0;
-    let verdict = if mad <= 0.006 { "close_conformity" } else if mad <= 0.012 { "acceptable_conformity" }
-        else if mad <= 0.014 { "marginal_conformity" } else { "nonconformity" };
-    Ok(serde_json::json!({"sample_size":numbers.len(),"reliable":numbers.len()>=100,
-        "chi_square":chi2,"df":8,"mad":mad,"verdict":verdict,"digits":digits}))
+    let verdict = if mad <= 0.006 {
+        "close_conformity"
+    } else if mad <= 0.012 {
+        "acceptable_conformity"
+    } else if mad <= 0.014 {
+        "marginal_conformity"
+    } else {
+        "nonconformity"
+    };
+    Ok(
+        serde_json::json!({"sample_size":numbers.len(),"reliable":numbers.len()>=100,
+        "chi_square":chi2,"df":8,"mad":mad,"verdict":verdict,"digits":digits}),
+    )
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
-        "analyze" => { let arr = input["numbers"].as_array().ok_or_else(|| err("numbers: array required"))?;
+        "analyze" => {
+            let arr = input["numbers"]
+                .as_array()
+                .ok_or_else(|| err("numbers: array required"))?;
             let mut v = Vec::new();
-            for x in arr { v.push(x.as_f64().ok_or_else(|| err("numbers[]: numeric required"))?); }
-            analyze(&v) }
+            for x in arr {
+                v.push(
+                    x.as_f64()
+                        .ok_or_else(|| err("numbers[]: numeric required"))?,
+                );
+            }
+            analyze(&v)
+        }
         "expected" => Ok(serde_json::json!({"distribution":
             expected().iter().enumerate().map(|(i,p)| serde_json::json!({"digit":i+1,"probability":p})).collect::<Vec<_>>()})),
         _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
@@ -56,35 +103,114 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 }
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
-        schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "benford".to_string(), codon: "bf".to_string(),
-        version: "1.0.0".to_string(), description: "Benford first-digit analysis: chi-square, MAD, z".to_string(),
-        contracts: vec![Contract { op: "analyze".to_string(), description: "First-digit conformity of a number set".to_string(), input_schema: serde_json::json!({"type":"object"}), mutation_class: None, required_capability: None },
-            Contract { op: "expected".to_string(), description: "Benford expected distribution P(d)=log10(1+1/d)".to_string(), input_schema: serde_json::json!({"type":"object"}), mutation_class: None, required_capability: None }],
-        authority: Authority { mutation_class: MutationClass::ReadOnly, declared_valence: Valence::Proven, required_capability: None, granted_capabilities: vec![] },
+        schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
+        name: "benford".to_string(),
+        codon: "bf".to_string(),
+        version: "1.0.0".to_string(),
+        description: "Benford first-digit analysis: chi-square, MAD, z".to_string(),
+        contracts: vec![
+            Contract {
+                op: "analyze".to_string(),
+                description: "First-digit conformity of a number set".to_string(),
+                input_schema: serde_json::json!({"type":"object"}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "expected".to_string(),
+                description: "Benford expected distribution P(d)=log10(1+1/d)".to_string(),
+                input_schema: serde_json::json!({"type":"object"}),
+                mutation_class: None,
+                required_capability: None,
+            },
+        ],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
         transports: Transport::all().to_vec(),
-        receipt_policy: ReceiptPolicy { content_addressed: true, algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
     }
 }
-pub struct Wrapped { manifest: OrganelleManifest }
-pub fn organelle() -> Arc<dyn Organelle> { Arc::new(Wrapped { manifest: manifest() }) }
-impl Organelle for Wrapped {
-    fn manifest(&self) -> OrganelleManifest { self.manifest.clone() }
-    fn handle(&self, _c: &CallContext, _h: &dyn HostRef, op: &str, input: Value) -> Result<Value, OrganelleError> { handle_op(op, &input) }
+pub struct Wrapped {
+    manifest: OrganelleManifest,
 }
-#[cfg(test)] mod tests { use super::*;
-    #[test] fn manifest_validates(){ assert!(organelle_manifest::validate_manifest_json(&serde_json::to_value(manifest()).unwrap()).is_ok()); }
-    #[test] fn expected_sums_to_one(){ assert!((expected().iter().sum::<f64>()-1.0).abs()<1e-12);
-        assert!((expected()[0]-0.30103).abs()<1e-5); assert!((expected()[8]-0.04576).abs()<1e-5); }
-    #[test] fn first_digits(){ for (x,d) in [(123.0,1),(0.00456,4),(-987.0,9),(9.99,9),(1e30,1),(5e-30,5),(20.0,2)] {
-        assert_eq!(first_digit(x).unwrap(),d,"{x}"); } }
-    #[test] fn powers_of_two_conform(){ // classic Benford-conforming sequence
-        let v:Vec<f64>=(0..500).map(|i|2f64.powi(i)).collect();
-        let o=analyze(&v).unwrap(); assert!(o["mad"].as_f64().unwrap()<=0.012,"{}",o["mad"]);
-        assert_eq!(o["reliable"],true); }
-    #[test] fn uniform_digits_do_not_conform(){ let v:Vec<f64>=(0..900).map(|i|(i%9+1) as f64*10.0).collect();
-        let o=analyze(&v).unwrap(); assert_eq!(o["verdict"],"nonconformity");
-        assert!(o["chi_square"].as_f64().unwrap()>100.0); }
-    #[test] fn fail_closed(){ assert!(analyze(&[]).is_err()); assert!(analyze(&[0.0]).is_err());
-        assert!(analyze(&[f64::NAN]).is_err()); assert!(analyze(&[f64::INFINITY]).is_err());
-        assert!(handle_op("x",&serde_json::json!({})).is_err()); }
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
+impl Organelle for Wrapped {
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _c: &CallContext,
+        _h: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn manifest_validates() {
+        assert!(organelle_manifest::validate_manifest_json(
+            &serde_json::to_value(manifest()).unwrap()
+        )
+        .is_ok());
+    }
+    #[test]
+    fn expected_sums_to_one() {
+        assert!((expected().iter().sum::<f64>() - 1.0).abs() < 1e-12);
+        assert!((expected()[0] - 0.30103).abs() < 1e-5);
+        assert!((expected()[8] - 0.04576).abs() < 1e-5);
+    }
+    #[test]
+    fn first_digits() {
+        for (x, d) in [
+            (123.0, 1),
+            (0.00456, 4),
+            (-987.0, 9),
+            (9.99, 9),
+            (1e30, 1),
+            (5e-30, 5),
+            (20.0, 2),
+        ] {
+            assert_eq!(first_digit(x).unwrap(), d, "{x}");
+        }
+    }
+    #[test]
+    fn powers_of_two_conform() {
+        // classic Benford-conforming sequence
+        let v: Vec<f64> = (0..500).map(|i| 2f64.powi(i)).collect();
+        let o = analyze(&v).unwrap();
+        assert!(o["mad"].as_f64().unwrap() <= 0.012, "{}", o["mad"]);
+        assert_eq!(o["reliable"], true);
+    }
+    #[test]
+    fn uniform_digits_do_not_conform() {
+        let v: Vec<f64> = (0..900).map(|i| (i % 9 + 1) as f64 * 10.0).collect();
+        let o = analyze(&v).unwrap();
+        assert_eq!(o["verdict"], "nonconformity");
+        assert!(o["chi_square"].as_f64().unwrap() > 100.0);
+    }
+    #[test]
+    fn fail_closed() {
+        assert!(analyze(&[]).is_err());
+        assert!(analyze(&[0.0]).is_err());
+        assert!(analyze(&[f64::NAN]).is_err());
+        assert!(analyze(&[f64::INFINITY]).is_err());
+        assert!(handle_op("x", &serde_json::json!({})).is_err());
+    }
 }

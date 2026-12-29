@@ -19,7 +19,9 @@ fn just_works_preset_is_deterministic_and_emits_dual_recall_docs() {
     assert!(b1.files.contains_key("docs/human/manual.html"));
     assert!(b1.files.contains_key("docs/machine/llms.txt"));
     assert!(b1.files.contains_key("docs/machine/graph.json"));
-    assert!(b1.files.contains_key("spines/linux/local-primary/luci2ota.service"));
+    assert!(b1
+        .files
+        .contains_key("spines/linux/local-primary/luci2ota.service"));
 }
 
 #[test]
@@ -81,9 +83,13 @@ fn tri_platform_fleet_emits_linux_android_cloudflare_spines_and_go50_warning() {
     })
     .unwrap();
 
-    assert!(bundle.files.contains_key("spines/cloudflare/wrangler.jsonc"));
+    assert!(bundle
+        .files
+        .contains_key("spines/cloudflare/wrangler.jsonc"));
     assert!(bundle.files.contains_key("spines/linux/agent-vm/build.sh"));
-    assert!(bundle.files.contains_key("spines/android/pixel-9/AndroidManifest.xml"));
+    assert!(bundle
+        .files
+        .contains_key("spines/android/pixel-9/AndroidManifest.xml"));
     assert!(bundle.files["docs/MANUAL.md"].contains("EXPERIMENTAL PERSONAL ONTOLOGY"));
 }
 

@@ -49,7 +49,11 @@ pub enum DocError {
 
 /// Parse Law-of-Root numbered markdown (`# 1 Overview`, `## 1.1 Quickstart`, `→ 2.1`)
 /// and fail closed on duplicate addresses, orphan subsections, or dangling xrefs.
-pub fn compile_manual(title: &str, version: &str, markdown: &str) -> Result<CompiledManual, DocError> {
+pub fn compile_manual(
+    title: &str,
+    version: &str,
+    markdown: &str,
+) -> Result<CompiledManual, DocError> {
     let mut raw_sections: Vec<(String, String, u8, String)> = Vec::new();
     let mut current: Option<(String, String, u8, String)> = None;
 

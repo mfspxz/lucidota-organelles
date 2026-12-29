@@ -8,7 +8,15 @@ use ref_verified_context::{
     verify_signed_verdict_bound, VerdictBinding,
 };
 fn ks() -> Keystore {
-    Keystore::create_with_params("synthetic", KdfParams { m_cost_kib: 4096, t_cost: 1, p_cost: 1 }).unwrap()
+    Keystore::create_with_params(
+        "synthetic",
+        KdfParams {
+            m_cost_kib: 4096,
+            t_cost: 1,
+            p_cost: 1,
+        },
+    )
+    .unwrap()
 }
 #[test]
 fn c1_r030_valid_kernel_sig_earns_context_and_verdict_roundtrips() {
@@ -24,23 +32,43 @@ fn c1_r030_valid_kernel_sig_earns_context_and_verdict_roundtrips() {
 #[test]
 fn c2_r030_wrong_sig_yields_false_and_tampered_verdict_refused() {
     let ks = ks();
-    let sig = ks.sign(KeyRole::Master, b"other-message").unwrap().to_bytes();
+    let sig = ks
+        .sign(KeyRole::Master, b"other-message")
+        .unwrap()
+        .to_bytes();
     let ctx = verified_context(&ks, KeyRole::Master, b"kernel-message", &sig, 200, 0, 12).unwrap();
-    assert!(!ctx.kernel_signature_valid, "wrong sig must not earn context");
+    assert!(
+        !ctx.kernel_signature_valid,
+        "wrong sig must not earn context"
+    );
     let verdict = pt_forged::gate("golden path regression gate passes", "VERIFIED", true);
     let mut signed = sign_verdict(&ks, KeyRole::Master, &verdict).unwrap();
-    signed.verdict_json = signed.verdict_json.replace("\"admitted\":true", "\"admitted\":false");
+    signed.verdict_json = signed
+        .verdict_json
+        .replace("\"admitted\":true", "\"admitted\":false");
     assert!(verify_signed_verdict(&signed).is_err());
     // Zero signature never valid.
-    let ctx = verified_context(&ks, KeyRole::Master, b"kernel-message", &[0u8; 64], 200, 0, 12).unwrap();
+    let ctx = verified_context(
+        &ks,
+        KeyRole::Master,
+        b"kernel-message",
+        &[0u8; 64],
+        200,
+        0,
+        12,
+    )
+    .unwrap();
     assert!(!ctx.kernel_signature_valid);
 }
 
 fn binding() -> VerdictBinding {
     VerdictBinding {
-        purpose: "release-gate".into(), epoch: 7,
-        issued_at: 1_000, expires_at: 2_000,
-        caller: "dispatcher".into(), operation: "promote".into(),
+        purpose: "release-gate".into(),
+        epoch: 7,
+        issued_at: 1_000,
+        expires_at: 2_000,
+        caller: "dispatcher".into(),
+        operation: "promote".into(),
         state_digest: "ab".repeat(32),
     }
 }
@@ -60,7 +88,8 @@ fn c3_r030_widened_binding_refused_at_mint_and_verify() {
         |b: &mut VerdictBinding| b.state_digest = "zz".repeat(32),
         |b: &mut VerdictBinding| b.expires_at = b.issued_at,
     ] {
-        let mut b = binding(); mutate(&mut b);
+        let mut b = binding();
+        mutate(&mut b);
         assert!(sign_verdict_bound(&ks, KeyRole::Master, b, &verdict).is_err());
     }
     // Negative: a packet carrying a widened binding refuses at verify

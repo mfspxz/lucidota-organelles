@@ -24,7 +24,6 @@
 //! incarnation's claimed tasks are released back to the queue. Claim,
 /// complete, and progress carry the same token and are fenced identically
 /// (Wave 2 row 38: fencing previously engaged only on heartbeat).
-
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -80,7 +79,13 @@ pub struct Heartbeat {
 }
 
 impl Heartbeat {
-    pub fn new(daemon_id: &str, role: Role, state: DaemonState, seq: u64, ts: DateTime<Utc>) -> Self {
+    pub fn new(
+        daemon_id: &str,
+        role: Role,
+        state: DaemonState,
+        seq: u64,
+        ts: DateTime<Utc>,
+    ) -> Self {
         Self {
             daemon_id: daemon_id.into(),
             role,
@@ -227,12 +232,19 @@ impl Supervisor {
         }
         if let Some(prev) = self.heartbeats.get(&hb.daemon_id) {
             if hb.seq <= prev.seq {
-                return Err(format!("stale seq {} <= {} from {}", hb.seq, prev.seq, hb.daemon_id));
+                return Err(format!(
+                    "stale seq {} <= {} from {}",
+                    hb.seq, prev.seq, hb.daemon_id
+                ));
             }
         }
-        self.first_seen.entry(hb.daemon_id.clone()).or_insert(hb.ts_utc);
+        self.first_seen
+            .entry(hb.daemon_id.clone())
+            .or_insert(hb.ts_utc);
         if hb.readiness == Readiness::Ready {
-            self.ready_since.entry(hb.daemon_id.clone()).or_insert(hb.ts_utc);
+            self.ready_since
+                .entry(hb.daemon_id.clone())
+                .or_insert(hb.ts_utc);
         }
         self.heartbeats.insert(hb.daemon_id.clone(), hb);
         Ok(())
@@ -251,13 +263,9 @@ impl Supervisor {
         {
             return Some("self-reported stalled");
         }
-        if matches!(
-            hb.state,
-            DaemonState::Starting
-        ) || matches!(
-            hb.readiness,
-            Readiness::Connected | Readiness::Recovering
-        ) {
+        if matches!(hb.state, DaemonState::Starting)
+            || matches!(hb.readiness, Readiness::Connected | Readiness::Recovering)
+        {
             if let Some(seen) = self.first_seen.get(&hb.daemon_id) {
                 if (now - *seen).num_seconds() > self.startup_deadline_secs as i64 {
                     return Some("startup deadline exceeded");
@@ -325,7 +333,12 @@ impl Supervisor {
     }
 
     pub fn enqueue(&mut self, id: &str, payload: &str) {
-        self.queue.push(TaskItem { id: id.into(), payload: payload.into(), claimed_by: None, claimed_at: None });
+        self.queue.push(TaskItem {
+            id: id.into(),
+            payload: payload.into(),
+            claimed_by: None,
+            claimed_at: None,
+        });
     }
 
     /// Fencing check shared by heartbeat/claim/complete/progress: once an
@@ -343,7 +356,12 @@ impl Supervisor {
     /// Connected / Recovering / Stalled daemons are refused, so a heartbeat
     /// never substitutes for admission. Unknown daemons take the legacy path
     /// (admitted) so pre-readiness callers keep working.
-    pub fn claim_at(&mut self, daemon_id: &str, owner_token: Option<u64>, now: DateTime<Utc>) -> Option<TaskItem> {
+    pub fn claim_at(
+        &mut self,
+        daemon_id: &str,
+        owner_token: Option<u64>,
+        now: DateTime<Utc>,
+    ) -> Option<TaskItem> {
         if !self.fenced(daemon_id, owner_token) {
             return None;
         }
@@ -369,9 +387,11 @@ impl Supervisor {
         if !self.fenced(daemon_id, owner_token) {
             return false;
         }
-        if let Some(pos) = self.queue.iter().position(|t| {
-            t.id == task_id && t.claimed_by.as_deref() == Some(daemon_id)
-        }) {
+        if let Some(pos) = self
+            .queue
+            .iter()
+            .position(|t| t.id == task_id && t.claimed_by.as_deref() == Some(daemon_id))
+        {
             self.queue.remove(pos);
             return true;
         }
@@ -381,13 +401,21 @@ impl Supervisor {
     /// A claimed task reports real progress, refreshing its stall clock.
     /// This is the legitimate escape hatch for long tasks: progress must be
     /// reported, not merely heartbeated.
-    pub fn report_progress(&mut self, daemon_id: &str, owner_token: Option<u64>, task_id: &str, now: DateTime<Utc>) -> bool {
+    pub fn report_progress(
+        &mut self,
+        daemon_id: &str,
+        owner_token: Option<u64>,
+        task_id: &str,
+        now: DateTime<Utc>,
+    ) -> bool {
         if !self.fenced(daemon_id, owner_token) {
             return false;
         }
-        if let Some(task) = self.queue.iter_mut().find(|t| {
-            t.id == task_id && t.claimed_by.as_deref() == Some(daemon_id)
-        }) {
+        if let Some(task) = self
+            .queue
+            .iter_mut()
+            .find(|t| t.id == task_id && t.claimed_by.as_deref() == Some(daemon_id))
+        {
             task.claimed_at = Some(now);
             return true;
         }
@@ -412,38 +440,96 @@ mod tests {
         Utc.timestamp_opt(secs, 0).unwrap()
     }
 
-    fn hb(id: &str, state: DaemonState, readiness: Readiness, seq: u64, ts: DateTime<Utc>) -> Heartbeat {
+    fn hb(
+        id: &str,
+        state: DaemonState,
+        readiness: Readiness,
+        seq: u64,
+        ts: DateTime<Utc>,
+    ) -> Heartbeat {
         Heartbeat::new(id, Role::Worker, state, seq, ts).with_readiness(readiness)
     }
 
     #[test]
     fn fresh_heartbeats_are_not_stale() {
         let mut s = Supervisor::new(60);
-        s.heartbeat(Heartbeat::new("w1", Role::Worker, DaemonState::Running, 1, t(1000))).unwrap();
+        s.heartbeat(Heartbeat::new(
+            "w1",
+            Role::Worker,
+            DaemonState::Running,
+            1,
+            t(1000),
+        ))
+        .unwrap();
         assert!(s.tick(t(1030)).is_empty());
     }
 
     #[test]
     fn silent_daemon_goes_stale() {
         let mut s = Supervisor::new(60);
-        s.heartbeat(Heartbeat::new("w1", Role::Worker, DaemonState::Running, 1, t(1000))).unwrap();
+        s.heartbeat(Heartbeat::new(
+            "w1",
+            Role::Worker,
+            DaemonState::Running,
+            1,
+            t(1000),
+        ))
+        .unwrap();
         assert_eq!(s.tick(t(1061)), vec!["w1".to_string()]);
     }
 
     #[test]
     fn stalled_state_flags_immediately() {
         let mut s = Supervisor::new(3600);
-        s.heartbeat(Heartbeat::new("a1", Role::Auditor, DaemonState::Stalled, 1, t(1000))).unwrap();
+        s.heartbeat(Heartbeat::new(
+            "a1",
+            Role::Auditor,
+            DaemonState::Stalled,
+            1,
+            t(1000),
+        ))
+        .unwrap();
         assert_eq!(s.tick(t(1001)), vec!["a1".to_string()]);
     }
 
     #[test]
     fn replayed_seq_rejected() {
         let mut s = Supervisor::new(60);
-        s.heartbeat(Heartbeat::new("w1", Role::Worker, DaemonState::Running, 5, t(1000))).unwrap();
-        assert!(s.heartbeat(Heartbeat::new("w1", Role::Worker, DaemonState::Running, 5, t(1001))).is_err());
-        assert!(s.heartbeat(Heartbeat::new("w1", Role::Worker, DaemonState::Running, 4, t(1001))).is_err());
-        assert!(s.heartbeat(Heartbeat::new("w1", Role::Worker, DaemonState::Running, 6, t(1002))).is_ok());
+        s.heartbeat(Heartbeat::new(
+            "w1",
+            Role::Worker,
+            DaemonState::Running,
+            5,
+            t(1000),
+        ))
+        .unwrap();
+        assert!(s
+            .heartbeat(Heartbeat::new(
+                "w1",
+                Role::Worker,
+                DaemonState::Running,
+                5,
+                t(1001)
+            ))
+            .is_err());
+        assert!(s
+            .heartbeat(Heartbeat::new(
+                "w1",
+                Role::Worker,
+                DaemonState::Running,
+                4,
+                t(1001)
+            ))
+            .is_err());
+        assert!(s
+            .heartbeat(Heartbeat::new(
+                "w1",
+                Role::Worker,
+                DaemonState::Running,
+                6,
+                t(1002)
+            ))
+            .is_ok());
     }
 
     #[test]
@@ -460,8 +546,13 @@ mod tests {
     #[test]
     fn fleet_roles_cover_foreman_worker_auditor() {
         let mut s = Supervisor::new(60);
-        for (id, role) in [("f1", Role::Foreman), ("w1", Role::Worker), ("a1", Role::Auditor)] {
-            s.heartbeat(Heartbeat::new(id, role, DaemonState::Running, 1, t(1000))).unwrap();
+        for (id, role) in [
+            ("f1", Role::Foreman),
+            ("w1", Role::Worker),
+            ("a1", Role::Auditor),
+        ] {
+            s.heartbeat(Heartbeat::new(id, role, DaemonState::Running, 1, t(1000)))
+                .unwrap();
         }
         assert_eq!(s.daemon_count(), 3);
         assert!(s.tick(t(1010)).is_empty());
@@ -476,19 +567,42 @@ mod tests {
         // in fact — and the supervisor must say so.
         let mut s = Supervisor::new(60); // execution stall default: 2 * 60 = 120s
         s.enqueue("t1", "work");
-        s.heartbeat(hb("w1", DaemonState::Running, Readiness::Ready, 1, t(1000))).unwrap();
+        s.heartbeat(hb("w1", DaemonState::Running, Readiness::Ready, 1, t(1000)))
+            .unwrap();
         assert_eq!(s.claim_at("w1", None, t(1000)).unwrap().id, "t1");
         // Worker keeps heartbeating, now Executing, still not completing.
-        for (i, ts) in [1010, 1020, 1030, 1040, 1050, 1060, 1070, 1080, 1090, 1100, 1110].iter().enumerate() {
-            s.heartbeat(hb("w1", DaemonState::Running, Readiness::Executing, 2 + i as u64, t(*ts))).unwrap();
+        for (i, ts) in [
+            1010, 1020, 1030, 1040, 1050, 1060, 1070, 1080, 1090, 1100, 1110,
+        ]
+        .iter()
+        .enumerate()
+        {
+            s.heartbeat(hb(
+                "w1",
+                DaemonState::Running,
+                Readiness::Executing,
+                2 + i as u64,
+                t(*ts),
+            ))
+            .unwrap();
         }
         // Inside the stall window: not yet flagged, despite no progress.
         assert!(s.tick(t(1100)).is_empty());
         // One fresh heartbeat past the window, still no completion/progress.
-        s.heartbeat(hb("w1", DaemonState::Running, Readiness::Executing, 13, t(1121))).unwrap();
+        s.heartbeat(hb(
+            "w1",
+            DaemonState::Running,
+            Readiness::Executing,
+            13,
+            t(1121),
+        ))
+        .unwrap();
         assert_eq!(s.tick(t(1121)), vec!["w1".to_string()]);
         let h = s.health("w1", t(1121)).unwrap();
-        assert!(h.alive, "heartbeat is fresh — liveness must still read alive");
+        assert!(
+            h.alive,
+            "heartbeat is fresh — liveness must still read alive"
+        );
         assert!(h.flagged, "fresh liveness must not mask an execution stall");
         assert_eq!(h.reason, Some("execution stalled"));
         assert_eq!(h.readiness, Readiness::Executing);
@@ -498,19 +612,48 @@ mod tests {
     fn startup_deadline_flags_blocked_startup_despite_fresh_heartbeats() {
         // Letta's case: startup blocked indefinitely, listener heartbeating.
         let mut s = Supervisor::new(60); // startup deadline: 60s, independent
-        for (i, ts) in [1000, 1010, 1020, 1030, 1040, 1050, 1060].iter().enumerate() {
-            s.heartbeat(hb("w1", DaemonState::Starting, Readiness::Connected, 1 + i as u64, t(*ts))).unwrap();
+        for (i, ts) in [1000, 1010, 1020, 1030, 1040, 1050, 1060]
+            .iter()
+            .enumerate()
+        {
+            s.heartbeat(hb(
+                "w1",
+                DaemonState::Starting,
+                Readiness::Connected,
+                1 + i as u64,
+                t(*ts),
+            ))
+            .unwrap();
         }
         assert!(s.tick(t(1059)).is_empty());
-        s.heartbeat(hb("w1", DaemonState::Starting, Readiness::Connected, 8, t(1061))).unwrap();
+        s.heartbeat(hb(
+            "w1",
+            DaemonState::Starting,
+            Readiness::Connected,
+            8,
+            t(1061),
+        ))
+        .unwrap();
         assert_eq!(s.tick(t(1061)), vec!["w1".to_string()]);
-        assert_eq!(s.health("w1", t(1061)).unwrap().reason, Some("startup deadline exceeded"));
+        assert_eq!(
+            s.health("w1", t(1061)).unwrap().reason,
+            Some("startup deadline exceeded")
+        );
         // A daemon that actually becomes Ready before the deadline is fine,
         // even much later, as long as its heartbeats stay fresh.
         let mut s2 = Supervisor::new(60);
-        s2.heartbeat(hb("w2", DaemonState::Starting, Readiness::Connected, 1, t(1000))).unwrap();
-        s2.heartbeat(hb("w2", DaemonState::Running, Readiness::Ready, 2, t(1030))).unwrap();
-        s2.heartbeat(hb("w2", DaemonState::Running, Readiness::Ready, 3, t(1990))).unwrap();
+        s2.heartbeat(hb(
+            "w2",
+            DaemonState::Starting,
+            Readiness::Connected,
+            1,
+            t(1000),
+        ))
+        .unwrap();
+        s2.heartbeat(hb("w2", DaemonState::Running, Readiness::Ready, 2, t(1030)))
+            .unwrap();
+        s2.heartbeat(hb("w2", DaemonState::Running, Readiness::Ready, 3, t(1990)))
+            .unwrap();
         assert!(s2.tick(t(2000)).is_empty());
     }
 
@@ -518,13 +661,19 @@ mod tests {
     fn ready_worker_that_never_admits_is_flagged() {
         let mut s = Supervisor::new(60); // admission grace: 60s
         s.enqueue("t1", "waiting");
-        s.heartbeat(hb("w1", DaemonState::Running, Readiness::Ready, 1, t(1000))).unwrap();
+        s.heartbeat(hb("w1", DaemonState::Running, Readiness::Ready, 1, t(1000)))
+            .unwrap();
         // Fresh heartbeats, zero claims, work waiting.
-        s.heartbeat(hb("w1", DaemonState::Running, Readiness::Ready, 2, t(1059))).unwrap();
+        s.heartbeat(hb("w1", DaemonState::Running, Readiness::Ready, 2, t(1059)))
+            .unwrap();
         assert!(s.tick(t(1059)).is_empty());
-        s.heartbeat(hb("w1", DaemonState::Running, Readiness::Ready, 3, t(1061))).unwrap();
+        s.heartbeat(hb("w1", DaemonState::Running, Readiness::Ready, 3, t(1061)))
+            .unwrap();
         assert_eq!(s.tick(t(1061)), vec!["w1".to_string()]);
-        assert_eq!(s.health("w1", t(1061)).unwrap().reason, Some("admission stalled"));
+        assert_eq!(
+            s.health("w1", t(1061)).unwrap().reason,
+            Some("admission stalled")
+        );
     }
 
     #[test]
@@ -532,11 +681,19 @@ mod tests {
         let mut s = Supervisor::new(60);
         s.enqueue("t1", "work");
         // Connected (heartbeating) but not Ready: claim refused.
-        s.heartbeat(hb("w1", DaemonState::Running, Readiness::Connected, 1, t(1000))).unwrap();
+        s.heartbeat(hb(
+            "w1",
+            DaemonState::Running,
+            Readiness::Connected,
+            1,
+            t(1000),
+        ))
+        .unwrap();
         assert!(s.claim_at("w1", None, t(1000)).is_none());
         assert_eq!(s.queue_depth(), 1);
         // Same daemon, now Ready: admitted.
-        s.heartbeat(hb("w1", DaemonState::Running, Readiness::Ready, 2, t(1001))).unwrap();
+        s.heartbeat(hb("w1", DaemonState::Running, Readiness::Ready, 2, t(1001)))
+            .unwrap();
         assert_eq!(s.claim_at("w1", None, t(1001)).unwrap().id, "t1");
     }
 
@@ -545,7 +702,8 @@ mod tests {
         let mut s = Supervisor::new(60);
         s.enqueue("t1", "work");
         let tok1 = s.register("w1");
-        s.heartbeat(hb("w1", DaemonState::Running, Readiness::Ready, 1, t(1000)).with_owner(tok1)).unwrap();
+        s.heartbeat(hb("w1", DaemonState::Running, Readiness::Ready, 1, t(1000)).with_owner(tok1))
+            .unwrap();
         assert_eq!(s.claim_at("w1", Some(tok1), t(1000)).unwrap().id, "t1");
         assert_eq!(s.queue_depth(), 0);
         // Old incarnation restarts: new epoch, its claims are released.
@@ -553,25 +711,63 @@ mod tests {
         assert!(tok2 > tok1);
         assert_eq!(s.queue_depth(), 1, "stale owner's claim must be released");
         // Stale owner's heartbeat (even with a higher seq) is rejected.
-        assert!(s.heartbeat(hb("w1", DaemonState::Running, Readiness::Ready, 99, t(1001)).with_owner(tok1)).is_err());
-        assert!(s.heartbeat(hb("w1", DaemonState::Running, Readiness::Ready, 99, t(1001))).is_err());
+        assert!(s
+            .heartbeat(
+                hb("w1", DaemonState::Running, Readiness::Ready, 99, t(1001)).with_owner(tok1)
+            )
+            .is_err());
+        assert!(s
+            .heartbeat(hb(
+                "w1",
+                DaemonState::Running,
+                Readiness::Ready,
+                99,
+                t(1001)
+            ))
+            .is_err());
         // New incarnation heartbeats fine.
-        assert!(s.heartbeat(hb("w1", DaemonState::Running, Readiness::Ready, 1, t(1001)).with_owner(tok2)).is_ok());
+        assert!(s
+            .heartbeat(
+                hb("w1", DaemonState::Running, Readiness::Ready, 1, t(1001)).with_owner(tok2)
+            )
+            .is_ok());
     }
 
     #[test]
     fn progress_resets_execution_stall_clock() {
         let mut s = Supervisor::new(60);
         s.enqueue("t1", "long job");
-        s.heartbeat(hb("w1", DaemonState::Running, Readiness::Ready, 1, t(1000))).unwrap();
+        s.heartbeat(hb("w1", DaemonState::Running, Readiness::Ready, 1, t(1000)))
+            .unwrap();
         s.claim_at("w1", None, t(1000)).unwrap();
-        s.heartbeat(hb("w1", DaemonState::Running, Readiness::Executing, 2, t(1100))).unwrap();
+        s.heartbeat(hb(
+            "w1",
+            DaemonState::Running,
+            Readiness::Executing,
+            2,
+            t(1100),
+        ))
+        .unwrap();
         assert!(s.report_progress("w1", None, "t1", t(1100)));
         // 121s after claim but only 21s after progress: not stalled.
-        s.heartbeat(hb("w1", DaemonState::Running, Readiness::Executing, 3, t(1121))).unwrap();
+        s.heartbeat(hb(
+            "w1",
+            DaemonState::Running,
+            Readiness::Executing,
+            3,
+            t(1121),
+        ))
+        .unwrap();
         assert!(s.tick(t(1121)).is_empty());
         // 121s after the last progress report: stalled.
-        s.heartbeat(hb("w1", DaemonState::Running, Readiness::Executing, 4, t(1221))).unwrap();
+        s.heartbeat(hb(
+            "w1",
+            DaemonState::Running,
+            Readiness::Executing,
+            4,
+            t(1221),
+        ))
+        .unwrap();
         assert_eq!(s.tick(t(1221)), vec!["w1".to_string()]);
     }
 
@@ -583,7 +779,8 @@ mod tests {
         s.enqueue("t1", "work");
         s.enqueue("t2", "more");
         let tok1 = s.register("w1");
-        s.heartbeat(hb("w1", DaemonState::Running, Readiness::Ready, 1, t(1000)).with_owner(tok1)).unwrap();
+        s.heartbeat(hb("w1", DaemonState::Running, Readiness::Ready, 1, t(1000)).with_owner(tok1))
+            .unwrap();
         assert_eq!(s.claim_at("w1", Some(tok1), t(1000)).unwrap().id, "t1");
         let tok2 = s.reregister("w1");
         // Stale epoch: claim, complete, progress all refused; None refused too.
@@ -592,7 +789,8 @@ mod tests {
         assert!(!s.complete("w1", Some(tok1), "t1"));
         assert!(!s.report_progress("w1", Some(tok1), "t1", t(1001)));
         // Current epoch: heartbeat, claim, progress, complete all succeed.
-        s.heartbeat(hb("w1", DaemonState::Running, Readiness::Ready, 1, t(1001)).with_owner(tok2)).unwrap();
+        s.heartbeat(hb("w1", DaemonState::Running, Readiness::Ready, 1, t(1001)).with_owner(tok2))
+            .unwrap();
         let claimed = s.claim_at("w1", Some(tok2), t(1001)).unwrap();
         assert!(s.report_progress("w1", Some(tok2), &claimed.id, t(1002)));
         assert!(s.complete("w1", Some(tok2), &claimed.id));

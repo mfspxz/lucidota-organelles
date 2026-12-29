@@ -1,11 +1,10 @@
 //! `luci2ota-layer4` — Pluggable Capability Contract, Deterministic Algorithms,
 //! and Unified Dual-Recall DocForge.
 
-
+pub mod docforge;
 /// Membrane adapter (feature `membrane`): registry-row wiring over this library.
 #[cfg(feature = "membrane")]
 pub mod organelle;
-pub mod docforge;
 
 pub use docforge::{compile_manual, CompiledManual, DocError, DocSection};
 
@@ -44,10 +43,7 @@ pub trait Capability {
 }
 
 /// Deterministic built-in set diff algorithm (prevents LLM hallucination on list diffs).
-pub fn deterministic_set_diff(
-    before: &[String],
-    after: &[String],
-) -> (Vec<String>, Vec<String>) {
+pub fn deterministic_set_diff(before: &[String], after: &[String]) -> (Vec<String>, Vec<String>) {
     let a: BTreeSet<&String> = before.iter().collect();
     let b: BTreeSet<&String> = after.iter().collect();
     let added: Vec<String> = b.difference(&a).map(|s| (*s).clone()).collect();
@@ -85,10 +81,8 @@ mod tests {
 
     #[test]
     fn deterministic_diff_is_exact() {
-        let (added, removed) = deterministic_set_diff(
-            &["a".into(), "b".into()],
-            &["b".into(), "c".into()],
-        );
+        let (added, removed) =
+            deterministic_set_diff(&["a".into(), "b".into()], &["b".into(), "c".into()]);
         assert_eq!(added, vec!["c"]);
         assert_eq!(removed, vec!["a"]);
     }

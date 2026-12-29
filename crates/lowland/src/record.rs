@@ -106,10 +106,7 @@ mod tests {
     // here, by name.
     #[test]
     fn array_line_is_not_a_record() {
-        assert_eq!(
-            strict_parse_record(b"[1,2]"),
-            Err(RecordError::NotAnObject)
-        );
+        assert_eq!(strict_parse_record(b"[1,2]"), Err(RecordError::NotAnObject));
     }
 
     // Regression fixture, PROPAGATE-PATTERNS-1 DEFECT 3 reproduction:

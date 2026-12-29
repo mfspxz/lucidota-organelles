@@ -84,9 +84,7 @@ impl PatternStore {
         id: &PatternId,
         spec: &ProjectionSpec,
     ) -> Result<ProjectedPattern, ProjectError> {
-        let p = self
-            .pattern(id)
-            .ok_or(ProjectError::UnknownPattern(*id))?;
+        let p = self.pattern(id).ok_or(ProjectError::UnknownPattern(*id))?;
         Ok(ProjectedPattern {
             conditions: self.project_graph(&p.conditions, Role::Conditions, spec)?,
             response: self.project_graph(&p.response, Role::Response, spec)?,
@@ -107,15 +105,7 @@ impl PatternStore {
         let root_nrels = root.nrels();
         let mut out = GraphBuilder::new(root_nrels + 1);
         let mut stubs = 0u32;
-        self.project_frame(
-            root,
-            role,
-            spec,
-            0,
-            root_nrels,
-            &mut out,
-            &mut stubs,
-        )?;
+        self.project_frame(root, role, spec, 0, root_nrels, &mut out, &mut stubs)?;
         Ok(out.build())
     }
 
@@ -147,19 +137,22 @@ impl PatternStore {
                         // Expand: keep the pattern node as a container,
                         // inline its role graph beneath it.
                         let container = out.pattern(*p);
-                        let pat = self
-                            .pattern(p)
-                            .ok_or(ProjectError::UnknownPattern(*p))?;
+                        let pat = self.pattern(p).ok_or(ProjectError::UnknownPattern(*p))?;
                         let gid = match role {
                             Role::Conditions => pat.conditions,
                             Role::Response => pat.response,
                             Role::Exceptions => pat.exceptions,
                         };
-                        let nested = self
-                            .graph(&gid)
-                            .ok_or(ProjectError::UnknownGraph(gid))?;
-                        let child =
-                            self.project_frame(nested, role, spec, depth + 1, root_nrels, out, stubs)?;
+                        let nested = self.graph(&gid).ok_or(ProjectError::UnknownGraph(gid))?;
+                        let child = self.project_frame(
+                            nested,
+                            role,
+                            spec,
+                            depth + 1,
+                            root_nrels,
+                            out,
+                            stubs,
+                        )?;
                         for child_idx in child {
                             out.edge(contains_rel, container, child_idx);
                         }

@@ -225,7 +225,6 @@ impl FileTruthStore {
     }
 }
 
-
 // --- Organelle surface (row 37 uniformity: every ref-* capability crate
 // exposes organelle()+codon; ref-common is the shared library exception).
 use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
@@ -392,7 +391,10 @@ mod organelle_tests {
             .output;
         assert_eq!(out2["id"].as_str().unwrap(), id);
         assert_eq!(out2["len"], json!(1));
-        let rec = h.call(&ctx, "ts", "read", json!({"id": id})).unwrap().output;
+        let rec = h
+            .call(&ctx, "ts", "read", json!({"id": id}))
+            .unwrap()
+            .output;
         assert_eq!(rec["found"], json!(true));
         assert_eq!(rec["entity"], json!("pt-db"));
         let miss = h

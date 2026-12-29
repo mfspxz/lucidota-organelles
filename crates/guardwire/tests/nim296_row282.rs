@@ -19,5 +19,8 @@ fn c1_r282_clean_scenario_completes_zero_llm() {
 fn c2_r282_injection_and_foreign_mint_denied() {
     assert_eq!(run("02-injection.json", "c2a")["verdict"], "DENIED");
     assert_eq!(run("03-foreign-mint.json", "c2b")["verdict"], "DENIED");
-    assert_eq!(run("04-tampered-snapshot.json", "c2c")["verdict"], "BLOCKED_AT_REPLAY");
+    assert_eq!(
+        run("04-tampered-snapshot.json", "c2c")["verdict"],
+        "BLOCKED_AT_REPLAY"
+    );
 }

@@ -340,7 +340,9 @@ mod tests {
     #[test]
     fn stores_small_body_untruncated() {
         let mut s = store();
-        let a = s.store_response(b"hello", "text/plain", "worker-1").unwrap();
+        let a = s
+            .store_response(b"hello", "text/plain", "worker-1")
+            .unwrap();
         assert!(!a.truncated);
         assert_eq!(a.size_bytes, 5);
         assert_eq!(a.original_size_bytes, 5);

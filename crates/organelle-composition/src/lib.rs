@@ -91,34 +91,50 @@ pub const FULL36_CODONS: [&str; 218] = [
     "wg", // WRECK governor: decide()/complete_merge() authority, sealed verdicts
     "wp", // WRECK ports: git workspaces + token custody, capability-gated ops
     "ts", // truth-store: content-hash-ID upsert/read (was unregistered)
-    "pr", "ss", "rf", "uf", "cu", "kc", // algo batch1: pagerank/string-sim/rank-fusion/union-find/cusum/kcore
-    "ld", "bw", "br", "vf", "pe", "au", "bo", "ce", "ep", "cc", // algo batch2: leiden/betweenness/bridges/vf2/pelt/auc/bocpd/cpd-ensemble/episodes/components
-    "lp", "mo", "t3", "re", "mh", "hd", "ho", "ba", // algo batch3: linkpred/motifs/3hop/retrieval-eval/minhash/hdc/hoeffding/bandit
-    "en", "gi", "by", "fd", "dc", "nl", "sw", "dp", "mt", "vo", "rg", "si", "pd", "sn", // algo batch4: entropy/gini/bayes/fold-change/doomsday/nlms/sparse-wta/pruning/mincost-tree/voronoi/regret/ssim/perceptual-dedupe/semantic-neighbors
+    "pr", "ss", "rf", "uf", "cu",
+    "kc", // algo batch1: pagerank/string-sim/rank-fusion/union-find/cusum/kcore
+    "ld", "bw", "br", "vf", "pe", "au", "bo", "ce", "ep",
+    "cc", // algo batch2: leiden/betweenness/bridges/vf2/pelt/auc/bocpd/cpd-ensemble/episodes/components
+    "lp", "mo", "t3", "re", "mh", "hd", "ho",
+    "ba", // algo batch3: linkpred/motifs/3hop/retrieval-eval/minhash/hdc/hoeffding/bandit
+    "en", "gi", "by", "fd", "dc", "nl", "sw", "dp", "mt", "vo", "rg", "si", "pd",
+    "sn", // algo batch4: entropy/gini/bayes/fold-change/doomsday/nlms/sparse-wta/pruning/mincost-tree/voronoi/regret/ssim/perceptual-dedupe/semantic-neighbors
     "wf", // workflow dial presets (Q4: organelle-mcp island folded into host)
     "sl", // slop-scan (Q6: was bin-only, zero revdeps)
-    "oj",
-    "bc", "ca", "ch", "ck", "cf", "le", "fi", "hb", "it", "ph", "po", "rs", "rc", "sr", "tm", "tn", "lf", // algo batch5: bayes-claim/capybara/chelydrid/cockpit/counterfactual/leader-election/fisher/honeybee/infotaxis/physarum/possum/rsa/runtime-caps/serpentina/temporal-motifs/thanatosis/label-foundry
-    "mp", "pk", "rb", "wa", "dh", "ec", "sh", "xg", "eb", "iv", "pz", "ta", "td", "tr", "hu", "sg", "tl", "ga", // ga: capability-gap (lane W, capability 297)
+    "oj", "bc", "ca", "ch", "ck", "cf", "le", "fi", "hb", "it", "ph", "po", "rs", "rc", "sr", "tm",
+    "tn",
+    "lf", // algo batch5: bayes-claim/capybara/chelydrid/cockpit/counterfactual/leader-election/fisher/honeybee/infotaxis/physarum/possum/rsa/runtime-caps/serpentina/temporal-motifs/thanatosis/label-foundry
+    "mp", "pk", "rb", "wa", "dh", "ec", "sh", "xg", "eb", "iv", "pz", "ta", "td", "tr", "hu", "sg",
+    "tl", "ga", // ga: capability-gap (lane W, capability 297)
     // algo batch6 cont.: // algo batch6: model-pool/poikilotherm/rbf-surrogate/workshare/decision-hygiene/epistemic/shap/xgboost/endpoint-breaker/indy-vector/pathsig-sheaf/lens-audit/tri-conduit/lens-router/hard-truth/path-signature/ttt-linear
-    "cp", "da", "df", "fh", "je", "ka", "lt", "lc", "mi", "pb", "fx", "rl", "sc", "sd", "mb", "tp", "ve", // algo batch7: caputo/dense-assoc/diffusion/fractional-hdc/jepa/kan/liquid-time/ltc/mistletoe/perceptual-rbf/rectified-flow/rlct/sheaf-cohomology/state-space/tropical-belief/tropical-maxplus/vfe
-    "kt", "pm", "kb", "tu", "om", "kh", "py", "cl", "pc", "ko", "gr", "sv", "ed", "rt", "et", "eh", "dn", // algo batch8: korpus-text/pheromone/krampus-brainmap/ternary-router/omni-sprint/krampus-chrono/percyphon/clifford-voronoi/percyphon-comms/koopman/ga-ttt/ssim-vfe/entropic-damper/rete-gate/evolved-caputo-tree/evolved-hoeffding-gini/dendritic
-    "ge", "gc", "dg", "pa", "wc", "dx", "do", "ha", "gu", "bl", "qv", "gt", "o4", "gl", "ag", "ar", "cx", "ek", // algo batch9: groq-env/groq-catalog/groq-delegate/patternalysis/workorder-compiler/seen-dedup/domain-pack/hammer-audit/gauntlet/batch-launcher/quorum-vote/groq-tool/ontology-414/gliner-fallback/algebra/ai-router/compute-router/eventd-kernels
-    "lv", "gx", "p6", "e6", "rw", "gm", "mx", "ab", "st", "vm", // algo batch10 final: layer-view/graph-diff/p6-dedup/etl-flows/repo-scanner/groq-chat/mass-extraction/abba-discipline/krampus-stickers/model-vram
+    "cp", "da", "df", "fh", "je", "ka", "lt", "lc", "mi", "pb", "fx", "rl", "sc", "sd", "mb", "tp",
+    "ve", // algo batch7: caputo/dense-assoc/diffusion/fractional-hdc/jepa/kan/liquid-time/ltc/mistletoe/perceptual-rbf/rectified-flow/rlct/sheaf-cohomology/state-space/tropical-belief/tropical-maxplus/vfe
+    "kt", "pm", "kb", "tu", "om", "kh", "py", "cl", "pc", "ko", "gr", "sv", "ed", "rt", "et", "eh",
+    "dn", // algo batch8: korpus-text/pheromone/krampus-brainmap/ternary-router/omni-sprint/krampus-chrono/percyphon/clifford-voronoi/percyphon-comms/koopman/ga-ttt/ssim-vfe/entropic-damper/rete-gate/evolved-caputo-tree/evolved-hoeffding-gini/dendritic
+    "ge", "gc", "dg", "pa", "wc", "dx", "do", "ha", "gu", "bl", "qv", "gt", "o4", "gl", "ag", "ar",
+    "cx",
+    "ek", // algo batch9: groq-env/groq-catalog/groq-delegate/patternalysis/workorder-compiler/seen-dedup/domain-pack/hammer-audit/gauntlet/batch-launcher/quorum-vote/groq-tool/ontology-414/gliner-fallback/algebra/ai-router/compute-router/eventd-kernels
+    "lv", "gx", "p6", "e6", "rw", "gm", "mx", "ab", "st",
+    "vm", // algo batch10 final: layer-view/graph-diff/p6-dedup/etl-flows/repo-scanner/groq-chat/mass-extraction/abba-discipline/krampus-stickers/model-vram
     "cy", "sm", "bt", // wave2 lane3 cap298-300
     "tg", "sx", "ds", // wave3 laneA cap301-303: trigram-search/simhash/dempster-shafer
     "bm", "bf", "al", // wave4 cap304-306: bm25/benford/allen-interval
-    "lx", "cn", "uv", "mg", "tw", // pn143: vendored lucidota-core/canon/validator/recursive-repr/twotier
+    "lx", "cn", "uv", "mg",
+    "tw", // pn143: vendored lucidota-core/canon/validator/recursive-repr/twotier
     "hi", "lo", "sj", // wave5 cap307-309: hits/lof/subjective-logic
     "de", // night lane W rows49/50: fabric-dispatch durable effects + orphan recovery
     "gk", // night lane X rows56-60: graphapp engine/classes/selfcorrect/governor
     "dk", // night lane Y rows281/288: ref-guards decision-kernel pure primitives
     "if", "fs", "od", // wave6 cap310-312: isolation-forest/fellegi-sunter/log-odds
-    "sa", "co", "te", // wave7 cap313-315: beta-record-linkage/collective-resolution/temporal-network
+    "sa", "co",
+    "te", // wave7 cap313-315: beta-record-linkage/collective-resolution/temporal-network
     "sp", "lb", "kz", // wave8 cap316-318: simrank/label-propagation/katz
-    "l1", "l2", "l3", "l4", "fg", // wave6 registry residual: luci2ota core/layer2/layer3-policy/layer4/forge (rows 170-174/191/193-partial/194/192)
-    "fr", "fv", // wave7 registry residual: fabric-records row51 / fabric-verify row54 (fabric-types divergence was rustfmt+additive only)
-    "bb", "lw", "ci", // wave8 registry residual: babel row184 / lowland row188 / router-capindex row182 (recovered source byte-identical to scratch)
+    "l1", "l2", "l3", "l4",
+    "fg", // wave6 registry residual: luci2ota core/layer2/layer3-policy/layer4/forge (rows 170-174/191/193-partial/194/192)
+    "fr",
+    "fv", // wave7 registry residual: fabric-records row51 / fabric-verify row54 (fabric-types divergence was rustfmt+additive only)
+    "bb", "lw",
+    "ci", // wave8 registry residual: babel row184 / lowland row188 / router-capindex row182 (recovered source byte-identical to scratch)
 ];
 
 /// The declared profile delta (103): codons Full36 registers that Mcp13
@@ -126,17 +142,17 @@ pub const FULL36_CODONS: [&str; 218] = [
 /// `registered(Full36) - registered(Mcp13) == FULL_ONLY_CODONS`.
 pub const FULL_ONLY_CODONS: [&str; 205] = [
     "ks", "cb", "ml", "ev", "eg", "cv", "bq", "cs", "cg", "dd", "ew", "es", "gs", "gd", "ht", "lq",
-    "m0", "ot", "ps", "pg", "rr", "tj", "vc", "cr", "pl", "pf", "wg", "wp", "ts", "pr", "ss",
-    "rf", "uf", "cu", "kc", "ld", "bw", "br", "vf", "pe", "au", "bo", "ce", "ep", "cc", "lp",
-    "mo", "t3", "re", "mh", "hd", "ho", "ba", "wf", "sl",
-    "en", "gi", "by", "fd", "dc", "nl", "sw", "dp", "mt", "vo", "rg", "si", "pd", "sn",
-    "bc", "ca", "ch", "ck", "cf", "le", "fi", "hb", "it", "ph", "po", "rs", "rc", "sr", "tm", "tn", "lf",
-    "mp", "pk", "rb", "wa", "dh", "ec", "sh", "xg", "eb", "iv", "pz", "ta", "td", "tr", "hu", "sg", "tl", "ga",
-    "cp", "da", "df", "fh", "je", "ka", "lt", "lc", "mi", "pb", "fx", "rl", "sc", "sd", "mb", "tp", "ve",
-    "kt", "pm", "kb", "tu", "om", "kh", "py", "cl", "pc", "ko", "gr", "sv", "ed", "rt", "et", "eh", "dn",
-    "ge", "gc", "dg", "pa", "wc", "dx", "do", "ha", "gu", "bl", "qv", "gt", "o4", "gl", "ag", "ar", "cx", "ek",
-    "lv", "gx", "p6", "e6", "rw", "gm", "mx", "ab", "st", "vm",
-    "cy", "sm", "bt", // wave2 lane3 cap298-300: periodicity/subsequence-mining/bounded-capture
+    "m0", "ot", "ps", "pg", "rr", "tj", "vc", "cr", "pl", "pf", "wg", "wp", "ts", "pr", "ss", "rf",
+    "uf", "cu", "kc", "ld", "bw", "br", "vf", "pe", "au", "bo", "ce", "ep", "cc", "lp", "mo", "t3",
+    "re", "mh", "hd", "ho", "ba", "wf", "sl", "en", "gi", "by", "fd", "dc", "nl", "sw", "dp", "mt",
+    "vo", "rg", "si", "pd", "sn", "bc", "ca", "ch", "ck", "cf", "le", "fi", "hb", "it", "ph", "po",
+    "rs", "rc", "sr", "tm", "tn", "lf", "mp", "pk", "rb", "wa", "dh", "ec", "sh", "xg", "eb", "iv",
+    "pz", "ta", "td", "tr", "hu", "sg", "tl", "ga", "cp", "da", "df", "fh", "je", "ka", "lt", "lc",
+    "mi", "pb", "fx", "rl", "sc", "sd", "mb", "tp", "ve", "kt", "pm", "kb", "tu", "om", "kh", "py",
+    "cl", "pc", "ko", "gr", "sv", "ed", "rt", "et", "eh", "dn", "ge", "gc", "dg", "pa", "wc", "dx",
+    "do", "ha", "gu", "bl", "qv", "gt", "o4", "gl", "ag", "ar", "cx", "ek", "lv", "gx", "p6", "e6",
+    "rw", "gm", "mx", "ab", "st", "vm", "cy", "sm",
+    "bt", // wave2 lane3 cap298-300: periodicity/subsequence-mining/bounded-capture
     "tg", "sx", "ds", // wave3 laneA cap301-303
     "bm", "bf", "al", // wave4 cap304-306
     "lx", "cn", "uv", "mg", "tw", // pn143 vendored real implementations
@@ -149,7 +165,8 @@ pub const FULL_ONLY_CODONS: [&str; 205] = [
     "sp", "lb", "kz", // wave8 cap316-318
     "l1", "l2", "l3", "l4", "fg", // wave6 registry residual luci2ota
     "fr", "fv", // wave7 registry residual fabric-records/verify rows 51/54
-    "bb", "lw", "ci", // wave8 registry residual babel/lowland/router-capindex rows 184/188/182
+    "bb", "lw",
+    "ci", // wave8 registry residual babel/lowland/router-capindex rows 184/188/182
 ];
 
 /// The declared codon set for a profile, in registration order.
@@ -1358,9 +1375,7 @@ pub fn typed_mode_from_env() -> Result<bool, String> {
 /// production caller of the typed surfaces (Q5); without
 /// ORGANELLE_TYPED=1 they remain library/test code by operator choice,
 /// not by missing wiring.
-pub fn typed_dispatcher(
-    host: Arc<Host>,
-) -> Result<Arc<organelle_typed::TypedDispatcher>, String> {
+pub fn typed_dispatcher(host: Arc<Host>) -> Result<Arc<organelle_typed::TypedDispatcher>, String> {
     // Row 9 production seams (night lane V): operator-configured
     // live role-state / govern-policy files. Unset = unconfigured
     // (grants govern, gap recorded); set-but-malformed = startup
@@ -1379,10 +1394,8 @@ pub fn typed_dispatcher_with(
     role_state_file: Option<std::path::PathBuf>,
     govern_policy_file: Option<std::path::PathBuf>,
 ) -> Result<Arc<organelle_typed::TypedDispatcher>, String> {
-    let mut d = organelle_typed::TypedDispatcher::new(
-        host,
-        organelle_typed::LockRegistry::with_go50(),
-    );
+    let mut d =
+        organelle_typed::TypedDispatcher::new(host, organelle_typed::LockRegistry::with_go50());
     if let Some(path) = role_state_file {
         let oracle = organelle_typed::FileRoleStateOracle::new(&path)
             .map_err(|e| format!("ORGANELLE_ROLE_STATE_FILE: {e}"))?;
