@@ -56,14 +56,32 @@ fn lock_exclusive(file: &File, path: &Path, kind: &str) -> Result<File, String> 
     let lock = file
         .try_clone()
         .map_err(|e| format!("{kind} log lock clone {}: {e}", path.display()))?;
-    lock.try_lock_exclusive().map_err(|e| {
-        format!(
-            "{kind} log {} is already locked by another writer ({e}): \
-             refusing second writer",
-            path.display()
-        )
-    })?;
-    Ok(lock)
+    // Bounded retry on WouldBlock: a subprocess forked by this process
+    // while a previous log was open transiently holds the inherited
+    // flock description until exec/exit, so a reopen right after the
+    // previous writer dropped can see a phantom holder (wave4 host
+    // suite: corrupt_record_fails_closed flaked under load, passed
+    // isolated/serial). A genuine second writer still holds the lock
+    // past the deadline and is refused with the same message.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match lock.try_lock_exclusive() {
+            Ok(()) => return Ok(lock),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "{kind} log {} is already locked by another writer ({e}): \
+                     refusing second writer",
+                    path.display()
+                ));
+            }
+        }
+    }
 }
 
 /// Magic prefix of every log record. Versioned so a future format change
