@@ -76,13 +76,27 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "clamp_limit" => Ok(serde_json::json!({"limit":
             clamp_limit(input["limit"].as_i64().ok_or_else(|| err("limit int required"))?)})),
         "decay" => {
-            let limit = clamp_limit(input["limit"].as_i64().unwrap_or(20));
+            let limit = clamp_limit(match input.get("limit") {
+                None => 20,
+                Some(v) => v.as_i64()
+                    .ok_or_else(|| err("limit must be an integer"))?,
+            });
             let rows_in = input["rows"].as_array().ok_or_else(|| err("rows array required"))?;
             let mut rows = Vec::new();
             for r in rows_in.iter().take(limit as usize) {
-                let hours = num(r, "age_hours")?.max(0.0);
-                let half = (num(r, "half_life_seconds")? / 3600.0).max(1.0);
-                let decayed = num(r, "signal_value")? * 0.5f64.powf(hours / half);
+                if !r.is_object() { return Err(err("row must be an object")); }
+                let hours = num(r, "age_hours")?;
+                if hours < 0.0 { return Err(err("age_hours must be >= 0")); }
+                let half_seconds = num(r, "half_life_seconds")?;
+                if half_seconds <= 0.0 {
+                    return Err(err("half_life_seconds must be > 0"));
+                }
+                let signal = num(r, "signal_value")?;
+                if signal < 0.0 { return Err(err("signal_value must be >= 0")); }
+                let decayed = signal * 0.5f64.powf(hours / (half_seconds / 3600.0));
+                if !decayed.is_finite() {
+                    return Err(err("decayed_value overflowed to non-finite"));
+                }
                 let mut row = r.clone();
                 row["decayed_value"] = serde_json::json!(decayed);
                 rows.push(row);
@@ -91,19 +105,45 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "rows_seen": rows.len(), "rows_updated": rows.len(), "rows": rows,
                 "graph_writes_performed": false}))
         }
-        "signal_report" => Ok(serde_json::json!({
-            "action": "signal",
-            "execute_performed": input["execute"].as_bool().unwrap_or(false),
-            "db_writes_performed": false, "graph_writes_performed": false,
-            "surface_key": text_of(input, "surface_key")?,
-            "signal_kind": input["signal_kind"].as_str().unwrap_or("used"),
-            "signal_value": num_or(input, "signal_value", 1.0)?,
-            "pheromone_uuid": input.get("pheromone_uuid").cloned().unwrap_or(Value::Null),
-            "status": "PASS"})),
+        "signal_report" => {
+            let surface_key = text_of(input, "surface_key")?;
+            if surface_key.is_empty() {
+                return Err(err("surface_key must be non-empty"));
+            }
+            let execute = match input.get("execute") {
+                None => false,
+                Some(v) => v.as_bool()
+                    .ok_or_else(|| err("execute must be a boolean"))?,
+            };
+            let signal_kind = match input.get("signal_kind") {
+                None => "used".to_string(),
+                Some(v) => v.as_str().filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .ok_or_else(|| err("signal_kind must be a non-empty string"))?,
+            };
+            let signal_value = num_or(input, "signal_value", 1.0)?;
+            if signal_value < 0.0 {
+                return Err(err("signal_value must be >= 0"));
+            }
+            let pheromone_uuid = match input.get("pheromone_uuid") {
+                None | Some(Value::Null) => Value::Null,
+                Some(v) => v.as_str().filter(|s| !s.is_empty())
+                    .map(|s| Value::String(s.to_string()))
+                    .ok_or_else(|| err("pheromone_uuid must be a non-empty string or null"))?,
+            };
+            Ok(serde_json::json!({
+                "action": "signal",
+                "execute_performed": execute,
+                "db_writes_performed": false, "graph_writes_performed": false,
+                "surface_key": surface_key,
+                "signal_kind": signal_kind,
+                "signal_value": signal_value,
+                "pheromone_uuid": pheromone_uuid,
+                "status": "PASS"}))
+        }
         _ => Err(err(format!("unknown op {op}"))),
     }
 }
-
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),

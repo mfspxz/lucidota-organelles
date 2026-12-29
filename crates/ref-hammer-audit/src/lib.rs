@@ -50,27 +50,74 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 const LAW_PROMPT: &str = "You are a LUCIDOTA law auditor. Review this Python script for violations.\nFlag ONLY real issues; do not flag style or minor nits.\n\nLaw checks:\n1. RAW_GRAPH_WRITE — direct INSERT/UPDATE to lucidota_go.graph_item or lucidota_go.graph_edge\n   without going through a command_envelope_uuid or graph_materialization_helper\n2. MISSING_WORKER_CONTRACT — ABSURD worker that lacks absurd_worker_contracts.py validation\n3. SLOP — any function >10× PocketFlow (~100 LOC), i.e. >1000 LOC\n4. MISSING_RECEIPT — script claims completion but writes no receipt to 05_OUTPUTS/\n5. AMBIENT_GRAPH_TRUTH — script constructs \"canonical\" graph facts in memory then persists\n   without the promotion gate\n\nReturn JSON only, no prose:\n{\n  \"violations\": [\n    {\"law\": \"RAW_GRAPH_WRITE|MISSING_WORKER_CONTRACT|SLOP|MISSING_RECEIPT|AMBIENT_GRAPH_TRUTH\",\n     \"line\": <int or null>, \"detail\": \"<one sentence>\"}\n  ],\n  \"verdict\": \"CLEAN\" | \"VIOLATIONS_FOUND\"\n}\n\nScript path: {path}\nScript content:\n---\n{content}\n---";
+fn opt_u64(input: &Value, key: &str, default: u64) -> Result<usize, OrganelleError> {
+    match input.get(key) {
+        None => Ok(default as usize),
+        Some(v) => v.as_u64().map(|n| n as usize)
+            .ok_or_else(|| err(format!("{key} must be a non-negative integer"))),
+    }
+}
+const LAWS: [&str; 5] = ["RAW_GRAPH_WRITE", "MISSING_WORKER_CONTRACT", "SLOP",
+    "MISSING_RECEIPT", "AMBIENT_GRAPH_TRUTH"];
+fn validate_finding(f: &Value) -> Result<(usize, &str), String> {
+    let obj = f.as_object().ok_or("finding must be an object")?;
+    let violations = obj.get("violations").and_then(Value::as_array)
+        .ok_or("violations array required")?;
+    let verdict = obj.get("verdict").and_then(Value::as_str)
+        .ok_or("verdict string required")?;
+    if !matches!(verdict, "CLEAN" | "VIOLATIONS_FOUND" | "PARSE_ERROR") {
+        return Err(format!("unknown verdict {verdict}"));
+    }
+    if verdict == "CLEAN" && !violations.is_empty() {
+        return Err("CLEAN verdict with violations".to_string());
+    }
+    if verdict == "VIOLATIONS_FOUND" && violations.is_empty() {
+        return Err("VIOLATIONS_FOUND verdict without violations".to_string());
+    }
+    for v in violations {
+        let v = v.as_object().ok_or("violation must be an object")?;
+        let law = v.get("law").and_then(Value::as_str).ok_or("law string required")?;
+        if !LAWS.contains(&law) { return Err(format!("unknown law {law}")); }
+        match v.get("line") {
+            Some(Value::Null) => {}
+            Some(n) if n.as_u64().is_some() => {}
+            _ => return Err("line must be a non-negative integer or null".to_string()),
+        }
+        if v.get("detail").and_then(Value::as_str).is_none() {
+            return Err("detail string required".to_string());
+        }
+    }
+    Ok((violations.len(), verdict))
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "prompt" => {
-            let max = input["max_chars"].as_u64().unwrap_or(6000) as usize;
+            let max = opt_u64(input, "max_chars", 6000)?;
+            let path = text_of(input, "path")?;
+            if path.is_empty() { return Err(err("path must be non-empty")); }
             let content: String = text_of(input, "content")?.chars().take(max).collect();
-            // Intended {path}/{content} substitution. Source
+            // Intended {path}/{content} substitution, single-pass so a
+            // placeholder inside path/content is never re-expanded. Source
             // _LAW_PROMPT.format() crashes on its unescaped JSON braces
             // (KeyError) — port does the intended substitution, labelled.
-            Ok(serde_json::json!({"prompt": LAW_PROMPT
-                .replace("{path}", &text_of(input, "path")?)
-                .replace("{content}", &content)}))
+            let (pre, rest) = LAW_PROMPT.split_once("{path}").unwrap();
+            let (mid, post) = rest.split_once("{content}").unwrap();
+            Ok(serde_json::json!({"prompt": format!("{pre}{path}{mid}{content}{post}")}))
         }
         "parse_response" => {
-            // _call_groq fence strip + json.loads; PARSE_ERROR on failure.
+            // _call_groq fence strip + json.loads; PARSE_ERROR on failure,
+            // including well-formed JSON that is not a valid finding.
             let mut text = text_of(input, "text")?.trim().to_string();
             if text.starts_with("```") {
                 text = text.split("```").nth(1).unwrap_or("").to_string();
                 if text.starts_with("json") { text = text[4..].to_string(); }
             }
             match serde_json::from_str::<Value>(&text) {
-                Ok(v) => Ok(v),
+                Ok(v) => match validate_finding(&v) {
+                    Ok(_) => Ok(v),
+                    Err(e) => Ok(serde_json::json!({"violations": [],
+                        "verdict": "PARSE_ERROR", "error": e})),
+                },
                 Err(e) => Ok(serde_json::json!({"violations": [],
                     "verdict": "PARSE_ERROR", "error": e.to_string()})),
             }
@@ -78,33 +125,48 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "receipt" => {
             let findings = input["findings"].as_array()
                 .ok_or_else(|| err("findings array required"))?;
-            let total: usize = findings.iter()
-                .map(|f| f["violations"].as_array().map(|v| v.len()).unwrap_or(0)).sum();
-            let clean = findings.iter().filter(|f| f["verdict"] == "CLEAN").count();
+            if input.get("ts").is_none() || input["ts"].is_null() {
+                return Err(err("ts required"));
+            }
+            let model = match input.get("model") {
+                None => "llama-3.3-70b-versatile".to_string(),
+                Some(v) => v.as_str().filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .ok_or_else(|| err("model must be a non-empty string"))?,
+            };
+            let mut total = 0usize;
+            let mut clean = 0usize;
+            for f in findings {
+                let (n, verdict) = validate_finding(f).map_err(err)?;
+                if verdict == "PARSE_ERROR" {
+                    return Err(err("PARSE_ERROR finding cannot aggregate into a receipt"));
+                }
+                total += n;
+                if verdict == "CLEAN" { clean += 1; }
+            }
+            let pass = total == 0 && clean == findings.len();
             Ok(serde_json::json!({
                 "schema": "groq_hammer_audit_v1", "ts": input["ts"],
                 "files_audited": findings.len(), "clean": clean,
                 "violations_total": total,
-                "model": input["model"].as_str().unwrap_or("llama-3.3-70b-versatile"),
+                "model": model,
                 "findings": findings,
-                "status": if total == 0 { "PASS" } else { "VIOLATIONS_FOUND" },
-                "exit_code": if total == 0 { 0 } else { 4 }}))
+                "status": if pass { "PASS" } else { "VIOLATIONS_FOUND" },
+                "exit_code": if pass { 0 } else { 4 }}))
         }
         "recent_filter" => {
-            let existing = str_list(&input["existing"]).unwrap_or_default();
+            let existing = str_list(&input["existing"])?;
             let mut targets: Vec<String> = str_list(&input["changed"])?.into_iter()
                 .filter(|p| p.starts_with("scripts/") && p.ends_with(".py"))
                 .filter(|p| existing.contains(p)).collect();
             // Python set() then list: order unspecified; sorted here (labelled).
             targets.sort(); targets.dedup();
-            let max = input["max_files"].as_u64().unwrap_or(20) as usize;
-            targets.truncate(max);
+            targets.truncate(opt_u64(input, "max_files", 20)?);
             Ok(serde_json::json!({"targets": targets}))
         }
         _ => Err(err(format!("unknown op {op}"))),
     }
 }
-
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),

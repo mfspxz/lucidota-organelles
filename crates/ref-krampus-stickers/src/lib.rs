@@ -69,20 +69,40 @@ pub fn handle_op(op:&str,input:&Value)->Result<Value,OrganelleError>{match op{
     let (target,anchor)=match inner.split_once('|'){
      Some((t,a))=>(t.split('#').next().unwrap_or(t).trim().to_string(),a.trim().to_string()),
      None=>{let t=inner.split('#').next().unwrap_or(inner).trim().to_string();(t.clone(),t)}};
-    if seen.insert(("wikilink".into(),target.clone(),anchor.clone())){
+    if !target.is_empty()&&seen.insert(("wikilink".into(),target.clone(),anchor.clone())){
      links.push(serde_json::json!({"link_kind":"wikilink","raw_target":target,"anchor_text":anchor,"source":"wikilink"}));}
     rest=&after[e+2..];}else{break;}}
   for tok in text.split(|c:char|c.is_whitespace()||matches!(c,'('|'<'|'"'|'\'')){
    if tok.to_lowercase().starts_with("http://")||tok.to_lowercase().starts_with("https://"){
     let target=tok.trim_end_matches(|c|matches!(c,'.'|','|';'|')'|'"'|'\''|'>')).to_string();
-    if seen.insert(("url".into(),target.clone(),target.clone())){
+    let host=target.split("://").nth(1).unwrap_or("");
+    let already=links.iter().any(|l|l["raw_target"]==target.as_str());
+    if !host.is_empty()&&!host.starts_with(['/', '.', '?', '#'])&&!already
+     &&seen.insert(("url".into(),target.clone(),target.clone())){
      links.push(serde_json::json!({"link_kind":"url","raw_target":target,
       "anchor_text":target.chars().take(240).collect::<String>(),"source":"bare_url"}));}}}
   Ok(serde_json::json!({"links":links}))}
  "sticker_score"=>{let v=num(input,"value")?;let fs=num(input,"full_scale")?;
-  Ok(serde_json::json!({"score":((v/fs.max(1e-9))*10000.0).round().clamp(0.0,10000.0)as i64}))}
- "river_label"=>{let f=&input["features"];let g=|k:&str|f[k].as_f64().unwrap_or(0.0);
-  let kind=input["component_kind"].as_str().unwrap_or("");
+  if fs<=0.0{return Err(err("full_scale must be > 0"));}
+  Ok(serde_json::json!({"score":((v/fs)*10000.0).round().clamp(0.0,10000.0)as i64}))}
+ "river_label"=>{let f=input["features"].as_object()
+   .ok_or_else(||err("features object required"))?;
+  for k in ["telemetry_manic_velocity","telemetry_protocol_discipline",
+   "telemetry_agent_symmetry_ratio","telemetry_collaborative_terms",
+   "telemetry_command_terms","rainmaker_corporate_grit_tension",
+   "rainmaker_countdown_density","rainmaker_asset_structuring_weight",
+   "resilience_resource_exhaustion_metric",
+   "resilience_bureaucratic_weaponization_index",
+   "resilience_swarm_orchestration_density","goal_signal","friction_signal",
+   "identity_signal"]{
+   if let Some(v)=f.get(k){
+    if v.as_f64().filter(|x|x.is_finite()).is_none(){
+     return Err(err(format!("feature {k} must be a finite number")));}}}
+  let g=|k:&str|f.get(k).and_then(|v|v.as_f64()).unwrap_or(0.0);
+  let kind=match input.get("component_kind"){None=>"".to_string(),
+   Some(v)=>v.as_str().map(String::from)
+    .ok_or_else(||err("component_kind must be a string"))?};
+  let kind=kind.as_str();
   let label=if g("telemetry_manic_velocity")>2.0{"rapidthink_velocity"}
    else if g("telemetry_protocol_discipline")>4.0{"subtle_knife_discipline"}
    else if (0.65..=1.6).contains(&g("telemetry_agent_symmetry_ratio"))

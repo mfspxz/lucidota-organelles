@@ -63,6 +63,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "lookup" => {
             let sym = text_of(input, "symbol")?;
+            if sym.trim().is_empty() {
+                return Err(err("symbol must be non-empty"));
+            }
             let mut idx = 0usize;
             for (name, syms) in BLOCKS {
                 for s in syms {
@@ -78,6 +81,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "block" => {
             let name = text_of(input, "name")?;
+            if name.trim().is_empty() {
+                return Err(err("name must be non-empty"));
+            }
             match BLOCKS.iter().find(|(n, _)| *n == name) {
                 Some((_, syms)) => Ok(serde_json::json!({"name": name,
                     "symbols": syms, "count": syms.len()})),
@@ -86,8 +92,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "symbols" => {
             let all: Vec<&str> = BLOCKS.iter().flat_map(|(_, s)| s.iter().copied()).collect();
-            let offset = input["offset"].as_u64().unwrap_or(0) as usize;
-            let limit = input["limit"].as_u64().unwrap_or(414) as usize;
+            let opt_u64 = |key: &str, default: u64| -> Result<usize, OrganelleError> {
+                match input.get(key) {
+                    None => Ok(default as usize),
+                    Some(v) => v.as_u64().map(|n| n as usize).ok_or_else(|| {
+                        err(format!("{key} must be a non-negative integer"))
+                    }),
+                }
+            };
+            let offset = opt_u64("offset", 0)?;
+            let limit = opt_u64("limit", 414)?;
             let slice: Vec<&str> = all.iter().skip(offset).take(limit).copied().collect();
             Ok(serde_json::json!({"symbols": slice, "total": all.len()}))
         }

@@ -51,46 +51,124 @@ fn extract_json(text:&str)->Option<Value>{let mut cleaned=text.trim().to_string(
   if c=='{'{depth+=1;}else if c=='}'{depth-=1;
    if depth==0{if let Ok(v)=serde_json::from_str::<Value>(&cleaned[..i+1]){return Some(v);}}}}
  None}
+fn wrapped_records(p:&Value)->Option<Vec<Value>>{
+ for k in ["extracted_pairs","labels","pairs","records","items","data"]{
+  if let Some(a)=p[k].as_array(){return Some(a.clone());}}
+ None}
+// Python json.dumps(v, sort_keys=True) with default separators and
+// ensure_ascii=True, so _hash_label matches the upstream hash input.
+fn py_json(v:&Value)->String{match v{
+ Value::Null=>"null".to_string(),
+ Value::Bool(b)=>b.to_string(),
+ Value::Number(n)=>n.to_string(),
+ Value::String(s)=>{let mut out=String::from("\"");
+  for c in s.chars(){match c{
+   '"'=>out.push_str("\\\""),'\\'=>out.push_str("\\\\"),
+   '\n'=>out.push_str("\\n"),'\r'=>out.push_str("\\r"),
+   '\t'=>out.push_str("\\t"),'\u{8}'=>out.push_str("\\b"),
+   '\u{c}'=>out.push_str("\\f"),
+   c if (c as u32)<0x20=>out.push_str(&format!("\\u{:04x}",c as u32)),
+   c if (c as u32)<0x7f=>out.push(c),
+   c if (c as u32)<=0xffff=>out.push_str(&format!("\\u{:04x}",c as u32)),
+   c=>{let n=c as u32-0x10000;
+    out.push_str(&format!("\\u{:04x}\\u{:04x}",0xd800+(n>>10),0xdc00+(n&0x3ff)));}}}
+  out.push('"');out}
+ Value::Array(a)=>format!("[{}]",a.iter().map(py_json).collect::<Vec<_>>().join(", ")),
+ Value::Object(o)=>{let mut keys:Vec<&String>=o.keys().collect();keys.sort();
+  format!("{{{}}}",keys.iter().map(|k|format!("{}: {}",py_json(&Value::String((*k).clone())),py_json(&o[*k])))
+   .collect::<Vec<_>>().join(", "))}}}
+fn req_array<'a>(input:&'a Value,key:&str)->Result<&'a Vec<Value>,OrganelleError>{
+ input[key].as_array().ok_or_else(||err(format!("{key} array required")))}
+fn req_nonempty(input:&Value,key:&str)->Result<String,OrganelleError>{
+ let s=text_of(input,key)?;
+ if s.is_empty(){return Err(err(format!("{key} must be non-empty")));}
+ Ok(s)}
 pub fn handle_op(op:&str,input:&Value)->Result<Value,OrganelleError>{match op{
  "extract_json"=>Ok(serde_json::json!({"object":extract_json(&text_of(input,"text")?)})),
  "extract_jsonl"=>{let text=text_of(input,"text")?;let mut results=Vec::new();
   for line in text.trim().lines(){let l=line.trim();
    if l.starts_with('{'){if let Ok(v)=serde_json::from_str::<Value>(l){results.push(v);}}}
-  if results.is_empty(){if let Some(p)=extract_json(&text){
-   if let Some(a)=p.as_array(){results=a.clone();}
-   else{let mut found=false;
-    for k in ["extracted_pairs","labels","pairs","records","items","data"]{
-     if let Some(a)=p[k].as_array(){results=a.clone();found=true;break;}}
-    if !found{results=vec![p];}}}}
+  if results.len()==1{if let Some(a)=wrapped_records(&results[0]){results=a;}}
+  if results.is_empty(){
+   if let Ok(v)=serde_json::from_str::<Value>(text.trim()){
+    if let Some(a)=v.as_array(){results=a.clone();}
+    else if let Some(a)=wrapped_records(&v){results=a;}
+    else if v.is_object(){results=vec![v];}}
+   if results.is_empty(){if let Some(p)=extract_json(&text){
+    if let Some(a)=wrapped_records(&p){results=a;}
+    else{results=vec![p];}}}}
   Ok(serde_json::json!({"records":results}))}
- "chunk_records"=>{let recs=input["records"].as_array().cloned().unwrap_or_default();
-  let size=(input["chunk_size"].as_u64().unwrap_or(1)as usize).max(1);
+ "chunk_records"=>{let recs=req_array(input,"records")?.clone();
+  let size=input["chunk_size"].as_u64().filter(|n|*n>=1)
+   .ok_or_else(||err("chunk_size must be a positive integer"))? as usize;
   let chunks:Vec<Value>=recs.chunks(size).map(|c|Value::Array(c.to_vec())).collect();
   Ok(serde_json::json!({"chunks":chunks}))}
- "merge_labels"=>{let records=input["records"].as_array().cloned().unwrap_or_default();
-  let labels=input["labels"].as_array().cloned().unwrap_or_default();
+ "merge_labels"=>{let records=req_array(input,"records")?.clone();
+  let labels=req_array(input,"labels")?.clone();
+  req_nonempty(input,"source_file")?;req_nonempty(input,"source_sha")?;
+  let now=match input.get("now"){None=>"".to_string(),
+   Some(v)=>v.as_str().map(String::from)
+    .ok_or_else(||err("now must be a string"))?};
   let mut map=std::collections::HashMap::new();
-  for lb in &labels{let rid=lb["id"].as_str().unwrap_or("").trim().to_string();
-   if !rid.is_empty(){map.insert(rid,lb.clone());}}
-  let now=input["now"].as_str().unwrap_or("");
+  for lb in &labels{
+   if !lb.is_object(){return Err(err("label must be an object"));}
+   let rid=lb["id"].as_str().map(|s|s.trim().to_string())
+     .filter(|s|!s.is_empty())
+     .ok_or_else(||err("label id must be a non-empty string"))?;
+   if let Some(v)=lb.get("content_type"){
+    if !v.is_string(){return Err(err("content_type must be a string"));}}
+   if let Some(v)=lb.get("reasoning_patterns"){
+    let a=v.as_array().ok_or_else(||err("reasoning_patterns must be a string array"))?;
+    if a.iter().any(|x|!x.is_string()){
+     return Err(err("reasoning_patterns must be a string array"));}}
+   if let Some(v)=lb.get("quality_score"){
+    let q=v.as_f64().filter(|q|q.is_finite()&&(0.0..=1.0).contains(q))
+     .ok_or_else(||err("quality_score must be a number in [0, 1]"))?;
+    let _=q;}
+   if let Some(v)=lb.get("created_at"){
+    if !v.is_string(){return Err(err("created_at must be a string"));}}
+   if map.insert(rid.clone(),lb.clone()).is_some(){
+    return Err(err(format!("duplicate label id {rid}")));}}
   let mut pairs=Vec::new();
   for(idx,rec)in records.iter().enumerate(){
-   let rid=rec["id"].as_str().map(String::from).unwrap_or_else(||rec["id"].to_string());
-   let rid=rid.trim().to_string();
+   if !rec.is_object(){return Err(err("record must be an object"));}
+   let rid=match &rec["id"]{
+    Value::String(s) if !s.trim().is_empty()=>s.trim().to_string(),
+    Value::Number(n)=>n.to_string(),
+    _=>return Err(err("record id must be a non-empty string or number"))};
    let lb=map.get(&rid).cloned()
      .or_else(||map.get(&format!("r{}",idx+1)).cloned())
      .or_else(||map.get(&idx.to_string()).cloned())
      .or_else(||labels.get(idx).cloned()).unwrap_or(Value::Null);
-   let mut messages=rec["messages"].as_array().cloned().unwrap_or_default();
-   if messages.is_empty(){let text=rec["full_text"].as_str().or_else(||rec["text"].as_str())
-     .or_else(||rec["full"].as_str()).unwrap_or("");
-    if !text.is_empty(){let issues=rec["sections"]["issues"].as_str().unwrap_or("");
-     let concl=rec["sections"]["conclusion"].as_str().unwrap_or("");
+   let mut messages=match rec.get("messages"){
+    None=>Vec::new(),
+    Some(v)=>{let a=v.as_array()
+      .ok_or_else(||err("messages must be an array of objects"))?;
+     if a.iter().any(|m|!m.is_object()){
+      return Err(err("messages must be an array of objects"));}
+     a.clone()}};
+   if messages.is_empty(){
+    let mut text="";
+    for k in ["full_text","text","full"]{
+     if let Some(v)=rec.get(k){
+      text=v.as_str().ok_or_else(||err(format!("{k} must be a string")))?;
+      break;}}
+    if !text.is_empty(){
+     let sections=match rec.get("sections"){
+      None=>Value::Null,
+      Some(v) if v.is_object()=>v.clone(),
+      Some(_)=>return Err(err("sections must be an object"))};
+     let issues=match sections.get("issues"){
+      None=>"",Some(v)=>v.as_str()
+       .ok_or_else(||err("sections.issues must be a string"))?};
+     let concl=match sections.get("conclusion"){
+      None=>"",Some(v)=>v.as_str()
+       .ok_or_else(||err("sections.conclusion must be a string"))?};
+     let truncated:String=text.chars().take(2000).collect();
      messages=vec![serde_json::json!({"role":"user","content":if issues.is_empty(){"Analyze this case"}else{issues}}),
-      serde_json::json!({"role":"assistant","content":if concl.is_empty(){&text[..text.len().min(2000)]}else{concl}})];}}
+      serde_json::json!({"role":"assistant","content":if concl.is_empty(){truncated.as_str()}else{concl}})];}}
    let hash_label=if lb.is_null(){String::new()}else{
-     // Python json.dumps(lb,sort_keys=True) default separators.
-     sha256_hex(serde_json::to_string(&lb).unwrap().as_bytes())};
+     sha256_hex(py_json(&lb).as_bytes())};
    pairs.push(serde_json::json!({"id":rid,"source":input["source_file"],
     "content_type":lb["content_type"].as_str().unwrap_or("unknown"),
     "reasoning_patterns":lb.get("reasoning_patterns").cloned().unwrap_or(serde_json::json!([])),
@@ -99,11 +177,10 @@ pub fn handle_op(op:&str,input:&Value)->Result<Value,OrganelleError>{match op{
     "quality_score":lb.get("quality_score").cloned().unwrap_or(serde_json::json!(0.5)),
     "training_pair":{"messages":messages.into_iter().take(4).collect::<Vec<_>>()},
     "_source_sha256":input["source_sha"],"_hash_label":hash_label,
-    "created_at":lb["created_at"].as_str().unwrap_or(now),
+    "created_at":lb["created_at"].as_str().unwrap_or(&now),
     "processed_at":now,"verified_at":now}));}
   Ok(serde_json::json!({"pairs":pairs}))}
  _=>Err(err(format!("unknown op {op}")))}}
-
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),

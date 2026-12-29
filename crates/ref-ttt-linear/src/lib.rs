@@ -50,50 +50,83 @@ fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
         .ok_or_else(|| err(format!("{key} required (string)")))
 }
 
-fn matvec(w: &[Vec<f64>], x: &[f64]) -> Vec<f64> {
-    w.iter().map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum()).collect()
+fn finite(v: f64, what: &str) -> Result<f64, OrganelleError> {
+    if v.is_finite() { Ok(v) } else { Err(err(format!("{what} overflowed to non-finite"))) }
 }
-fn residual(input: &Value, w: &[Vec<f64>], x: &[f64]) -> Vec<f64> {
-    let pred = matvec(w, x);
+fn check_shape(w: &[Vec<f64>], x: &[f64]) -> Result<(), OrganelleError> {
+    if w.is_empty() || x.is_empty() {
+        return Err(err("W and x must be non-empty"));
+    }
+    if w.iter().any(|row| row.len() != x.len()) {
+        return Err(err("every W row must have exactly x.len() entries"));
+    }
+    Ok(())
+}
+fn matvec(w: &[Vec<f64>], x: &[f64]) -> Result<Vec<f64>, OrganelleError> {
+    w.iter().map(|row| finite(row.iter().zip(x).map(|(a, b)| a * b).sum(), "matvec"))
+        .collect()
+}
+fn residual(input: &Value, w: &[Vec<f64>], x: &[f64]) -> Result<Vec<f64>, OrganelleError> {
+    let pred = matvec(w, x)?;
     let target = if input.get("target").is_some() {
-        f64_list(&input["target"]).unwrap_or_default()
+        let target = f64_list(&input["target"])?;
+        if target.len() != w.len() {
+            return Err(err("target must have exactly one entry per W row"));
+        }
+        target
     } else { x.to_vec() };
-    pred.iter().zip(&target).map(|(p, t)| p - t).collect()
+    if target.len() != pred.len() {
+        return Err(err("target length must match W rows"));
+    }
+    pred.iter().zip(&target).map(|(p, t)| finite(p - t, "residual")).collect()
 }
-fn grad(input: &Value, w: &[Vec<f64>], x: &[f64]) -> Vec<Vec<f64>> {
-    residual(input, w, x).iter()
-        .map(|r| x.iter().map(|xi| 2.0 * r * xi).collect()).collect()
+fn grad(input: &Value, w: &[Vec<f64>], x: &[f64]) -> Result<Vec<Vec<f64>>, OrganelleError> {
+    residual(input, w, x)?.iter()
+        .map(|r| x.iter().map(|xi| finite(2.0 * r * xi, "grad")).collect())
+        .collect()
 }
-fn step(input: &Value, w: &[Vec<f64>], x: &[f64], eta: f64) -> Vec<Vec<f64>> {
-    let g = grad(input, w, x);
+fn step(input: &Value, w: &[Vec<f64>], x: &[f64], eta: f64)
+    -> Result<Vec<Vec<f64>>, OrganelleError> {
+    let g = grad(input, w, x)?;
     w.iter().zip(&g).map(|(row, grow)| row.iter().zip(grow)
-        .map(|(a, b)| a - eta * b).collect()).collect()
+        .map(|(a, b)| finite(a - eta * b, "step")).collect()).collect()
+}
+fn eta_of(input: &Value) -> Result<f64, OrganelleError> {
+    let eta = num_or(input, "eta", 0.01)?;
+    if eta < 0.0 { return Err(err("eta must be >= 0")); }
+    Ok(eta)
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "loss" | "grad" | "step" | "forward" => {
             let w = matrix(&input["W"])?;
             let x = f64_list(&input["x"])?;
-            let eta = num_or(input, "eta", 0.01)?;
+            check_shape(&w, &x)?;
+            let eta = eta_of(input)?;
             match op {
-                "loss" => Ok(serde_json::json!({"loss":
-                    residual(input, &w, &x).iter().map(|r| r * r).sum::<f64>()})),
-                "grad" => Ok(serde_json::json!({"grad": grad(input, &w, &x)})),
-                "step" => Ok(serde_json::json!({"W": step(input, &w, &x, eta)})),
+                "loss" => Ok(serde_json::json!({"loss": finite(
+                    residual(input, &w, &x)?.iter().map(|r| r * r).sum::<f64>(),
+                    "loss")?})),
+                "grad" => Ok(serde_json::json!({"grad": grad(input, &w, &x)?})),
+                "step" => Ok(serde_json::json!({"W": step(input, &w, &x, eta)?})),
                 _ => {
-                    let w_new = step(input, &w, &x, eta);
-                    Ok(serde_json::json!({"h": matvec(&w_new, &x), "W": w_new}))
+                    let w_new = step(input, &w, &x, eta)?;
+                    Ok(serde_json::json!({"h": matvec(&w_new, &x)?, "W": w_new}))
                 }
             }
         }
         "sequence" => {
             let x_seq = matrix(&input["x_seq"])?;
             let mut w = matrix(&input["W0"])?;
-            let eta = num_or(input, "eta", 0.01)?;
+            if x_seq.is_empty() {
+                return Err(err("x_seq must be non-empty"));
+            }
+            for x in &x_seq { check_shape(&w, x)?; }
+            let eta = eta_of(input)?;
             let mut h_all = Vec::new();
             for x in &x_seq {
-                w = step(&serde_json::json!({}), &w, x, eta);
-                h_all.push(matvec(&w, x));
+                w = step(&serde_json::json!({}), &w, x, eta)?;
+                h_all.push(matvec(&w, x)?);
             }
             Ok(serde_json::json!({"H": h_all, "W_final": w}))
         }
@@ -102,7 +135,6 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         _ => Err(err(format!("unknown op {op}"))),
     }
 }
-
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
