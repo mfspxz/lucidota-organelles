@@ -10,50 +10,80 @@ use serde_json::Value;
 use std::sync::Arc;
 
 #[allow(dead_code)]
-fn err(msg: impl Into<String>) -> OrganelleError { OrganelleError::new("rejected", msg) }
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("number array required"))?
-        .iter().map(|x| x.as_f64().filter(|f| f.is_finite())
-            .ok_or_else(|| err("finite numbers required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("number array required"))?
+        .iter()
+        .map(|x| {
+            x.as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| err("finite numbers required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key].as_f64().filter(|f| f.is_finite())
+    input[key]
+        .as_f64()
+        .filter(|f| f.is_finite())
         .ok_or_else(|| err(format!("{key} required (finite number)")))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
-    if input.get(key).is_none() { Ok(default) } else { num(input, key) }
+    if input.get(key).is_none() {
+        Ok(default)
+    } else {
+        num(input, key)
+    }
 }
 #[allow(dead_code)]
 fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     let a = f64_list(v)?;
-    if a.len() != 2 { return Err(err("point must be [x, y]")); }
+    if a.len() != 2 {
+        return Err(err("point must be [x, y]"));
+    }
     Ok((a[0], a[1]))
 }
 
 #[allow(dead_code)]
 fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("matrix (array of number arrays) required"))?
-        .iter().map(|r| f64_list(r)).collect()
+    v.as_array()
+        .ok_or_else(|| err("matrix (array of number arrays) required"))?
+        .iter()
+        .map(f64_list)
+        .collect()
 }
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("string array required"))?
-        .iter().map(|x| x.as_str().map(String::from)
-            .ok_or_else(|| err("string array required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("string array required"))?
+        .iter()
+        .map(|x| {
+            x.as_str()
+                .map(String::from)
+                .ok_or_else(|| err("string array required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key].as_str().map(String::from)
+    input[key]
+        .as_str()
+        .map(String::from)
         .ok_or_else(|| err(format!("{key} required (string)")))
 }
 
 use sha2::{Digest, Sha256};
 #[allow(dead_code)]
 fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 #[allow(dead_code)]
 fn py_json_str(s: &str) -> String {
@@ -61,19 +91,28 @@ fn py_json_str(s: &str) -> String {
     let mut out = String::from("\"");
     for c in s.chars() {
         match c {
-            '"' => out.push_str("\\\""), '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"), '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"), '\u{08}' => out.push_str("\\b"),
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
             '\u{0c}' => out.push_str("\\f"),
             c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
             c if (c as u32) < 0x7f => out.push(c),
             c if (c as u32) <= 0xffff => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => { let v = c as u32 - 0x10000;
-                   out.push_str(&format!("\\u{:04x}\\u{:04x}",
-                       0xd800 + (v >> 10), 0xdc00 + (v & 0x3ff))); }
+            c => {
+                let v = c as u32 - 0x10000;
+                out.push_str(&format!(
+                    "\\u{:04x}\\u{:04x}",
+                    0xd800 + (v >> 10),
+                    0xdc00 + (v & 0x3ff)
+                ));
+            }
         }
     }
-    out.push('"'); out
+    out.push('"');
+    out
 }
 #[allow(dead_code)]
 fn py_json(v: &Value, compact: bool) -> String {
@@ -85,15 +124,28 @@ fn py_json(v: &Value, compact: bool) -> String {
         Value::Bool(b) => b.to_string(),
         Value::Number(n) => n.to_string(),
         Value::String(s) => py_json_str(s),
-        Value::Array(a) => format!("[{}]", a.iter()
-            .map(|x| py_json(x, compact))
-            .collect::<Vec<_>>().join(if compact { "," } else { ", " })),
+        Value::Array(a) => format!(
+            "[{}]",
+            a.iter()
+                .map(|x| py_json(x, compact))
+                .collect::<Vec<_>>()
+                .join(if compact { "," } else { ", " })
+        ),
         Value::Object(o) => {
-            let mut keys: Vec<&String> = o.keys().collect(); keys.sort();
-            format!("{{{}}}", keys.iter().map(|k| format!("{}{}{}",
-                py_json_str(k), if compact { ":" } else { ": " },
-                py_json(&o[*k], compact))).collect::<Vec<_>>()
-                .join(if compact { "," } else { ", " }))
+            let mut keys: Vec<&String> = o.keys().collect();
+            keys.sort();
+            format!(
+                "{{{}}}",
+                keys.iter()
+                    .map(|k| format!(
+                        "{}{}{}",
+                        py_json_str(k),
+                        if compact { ":" } else { ": " },
+                        py_json(&o[*k], compact)
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(if compact { "," } else { ", " })
+            )
         }
     }
 }
@@ -125,31 +177,51 @@ fn validate_input(input: &Value) -> Result<(), OrganelleError> {
         }
     }
     if let Some(v) = input.get("dry_run") {
-        if !v.is_boolean() { return Err(err("dry_run must be a boolean")); }
+        if !v.is_boolean() {
+            return Err(err("dry_run must be a boolean"));
+        }
     }
     if let Some(v) = input.get("created_at") {
-        if !v.is_string() { return Err(err("created_at must be a string")); }
+        if !v.is_string() {
+            return Err(err("created_at must be a string"));
+        }
     }
     Ok(())
 }
 fn ternary_vector(input: &Value) -> Vec<i64> {
     let dims = input["dims"].as_i64().unwrap_or(12) as usize;
-    let raw = format!("{}\0{}\0{}",
+    let raw = format!(
+        "{}\0{}\0{}",
         input["raw_command"].as_str().unwrap_or(""),
         input["normalized_intent"].as_str().unwrap_or(""),
-        py_json(&input["context"], false));
+        py_json(&input["context"], false)
+    );
     let digest = Sha256::digest(raw.as_bytes());
     (0..dims).map(|i| (digest[i] % 3) as i64 - 1).collect()
 }
 fn confidence(input: &Value) -> i64 {
     let mut base = 4500;
-    if !input["normalized_intent"].as_str().unwrap_or("").trim().is_empty() {
+    if !input["normalized_intent"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .is_empty()
+    {
         base += 1800;
     }
-    if !input["raw_command"].as_str().unwrap_or("").trim().is_empty() {
+    if !input["raw_command"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .is_empty()
+    {
         base += 1200;
     }
-    if input["context"].as_object().map(|o| !o.is_empty()).unwrap_or(false) {
+    if input["context"]
+        .as_object()
+        .map(|o| !o.is_empty())
+        .unwrap_or(false)
+    {
         base += 800;
     }
     base.clamp(0, 9900)
@@ -184,27 +256,83 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
-        name: "lens-router".to_string(), codon: "tr".to_string(),
-        version: "1.0.0".to_string(), description: "Reference ternary lens router organelle (ALGOS ternary_lens_router.py port)".to_string(),
-        contracts: vec![Contract { op: "payload_hash".to_string(), description: "SHA256 of canonical payload".to_string(), input_schema: serde_json::json!({"type":"object","required":["raw_command", "normalized_intent", "context"]}), mutation_class: None, required_capability: None },
-Contract { op: "primitive_id".to_string(), description: "Stable primitive id 0..24".to_string(), input_schema: serde_json::json!({"type":"object","required":["raw_command", "normalized_intent", "context"]}), mutation_class: None, required_capability: None },
-Contract { op: "ternary_vector".to_string(), description: "Ternary vector from digest".to_string(), input_schema: serde_json::json!({"type":"object","required":["raw_command", "normalized_intent", "context"]}), mutation_class: None, required_capability: None },
-Contract { op: "confidence".to_string(), description: "Confidence bps".to_string(), input_schema: serde_json::json!({"type":"object","required":["raw_command", "normalized_intent", "context"]}), mutation_class: None, required_capability: None },
-Contract { op: "route_stub".to_string(), description: "Stub route output (composition)".to_string(), input_schema: serde_json::json!({"type":"object","required":["raw_command", "normalized_intent", "context"]}), mutation_class: None, required_capability: None }],
-        authority: Authority { mutation_class: MutationClass::ReadOnly,
-            declared_valence: Valence::Proven, required_capability: None,
-            granted_capabilities: vec![] },
+        name: "lens-router".to_string(),
+        codon: "tr".to_string(),
+        version: "1.0.0".to_string(),
+        description: "Reference ternary lens router organelle (ALGOS ternary_lens_router.py port)"
+            .to_string(),
+        contracts: vec![
+            Contract {
+                op: "payload_hash".to_string(),
+                description: "SHA256 of canonical payload".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["raw_command", "normalized_intent", "context"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "primitive_id".to_string(),
+                description: "Stable primitive id 0..24".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["raw_command", "normalized_intent", "context"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "ternary_vector".to_string(),
+                description: "Ternary vector from digest".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["raw_command", "normalized_intent", "context"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "confidence".to_string(),
+                description: "Confidence bps".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["raw_command", "normalized_intent", "context"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "route_stub".to_string(),
+                description: "Stub route output (composition)".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["raw_command", "normalized_intent", "context"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+        ],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
         transports: Transport::all().to_vec(),
-        receipt_policy: ReceiptPolicy { content_addressed: true,
-            algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
     }
 }
-pub struct Wrapped { manifest: OrganelleManifest }
-pub fn organelle() -> Arc<dyn Organelle> { Arc::new(Wrapped { manifest: manifest() }) }
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
 impl Organelle for Wrapped {
-    fn manifest(&self) -> OrganelleManifest { self.manifest.clone() }
-    fn handle(&self, _ctx: &CallContext, _host: &dyn HostRef, op: &str, input: Value)
-        -> Result<Value, OrganelleError> { handle_op(op, &input) }
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
 }
 #[cfg(test)]
 mod tests {

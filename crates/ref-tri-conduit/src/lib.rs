@@ -10,60 +10,99 @@ use serde_json::Value;
 use std::sync::Arc;
 
 #[allow(dead_code)]
-fn err(msg: impl Into<String>) -> OrganelleError { OrganelleError::new("rejected", msg) }
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("number array required"))?
-        .iter().map(|x| x.as_f64().filter(|f| f.is_finite())
-            .ok_or_else(|| err("finite numbers required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("number array required"))?
+        .iter()
+        .map(|x| {
+            x.as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| err("finite numbers required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key].as_f64().filter(|f| f.is_finite())
+    input[key]
+        .as_f64()
+        .filter(|f| f.is_finite())
         .ok_or_else(|| err(format!("{key} required (finite number)")))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
-    if input.get(key).is_none() { Ok(default) } else { num(input, key) }
+    if input.get(key).is_none() {
+        Ok(default)
+    } else {
+        num(input, key)
+    }
 }
 #[allow(dead_code)]
 fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     let a = f64_list(v)?;
-    if a.len() != 2 { return Err(err("point must be [x, y]")); }
+    if a.len() != 2 {
+        return Err(err("point must be [x, y]"));
+    }
     Ok((a[0], a[1]))
 }
 
 #[allow(dead_code)]
 fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("matrix (array of number arrays) required"))?
-        .iter().map(|r| f64_list(r)).collect()
+    v.as_array()
+        .ok_or_else(|| err("matrix (array of number arrays) required"))?
+        .iter()
+        .map(f64_list)
+        .collect()
 }
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("string array required"))?
-        .iter().map(|x| x.as_str().map(String::from)
-            .ok_or_else(|| err("string array required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("string array required"))?
+        .iter()
+        .map(|x| {
+            x.as_str()
+                .map(String::from)
+                .ok_or_else(|| err("string array required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key].as_str().map(String::from)
+    input[key]
+        .as_str()
+        .map(String::from)
         .ok_or_else(|| err(format!("{key} required (string)")))
 }
 
 fn data_of(input: &Value) -> Result<Vec<u8>, OrganelleError> {
     if let Some(t) = input.get("data_text") {
-        return Ok(t.as_str().ok_or_else(|| err("data_text must be a string"))?
-            .as_bytes().to_vec());
+        return Ok(t
+            .as_str()
+            .ok_or_else(|| err("data_text must be a string"))?
+            .as_bytes()
+            .to_vec());
     }
     if let Some(a) = input.get("data_bytes") {
-        let a = a.as_array().ok_or_else(|| err("data_bytes must be an array"))?;
-        return a.iter().map(|v| v.as_i64()
-            .filter(|b| (0..=255).contains(b)).map(|b| b as u8)
-            .ok_or_else(|| err("data_bytes entries must be integers 0..=255")))
+        let a = a
+            .as_array()
+            .ok_or_else(|| err("data_bytes must be an array"))?;
+        return a
+            .iter()
+            .map(|v| {
+                v.as_i64()
+                    .filter(|b| (0..=255).contains(b))
+                    .map(|b| b as u8)
+                    .ok_or_else(|| err("data_bytes entries must be integers 0..=255"))
+            })
             .collect();
     }
     if let Some(n) = input.get("data_len") {
-        let n = n.as_i64().filter(|n| (0..=10_000_000).contains(n))
+        let n = n
+            .as_i64()
+            .filter(|n| (0..=10_000_000).contains(n))
             .ok_or_else(|| err("data_len must be an integer 0..=10000000"))?;
         return Ok(vec![b'x'; n as usize]);
     }
@@ -71,10 +110,14 @@ fn data_of(input: &Value) -> Result<Vec<u8>, OrganelleError> {
 }
 fn validate_signal_params(input: &Value) -> Result<(), OrganelleError> {
     if let Some(v) = input.get("status_code") {
-        if v.as_i64().is_none() { return Err(err("status_code must be an integer")); }
+        if v.as_i64().is_none() {
+            return Err(err("status_code must be an integer"));
+        }
     }
     if let Some(v) = input.get("mime") {
-        if !v.is_string() { return Err(err("mime must be a string")); }
+        if !v.is_string() {
+            return Err(err("mime must be a string"));
+        }
     }
     for key in ["keyword_hits", "structural_links"] {
         if let Some(v) = input.get(key) {
@@ -84,7 +127,9 @@ fn validate_signal_params(input: &Value) -> Result<(), OrganelleError> {
         }
     }
     if let Some(v) = input.get("parse_error") {
-        if !v.is_boolean() { return Err(err("parse_error must be a boolean")); }
+        if !v.is_boolean() {
+            return Err(err("parse_error must be a boolean"));
+        }
     }
     if let Some(v) = input.get("max_bytes") {
         if v.as_i64().filter(|n| *n > 0).is_none() {
@@ -94,10 +139,14 @@ fn validate_signal_params(input: &Value) -> Result<(), OrganelleError> {
     Ok(())
 }
 fn byte_entropy(data: &[u8]) -> f64 {
-    if data.is_empty() { return 0.0; }
+    if data.is_empty() {
+        return 0.0;
+    }
     let chunk = &data[..data.len().min(8192)];
     let mut counts = [0usize; 256];
-    for b in chunk { counts[*b as usize] += 1; }
+    for b in chunk {
+        counts[*b as usize] += 1;
+    }
     let total = chunk.len() as f64;
     // Counter order = first-seen; sum order affects last-bit float only
     let mut seen = [false; 256];
@@ -115,20 +164,34 @@ fn signal_scores(input: &Value, data: &[u8]) -> (f64, f64) {
     let size = data.len();
     let entropy = byte_entropy(data);
     let status = input["status_code"].as_i64();
-    let status_bonus = if status.map(|s| (200..300).contains(&s))
-        .unwrap_or(false) { 0.18 } else { -0.10 };
+    let status_bonus = if status.map(|s| (200..300).contains(&s)).unwrap_or(false) {
+        0.18
+    } else {
+        -0.10
+    };
     let mime = input["mime"].as_str().unwrap_or("").to_lowercase();
-    let mime_bonus = if ["html", "json", "text", "xml"].iter()
-        .any(|x| mime.contains(x)) { 0.12 } else { 0.02 };
+    let mime_bonus = if ["html", "json", "text", "xml"]
+        .iter()
+        .any(|x| mime.contains(x))
+    {
+        0.12
+    } else {
+        0.02
+    };
     let size_bonus = ((size as f64).ln_1p() / 60.0).min(0.22);
-    let keyword_bonus = (input["keyword_hits"].as_i64().unwrap_or(0) as f64
-        * 0.05).min(0.20);
-    let structure_bonus = (input["structural_links"].as_i64().unwrap_or(0)
-        as f64 * 0.01).min(0.16);
-    let signal = (0.20 + status_bonus + mime_bonus + size_bonus
-        + keyword_bonus + structure_bonus + 0.12 * entropy).clamp(0.0, 1.0);
+    let keyword_bonus = (input["keyword_hits"].as_i64().unwrap_or(0) as f64 * 0.05).min(0.20);
+    let structure_bonus = (input["structural_links"].as_i64().unwrap_or(0) as f64 * 0.01).min(0.16);
+    let signal = (0.20
+        + status_bonus
+        + mime_bonus
+        + size_bonus
+        + keyword_bonus
+        + structure_bonus
+        + 0.12 * entropy)
+        .clamp(0.0, 1.0);
     let noise = (0.58 - 0.22 * entropy - keyword_bonus - structure_bonus
-        + if size < 64 { 0.12 } else { 0.0 }).clamp(0.0, 1.0);
+        + if size < 64 { 0.12 } else { 0.0 })
+    .clamp(0.0, 1.0);
     (signal, noise)
 }
 fn recovery(data_len: usize, max_bytes: i64, parse_error: bool) -> f64 {
@@ -156,7 +219,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .ok_or_else(|| err("max_bytes required"))?,
             input["parse_error"].as_bool().unwrap_or(false))})),
         "decide" => {
-            let n = input["observations"].as_i64()
+            let n = input["observations"]
+                .as_i64()
                 .filter(|n| *n >= 1)
                 .ok_or_else(|| err("observations must be an integer >= 1"))?;
             let (signal, noise) = signal_scores(input, &data);
@@ -166,12 +230,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if range_r <= 0.0 || !(0.0 < delta && delta < 1.0) || tie < 0.0 {
                 return Err(err("r > 0, 0 < delta < 1, n > 0 required"));
             }
-            let epsilon = ((range_r * range_r * (1.0 / delta).ln())
-                / (2.0 * n as f64)).sqrt();
+            let epsilon = ((range_r * range_r * (1.0 / delta).ln()) / (2.0 * n as f64)).sqrt();
             let gap = signal - noise;
             let should_split = gap > epsilon || epsilon < tie;
-            let split_reason = if gap > epsilon { "gap_exceeds_bound" }
-                else if epsilon < tie { "tie_threshold" } else { "wait" };
+            let split_reason = if gap > epsilon {
+                "gap_exceeds_bound"
+            } else if epsilon < tie {
+                "tie_threshold"
+            } else {
+                "wait"
+            };
             let max_bytes = input["max_bytes"].as_i64().unwrap_or(1_500_000);
             let parse_error = input["parse_error"].as_bool().unwrap_or(false);
             let rec = recovery(data.len(), max_bytes, parse_error);
@@ -182,9 +250,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             } else {
                 let temp = num_or(input, "standby_temperature", 0.35)?;
                 let delta_e = (noise - signal).max(0.0);
-                let acceptance = if delta_e < 0.0 { 1.0 }
-                    else if temp <= 0.0 { 0.0 }
-                    else { (-delta_e / temp).exp() };
+                let acceptance = if delta_e < 0.0 {
+                    1.0
+                } else if temp <= 0.0 {
+                    0.0
+                } else {
+                    (-delta_e / temp).exp()
+                };
                 ("standby", 1.0 - acceptance, "hoeffding_wait")
             };
             Ok(serde_json::json!({"action": action, "confidence_gap": gap,
@@ -199,25 +271,69 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
-        name: "tri-conduit".to_string(), codon: "td".to_string(),
-        version: "1.0.0".to_string(), description: "Reference tri-algo conduit organelle (ALGOS tri_algo_conduit.py port)".to_string(),
-        contracts: vec![Contract { op: "signal_scores".to_string(), description: "Signal/noise scores for payload".to_string(), input_schema: serde_json::json!({"type":"object","required":[]}), mutation_class: None, required_capability: None },
-Contract { op: "recovery".to_string(), description: "Serpentina recovery priority from payload shape".to_string(), input_schema: serde_json::json!({"type":"object","required":["max_bytes"]}), mutation_class: None, required_capability: None },
-Contract { op: "decide".to_string(), description: "Standby/burst/recover decision".to_string(), input_schema: serde_json::json!({"type":"object","required":["observations"]}), mutation_class: None, required_capability: None }],
-        authority: Authority { mutation_class: MutationClass::ReadOnly,
-            declared_valence: Valence::Proven, required_capability: None,
-            granted_capabilities: vec![] },
+        name: "tri-conduit".to_string(),
+        codon: "td".to_string(),
+        version: "1.0.0".to_string(),
+        description: "Reference tri-algo conduit organelle (ALGOS tri_algo_conduit.py port)"
+            .to_string(),
+        contracts: vec![
+            Contract {
+                op: "signal_scores".to_string(),
+                description: "Signal/noise scores for payload".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":[]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "recovery".to_string(),
+                description: "Serpentina recovery priority from payload shape".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["max_bytes"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "decide".to_string(),
+                description: "Standby/burst/recover decision".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["observations"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+        ],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
         transports: Transport::all().to_vec(),
-        receipt_policy: ReceiptPolicy { content_addressed: true,
-            algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
     }
 }
-pub struct Wrapped { manifest: OrganelleManifest }
-pub fn organelle() -> Arc<dyn Organelle> { Arc::new(Wrapped { manifest: manifest() }) }
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
 impl Organelle for Wrapped {
-    fn manifest(&self) -> OrganelleManifest { self.manifest.clone() }
-    fn handle(&self, _ctx: &CallContext, _host: &dyn HostRef, op: &str, input: Value)
-        -> Result<Value, OrganelleError> { handle_op(op, &input) }
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
 }
 #[cfg(test)]
 mod tests {
