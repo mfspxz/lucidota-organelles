@@ -70,33 +70,63 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
             .ok_or_else(|| err("edge must be [a,b] or [a,b,pred]"))?;
         let (x, y) = (a[0].as_u64(), a[1].as_u64());
         let p = if a.len() == 3 {
-            a[2].as_u64().unwrap_or(0) as u8
+            a[2].as_u64()
+                .filter(|p| *p <= 255)
+                .ok_or_else(|| err("edge pred must be an integer in [0,255]"))? as u8
         } else {
             0
         };
         match (x, y) {
             (Some(x), Some(y)) if (x as usize) < n && (y as usize) < n => {
-                if x != y {
-                    edges.push((x as u32, y as u32, p));
+                if x == y {
+                    return Err(err("self-loop edge rejected"));
                 }
+                edges.push((x as u32, y as u32, p));
             }
             _ => return Err(err("edge out of range")),
         }
     }
     edges.sort_unstable();
     edges.dedup();
-    let types: Vec<u8> = input["node_types"]
-        .as_array()
-        .map(|a| a.iter().map(|v| v.as_u64().unwrap_or(0) as u8).collect())
-        .unwrap_or_default();
-    let ids: Vec<String> = input["node_ids"]
-        .as_array()
-        .map(|a| {
+    let types: Vec<u8> = match input.get("node_types") {
+        None => Vec::new(),
+        Some(v) => {
+            let a = v
+                .as_array()
+                .filter(|a| a.len() == n)
+                .ok_or_else(|| err("node_types must be an array of length n"))?;
             a.iter()
-                .map(|v| v.as_str().unwrap_or("").to_string())
-                .collect()
-        })
-        .unwrap_or_default();
+                .map(|v| {
+                    v.as_u64()
+                        .filter(|t| *t <= 255)
+                        .map(|t| t as u8)
+                        .ok_or_else(|| err("node_types entries must be integers in [0,255]"))
+                })
+                .collect::<Result<Vec<u8>, OrganelleError>>()?
+        }
+    };
+    let ids: Vec<String> = match input.get("node_ids") {
+        None => Vec::new(),
+        Some(v) => {
+            let a = v
+                .as_array()
+                .filter(|a| a.len() == n)
+                .ok_or_else(|| err("node_ids must be an array of length n"))?;
+            let mut seen = std::collections::HashSet::new();
+            let mut ids = Vec::with_capacity(n);
+            for v in a {
+                let id = v
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| err("node_ids entries must be non-blank strings"))?;
+                if !seen.insert(id.to_string()) {
+                    return Err(err("node_ids must be unique"));
+                }
+                ids.push(id.to_string());
+            }
+            ids
+        }
+    };
     let nodes = (0..n)
         .map(|i| NodeMeta {
             id: ids.get(i).cloned().unwrap_or_else(|| i.to_string()),
@@ -105,14 +135,22 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
             status: String::new(),
         })
         .collect();
-    let type_names: Vec<String> = input["type_names"]
-        .as_array()
-        .map(|a| {
+    let type_names: Vec<String> = match input.get("type_names") {
+        None => vec!["?".to_string()],
+        Some(v) => {
+            let a = v
+                .as_array()
+                .ok_or_else(|| err("type_names must be an array of strings"))?;
             a.iter()
-                .map(|v| v.as_str().unwrap_or("?").to_string())
-                .collect()
-        })
-        .unwrap_or_else(|| vec!["?".to_string()]);
+                .map(|v| {
+                    v.as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(String::from)
+                        .ok_or_else(|| err("type_names entries must be non-blank strings"))
+                })
+                .collect::<Result<Vec<String>, OrganelleError>>()?
+        }
+    };
     let mut und_typed: Vec<Vec<(u32, u8)>> = vec![Vec::new(); n];
     for &(s, o, p) in &edges {
         und_typed[s as usize].push((o, p));
@@ -134,6 +172,7 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
         und_typed,
     })
 }
+#[allow(dead_code)]
 fn series_from_input(input: &Value) -> Result<Vec<f64>, OrganelleError> {
     let a = input["series"]
         .as_array()
@@ -209,24 +248,25 @@ pub fn connected_components_iterative(g: &Graph) -> ComponentsIter {
     }
 }
 
-/// Partition equality, immune to component-id renumbering: two partitions
-/// are equal iff they induce the same (size, min-node) signature multiset.
+/// Partition equality, immune to component-id renumbering.
 pub fn partitions_equal(a: &[u32], b: &[u32]) -> bool {
     if a.len() != b.len() {
         return false;
     }
-    let sig = |comp: &[u32]| -> HashSet<(usize, usize)> {
-        let mut acc: HashMap<u32, (usize, usize)> = HashMap::new();
-        for (v, &c) in comp.iter().enumerate() {
-            let e = acc.entry(c).or_insert((0, v));
-            e.0 += 1;
-            if v < e.1 {
-                e.1 = v;
-            }
-        }
-        acc.values().copied().collect()
+    // Canonical relabelling by first occurrence: two partitions are
+    // equal iff their canonical forms are identical. (The previous
+    // (size, min-node) signature collided for distinct partitions
+    // such as {0,4}|{1,2,3} vs {0,2}|{1,3,4}.)
+    let canon = |comp: &[u32]| -> Vec<u32> {
+        let mut map: HashMap<u32, u32> = HashMap::new();
+        comp.iter()
+            .map(|&c| {
+                let next = map.len() as u32;
+                *map.entry(c).or_insert(next)
+            })
+            .collect()
     };
-    sig(a) == sig(b)
+    canon(a) == canon(b)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -418,8 +458,8 @@ pub fn profile_components(
     let k = top_k.min(sizes.len());
     // Members per top component (only top-k are profiled).
     let mut members: Vec<Vec<usize>> = vec![Vec::new(); k];
-    for v in 0..n {
-        let c = comp[v] as usize;
+    for (v, &cv) in comp.iter().enumerate().take(n) {
+        let c = cv as usize;
         if c < k {
             members[c].push(v);
         }
@@ -559,18 +599,41 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let g = graph_from_input(input)?;
             let r = connected_components_iterative(&g);
             let dist = size_distribution(&r.sizes);
-            let bridges: HashSet<(u32, u32)> = input["bridges"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|e| {
-                            let e = e.as_array()?;
-                            Some((e[0].as_u64()? as u32, e[1].as_u64()? as u32))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            let top_k = input["top_k"].as_u64().unwrap_or(5) as usize;
+            let bridges: HashSet<(u32, u32)> = match input.get("bridges") {
+                None => HashSet::new(),
+                Some(v) => {
+                    let a = v
+                        .as_array()
+                        .ok_or_else(|| err("bridges must be an array of [a,b] pairs"))?;
+                    let mut set = HashSet::new();
+                    for e in a {
+                        let e = e
+                            .as_array()
+                            .filter(|e| e.len() == 2)
+                            .ok_or_else(|| err("bridge must be [a,b]"))?;
+                        let (x, y) = match (e[0].as_u64(), e[1].as_u64()) {
+                            (Some(x), Some(y))
+                                if (x as usize) < g.n_nodes()
+                                    && (y as usize) < g.n_nodes()
+                                    && x != y =>
+                            {
+                                (x as u32, y as u32)
+                            }
+                            _ => return Err(err("bridge endpoint out of range")),
+                        };
+                        // Undirected pair: normalize endpoint order.
+                        set.insert(if x < y { (x, y) } else { (y, x) });
+                    }
+                    set
+                }
+            };
+            let top_k = match input.get("top_k") {
+                None => 5,
+                Some(v) => v
+                    .as_u64()
+                    .ok_or_else(|| err("top_k must be a non-negative integer"))?
+                    as usize,
+            };
             let profiles = profile_components(&g, &r.comp, &r.sizes, &bridges, top_k);
             Ok(serde_json::json!({"comp": r.comp, "sizes": r.sizes,
                 "n_singletons": r.n_singletons,

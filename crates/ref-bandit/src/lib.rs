@@ -4,7 +4,6 @@ use organelle_manifest::{
     Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence,
     MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
 };
-use serde::Serialize;
 use serde_json::Value;
 use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
@@ -22,6 +21,7 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
         })
         .collect()
 }
+#[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
         .ok_or_else(|| err("number array required"))?
@@ -129,7 +129,7 @@ impl PyRandom {
         (a * 67108864.0 + b) / 9007199254740992.0
     }
     pub fn randbelow(&mut self, n: usize) -> usize {
-        let k = (usize::BITS - n.leading_zeros()) as u32;
+        let k = usize::BITS - n.leading_zeros();
         loop {
             let r = self.getrandbits(k) as usize;
             if r < n {
@@ -203,19 +203,38 @@ impl PyRandom {
 // becomes a supplied {action: [total_reward, n]} map; update returns the
 // new map). Selection math + CPython Random sequence are exact ports.
 pub type Policy = std::collections::HashMap<String, [f64; 2]>;
-fn policy_from(input: &Value) -> Policy {
+fn policy_from(input: &Value) -> Result<Policy, OrganelleError> {
     let mut p = Policy::new();
-    if let Some(o) = input["policy"].as_object() {
-        for (k, v) in o {
-            if let Some(a) = v.as_array().filter(|a| a.len() == 2) {
-                p.insert(
-                    k.clone(),
-                    [a[0].as_f64().unwrap_or(0.0), a[1].as_f64().unwrap_or(0.0)],
-                );
+    match input.get("policy") {
+        None => Ok(p),
+        Some(v) => {
+            let o = v
+                .as_object()
+                .ok_or_else(|| err("policy must be an object"))?;
+            for (k, v) in o {
+                if k.trim().is_empty() {
+                    return Err(err("policy action ids must be non-blank"));
+                }
+                let a = v
+                    .as_array()
+                    .filter(|a| a.len() == 2)
+                    .ok_or_else(|| err("policy entries must be [total_reward, n]"))?;
+                let total = a[0]
+                    .as_f64()
+                    .filter(|x| x.is_finite())
+                    .ok_or_else(|| err("policy total_reward must be finite"))?;
+                let n = a[1]
+                    .as_f64()
+                    .filter(|x| x.is_finite() && *x >= 0.0)
+                    .ok_or_else(|| err("policy n must be finite and >= 0"))?;
+                if n > 0.0 && !(total / n).is_finite() {
+                    return Err(err("policy reward (total/n) not finite"));
+                }
+                p.insert(k.clone(), [total, n]);
             }
+            Ok(p)
         }
     }
-    p
 }
 fn reward(policy: &Policy, a: &str) -> f64 {
     let s = policy.get(a).copied().unwrap_or([0.0, 0.0]);
@@ -235,7 +254,7 @@ fn policy_json(policy: &Policy) -> Value {
     Value::Object(o)
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
-    let mut policy = policy_from(input);
+    let mut policy = policy_from(input)?;
     match op {
         "update" => {
             for u in input["updates"]
@@ -244,10 +263,18 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             {
                 let action = u["action_id"]
                     .as_str()
-                    .ok_or_else(|| err("action_id required"))?;
-                let r = u["reward"].as_f64().ok_or_else(|| err("reward required"))?;
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| err("action_id required (non-blank string)"))?;
+                let r = u["reward"]
+                    .as_f64()
+                    .filter(|x| x.is_finite())
+                    .ok_or_else(|| err("reward required (finite number)"))?;
                 let s = policy.entry(action.to_string()).or_insert([0.0, 0.0]);
-                s[0] += r;
+                let total = s[0] + r;
+                if !total.is_finite() {
+                    return Err(err("policy total_reward overflow"));
+                }
+                s[0] = total;
                 s[1] += 1.0;
             }
             let rewards: serde_json::Map<String, Value> = policy
@@ -261,39 +288,84 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if actions.is_empty() {
                 return Err(err("actions required"));
             }
-            let algorithm = input["algorithm"].as_str().unwrap_or("linucb");
-            let epsilon = input["epsilon"].as_f64().unwrap_or(0.1);
-            let seed = input["seed"].as_i64().unwrap_or(7);
+            let mut seen = std::collections::HashSet::new();
+            for a in &actions {
+                if a.trim().is_empty() || !seen.insert(a.clone()) {
+                    return Err(err("actions must be unique non-blank strings"));
+                }
+            }
+            let algorithm = match input.get("algorithm") {
+                None => "linucb",
+                Some(v) => match v.as_str() {
+                    Some(a @ ("linucb" | "epsilon_greedy" | "thompson")) => a,
+                    _ => return Err(err("algorithm must be linucb, epsilon_greedy, or thompson")),
+                },
+            };
+            let epsilon = match input.get("epsilon") {
+                None => 0.1,
+                Some(v) => v
+                    .as_f64()
+                    .filter(|e| e.is_finite() && (0.0..=1.0).contains(e))
+                    .ok_or_else(|| err("epsilon must be a number in [0,1]"))?,
+            };
+            let seed = match input.get("seed") {
+                None => 7,
+                Some(v) => v.as_i64().ok_or_else(|| err("seed must be an integer"))?,
+            };
+            // Context norm in scaled parts (max, ratio) so huge finite
+            // values do not overflow x*x into inf exploration scores.
+            let (ctx_max, ctx_ratio) = match input.get("context") {
+                None => (1.0, 1.0),
+                Some(v) => {
+                    let o = v
+                        .as_object()
+                        .ok_or_else(|| err("context must be an object"))?;
+                    if o.is_empty() {
+                        (1.0, 1.0)
+                    } else {
+                        let mut vals = Vec::with_capacity(o.len());
+                        for x in o.values() {
+                            vals.push(
+                                x.as_f64()
+                                    .filter(|x| x.is_finite())
+                                    .ok_or_else(|| err("context values must be finite numbers"))?,
+                            );
+                        }
+                        let m = vals.iter().fold(0.0f64, |a, x| a.max(x.abs()));
+                        if m == 0.0 {
+                            (0.0, 0.0)
+                        } else {
+                            let ratio = vals.iter().map(|x| (x / m) * (x / m)).sum::<f64>().sqrt();
+                            (m, ratio)
+                        }
+                    }
+                }
+            };
             let mut rng = PyRandom::new(seed as i128);
             let chosen: String = if algorithm == "epsilon_greedy" && rng.random() < epsilon {
                 actions[rng.randbelow(actions.len())].clone()
             } else if algorithm == "thompson" {
                 // Python max() keeps the first maximal element; draws in order.
+                // Beta params capped at 1e6: beyond that the gamma sampler
+                // is numerically meaningless and can fail to terminate.
                 let mut best: Option<(String, f64)> = None;
                 for a in &actions {
                     let r = reward(&policy, a);
-                    let draw = rng.betavariate(1.0 + r.max(0.0), 1.0 + (1.0 - r).max(0.0));
+                    let alpha = (1.0 + r.max(0.0)).min(1e6);
+                    let beta = (1.0 + (1.0 - r).max(0.0)).min(1e6);
+                    let draw = rng.betavariate(alpha, beta);
                     if best.as_ref().map(|(_, s)| draw > *s).unwrap_or(true) {
                         best = Some((a.clone(), draw));
                     }
                 }
                 best.unwrap().0
             } else {
-                let scale = match input["context"].as_object() {
-                    Some(o) if !o.is_empty() => o
-                        .values()
-                        .map(|v| {
-                            let x = v.as_f64().unwrap_or(0.0);
-                            x * x
-                        })
-                        .sum::<f64>()
-                        .sqrt(),
-                    _ => 1.0,
-                };
                 let mut best: Option<(String, f64)> = None;
                 for a in &actions {
                     let n = policy.get(a).copied().unwrap_or([0.0, 0.0])[1];
-                    let score = reward(&policy, a) + 0.1 * scale / (1.0 + n).sqrt();
+                    let exploration =
+                        ((0.1 / (1.0 + n).sqrt()) * ctx_max * ctx_ratio).min(f64::MAX);
+                    let score = reward(&policy, a) + exploration;
                     if best.as_ref().map(|(_, s)| score > *s).unwrap_or(true) {
                         best = Some((a.clone(), score));
                     }

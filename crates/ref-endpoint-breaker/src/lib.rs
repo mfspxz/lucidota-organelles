@@ -54,7 +54,7 @@ fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
     v.as_array()
         .ok_or_else(|| err("matrix (array of number arrays) required"))?
         .iter()
-        .map(|r| f64_list(r))
+        .map(f64_list)
         .collect()
 }
 #[allow(dead_code)]
@@ -95,90 +95,173 @@ fn endpoints() -> Vec<Value> {
             "outbound_state": "draft_only"}),
     ]
 }
-fn breaker_state(input: &Value, key: &str) -> (i64, i64, bool, String) {
-    let b = &input[key];
-    (
-        b["failure_threshold"]
+fn opt_i64(input: &Value, key: &str) -> Result<Option<i64>, OrganelleError> {
+    match input.get(key) {
+        None => Ok(None),
+        Some(v) => v
             .as_i64()
-            .unwrap_or_else(|| input["failure_threshold"].as_i64().unwrap_or(3)),
-        b["failures"].as_i64().unwrap_or(0),
-        b["open"].as_bool().unwrap_or(false),
-        b["last_event_at"].as_str().unwrap_or("").into(),
-    )
+            .map(Some)
+            .ok_or_else(|| err(format!("{key} must be an integer"))),
+    }
 }
-fn record(input: &Value, key: &str, success: bool) -> Value {
-    let (threshold, failures, _open, _last) = breaker_state(input, key);
+fn threshold_of(input: &Value) -> Result<Option<i64>, OrganelleError> {
+    match opt_i64(input, "failure_threshold")? {
+        Some(t) if t < 1 => Err(err("failure_threshold must be >= 1")),
+        other => Ok(other),
+    }
+}
+fn breaker_state(
+    breaker: Option<&Value>,
+    fallback_threshold: Option<i64>,
+) -> Result<(i64, i64, bool, String), OrganelleError> {
+    let empty = serde_json::json!({});
+    let b = match breaker {
+        None => &empty,
+        Some(v) if v.is_object() => v,
+        Some(_) => return Err(err("breaker must be an object")),
+    };
+    let threshold = threshold_of(b)?.or(fallback_threshold).unwrap_or(3);
+    let failures = match opt_i64(b, "failures")? {
+        Some(f) if f < 0 => return Err(err("failures must be >= 0")),
+        Some(f) => f,
+        None => 0,
+    };
+    let open = match b.get("open") {
+        None => false,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| err("breaker.open must be a boolean"))?,
+    };
+    let last = match b.get("last_event_at") {
+        None => "",
+        Some(v) => v
+            .as_str()
+            .ok_or_else(|| err("breaker.last_event_at must be a string"))?,
+    };
+    Ok((threshold, failures, open, last.into()))
+}
+fn breakers_map(input: &Value) -> Result<serde_json::Map<String, Value>, OrganelleError> {
+    match input.get("breakers") {
+        None => Ok(Default::default()),
+        Some(v) => v
+            .as_object()
+            .cloned()
+            .ok_or_else(|| err("breakers must be an object")),
+    }
+}
+fn record(input: &Value, key: &str, success: bool) -> Result<Value, OrganelleError> {
+    let (threshold, failures, _open, _last) = breaker_state(input.get(key), threshold_of(input)?)?;
+    let event_at = match input.get("event_at") {
+        None => "",
+        Some(v) => v.as_str().ok_or_else(|| err("event_at must be a string"))?,
+    };
     let (failures, open) = if success {
         (0, false)
     } else {
-        let f = failures + 1;
+        let f = failures
+            .checked_add(1)
+            .ok_or_else(|| err("failures overflow"))?;
         (f, f >= threshold)
     };
-    serde_json::json!({"failure_threshold": threshold, "failures": failures,
+    Ok(
+        serde_json::json!({"failure_threshold": threshold, "failures": failures,
         "open": open,
         // source stamps now_z(); caller supplies event_at for parity
-        "last_event_at": input["event_at"].as_str().unwrap_or(""),
-        "allow": !open })
+        "last_event_at": event_at,
+        "allow": !open }),
+    )
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
-        "record" => Ok(record(
+        "record" => record(
             input,
             "breaker",
             input["success"]
                 .as_bool()
                 .ok_or_else(|| err("success required"))?,
-        )),
+        ),
         "pool_available" => {
             let eps = str_list(&input["endpoints"])?;
-            let available: Vec<String> = eps
-                .iter()
-                .filter(|e| {
-                    !input["breakers"][e.as_str()]["open"]
-                        .as_bool()
-                        .unwrap_or(false)
-                })
-                .cloned()
-                .collect();
+            let mut seen = std::collections::HashSet::new();
+            for e in &eps {
+                if e.trim().is_empty() || !seen.insert(e.clone()) {
+                    return Err(err("endpoints must be unique non-blank strings"));
+                }
+            }
+            let breakers = breakers_map(input)?;
+            let mut available = Vec::new();
+            for e in &eps {
+                let (_, _, open, _) = breaker_state(breakers.get(e), threshold_of(input)?)?;
+                if !open {
+                    available.push(e.clone());
+                }
+            }
             Ok(serde_json::json!({"available": available}))
         }
         "select" | "plan" => {
+            threshold_of(input)?;
+            if let Some(v) = input.get("event_at") {
+                if !v.is_string() {
+                    return Err(err("event_at must be a string"));
+                }
+            }
+            let eps = endpoints();
+            let known: Vec<&str> = eps
+                .iter()
+                .map(|e| e["engine_id"].as_str().unwrap())
+                .collect();
             // optional record applied first (composition of record+select)
             let mut state = input.clone();
             if let Some(rec) = input.get("record") {
+                if !rec.is_object() {
+                    return Err(err("record must be an object"));
+                }
                 let id = rec["engine_id"]
                     .as_str()
                     .ok_or_else(|| err("record.engine_id required"))?;
-                let mut sub = serde_json::json!({
-                    "breaker": input["breakers"][id],
-                    "failure_threshold": input["failure_threshold"],
-                    "event_at": input["event_at"] });
-                if sub["breaker"].is_null() {
-                    sub["breaker"] = serde_json::json!({});
+                if !known.contains(&id) {
+                    return Err(err(format!("unknown engine_id {id}")));
                 }
-                let updated = record(&sub, "breaker", rec["success"].as_bool().unwrap_or(false));
+                let success = rec["success"]
+                    .as_bool()
+                    .ok_or_else(|| err("record.success required (boolean)"))?;
+                let breakers = breakers_map(input)?;
+                let mut sub = serde_json::json!({
+                    "breaker": breakers.get(id).cloned().unwrap_or_else(|| serde_json::json!({}))});
+                if let Some(v) = input.get("failure_threshold") {
+                    sub["failure_threshold"] = v.clone();
+                }
+                if let Some(v) = input.get("event_at") {
+                    sub["event_at"] = v.clone();
+                }
+                let updated = record(&sub, "breaker", success)?;
                 if state["breakers"].is_null() {
                     state["breakers"] = serde_json::json!({});
                 }
                 state["breakers"][id] = updated;
             }
-            let eps = endpoints();
-            let available: Vec<Value> = eps
-                .iter()
-                .filter(|e| {
-                    !state["breakers"][e["engine_id"].as_str().unwrap()]["open"]
-                        .as_bool()
-                        .unwrap_or(false)
-                })
-                .cloned()
-                .collect();
+            let breakers = breakers_map(&state)?;
+            let mut available: Vec<Value> = Vec::new();
+            for e in &eps {
+                let id = e["engine_id"].as_str().unwrap();
+                let (_, _, open, _) = breaker_state(breakers.get(id), threshold_of(input)?)?;
+                if !open {
+                    available.push(e.clone());
+                }
+            }
             if op == "plan" {
+                let generated_at = match input.get("generated_at") {
+                    None => "",
+                    Some(v) => v
+                        .as_str()
+                        .ok_or_else(|| err("generated_at must be a string"))?,
+                };
                 let mut ep_map = serde_json::Map::new();
                 let mut br_map = serde_json::Map::new();
                 for e in &eps {
                     let id = e["engine_id"].as_str().unwrap();
                     ep_map.insert(id.into(), e.clone());
-                    let (t, f, o, last) = breaker_state(&state["breakers"], id);
+                    let (t, f, o, last) = breaker_state(breakers.get(id), threshold_of(input)?)?;
                     br_map.insert(
                         id.into(),
                         serde_json::json!({
@@ -188,7 +271,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 }
                 return Ok(serde_json::json!({
                     "schema": "lucidota.dual_engine_endpoint_pool.v1",
-                    "generated_at": input["generated_at"].as_str().unwrap_or(""),
+                    "generated_at": generated_at,
                     "endpoints": Value::Object(ep_map),
                     "breakers": Value::Object(br_map),
                     "available": available.iter()
@@ -200,13 +283,23 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .iter()
                     .any(|e| e["engine_id"].as_str() == Some(id))
             };
-            let task = input["task_class"].as_str().unwrap_or("semantic_stream");
-            let chosen = if input["require_vram"].as_bool().unwrap_or(false)
-                && has("gpu_q4_deepseek")
-            {
+            let task = match input.get("task_class") {
+                None => "semantic_stream",
+                Some(v) => v
+                    .as_str()
+                    .ok_or_else(|| err("task_class must be a string"))?,
+            };
+            let flag = |key: &str| -> Result<bool, OrganelleError> {
+                match input.get(key) {
+                    None => Ok(false),
+                    Some(v) => v
+                        .as_bool()
+                        .ok_or_else(|| err(format!("{key} must be a boolean"))),
+                }
+            };
+            let chosen = if flag("require_vram")? && has("gpu_q4_deepseek") {
                 "gpu_q4_deepseek"
-            } else if input["prefer_cpu"].as_bool().unwrap_or(false) && has("cpu_fairyfuse_ternary")
-            {
+            } else if flag("prefer_cpu")? && has("cpu_fairyfuse_ternary") {
                 "cpu_fairyfuse_ternary"
             } else if [
                 "synthesis",

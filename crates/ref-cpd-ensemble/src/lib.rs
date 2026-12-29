@@ -54,6 +54,7 @@ impl Graph {
             .unwrap_or("?")
     }
 }
+#[allow(dead_code)]
 fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
     let n = input["n"].as_u64().ok_or_else(|| err("n required"))? as usize;
     if n > 1_000_000 {
@@ -70,33 +71,63 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
             .ok_or_else(|| err("edge must be [a,b] or [a,b,pred]"))?;
         let (x, y) = (a[0].as_u64(), a[1].as_u64());
         let p = if a.len() == 3 {
-            a[2].as_u64().unwrap_or(0) as u8
+            a[2].as_u64()
+                .filter(|p| *p <= 255)
+                .ok_or_else(|| err("edge pred must be an integer in [0,255]"))? as u8
         } else {
             0
         };
         match (x, y) {
             (Some(x), Some(y)) if (x as usize) < n && (y as usize) < n => {
-                if x != y {
-                    edges.push((x as u32, y as u32, p));
+                if x == y {
+                    return Err(err("self-loop edge rejected"));
                 }
+                edges.push((x as u32, y as u32, p));
             }
             _ => return Err(err("edge out of range")),
         }
     }
     edges.sort_unstable();
     edges.dedup();
-    let types: Vec<u8> = input["node_types"]
-        .as_array()
-        .map(|a| a.iter().map(|v| v.as_u64().unwrap_or(0) as u8).collect())
-        .unwrap_or_default();
-    let ids: Vec<String> = input["node_ids"]
-        .as_array()
-        .map(|a| {
+    let types: Vec<u8> = match input.get("node_types") {
+        None => Vec::new(),
+        Some(v) => {
+            let a = v
+                .as_array()
+                .filter(|a| a.len() == n)
+                .ok_or_else(|| err("node_types must be an array of length n"))?;
             a.iter()
-                .map(|v| v.as_str().unwrap_or("").to_string())
-                .collect()
-        })
-        .unwrap_or_default();
+                .map(|v| {
+                    v.as_u64()
+                        .filter(|t| *t <= 255)
+                        .map(|t| t as u8)
+                        .ok_or_else(|| err("node_types entries must be integers in [0,255]"))
+                })
+                .collect::<Result<Vec<u8>, OrganelleError>>()?
+        }
+    };
+    let ids: Vec<String> = match input.get("node_ids") {
+        None => Vec::new(),
+        Some(v) => {
+            let a = v
+                .as_array()
+                .filter(|a| a.len() == n)
+                .ok_or_else(|| err("node_ids must be an array of length n"))?;
+            let mut seen = std::collections::HashSet::new();
+            let mut ids = Vec::with_capacity(n);
+            for v in a {
+                let id = v
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| err("node_ids entries must be non-blank strings"))?;
+                if !seen.insert(id.to_string()) {
+                    return Err(err("node_ids must be unique"));
+                }
+                ids.push(id.to_string());
+            }
+            ids
+        }
+    };
     let nodes = (0..n)
         .map(|i| NodeMeta {
             id: ids.get(i).cloned().unwrap_or_else(|| i.to_string()),
@@ -105,14 +136,22 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
             status: String::new(),
         })
         .collect();
-    let type_names: Vec<String> = input["type_names"]
-        .as_array()
-        .map(|a| {
+    let type_names: Vec<String> = match input.get("type_names") {
+        None => vec!["?".to_string()],
+        Some(v) => {
+            let a = v
+                .as_array()
+                .ok_or_else(|| err("type_names must be an array of strings"))?;
             a.iter()
-                .map(|v| v.as_str().unwrap_or("?").to_string())
-                .collect()
-        })
-        .unwrap_or_else(|| vec!["?".to_string()]);
+                .map(|v| {
+                    v.as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(String::from)
+                        .ok_or_else(|| err("type_names entries must be non-blank strings"))
+                })
+                .collect::<Result<Vec<String>, OrganelleError>>()?
+        }
+    };
     let mut und_typed: Vec<Vec<(u32, u8)>> = vec![Vec::new(); n];
     for &(s, o, p) in &edges {
         und_typed[s as usize].push((o, p));
@@ -304,24 +343,57 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let dets = input["detectors"]
                 .as_array()
                 .ok_or_else(|| err("detectors required"))?;
-            let detectors: Vec<DetectorVotes> = dets
-                .iter()
-                .map(|d| DetectorVotes {
-                    detector: d["detector"].as_str().unwrap_or("?").to_string(),
-                    points: d["points"]
-                        .as_array()
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|v| v.as_u64().map(|v| v as usize))
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                })
-                .collect();
+            let mut seen = std::collections::HashSet::new();
+            let mut detectors: Vec<DetectorVotes> = Vec::with_capacity(dets.len());
+            for d in dets {
+                if !d.is_object() {
+                    return Err(err("detectors entries must be objects"));
+                }
+                let name = d["detector"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| err("detector name required (non-blank string)"))?;
+                if !seen.insert(name.to_string()) {
+                    return Err(err(
+                        "detector names must be unique (one detector, one vote)",
+                    ));
+                }
+                let points = d["points"]
+                    .as_array()
+                    .ok_or_else(|| err("detector points required (array)"))?
+                    .iter()
+                    .map(|v| {
+                        v.as_u64()
+                            .map(|v| v as usize)
+                            .ok_or_else(|| err("detector points must be non-negative integers"))
+                    })
+                    .collect::<Result<Vec<usize>, OrganelleError>>()?;
+                detectors.push(DetectorVotes {
+                    detector: name.to_string(),
+                    points,
+                });
+            }
             let d = EnsembleConfig::default();
             let cfg = EnsembleConfig {
-                tolerance: input["tolerance"].as_u64().unwrap_or(d.tolerance as u64) as usize,
-                min_votes: input["min_votes"].as_u64().unwrap_or(d.min_votes as u64) as usize,
+                tolerance: match input.get("tolerance") {
+                    None => d.tolerance,
+                    Some(v) => v
+                        .as_u64()
+                        .ok_or_else(|| err("tolerance must be a non-negative integer"))?
+                        as usize,
+                },
+                min_votes: match input.get("min_votes") {
+                    None => d.min_votes,
+                    Some(v) => {
+                        let m = v
+                            .as_u64()
+                            .ok_or_else(|| err("min_votes must be a positive integer"))?;
+                        if m == 0 {
+                            return Err(err("min_votes must be a positive integer"));
+                        }
+                        m as usize
+                    }
+                },
             };
             let boundaries = ensemble_vote(&detectors, &cfg);
             let confirmed = confirmed_points(&boundaries);
@@ -329,7 +401,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "confirmed": confirmed});
             if input.get("series").is_some() {
                 let y = series_from_input(input)?;
-                out["segments"] = serde_json::to_value(segments(&y, &confirmed)).unwrap();
+                if confirmed.iter().any(|&cp| cp > y.len()) {
+                    return Err(err("confirmed changepoint beyond series length"));
+                }
+                let segs = segments(&y, &confirmed);
+                if segs
+                    .iter()
+                    .any(|s| !s.total.is_finite() || !s.mean.is_finite())
+                {
+                    return Err(err("segment total not finite"));
+                }
+                out["segments"] = serde_json::to_value(segs).unwrap();
             }
             Ok(out)
         }

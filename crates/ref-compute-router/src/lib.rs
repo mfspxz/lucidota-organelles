@@ -76,33 +76,102 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-fn task_value(extra: &Value) -> f64 {
-    match extra["value"].as_f64() {
-        Some(v) if !v.is_nan() => v.clamp(0.0, 1.0),
-        _ => match extra["value"].as_str().and_then(|s| s.parse::<f64>().ok()) {
-            Some(v) if !v.is_nan() => v.clamp(0.0, 1.0),
-            _ => 0.0,
-        },
+fn req_obj<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    match input.get(key) {
+        Some(v) if v.is_object() => Ok(v),
+        _ => Err(err(format!("{key} required (object)"))),
     }
 }
-fn production_priority(extra: &Value) -> String {
-    if let Some(explicit) = extra["priority"].as_str() {
-        if ["P0", "P1", "P2", "P3", "P4", "P5"].contains(&explicit) {
-            if (explicit == "P0" || explicit == "P1")
-                && extra["priority_minted_by"].as_str() != Some("governor")
-            {
-                return "P2".into();
-            }
-            return explicit.into();
+fn opt_obj<'a>(input: &'a Value, key: &str) -> Result<Option<&'a Value>, OrganelleError> {
+    match input.get(key) {
+        None => Ok(None),
+        Some(v) if v.is_object() => Ok(Some(v)),
+        Some(_) => Err(err(format!("{key} must be an object"))),
+    }
+}
+fn opt_str<'a>(input: &'a Value, key: &str) -> Result<Option<&'a str>, OrganelleError> {
+    match input.get(key) {
+        None => Ok(None),
+        Some(v) => v
+            .as_str()
+            .map(Some)
+            .ok_or_else(|| err(format!("{key} must be a string"))),
+    }
+}
+fn opt_nonblank_str<'a>(input: &'a Value, key: &str) -> Result<Option<&'a str>, OrganelleError> {
+    match opt_str(input, key)? {
+        Some(s) if s.trim().is_empty() => Err(err(format!("{key} must be non-blank"))),
+        other => Ok(other),
+    }
+}
+fn opt_bool(input: &Value, key: &str, default: bool) -> Result<bool, OrganelleError> {
+    match input.get(key) {
+        None => Ok(default),
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| err(format!("{key} must be a boolean"))),
+    }
+}
+fn valid_keys(v: &Value, key: &str) -> Result<Vec<String>, OrganelleError> {
+    let keys = str_list(v).map_err(|_| err(format!("{key} must be a string array")))?;
+    let mut seen = std::collections::HashSet::new();
+    for k in &keys {
+        if k.trim().is_empty() || !seen.insert(k.clone()) {
+            return Err(err(format!(
+                "{key} entries must be unique non-blank strings"
+            )));
         }
     }
-    let value = task_value(extra);
+    Ok(keys)
+}
+fn extra_of(task: &Value) -> Result<Value, OrganelleError> {
+    match opt_obj(task, "extra")? {
+        Some(e) => Ok(e.clone()),
+        None => Ok(serde_json::json!({})),
+    }
+}
+fn task_value(extra: &Value) -> Result<f64, OrganelleError> {
+    if !extra.is_object() {
+        return Err(err("extra required (object)"));
+    }
+    match extra.get("value") {
+        None => Ok(0.0),
+        Some(v) => {
+            let n = match v.as_f64() {
+                Some(n) => n,
+                None => v
+                    .as_str()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .ok_or_else(|| err("extra.value must be a finite number"))?,
+            };
+            if !n.is_finite() {
+                return Err(err("extra.value must be a finite number"));
+            }
+            Ok(n.clamp(0.0, 1.0))
+        }
+    }
+}
+fn production_priority(extra: &Value) -> Result<String, OrganelleError> {
+    if !extra.is_object() {
+        return Err(err("extra required (object)"));
+    }
+    let minted_by = opt_str(extra, "priority_minted_by")?;
+    if let Some(explicit) = opt_str(extra, "priority")? {
+        if !["P0", "P1", "P2", "P3", "P4", "P5"].contains(&explicit) {
+            return Err(err("extra.priority must be one of P0..P5"));
+        }
+        if (explicit == "P0" || explicit == "P1") && minted_by != Some("governor") {
+            return Ok("P2".into());
+        }
+        return Ok(explicit.into());
+    }
+    let value = task_value(extra)?;
     for (bar, pri) in [(0.8, "P1"), (0.5, "P2"), (0.3, "P3"), (0.0, "P4")] {
         if value >= bar {
-            return pri.into();
+            return Ok(pri.into());
         }
     }
-    "P4".into()
+    Ok("P4".into())
 }
 fn priority_order(p: &str) -> i64 {
     match p {
@@ -114,19 +183,29 @@ fn priority_order(p: &str) -> i64 {
         _ => 5,
     }
 }
-fn choose_strategy(task: &Value, nvidia: bool, cheap: bool) -> String {
-    let high = ["high", "critical"].contains(&task["security_class"].as_str().unwrap_or(""))
-        || ["high", "extreme"].contains(&task["failure_cost"].as_str().unwrap_or(""));
-    if task["extra"]["second_opinion"].as_bool().unwrap_or(false) && nvidia {
-        return "cross_check".into();
+fn choose_strategy(task: &Value, nvidia: bool, cheap: bool) -> Result<String, OrganelleError> {
+    if !task.is_object() {
+        return Err(err("task required (object)"));
     }
-    if high && task["input_size"].as_i64().unwrap_or(0) > 50000 {
-        return "war_room".into();
+    let extra = extra_of(task)?;
+    let high = ["high", "critical"].contains(&opt_str(task, "security_class")?.unwrap_or(""))
+        || ["high", "extreme"].contains(&opt_str(task, "failure_cost")?.unwrap_or(""));
+    let input_size = match task.get("input_size") {
+        None => 0,
+        Some(v) => v
+            .as_u64()
+            .ok_or_else(|| err("task.input_size must be a non-negative integer"))?,
+    };
+    if opt_bool(&extra, "second_opinion", false)? && nvidia {
+        return Ok("cross_check".into());
     }
-    if nvidia && cheap && task_value(&task["extra"]) >= 0.3 {
-        return "cascade".into();
+    if high && input_size > 50000 {
+        return Ok("war_room".into());
     }
-    "single".into()
+    if nvidia && cheap && task_value(&extra)? >= 0.3 {
+        return Ok("cascade".into());
+    }
+    Ok("single".into())
 }
 fn compat_prefixes(task_class: &str) -> Option<&'static [&'static str]> {
     match task_class {
@@ -139,85 +218,111 @@ fn compat_prefixes(task_class: &str) -> Option<&'static [&'static str]> {
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
-        "task_value" => Ok(serde_json::json!({"value": task_value(&input["extra"])})),
+        "task_value" => Ok(serde_json::json!({"value": task_value(req_obj(input, "extra")?)?})),
         "priority" => Ok(serde_json::json!({
-            "priority": production_priority(&input["extra"])})),
+            "priority": production_priority(req_obj(input, "extra")?)?})),
         "strategy" => Ok(serde_json::json!({"strategy": choose_strategy(
-            &input["task"],
-            input["nvidia_feasible"].as_bool().unwrap_or(false),
-            input["cheap_feasible"].as_bool().unwrap_or(false))})),
+            req_obj(input, "task")?,
+            opt_bool(input, "nvidia_feasible", false)?,
+            opt_bool(input, "cheap_feasible", false)?)?})),
         "compat" => {
-            let feasible = str_list(&input["feasible"])?;
+            let task_class = opt_nonblank_str(input, "task_class")?
+                .ok_or_else(|| err("task_class required (string)"))?;
+            let feasible = valid_keys(&input["feasible"], "feasible")?;
             let mut infeasible = serde_json::Map::new();
-            let kept: Vec<String> =
-                match compat_prefixes(input["task_class"].as_str().unwrap_or("")) {
-                    None => feasible.clone(),
-                    Some(allowed) => feasible
-                        .iter()
-                        .filter(|k| {
-                            let ok = allowed.iter().any(|p| k.starts_with(p));
-                            if !ok {
-                                infeasible.insert(
-                                    (*k).clone(),
-                                    Value::String(format!(
-                                        "task-class incompatible: {}",
-                                        input["task_class"].as_str().unwrap_or("")
-                                    )),
-                                );
-                            }
-                            ok
-                        })
-                        .cloned()
-                        .collect(),
-                };
+            let kept: Vec<String> = match compat_prefixes(task_class) {
+                None => feasible.clone(),
+                Some(allowed) => feasible
+                    .iter()
+                    .filter(|k| {
+                        let ok = allowed.iter().any(|p| k.starts_with(p));
+                        if !ok {
+                            infeasible.insert(
+                                (*k).clone(),
+                                Value::String(format!("task-class incompatible: {task_class}")),
+                            );
+                        }
+                        ok
+                    })
+                    .cloned()
+                    .collect(),
+            };
             Ok(serde_json::json!({"feasible": kept, "infeasible": infeasible}))
         }
         "rank" => {
             // _route_impl with registry/budget/quality caller-supplied:
             // feasible entries {key, has_evidence, quality, quality_note};
             // budget_infeasible {key: reason} pre-applied by caller.
-            let task = &input["task"];
-            let extra = &task["extra"];
-            let mut infeasible: serde_json::Map<String, Value> =
-                input["infeasible"].as_object().cloned().unwrap_or_default();
+            let task = req_obj(input, "task")?.clone();
+            let extra = extra_of(&task)?;
+            let task_class = opt_nonblank_str(&task, "task_class")?.unwrap_or("");
+            let mut infeasible: serde_json::Map<String, Value> = match opt_obj(input, "infeasible")?
+            {
+                None => Default::default(),
+                Some(o) => {
+                    for v in o.as_object().unwrap().values() {
+                        if !v.is_string() {
+                            return Err(err("infeasible reasons must be strings"));
+                        }
+                    }
+                    o.as_object().unwrap().clone()
+                }
+            };
             let mut feasible: Vec<Value> = input["feasible"]
                 .as_array()
                 .ok_or_else(|| err("feasible array required"))?
                 .clone();
+            {
+                let mut seen = std::collections::HashSet::new();
+                for f in &feasible {
+                    if !f.is_object() {
+                        return Err(err("feasible entries must be objects"));
+                    }
+                    let k = opt_nonblank_str(f, "key")?
+                        .ok_or_else(|| err("feasible entry key required"))?;
+                    if !seen.insert(k.to_string()) {
+                        return Err(err("feasible keys must be unique"));
+                    }
+                    opt_bool(f, "has_evidence", false)?;
+                    if let Some(q) = f.get("quality") {
+                        let q = q
+                            .as_f64()
+                            .filter(|q| q.is_finite() && (0.0..=1.0).contains(q))
+                            .ok_or_else(|| err("quality must be a number in [0,1]"))?;
+                        let _ = q;
+                    }
+                    opt_str(f, "quality_note")?;
+                }
+            }
             // compat
-            if let Some(allowed) = compat_prefixes(task["task_class"].as_str().unwrap_or("")) {
+            if let Some(allowed) = compat_prefixes(task_class) {
                 feasible.retain(|f| {
                     let k = f["key"].as_str().unwrap_or("");
                     let ok = allowed.iter().any(|p| k.starts_with(p));
                     if !ok {
                         infeasible.insert(
                             k.into(),
-                            Value::String(format!(
-                                "task-class incompatible: {}",
-                                task["task_class"].as_str().unwrap_or("")
-                            )),
+                            Value::String(format!("task-class incompatible: {task_class}")),
                         );
                     }
                     ok
                 });
             }
-            for k in str_list(&input["exclude"]).unwrap_or_default() {
-                feasible.retain(|f| f["key"].as_str() != Some(k.as_str()));
-                infeasible.insert(
-                    k,
-                    Value::String("FALLBACK_EXCLUDED: failed on an earlier attempt".into()),
-                );
+            if let Some(exclude) = input.get("exclude") {
+                for k in valid_keys(exclude, "exclude")? {
+                    feasible.retain(|f| f["key"].as_str() != Some(k.as_str()));
+                    infeasible.insert(
+                        k,
+                        Value::String("FALLBACK_EXCLUDED: failed on an earlier attempt".into()),
+                    );
+                }
             }
             // characterizes_source (RT-B3)
-            let cells: Vec<String> = extra["characterizes"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|c| c.as_str().filter(|s| !s.is_empty()).map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let mut csrc = extra["characterizes_source"].as_str().map(String::from);
+            let cells: Vec<String> = match extra.get("characterizes") {
+                None => Vec::new(),
+                Some(v) => valid_keys(v, "characterizes")?,
+            };
+            let mut csrc = opt_nonblank_str(&extra, "characterizes_source")?.map(String::from);
             let mut csrc_note = String::new();
             if csrc.is_some() && cells.is_empty() {
                 csrc_note = format!(
@@ -237,7 +342,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     ok
                 });
             }
-            if let Some(budget) = input["budget_infeasible"].as_object() {
+            if let Some(budget) = opt_obj(input, "budget_infeasible")? {
+                let budget = budget.as_object().unwrap().clone();
+                for v in budget.values() {
+                    if !v.is_string() {
+                        return Err(err("budget_infeasible reasons must be strings"));
+                    }
+                }
                 feasible.retain(|f| {
                     let k = f["key"].as_str().unwrap_or("");
                     match budget.get(k) {
@@ -266,15 +377,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 return Ok(no_feasible(&infeasible));
             }
             // scarce trivia gate
-            let value = task_value(extra);
-            let campaign = extra["campaign"].as_str();
-            let campaign_ok = input["campaign_valid"].as_bool().unwrap_or(false);
+            let value = task_value(&extra)?;
+            let campaign = opt_str(&extra, "campaign")?;
+            let campaign_ok = opt_bool(input, "campaign_valid", false)?;
             let mut campaign_note = String::new();
-            if campaign.is_some() && !campaign_ok {
-                campaign_note = format!(
-                    "campaign={} IGNORED: unrecognized (RT-B4)",
-                    campaign.unwrap()
-                );
+            if let Some(campaign) = campaign {
+                if !campaign_ok {
+                    campaign_note = format!("campaign={campaign} IGNORED: unrecognized (RT-B4)");
+                }
             }
             if value < 0.3 && csrc.is_none() && !campaign_ok {
                 feasible.retain(|f| {
@@ -301,7 +411,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let cheap_ok = feasible
                 .iter()
                 .any(|f| !f["key"].as_str().unwrap_or("").starts_with("nvidia/"));
-            let mut strategy = choose_strategy(task, nvidia_ok, cheap_ok);
+            let mut strategy = choose_strategy(&task, nvidia_ok, cheap_ok)?;
             if (strategy == "war_room" || strategy == "cross_check")
                 && !feasible.iter().any(|f| {
                     let k = f["key"].as_str().unwrap_or("");
@@ -310,8 +420,18 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             {
                 strategy = "single".into();
             }
-            let pri = priority_order(&production_priority(extra));
-            let utilization = input["quota"]["utilization"].as_f64().unwrap_or(1.0);
+            let priority = production_priority(&extra)?;
+            let pri = priority_order(&priority);
+            let utilization = match opt_obj(input, "quota")? {
+                None => 1.0,
+                Some(q) => match q.get("utilization") {
+                    None => 1.0,
+                    Some(v) => v
+                        .as_f64()
+                        .filter(|u| u.is_finite() && *u >= 0.0)
+                        .ok_or_else(|| err("quota.utilization must be a finite number >= 0"))?,
+                },
+            };
             let latency_class: [(&str, i64); 5] = [
                 ("local/local-subprocess", 0),
                 ("local/litebox-linux-userland", 1),
@@ -352,8 +472,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     k.to_string(),
                 )
             };
-            let mut ranked: Vec<(i64, i64, f64, i64, i64, i64, i64, String)> =
-                feasible.iter().map(rank_key).collect();
+            type RankKey = (i64, i64, f64, i64, i64, i64, i64, String);
+            let mut ranked: Vec<RankKey> = feasible.iter().map(rank_key).collect();
             ranked.sort_by(|a, b| a.partial_cmp(b).unwrap());
             let best = &ranked[0];
             let best_key = best.7.clone();
@@ -372,7 +492,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .join(" ");
             let reason = format!(
                 "chose {best_key}: priority={}, effective_quality={} ({qnote}), waste_avoidance={}, strategy={strategy}, policy=gov-1.1{}",
-                production_priority(extra),
+                priority,
                 if has_ev { format!("{:.3}", -best.2) } else { "UNKNOWN".into() },
                 if best.3 == 0 { "yes" } else { "no" },
                 if notes.is_empty() { String::new() } else { format!(" [{notes}]") });

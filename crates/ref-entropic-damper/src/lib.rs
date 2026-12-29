@@ -54,7 +54,7 @@ fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
     v.as_array()
         .ok_or_else(|| err("matrix (array of number arrays) required"))?
         .iter()
-        .map(|r| f64_list(r))
+        .map(f64_list)
         .collect()
 }
 #[allow(dead_code)]
@@ -199,6 +199,39 @@ const FEATURE_REGEXES: [(&str, &str); 7] = [
     ("OUTCOME", "(?i)\\b(?:done|shipped|finished|complete|resolved|succeeded|passed|paid|safe|sent|filed|closed|fixed|working|green|verified)\\b"),
     ("IMPULSIVE", "(?i)\\b(?:rage|impulsive|panic|panicking|spiral|doom|fuck\\s?it|right\\s?now|immediate|now|asap)\\b"),
 ];
+
+fn prob(v: f64, key: &str) -> Result<f64, OrganelleError> {
+    if v.is_finite() && (0.0..=1.0).contains(&v) {
+        Ok(v)
+    } else {
+        Err(err(format!("{key} must be a number in [0,1]")))
+    }
+}
+fn nonneg(v: f64, key: &str) -> Result<f64, OrganelleError> {
+    if v.is_finite() && v >= 0.0 {
+        Ok(v)
+    } else {
+        Err(err(format!("{key} must be a finite number >= 0")))
+    }
+}
+fn req_prob(input: &Value, key: &str) -> Result<f64, OrganelleError> {
+    prob(num(input, key)?, key)
+}
+fn opt_prob(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
+    prob(num_or(input, key, default)?, key)
+}
+fn req_nonblank<'a>(input: &'a Value, key: &str) -> Result<&'a str, OrganelleError> {
+    match input.get(key).and_then(|v| v.as_str()) {
+        Some(s) if !s.trim().is_empty() => Ok(s),
+        _ => Err(err(format!("{key} required (non-blank string)"))),
+    }
+}
+fn damper_params(input: &Value) -> Result<(f64, f64), OrganelleError> {
+    Ok((
+        opt_prob(input, "lam", 0.9)?,
+        nonneg(num_or(input, "alpha", 0.05)?, "alpha")?,
+    ))
+}
 fn extract_features(text: &str) -> Vec<(String, usize)> {
     let mut out = Vec::new();
     for (name, pat) in FEATURE_REGEXES {
@@ -234,6 +267,7 @@ fn pruning(t: f64, lam: f64, alpha: f64) -> f64 {
 fn hybrid_likelihood(raw: f64, t: f64, w_c: f64, h: f64, lam: f64, alpha: f64) -> f64 {
     raw * (1.0 - pruning(t, lam, alpha) * w_c * h).max(0.0)
 }
+#[allow(clippy::too_many_arguments)]
 fn bayesian_update(
     prior_in: f64,
     posterior_in: f64,
@@ -246,7 +280,7 @@ fn bayesian_update(
     class_weights: &Value,
     lam: f64,
     alpha: f64,
-) -> (f64, Vec<String>) {
+) -> Result<(f64, Vec<String>), OrganelleError> {
     let w_c = class_weights[ev_class].as_f64().unwrap_or(0.0);
     let counts: Vec<usize> = extract_features(ev_text).iter().map(|(_, c)| *c).collect();
     let ell = hybrid_likelihood(raw_lr, t, w_c, normalised(&counts), lam, alpha);
@@ -257,14 +291,13 @@ fn bayesian_update(
     };
     let numerator = prior * ell;
     let denominator = numerator + (1.0 - prior);
-    let posterior = if denominator != 0.0 {
-        numerator / denominator
-    } else {
-        0.0
-    };
+    if denominator == 0.0 || !denominator.is_finite() {
+        return Err(err("bayesian update undefined (zero denominator)"));
+    }
+    let posterior = numerator / denominator;
     let mut ids = evidence_ids.to_vec();
     ids.push(ev_id.to_string());
-    (posterior, ids)
+    Ok((posterior, ids))
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
@@ -281,6 +314,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "weights" => {
             let classes = str_list(&input["classifications"])?;
+            if classes.iter().any(|c| c.trim().is_empty()) {
+                return Err(err("classifications must be non-blank strings"));
+            }
             let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
             for c in &classes {
                 *counts.entry(c.clone()).or_insert(0) += 1;
@@ -296,39 +332,106 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             };
             Ok(serde_json::json!({"weights": Value::Object(weights)}))
         }
-        "pruning" => Ok(serde_json::json!({"probability": pruning(
-            num(input, "t")?, num_or(input, "lam", 0.9)?,
-            num_or(input, "alpha", 0.05)?)})),
-        "hybrid_likelihood" => Ok(serde_json::json!({"likelihood":
-            hybrid_likelihood(num(input, "raw_likelihood")?, num(input, "t")?,
-                num_or(input, "classification_weight", 0.0)?,
-                num_or(input, "entropy_factor", 0.0)?,
-                num_or(input, "lam", 0.9)?, num_or(input, "alpha", 0.05)?)})),
+        "pruning" => {
+            let (lam, alpha) = damper_params(input)?;
+            Ok(serde_json::json!({"probability": pruning(
+                nonneg(num(input, "t")?, "t")?, lam, alpha)}))
+        }
+        "hybrid_likelihood" => {
+            let (lam, alpha) = damper_params(input)?;
+            let likelihood = hybrid_likelihood(
+                nonneg(num(input, "raw_likelihood")?, "raw_likelihood")?,
+                nonneg(num(input, "t")?, "t")?,
+                opt_prob(input, "classification_weight", 0.0)?,
+                opt_prob(input, "entropy_factor", 0.0)?,
+                lam,
+                alpha,
+            );
+            if !likelihood.is_finite() {
+                return Err(err("likelihood not finite"));
+            }
+            Ok(serde_json::json!({"likelihood": likelihood}))
+        }
         "update" => {
             let hyp = &input["hypothesis"];
             let ev = &input["evidence"];
-            let ids = str_list(&hyp["evidence_ids"]).unwrap_or_default();
+            if !hyp.is_object() || !ev.is_object() {
+                return Err(err("hypothesis and evidence objects required"));
+            }
+            let hyp_id = req_nonblank(hyp, "id")?;
+            let prior = req_prob(hyp, "prior")?;
+            let posterior_in = opt_prob(hyp, "posterior", 0.0)?;
+            let ids = match hyp.get("evidence_ids") {
+                None => Vec::new(),
+                Some(v) => {
+                    let ids = str_list(v)?;
+                    let mut seen = std::collections::HashSet::new();
+                    for id in &ids {
+                        if id.trim().is_empty() || !seen.insert(id.clone()) {
+                            return Err(err("evidence_ids must be unique non-blank strings"));
+                        }
+                    }
+                    ids
+                }
+            };
+            let ev_id = req_nonblank(ev, "id")?;
+            if ids.iter().any(|id| id == ev_id) {
+                return Err(err("evidence id already recorded"));
+            }
+            let ev_class = req_nonblank(ev, "classification")?;
+            let ev_text = ev["text"]
+                .as_str()
+                .ok_or_else(|| err("evidence.text required (string)"))?;
+            let class_weights = &input["class_weights"];
+            let weights_obj = class_weights
+                .as_object()
+                .ok_or_else(|| err("class_weights required (object)"))?;
+            for (k, v) in weights_obj {
+                let w = v
+                    .as_f64()
+                    .ok_or_else(|| err(format!("class_weights.{k} must be a number in [0,1]")))?;
+                prob(w, "class_weights value")?;
+            }
+            let (lam, alpha) = damper_params(input)?;
             let (posterior, ids) = bayesian_update(
-                hyp["prior"].as_f64().unwrap_or(0.0),
-                hyp["posterior"].as_f64().unwrap_or(0.0),
+                prior,
+                posterior_in,
                 &ids,
-                ev["id"].as_str().unwrap_or(""),
-                ev["classification"].as_str().unwrap_or(""),
-                ev["text"].as_str().unwrap_or(""),
-                num(input, "raw_likelihood")?,
-                num(input, "t")?,
-                &input["class_weights"],
-                num_or(input, "lam", 0.9)?,
-                num_or(input, "alpha", 0.05)?,
-            );
-            Ok(serde_json::json!({"id": hyp["id"], "prior": hyp["prior"],
+                ev_id,
+                ev_class,
+                ev_text,
+                nonneg(num(input, "raw_likelihood")?, "raw_likelihood")?,
+                nonneg(num(input, "t")?, "t")?,
+                class_weights,
+                lam,
+                alpha,
+            )?;
+            Ok(serde_json::json!({"id": hyp_id, "prior": prior,
                 "posterior": posterior, "evidence_ids": ids}))
         }
         "sequence" => {
+            let hypothesis_id = req_nonblank(input, "hypothesis_id")?;
             let mut evs = input["evidences"]
                 .as_array()
                 .ok_or_else(|| err("evidences required"))?
                 .clone();
+            // Validate every evidence before sorting: mistyped timestamps
+            // previously sorted as t=0 and blank ids were recorded.
+            let mut seen_ids = std::collections::HashSet::new();
+            for ev in &evs {
+                if !ev.is_object() {
+                    return Err(err("evidences entries must be objects"));
+                }
+                let id = req_nonblank(ev, "id")?;
+                if !seen_ids.insert(id.to_string()) {
+                    return Err(err("evidence ids must be unique"));
+                }
+                req_nonblank(ev, "classification")?;
+                if !ev["text"].is_string() {
+                    return Err(err("evidence.text required (string)"));
+                }
+                nonneg(num(ev, "timestamp")?, "timestamp")?;
+            }
             // Python sorted() stable by timestamp.
             evs.sort_by(|a, b| {
                 a["timestamp"]
@@ -354,17 +457,34 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         .collect(),
                 )
             };
-            let prior = num_or(input, "prior", 0.5)?;
-            let lam = num_or(input, "lam", 0.9)?;
-            let alpha = num_or(input, "alpha", 0.05)?;
-            let supplied = input
-                .get("raw_likelihoods")
-                .and_then(|v| v.as_array())
-                .cloned();
-            let mut rng = match input["seed"].as_i64() {
-                Some(seed) => Some(PyRandom::new(seed as i128)),
-                None if supplied.is_some() => None,
-                None => {
+            let prior = opt_prob(input, "prior", 0.5)?;
+            let (lam, alpha) = damper_params(input)?;
+            let supplied = match input.get("raw_likelihoods") {
+                None => None,
+                Some(v) => {
+                    let a = v
+                        .as_array()
+                        .ok_or_else(|| err("raw_likelihoods must be an array"))?;
+                    if a.len() != evs.len() {
+                        return Err(err("raw_likelihoods length must equal evidences length"));
+                    }
+                    for x in a {
+                        let x = x
+                            .as_f64()
+                            .ok_or_else(|| err("raw_likelihoods numbers required"))?;
+                        nonneg(x, "raw_likelihoods")?;
+                    }
+                    Some(a.clone())
+                }
+            };
+            let seed = match input.get("seed") {
+                None => None,
+                Some(v) => Some(v.as_i64().ok_or_else(|| err("seed must be an integer"))?),
+            };
+            let mut rng = match (seed, &supplied) {
+                (Some(seed), _) => Some(PyRandom::new(seed as i128)),
+                (None, Some(_)) => None,
+                (None, None) => {
                     return Err(err(
                         "seed (int) or raw_likelihoods required; unseeded rejected",
                     ))
@@ -374,9 +494,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             for (idx, ev) in evs.iter().enumerate() {
                 let raw_lr = match (&mut rng, &supplied) {
                     (Some(r), _) => 1.0 + 0.5 * r.random(),
-                    (None, Some(s)) => s[idx]
-                        .as_f64()
-                        .ok_or_else(|| err("raw_likelihoods numbers required"))?,
+                    (None, Some(s)) => s[idx].as_f64().unwrap(),
                     _ => unreachable!(),
                 };
                 let (p, i2) = bayesian_update(
@@ -391,11 +509,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     &class_w,
                     lam,
                     alpha,
-                );
+                )?;
                 posterior = p;
                 ids = i2;
             }
-            Ok(serde_json::json!({"id": input["hypothesis_id"],
+            Ok(serde_json::json!({"id": hypothesis_id,
                 "prior": prior, "posterior": posterior, "evidence_ids": ids}))
         }
         _ => Err(err(format!("unknown op {op}"))),
