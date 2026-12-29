@@ -186,22 +186,34 @@ mod tests {
             .call(&ctx, "wf", "preset_list", serde_json::json!({}))
             .unwrap();
         assert_eq!(list.output["presets"].as_array().unwrap().len(), 12);
-        let ev = h
-            .call(
-                &ctx,
-                "wf",
-                "evaluate_preset",
-                serde_json::json!({
-                    "preset_id": "forge", "depth_used": 3, "calls_used": 50,
-                    "wall_ms": 1000, "tokens_used": 1000, "test_receipts": 1,
-                    "ratchet_cases": 1, "unknowns": 0, "unverified_backends": 0,
-                    "distilled": 50, "total_items": 100,
-                }),
-            )
-            .unwrap();
-        assert!(["PASS", "FAIL", "QUARANTINED"].contains(&ev.output["verdict"].as_str().unwrap()));
-        assert_eq!(ev.output["schema_identity"].as_str().unwrap().len(), 64);
-        assert!(!ev.receipt_id.is_empty());
+        let mut metrics = serde_json::json!({
+            "preset_id": "forge", "depth_used": 3, "calls_used": 50,
+            "wall_ms": 1000, "tokens_used": 1000, "test_receipts": 1,
+            "ratchet_cases": 1, "unknowns": 0, "unverified_backends": 0,
+            "distilled": 50, "total_items": 100,
+        });
+        for (distilled, expected) in [(50, "PASS"), (10, "PASS"), (9, "FAIL")] {
+            metrics["distilled"] = distilled.into();
+            let ev = h
+                .call(&ctx, "wf", "evaluate_preset", metrics.clone())
+                .unwrap();
+            assert_eq!(ev.output["verdict"], expected);
+            assert_eq!(ev.output["schema_identity"].as_str().unwrap().len(), 64);
+            assert!(!ev.receipt_id.is_empty());
+            let receipt = h.receipt_by_id(&ev.receipt_id).unwrap();
+            assert_eq!(receipt.codon, "wf");
+            assert_eq!(receipt.op, "evaluate_preset");
+            assert_eq!(
+                receipt.input_hash,
+                organelle_manifest::hash_value_checked(&metrics).unwrap()
+            );
+            assert_eq!(
+                receipt.output_hash,
+                organelle_manifest::hash_value_checked(&ev.output).unwrap()
+            );
+        }
+        metrics.as_object_mut().unwrap().remove("unknowns");
+        assert!(h.call(&ctx, "wf", "evaluate_preset", metrics).is_err());
         // Missing metric: rejected, never defaulted to 0.
         assert!(h
             .call(
