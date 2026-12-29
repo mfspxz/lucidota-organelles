@@ -50,33 +50,66 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 }
 
 pub fn update_hypothesis(posterior_in: f64, lr: f64) -> Result<f64, OrganelleError> {
-    if lr < 0.0 {
-        return Err(err("likelihood_ratio must be non-negative"));
+    if !(0.0..=1.0).contains(&posterior_in) {
+        return Err(err("posterior must be in [0,1]"));
     }
-    let p = posterior_in.clamp(0.0, 1.0);
-    let posterior = if p <= 0.0 || lr == 0.0 {
+    if !lr.is_finite() || lr < 0.0 {
+        return Err(err("likelihood_ratio must be finite and non-negative"));
+    }
+    let p = posterior_in;
+    let posterior = if p == 0.0 || lr == 0.0 {
         0.0
-    } else if p >= 1.0 {
+    } else if p == 1.0 {
         1.0
     } else {
-        let o = p / (1.0 - p) * lr;
-        o / (1.0 + o)
+        // Log-odds form: odds overflow to inf/inf = NaN for huge lr / p near 1.
+        let lo = (p / (1.0 - p)).ln() + lr.ln();
+        if lo >= 0.0 {
+            1.0 / (1.0 + (-lo).exp())
+        } else {
+            lo.exp() / (1.0 + lo.exp())
+        }
     };
-    Ok(posterior.clamp(0.0, 1.0))
+    if posterior.is_finite() {
+        Ok(posterior.clamp(0.0, 1.0))
+    } else {
+        Err(err("posterior not finite"))
+    }
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "update" => {
-            let id = input["id"].as_str().ok_or_else(|| err("id required"))?;
+            let id = input["id"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| err("id required (non-blank)"))?;
             let post = num(input, "posterior")?;
             let ev = input["evidence_id"]
                 .as_str()
-                .ok_or_else(|| err("evidence_id required"))?;
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| err("evidence_id required (non-blank)"))?;
             let lr = num(input, "likelihood_ratio")?;
-            let mut ids: Vec<Value> = input["evidence_ids"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
+            let mut ids: Vec<Value> = match input.get("evidence_ids") {
+                None => Vec::new(),
+                Some(v) => v
+                    .as_array()
+                    .cloned()
+                    .ok_or_else(|| err("evidence_ids must be an array"))?,
+            };
+            let mut seen: Vec<&str> = Vec::new();
+            for v in &ids {
+                let s = v
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| err("evidence_ids must be non-blank strings"))?;
+                if seen.contains(&s) {
+                    return Err(err("evidence_ids must be unique"));
+                }
+                seen.push(s);
+            }
+            if seen.contains(&ev) {
+                return Err(err("evidence_id already applied"));
+            }
             ids.push(Value::String(ev.to_string()));
             Ok(serde_json::json!({"id": id, "prior": post,
                 "posterior": update_hypothesis(post, lr)?, "evidence_ids": ids}))

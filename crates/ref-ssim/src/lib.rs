@@ -62,20 +62,56 @@ pub fn ssim(
     if x.is_empty() {
         return Err(err("samples must not be empty"));
     }
-    let n = x.len() as f64;
-    let mx: f64 = x.iter().sum::<f64>() / n;
-    let my: f64 = y.iter().sum::<f64>() / n;
-    let vx: f64 = x.iter().map(|v| (v - mx).powi(2)).sum::<f64>() / n;
-    let vy: f64 = y.iter().map(|v| (v - my).powi(2)).sum::<f64>() / n;
-    let cov: f64 = x
+    if !x.iter().chain(y).all(|v| v.is_finite())
+        || ![dynamic_range, k1, k2].iter().all(|v| v.is_finite())
+    {
+        return Err(err("finite numbers required"));
+    }
+    if dynamic_range <= 0.0 || k1 <= 0.0 || k2 <= 0.0 {
+        return Err(err("dynamic_range, k1 and k2 must be positive"));
+    }
+    // SSIM is invariant under jointly scaling samples and dynamic_range;
+    // scale so squares neither overflow (1e308) nor underflow.
+    let s = x
         .iter()
-        .zip(y)
+        .chain(y)
+        .map(|v| v.abs())
+        .fold(dynamic_range, f64::max);
+    let xs: Vec<f64> = x.iter().map(|v| v / s).collect();
+    let ys: Vec<f64> = y.iter().map(|v| v / s).collect();
+    let n = xs.len() as f64;
+    let mx: f64 = xs.iter().sum::<f64>() / n;
+    let my: f64 = ys.iter().sum::<f64>() / n;
+    let vx: f64 = xs.iter().map(|v| (v - mx).powi(2)).sum::<f64>() / n;
+    let vy: f64 = ys.iter().map(|v| (v - my).powi(2)).sum::<f64>() / n;
+    let cov: f64 = xs
+        .iter()
+        .zip(&ys)
         .map(|(a, b)| (a - mx) * (b - my))
         .sum::<f64>()
         / n;
-    let c1 = (k1 * dynamic_range).powi(2);
-    let c2 = (k2 * dynamic_range).powi(2);
-    Ok(((2.0 * mx * my + c1) * (2.0 * cov + c2)) / ((mx * mx + my * my + c1) * (vx + vy + c2)))
+    let c1 = (k1 * dynamic_range / s).powi(2);
+    let c2 = (k2 * dynamic_range / s).powi(2);
+    // Factorwise: c1/c2 can underflow to 0 when samples >> dynamic_range;
+    // a 0/0 factor means that component is identical, i.e. factor 1.
+    let lum_den = mx * mx + my * my + c1;
+    let lum = if lum_den == 0.0 {
+        1.0
+    } else {
+        (2.0 * mx * my + c1) / lum_den
+    };
+    let con_den = vx + vy + c2;
+    let con = if con_den == 0.0 {
+        1.0
+    } else {
+        (2.0 * cov + c2) / con_den
+    };
+    let out = lum * con;
+    if out.is_finite() {
+        Ok(out)
+    } else {
+        Err(err("ssim not finite"))
+    }
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {

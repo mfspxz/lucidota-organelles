@@ -63,10 +63,18 @@ pub fn bayes_marginal(
     Ok(likelihood * prior + false_positive * (1.0 - prior))
 }
 pub fn bayes_update(prior: f64, likelihood: f64, marginal: f64) -> Result<f64, OrganelleError> {
-    if marginal <= 0.0 {
-        return Err(err("P(E) must be > 0"));
+    if ![prior, likelihood].iter().all(|x| (0.0..=1.0).contains(x)) {
+        return Err(err("probabilities must be in [0,1]"));
     }
-    Ok(prior * likelihood / marginal)
+    if !(marginal > 0.0 && marginal <= 1.0) {
+        return Err(err("P(E) must be in (0,1]"));
+    }
+    let out = prior * likelihood / marginal;
+    if out.is_finite() && out <= 1.0 {
+        Ok(out)
+    } else {
+        Err(err("inconsistent probabilities: posterior > 1"))
+    }
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {

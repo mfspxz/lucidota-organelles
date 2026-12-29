@@ -49,38 +49,71 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     Ok((a[0], a[1]))
 }
 
-pub fn cosine(a: &[f64], b: &[f64]) -> f64 {
-    let den =
-        a.iter().map(|x| x * x).sum::<f64>().sqrt() * b.iter().map(|y| y * y).sum::<f64>().sqrt();
-    if den == 0.0 {
-        0.0
-    } else {
-        a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>() / den
+fn cosine_checked(a: &[f64], b: &[f64]) -> Result<f64, OrganelleError> {
+    if a.len() != b.len() || a.is_empty() {
+        return Err(err("vectors must be non-empty and equal length"));
     }
+    if !a.iter().chain(b).all(|x| x.is_finite()) {
+        return Err(err("finite numbers required"));
+    }
+    // Scale by max |component| so squares neither overflow (1e308) nor underflow.
+    let scale = |v: &[f64]| v.iter().map(|x| x.abs()).fold(0.0f64, f64::max);
+    let (sa, sb) = (scale(a), scale(b));
+    if sa == 0.0 || sb == 0.0 {
+        return Err(err("cosine undefined for zero vector"));
+    }
+    let dot: f64 = a.iter().zip(b).map(|(x, y)| (x / sa) * (y / sb)).sum();
+    let na: f64 = a.iter().map(|x| (x / sa).powi(2)).sum::<f64>().sqrt();
+    let nb: f64 = b.iter().map(|y| (y / sb).powi(2)).sum::<f64>().sqrt();
+    let out = dot / (na * nb);
+    if out.is_finite() {
+        Ok(out.clamp(-1.0, 1.0))
+    } else {
+        Err(err("cosine not finite"))
+    }
+}
+pub fn cosine(a: &[f64], b: &[f64]) -> f64 {
+    cosine_checked(a, b).unwrap_or(0.0)
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "cosine" => Ok(serde_json::json!({"cosine":
-            cosine(&f64_list(&input["a"])?, &f64_list(&input["b"])?)})),
+            cosine_checked(&f64_list(&input["a"])?, &f64_list(&input["b"])?)?})),
         "neighbors" => {
             let docs = input["documents"]
                 .as_object()
                 .ok_or_else(|| err("documents object required"))?;
             let doc_id = input["doc_id"]
                 .as_str()
-                .ok_or_else(|| err("doc_id required"))?;
-            let k = input["k"].as_u64().unwrap_or(5) as usize;
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| err("doc_id required (non-blank)"))?;
+            if docs.keys().any(|d| d.trim().is_empty()) {
+                return Err(err("document ids must be non-blank"));
+            }
+            let k = match input.get("k") {
+                None => 5usize,
+                Some(v) => v
+                    .as_u64()
+                    .filter(|k| *k >= 1)
+                    .ok_or_else(|| err("k must be a positive integer"))?
+                    as usize,
+            };
             let v = f64_list(
                 docs.get(doc_id)
                     .ok_or_else(|| err("doc_id not in documents"))?,
             )?;
+            cosine_checked(&v, &v)?;
             let mut scored: Vec<(String, f64)> = Vec::new();
             for (d, w) in docs {
                 if d != doc_id {
-                    scored.push((d.clone(), cosine(&v, &f64_list(w)?)));
+                    scored.push((d.clone(), cosine_checked(&v, &f64_list(w)?)?));
                 }
             }
-            scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap().then(a.0.cmp(&b.0)));
+            scored.sort_by(|a, b| {
+                b.1.partial_cmp(&a.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.0.cmp(&b.0))
+            });
             scored.truncate(k);
             Ok(serde_json::json!({"neighbors": scored.iter()
                 .map(|(d, s)| serde_json::json!({"id": d, "score": s}))
@@ -108,7 +141,8 @@ pub fn manifest() -> OrganelleManifest {
             },
             Contract {
                 op: "cosine".to_string(),
-                description: "Cosine similarity (zip-truncated dot, full norms)".to_string(),
+                description: "Cosine similarity (equal-length non-zero vectors, scaled)"
+                    .to_string(),
                 input_schema: serde_json::json!({"type":"object","required":["a", "b"]}),
                 mutation_class: None,
                 required_capability: None,

@@ -19,7 +19,7 @@
    "op": "neighbors"
   },
   {
-   "description": "Cosine similarity (zip-truncated dot, full norms)",
+   "description": "Cosine similarity (equal-length non-zero vectors, scaled)",
    "input_schema": {
     "required": [
      "a",

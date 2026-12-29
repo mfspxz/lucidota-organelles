@@ -73,8 +73,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 u64_field(input, "e")?,
                 u64_field(input, "n")?,
             );
-            if n == 0 || m >= n {
-                return Err(err("message must be in [0, n)"));
+            if n < 2 || e == 0 || m >= n {
+                return Err(err("n >= 2, e >= 1 and message in [0, n) required"));
             }
             Ok(serde_json::json!({"ciphertext": powmod(m, e, n)}))
         }
@@ -84,8 +84,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 u64_field(input, "d")?,
                 u64_field(input, "n")?,
             );
-            if n == 0 || c >= n {
-                return Err(err("ciphertext must be in [0, n)"));
+            if n < 2 || d == 0 || c >= n {
+                return Err(err("n >= 2, d >= 1 and ciphertext in [0, n) required"));
             }
             Ok(serde_json::json!({"message": powmod(c, d, n)}))
         }

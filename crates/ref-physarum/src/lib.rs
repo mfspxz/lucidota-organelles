@@ -50,10 +50,24 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 }
 
 pub fn flux(c: f64, len: f64, pa: f64, pb: f64, eps: f64) -> Result<f64, OrganelleError> {
+    if ![c, len, pa, pb, eps].iter().all(|x| x.is_finite()) {
+        return Err(err("finite numbers required"));
+    }
+    if c < 0.0 {
+        return Err(err("conductance must be non-negative"));
+    }
     if len <= 0.0 {
         return Err(err("edge_length must be positive"));
     }
-    Ok(c / len.max(eps) * (pa - pb))
+    if eps <= 0.0 {
+        return Err(err("eps must be positive"));
+    }
+    let out = c / len.max(eps) * (pa - pb);
+    if out.is_finite() {
+        Ok(out)
+    } else {
+        Err(err("flux not finite"))
+    }
 }
 pub fn update_conductance(
     c: f64,
@@ -62,10 +76,21 @@ pub fn update_conductance(
     gain: f64,
     decay: f64,
 ) -> Result<f64, OrganelleError> {
-    if dt < 0.0 || decay < 0.0 {
-        return Err(err("dt and decay must be non-negative"));
+    if ![c, q, dt, gain, decay].iter().all(|x| x.is_finite()) {
+        return Err(err("finite numbers required"));
     }
-    Ok((c + dt * (gain * q.abs() - decay * c)).max(0.0))
+    if c < 0.0 {
+        return Err(err("conductance must be non-negative"));
+    }
+    if dt < 0.0 || decay < 0.0 || gain < 0.0 {
+        return Err(err("dt, gain and decay must be non-negative"));
+    }
+    let out = (c + dt * (gain * q.abs() - decay * c)).max(0.0);
+    if out.is_finite() {
+        Ok(out)
+    } else {
+        Err(err("conductance not finite"))
+    }
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
