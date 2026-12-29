@@ -73,11 +73,21 @@ fn norm(a: &[f64]) -> f64 { dot(a, a).sqrt() }
 
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
-        "bic" => Ok(serde_json::json!({"bic":
-            -2.0 * num(input, "log_likelihood")?
-            + num(input, "n_params")? * num(input, "n_samples")?.ln()})),
+        "bic" => {
+            let (ll, np, ns) = (num(input, "log_likelihood")?,
+                num(input, "n_params")?, num(input, "n_samples")?);
+            if np < 0.0 || ns <= 0.0 {
+                return Err(err("n_params >= 0 and n_samples > 0 required"));
+            }
+            Ok(serde_json::json!({"bic": -2.0 * ll + np * ns.ln()}))
+        }
         "waic" => {
             let ll = matrix(&input["log_likelihoods"])?;
+            if ll.is_empty() || ll.iter().any(|r| r.is_empty())
+                    || ll.iter().any(|r| r.len() != ll[0].len()) {
+                return Err(err(
+                    "log_likelihoods must be non-empty rows of equal length"));
+            }
             let (mut lppd_sum, mut p_sum) = (0.0, 0.0);
             for row in &ll {
                 let mx = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
@@ -96,6 +106,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if ns.iter().any(|n| *n <= std::f64::consts::E) {
                 return Err(err(
                     "all n_values must be > e for log(log(n)) to be positive"));
+            }
+            if losses.iter().any(|l| *l <= 0.0) {
+                return Err(err("all losses must be > 0"));
             }
             if losses.len() != ns.len() {
                 return Err(err(
@@ -116,7 +129,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "free_energy" => {
             let n = num(input, "n")?;
             if n <= 1.0 { return Err(err("n must be > 1")); }
-            let m = input["m"].as_i64().unwrap_or(1);
+            if num(input, "lambda_rlct")? < 0.0 {
+                return Err(err("lambda_rlct must be >= 0"));
+            }
+            let m = match input.get("m") {
+                None => 1,
+                Some(v) => v.as_i64().filter(|m| *m >= 1)
+                    .ok_or_else(|| err("m must be an integer >= 1"))?,
+            };
             let mut fe = n * num(input, "L0")?
                 + num(input, "lambda_rlct")? * n.ln();
             if m > 1 {
@@ -133,6 +153,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let lam_gen = num(input, "lambda_generalize")?;
             let n_train = input["n_train"].as_i64()
                 .ok_or_else(|| err("n_train required"))?;
+            if lam_mem < 0.0 || !(2..=10_000_000).contains(&n_train) {
+                return Err(err(
+                    "lambda_memorize >= 0 and 2 <= n_train <= 10000000 required"));
+            }
             if lam_gen <= lam_mem {
                 return Err(err("lambda_generalize must be > lambda_memorize \
                     for a grokking crossing to exist."));
@@ -151,6 +175,22 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .ok_or_else(|| err("W_layers required"))?.iter()
                 .map(|w| matrix(w)).collect::<Result<_, _>>()?;
             let samples = matrix(&input["x_samples"])?;
+            if layers.is_empty() || layers.iter().any(|w| w.is_empty()
+                    || w.iter().any(|r| r.is_empty() || r.len() != w[0].len())) {
+                return Err(err(
+                    "W_layers must be non-empty layers of equal-length rows"));
+            }
+            // shape chain: each layer row length must match incoming width
+            let mut width = samples.first().map_or(0, |r| r.len());
+            if samples.iter().any(|r| r.len() != width) {
+                return Err(err("x_samples rows must have equal length"));
+            }
+            for w in &layers {
+                if !samples.is_empty() && w[0].len() != width {
+                    return Err(err("W_layers shape does not match input width"));
+                }
+                width = w.len();
+            }
             let mut patterns: Vec<Vec<i64>> = Vec::new();
             for xi in &samples {
                 let mut h = xi.clone();

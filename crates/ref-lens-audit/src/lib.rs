@@ -55,7 +55,25 @@ const CLASSIFICATIONS: [&str; 5] = ["usable_now", "research_only",
 fn contains_ci(hay: &str, needle: &str) -> bool {
     hay.to_lowercase().contains(&needle.to_lowercase())
 }
-fn enforce(candidate: &Value) -> Vec<String> {
+fn enforce(candidate: &Value) -> Result<Vec<String>, OrganelleError> {
+    if !candidate.is_object() {
+        return Err(err("candidate must be an object"));
+    }
+    for key in ["candidate_key", "family", "notes", "classification",
+                "display_name", "license_id", "source_uri"] {
+        if let Some(v) = candidate.get(key) {
+            if !v.is_string() {
+                return Err(err(format!("{key} must be a string")));
+            }
+        }
+    }
+    for key in ["fast_path_compatible", "benchmark_required"] {
+        if let Some(v) = candidate.get(key) {
+            if !v.is_boolean() {
+                return Err(err(format!("{key} must be a boolean")));
+            }
+        }
+    }
     let mut findings = Vec::new();
     let key = candidate["candidate_key"].as_str().unwrap_or("");
     let family = candidate["family"].as_str().unwrap_or("");
@@ -79,17 +97,23 @@ fn enforce(candidate: &Value) -> Vec<String> {
             Value::Null | Value::Bool(false))
         || candidate["benchmark_evidence"].as_str() == Some("")
         || candidate["benchmark_evidence"].as_array()
-            .map(|a| a.is_empty()).unwrap_or(false);
+            .map(|a| a.is_empty()).unwrap_or(false)
+        || candidate["benchmark_evidence"].as_object()
+            .map(|o| o.is_empty()).unwrap_or(false)
+        || candidate["benchmark_evidence"].as_i64() == Some(0)
+        || candidate["benchmark_evidence"].as_f64() == Some(0.0);
     if candidate["fast_path_compatible"].as_bool().unwrap_or(false)
             && candidate["benchmark_required"].as_bool().unwrap_or(false)
             && evidence_missing {
         findings.push("FAST_PATH_CLAIM_NEEDS_BENCHMARK_EVIDENCE".into());
     }
-    findings
+    Ok(findings)
 }
 fn vendors(input: &Value) -> Result<Vec<Value>, OrganelleError> {
-    let manifest = &input["manifest"];
-    let list = manifest["vendors"].as_array().cloned().unwrap_or_default();
+    let manifest = input.get("manifest").filter(|m| m.is_object())
+        .ok_or_else(|| err("manifest object required"))?;
+    let list = manifest["vendors"].as_array().cloned()
+        .ok_or_else(|| err("manifest.vendors array required"))?;
     for c in &list {
         let class = c["classification"].as_str().unwrap_or("");
         if !CLASSIFICATIONS.contains(&class) {
@@ -102,7 +126,8 @@ fn vendors(input: &Value) -> Result<Vec<Value>, OrganelleError> {
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "enforce" => Ok(serde_json::json!({"findings":
-            enforce(&input["candidate"])})),
+            enforce(input.get("candidate")
+                .ok_or_else(|| err("candidate required"))?)?})),
         "validate_manifest" => {
             let list = vendors(input)?;
             Ok(serde_json::json!({"valid": true, "vendors": list.len()}))
@@ -115,7 +140,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let mut candidates = Vec::new();
             let mut violations = Vec::new();
             for candidate in &list {
-                let findings = enforce(candidate);
+                let findings = enforce(candidate)?;
                 let class = candidate["classification"].as_str().unwrap();
                 summary[class] = serde_json::json!(
                     summary[class].as_i64().unwrap() + 1);
@@ -140,7 +165,18 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     "audit_findings": findings }));
             }
             // scan_local filesystem walk supplied as local_hits
-            let hits = input["local_hits"].as_array().cloned().unwrap_or_default();
+            for key in ["created_at", "root"] {
+                if let Some(v) = input.get(key) {
+                    if !v.is_string() {
+                        return Err(err(format!("{key} must be a string")));
+                    }
+                }
+            }
+            let hits = match input.get("local_hits") {
+                None => Vec::new(),
+                Some(v) => v.as_array().cloned()
+                    .ok_or_else(|| err("local_hits must be an array"))?,
+            };
             Ok(serde_json::json!({
                 "schema": "lucidota.ternary_lab.lens_audit_report.v1",
                 "created_at": input["created_at"].as_str().unwrap_or(""),

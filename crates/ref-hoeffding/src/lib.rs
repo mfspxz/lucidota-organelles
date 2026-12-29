@@ -32,6 +32,10 @@ pub struct SplitDecision {
 }
 pub fn should_split(best_gain: f64, second_best_gain: f64, r: f64, delta: f64,
                     n: usize, tie_threshold: f64) -> Result<SplitDecision, OrganelleError> {
+    if !best_gain.is_finite() || !second_best_gain.is_finite()
+            || !tie_threshold.is_finite() || tie_threshold < 0.0 {
+        return Err(err("gains finite and tie_threshold >= 0 required"));
+    }
     let eps = hoeffding_bound(r, delta, n)?;
     let gap = best_gain - second_best_gain;
     let split = gap > eps || eps < tie_threshold;
@@ -42,9 +46,11 @@ pub fn should_split(best_gain: f64, second_best_gain: f64, r: f64, delta: f64,
 pub fn gini_coefficient(values: &[f64]) -> Result<f64, OrganelleError> {
     let mut xs: Vec<f64> = values.to_vec();
     xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    if xs.iter().any(|x| !x.is_finite() || *x < 0.0) {
+        return Err(err("values must be finite and non-negative"));
+    }
     let total: f64 = xs.iter().sum();
     if xs.is_empty() || total == 0.0 { return Ok(0.0); }
-    if xs[0] < 0.0 { return Err(err("values must be non-negative")); }
     let n = xs.len() as f64;
     Ok(xs.iter().enumerate()
         .map(|(i, x)| (2.0 * (i + 1) as f64 - n - 1.0) * x).sum::<f64>() / (n * total))
@@ -71,7 +77,12 @@ pub fn gini_gain(parent: &[i64], left: &[i64], right: &[i64]) -> f64 {
 }
 pub fn should_split_hybrid(gains: &[f64], delta: f64, n: usize,
                            tie_threshold: f64) -> Result<SplitDecision, OrganelleError> {
+    if gains.iter().any(|g| !g.is_finite()) || tie_threshold < 0.0
+            || !tie_threshold.is_finite() {
+        return Err(err("gains finite and tie_threshold >= 0 required"));
+    }
     if gains.is_empty() {
+        hoeffding_bound(0.5, delta, n)?;
         return Ok(SplitDecision { should_split: false, epsilon: 0.0,
             gain_gap: 0.0, reason: "no_candidates".into() });
     }
@@ -86,18 +97,28 @@ fn labels(v: &Value) -> Result<Vec<i64>, OrganelleError> {
         .iter().map(|x| x.as_i64().ok_or_else(|| err("label ints required"))).collect()
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
-    let delta = input["delta"].as_f64().unwrap_or(1e-7);
-    let tie = input["tie_threshold"].as_f64().unwrap_or(0.05);
+    let opt_num = |key: &str, default: f64| -> Result<f64, OrganelleError> {
+        match input.get(key) {
+            None => Ok(default),
+            Some(v) => v.as_f64().filter(|f| f.is_finite())
+                .ok_or_else(|| err(format!("{key} must be a finite number"))),
+        }
+    };
+    let delta = opt_num("delta", 1e-7)?;
+    let tie = opt_num("tie_threshold", 0.05)?;
+    if tie < 0.0 { return Err(err("tie_threshold must be >= 0")); }
     match op {
         "bound" => {
-            let r = input["r"].as_f64().ok_or_else(|| err("r required"))?;
+            let r = input["r"].as_f64().filter(|f| f.is_finite())
+                .ok_or_else(|| err("r required"))?;
             let n = input["n"].as_u64().ok_or_else(|| err("n required"))? as usize;
             Ok(serde_json::json!({"epsilon": hoeffding_bound(r, delta, n)?, "r": r, "delta": delta, "n": n}))
         }
         "should_split" => {
-            let best = input["best_gain"].as_f64().ok_or_else(|| err("best_gain required"))?;
-            let second = input["second_best_gain"].as_f64().unwrap_or(0.0);
-            let r = input["r"].as_f64().unwrap_or(0.5);
+            let best = input["best_gain"].as_f64().filter(|f| f.is_finite())
+                .ok_or_else(|| err("best_gain required"))?;
+            let second = opt_num("second_best_gain", 0.0)?;
+            let r = opt_num("r", 0.5)?;
             let n = input["n"].as_u64().ok_or_else(|| err("n required"))? as usize;
             Ok(serde_json::to_value(should_split(best, second, r, delta, n, tie)?).unwrap())
         }
@@ -105,8 +126,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             "gini_coefficient": gini_coefficient(&f64_list(&input["values"])?)?})),
         "gini_impurity" => Ok(serde_json::json!({
             "gini_impurity": gini_impurity(&labels(&input["labels"])?)})),
-        "gini_gain" => Ok(serde_json::json!({"gini_gain": gini_gain(
-            &labels(&input["parent"])?, &labels(&input["left"])?, &labels(&input["right"])?)})),
+        "gini_gain" => {
+            let (parent, left, right) = (labels(&input["parent"])?,
+                labels(&input["left"])?, labels(&input["right"])?);
+            let mut combined = counts(&left);
+            for (k, v) in counts(&right) { *combined.entry(k).or_insert(0) += v; }
+            if left.len() + right.len() != parent.len()
+                    || combined != counts(&parent) {
+                return Err(err("left and right must partition parent"));
+            }
+            Ok(serde_json::json!({"gini_gain": gini_gain(&parent, &left, &right)}))
+        }
         "hybrid" => {
             let gains = f64_list(&input["gains"])?;
             let n = input["n"].as_u64().ok_or_else(|| err("n required"))? as usize;
@@ -122,10 +152,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             for ex in examples {
                 let label = ex["label"].as_i64().ok_or_else(|| err("label required"))?;
                 *class_counts.entry(label).or_insert(0) += 1;
-                if let Some(feats) = ex["features"].as_object() {
+                if let Some(feats) = ex.get("features") {
+                    let feats = feats.as_object()
+                        .ok_or_else(|| err("features must be an object"))?;
                     for (fid, val) in feats {
+                        let bit = val.as_i64().filter(|b| *b == 0 || *b == 1)
+                            .ok_or_else(|| err("feature values must be 0 or 1"))?;
                         let entry = feature_stats.entry(fid.clone()).or_default();
-                        if val.as_i64().unwrap_or(0) == 0 {
+                        if bit == 0 {
                             *entry.0.entry(label).or_insert(0) += 1;
                         } else {
                             *entry.1.entry(label).or_insert(0) += 1;

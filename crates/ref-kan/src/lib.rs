@@ -71,6 +71,23 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
 #[allow(dead_code)]
 fn norm(a: &[f64]) -> f64 { dot(a, a).sqrt() }
 
+fn check_grid_k(grid: &[f64], k: usize) -> Result<(), OrganelleError> {
+    if k == 0 || k > 16 {
+        return Err(err("k must be an integer 1..=16"));
+    }
+    if grid.len() < 2 || grid.windows(2).any(|w| w[1] <= w[0]) {
+        return Err(err("grid must be strictly increasing with >= 2 points"));
+    }
+    Ok(())
+}
+fn parse_k(v: Option<&Value>) -> Result<usize, OrganelleError> {
+    match v {
+        None => Ok(3),
+        Some(v) => v.as_i64().filter(|k| (1..=16).contains(k))
+            .map(|k| k as usize)
+            .ok_or_else(|| err("k must be an integer 1..=16")),
+    }
+}
 fn basis(x: &[f64], grid: &[f64], k: usize) -> Vec<Vec<f64>> {
     let mut t: Vec<f64> = vec![grid[0]; k - 1];
     t.extend_from_slice(grid);
@@ -96,6 +113,14 @@ fn basis(x: &[f64], grid: &[f64], k: usize) -> Vec<Vec<f64>> {
             }).collect()
         }).collect();
     }
+    // right endpoint: recursion drops the order-1 endpoint term, leaving an
+    // all-zero row at xi == grid max; restore partition of unity there.
+    for (xi, row) in x.iter().zip(b.iter_mut()) {
+        if *xi == grid[grid.len() - 1] {
+            for v in row.iter_mut() { *v = 0.0; }
+            if let Some(last) = row.last_mut() { *last = 1.0; }
+        }
+    }
     b
 }
 fn layer(x: &[Vec<f64>], weights: &Value, grid: &[f64], k: usize)
@@ -106,9 +131,19 @@ fn layer(x: &[Vec<f64>], weights: &Value, grid: &[f64], k: usize)
         .map(|o| o.as_array().ok_or_else(|| err("spline_weights 3-D required"))?
             .iter().map(|r| f64_list(r)).collect::<Result<_, _>>())
         .collect::<Result<_, _>>()?;
+    check_grid_k(grid, k)?;
     let n_out = w.len();
-    let mut out = vec![vec![0.0; n_out]; x.len()];
     let n_in = x.first().map_or(0, |r| r.len());
+    if x.iter().any(|r| r.len() != n_in) {
+        return Err(err("x rows must have equal length"));
+    }
+    let n_basis = grid.len() + k - 2;
+    if w.iter().any(|o| o.len() != n_in
+            || o.iter().any(|r| r.len() != n_basis)) {
+        return Err(err(
+            "spline_weights shape must be (n_out, n_in, grid_size+k-2)"));
+    }
+    let mut out = vec![vec![0.0; n_out]; x.len()];
     for p in 0..n_in {
         let col: Vec<f64> = x.iter().map(|r| r[p]).collect();
         let b = basis(&col, grid, k);
@@ -121,29 +156,48 @@ fn layer(x: &[Vec<f64>], weights: &Value, grid: &[f64], k: usize)
     Ok(out)
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
-    let k = input["k"].as_i64().unwrap_or(3) as usize;
+    let k = parse_k(input.get("k"))?;
     match op {
-        "basis" => Ok(serde_json::json!({"basis":
-            basis(&f64_list(&input["x"])?, &f64_list(&input["grid"])?, k)})),
+        "basis" => {
+            let grid = f64_list(&input["grid"])?;
+            check_grid_k(&grid, k)?;
+            Ok(serde_json::json!({"basis":
+                basis(&f64_list(&input["x"])?, &grid, k)}))
+        }
         "layer" => Ok(serde_json::json!({"output": layer(
             &matrix(&input["x"])?, &input["spline_weights"],
             &f64_list(&input["grid"])?, k)?})),
         "forward" => {
             let mut h = matrix(&input["x"])?;
-            for l in input["layers"].as_array()
-                    .ok_or_else(|| err("layers required"))? {
+            let layers = input["layers"].as_array()
+                .ok_or_else(|| err("layers required"))?;
+            if layers.is_empty() {
+                return Err(err("layers must be non-empty"));
+            }
+            for l in layers {
                 h = layer(&h, &l["spline_weights"],
                           &f64_list(&l["grid"])?,
-                          l["k"].as_i64().unwrap_or(3) as usize)?;
+                          parse_k(l.get("k"))?)?;
             }
             Ok(serde_json::json!({"output": h}))
         }
         "init_layer" => {
-            let n_in = input["n_in"].as_i64().ok_or_else(|| err("n_in required"))?;
-            let n_out = input["n_out"].as_i64().ok_or_else(|| err("n_out required"))?;
-            let grid_size = input["grid_size"].as_i64().unwrap_or(5);
+            let dim = |key: &str| -> Result<i64, OrganelleError> {
+                input[key].as_i64().filter(|n| (1..=4096).contains(n))
+                    .ok_or_else(|| err(format!("{key} must be an integer 1..=4096")))
+            };
+            let n_in = dim("n_in")?;
+            let n_out = dim("n_out")?;
+            let grid_size = match input.get("grid_size") {
+                None => 5,
+                Some(v) => v.as_i64().filter(|n| (2..=4096).contains(n))
+                    .ok_or_else(|| err("grid_size must be an integer 2..=4096"))?,
+            };
             let range = if input.get("grid_range").is_some() {
                 f64_list(&input["grid_range"])? } else { vec![-1.0, 1.0] };
+            if range.len() != 2 || range[1] <= range[0] {
+                return Err(err("grid_range must be [lo, hi] with lo < hi"));
+            }
             let (lo, hi) = (range[0], range[1]);
             let grid: Vec<f64> = (0..grid_size).map(|i|
                 lo + (hi - lo) * i as f64 / (grid_size - 1) as f64).collect();

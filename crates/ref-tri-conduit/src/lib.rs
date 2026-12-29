@@ -50,15 +50,48 @@ fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
         .ok_or_else(|| err(format!("{key} required (string)")))
 }
 
-fn data_of(input: &Value) -> Vec<u8> {
-    if let Some(t) = input["data_text"].as_str() { return t.as_bytes().to_vec(); }
-    if let Some(a) = input["data_bytes"].as_array() {
-        return a.iter().map(|v| v.as_i64().unwrap_or(0) as u8).collect();
+fn data_of(input: &Value) -> Result<Vec<u8>, OrganelleError> {
+    if let Some(t) = input.get("data_text") {
+        return Ok(t.as_str().ok_or_else(|| err("data_text must be a string"))?
+            .as_bytes().to_vec());
     }
-    if let Some(n) = input["data_len"].as_i64() {
-        return vec![b'x'; n.max(0) as usize];
+    if let Some(a) = input.get("data_bytes") {
+        let a = a.as_array().ok_or_else(|| err("data_bytes must be an array"))?;
+        return a.iter().map(|v| v.as_i64()
+            .filter(|b| (0..=255).contains(b)).map(|b| b as u8)
+            .ok_or_else(|| err("data_bytes entries must be integers 0..=255")))
+            .collect();
     }
-    Vec::new()
+    if let Some(n) = input.get("data_len") {
+        let n = n.as_i64().filter(|n| (0..=10_000_000).contains(n))
+            .ok_or_else(|| err("data_len must be an integer 0..=10000000"))?;
+        return Ok(vec![b'x'; n as usize]);
+    }
+    Ok(Vec::new())
+}
+fn validate_signal_params(input: &Value) -> Result<(), OrganelleError> {
+    if let Some(v) = input.get("status_code") {
+        if v.as_i64().is_none() { return Err(err("status_code must be an integer")); }
+    }
+    if let Some(v) = input.get("mime") {
+        if !v.is_string() { return Err(err("mime must be a string")); }
+    }
+    for key in ["keyword_hits", "structural_links"] {
+        if let Some(v) = input.get(key) {
+            if v.as_i64().filter(|n| *n >= 0).is_none() {
+                return Err(err(format!("{key} must be an integer >= 0")));
+            }
+        }
+    }
+    if let Some(v) = input.get("parse_error") {
+        if !v.is_boolean() { return Err(err("parse_error must be a boolean")); }
+    }
+    if let Some(v) = input.get("max_bytes") {
+        if v.as_i64().filter(|n| *n > 0).is_none() {
+            return Err(err("max_bytes must be an integer > 0"));
+        }
+    }
+    Ok(())
 }
 fn byte_entropy(data: &[u8]) -> f64 {
     if data.is_empty() { return 0.0; }
@@ -110,7 +143,8 @@ fn recovery(data_len: usize, max_bytes: i64, parse_error: bool) -> f64 {
     (index / 12.0).clamp(0.0, 1.0)
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
-    let data = data_of(input);
+    validate_signal_params(input)?;
+    let data = data_of(input)?;
     match op {
         "signal_scores" => {
             let (signal, noise) = signal_scores(input, &data);
@@ -123,12 +157,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             input["parse_error"].as_bool().unwrap_or(false))})),
         "decide" => {
             let n = input["observations"].as_i64()
-                .ok_or_else(|| err("observations required"))?.max(1);
+                .filter(|n| *n >= 1)
+                .ok_or_else(|| err("observations must be an integer >= 1"))?;
             let (signal, noise) = signal_scores(input, &data);
             let range_r = num_or(input, "range_r", 1.0)?;
             let delta = num_or(input, "delta", 1e-5)?;
             let tie = num_or(input, "tie_threshold", 0.03)?;
-            if range_r <= 0.0 || !(0.0 < delta && delta < 1.0) {
+            if range_r <= 0.0 || !(0.0 < delta && delta < 1.0) || tie < 0.0 {
                 return Err(err("r > 0, 0 < delta < 1, n > 0 required"));
             }
             let epsilon = ((range_r * range_r * (1.0 / delta).ln())

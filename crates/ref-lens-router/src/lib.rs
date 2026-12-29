@@ -110,6 +110,28 @@ fn primitive_id(input: &Value) -> i64 {
     let digest = payload_hash(input);
     i64::from_str_radix(&digest[..8], 16).unwrap() % 25
 }
+fn validate_input(input: &Value) -> Result<(), OrganelleError> {
+    for key in ["raw_command", "normalized_intent"] {
+        if input.get(key).and_then(|v| v.as_str()).is_none() {
+            return Err(err(format!("{key} required (string)")));
+        }
+    }
+    if input.get("context").filter(|v| v.is_object()).is_none() {
+        return Err(err("context required (object)"));
+    }
+    if let Some(v) = input.get("dims") {
+        if v.as_i64().filter(|d| (1..=32).contains(d)).is_none() {
+            return Err(err("dims must be an integer 1..=32"));
+        }
+    }
+    if let Some(v) = input.get("dry_run") {
+        if !v.is_boolean() { return Err(err("dry_run must be a boolean")); }
+    }
+    if let Some(v) = input.get("created_at") {
+        if !v.is_string() { return Err(err("created_at must be a string")); }
+    }
+    Ok(())
+}
 fn ternary_vector(input: &Value) -> Vec<i64> {
     let dims = input["dims"].as_i64().unwrap_or(12) as usize;
     let raw = format!("{}\0{}\0{}",
@@ -133,6 +155,7 @@ fn confidence(input: &Value) -> i64 {
     base.clamp(0, 9900)
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    validate_input(input)?;
     match op {
         "payload_hash" => Ok(serde_json::json!({"payload_sha256": payload_hash(input)})),
         "primitive_id" => Ok(serde_json::json!({"primitive_id": primitive_id(input)})),
