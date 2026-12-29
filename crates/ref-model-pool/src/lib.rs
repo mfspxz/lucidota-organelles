@@ -69,9 +69,14 @@ fn parse_tier(v: &Value) -> Result<Tier, OrganelleError> {
     if let Some(n) = v.as_str() {
         return builtin(n).ok_or_else(|| err(format!("unknown tier {n}")));
     }
-    Ok(Tier { name: text_of(v, "name")?,
-        ram_mb: v["ram_mb"].as_i64().ok_or_else(|| err("ram_mb required"))?,
-        tier: text_of(v, "tier")? })
+    let name = text_of(v, "name")?;
+    let ram_mb = v["ram_mb"].as_i64().ok_or_else(|| err("ram_mb required (integer)"))?;
+    let tier = text_of(v, "tier")?;
+    if name.is_empty() || !(1..=1_000_000_000).contains(&ram_mb)
+        || !matches!(tier.as_str(), "T1" | "T2" | "T3") {
+        return Err(err("tier requires non-empty name, ram_mb in 1..=1000000000, tier T1/T2/T3"));
+    }
+    Ok(Tier { name, ram_mb, tier })
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
@@ -80,36 +85,75 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             .iter().map(|n| tier_json(&builtin(n).unwrap()))
             .collect::<Vec<_>>())})),
         "simulate" => {
-            let ceiling = input["ram_ceiling_mb"].as_i64().unwrap_or(6000);
+            let ceiling = match input.get("ram_ceiling_mb") {
+                None => 6000,
+                Some(v) => {
+                    let c = v.as_i64()
+                        .ok_or_else(|| err("ram_ceiling_mb must be integer"))?;
+                    if !(0..=1_000_000_000).contains(&c) {
+                        return Err(err("ram_ceiling_mb outside 0..=1000000000"));
+                    }
+                    c
+                }
+            };
             let mut loaded: Vec<Tier> = Vec::new(); // dict insertion order
             let used = |l: &[Tier]| l.iter().map(|m| m.ram_mb).sum::<i64>();
             let mut results = Vec::new();
             for a in input["actions"].as_array()
                     .ok_or_else(|| err("actions required"))? {
-                let act = a["action"].as_str().unwrap_or("");
+                if !a.is_object() { return Err(err("action must be object")); }
+                let act = a["action"].as_str()
+                    .ok_or_else(|| err("action required (string)"))?;
                 let model = parse_tier(&a["model"])?;
                 let mut res = serde_json::json!({"action": act, "model": model.name});
                 match act {
                     "is_loaded" => res["is_loaded"] =
                         Value::Bool(loaded.iter().any(|m| m.name == model.name)),
                     "load" | "load_with_eviction" => {
-                        let mut evicted = Vec::new();
+                        // Atomic: plan FIFO evictions (excluding a same-name
+                        // slot being replaced) and commit only on success;
+                        // a failed load evicts nothing.
+                        let existing = loaded.iter().position(|m| m.name == model.name);
+                        let base_used = used(&loaded)
+                            - existing.map_or(0, |i| loaded[i].ram_mb);
+                        let mut evict_idx: Vec<usize> = Vec::new();
                         if act == "load_with_eviction" {
-                            while !loaded.is_empty()
-                                    && model.ram_mb + used(&loaded) > ceiling {
-                                evicted.push(loaded.remove(0).name);
+                            let mut remaining = base_used;
+                            for (i, m) in loaded.iter().enumerate() {
+                                if Some(i) == existing
+                                    || model.ram_mb + remaining <= ceiling {
+                                    continue;
+                                }
+                                evict_idx.push(i);
+                                remaining -= m.ram_mb;
                             }
                         }
-                        res["evicted"] = serde_json::json!(evicted);
-                        let failure = if model.tier == "T3"
-                                && loaded.iter().any(|m| m.tier == "T2") {
+                        let evicted_ram: i64 = evict_idx.iter()
+                            .map(|&i| loaded[i].ram_mb).sum();
+                        let t2_resident = loaded.iter().enumerate().any(|(i, m)| {
+                            Some(i) != existing && !evict_idx.contains(&i)
+                                && m.tier == "T2"
+                        });
+                        let failure = if model.tier == "T3" && t2_resident {
                             Some("T3 mutually exclusive with T2 resident")
-                        } else if model.ram_mb + used(&loaded) > ceiling {
+                        } else if model.ram_mb + base_used - evicted_ram > ceiling {
                             Some("RAM ceiling exceeded")
                         } else { None };
                         match failure {
-                            Some(e) => res["error"] = Value::String(e.into()),
+                            Some(e) => {
+                                res["evicted"] = serde_json::json!([]);
+                                res["error"] = Value::String(e.into());
+                            }
                             None => {
+                                let evicted: Vec<String> = evict_idx.iter()
+                                    .map(|&i| loaded[i].name.clone()).collect();
+                                let mut idx = 0usize;
+                                loaded.retain(|_| {
+                                    let keep = !evict_idx.contains(&idx);
+                                    idx += 1;
+                                    keep
+                                });
+                                res["evicted"] = serde_json::json!(evicted);
                                 if let Some(slot) = loaded.iter_mut()
                                         .find(|m| m.name == model.name) {
                                     *slot = model; // dict reassign keeps order

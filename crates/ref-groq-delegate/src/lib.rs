@@ -55,14 +55,33 @@ fn py_json_compact(v: &Value) -> String {
     match v {
         Value::Null => "null".into(),
         Value::Bool(b) => b.to_string(),
-        Value::Number(n) => n.to_string(),
+        Value::Number(n) => {
+            if n.is_i64() || n.is_u64() {
+                n.to_string()
+            } else if let Some(f) = n.as_f64() {
+                if f == 0.0 {
+                    if f.is_sign_negative() { "-0.0".into() } else { "0.0".into() }
+                } else {
+                    // Python repr(float): scientific iff exp < -4 or >= 16.
+                    let sci = format!("{f:e}");
+                    let (mant, exp) = sci.split_once('e').unwrap();
+                    let exp: i32 = exp.parse().unwrap();
+                    if (-4..16).contains(&exp) {
+                        if f == f.trunc() { format!("{f:.1}") } else { format!("{f}") }
+                    } else {
+                        format!("{mant}e{}{:02}", if exp < 0 { "-" } else { "+" }, exp.abs())
+                    }
+                }
+            } else { n.to_string() }
+        }
         Value::String(s) => {
             let mut out = String::from("\"");
             for c in s.chars() {
                 match c {
                     '"' => out.push_str("\\\""), '\\' => out.push_str("\\\\"),
                     '\n' => out.push_str("\\n"), '\r' => out.push_str("\\r"),
-                    '\t' => out.push_str("\\t"),
+                    '\t' => out.push_str("\\t"), '\u{08}' => out.push_str("\\b"),
+                    '\u{0c}' => out.push_str("\\f"),
                     c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
                     c if (c as u32) < 0x7f => out.push(c),
                     c if (c as u32) <= 0xffff => out.push_str(&format!("\\u{:04x}", c as u32)),
@@ -83,12 +102,29 @@ fn py_json_compact(v: &Value) -> String {
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "prompt" => {
-            let onto = match input["ontology"].as_str() {
+            let onto = match &input["ontology"] {
                 // Pre-serialized ontology JSON preserves Python dict
                 // insertion order (serde_json Map sorts keys).
-                Some(s) => s.to_string(),
-                None => py_json_compact(&input["ontology"]) };
-            let files = str_list(&input["files"]).unwrap_or_default();
+                Value::String(s) => {
+                    let parsed: Value = serde_json::from_str(s)
+                        .map_err(|_| err("ontology string must be JSON object"))?;
+                    if !parsed.is_object() {
+                        return Err(err("ontology string must be JSON object"));
+                    }
+                    s.clone()
+                }
+                Value::Object(_) => py_json_compact(&input["ontology"]),
+                _ => return Err(err("ontology required (object or JSON-object string)")),
+            };
+            let files = match input.get("files") {
+                None => Vec::new(),
+                Some(v) => str_list(v)?,
+            };
+            for key in ["kind", "task"] {
+                if text_of(input, key)?.is_empty() {
+                    return Err(err(format!("{key} must be non-empty")));
+                }
+            }
             let files_s = if files.is_empty() { "none specified".to_string() }
                 else { files.join(", ") };
             let body = format!("You are a bounded LUCIDOTA Groq worker. Do exactly this {} slice, no repo mutation.\nONTOLOGY: {}\nTASK: {}\nFILES: {}\nRULES: local-first; no VRAM; no secrets; no completion claims without proof; keep answer terse.\nReturn JSON only: {{\"summary\":\"\",\"findings\":[],\"commands_to_run\":[],\"safe_patch_plan\":[],\"blockers\":[],\"next_small_step\":\"\"}}",
@@ -99,9 +135,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "sha" => Ok(serde_json::json!({"sha256": sha256_hex(text_of(input, "text")?.as_bytes())})),
         "parse_result" => {
             let stdout = text_of(input, "stdout")?;
+            if let Some(sd) = input.get("subreceipt") {
+                if !sd.is_object() {
+                    return Err(err("subreceipt must be object"));
+                }
+            }
             let mut sub: Option<String> = stdout.lines()
                 .find(|l| l.starts_with("RECEIPT_PATH="))
-                .map(|l| l.split_once('=').unwrap().1.to_string());
+                .map(|l| l.split_once('=').unwrap().1.trim().to_string())
+                .filter(|s| !s.is_empty());
             let mut data = serde_json::json!({});
             if sub.is_none() {
                 for line in stdout.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).rev() {
@@ -111,7 +153,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 }
                 sub = data["visible_response"]["receipt_path"].as_str()
                     .or_else(|| data["receipt_path"].as_str())
-                    .or_else(|| data["report_path"].as_str()).map(String::from);
+                    .or_else(|| data["report_path"].as_str())
+                    .filter(|s| !s.trim().is_empty()).map(String::from);
             }
             // Subreceipt file content caller-supplied; merge {**data, **sd}.
             if sub.is_some() {

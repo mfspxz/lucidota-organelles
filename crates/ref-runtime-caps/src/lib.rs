@@ -40,13 +40,30 @@ fn clamp_int(x: i64, lo: i64, hi: i64, name: &str) -> Result<i64, OrganelleError
     Ok(x)
 }
 // Python json.dumps(sort_keys=True, default=str): separators (', ', ': '),
-// ensure_ascii escapes. Float repr may differ from CPython; integers/strings/
-// bools/null/containers exact.
+// ensure_ascii escapes, Python float repr.
 fn py_json(v: &Value) -> String {
     match v {
         Value::Null => "null".into(),
         Value::Bool(b) => b.to_string(),
-        Value::Number(n) => n.to_string(),
+        Value::Number(n) => {
+            if n.is_i64() || n.is_u64() {
+                n.to_string()
+            } else if let Some(f) = n.as_f64() {
+                if f == 0.0 {
+                    if f.is_sign_negative() { "-0.0".into() } else { "0.0".into() }
+                } else {
+                    // Python repr(float): scientific iff exp < -4 or >= 16.
+                    let sci = format!("{f:e}");
+                    let (mant, exp) = sci.split_once('e').unwrap();
+                    let exp: i32 = exp.parse().unwrap();
+                    if (-4..16).contains(&exp) {
+                        if f == f.trunc() { format!("{f:.1}") } else { format!("{f}") }
+                    } else {
+                        format!("{mant}e{}{:02}", if exp < 0 { "-" } else { "+" }, exp.abs())
+                    }
+                }
+            } else { n.to_string() }
+        }
         Value::String(s) => py_str(s),
         Value::Array(a) => format!("[{}]", a.iter().map(py_json).collect::<Vec<_>>().join(", ")),
         Value::Object(o) => {
@@ -75,6 +92,16 @@ fn py_str(s: &str) -> String {
     }
     out.push('"'); out
 }
+fn int_or(input: &Value, key: &str, default: i64, lo: i64, hi: i64)
+    -> Result<i64, OrganelleError> {
+    match input.get(key) {
+        None => Ok(default),
+        Some(v) => {
+            let x = v.as_i64().ok_or_else(|| err(format!("{key} must be int")))?;
+            clamp_int(x, lo, hi, key)
+        }
+    }
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "constants" => Ok(serde_json::json!({
@@ -84,26 +111,31 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             "MAX_FLUID_SLOTS": 256, "MAX_SUBSTEPS": 512, "MAX_EVIDENCE_REFS": 32,
             "MAX_REF_CHARS": 256, "MAX_RATIONALE": 512})),
         "clamp_int" => {
+            let name = input["name"].as_str().filter(|s| !s.is_empty())
+                .ok_or_else(|| err("name required (non-empty string)"))?;
             let x = input["x"].as_i64()
-                .ok_or_else(|| err(format!("{} must be int",
-                    input["name"].as_str().unwrap_or("x"))))?;
-            Ok(serde_json::json!({"value": clamp_int(x,
-                input["lo"].as_i64().ok_or_else(|| err("lo required"))?,
-                input["hi"].as_i64().ok_or_else(|| err("hi required"))?,
-                input["name"].as_str().unwrap_or("x"))?}))
+                .ok_or_else(|| err(format!("{name} must be int")))?;
+            let lo = input["lo"].as_i64().ok_or_else(|| err("lo required"))?;
+            let hi = input["hi"].as_i64().ok_or_else(|| err("hi required"))?;
+            if lo > hi { return Err(err("lo must be <= hi")); }
+            Ok(serde_json::json!({"value": clamp_int(x, lo, hi, name)?}))
         }
         "cap_text" => {
-            let text = match &input["s"] { Value::Null => String::new(),
-                Value::String(s) => s.clone(), v => v.to_string() };
-            let limit_in = input["limit"].as_i64().unwrap_or(MAX_TEXT_CHARS);
-            let limit = clamp_int(limit_in, 0, MAX_TEXT_CHARS.max(limit_in), "limit")? as usize;
+            let text = match input.get("s") {
+                Some(Value::Null) => String::new(),
+                Some(Value::String(s)) => s.clone(),
+                _ => return Err(err("s required (string or null)")),
+            };
+            let limit = int_or(input, "limit", MAX_TEXT_CHARS, 0, MAX_TEXT_CHARS)? as usize;
             let truncated = text.chars().count() > limit;
             Ok(serde_json::json!({"text": text.chars().take(limit).collect::<String>(),
                 "truncated": truncated}))
         }
         "bounded_payload" => {
-            let mc_in = input["max_chars"].as_i64().unwrap_or(MAX_JSON_CHARS);
-            let mc = clamp_int(mc_in, 0, MAX_JSON_CHARS.max(mc_in), "max_chars")? as usize;
+            if input.get("payload").is_none() {
+                return Err(err("payload required"));
+            }
+            let mc = int_or(input, "max_chars", MAX_JSON_CHARS, 0, MAX_JSON_CHARS)? as usize;
             let payload = if input["payload"].is_null()
                 || input["payload"] == serde_json::json!({})
                 || input["payload"] == serde_json::json!([])
@@ -115,14 +147,18 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "truncated": raw.chars().count() > mc}))
         }
         "array_budget" => {
-            let max_elems = input["max_elems"].as_i64().unwrap_or(2_000_000);
-            let total: i64 = input["sizes"].as_array()
-                .ok_or_else(|| err("sizes array required"))?
-                .iter().map(|v| v.as_i64().unwrap_or(0)).sum();
-            if total > max_elems {
+            let max_elems = int_or(input, "max_elems", 2_000_000, 0, 2_000_000)?;
+            let mut total: i128 = 0;
+            for v in input["sizes"].as_array()
+                    .ok_or_else(|| err("sizes array required"))? {
+                let n = v.as_i64().filter(|n| *n >= 0)
+                    .ok_or_else(|| err("sizes must be non-negative ints"))?;
+                total += n as i128;
+            }
+            if total > max_elems as i128 {
                 return Err(err(format!("array budget exceeded: {total}>{max_elems}")));
             }
-            Ok(serde_json::json!({"total": total, "max_elems": max_elems, "ok": true}))
+            Ok(serde_json::json!({"total": total as i64, "max_elems": max_elems, "ok": true}))
         }
         _ => Err(err(format!("unknown op {op}"))),
     }

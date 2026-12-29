@@ -92,11 +92,27 @@ fn decay(t: &[f64], alpha: f64, scale: f64) -> Vec<f64> {
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
-        "gamma" => Ok(serde_json::json!({"gamma": gamma_lanczos(num(input, "z")?)})),
+        "gamma" => {
+            let z = num(input, "z")?;
+            if z == 0.0 || (z < 0.0 && z.fract() == 0.0) {
+                return Err(err("gamma pole at non-positive integers"));
+            }
+            let g = gamma_lanczos(z);
+            if !g.is_finite() { return Err(err("gamma result non-finite")); }
+            Ok(serde_json::json!({"gamma": g}))
+        }
         "derivative" => {
             let f = f64_list(&input["f"])?; let t = f64_list(&input["t"])?;
             let alpha = num(input, "alpha")?;
-            if f.len() != t.len() { return Err(err("f and t must match")); }
+            if f.len() != t.len() || f.is_empty() {
+                return Err(err("f and t must match and be non-empty"));
+            }
+            if !(0.0 < alpha && alpha < 1.0) {
+                return Err(err("alpha must be in (0, 1)"));
+            }
+            if t.windows(2).any(|w| w[1] <= w[0]) {
+                return Err(err("t must be strictly increasing"));
+            }
             let prefactor = 1.0 / gamma_lanczos(1.0 - alpha);
             let mut result = vec![0.0; f.len()];
             for k in 1..f.len() {
@@ -109,16 +125,44 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 }
                 result[k] = prefactor * acc;
             }
+            if result.iter().any(|v| !v.is_finite()) {
+                return Err(err("derivative result non-finite"));
+            }
             Ok(serde_json::json!({"derivative": result}))
         }
-        "decay" => Ok(serde_json::json!({"decay":
-            decay(&f64_list(&input["t"])?, num(input, "alpha")?,
-                  num_or(input, "scale", 1.0)?)})),
+        "decay" => {
+            let t = f64_list(&input["t"])?;
+            let alpha = num(input, "alpha")?;
+            let scale = num_or(input, "scale", 1.0)?;
+            if t.is_empty() || alpha <= 0.0 || !gamma_lanczos(alpha).is_finite() {
+                return Err(err("decay requires non-empty t and finite-gamma alpha > 0"));
+            }
+            if t.iter().any(|&x| x < 0.0 || (x == 0.0 && alpha < 1.0)) {
+                return Err(err("decay t must be >= 0 (and > 0 when alpha < 1)"));
+            }
+            let out = decay(&t, alpha, scale);
+            if out.iter().any(|v| !v.is_finite()) {
+                return Err(err("decay result non-finite"));
+            }
+            Ok(serde_json::json!({"decay": out}))
+        }
         "ssm_step" => {
             let hist = matrix(&input["h_history"])?;
             let x = f64_list(&input["x"])?; let alpha = num(input, "alpha")?;
             let a = matrix(&input["A"])?; let b = matrix(&input["B"])?;
             let c = matrix(&input["C"])?; let dt = num_or(input, "dt", 0.1)?;
+            if alpha <= 0.0 || !gamma_lanczos(alpha).is_finite() || dt <= 0.0 {
+                return Err(err("ssm_step requires alpha > 0 (finite gamma) and dt > 0"));
+            }
+            if x.is_empty() || b.is_empty() || b.iter().any(|r| r.len() != x.len()) {
+                return Err(err("B rows must match non-empty x"));
+            }
+            let dim = b.len();
+            if a.len() != dim || a.iter().any(|r| r.len() != dim)
+                || c.is_empty() || c.iter().any(|r| r.len() != dim)
+                || hist.iter().any(|r| r.len() != dim) {
+                return Err(err("A/C/h_history shapes must match B dimension"));
+            }
             let bx = matvec(&b, &x);
             let h_new = if hist.is_empty() { bx.clone() } else {
                 let offsets: Vec<f64> = (0..hist.len())
@@ -134,7 +178,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 }
                 h
             };
-            Ok(serde_json::json!({"h_new": h_new, "y_new": matvec(&c, &h_new)}))
+            let y_new = matvec(&c, &h_new);
+            if h_new.iter().chain(&y_new).any(|v| !v.is_finite()) {
+                return Err(err("ssm_step result non-finite"));
+            }
+            Ok(serde_json::json!({"h_new": h_new, "y_new": y_new}))
         }
         _ => Err(err(format!("unknown op {op}"))),
     }

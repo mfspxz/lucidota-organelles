@@ -95,19 +95,44 @@ fn level2(path: &[Vec<f64>]) -> Vec<Vec<f64>> {
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     let path = matrix(&input["path"])?;
-    let depth = input["depth"].as_i64().unwrap_or(3) as usize;
+    if path.is_empty() || path[0].is_empty()
+        || path.iter().any(|r| r.len() != path[0].len()) {
+        return Err(err("path rows must be non-empty and equal length"));
+    }
+    let depth = match input.get("depth") {
+        None => 3usize,
+        Some(v) => {
+            let d = v.as_i64().ok_or_else(|| err("depth must be integer"))?;
+            if !(1..=10).contains(&d) {
+                return Err(err("depth must be in 1..=10"));
+            }
+            d as usize
+        }
+    };
+    let dim = path[0].len();
+    if dim.checked_pow(depth as u32).map_or(true, |n| n > 1_000_000) {
+        return Err(err("signature size exceeds 1000000"));
+    }
     match op {
         "lead_lag" => Ok(serde_json::json!({"path": lead_lag(&path)})),
         "signature" => {
             let levels = signature(&path, depth);
+            if levels.iter().flatten().any(|v| !v.is_finite()) {
+                return Err(err("signature result non-finite"));
+            }
             let level1: Vec<f64> = match (path.first(), path.last()) {
                 (Some(a), Some(b)) => b.iter().zip(a).map(|(x, y)| x - y).collect(),
                 _ => vec![] };
             Ok(serde_json::json!({"levels": levels,
                 "signature_level1": level1, "signature_level2": level2(&path) }))
         }
-        "signature_flat" => Ok(serde_json::json!({"flat":
-            signature(&path, depth).concat()})),
+        "signature_flat" => {
+            let flat = signature(&path, depth).concat();
+            if flat.iter().any(|v| !v.is_finite()) {
+                return Err(err("signature result non-finite"));
+            }
+            Ok(serde_json::json!({"flat": flat}))
+        }
         "logsig_level2" => {
             let s2 = level2(&path);
             let d = s2.len();
@@ -116,14 +141,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .collect::<Vec<_>>()}))
         }
         "normalize" => {
-            if path.is_empty() {
-                return Ok(serde_json::json!({"path": []}));
-            }
             let origin = path[0].clone();
             let mut out: Vec<Vec<f64>> = path.iter().map(|r| r.iter()
                 .zip(&origin).map(|(x, o)| x - o).collect()).collect();
             let tv: f64 = out.windows(2).map(|w| w[1].iter().zip(&w[0])
                 .map(|(a, b)| (a - b) * (a - b)).sum::<f64>().sqrt()).sum();
+            if !tv.is_finite() || out.iter().flatten().any(|v| !v.is_finite()) {
+                return Err(err("normalize result non-finite"));
+            }
             if tv > 0.0 {
                 for row in out.iter_mut() { for v in row.iter_mut() { *v /= tv; } }
             }

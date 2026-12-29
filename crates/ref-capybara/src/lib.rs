@@ -108,12 +108,21 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "social" => {
             let x = f64_list(&input["x"])?; let g = f64_list(&input["g_best"])?;
-            if x.len() != g.len() { return Err(err("x and g_best must share dimension")); }
-            let k = input["k"].as_i64().unwrap_or(1);
+            if x.is_empty() || x.len() != g.len() {
+                return Err(err("x and g_best must share non-empty dimension"));
+            }
+            let k = match input.get("k") {
+                None => 1,
+                Some(v) => v.as_i64().ok_or_else(|| err("k must be integer 1 or 2"))?,
+            };
             if k != 1 && k != 2 { return Err(err("k is normally 1 or 2")); }
             let r = draw(input, "r1")?;
-            Ok(serde_json::json!({"x": x.iter().zip(&g)
-                .map(|(xi, gj)| xi + r * (gj - k as f64 * xi)).collect::<Vec<_>>(), "r1": r}))
+            let out: Vec<f64> = x.iter().zip(&g)
+                .map(|(xi, gj)| xi + r * (gj - k as f64 * xi)).collect();
+            if out.iter().any(|v| !v.is_finite()) {
+                return Err(err("social result non-finite"));
+            }
+            Ok(serde_json::json!({"x": out, "r1": r}))
         }
         "evasion_delta" => {
             let t = input["t"].as_i64().ok_or_else(|| err("t required"))?;
@@ -126,13 +135,21 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "predator" => {
             let x = f64_list(&input["x"])?; let delta = num(input, "delta")?;
+            if x.is_empty() { return Err(err("x must be non-empty")); }
             if delta < 0.0 { return Err(err("delta must be non-negative")); }
             let r = draw(input, "r2")?; let step = (2.0 * r - 1.0) * delta;
-            Ok(serde_json::json!({"x": x.iter().map(|xi| xi + step * xi).collect::<Vec<_>>(), "r2": r}))
+            let out: Vec<f64> = x.iter().map(|xi| xi + step * xi).collect();
+            if out.iter().any(|v| !v.is_finite()) {
+                return Err(err("predator result non-finite"));
+            }
+            Ok(serde_json::json!({"x": out, "r2": r}))
         }
         "clamp" => {
             let x = f64_list(&input["x"])?;
             let lo = num(input, "lower")?; let hi = num(input, "upper")?;
+            if x.is_empty() || lo > hi {
+                return Err(err("clamp requires non-empty x and lower <= upper"));
+            }
             Ok(serde_json::json!({"x": x.iter().map(|xi| xi.min(hi).max(lo)).collect::<Vec<_>>()}))
         }
         _ => Err(err(format!("unknown op {op}"))),
