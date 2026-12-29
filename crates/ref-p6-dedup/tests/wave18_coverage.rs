@@ -18,6 +18,14 @@ fn canonical_key_exact() {
     )
     .unwrap();
     assert_eq!(nested["config"], json!("{\"a\":[1,2]}"));
+    // Nested object keys sort too, regardless of serde_json preserve_order
+    // feature unification from elsewhere in the workspace.
+    let deep = handle_op(
+        "canonical_key",
+        &json!({"model": "m", "config": "{\"b\":{\"d\":4,\"c\":3},\"a\":1}"}),
+    )
+    .unwrap();
+    assert_eq!(deep["config"], json!("{\"a\":1,\"b\":{\"c\":3,\"d\":4}}"));
 }
 
 #[test]

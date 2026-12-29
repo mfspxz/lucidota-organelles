@@ -83,9 +83,36 @@ fn canon_config(c: &str) -> Result<String, OrganelleError> {
         )));
     }
     Ok(match serde_json::from_str::<Value>(t) {
-        Ok(v) => serde_json::to_string(&v).unwrap(),
+        // Sort keys explicitly: serde_json preserve_order feature unification
+        // (enabled elsewhere in the workspace) otherwise makes the
+        // "canonical" config depend on input key order.
+        Ok(v) => canon_value(&v),
         Err(_) => t.to_string(),
     })
+}
+fn canon_value(v: &Value) -> String {
+    match v {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let inner: Vec<String> = keys
+                .iter()
+                .map(|k| {
+                    format!(
+                        "{}:{}",
+                        serde_json::to_string(k).unwrap(),
+                        canon_value(&map[*k])
+                    )
+                })
+                .collect();
+            format!("{{{}}}", inner.join(","))
+        }
+        Value::Array(items) => {
+            let inner: Vec<String> = items.iter().map(canon_value).collect();
+            format!("[{}]", inner.join(","))
+        }
+        other => serde_json::to_string(other).unwrap(),
+    }
 }
 fn nonblank(input: &Value, key: &str) -> Result<String, OrganelleError> {
     let v = text_of(input, key)?;
