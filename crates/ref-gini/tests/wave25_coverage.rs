@@ -30,6 +30,9 @@ fn negatives_rejected_even_when_total_zero() {
 fn huge_values_finite_not_null() {
     assert_eq!(gini_coefficient(&[1e308, 1e308]).unwrap(), 0.0);
     assert_eq!(gini_coefficient(&[0.0, 1e308]).unwrap(), 0.5);
+    // unscaled numerator 2*1e308 overflows to inf, inf/inf = NaN
+    let g = gini_coefficient(&[0.0, 8e307, 1e308]).unwrap();
+    assert!(g.is_finite() && (0.0..1.0).contains(&g), "{g}");
     let v = handle_op("gini", &json!({"values":[1e308,1e308]})).unwrap();
     assert!(v["gini"].is_number());
 }
