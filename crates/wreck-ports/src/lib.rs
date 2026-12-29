@@ -27,10 +27,52 @@ use wreck_protocol::{ChangeClaim, DecisionRecord, ScopeItem, Sha, Verdict};
 // ---------------------------------------------------------------------------
 
 fn str_in(v: &Value, key: &str) -> Result<String, OrganelleError> {
-    v.get(key)
+    str_in_capped(v, key, 1, 256)
+}
+
+/// Wave28: name-like fields were unbounded and empty names accepted.
+fn str_in_capped(v: &Value, key: &str, min: usize, max: usize) -> Result<String, OrganelleError> {
+    let s = v
+        .get(key)
         .and_then(|x| x.as_str())
-        .map(|s| s.to_string())
-        .ok_or_else(|| OrganelleError::failed(format!("missing string field {key:?}")))
+        .ok_or_else(|| OrganelleError::failed(format!("missing string field {key:?}")))?;
+    if s.len() < min || s.len() > max {
+        return Err(failed(format!(
+            "field {key:?} length must be {min}..={max} bytes"
+        )));
+    }
+    Ok(s.to_string())
+}
+
+const MAX_FILES: usize = 1000;
+const MAX_FILE_BYTES: usize = 1_000_000;
+const MAX_TOTAL_FILE_BYTES: usize = 10_000_000;
+const MAX_WORKSPACES: usize = 64;
+const MAX_FORKS: usize = 256;
+
+/// A workspace-relative file path that cannot escape the repo: no
+/// absolute paths, no `.`/`..` segments, no `.git`, no backslashes.
+fn valid_rel_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 4096
+        && !path.starts_with('/')
+        && !path.ends_with('/')
+        && !path.contains('\\')
+        && !path.contains('\0')
+        && path
+            .split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+        && path.split('/').next() != Some(".git")
+}
+
+fn valid_fork_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 256
+        && name != "."
+        && name != ".."
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 fn failed(s: String) -> OrganelleError {
@@ -77,13 +119,35 @@ fn file_list_schema() -> Value {
 }
 
 fn parse_files(v: &Value) -> Result<Vec<(String, String)>, OrganelleError> {
+    // Wave28: paths went straight into LocalGit joins — "../evil",
+    // absolute and .git paths escaped the workspace; duplicates and
+    // unbounded counts/sizes were accepted.
     let arr = v
         .get("files")
         .and_then(|x| x.as_array())
         .ok_or_else(|| failed("missing files array".to_string()))?;
-    arr.iter()
-        .map(|f| Ok((str_in(f, "path")?, str_in(f, "content")?)))
-        .collect()
+    if arr.is_empty() || arr.len() > MAX_FILES {
+        return Err(failed(format!("files must be 1..={MAX_FILES} entries")));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut total = 0usize;
+    let mut out = Vec::with_capacity(arr.len());
+    for f in arr {
+        let path = str_in_capped(f, "path", 1, 4096)?;
+        let content = str_in_capped(f, "content", 0, MAX_FILE_BYTES)?;
+        if !valid_rel_path(&path) {
+            return Err(failed(format!("invalid file path {path:?}")));
+        }
+        if !seen.insert(path.clone()) {
+            return Err(failed(format!("duplicate file path {path:?}")));
+        }
+        total += content.len();
+        if total > MAX_TOTAL_FILE_BYTES {
+            return Err(failed("files exceed total size cap".to_string()));
+        }
+        out.push((path, content));
+    }
+    Ok(out)
 }
 
 fn to_json<T: serde::Serialize>(t: &T) -> Result<Value, OrganelleError> {
@@ -360,6 +424,11 @@ impl PortsOrganelle {
             .consumed_verdicts
             .lock()
             .map_err(|_| failed("verdict lock poisoned".to_string()))?;
+        if consumed.len() >= 100_000 && !consumed.contains(&token.decision_hash) {
+            return Err(failed(
+                "workspace_merge denied: consumed-verdict registry full".to_string(),
+            ));
+        }
         if !consumed.insert(token.decision_hash.clone()) {
             return Err(failed(
                 "workspace_merge denied: verdict_token already consumed (replay)".to_string(),
@@ -403,29 +472,49 @@ impl Organelle for PortsOrganelle {
                     .iter()
                     .map(|(p, c)| (p.as_str(), c.as_str()))
                     .collect();
+                // Wave28: duplicate ws silently overwrote (dropping the
+                // old TempDir = deleting the old workspace). Check under
+                // the lock and hold it across init so concurrent inits
+                // cannot both pass.
+                let mut map = self
+                    .workspaces
+                    .lock()
+                    .map_err(|_| failed("workspace lock poisoned".to_string()))?;
+                if map.contains_key(&ws) {
+                    return Err(failed(format!("workspace {ws:?} already exists")));
+                }
+                if map.len() >= MAX_WORKSPACES {
+                    return Err(failed(format!("workspace cap reached ({MAX_WORKSPACES})")));
+                }
                 let tmp = TempDir::new().map_err(|e| failed(e.to_string()))?;
                 let git = LocalGit::new(tmp.path());
                 let base = git.init_baseline(&refs).map_err(failed)?;
                 let base_s = base.as_str().to_string();
-                self.workspaces
-                    .lock()
-                    .map_err(|_| failed("workspace lock poisoned".to_string()))?
-                    .insert(
-                        ws.clone(),
-                        Workspace {
-                            _tmp: tmp,
-                            git,
-                            base,
-                            forks: HashMap::new(),
-                            heads: HashMap::new(),
-                        },
-                    );
+                map.insert(
+                    ws.clone(),
+                    Workspace {
+                        _tmp: tmp,
+                        git,
+                        base,
+                        forks: HashMap::new(),
+                        heads: HashMap::new(),
+                    },
+                );
                 Ok(serde_json::json!({"ws": ws, "base": base_s}))
             }
             "workspace_fork" => {
                 let ws = str_in(&input, "ws")?;
                 let name = str_in(&input, "name")?;
+                if !valid_fork_name(&name) {
+                    return Err(failed(format!("invalid fork name {name:?}")));
+                }
                 self.ws_mut(&ws, |w| {
+                    if w.forks.contains_key(&name) {
+                        return Err(format!("fork {name:?} already exists"));
+                    }
+                    if w.forks.len() >= MAX_FORKS {
+                        return Err(format!("fork cap reached ({MAX_FORKS})"));
+                    }
                     let p = w.git.fork(&name)?;
                     w.forks.insert(name.clone(), p.clone());
                     Ok(serde_json::json!({"ws": ws, "fork": name, "path": p.to_string_lossy()}))
@@ -434,7 +523,7 @@ impl Organelle for PortsOrganelle {
             "workspace_commit" => {
                 let ws = str_in(&input, "ws")?;
                 let fork = str_in(&input, "fork")?;
-                let message = str_in(&input, "message")?;
+                let message = str_in_capped(&input, "message", 1, 4096)?;
                 let files = parse_files(&input)?;
                 self.ws_mut(&ws, |w| {
                     let path = w
@@ -456,10 +545,19 @@ impl Organelle for PortsOrganelle {
                 let ws = str_in(&input, "ws")?;
                 let fork = str_in(&input, "fork")?;
                 let change_id = str_in(&input, "change_id")?;
-                let scope: Vec<ScopeItem> = input
-                    .get("scope")
-                    .and_then(|v| serde_json::from_value(v.clone()).ok())
-                    .unwrap_or_default();
+                // Absent scope defaults empty; present-but-mistyped was
+                // silently swallowed to empty (wave28).
+                let scope: Vec<ScopeItem> = match input.get("scope") {
+                    None => Vec::new(),
+                    Some(v) => {
+                        let parsed: Vec<ScopeItem> = serde_json::from_value(v.clone())
+                            .map_err(|e| failed(format!("invalid scope: {e}")))?;
+                        if parsed.len() > 1000 {
+                            return Err(failed("scope capped at 1000 items".to_string()));
+                        }
+                        parsed
+                    }
+                };
                 self.ws_mut(&ws, |w| {
                     let path = w
                         .forks
@@ -500,9 +598,10 @@ impl Organelle for PortsOrganelle {
                 Ok(serde_json::json!({"token_prefix": &t[..8.min(t.len())], "len": t.len()}))
             }
             "token_adjudicate" => {
-                let a = self
-                    .custodian
-                    .adjudicate(&str_in(&input, "repo")?, &str_in(&input, "presented")?);
+                let a = self.custodian.adjudicate(
+                    &str_in(&input, "repo")?,
+                    &str_in_capped(&input, "presented", 0, 4096)?,
+                );
                 let s = match a {
                     Adjudication::Superseded => "superseded",
                     Adjudication::Current => "current",

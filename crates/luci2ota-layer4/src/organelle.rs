@@ -23,9 +23,19 @@ fn compile(input: &Value) -> Result<CompiledManual, OrganelleError> {
     if markdown.len() > 1_048_576 {
         return Err(err("markdown capped at 1MiB"));
     }
+    // Absent title/version keep defaults; present-but-mistyped rejects
+    // instead of silently defaulting (wave28).
+    let opt_str = |k: &str, default: &'static str| -> Result<&str, OrganelleError> {
+        match input.get(k) {
+            None => Ok(default),
+            Some(v) => v
+                .as_str()
+                .ok_or_else(|| err(format!("{k} must be a string"))),
+        }
+    };
     compile_manual(
-        input["title"].as_str().unwrap_or("manual"),
-        input["version"].as_str().unwrap_or("0.1.0"),
+        opt_str("title", "manual")?,
+        opt_str("version", "0.1.0")?,
         markdown,
     )
     .map_err(|e| err(e.to_string()))
@@ -68,7 +78,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "render" => {
             let m = compile(input)?;
-            let format = input["format"].as_str().unwrap_or("llms_txt");
+            let format = match input.get("format") {
+                None => "llms_txt",
+                Some(v) => v.as_str().ok_or_else(|| err("format must be a string"))?,
+            };
             let body = match format {
                 "llms_txt" => m.render_llms_txt(),
                 "machine_graph_json" => m.render_machine_graph_json(),
@@ -85,9 +98,18 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 if a.len() > 4096 {
                     return Err(err(format!("{k} capped at 4096")));
                 }
-                Ok(a.iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect())
+                // Non-string elements were silently dropped, corrupting
+                // the diff; reject them (wave28).
+                a.iter()
+                    .map(|v| {
+                        v.as_str()
+                            .filter(|s| s.len() <= 4096)
+                            .map(str::to_string)
+                            .ok_or_else(|| {
+                                err(format!("{k} elements must be strings <=4096 bytes"))
+                            })
+                    })
+                    .collect()
             };
             let (added, removed) = crate::deterministic_set_diff(&strs("before")?, &strs("after")?);
             Ok(json!({"added": added, "removed": removed}))

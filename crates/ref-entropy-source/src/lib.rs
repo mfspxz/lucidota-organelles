@@ -117,6 +117,9 @@ pub fn source_name() -> &'static str {
 
 /// Fill `dest` completely from the host CSPRNG, or return an error.
 pub fn fill_bytes(dest: &mut [u8]) -> Result<(), EntropyError> {
+    if dest.is_empty() {
+        return Ok(());
+    }
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     {
         return fill_wasm(dest);
@@ -181,7 +184,8 @@ impl Organelle for EntropySource {
                 let len = input["len"]
                     .as_u64()
                     .ok_or_else(|| OrganelleError::new("rejected", "len must be an integer"))?;
-                if len as usize > MAX_FILL_BYTES {
+                // Compare in u64: `len as usize` truncates on 32-bit.
+                if len > MAX_FILL_BYTES as u64 {
                     return Err(OrganelleError::new(
                         "rejected",
                         format!("len {len} exceeds max {MAX_FILL_BYTES}"),

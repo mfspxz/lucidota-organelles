@@ -45,6 +45,31 @@ pub enum DocError {
     DanglingXref { from: String, target: String },
     #[error("manual contains zero numbered sections")]
     EmptyManual,
+    #[error("invalid manual input: {0}")]
+    InvalidInput(String),
+}
+
+pub const MAX_MARKDOWN_BYTES: usize = 16_777_216;
+const MAX_TITLE_BYTES: usize = 4096;
+const MAX_SECTION_DEPTH: usize = 6;
+
+fn valid_id_components(id: &str) -> bool {
+    let parts: Vec<&str> = id.split('.').collect();
+    !parts.is_empty()
+        && parts.len() <= MAX_SECTION_DEPTH
+        && parts.iter().all(|c| {
+            !c.is_empty()
+                && c.len() <= 9
+                && c.bytes().all(|b| b.is_ascii_digit())
+                && !c.starts_with('0')
+        })
+}
+
+/// Numeric ordering key: 1.2 sorts before 1.10 (lexicographic does not).
+fn id_key(id: &str) -> Vec<u64> {
+    id.split('.')
+        .map(|c| c.parse::<u64>().unwrap_or(u64::MAX))
+        .collect()
 }
 
 /// Parse Law-of-Root numbered markdown (`# 1 Overview`, `## 1.1 Quickstart`, `→ 2.1`)
@@ -54,11 +79,25 @@ pub fn compile_manual(
     version: &str,
     markdown: &str,
 ) -> Result<CompiledManual, DocError> {
+    // Wave28: empty/control-char title or version previously rendered
+    // verbatim (llms.txt line injection); markdown was unbounded direct.
+    for (name, v) in [("title", title), ("version", version)] {
+        if v.trim().is_empty() || v.len() > MAX_TITLE_BYTES || v.chars().any(char::is_control) {
+            return Err(DocError::InvalidInput(format!(
+                "{name} must be 1..={MAX_TITLE_BYTES} bytes, no control chars"
+            )));
+        }
+    }
+    if markdown.len() > MAX_MARKDOWN_BYTES {
+        return Err(DocError::InvalidInput(format!(
+            "markdown exceeds {MAX_MARKDOWN_BYTES} bytes"
+        )));
+    }
     let mut raw_sections: Vec<(String, String, u8, String)> = Vec::new();
     let mut current: Option<(String, String, u8, String)> = None;
 
     for line in markdown.lines() {
-        if let Some((level, id, heading)) = parse_numbered_heading(line) {
+        if let Some((level, id, heading)) = parse_numbered_heading(line)? {
             if let Some(prev) = current.take() {
                 raw_sections.push(prev);
             }
@@ -68,6 +107,11 @@ pub fn compile_manual(
                 body.push('\n');
             }
             body.push_str(line);
+        } else if !line.trim().is_empty() {
+            // Preamble was silently dropped; fail closed instead.
+            return Err(DocError::InvalidInput(
+                "non-blank preamble before first numbered section".to_string(),
+            ));
         }
     }
     if let Some(last) = current {
@@ -121,9 +165,11 @@ pub fn compile_manual(
     }
 
     for sec in &mut sections {
-        if let Some(ch) = children_map.remove(&sec.id) {
+        if let Some(mut ch) = children_map.remove(&sec.id) {
+            ch.sort_by_key(|id| id_key(id));
             sec.children = ch;
         }
+        sec.xrefs.sort_by_key(|id| id_key(id));
     }
 
     let manual_digest = ContentDigest::hash_bytes(markdown.as_bytes());
@@ -213,44 +259,58 @@ impl CompiledManual {
 
     /// Deterministic case-insensitive keyword search for MCP `docs_search(q)`.
     pub fn search(&self, query: &str) -> Vec<&DocSection> {
-        let q = query.trim().to_ascii_lowercase();
+        let q = query.trim().to_lowercase();
         if q.is_empty() {
             return Vec::new();
         }
         self.sections
             .iter()
-            .filter(|s| {
-                s.title.to_ascii_lowercase().contains(&q)
-                    || s.body.to_ascii_lowercase().contains(&q)
-            })
+            .filter(|s| s.title.to_lowercase().contains(&q) || s.body.to_lowercase().contains(&q))
             .collect()
     }
 }
 
-fn parse_numbered_heading(line: &str) -> Option<(u8, String, String)> {
+fn parse_numbered_heading(line: &str) -> Result<Option<(u8, String, String)>, DocError> {
     let t = line.trim_start();
     let hashes = t.bytes().take_while(|&b| b == b'#').count();
     if hashes == 0 || hashes > 6 {
-        return None;
+        return Ok(None);
     }
     let rest = t[hashes..].trim_start();
+    // Only a digit-led heading is a numbered-section attempt; other
+    // headings are body text (or preamble, rejected by the caller).
+    if !rest.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        return Ok(None);
+    }
     let id_len = rest
         .bytes()
         .take_while(|b| b.is_ascii_digit() || *b == b'.')
         .count();
-    if id_len == 0 {
-        return None;
+    let id = &rest[..id_len];
+    let after = &rest[id_len..];
+    // Wave28: "1..2", "01", "0", "1." and hash/depth mismatches were
+    // silently accepted or misparsed; a numbered attempt must be exact.
+    if !valid_id_components(id) {
+        return Err(DocError::InvalidInput(format!(
+            "malformed section id `{id}`"
+        )));
     }
-    let id = rest[..id_len].trim_end_matches('.');
-    if id.is_empty() || !id.as_bytes()[0].is_ascii_digit() {
-        return None;
+    let depth = id.split('.').count();
+    if hashes != depth {
+        return Err(DocError::InvalidInput(format!(
+            "section {id} depth {depth} but {hashes} heading hashes"
+        )));
     }
-    let title = rest[id_len..].trim();
-    if title.is_empty() {
-        return None;
+    if !after.starts_with(char::is_whitespace) || after.trim().is_empty() {
+        return Err(DocError::InvalidInput(format!(
+            "section {id} heading needs a title after whitespace"
+        )));
     }
-    let level = (id.bytes().filter(|&b| b == b'.').count() + 1) as u8;
-    Some((level, id.to_string(), title.to_string()))
+    Ok(Some((
+        depth as u8,
+        id.to_string(),
+        after.trim().to_string(),
+    )))
 }
 
 fn extract_xrefs(body: &str) -> Vec<String> {

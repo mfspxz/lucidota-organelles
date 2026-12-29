@@ -26,7 +26,7 @@ fn manifest() -> OrganelleManifest {
                 description: "store value under key".to_string(),
                 input_schema: serde_json::json!({
                     "type": "object", "required": ["key", "value"],
-                    "properties": {"key": {"type": "string"}}
+                    "properties": {"key": {"type": "string", "minLength": 1, "maxLength": 1024}}
                 }),
                 mutation_class: Some(MutationClass::Write),
                 required_capability: Some("kv.write".to_string()),
@@ -87,6 +87,64 @@ pub fn organelle() -> Arc<dyn Organelle> {
     })
 }
 
+const MAX_KEY_BYTES: usize = 1024;
+const MAX_VALUE_BYTES: usize = 100_000;
+const MAX_ENTRIES: usize = 10_000;
+const MAX_VALUE_DEPTH: usize = 64;
+const MAX_VALUE_NODES: usize = 100_000;
+
+fn checked_key(input: &Value) -> Result<String, OrganelleError> {
+    let key = input
+        .get("key")
+        .and_then(Value::as_str)
+        .ok_or_else(|| OrganelleError::new("rejected", "key required string"))?;
+    if key.is_empty() || key.len() > MAX_KEY_BYTES {
+        return Err(OrganelleError::new(
+            "rejected",
+            format!("key length must be 1..={MAX_KEY_BYTES} bytes"),
+        ));
+    }
+    Ok(key.to_string())
+}
+
+/// Iterative bound on a stored value: serialized size, depth, node count.
+fn checked_value(v: &Value) -> Result<(), OrganelleError> {
+    let mut stack: Vec<(&Value, usize)> = vec![(v, 0)];
+    let mut nodes = 0usize;
+    let mut bytes = 0usize;
+    while let Some((cur, depth)) = stack.pop() {
+        nodes += 1;
+        if nodes > MAX_VALUE_NODES || depth > MAX_VALUE_DEPTH {
+            return Err(OrganelleError::new(
+                "rejected",
+                "value too deep or too large",
+            ));
+        }
+        match cur {
+            Value::String(s) => bytes += s.len() + 2,
+            Value::Array(a) => {
+                bytes += 2;
+                stack.extend(a.iter().map(|x| (x, depth + 1)));
+            }
+            Value::Object(o) => {
+                bytes += 2;
+                for (k, x) in o {
+                    bytes += k.len() + 3;
+                    stack.push((x, depth + 1));
+                }
+            }
+            _ => bytes += 8,
+        }
+        if bytes > MAX_VALUE_BYTES {
+            return Err(OrganelleError::new(
+                "rejected",
+                format!("value exceeds {MAX_VALUE_BYTES} bytes"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl Organelle for KvStore {
     fn manifest(&self) -> OrganelleManifest {
         self.manifest.clone()
@@ -99,23 +157,39 @@ impl Organelle for KvStore {
         op: &str,
         input: Value,
     ) -> Result<Value, OrganelleError> {
-        let mut data = self.data.lock().unwrap();
+        // Wave28: missing/mistyped key previously defaulted to "" and a
+        // missing value stored as null; store was unbounded. Explicit
+        // null value remains valid; absent value is rejected.
+        let mut data = self
+            .data
+            .lock()
+            .map_err(|_| OrganelleError::failed("kv lock poisoned"))?;
         match op {
             "put" => {
-                let key = input["key"].as_str().unwrap_or("").to_string();
-                data.insert(key.clone(), input["value"].clone());
+                let key = checked_key(&input)?;
+                let value = input
+                    .get("value")
+                    .ok_or_else(|| OrganelleError::new("rejected", "value required"))?;
+                checked_value(value)?;
+                if !data.contains_key(&key) && data.len() >= MAX_ENTRIES {
+                    return Err(OrganelleError::new(
+                        "rejected",
+                        format!("kv store full ({MAX_ENTRIES} entries)"),
+                    ));
+                }
+                data.insert(key.clone(), value.clone());
                 Ok(serde_json::json!({"ok": true, "key": key}))
             }
             "get" => {
-                let key = input["key"].as_str().unwrap_or("");
-                match data.get(key) {
+                let key = checked_key(&input)?;
+                match data.get(&key) {
                     Some(v) => Ok(serde_json::json!({"found": true, "key": key, "value": v})),
                     None => Ok(serde_json::json!({"found": false, "key": key})),
                 }
             }
             "delete" => {
-                let key = input["key"].as_str().unwrap_or("");
-                let existed = data.remove(key).is_some();
+                let key = checked_key(&input)?;
+                let existed = data.remove(&key).is_some();
                 Ok(serde_json::json!({"ok": true, "key": key, "existed": existed}))
             }
             "list" => {

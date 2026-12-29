@@ -26,9 +26,9 @@ fn manifest() -> OrganelleManifest {
             input_schema: serde_json::json!({
                 "type": "object", "required": ["channel", "title", "body"],
                 "properties": {
-                    "channel": {"type": "string", "minLength": 1},
-                    "title": {"type": "string", "minLength": 1},
-                    "body": {"type": "string"}
+                    "channel": {"type": "string", "minLength": 1, "maxLength": 256},
+                    "title": {"type": "string", "minLength": 1, "maxLength": 4096},
+                    "body": {"type": "string", "maxLength": 100000}
                 }
             }),
             mutation_class: Some(MutationClass::ExternalEffect),
@@ -89,6 +89,25 @@ impl Organelle for Notify {
         if op != "send" {
             return Err(OrganelleError::not_found(format!("unknown op {op}")));
         }
+        // Wave28: direct handle() must enforce the contract itself —
+        // missing/mistyped fields previously queued as nulls, unbounded.
+        // Validate before approving/creating the outbox dir.
+        let field = |k: &str, min: usize, max: usize| -> Result<String, OrganelleError> {
+            let s = input
+                .get(k)
+                .and_then(Value::as_str)
+                .ok_or_else(|| OrganelleError::new("rejected", format!("{k} required string")))?;
+            if s.len() < min || s.len() > max {
+                return Err(OrganelleError::new(
+                    "rejected",
+                    format!("{k} length must be {min}..={max} bytes"),
+                ));
+            }
+            Ok(s.to_string())
+        };
+        let channel = field("channel", 1, 256)?;
+        let title = field("title", 1, 4096)?;
+        let body = field("body", 0, 100_000)?;
         // P1 lane 3: the outbox dir must sit under an approved write root.
         // The filename is a content hash, so joining it onto the approved
         // dir cannot escape.
@@ -96,9 +115,9 @@ impl Organelle for Notify {
         std::fs::create_dir_all(&outbox)
             .map_err(|e| OrganelleError::failed(format!("outbox: {e}")))?;
         let envelope = serde_json::json!({
-            "channel": input["channel"],
-            "title": input["title"],
-            "body": input["body"],
+            "channel": channel,
+            "title": title,
+            "body": body,
             "queued_at": organelle_manifest::utc_now_iso(),
         });
         let id = organelle_manifest::hash_value_checked(&envelope)

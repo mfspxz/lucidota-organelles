@@ -27,7 +27,7 @@ fn manifest() -> OrganelleManifest {
                 description: "store text content under its sha256 id".to_string(),
                 input_schema: serde_json::json!({
                     "type": "object", "required": ["content"],
-                    "properties": {"content": {"type": "string"}}
+                    "properties": {"content": {"type": "string", "maxLength": 1000000}}
                 }),
                 mutation_class: Some(MutationClass::Write),
                 required_capability: Some("cas.write".to_string()),
@@ -83,8 +83,14 @@ pub fn default_dir() -> String {
 }
 
 fn valid_id(id: &str) -> bool {
-    id.len() == 64 && id.chars().all(|c| c.is_ascii_hexdigit())
+    // Ids are generated lowercase; uppercase is malformed, not a miss.
+    id.len() == 64
+        && id
+            .chars()
+            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
 }
+
+const MAX_CONTENT_BYTES: usize = 1_000_000;
 
 impl Organelle for FileCas {
     fn manifest(&self) -> OrganelleManifest {
@@ -100,31 +106,72 @@ impl Organelle for FileCas {
     ) -> Result<Value, OrganelleError> {
         match op {
             "put" => {
+                // Wave28: validate before touching disk — missing/mistyped
+                // content previously stored "" under the empty hash.
+                let content = input
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| OrganelleError::new("rejected", "content required string"))?;
+                if content.len() > MAX_CONTENT_BYTES {
+                    return Err(OrganelleError::new(
+                        "rejected",
+                        format!("content exceeds {MAX_CONTENT_BYTES} bytes"),
+                    ));
+                }
                 // P1 lane 3: the store dir must sit under an approved write
                 // root. The id is a validated 64-hex name, so joining it
                 // onto the approved dir cannot escape.
                 let dir = host.approve_write_path(&self.dir)?;
                 std::fs::create_dir_all(&dir)
                     .map_err(|e| OrganelleError::failed(format!("cas dir: {e}")))?;
-                let content = input["content"].as_str().unwrap_or("");
                 let id = organelle_manifest::sha256_hex(content.as_bytes());
                 let path = dir.join(&id);
+                // Never write through a pre-planted symlink at the id path.
+                if let Ok(md) = std::fs::symlink_metadata(&path) {
+                    if md.file_type().is_symlink() || !md.is_file() {
+                        return Err(OrganelleError::denied("cas entry is not a regular file"));
+                    }
+                }
                 std::fs::write(&path, content)
                     .map_err(|e| OrganelleError::failed(format!("write: {e}")))?;
                 Ok(serde_json::json!({"id": id, "bytes": content.len()}))
             }
             "get" => {
-                let id = input["id"].as_str().unwrap_or("");
+                let id = input
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| OrganelleError::new("rejected", "id required string"))?;
                 if !valid_id(id) {
                     return Err(OrganelleError::denied("malformed content id"));
                 }
-                let path = format!("{}/{id}", self.dir);
-                match std::fs::read_to_string(&path) {
-                    Ok(content) => {
-                        Ok(serde_json::json!({"found": true, "id": id, "content": content}))
+                let path = std::path::Path::new(&self.dir).join(id);
+                let md = match std::fs::symlink_metadata(&path) {
+                    Ok(md) => md,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(serde_json::json!({"found": false, "id": id}));
                     }
-                    Err(_) => Ok(serde_json::json!({"found": false, "id": id})),
+                    Err(e) => {
+                        return Err(OrganelleError::failed(format!("cas stat: {e}")));
+                    }
+                };
+                if md.file_type().is_symlink() || !md.is_file() {
+                    return Err(OrganelleError::denied("cas entry is not a regular file"));
                 }
+                if md.len() > MAX_CONTENT_BYTES as u64 {
+                    return Err(OrganelleError::failed("cas entry exceeds size cap"));
+                }
+                let bytes = std::fs::read(&path)
+                    .map_err(|e| OrganelleError::failed(format!("cas read: {e}")))?;
+                // Content addressing is the integrity contract: bytes that
+                // do not hash to the id are corruption, not a hit.
+                if organelle_manifest::sha256_hex(&bytes) != id {
+                    return Err(OrganelleError::failed(
+                        "cas entry hash mismatch (corrupt store)",
+                    ));
+                }
+                let content = String::from_utf8(bytes)
+                    .map_err(|_| OrganelleError::failed("cas entry is not utf-8"))?;
+                Ok(serde_json::json!({"found": true, "id": id, "content": content}))
             }
             _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
         }
