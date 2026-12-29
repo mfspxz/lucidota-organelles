@@ -63,6 +63,9 @@ pub fn expand(values: &[f64], m: usize, salt: &str) -> Result<Vec<f64>, Organell
             out[j] += sign * v;
         }
     }
+    if out.iter().any(|v| !v.is_finite()) {
+        return Err(err("expanded vector is not finite"));
+    }
     Ok(out)
 }
 pub fn top_k_mask(values: &[f64], k: i64) -> Vec<i64> {
@@ -81,12 +84,18 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if m > 10_000_000 {
                 return Err(err("m out of range"));
             }
-            let salt = input["salt"].as_str().unwrap_or("");
+            let salt = match input.get("salt") {
+                None => "",
+                Some(v) => v.as_str().ok_or_else(|| err("salt must be a string"))?,
+            };
             Ok(serde_json::json!({"vector":
                 expand(&f64_list(&input["values"])?, m, salt)?, "m": m}))
         }
         "top_k_mask" => {
             let k = input["k"].as_i64().ok_or_else(|| err("k required"))?;
+            if k < 0 {
+                return Err(err("k must be non-negative"));
+            }
             Ok(serde_json::json!({"mask":
                 top_k_mask(&f64_list(&input["values"])?, k)}))
         }
@@ -100,7 +109,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if a.len() != b.len() {
                 return Err(err("vectors must be same length"));
             }
-            let d = a.iter().zip(b).filter(|(x, y)| x != y).count();
+            // Numeric comparison: 1 and 1.0 are the same value;
+            // non-numeric elements are rejected, not compared as
+            // opaque JSON.
+            let a = f64_list(&input["a"])?;
+            let b = f64_list(&input["b"])?;
+            let d = a.iter().zip(&b).filter(|(x, y)| x != y).count();
             Ok(serde_json::json!({"hamming": d}))
         }
         _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),

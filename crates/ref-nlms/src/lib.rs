@@ -52,6 +52,16 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 pub fn predict(weights: &[f64], x: &[f64]) -> f64 {
     weights.iter().zip(x).map(|(w, xi)| w * xi).sum()
 }
+fn checked_predict(weights: &[f64], x: &[f64]) -> Result<f64, OrganelleError> {
+    if weights.is_empty() || weights.len() != x.len() {
+        return Err(err("weights and input must have equal non-zero length"));
+    }
+    let p = predict(weights, x);
+    if !p.is_finite() {
+        return Err(err("prediction is not finite"));
+    }
+    Ok(p)
+}
 pub fn update(
     weights: &[f64],
     x: &[f64],
@@ -59,22 +69,32 @@ pub fn update(
     mu: f64,
     eps: f64,
 ) -> Result<(Vec<f64>, f64), OrganelleError> {
-    if weights.len() != x.len() {
-        return Err(err("weights and input must have equal length"));
+    if weights.is_empty() || weights.len() != x.len() {
+        return Err(err("weights and input must have equal non-zero length"));
     }
     if !(0.0 < mu && mu < 2.0) {
         return Err(err("mu must be in the interval (0, 2)"));
     }
-    let error = target - predict(weights, x);
+    if eps <= 0.0 || !eps.is_finite() {
+        return Err(err("eps must be positive"));
+    }
+    if !target.is_finite() {
+        return Err(err("target must be finite"));
+    }
+    let error = target - checked_predict(weights, x)?;
     let power: f64 = x.iter().map(|xi| xi * xi).sum::<f64>() + eps;
-    Ok((
-        weights
-            .iter()
-            .zip(x)
-            .map(|(w, xi)| w + mu * error * xi / power)
-            .collect(),
-        error,
-    ))
+    if !power.is_finite() || power <= 0.0 {
+        return Err(err("input power is not finite"));
+    }
+    let next: Vec<f64> = weights
+        .iter()
+        .zip(x)
+        .map(|(w, xi)| w + mu * error * xi / power)
+        .collect();
+    if !error.is_finite() || next.iter().any(|w| !w.is_finite()) {
+        return Err(err("update result is not finite"));
+    }
+    Ok((next, error))
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     let weights = f64_list(&input["weights"])?;
@@ -82,7 +102,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     let eps = num_or(input, "eps", 1e-9)?;
     match op {
         "predict" => Ok(serde_json::json!({"prediction":
-            predict(&weights, &f64_list(&input["x"])?)})),
+            checked_predict(&weights, &f64_list(&input["x"])?)?})),
         "update" => {
             let (w, e) = update(
                 &weights,
@@ -129,7 +149,7 @@ pub fn manifest() -> OrganelleManifest {
         contracts: vec![
             Contract {
                 op: "predict".to_string(),
-                description: "Dot product weights . x (zip-truncated, Python semantics)"
+                description: "Dot product weights . x (equal non-zero lengths required)"
                     .to_string(),
                 input_schema: serde_json::json!({"type":"object","required":["weights", "x"]}),
                 mutation_class: None,

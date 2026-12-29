@@ -79,8 +79,25 @@ fn sha256_hex(bytes: &[u8]) -> String {
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "compile" => {
-            let workflows = input["workflows"].as_array().cloned().unwrap_or_default();
-            let batch_size = (input["batch_size"].as_i64().unwrap_or(8)).max(1) as usize;
+            let workflows = input["workflows"]
+                .as_array()
+                .cloned()
+                .ok_or_else(|| err("workflows array required"))?;
+            let batch_size = match input.get("batch_size") {
+                None => 8usize,
+                Some(v) => v
+                    .as_u64()
+                    .filter(|n| *n >= 1)
+                    .ok_or_else(|| err("batch_size must be a positive integer"))?
+                    as usize,
+            };
+            for key in ["generated_at", "source_path"] {
+                if let Some(v) = input.get(key) {
+                    if !v.is_null() && v.as_str().is_none() {
+                        return Err(err(format!("{key} must be a string")));
+                    }
+                }
+            }
             let batches: Vec<Value> = workflows
                 .chunks(batch_size)
                 .map(|c| Value::Array(c.to_vec()))
@@ -99,18 +116,38 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let cands = input["candidates"]
                 .as_array()
                 .ok_or_else(|| err("candidates array required"))?;
+            let source_dir = match input.get("source_dir") {
+                None => "",
+                Some(v) => v
+                    .as_str()
+                    .ok_or_else(|| err("source_dir must be a string"))?,
+            };
             if cands.is_empty() {
-                return Err(err(format!(
-                    "no gap workflow receipts in {}",
-                    input["source_dir"].as_str().unwrap_or("")
-                )));
+                return Err(err(format!("no gap workflow receipts in {source_dir}")));
             }
-            let mut best = &cands[0];
-            for c in &cands[1..] {
-                if c["mtime"].as_f64().unwrap_or(0.0) >= best["mtime"].as_f64().unwrap_or(0.0) {
-                    best = c;
+            // Every candidate must name a path and a finite mtime;
+            // a missing/mistyped field must not silently sort as
+            // epoch or surface as a null path.
+            let mut parsed: Vec<(&Value, f64)> = Vec::with_capacity(cands.len());
+            for c in cands {
+                let path = c["path"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| err("candidate path required (non-empty string)"))?;
+                let _ = path;
+                let mtime = c["mtime"]
+                    .as_f64()
+                    .filter(|f| f.is_finite())
+                    .ok_or_else(|| err("candidate mtime required (finite number)"))?;
+                parsed.push((c, mtime));
+            }
+            let mut best = parsed[0];
+            for cand in &parsed[1..] {
+                if cand.1 >= best.1 {
+                    best = *cand;
                 }
             }
+            let best = best.0;
             Ok(serde_json::json!({"path": best["path"]}))
         }
         _ => Err(err(format!("unknown op {op}"))),

@@ -54,20 +54,26 @@ pub struct Action {
     pub value: f64,
 }
 fn actions(input: &Value) -> Result<Vec<Action>, OrganelleError> {
-    input["actions"]
+    let raw = input["actions"]
         .as_array()
-        .ok_or_else(|| err("actions array required"))?
-        .iter()
+        .ok_or_else(|| err("actions array required"))?;
+    let mut seen = std::collections::HashSet::new();
+    raw.iter()
         .map(|a| {
-            Ok(Action {
-                id: a["id"]
-                    .as_str()
-                    .ok_or_else(|| err("action id required"))?
-                    .to_string(),
-                value: num(a, "expected_value")?
-                    - num_or(a, "cost", 0.0)?
-                    - num_or(a, "risk", 0.0)?,
-            })
+            let id = a["id"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| err("action id required (non-empty string)"))?
+                .to_string();
+            if !seen.insert(id.clone()) {
+                return Err(err(format!("duplicate action id {id}")));
+            }
+            let value =
+                num(a, "expected_value")? - num_or(a, "cost", 0.0)? - num_or(a, "risk", 0.0)?;
+            if !value.is_finite() {
+                return Err(err("action value is not finite"));
+            }
+            Ok(Action { id, value })
         })
         .collect()
 }
@@ -75,20 +81,36 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     let acts = actions(input)?;
     match op {
         "strategy" => {
-            if acts.is_empty() {
-                return Ok(serde_json::json!({"weights": {}, "n_actions": 0}));
-            }
+            // Counterfactuals are validated even with no actions: a
+            // malformed field must not be skipped by the empty path.
             let mut cf: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
-            if let Some(list) = input["counterfactuals"].as_array() {
+            if let Some(raw_cf) = input.get("counterfactuals") {
+                let list = raw_cf
+                    .as_array()
+                    .ok_or_else(|| err("counterfactuals array required"))?;
                 for c in list {
                     let id = c["action_id"]
                         .as_str()
+                        .filter(|s| !s.trim().is_empty())
                         .ok_or_else(|| err("counterfactual action_id required"))?;
-                    cf.insert(
-                        id.to_string(),
-                        num(c, "outcome_value")? * num_or(c, "probability", 1.0)?,
-                    );
+                    if !acts.iter().any(|a| a.id == id) {
+                        return Err(err(format!("counterfactual for unknown action {id}")));
+                    }
+                    let probability = num_or(c, "probability", 1.0)?;
+                    if !(0.0..=1.0).contains(&probability) {
+                        return Err(err("counterfactual probability must be in [0, 1]"));
+                    }
+                    let contribution = num(c, "outcome_value")? * probability;
+                    if !contribution.is_finite() {
+                        return Err(err("counterfactual contribution is not finite"));
+                    }
+                    if cf.insert(id.to_string(), contribution).is_some() {
+                        return Err(err(format!("duplicate counterfactual for action {id}")));
+                    }
                 }
+            }
+            if acts.is_empty() {
+                return Ok(serde_json::json!({"weights": {}, "n_actions": 0}));
             }
             let vals: Vec<(String, f64)> = acts
                 .iter()
@@ -99,6 +121,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     )
                 })
                 .collect();
+            if vals.iter().any(|(_, v)| !v.is_finite()) {
+                return Err(err("strategy value is not finite"));
+            }
             let best = vals
                 .iter()
                 .map(|(_, v)| *v)

@@ -63,20 +63,47 @@ fn rate(temp_k: f64, input: &Value) -> Result<f64, OrganelleError> {
             "temperature must be Kelvin-positive and rho_25 non-negative",
         ));
     }
+    if r <= 0.0 {
+        return Err(err("r_cal must be positive"));
+    }
+    if t_low <= 0.0 || t_high <= 0.0 || t_low >= t_high {
+        return Err(err(
+            "t_low/t_high must be Kelvin-positive with t_low < t_high",
+        ));
+    }
     let numerator = rho * (temp_k / K25) * ((dha / r) * ((1.0 / K25) - (1.0 / temp_k))).exp();
     let low = ((dhl / r) * ((1.0 / t_low) - (1.0 / temp_k))).exp();
     let high = ((dhh / r) * ((1.0 / t_high) - (1.0 / temp_k))).exp();
-    Ok(numerator / (1.0 + low + high))
+    let rate = numerator / (1.0 + low + high);
+    if !rate.is_finite() || rate < 0.0 {
+        return Err(err("rate is not finite"));
+    }
+    Ok(rate)
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
-        "c_to_k" => Ok(serde_json::json!({"kelvin": num(input, "celsius")? + 273.15})),
+        "c_to_k" => {
+            let celsius = num(input, "celsius")?;
+            if celsius < -273.15 {
+                return Err(err("celsius below absolute zero"));
+            }
+            Ok(serde_json::json!({"kelvin": celsius + 273.15}))
+        }
         "rate" => Ok(serde_json::json!({"rate": rate(num(input, "temp_k")?, input)?})),
         "activity" => {
             let temp_c = num(input, "temp_c")?;
             let low_c = num_or(input, "low_c", 5.0)?;
             let high_c = num_or(input, "high_c", 40.0)?;
-            let samples = input["samples"].as_i64().unwrap_or(141);
+            if low_c < -273.15 || high_c <= low_c {
+                return Err(err("activity range must satisfy -273.15 <= low_c < high_c"));
+            }
+            let samples = match input.get("samples") {
+                None => 141i64,
+                Some(v) => v
+                    .as_i64()
+                    .filter(|n| (2..=1_000_000).contains(n))
+                    .ok_or_else(|| err("samples must be an integer in [2, 1000000]"))?,
+            };
             let mut p = input.clone();
             p["t_low"] = serde_json::json!(low_c + 273.15);
             p["t_high"] = serde_json::json!(high_c + 273.15);

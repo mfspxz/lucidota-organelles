@@ -58,8 +58,13 @@ pub fn integrate_strike(
     area: f64,
     v0: f64,
 ) -> Result<(f64, f64, f64), OrganelleError> {
-    if dt <= 0.0 || m <= 0.0 || cd < 0.0 || rho < 0.0 || area < 0.0 {
+    if dt <= 0.0 || m <= 0.0 || cd < 0.0 || rho < 0.0 || area < 0.0 || v0 < 0.0 {
         return Err(err("invalid strike parameters"));
+    }
+    if ![dt, m, cd, rho, area, v0].iter().all(|v| v.is_finite())
+        || force.iter().any(|f| !f.is_finite())
+    {
+        return Err(err("strike parameters must be finite"));
     }
     let (mut v, mut x, mut peak) = (v0, 0.0, v0);
     for f in force {
@@ -68,11 +73,16 @@ pub fn integrate_strike(
         x += v * dt;
         peak = peak.max(v);
     }
+    if ![v, x, peak].iter().all(|n| n.is_finite()) {
+        return Err(err("strike result is not finite"));
+    }
     Ok((v, x, peak))
 }
 pub fn pulse_force(peak_force: f64, steps: i64) -> Result<Vec<f64>, OrganelleError> {
-    if peak_force < 0.0 || steps <= 0 {
-        return Err(err("peak_force non-negative and steps positive required"));
+    if peak_force < 0.0 || !peak_force.is_finite() || !(1..=1_000_000).contains(&steps) {
+        return Err(err(
+            "peak_force non-negative and steps in [1, 1000000] required",
+        ));
     }
     let mid = (steps - 1) as f64 / 2.0;
     let denom = mid.max(1.0);
@@ -98,18 +108,22 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             num(input, "peak_force")?,
             input["steps"].as_i64().ok_or_else(|| err("steps required"))?)?})),
         "burst" => {
-            let steps = input["steps"].as_i64().unwrap_or(12);
-            let series = pulse_force(num(input, "urgency_force")?.max(0.0), steps)?;
-            let (_, x, _) = integrate_strike(
-                &series,
-                0.01,
-                1.0,
-                num(input, "cost_drag")?.max(0.0),
-                1.0,
-                1.0,
-                0.0,
-            )?;
-            Ok(serde_json::json!({"score": num(input, "work_value")? * x, "distance": x}))
+            let steps = match input.get("steps") {
+                None => 12i64,
+                Some(v) => v.as_i64().ok_or_else(|| err("steps must be an integer"))?,
+            };
+            let urgency = num(input, "urgency_force")?;
+            let cost_drag = num(input, "cost_drag")?;
+            if urgency < 0.0 || cost_drag < 0.0 {
+                return Err(err("urgency_force and cost_drag must be non-negative"));
+            }
+            let series = pulse_force(urgency, steps)?;
+            let (_, x, _) = integrate_strike(&series, 0.01, 1.0, cost_drag, 1.0, 1.0, 0.0)?;
+            let score = num(input, "work_value")? * x;
+            if !score.is_finite() {
+                return Err(err("burst score is not finite"));
+            }
+            Ok(serde_json::json!({"score": score, "distance": x}))
         }
         _ => Err(err(format!("unknown op {op}"))),
     }
