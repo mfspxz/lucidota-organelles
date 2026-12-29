@@ -42,7 +42,7 @@ fn bayes_marginal_posterior_entropy_log_to_prob() {
         "bayes",
         &json!({"prior": [0.5, 0.2], "likelihood": [0.9, 0.5],
                 "false_positive": 0.1,
-                "log_vals": [0.0, null, 0.6931471805599453]}),
+                "log_vals": [0.0, null, std::f64::consts::LN_2]}),
     )
     .unwrap();
     approx(&r["marginal"][0], 0.5);

@@ -36,11 +36,7 @@ fn step_series_changepoint_exact() {
     // No changepoint: segment cost 20 * 25 = 500, no penalty.
     assert_eq!(total_cost(&y, &[], 10.0), 500.0);
 
-    let r = handle_op(
-        "pelt",
-        &json!({"series": y, "penalty": 10.0, "min_seg": 2}),
-    )
-    .unwrap();
+    let r = handle_op("pelt", &json!({"series": y, "penalty": 10.0, "min_seg": 2})).unwrap();
     assert_eq!(r["changepoints"], json!([10]));
     assert_eq!(r["n"], 20);
     assert_eq!(r["total_cost"], 10.0);
@@ -80,8 +76,7 @@ fn pelt_matches_bruteforce_oracle_on_noisy_shifts() {
     assert_eq!(fast, pelt_bruteforce(&y, &cfg));
     assert!(!fast.is_empty());
     assert!(
-        (total_cost(&y, &fast, 5.0) - total_cost(&y, &pelt_bruteforce(&y, &cfg), 5.0)).abs()
-            < 1e-9
+        (total_cost(&y, &fast, 5.0) - total_cost(&y, &pelt_bruteforce(&y, &cfg), 5.0)).abs() < 1e-9
     );
 }
 

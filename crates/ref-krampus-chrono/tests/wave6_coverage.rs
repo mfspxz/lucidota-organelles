@@ -67,7 +67,7 @@ fn circadian_curve_normalized_and_empty() {
     assert_eq!(curve.len(), 4);
     assert!((curve[0] - 1.0).abs() < 1e-12, "{curve:?}");
     assert!(curve.iter().all(|v| (0.0..=1.0).contains(v)));
-    assert!(curve.iter().any(|v| *v == 0.0));
+    assert!(curve.contains(&0.0));
 
     let r = handle_op("circadian", &json!({"timestamps": [], "bins": 3})).unwrap();
     assert_eq!(r["curve"], json!([0.0, 0.0, 0.0]));

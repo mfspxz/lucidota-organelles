@@ -10,62 +10,98 @@ use serde_json::Value;
 use std::sync::Arc;
 
 #[allow(dead_code)]
-fn err(msg: impl Into<String>) -> OrganelleError { OrganelleError::new("rejected", msg) }
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("number array required"))?
-        .iter().map(|x| x.as_f64().filter(|f| f.is_finite())
-            .ok_or_else(|| err("finite numbers required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("number array required"))?
+        .iter()
+        .map(|x| {
+            x.as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| err("finite numbers required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key].as_f64().filter(|f| f.is_finite())
+    input[key]
+        .as_f64()
+        .filter(|f| f.is_finite())
         .ok_or_else(|| err(format!("{key} required (finite number)")))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
-    if input.get(key).is_none() { Ok(default) } else { num(input, key) }
+    if input.get(key).is_none() {
+        Ok(default)
+    } else {
+        num(input, key)
+    }
 }
 #[allow(dead_code)]
 fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     let a = f64_list(v)?;
-    if a.len() != 2 { return Err(err("point must be [x, y]")); }
+    if a.len() != 2 {
+        return Err(err("point must be [x, y]"));
+    }
     Ok((a[0], a[1]))
 }
 
 #[allow(dead_code)]
 fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("matrix (array of number arrays) required"))?
-        .iter().map(|r| f64_list(r)).collect()
+    v.as_array()
+        .ok_or_else(|| err("matrix (array of number arrays) required"))?
+        .iter()
+        .map(f64_list)
+        .collect()
 }
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("string array required"))?
-        .iter().map(|x| x.as_str().map(String::from)
-            .ok_or_else(|| err("string array required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("string array required"))?
+        .iter()
+        .map(|x| {
+            x.as_str()
+                .map(String::from)
+                .ok_or_else(|| err("string array required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key].as_str().map(String::from)
+    input[key]
+        .as_str()
+        .map(String::from)
         .ok_or_else(|| err(format!("{key} required (string)")))
 }
 #[allow(dead_code)]
 fn matvec(w: &[Vec<f64>], x: &[f64]) -> Vec<f64> {
-    w.iter().map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum()).collect()
+    w.iter()
+        .map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum())
+        .collect()
 }
 #[allow(dead_code)]
 fn matmul(a: &[Vec<f64>], b: &[Vec<f64>]) -> Vec<Vec<f64>> {
-    a.iter().map(|row| (0..b.first().map_or(0, |r| r.len()))
-        .map(|j| row.iter().zip(b).map(|(x, brow)| x * brow[j]).sum())
-        .collect()).collect()
+    a.iter()
+        .map(|row| {
+            (0..b.first().map_or(0, |r| r.len()))
+                .map(|j| row.iter().zip(b).map(|(x, brow)| x * brow[j]).sum())
+                .collect()
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn transpose(a: &[Vec<f64>]) -> Vec<Vec<f64>> {
     (0..a.first().map_or(0, |r| r.len()))
-        .map(|j| a.iter().map(|row| row[j]).collect()).collect()
+        .map(|j| a.iter().map(|row| row[j]).collect())
+        .collect()
 }
 #[allow(dead_code)]
-fn dot(a: &[f64], b: &[f64]) -> f64 { a.iter().zip(b).map(|(x, y)| x * y).sum() }
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
 
 // Civil-date <-> epoch conversion (Howard Hinnant algorithms).
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
@@ -90,17 +126,37 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 fn valid_date(y: i64, m: i64, d: i64) -> bool {
-    if !(1..=12).contains(&m) || d < 1 { return false; }
+    if !(1..=12).contains(&m) || d < 1 {
+        return false;
+    }
     let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
-    let dim = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let dim = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
     d <= dim[(m - 1) as usize]
 }
 fn epoch_to_iso(epoch: f64) -> String {
     let secs = epoch.floor() as i64;
-    let days = secs.div_euclid(86400); let rem = secs.rem_euclid(86400);
+    let days = secs.div_euclid(86400);
+    let rem = secs.rem_euclid(86400);
     let (y, m, d) = civil_from_days(days);
-    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
-            rem / 3600, (rem % 3600) / 60, rem % 60)
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
 }
 fn normalize_ws(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -109,50 +165,92 @@ fn month_name_re() -> regex::Regex {
     regex::Regex::new(r"(?i)\b(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+([0-3]?\d)(?:st|nd|rd|th)?,?\s+((?:20|19)\d{2})\b").unwrap()
 }
 fn parse_loose(raw: &str) -> Option<f64> {
-    let text = normalize_ws(raw.trim().trim_matches(
-        |c| matches!(c, '\'' | '"' | '`' | '[' | ']' | '(' | ')')));
-    if text.is_empty() { return None; }
+    let text = normalize_ws(
+        raw.trim()
+            .trim_matches(|c| matches!(c, '\'' | '"' | '`' | '[' | ']' | '(' | ')')),
+    );
+    if text.is_empty() {
+        return None;
+    }
     if let Some(c) = month_name_re().captures(&text) {
-        let months = ["jan","feb","mar","apr","may","jun","jul","aug","sep","oct","nov","dec"];
+        let months = [
+            "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+        ];
         let mname = c[1].to_lowercase();
         let m = months.iter().position(|&x| x == &mname[..3])? as i64 + 1;
         let (y, d) = (c[3].parse::<i64>().ok()?, c[2].parse::<i64>().ok()?);
-        if !valid_date(y, m, d) { return None; }
+        if !valid_date(y, m, d) {
+            return None;
+        }
         return Some(days_from_civil(y, m, d) as f64 * 86400.0);
     }
-    let mut cleaned = text.replace('_', "-").replace('/', "-");
+    let mut cleaned = text.replace(['_', '/'], "-");
     let subs: [(&str, &str); 3] = [
-        (r"^((?:20|19)\d{2}-\d{1,2}-\d{1,2})-(\d{2})(\d{2})(\d{2})$", "${1}T$2:$3:$4"),
-        (r"^((?:20|19)\d{2}-\d{1,2}-\d{1,2})-(\d{2})(\d{2})$", "${1}T$2:$3"),
-        (r"^((?:20|19)\d{2}-\d{1,2}-\d{1,2})\s+(\d{2})(\d{2})(\d{2})$", "${1}T$2:$3:$4"),
+        (
+            r"^((?:20|19)\d{2}-\d{1,2}-\d{1,2})-(\d{2})(\d{2})(\d{2})$",
+            "${1}T$2:$3:$4",
+        ),
+        (
+            r"^((?:20|19)\d{2}-\d{1,2}-\d{1,2})-(\d{2})(\d{2})$",
+            "${1}T$2:$3",
+        ),
+        (
+            r"^((?:20|19)\d{2}-\d{1,2}-\d{1,2})\s+(\d{2})(\d{2})(\d{2})$",
+            "${1}T$2:$3:$4",
+        ),
     ];
     for (pat, rep) in subs {
-        cleaned = regex::Regex::new(pat).unwrap()
-            .replace(&cleaned, rep).into_owned();
+        cleaned = regex::Regex::new(pat)
+            .unwrap()
+            .replace(&cleaned, rep)
+            .into_owned();
     }
     cleaned = cleaned.replace(' ', "T");
     if regex::Regex::new(r"^(?:20|19)\d{2}-\d{1,2}-\d{1,2}T\d{1,2}:?\d{2}(?::?\d{2})?")
-        .unwrap().is_match(&cleaned) {
+        .unwrap()
+        .is_match(&cleaned)
+    {
         cleaned = regex::Regex::new(r"T(\d{1,2})(\d{2})(\d{2})(Z|[+-]\d{2}:?\d{2})?$")
-            .unwrap().replace(&cleaned, "T$1:$2:$3${4}").into_owned();
+            .unwrap()
+            .replace(&cleaned, "T$1:$2:$3${4}")
+            .into_owned();
         cleaned = regex::Regex::new(r"T(\d{1,2})(\d{2})(Z|[+-]\d{2}:?\d{2})?$")
-            .unwrap().replace(&cleaned, "T$1:$2${3}").into_owned();
+            .unwrap()
+            .replace(&cleaned, "T$1:$2${3}")
+            .into_owned();
     }
     // fromisoformat subset: YYYY-MM-DD[THH:MM[:SS[.frac]]][offset]
     let cap = regex::Regex::new(
         r"^(\d{4})-(\d{1,2})-(\d{1,2})(?:T(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?)?(Z|[+-]\d{2}:?\d{2})?$")
         .unwrap().captures(&cleaned)?;
-    let (y, mo, d) = (cap[1].parse::<i64>().ok()?, cap[2].parse::<i64>().ok()?,
-                      cap[3].parse::<i64>().ok()?);
-    if !valid_date(y, mo, d) { return None; }
-    let (hh, mm, ss) = (cap.get(4).map(|m| m.as_str().parse::<i64>().unwrap_or(0)).unwrap_or(0),
-                        cap.get(5).map(|m| m.as_str().parse::<i64>().unwrap_or(0)).unwrap_or(0),
-                        cap.get(6).map(|m| m.as_str().parse::<i64>().unwrap_or(0)).unwrap_or(0));
-    if hh > 23 || mm > 59 || ss > 59 { return None; }
-    let frac: f64 = cap.get(7).map(|m| format!("0.{}", m.as_str())
-        .parse().unwrap_or(0.0)).unwrap_or(0.0);
-    let mut epoch = days_from_civil(y, mo, d) as f64 * 86400.0
-        + (hh * 3600 + mm * 60 + ss) as f64 + frac;
+    let (y, mo, d) = (
+        cap[1].parse::<i64>().ok()?,
+        cap[2].parse::<i64>().ok()?,
+        cap[3].parse::<i64>().ok()?,
+    );
+    if !valid_date(y, mo, d) {
+        return None;
+    }
+    let (hh, mm, ss) = (
+        cap.get(4)
+            .map(|m| m.as_str().parse::<i64>().unwrap_or(0))
+            .unwrap_or(0),
+        cap.get(5)
+            .map(|m| m.as_str().parse::<i64>().unwrap_or(0))
+            .unwrap_or(0),
+        cap.get(6)
+            .map(|m| m.as_str().parse::<i64>().unwrap_or(0))
+            .unwrap_or(0),
+    );
+    if hh > 23 || mm > 59 || ss > 59 {
+        return None;
+    }
+    let frac: f64 = cap
+        .get(7)
+        .map(|m| format!("0.{}", m.as_str()).parse().unwrap_or(0.0))
+        .unwrap_or(0.0);
+    let mut epoch =
+        days_from_civil(y, mo, d) as f64 * 86400.0 + (hh * 3600 + mm * 60 + ss) as f64 + frac;
     if let Some(off) = cap.get(8) {
         let o = off.as_str();
         if o != "Z" {
@@ -166,117 +264,188 @@ fn parse_loose(raw: &str) -> Option<f64> {
     Some(epoch)
 }
 #[derive(Clone)]
-struct Cand { epoch: f64, source: String, raw: String, priority: i64, conf: i64 }
+struct Cand {
+    epoch: f64,
+    source: String,
+    raw: String,
+    priority: i64,
+    conf: i64,
+}
 fn cand_json(c: &Cand) -> Value {
     serde_json::json!({"timestamp_epoch": c.epoch, "iso": epoch_to_iso(c.epoch),
         "source": c.source, "raw": c.raw, "priority": c.priority,
         "confidence_bps": c.conf})
 }
-fn candidates(path: &str, text_sample: &str, mtime: Option<f64>,
-              birthtime: Option<f64>) -> Vec<Cand> {
+fn candidates(
+    path: &str,
+    text_sample: &str,
+    mtime: Option<f64>,
+    birthtime: Option<f64>,
+) -> Vec<Cand> {
     let mut out: Vec<Cand> = Vec::new();
-    let mut add = |out: &mut Vec<Cand>, source: &str, raw: &str,
-                   priority: i64, conf: i64| {
+    let add = |out: &mut Vec<Cand>, source: &str, raw: &str, priority: i64, conf: i64| {
         if let Some(epoch) = parse_loose(raw) {
-            out.push(Cand { epoch, source: source.into(), raw: raw.into(),
-                            priority, conf });
+            out.push(Cand {
+                epoch,
+                source: source.into(),
+                raw: raw.into(),
+                priority,
+                conf,
+            });
         }
     };
     let sample: String = text_sample.chars().take(256_000).collect();
     let fm = regex::Regex::new(r"(?im)^\s*(?:date|created|created_at|created at|generated|timestamp|time|filed|updated|modified)\s*[:=]\s*[\x22']?((?:20|19)\d{2}[-_/]\d{1,2}[-_/]\d{1,2}(?:[T\s_]\d{1,2}:?\d{2}(?::?\d{2})?(?:\s?(?:Z|[+-]\d{2}:?\d{2}))?)?)").unwrap();
     for c in fm.captures_iter(&sample) {
         add(&mut out, "content_frontmatter", &c[1], 10, 9500);
-        if out.len() >= 8 { break; }
+        if out.len() >= 8 {
+            break;
+        }
     }
     // Python lookarounds (?<!\d)/(?!\d) emulated by boundary checks.
     let bounded = |s: &str, start: usize, end: usize| {
-        let before_ok = start == 0
-            || !s[..start].chars().last().unwrap().is_ascii_digit();
-        let after_ok = end >= s.len()
-            || !s[end..].chars().next().unwrap().is_ascii_digit();
+        let before_ok = start == 0 || !s[..start].chars().last().unwrap().is_ascii_digit();
+        let after_ok = end >= s.len() || !s[end..].chars().next().unwrap().is_ascii_digit();
         before_ok && after_ok
     };
-    let path_iso = regex::Regex::new(r"((?:20|19)\d{2}[-_/]\d{1,2}[-_/]\d{1,2}(?:[T\s_-]\d{1,2}:?\d{2}(?::?\d{2})?)?)").unwrap();
+    let path_iso = regex::Regex::new(
+        r"((?:20|19)\d{2}[-_/]\d{1,2}[-_/]\d{1,2}(?:[T\s_-]\d{1,2}:?\d{2}(?::?\d{2})?)?)",
+    )
+    .unwrap();
     let has_time_re = regex::Regex::new(r"[T\s_-]\d{1,2}:?\d{2}").unwrap();
     for c in path_iso.captures_iter(path) {
         let m = c.get(1).unwrap();
-        if !bounded(path, m.start(), m.end()) { continue; }
+        if !bounded(path, m.start(), m.end()) {
+            continue;
+        }
         let raw = m.as_str();
         let has_time = has_time_re.is_match(raw);
-        add(&mut out, "path_iso", raw, if has_time { 20 } else { 32 },
-            if has_time { 8800 } else { 8200 });
+        add(
+            &mut out,
+            "path_iso",
+            raw,
+            if has_time { 20 } else { 32 },
+            if has_time { 8800 } else { 8200 },
+        );
     }
-    let compact = regex::Regex::new(r"((?:20|19)\d{2})(\d{2})(\d{2})(?:[T_-]?(\d{2})(\d{2})(\d{2})?)?Z?").unwrap();
+    let compact =
+        regex::Regex::new(r"((?:20|19)\d{2})(\d{2})(\d{2})(?:[T_-]?(\d{2})(\d{2})(\d{2})?)?Z?")
+            .unwrap();
     for c in compact.captures_iter(path) {
         let m = c.get(0).unwrap();
-        if !bounded(path, m.start(), m.end()) { continue; }
+        if !bounded(path, m.start(), m.end()) {
+            continue;
+        }
         let (y, mo, day) = (&c[1], &c[2], &c[3]);
         let (hh, mm, ss) = (c.get(4), c.get(5), c.get(6));
         let raw = if let (Some(h), Some(mi)) = (hh, mm) {
-            format!("{y}-{mo}-{day}T{}:{}:{}", h.as_str(), mi.as_str(),
-                    ss.map(|s| s.as_str()).unwrap_or("00"))
-        } else { format!("{y}-{mo}-{day}") };
+            format!(
+                "{y}-{mo}-{day}T{}:{}:{}",
+                h.as_str(),
+                mi.as_str(),
+                ss.map(|s| s.as_str()).unwrap_or("00")
+            )
+        } else {
+            format!("{y}-{mo}-{day}")
+        };
         let timed = hh.is_some() && mm.is_some();
-        add(&mut out, "path_compact", &raw, if timed { 22 } else { 33 },
-            if timed { 8500 } else { 8000 });
+        add(
+            &mut out,
+            "path_compact",
+            &raw,
+            if timed { 22 } else { 33 },
+            if timed { 8500 } else { 8000 },
+        );
     }
     let inline = regex::Regex::new(r"\b((?:20|19)\d{2}[-_/]\d{1,2}[-_/]\d{1,2}(?:[T\s_]\d{1,2}:?\d{2}(?::?\d{2})?(?:\s?(?:Z|[+-]\d{2}:?\d{2}))?)?)\b").unwrap();
     for c in inline.captures_iter(&sample) {
         let raw = &c[1];
         let has_time = has_time_re.is_match(raw);
-        add(&mut out, "content_inline_iso", raw,
-            if has_time { 28 } else { 30 }, 7200);
-        if out.len() >= 64 { break; }
+        add(
+            &mut out,
+            "content_inline_iso",
+            raw,
+            if has_time { 28 } else { 30 },
+            7200,
+        );
+        if out.len() >= 64 {
+            break;
+        }
     }
     for c in month_name_re().find_iter(&sample) {
         add(&mut out, "content_month_name", c.as_str(), 35, 6200);
-        if out.len() >= 96 { break; }
+        if out.len() >= 96 {
+            break;
+        }
     }
     if let Some(b) = birthtime {
         if b > 0.0 {
-            out.push(Cand { epoch: b, source: "os_birthtime".into(),
-                raw: format!("{b}"), priority: 80, conf: 5000 });
+            out.push(Cand {
+                epoch: b,
+                source: "os_birthtime".into(),
+                raw: format!("{b}"),
+                priority: 80,
+                conf: 5000,
+            });
         }
     }
     if let Some(mt) = mtime {
-        out.push(Cand { epoch: mt, source: "os_mtime".into(),
-            raw: format!("{mt}"), priority: 90, conf: 3500 });
+        out.push(Cand {
+            epoch: mt,
+            source: "os_mtime".into(),
+            raw: format!("{mt}"),
+            priority: 90,
+            conf: 3500,
+        });
     }
     out
 }
 fn circadian(timestamps: &[f64], bins: usize, sigma: f64) -> Result<Vec<f64>, OrganelleError> {
-    if bins == 0 { return Err(err("bins must be positive")); }
-    if timestamps.is_empty() { return Ok(vec![0.0; bins]); }
+    if bins == 0 {
+        return Err(err("bins must be positive"));
+    }
+    if timestamps.is_empty() {
+        return Ok(vec![0.0; bins]);
+    }
     let mut counts = vec![0.0; bins];
     for &ts in timestamps {
         let rem = ts.rem_euclid(86400.0);
         let minutes = rem / 60.0;
-        let idx = ((minutes / (1440.0 / bins as f64)).floor() as i64)
-            .clamp(0, bins as i64 - 1) as usize;
+        let idx =
+            ((minutes / (1440.0 / bins as f64)).floor() as i64).clamp(0, bins as i64 - 1) as usize;
         counts[idx] += 1.0;
     }
     // scipy gaussian_filter1d(mode="wrap") on tripled counts, truncate=4.
     let radius = (4.0 * sigma + 0.5) as i64;
     let mut weights: Vec<f64> = (-radius..=radius)
-        .map(|x| (-0.5 / (sigma * sigma) * (x * x) as f64).exp()).collect();
+        .map(|x| (-0.5 / (sigma * sigma) * (x * x) as f64).exp())
+        .collect();
     let wsum: f64 = weights.iter().sum();
-    for w in weights.iter_mut() { *w /= wsum; }
-    let tripled: Vec<f64> = counts.iter().chain(&counts).chain(&counts)
-        .copied().collect();
+    for w in weights.iter_mut() {
+        *w /= wsum;
+    }
+    let tripled: Vec<f64> = counts
+        .iter()
+        .chain(&counts)
+        .chain(&counts)
+        .copied()
+        .collect();
     let mut smooth = vec![0.0; bins];
-    for i in 0..bins {
+    for (i, slot) in smooth.iter_mut().enumerate() {
         let center = bins + i;
         let mut acc = 0.0;
         for (wi, &w) in weights.iter().enumerate() {
             let pos = center as i64 + (wi as i64 - radius);
             acc += w * tripled[pos.rem_euclid(tripled.len() as i64) as usize];
         }
-        smooth[i] = acc;
+        *slot = acc;
     }
     let min = smooth.iter().copied().fold(f64::INFINITY, f64::min);
     let max = smooth.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let span = max - min;
-    Ok(smooth.iter().map(|v| (v - min) / if span != 0.0 { span } else { 1.0 })
+    Ok(smooth
+        .iter()
+        .map(|v| (v - min) / if span != 0.0 { span } else { 1.0 })
         .collect())
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
@@ -291,8 +460,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "candidates" | "file_date" => {
             let path = text_of(input, "path")?;
             let text = input["text"].as_str().unwrap_or("");
-            let cands = candidates(&path, text,
-                input["mtime"].as_f64(), input["birthtime"].as_f64());
+            let cands = candidates(
+                &path,
+                text,
+                input["mtime"].as_f64(),
+                input["birthtime"].as_f64(),
+            );
             if op == "candidates" {
                 return Ok(serde_json::json!({"candidates":
                     cands.iter().map(cand_json).collect::<Vec<_>>()}));
@@ -303,8 +476,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     "raw": "", "confidence_bps": 0}));
             }
             let mut sorted = cands.clone();
-            sorted.sort_by(|a, b| (a.priority, a.epoch)
-                .partial_cmp(&(b.priority, b.epoch)).unwrap());
+            sorted.sort_by(|a, b| {
+                (a.priority, a.epoch)
+                    .partial_cmp(&(b.priority, b.epoch))
+                    .unwrap()
+            });
             let best = &sorted[0];
             Ok(serde_json::json!({"timestamp_epoch": best.epoch,
                 "iso": epoch_to_iso(best.epoch), "source": best.source,
@@ -322,31 +498,46 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let dq = num_or(input, "dead_quantile", 0.30)?;
             let a = circadian(&f64_list(&input["a_times"])?, bins, 1.35)?;
             let b = circadian(&f64_list(&input["b_times"])?, bins, 1.35)?;
-            let (ma, mb) = (a.iter().sum::<f64>() / bins as f64,
-                            b.iter().sum::<f64>() / bins as f64);
-            let (va, vb) = (a.iter().map(|x| (x - ma).powi(2)).sum::<f64>(),
-                            b.iter().map(|x| (x - mb).powi(2)).sum::<f64>());
-            let corr = if va == 0.0 || vb == 0.0 { 0.0 } else {
-                a.iter().zip(&b).map(|(x, y)| (x - ma) * (y - mb)).sum::<f64>()
+            let (ma, mb) = (
+                a.iter().sum::<f64>() / bins as f64,
+                b.iter().sum::<f64>() / bins as f64,
+            );
+            let (va, vb) = (
+                a.iter().map(|x| (x - ma).powi(2)).sum::<f64>(),
+                b.iter().map(|x| (x - mb).powi(2)).sum::<f64>(),
+            );
+            let corr = if va == 0.0 || vb == 0.0 {
+                0.0
+            } else {
+                a.iter()
+                    .zip(&b)
+                    .map(|(x, y)| (x - ma) * (y - mb))
+                    .sum::<f64>()
                     / (va * vb).sqrt()
             };
             let quantile = |v: &[f64], q: f64| {
                 let mut s = v.to_vec();
                 s.sort_by(|x, y| x.partial_cmp(y).unwrap());
                 let pos = q * (s.len() - 1) as f64;
-                let lo = pos.floor() as usize; let hi = pos.ceil() as usize;
+                let lo = pos.floor() as usize;
+                let hi = pos.ceil() as usize;
                 s[lo] + (s[hi] - s[lo]) * (pos - lo as f64)
             };
             let (qa, qb) = (quantile(&a, dq), quantile(&b, dq));
             let dead_a: Vec<bool> = a.iter().map(|x| *x <= qa).collect();
             let dead_b: Vec<bool> = b.iter().map(|x| *x <= qb).collect();
-            let inter = dead_a.iter().zip(&dead_b)
-                .filter(|(x, y)| **x && **y).count() as f64;
-            let union = dead_a.iter().zip(&dead_b)
-                .filter(|(x, y)| **x || **y).count() as f64;
+            let inter = dead_a
+                .iter()
+                .zip(&dead_b)
+                .filter(|(x, y)| **x && **y)
+                .count() as f64;
+            let union = dead_a
+                .iter()
+                .zip(&dead_b)
+                .filter(|(x, y)| **x || **y)
+                .count() as f64;
             let overlap = inter / union.max(1.0);
-            let score = (100.0 * (0.68 * ((corr + 1.0) / 2.0) + 0.32 * overlap))
-                .clamp(0.0, 100.0);
+            let score = (100.0 * (0.68 * ((corr + 1.0) / 2.0) + 0.32 * overlap)).clamp(0.0, 100.0);
             Ok(serde_json::json!({"curve_a": a, "curve_b": b,
                 "dead_mask_a": dead_a, "dead_mask_b": dead_b,
                 "pearson_r": corr, "dead_zone_overlap": overlap, "score": score}))
@@ -358,27 +549,84 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
-        name: "krampus-chrono".to_string(), codon: "kh".to_string(),
-        version: "1.0.0".to_string(), description: "Reference Krampus chrono date extraction organelle (ALGOS krampus_chrono.py port)".to_string(),
-        contracts: vec![Contract { op: "parse".to_string(), description: "Parse loose datetime to UTC epoch/iso".to_string(), input_schema: serde_json::json!({"type":"object","required":["raw"]}), mutation_class: None, required_capability: None },
-Contract { op: "candidates".to_string(), description: "Date candidates from path+text (OS times supplied)".to_string(), input_schema: serde_json::json!({"type":"object","required":["path"]}), mutation_class: None, required_capability: None },
-Contract { op: "file_date".to_string(), description: "Best date candidate by priority then earliest".to_string(), input_schema: serde_json::json!({"type":"object","required":["path"]}), mutation_class: None, required_capability: None },
-Contract { op: "circadian".to_string(), description: "Normalized circadian activity curve".to_string(), input_schema: serde_json::json!({"type":"object","required":["timestamps"]}), mutation_class: None, required_capability: None },
-Contract { op: "circadian_match".to_string(), description: "Circadian match metrics".to_string(), input_schema: serde_json::json!({"type":"object","required":["a_times", "b_times"]}), mutation_class: None, required_capability: None }],
-        authority: Authority { mutation_class: MutationClass::ReadOnly,
-            declared_valence: Valence::Proven, required_capability: None,
-            granted_capabilities: vec![] },
+        name: "krampus-chrono".to_string(),
+        codon: "kh".to_string(),
+        version: "1.0.0".to_string(),
+        description:
+            "Reference Krampus chrono date extraction organelle (ALGOS krampus_chrono.py port)"
+                .to_string(),
+        contracts: vec![
+            Contract {
+                op: "parse".to_string(),
+                description: "Parse loose datetime to UTC epoch/iso".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["raw"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "candidates".to_string(),
+                description: "Date candidates from path+text (OS times supplied)".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["path"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "file_date".to_string(),
+                description: "Best date candidate by priority then earliest".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["path"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "circadian".to_string(),
+                description: "Normalized circadian activity curve".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["timestamps"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "circadian_match".to_string(),
+                description: "Circadian match metrics".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["a_times", "b_times"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+        ],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
         transports: Transport::all().to_vec(),
-        receipt_policy: ReceiptPolicy { content_addressed: true,
-            algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
     }
 }
-pub struct Wrapped { manifest: OrganelleManifest }
-pub fn organelle() -> Arc<dyn Organelle> { Arc::new(Wrapped { manifest: manifest() }) }
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
 impl Organelle for Wrapped {
-    fn manifest(&self) -> OrganelleManifest { self.manifest.clone() }
-    fn handle(&self, _ctx: &CallContext, _host: &dyn HostRef, op: &str, input: Value)
-        -> Result<Value, OrganelleError> { handle_op(op, &input) }
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
 }
 #[cfg(test)]
 mod tests {
