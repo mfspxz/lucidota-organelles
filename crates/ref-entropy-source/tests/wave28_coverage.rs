@@ -22,16 +22,10 @@ fn exact_lengths_and_hex_shape() {
 
 #[test]
 fn max_boundary_accepted_oversize_rejected() {
-    let out = call("fill", json!({"len":ref_entropy_source::MAX_FILL_BYTES})).unwrap();
-    assert_eq!(
-        out["bytes_hex"].as_str().unwrap().len(),
-        ref_entropy_source::MAX_FILL_BYTES * 2
-    );
-    assert!(call(
-        "fill",
-        json!({"len":ref_entropy_source::MAX_FILL_BYTES + 1})
-    )
-    .is_err());
+    assert_eq!(ref_entropy_source::MAX_FILL_BYTES, 65_536);
+    let out = call("fill", json!({"len":65_536})).unwrap();
+    assert_eq!(out["bytes_hex"].as_str().unwrap().len(), 65_536 * 2);
+    assert!(call("fill", json!({"len":65_537})).is_err());
 }
 
 #[test]
