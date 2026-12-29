@@ -42,7 +42,7 @@ fn unknown_op_and_mistyped_threshold() {
 }
 #[test]
 fn unbounded_pairs_and_edges_rejected() {
-    let pairs: Vec<Vec<f64>> = (0..100_001).map(|_| vec![0.0, 1.0, 5.0]).collect();
+    let pairs: Vec<serde_json::Value> = (0..100_001).map(|_| json!([0, 1, 5.0])).collect();
     assert!(handle_op("cluster", &json!({"n": 2, "pairs": pairs, "threshold": 2})).is_err());
     let edges: Vec<Vec<u64>> = (0..100_001).map(|_| vec![0, 1]).collect();
     assert!(handle_op("components", &json!({"n": 2, "edges": edges})).is_err());
