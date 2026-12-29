@@ -88,10 +88,26 @@ const LENSES: [(&str, &str); 5] = [
         "Operational-proportionality:",
     ),
 ];
+fn opt_string(input: &Value, key: &str) -> Result<Value, OrganelleError> {
+    match input.get(key) {
+        None | Some(Value::Null) => Ok(Value::Null),
+        Some(Value::String(s)) => Ok(Value::String(s.clone())),
+        Some(_) => Err(err(format!("{key} must be a string"))),
+    }
+}
+
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "audit" => {
             let text = text_of(input, "text")?;
+            let subject_id = opt_string(input, "id")?;
+            let title = opt_string(input, "title")?;
+            let path = opt_string(input, "path")?;
+            let exists = match input.get("exists") {
+                None | Some(Value::Null) => true,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return Err(err("exists must be a boolean")),
+            };
             let low = text.to_lowercase();
             let mut present: Vec<&str> = LENSES
                 .iter()
@@ -115,24 +131,50 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 && low.contains("local operator instruction")
                 && low.contains("not an established external");
             Ok(
-                serde_json::json!({"subject_id":input["id"],"title":input["title"],"path":input["path"],
-   "exists":input["exists"].as_bool().unwrap_or(true),
+                serde_json::json!({"subject_id":subject_id,"title":title,"path":path,
+   "exists":exists,
    "has_claim_discipline_section":has_section,"declares_abba3_5_local":declares,
    "present_lenses":present,"missing_lenses":missing}),
             )
         }
         "report" => {
-            let rows = input["rows"].as_array().cloned().unwrap_or_default();
+            let rows = input["rows"].as_array().ok_or_else(|| err("rows array"))?;
+            let known: Vec<&str> = LENSES.iter().map(|(n, _)| *n).collect();
+            let mut seen_paths = std::collections::HashSet::new();
             let mut errors = Vec::new();
-            for r in &rows {
-                let path = r["path"].as_str().unwrap_or("");
-                if !r["has_claim_discipline_section"].as_bool().unwrap_or(false) {
+            for r in rows {
+                if !r.is_object() {
+                    return Err(err("row object required"));
+                }
+                let path = r["path"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| err("row path required (string)"))?;
+                if !seen_paths.insert(path.to_string()) {
+                    return Err(err("duplicate row path"));
+                }
+                let has_section = r["has_claim_discipline_section"]
+                    .as_bool()
+                    .ok_or_else(|| err("has_claim_discipline_section required (boolean)"))?;
+                let declares = r["declares_abba3_5_local"]
+                    .as_bool()
+                    .ok_or_else(|| err("declares_abba3_5_local required (boolean)"))?;
+                let missing = str_list(&r["missing_lenses"])?;
+                let mut seen_lenses = std::collections::HashSet::new();
+                for lens in &missing {
+                    if !known.contains(&lens.as_str()) {
+                        return Err(err(format!("unknown lens {lens}")));
+                    }
+                    if !seen_lenses.insert(lens.clone()) {
+                        return Err(err(format!("duplicate lens {lens}")));
+                    }
+                }
+                if !has_section {
                     errors.push(format!("missing_claim_discipline:{path}"));
                 }
-                if !r["declares_abba3_5_local"].as_bool().unwrap_or(false) {
+                if !declares {
                     errors.push(format!("missing_abba3_5_local_label:{path}"));
                 }
-                let missing = str_list(&r["missing_lenses"]).unwrap_or_default();
                 if !missing.is_empty() {
                     errors.push(format!(
                         "missing_required_lenses:{path}:{}",
@@ -140,7 +182,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     ));
                 }
             }
-            let expected = input["expected_count"].as_u64().unwrap_or(20) as usize;
+            let expected = match input.get("expected_count") {
+                None | Some(Value::Null) => 20usize,
+                Some(v) => v
+                    .as_u64()
+                    .ok_or_else(|| err("expected_count must be a non-negative integer"))?
+                    as usize,
+            };
             Ok(
                 serde_json::json!({"schema":"lucidota.rfc_claim_discipline.v1",
    "passed":errors.is_empty()&&rows.len()==expected,

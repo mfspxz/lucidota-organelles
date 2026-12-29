@@ -87,18 +87,33 @@ fn canon_config(c: &str) -> Result<String, OrganelleError> {
         Err(_) => t.to_string(),
     })
 }
+fn nonblank(input: &Value, key: &str) -> Result<String, OrganelleError> {
+    let v = text_of(input, key)?;
+    if v.trim().is_empty() {
+        return Err(err(format!("{key} required (non-blank string)")));
+    }
+    Ok(v)
+}
+
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "canonical_key" => Ok(
-            serde_json::json!({"model":text_of(input,"model")?.trim().to_lowercase(),
+            serde_json::json!({"model":nonblank(input,"model")?.trim().to_lowercase(),
    "config":canon_config(&text_of(input,"config")?)?}),
         ),
         "group_by_hash" => {
             let mut map: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+            let mut seen_chunks = std::collections::HashSet::new();
             for r in input["refs"].as_array().ok_or_else(|| err("refs array"))? {
-                map.entry(r["content_sha256"].as_str().unwrap_or("").into())
-                    .or_default()
-                    .push(r["chunk_id"].as_str().unwrap_or("").into());
+                if !r.is_object() {
+                    return Err(err("ref object required"));
+                }
+                let hash = nonblank(r, "content_sha256")?;
+                let chunk = nonblank(r, "chunk_id")?;
+                if !seen_chunks.insert(chunk.clone()) {
+                    return Err(err("duplicate chunk_id"));
+                }
+                map.entry(hash).or_default().push(chunk);
             }
             let tasks:Vec<Value>=map.into_iter().map(|(h,mut m)|{m.sort();
    serde_json::json!({"content_sha256":h,"rep_chunk_id":m.first().cloned().unwrap_or_default(),"members":m})}).collect();
@@ -106,12 +121,28 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "fan_out" => {
             let members = str_list(&input["members"])?;
+            let mut seen = std::collections::HashSet::new();
+            for m in &members {
+                if m.trim().is_empty() {
+                    return Err(err("members must be non-blank strings"));
+                }
+                if !seen.insert(m.clone()) {
+                    return Err(err("duplicate member"));
+                }
+            }
+            let rep = nonblank(input, "rep_chunk_id")?;
+            if !members.contains(&rep) {
+                return Err(err("rep_chunk_id must be a member"));
+            }
+            let hash = nonblank(input, "content_sha256")?;
+            let model = nonblank(input, "model")?;
+            let config = nonblank(input, "config")?;
             let rows: Vec<Value> = members
                 .iter()
                 .map(|m| {
                     serde_json::json!({
-   "chunk_id":m,"content_sha256":input["content_sha256"],"model":input["model"],
-   "config":input["config"],"rep_chunk_id":input["rep_chunk_id"],
+   "chunk_id":m,"content_sha256":hash,"model":model,
+   "config":config,"rep_chunk_id":rep,
    "state":"embedded","queue_from":"blocked"})
                 })
                 .collect();
@@ -119,7 +150,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "is_filtered" => {
             let text = text_of(input, "text")?;
-            let scope = input["scope"].as_str().unwrap_or("whitespace");
+            let scope = text_of(input, "scope")?;
+            if scope != "whitespace" && scope != "separators" {
+                return Err(err("scope must be whitespace or separators"));
+            }
             let filtered = text.trim().is_empty()
                 || (scope == "separators" && {
                     let t = text.trim();

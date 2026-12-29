@@ -75,22 +75,31 @@ fn sha256_hex(b: &[u8]) -> String {
         .collect()
 }
 
+fn pos_int(input: &Value, key: &str) -> Result<u64, OrganelleError> {
+    input[key]
+        .as_u64()
+        .filter(|&v| v > 0 && v <= i64::MAX as u64)
+        .ok_or_else(|| err(format!("{key} required (positive integer)")))
+}
+fn nonneg_int(v: &Value, what: &str) -> Result<u64, OrganelleError> {
+    v.as_u64()
+        .filter(|&x| x <= i64::MAX as u64)
+        .ok_or_else(|| err(format!("{what} required (non-negative integer)")))
+}
+
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "sliding_window" => {
             let text = text_of(input, "text")?;
-            let window = input["window"].as_u64().unwrap_or(12000) as usize;
-            let step = (input["step"].as_u64().unwrap_or(8000) as usize).max(1);
-            if window == 0 {
-                return Err(err("window > 0"));
-            }
+            let window = pos_int(input, "window")? as usize;
+            let step = pos_int(input, "step")? as usize;
             let chars: Vec<char> = text.chars().collect();
             let total = chars.len();
             let mut seen = std::collections::HashSet::new();
             let mut chunks = Vec::new();
             let (mut pos, mut cid, mut skipped) = (0usize, 0usize, 0usize);
             while pos < total {
-                let end = (pos + window).min(total);
+                let end = pos.saturating_add(window).min(total);
                 let slice: String = chars[pos..end].iter().collect();
                 let key = sha256_hex(
                     slice
@@ -104,7 +113,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     if end == total {
                         break;
                     }
-                    pos += step;
+                    pos = pos.saturating_add(step);
                     continue;
                 }
                 seen.insert(key);
@@ -113,31 +122,51 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 if end == total {
                     break;
                 }
-                pos += step;
+                pos = pos.saturating_add(step);
             }
             Ok(serde_json::json!({"chunks":chunks,"skipped_duplicates":skipped}))
         }
         "char_to_file_line" => {
-            let pos = input["char_pos"].as_i64().unwrap_or(0);
-            let geo = input["geometry"].as_array().cloned().unwrap_or_default();
-            let (mut lo, mut hi) = (0isize, geo.len() as isize - 1);
+            let pos = nonneg_int(&input["char_pos"], "char_pos")?;
+            let geo = input["geometry"]
+                .as_array()
+                .ok_or_else(|| err("geometry array"))?;
+            // Validate the sorted, non-overlapping, end-exclusive spans the
+            // binary search assumes; malformed geometry used to silently
+            // resolve to the wrong file or "unknown".
+            let mut spans: Vec<(u64, u64, String, u64)> = Vec::new();
+            for g in geo {
+                if !g.is_object() {
+                    return Err(err("geometry entry object required"));
+                }
+                let file = g["file"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| err("geometry file required (string)"))?;
+                let start = nonneg_int(&g["char_start"], "char_start")?;
+                let end = nonneg_int(&g["char_end"], "char_end")?;
+                let lines = pos_int(g, "line_count")?;
+                if start >= end {
+                    return Err(err("geometry char_start < char_end required"));
+                }
+                if let Some(prev) = spans.last() {
+                    if start < prev.1 {
+                        return Err(err("geometry spans must be sorted and non-overlapping"));
+                    }
+                }
+                spans.push((start, end, file.to_string(), lines));
+            }
+            let (mut lo, mut hi) = (0isize, spans.len() as isize - 1);
             while lo <= hi {
                 let mid = ((lo + hi) / 2) as usize;
-                let g = &geo[mid];
-                let (s, e) = (
-                    g["char_start"].as_i64().unwrap_or(0),
-                    g["char_end"].as_i64().unwrap_or(0),
-                );
-                if pos < s {
+                let (s, e, file, lines) = &spans[mid];
+                if pos < *s {
                     hi = mid as isize - 1;
-                } else if pos > e {
+                } else if pos >= *e {
                     lo = mid as isize + 1;
                 } else {
-                    let line = ((pos - s) as f64 / ((e - s).max(1)) as f64
-                        * g["line_count"].as_f64().unwrap_or(0.0))
-                        as i64
-                        + 1;
-                    return Ok(serde_json::json!({"file":g["file"],"line":line}));
+                    let line = ((pos - s) as f64 / (e - s) as f64 * *lines as f64) as i64 + 1;
+                    return Ok(serde_json::json!({"file":file,"line":line}));
                 }
             }
             Ok(serde_json::json!({"file":"unknown","line":0}))
@@ -193,10 +222,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 ".mypy_cache",
             ];
             let paths = str_list(&input["paths"])?;
+            if paths.iter().any(|p| p.trim().is_empty()) {
+                return Err(err("paths must be non-blank strings"));
+            }
             let kept: Vec<String> = paths
                 .iter()
                 .filter(|p| {
-                    !p.split('/').any(|c| DIRS.contains(&c))
+                    !p.split(['/', '\\'])
+                        .any(|c| DIRS.contains(&c.to_lowercase().as_str()))
                         && !EXT.iter().any(|e| p.to_lowercase().ends_with(e))
                 })
                 .cloned()

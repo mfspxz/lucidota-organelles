@@ -75,22 +75,44 @@ fn sha256_hex(b: &[u8]) -> String {
         .collect()
 }
 
+fn parse_month(s: &str) -> Result<(i32, u32), OrganelleError> {
+    let b = s.as_bytes();
+    if b.len() != 7
+        || b[4] != b'-'
+        || !b[0..4].iter().all(|c| c.is_ascii_digit())
+        || !b[5..7].iter().all(|c| c.is_ascii_digit())
+    {
+        return Err(err("month YYYY-MM"));
+    }
+    let year: i32 = s[0..4].parse().map_err(|_| err("month YYYY-MM"))?;
+    let month: u32 = s[5..7].parse().map_err(|_| err("month YYYY-MM"))?;
+    if !(1..=12).contains(&month) {
+        return Err(err("month YYYY-MM"));
+    }
+    Ok((year, month))
+}
+
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "canonical_id" => {
             let mut pairs: Vec<(String, String)> = Vec::new();
+            let mut seen = std::collections::HashSet::new();
             for p in input["pairs"]
                 .as_array()
                 .ok_or_else(|| err("pairs array"))?
             {
                 let a = p.as_array().ok_or_else(|| err("pair [k,v]"))?;
-                pairs.push((
-                    a[0].as_str().unwrap_or("").into(),
-                    a[1].as_str().unwrap_or("").into(),
-                ));
+                if a.len() != 2 {
+                    return Err(err("pair [k,v]"));
+                }
+                let k = a[0].as_str().ok_or_else(|| err("pair [k,v] strings"))?;
+                let v = a[1].as_str().ok_or_else(|| err("pair [k,v] strings"))?;
+                if !seen.insert(k.to_string()) {
+                    return Err(err("duplicate canonical key"));
+                }
+                pairs.push((k.into(), v.into()));
             }
             pairs.sort();
-            pairs.dedup_by(|a, b| a.0 == b.0);
             let mut s = String::from("{");
             for (i, (k, v)) in pairs.iter().enumerate() {
                 if i > 0 {
@@ -104,78 +126,91 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"id":sha256_hex(s.as_bytes()),"canonical":s}))
         }
         "month_to_quarter" => {
-            let m = text_of(input, "month")?;
-            if m.len() < 7 {
-                return Err(err("month YYYY-MM"));
-            }
-            let q = match m[5..7].parse::<u32>().unwrap_or(0) {
-                1..=3 => 1,
-                4..=6 => 2,
-                7..=9 => 3,
-                _ => 4,
-            };
-            Ok(serde_json::json!({"quarter":format!("{}-Q{}",&m[0..4],q)}))
+            let (year, month) = parse_month(&text_of(input, "month")?)?;
+            let q = (month - 1) / 3 + 1;
+            Ok(serde_json::json!({"quarter":format!("{year:04}-Q{q}")}))
         }
         "month_range" => {
-            let parse = |s: &str| -> (i32, i32) {
-                (
-                    s.get(0..4).and_then(|x| x.parse().ok()).unwrap_or(0),
-                    s.get(5..7).and_then(|x| x.parse().ok()).unwrap_or(0),
-                )
-            };
-            let (mut y, mut m) = parse(&text_of(input, "min")?);
-            let (ey, em) = parse(&text_of(input, "max")?);
+            let (mut y, mut m) = parse_month(&text_of(input, "min")?)?;
+            let (ey, em) = parse_month(&text_of(input, "max")?)?;
+            if (y, m) > (ey, em) {
+                return Err(err("month_range min after max"));
+            }
+            let span = (ey - y) * 12 + em as i32 - m as i32 + 1;
+            if span > 12000 {
+                return Err(err("month_range exceeds 12000 months"));
+            }
             let mut out = Vec::new();
-            let mut guard = 0;
-            while (y, m) <= (ey, em) && guard < 12000 {
+            while (y, m) <= (ey, em) {
                 out.push(format!("{y:04}-{m:02}"));
                 m += 1;
                 if m > 12 {
                     m = 1;
                     y += 1;
                 }
-                guard += 1;
             }
             Ok(serde_json::json!({"months":out}))
         }
         "derive_stats" => {
-            let nodes = input["nodes"].as_array().cloned().unwrap_or_default();
-            let edges = input["edges"].as_array().cloned().unwrap_or_default();
-            let ids: std::collections::HashSet<String> = nodes
-                .iter()
-                .filter_map(|n| n["id"].as_str().map(String::from))
-                .collect();
-            let entity = nodes
-                .iter()
-                .filter(|n| matches!(n["type"].as_str(), Some("document") | Some("message")))
-                .count();
-            let ts = edges
-                .iter()
-                .filter(|e| e.get("timestamp").map(|v| !v.is_null()).unwrap_or(false))
-                .count();
-            let dang_s = edges
-                .iter()
-                .filter(|e| {
-                    e["subject"]
-                        .as_str()
-                        .map(|s| !ids.contains(s))
-                        .unwrap_or(false)
-                })
-                .count();
-            let dang_o = edges
-                .iter()
-                .filter(|e| {
-                    e["object"]
-                        .as_str()
-                        .map(|s| !ids.contains(s))
-                        .unwrap_or(false)
-                })
-                .count();
+            let nodes = input["nodes"]
+                .as_array()
+                .ok_or_else(|| err("nodes array"))?;
+            let edges = input["edges"]
+                .as_array()
+                .ok_or_else(|| err("edges array"))?;
+            let mut ids = std::collections::HashSet::new();
+            let mut entity = 0usize;
+            for n in nodes {
+                if !n.is_object() {
+                    return Err(err("node object required"));
+                }
+                let id = n["id"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| err("node id required (string)"))?;
+                if !ids.insert(id.to_string()) {
+                    return Err(err("duplicate node id"));
+                }
+                match n.get("type") {
+                    None | Some(Value::Null) => {}
+                    Some(Value::String(t)) => {
+                        if t == "document" || t == "message" {
+                            entity += 1;
+                        }
+                    }
+                    Some(_) => return Err(err("node type must be a string")),
+                }
+            }
+            let mut ts = 0usize;
+            let mut dang_s = 0usize;
+            let mut dang_o = 0usize;
             let mut preds = std::collections::BTreeMap::new();
-            for e in &edges {
-                *preds
-                    .entry(e["predicate"].as_str().unwrap_or("").to_string())
-                    .or_insert(0usize) += 1;
+            for e in edges {
+                if !e.is_object() {
+                    return Err(err("edge object required"));
+                }
+                let subject = e["subject"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| err("edge subject required (string)"))?;
+                let object = e["object"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| err("edge object required (string)"))?;
+                let predicate = e["predicate"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| err("edge predicate required (string)"))?;
+                if e.get("timestamp").map(|v| !v.is_null()).unwrap_or(false) {
+                    ts += 1;
+                }
+                if !ids.contains(subject) {
+                    dang_s += 1;
+                }
+                if !ids.contains(object) {
+                    dang_o += 1;
+                }
+                *preds.entry(predicate.to_string()).or_insert(0usize) += 1;
             }
             Ok(
                 serde_json::json!({"edges_total":edges.len(),"edges_with_timestamps":ts,

@@ -52,6 +52,14 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 pub fn distance(a: (f64, f64), b: (f64, f64)) -> f64 {
     (a.0 - b.0).hypot(a.1 - b.1)
 }
+fn checked_distance(a: (f64, f64), b: (f64, f64)) -> Result<f64, OrganelleError> {
+    let d = distance(a, b);
+    if d.is_finite() {
+        Ok(d)
+    } else {
+        Err(err("distance overflow"))
+    }
+}
 fn points(v: &Value) -> Result<Vec<(f64, f64)>, OrganelleError> {
     v.as_array()
         .ok_or_else(|| err("points array required"))?
@@ -64,9 +72,12 @@ pub fn nearest(p: (f64, f64), seeds: &[(f64, f64)]) -> Result<usize, OrganelleEr
         return Err(err("seeds required"));
     }
     let mut best = 0usize;
-    for i in 1..seeds.len() {
-        if distance(p, seeds[i]) < distance(p, seeds[best]) {
+    let mut best_d = checked_distance(p, seeds[0])?;
+    for (i, seed) in seeds.iter().enumerate().skip(1) {
+        let d = checked_distance(p, *seed)?;
+        if d < best_d {
             best = i;
+            best_d = d;
         }
     }
     Ok(best)
@@ -74,12 +85,12 @@ pub fn nearest(p: (f64, f64), seeds: &[(f64, f64)]) -> Result<usize, OrganelleEr
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "distance" => Ok(serde_json::json!({"distance":
-            distance(point(&input["a"])?, point(&input["b"])?)})),
+            checked_distance(point(&input["a"])?, point(&input["b"])?)?})),
         "nearest" => {
             let seeds = points(&input["seeds"])?;
             let i = nearest(point(&input["point"])?, &seeds)?;
             Ok(serde_json::json!({"seed_index": i,
-                "distance": distance(point(&input["point"])?, seeds[i])}))
+                "distance": checked_distance(point(&input["point"])?, seeds[i])?}))
         }
         "assign" => {
             let seeds = points(&input["seeds"])?;

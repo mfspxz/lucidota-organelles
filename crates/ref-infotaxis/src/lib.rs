@@ -50,18 +50,31 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 }
 
 pub fn entropy(probs: &[f64], eps: f64) -> Result<f64, OrganelleError> {
-    let total: f64 = probs.iter().sum();
-    if total <= 0.0 {
+    if !(eps > 0.0 && eps < 1.0) {
+        return Err(err("eps must be in (0,1)"));
+    }
+    if probs.iter().any(|&p| !p.is_finite() || p < 0.0) {
+        return Err(err("probabilities must be finite and non-negative"));
+    }
+    // Scale by the max mass first so huge masses cannot overflow the sum.
+    let max = probs.iter().copied().fold(0.0f64, f64::max);
+    if max <= 0.0 {
         return Err(err("positive probability mass required"));
     }
-    Ok(-probs
+    let scaled: Vec<f64> = probs.iter().map(|p| p / max).collect();
+    let total: f64 = scaled.iter().sum();
+    let h = -scaled
         .iter()
         .filter(|&&p| p > 0.0)
         .map(|p| (p / total) * (p / total).max(eps).ln())
-        .sum::<f64>())
+        .sum::<f64>();
+    if !h.is_finite() {
+        return Err(err("entropy overflow"));
+    }
+    Ok(if h == 0.0 { 0.0 } else { h })
 }
 fn expected(p_hit: f64, hit: &[f64], miss: &[f64]) -> Result<f64, OrganelleError> {
-    if !(0.0..=1.0).contains(&p_hit) {
+    if !p_hit.is_finite() || !(0.0..=1.0).contains(&p_hit) {
         return Err(err("p_hit must be in [0,1]"));
     }
     Ok(p_hit * entropy(hit, 1e-12)? + (1.0 - p_hit) * entropy(miss, 1e-12)?)
@@ -82,13 +95,19 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             let mut best: Option<(f64, String)> = None;
             for (name, spec) in actions {
+                if name.trim().is_empty() {
+                    return Err(err("action name required"));
+                }
                 let a = spec
                     .as_array()
                     .ok_or_else(|| err("action [p_hit,hit,miss] required"))?;
                 if a.len() != 3 {
                     return Err(err("action [p_hit,hit,miss] required"));
                 }
-                let p = a[0].as_f64().ok_or_else(|| err("p_hit number required"))?;
+                let p = a[0]
+                    .as_f64()
+                    .filter(|f| f.is_finite())
+                    .ok_or_else(|| err("p_hit number required"))?;
                 let e = expected(p, &f64_list(&a[1])?, &f64_list(&a[2])?)?;
                 let cand = (e, name.clone());
                 if best.as_ref().map(|b| cand < *b).unwrap_or(true) {
