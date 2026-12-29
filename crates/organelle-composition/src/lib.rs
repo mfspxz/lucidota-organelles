@@ -48,6 +48,7 @@ use organelle_host::{quarantine_path, EgressPolicy, Host, HostRef, RecoveryOutco
 
 mod provisioning;
 mod slop;
+pub mod summary;
 mod workflow;
 
 /// Host provisioning enrollment for the fail-closed shells

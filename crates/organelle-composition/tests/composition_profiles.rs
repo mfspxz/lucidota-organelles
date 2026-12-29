@@ -321,3 +321,74 @@ fn full36_refuses_without_wreck_seal_key() {
     cleanup(&dir);
     cleanup(&dir_mcp);
 }
+
+#[test]
+fn text_summary_projects_counts_into_seal() {
+    use organelle_composition::summary::{summarize_text, SummaryError};
+    use organelle_host::CallContext;
+    use organelle_manifest::hash_value_checked;
+    use serde_json::json;
+
+    let dir = tmpdir("text-summary");
+    let host = build_production_host(config(&dir, Profile::Full36)).unwrap();
+    let ctx = CallContext::new("test", vec![]);
+    let start = host.receipts().len();
+    for bad in ["", &"é".repeat(4097)] {
+        assert!(matches!(
+            summarize_text(&host, &ctx, bad),
+            Err(SummaryError::InputSize)
+        ));
+    }
+    assert_eq!(host.receipts().len(), start);
+    for (text, lines, words, trigrams, expected) in [
+        (
+            "Moss clay\nClay vessel\nAir dry",
+            3,
+            6,
+            25,
+            "ed80aa13f4e97c7515a90425b6a6bfb6e59bd9facb71259b839aa6738cbe31ce",
+        ),
+        (
+            "Møss\nMØSS",
+            2,
+            2,
+            5,
+            "92267946ec45cbb4846e3e7e54565e3fc50700ba5ede8528213561907a06940f",
+        ),
+    ] {
+        let result = summarize_text(&host, &ctx, text).unwrap();
+        assert_eq!(
+            (result.lines, result.words, result.trigrams),
+            (lines, words, trigrams)
+        );
+        assert_eq!(result.fingerprint, expected);
+        let [l, w, t, s] = result.receipts.map(|id| host.receipt_by_id(&id).unwrap());
+        assert!(l.seq < w.seq && w.seq < t.seq && t.seq < s.seq);
+        for (r, mode, n) in [(&l, "lines", lines), (&w, "words", words)] {
+            assert_eq!(
+                r.input_hash,
+                hash_value_checked(&json!({"text":text,"mode":mode})).unwrap()
+            );
+            assert_eq!(
+                r.output_hash,
+                hash_value_checked(&json!({"mode":mode,"result":n})).unwrap()
+            );
+        }
+        assert_eq!(
+            t.input_hash,
+            hash_value_checked(&json!({"text":text})).unwrap()
+        );
+        let chars: Vec<_> = text.to_lowercase().chars().collect();
+        let grams: BTreeSet<String> = chars.windows(3).map(|w| w.iter().collect()).collect();
+        assert_eq!(
+            t.output_hash,
+            hash_value_checked(&json!({"count":trigrams,"trigrams":grams})).unwrap()
+        );
+        assert_eq!(
+            s.input_hash,
+            hash_value_checked(&json!({"data":{"lines":lines,"words":words,"trigrams":trigrams}}))
+                .unwrap()
+        );
+    }
+    cleanup(&dir);
+}
