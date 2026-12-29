@@ -67,12 +67,26 @@ fn transpose(a: &[Vec<f64>]) -> Vec<Vec<f64>> {
 #[allow(dead_code)]
 fn dot(a: &[f64], b: &[f64]) -> f64 { a.iter().zip(b).map(|(x, y)| x * y).sum() }
 
-fn merge_into(dst: &mut serde_json::Map<String, Value>, src: &Value) {
-    if let Some(obj) = src.as_object() {
-        for (k, v) in obj { dst.insert(k.clone(), v.clone()); }
+fn feature_value(v: &Value, k: &str) -> Result<f64, OrganelleError> {
+    v.as_f64().filter(|f| f.is_finite() && *f >= 0.0)
+        .ok_or_else(|| err(format!("feature {k} must be a non-negative finite number")))
+}
+fn merge_into(dst: &mut serde_json::Map<String, Value>, src: &Value)
+    -> Result<(), OrganelleError> {
+    let obj = src.as_object()
+        .ok_or_else(|| err("feature section must be an object"))?;
+    for (k, v) in obj {
+        feature_value(v, k)?;
+        dst.insert(k.clone(), v.clone());
+    }
+    Ok(())
+}
+fn getf(m: &Value, k: &str) -> Result<f64, OrganelleError> {
+    match m.get(k) {
+        None => Ok(0.0),
+        Some(v) => feature_value(v, k),
     }
 }
-fn getf(m: &Value, k: &str) -> f64 { m[k].as_f64().unwrap_or(0.0) }
 const MASTER_MAP: [(&str, &str); 24] = [
     ("visceral_ratio", "operator_visceral_ratio"),
     ("tech_ratio", "operator_tech_ratio"),
@@ -106,42 +120,60 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // Python update() order: operator, psyche, resilience,
             // rainmaker, telemetry.
             let mut out = serde_json::Map::new();
+            let mut present = 0;
             for key in ["operator", "psyche", "resilience", "rainmaker", "telemetry"] {
-                merge_into(&mut out, &input[key]);
+                if let Some(section) = input.get(key) {
+                    present += 1;
+                    merge_into(&mut out, section)?;
+                }
+            }
+            if present == 0 {
+                return Err(err("at least one feature section required"));
             }
             Ok(serde_json::json!({"features": Value::Object(out)}))
         }
         "master_vector" => {
-            if let Some(t) = input["text"].as_str() {
+            if let Some(t) = input.get("text") {
+                let t = t.as_str()
+                    .ok_or_else(|| err("text must be a string"))?;
                 if t.trim().is_empty() {
                     return Ok(serde_json::json!({"master": {}}));
                 }
             }
             let f = &input["features"];
+            if !f.is_object() {
+                return Err(err("features object required"));
+            }
             let mut master = serde_json::Map::new();
             for (dst, src) in MASTER_MAP {
-                master.insert(dst.to_string(), serde_json::json!(getf(f, src)));
+                master.insert(dst.to_string(), serde_json::json!(getf(f, src)?));
             }
             Ok(serde_json::json!({"master": Value::Object(master)}))
         }
         "brain_xyz" => {
             let m = &input["master"];
-            let x = getf(m, "visceral_ratio") * 8.0 + getf(m, "ledger_density") * 6.0
-                + getf(m, "directive_ratio").min(8.0) / 8.0
-                + getf(m, "recursion_score") * 4.0;
-            let y = getf(m, "forensic_shield_ratio") * 6.0
-                + getf(m, "poetic_entropy") * 4.0
-                + getf(m, "dissociative_index").min(8.0) / 8.0
-                + getf(m, "resource_exhaustion_metric") * 6.0
-                + getf(m, "bureaucratic_weaponization_index") * 4.0;
-            let z = getf(m, "corporate_grit_tension") * 6.0
-                + getf(m, "countdown_density") * 6.0
-                + getf(m, "asset_structuring_weight") * 4.0
-                + getf(m, "swarm_orchestration_density") * 4.0
-                + getf(m, "chaotic_good_tax") * 4.0
-                + getf(m, "agent_symmetry_ratio") * 0.5
-                + getf(m, "protocol_discipline") * 0.2
-                + getf(m, "manic_velocity") * 0.4;
+            if !m.is_object() {
+                return Err(err("master object required"));
+            }
+            let x = getf(m, "visceral_ratio")? * 8.0 + getf(m, "ledger_density")? * 6.0
+                + getf(m, "directive_ratio")?.min(8.0) / 8.0
+                + getf(m, "recursion_score")? * 4.0;
+            let y = getf(m, "forensic_shield_ratio")? * 6.0
+                + getf(m, "poetic_entropy")? * 4.0
+                + getf(m, "dissociative_index")?.min(8.0) / 8.0
+                + getf(m, "resource_exhaustion_metric")? * 6.0
+                + getf(m, "bureaucratic_weaponization_index")? * 4.0;
+            let z = getf(m, "corporate_grit_tension")? * 6.0
+                + getf(m, "countdown_density")? * 6.0
+                + getf(m, "asset_structuring_weight")? * 4.0
+                + getf(m, "swarm_orchestration_density")? * 4.0
+                + getf(m, "chaotic_good_tax")? * 4.0
+                + getf(m, "agent_symmetry_ratio")? * 0.5
+                + getf(m, "protocol_discipline")? * 0.2
+                + getf(m, "manic_velocity")? * 0.4;
+            if ![x, y, z].iter().all(|v| v.is_finite()) {
+                return Err(err("brain projection overflowed finite range"));
+            }
             Ok(serde_json::json!({"x": x, "y": y, "z": z}))
         }
         _ => Err(err(format!("unknown op {op}"))),

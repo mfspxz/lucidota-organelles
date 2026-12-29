@@ -90,7 +90,7 @@ fn hash_seed_token(seed: u32, token: &str) -> u64 {
     u64::from_be_bytes(blake2b(8, &data).try_into().unwrap())
 }
 pub fn signature(tokens: &[String], k: usize) -> Result<Vec<u64>, OrganelleError> {
-    if k == 0 { return Err(err("k must be positive")); }
+    if k == 0 || k > 100_000 { return Err(err("k must be in 1..=100000")); }
     let toks: std::collections::HashSet<&str> =
         tokens.iter().map(|t| t.as_str()).filter(|t| !t.is_empty()).collect();
     if toks.is_empty() { return Ok(vec![MAX64; k]); }
@@ -114,16 +114,23 @@ pub fn shingles(text: &str, width: usize) -> Result<Vec<String>, OrganelleError>
     out.sort();
     Ok(out)
 }
+fn int_or(input: &Value, key: &str, default: u64, max: u64)
+    -> Result<usize, OrganelleError> {
+    match input.get(key) {
+        None => Ok(default as usize),
+        Some(v) => v.as_u64().filter(|n| *n >= 1 && *n <= max)
+            .map(|n| n as usize)
+            .ok_or_else(|| err(format!("{key} must be an integer in 1..={max}"))),
+    }
+}
 fn tokens_from(input: &Value, key: &str) -> Result<Vec<String>, OrganelleError> {
     if let Some(text) = input[key].as_str() {
-        let width = input["width"].as_u64().unwrap_or(5) as usize;
-        return shingles(text, width);
+        return shingles(text, int_or(input, "width", 5, 100_000)?);
     }
     str_list(&input[key])
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
-    let k = input["k"].as_u64().unwrap_or(128) as usize;
-    if k > 100_000 { return Err(err("k out of range")); }
+    let k = int_or(input, "k", 128, 100_000)?;
     match op {
         "signature" => {
             let toks = tokens_from(input, "tokens")?;
@@ -145,7 +152,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "shingles" => {
             let text = input["text"].as_str().ok_or_else(|| err("text required"))?;
-            let width = input["width"].as_u64().unwrap_or(5) as usize;
+            let width = int_or(input, "width", 5, 100_000)?;
             let sh = shingles(text, width)?;
             Ok(serde_json::json!({"shingles": sh, "width": width}))
         }

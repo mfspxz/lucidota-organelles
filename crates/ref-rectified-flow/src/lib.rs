@@ -71,18 +71,36 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
 #[allow(dead_code)]
 fn norm(a: &[f64]) -> f64 { dot(a, a).sqrt() }
 
+fn shape(m: &[Vec<f64>], what: &str) -> Result<(usize, usize), OrganelleError> {
+    if m.is_empty() || m[0].is_empty() || m.iter().any(|r| r.len() != m[0].len()) {
+        return Err(err(format!("{what} must be a non-empty rectangular matrix")));
+    }
+    Ok((m.len(), m[0].len()))
+}
+fn same_shape(a: &[Vec<f64>], b: &[Vec<f64>]) -> Result<(), OrganelleError> {
+    if shape(a, "x0")? != shape(b, "x1")? {
+        return Err(err("matrices must have identical shape"));
+    }
+    Ok(())
+}
 fn velocity(input: &Value, z: &[f64], t: f64)
     -> Result<Vec<f64>, OrganelleError> {
     // v_fn supplied as affine params: v(z,t) = A z + c*t + d
     let a = matrix(&input["A"])?;
-    let mut v = matvec(&a, z);
-    if input.get("c").is_some() {
-        let c = f64_list(&input["c"])?;
-        for i in 0..v.len() { v[i] += c[i] * t; }
+    if shape(&a, "A")? != (z.len(), z.len()) {
+        return Err(err("A must be square with dimension matching x0"));
     }
-    if input.get("d").is_some() {
-        let d = f64_list(&input["d"])?;
-        for i in 0..v.len() { v[i] += d[i]; }
+    let mut v = matvec(&a, z);
+    for key in ["c", "d"] {
+        if input.get(key).is_some() {
+            let w = f64_list(&input[key])?;
+            if w.len() != z.len() {
+                return Err(err(format!("{key} length must match x0")));
+            }
+            for i in 0..v.len() {
+                v[i] += if key == "c" { w[i] * t } else { w[i] };
+            }
+        }
     }
     Ok(v)
 }
@@ -90,7 +108,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "interpolant" => {
             let x0 = matrix(&input["x0"])?; let x1 = matrix(&input["x1"])?;
+            same_shape(&x0, &x1)?;
             let t = f64_list(&input["t"])?;
+            if t.len() != x0.len() { return Err(err("t length must match rows")); }
             let out: Vec<Vec<f64>> = x0.iter().zip(&x1).zip(&t)
                 .map(|((a, b), ti)| a.iter().zip(b)
                     .map(|(u, v)| ti * v + (1.0 - ti) * u).collect()).collect();
@@ -98,6 +118,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "target" => {
             let x0 = matrix(&input["x0"])?; let x1 = matrix(&input["x1"])?;
+            same_shape(&x0, &x1)?;
             let out: Vec<Vec<f64>> = x0.iter().zip(&x1).map(|(a, b)|
                 a.iter().zip(b).map(|(u, v)| v - u).collect()).collect();
             Ok(serde_json::json!({"target": out}))
@@ -105,6 +126,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "loss" => {
             let vp = matrix(&input["v_pred"])?;
             let x0 = matrix(&input["x0"])?; let x1 = matrix(&input["x1"])?;
+            same_shape(&x0, &x1)?;
+            if shape(&vp, "v_pred")? != shape(&x0, "x0")? {
+                return Err(err("v_pred shape must match x0/x1"));
+            }
             let (mut s, mut n) = (0.0, 0usize);
             for i in 0..vp.len() { for j in 0..vp[i].len() {
                 let diff = vp[i][j] - (x1[i][j] - x0[i][j]);
@@ -113,9 +138,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"loss": s / n as f64}))
         }
         "euler" | "midpoint" => {
-            let steps = input["steps"].as_i64().unwrap_or(10);
+            let steps = match input.get("steps") {
+                None => 10,
+                Some(v) => v.as_i64().filter(|n| (1..=100_000).contains(n))
+                    .ok_or_else(|| err("steps must be an integer in 1..=100000"))?,
+            };
             let dt = 1.0 / steps as f64;
             let mut z = f64_list(&input["x0"])?;
+            if z.is_empty() { return Err(err("x0 must not be empty")); }
+            velocity(input, &z, 0.0)?;
             let mut traj = vec![z.clone()];
             for k in 0..steps {
                 let t = k as f64 * dt;
@@ -136,6 +167,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "straightness" => {
             let traj = matrix(&input["trajectory"])?;
+            shape(&traj, "trajectory")?;
             let arc: f64 = traj.windows(2).map(|w| {
                 let d: Vec<f64> = w[1].iter().zip(&w[0])
                     .map(|(a, b)| a - b).collect();

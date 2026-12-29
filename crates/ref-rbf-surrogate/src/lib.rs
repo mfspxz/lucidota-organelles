@@ -52,11 +52,16 @@ fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
 
 fn gaussian(r: f64, eps: f64) -> f64 { (-((eps * r) * (eps * r))).exp() }
 fn euclidean(a: &[f64], b: &[f64]) -> Result<f64, OrganelleError> {
-    if a.len() != b.len() { return Err(err("vectors must have same dimension")); }
+    if a.is_empty() || a.len() != b.len() {
+        return Err(err("vectors must be non-empty with same dimension"));
+    }
     Ok(a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum::<f64>().sqrt())
 }
 fn solve_linear(a: &[Vec<f64>], b: &[f64]) -> Result<Vec<f64>, OrganelleError> {
     let n = b.len();
+    if n == 0 || a.len() != n || a.iter().any(|r| r.len() != n) {
+        return Err(err("solve_linear requires a non-empty square matrix matching b"));
+    }
     let mut m: Vec<Vec<f64>> = a.iter().zip(b)
         .map(|(row, rhs)| { let mut r = row.clone(); r.push(*rhs); r }).collect();
     for col in 0..n {
@@ -86,9 +91,13 @@ fn fit(input: &Value) -> Result<(Vec<Vec<f64>>, Vec<f64>, f64), OrganelleError> 
     let y = f64_list(&input["values"])?;
     let eps = num_or(input, "epsilon", 1.0)?;
     let ridge = num_or(input, "ridge", 1e-9)?;
-    if centers.is_empty() || centers.len() != y.len() {
-        return Err(err("points and values must be non-empty and same length"));
+    if centers.is_empty() || centers.len() != y.len()
+        || centers[0].is_empty()
+        || centers.iter().any(|r| r.len() != centers[0].len()) {
+        return Err(err("points must be non-empty rectangular and match values length"));
     }
+    if eps <= 0.0 { return Err(err("epsilon must be positive")); }
+    if ridge < 0.0 { return Err(err("ridge must be non-negative")); }
     let mut k = Vec::new();
     for (i, a) in centers.iter().enumerate() {
         let mut row = Vec::new();
@@ -108,16 +117,23 @@ fn predict(centers: &[Vec<f64>], w: &[f64], eps: f64, x: &[f64])
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
-        "gaussian" => Ok(serde_json::json!({"value":
-            gaussian(num(input, "r")?, num_or(input, "epsilon", 1.0)?)})),
+        "gaussian" => {
+            let r = num(input, "r")?;
+            let eps = num_or(input, "epsilon", 1.0)?;
+            if r < 0.0 { return Err(err("r must be non-negative")); }
+            if eps <= 0.0 { return Err(err("epsilon must be positive")); }
+            Ok(serde_json::json!({"value": gaussian(r, eps)}))
+        }
         "euclidean" => Ok(serde_json::json!({"distance":
             euclidean(&f64_list(&input["a"])?, &f64_list(&input["b"])?)?})),
         "solve_linear" => Ok(serde_json::json!({"x":
             solve_linear(&matrix(&input["a"])?, &f64_list(&input["b"])?)?})),
         "fit_predict" => {
             let (centers, w, eps) = fit(input)?;
+            let queries = matrix(&input["queries"])?;
+            if queries.is_empty() { return Err(err("queries required")); }
             let mut preds = Vec::new();
-            for q in matrix(&input["queries"])? {
+            for q in queries {
                 preds.push(predict(&centers, &w, eps, &q)?);
             }
             Ok(serde_json::json!({"weights": w, "epsilon": eps,
@@ -127,7 +143,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let (centers, w, eps) = fit(input)?;
             let cands = matrix(&input["candidates"])?;
             if cands.is_empty() { return Err(err("candidates required")); }
-            let minimize = input["minimize"].as_bool().unwrap_or(true);
+            let minimize = match input.get("minimize") {
+                None => true,
+                Some(v) => v.as_bool()
+                    .ok_or_else(|| err("minimize must be a boolean"))?,
+            };
             let mut best: Option<(Vec<f64>, f64)> = None;
             for c in cands {
                 let s = predict(&centers, &w, eps, &c)?;

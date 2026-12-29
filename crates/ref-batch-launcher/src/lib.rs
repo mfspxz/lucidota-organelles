@@ -57,8 +57,19 @@ fn py_json_sorted_compact(v: &Value) -> String {
         Value::Number(n) => {
             if let Some(f) = n.as_f64() {
                 if n.is_i64() || n.is_u64() { n.to_string() }
-                else if f == f.trunc() && f.abs() < 1e16 { format!("{f:.1}") }
-                else { format!("{f}") }
+                else if f == 0.0 { if f.is_sign_negative() { "-0.0".into() } else { "0.0".into() } }
+                else {
+                    // Python repr(float): scientific iff exp < -4 or exp >= 16,
+                    // exponent signed with >=2 digits (1e-05, 1e+16).
+                    let sci = format!("{f:e}");
+                    let (mant, exp) = sci.split_once('e').unwrap();
+                    let exp: i32 = exp.parse().unwrap();
+                    if (-4..16).contains(&exp) {
+                        if f == f.trunc() { format!("{f:.1}") } else { format!("{f}") }
+                    } else {
+                        format!("{mant}e{}{:02}", if exp < 0 { "-" } else { "+" }, exp.abs())
+                    }
+                }
             } else { n.to_string() }
         }
         Value::String(s) => {
@@ -89,36 +100,76 @@ fn py_json_sorted_compact(v: &Value) -> String {
         }
     }
 }
+fn opt_str<'a>(input: &'a Value, key: &str, default: &'a str)
+    -> Result<&'a str, OrganelleError> {
+    match input.get(key) {
+        None => Ok(default),
+        Some(v) => v.as_str().filter(|t| !t.is_empty())
+            .ok_or_else(|| err(format!("{key} must be a non-empty string"))),
+    }
+}
+fn opt_int(input: &Value, key: &str, default: i64, lo: i64, hi: i64)
+    -> Result<i64, OrganelleError> {
+    match input.get(key) {
+        None => Ok(default),
+        Some(v) => v.as_i64().filter(|n| (lo..=hi).contains(n))
+            .ok_or_else(|| err(format!("{key} must be an integer in {lo}..={hi}"))),
+    }
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "plan" => {
             let batches = input["batches"].as_array()
                 .ok_or_else(|| err("batches array required"))?;
-            let maxw = input["max_cloud_workers"].as_i64().unwrap_or(24).max(1);
-            let selected = (batches.len().max(1) as i64).min(maxw);
+            if batches.iter().any(|b| !b.is_object()) {
+                return Err(err("each batch must be an object"));
+            }
+            let maxw = opt_int(input, "max_cloud_workers", 24, 1, 100_000)?;
+            let selected = (batches.len() as i64).min(maxw);
             Ok(serde_json::json!({"launch_count": batches.len(),
                 "selected_workers": selected, "batches": batches}))
         }
         "command" => {
+            if !input["batch"].is_object() {
+                return Err(err("batch object required"));
+            }
             let task = py_json_sorted_compact(&input["batch"]);
             let mut cmd = vec![
-                input["python"].as_str().unwrap_or("python3").to_string(),
+                opt_str(input, "python", "python3")?.to_string(),
                 "scripts/groq_goal_delegate.py".into(), "--kind".into(),
                 "code-slice".into(), "--task".into(), task,
                 "--model".into(),
-                input["model"].as_str().unwrap_or("llama-3.1-8b-instant").into(),
+                opt_str(input, "model", "llama-3.1-8b-instant")?.into(),
                 "--max-tokens".into(),
-                input["max_tokens"].as_u64().unwrap_or(256).to_string(),
+                opt_int(input, "max_tokens", 256, 1, 1_000_000)?.to_string(),
                 "--json".into()];
-            if input["execute"].as_bool().unwrap_or(false) {
-                cmd.push("--execute".into());
-            }
+            let execute = match input.get("execute") {
+                None => false,
+                Some(v) => v.as_bool()
+                    .ok_or_else(|| err("execute must be a boolean"))?,
+            };
+            if execute { cmd.push("--execute".into()); }
             Ok(serde_json::json!({"cmd": cmd,
                 "env_setdefault": {"GROQ_LOAD_DOTENV": "1"}}))
         }
         "parse_launch" => {
             let stdout = text_of(input, "stdout")?;
-            let stderr = input["stderr"].as_str().unwrap_or("");
+            let stderr = match input.get("stderr") {
+                None => "",
+                Some(v) => v.as_str()
+                    .ok_or_else(|| err("stderr must be a string"))?,
+            };
+            let returncode = opt_int(input, "returncode", 124, -1_000_000, 1_000_000)?;
+            if let Some(v) = input.get("elapsed_ms") {
+                if v.as_f64().filter(|f| f.is_finite() && *f >= 0.0).is_none() {
+                    return Err(err("elapsed_ms must be a non-negative number"));
+                }
+            }
+            if let Some(v) = input.get("batch_size") {
+                if v.as_i64().filter(|n| *n >= 0).is_none() {
+                    return Err(err("batch_size must be a non-negative integer"));
+                }
+            }
             let report_path = stdout.lines()
                 .find(|l| l.starts_with("REPORT_PATH="))
                 .map(|l| l.split_once('=').unwrap().1.trim().to_string())
@@ -129,8 +180,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 match input.get("subreceipt") {
                     Some(sr) if sr.is_object() => {
                         subreceipt = sr.clone();
-                        if let Some(b) = sr["blockers"].as_array() {
-                            blockers.extend(b.iter().cloned());
+                        if let Some(b) = sr.get("blockers") {
+                            let arr = b.as_array()
+                                .ok_or_else(|| err("blockers must be an array"))?;
+                            if arr.iter().any(|x| !x.is_string()) {
+                                return Err(err("blockers must be strings"));
+                            }
+                            blockers.extend(arr.iter().cloned());
                         }
                     }
                     _ => blockers.push(Value::String("subreceipt_parse_failed".into())),
@@ -141,7 +197,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 chars[chars.len().saturating_sub(2000)..].iter().collect()
             };
             Ok(serde_json::json!({
-                "returncode": input["returncode"].as_i64().unwrap_or(124),
+                "returncode": returncode,
                 "elapsed_ms": input["elapsed_ms"],
                 "report_path": report_path, "subreceipt": subreceipt,
                 "blockers": blockers,

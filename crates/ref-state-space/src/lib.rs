@@ -75,10 +75,45 @@ fn seq3(v: &Value) -> Result<Vec<Vec<Vec<f64>>>, OrganelleError> {
     v.as_array().ok_or_else(|| err("array of matrices required"))?.iter()
         .map(|m| matrix(m)).collect()
 }
+fn dims(m: &[Vec<f64>], what: &str) -> Result<(usize, usize), OrganelleError> {
+    if m.is_empty() || m[0].is_empty() || m.iter().any(|r| r.len() != m[0].len()) {
+        return Err(err(format!("{what} must be a non-empty rectangular matrix")));
+    }
+    Ok((m.len(), m[0].len()))
+}
+/// Validate A (state x state), B (state x input), C (output x state);
+/// returns (state, input, output).
+fn ssm_dims(a: &[Vec<f64>], b: &[Vec<f64>], c: &[Vec<f64>])
+    -> Result<(usize, usize, usize), OrganelleError> {
+    let (state, a_cols) = dims(a, "A")?;
+    let (b_rows, input) = dims(b, "B")?;
+    let (output, c_cols) = dims(c, "C")?;
+    if a_cols != state || b_rows != state || c_cols != state {
+        return Err(err("A/B/C dimensions inconsistent (A square, B/C share state dim)"));
+    }
+    Ok((state, input, output))
+}
 fn semiseparable(a_seq: &[Vec<Vec<f64>>], b_seq: &[Vec<Vec<f64>>],
-                 c_seq: &[Vec<Vec<f64>>]) -> Vec<Vec<f64>> {
+                 c_seq: &[Vec<Vec<f64>>]) -> Result<Vec<Vec<f64>>, OrganelleError> {
     let t = a_seq.len();
-    let state_dim = a_seq.first().map_or(0, |a| a.len());
+    if t == 0 || b_seq.len() != t || c_seq.len() != t {
+        return Err(err("A_seq/B_seq/C_seq must be non-empty with equal length"));
+    }
+    let mut state_dim = None;
+    for i in 0..t {
+        let (state, input, output) = ssm_dims(&a_seq[i], &b_seq[i], &c_seq[i])?;
+        if input != 1 || output != 1 {
+            return Err(err("semiseparable requires B state x 1 and C 1 x state"));
+        }
+        match state_dim {
+            None => state_dim = Some(state),
+            Some(d) if d != state => {
+                return Err(err("state dimension must be constant across sequence"));
+            }
+            _ => {}
+        }
+    }
+    let state_dim = state_dim.unwrap();
     let mut m = vec![vec![0.0; t]; t];
     for i in 0..t { for j in 0..=i {
         let mut p: Vec<Vec<f64>> = (0..state_dim).map(|r|
@@ -89,14 +124,21 @@ fn semiseparable(a_seq: &[Vec<Vec<f64>>], b_seq: &[Vec<Vec<f64>>],
         let cp = matmul(&c_seq[i], &p);
         m[i][j] = matmul(&cp, &b_seq[j])[0][0];
     } }
-    m
+    Ok(m)
 }
 fn sequential(input: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
     let x_seq = matrix(&input["x_seq"])?;
     let a = matrix(&input["A"])?; let b = matrix(&input["B"])?;
     let c = matrix(&input["C"])?;
-    let mut h = if input.get("h0").is_some() { f64_list(&input["h0"])? }
-        else { vec![0.0; a.len()] };
+    let (state, input_dim, _) = ssm_dims(&a, &b, &c)?;
+    if x_seq.is_empty() || x_seq.iter().any(|x| x.len() != input_dim) {
+        return Err(err("x_seq must be non-empty with rows matching B input dim"));
+    }
+    let mut h = if input.get("h0").is_some() {
+        let h0 = f64_list(&input["h0"])?;
+        if h0.len() != state { return Err(err("h0 length must match state dim")); }
+        h0
+    } else { vec![0.0; state] };
     let mut out = Vec::new();
     for x in &x_seq {
         let ah = matvec(&a, &h); let bx = matvec(&b, x);
@@ -109,35 +151,58 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "step" => {
             let h = f64_list(&input["h"])?; let x = f64_list(&input["x"])?;
-            let ah = matvec(&matrix(&input["A"])?, &h);
-            let bx = matvec(&matrix(&input["B"])?, &x);
+            let a = matrix(&input["A"])?; let b = matrix(&input["B"])?;
+            let c = matrix(&input["C"])?;
+            let (state, input_dim, _) = ssm_dims(&a, &b, &c)?;
+            if h.len() != state || x.len() != input_dim {
+                return Err(err("h/x lengths must match state/input dims"));
+            }
+            let ah = matvec(&a, &h); let bx = matvec(&b, &x);
             let h_new: Vec<f64> = ah.iter().zip(&bx).map(|(u, v)| u + v).collect();
             Ok(serde_json::json!({"h_new": h_new,
-                "y": matvec(&matrix(&input["C"])?, &h_new)}))
+                "y": matvec(&c, &h_new)}))
         }
         "sequential" => Ok(serde_json::json!({"Y": sequential(input)?})),
         "semiseparable" => Ok(serde_json::json!({"M": semiseparable(
             &seq3(&input["A_seq"])?, &seq3(&input["B_seq"])?,
-            &seq3(&input["C_seq"])?)})),
+            &seq3(&input["C_seq"])?)?})),
         "parallel" => {
             let m = semiseparable(&seq3(&input["A_seq"])?,
-                &seq3(&input["B_seq"])?, &seq3(&input["C_seq"])?);
-            Ok(serde_json::json!({"Y": matmul(&m, &matrix(&input["x_seq"])?)}))
+                &seq3(&input["B_seq"])?, &seq3(&input["C_seq"])?)?;
+            let x_seq = matrix(&input["x_seq"])?;
+            if x_seq.len() != m.len() || x_seq.iter().any(|x| x.len() != 1) {
+                return Err(err("x_seq must have one scalar row per sequence step"));
+            }
+            Ok(serde_json::json!({"Y": matmul(&m, &x_seq)}))
         }
         "verify_duality" => {
+            let tol = num_or(input, "tol", 1e-9)?;
+            if tol < 0.0 { return Err(err("tol must be non-negative")); }
+            if let Some(h0) = input.get("h0") {
+                let h0 = f64_list(h0)?;
+                if h0.iter().any(|v| *v != 0.0) {
+                    return Err(err("parallel form assumes h0 = 0; nonzero h0 not supported"));
+                }
+            }
+            let a = matrix(&input["A"])?; let b = matrix(&input["B"])?;
+            let c = matrix(&input["C"])?;
+            let (_, input_dim, output_dim) = ssm_dims(&a, &b, &c)?;
+            if input_dim != 1 || output_dim != 1 {
+                return Err(err("duality requires B state x 1 and C 1 x state"));
+            }
             let y_seq = sequential(input)?;
             let x_seq = matrix(&input["x_seq"])?;
             let t = x_seq.len();
-            let a_seq = vec![matrix(&input["A"])?; t];
-            let b_seq = vec![matrix(&input["B"])?; t];
-            let c_seq = vec![matrix(&input["C"])?; t];
-            let y_par = matmul(&semiseparable(&a_seq, &b_seq, &c_seq), &x_seq);
+            let a_seq = vec![a; t];
+            let b_seq = vec![b; t];
+            let c_seq = vec![c; t];
+            let y_par = matmul(&semiseparable(&a_seq, &b_seq, &c_seq)?, &x_seq);
             let max_err = y_seq.iter().zip(&y_par)
                 .flat_map(|(a, b)| a.iter().zip(b).map(|(u, v)| (u - v).abs()))
                 .fold(0.0, f64::max);
             Ok(serde_json::json!({"Y_seq": y_seq, "Y_par": y_par,
                 "max_err": max_err,
-                "passed": max_err < num_or(input, "tol", 1e-9)?}))
+                "passed": max_err < tol}))
         }
         _ => Err(err(format!("unknown op {op}"))),
     }
