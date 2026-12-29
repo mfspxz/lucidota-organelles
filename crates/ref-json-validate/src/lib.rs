@@ -68,7 +68,46 @@ impl Organelle for JsonValidate {
         if op != "validate" {
             return Err(OrganelleError::not_found(format!("unknown op {op}")));
         }
+        // required fields must be present (explicit null value is present);
+        // the host gate enforces this too, but direct handle must not
+        // report valid:true for a missing value/schema
+        let Some(obj) = input.as_object() else {
+            return Ok(
+                serde_json::json!({"valid": false, "errors": ["input must be an object with value and schema"]}),
+            );
+        };
+        if !obj.contains_key("value") || !obj.contains_key("schema") {
+            return Ok(
+                serde_json::json!({"valid": false, "errors": ["value and schema are required"]}),
+            );
+        }
         let schema = &input["schema"];
+        if !schema.is_object() {
+            return Ok(serde_json::json!({"valid": false, "errors": ["schema must be an object"]}));
+        }
+        // bound recursion/work: depth and node caps on value+schema,
+        // counted iteratively so the check itself cannot stack-overflow
+        fn within_caps(v: &Value) -> bool {
+            let mut nodes = 0usize;
+            let mut stack: Vec<(&Value, usize)> = vec![(v, 0)];
+            while let Some((cur, depth)) = stack.pop() {
+                nodes += 1;
+                if nodes > 100_000 || depth > 128 {
+                    return false;
+                }
+                match cur {
+                    Value::Array(a) => stack.extend(a.iter().map(|x| (x, depth + 1))),
+                    Value::Object(m) => stack.extend(m.values().map(|x| (x, depth + 1))),
+                    _ => {}
+                }
+            }
+            true
+        }
+        if !within_caps(&input["value"]) || !within_caps(schema) {
+            return Ok(
+                serde_json::json!({"valid": false, "errors": ["value/schema exceeds depth 128 or 100000 nodes"]}),
+            );
+        }
         // The caller-supplied schema must itself be structurally sound.
         let mut schema_errs = Vec::new();
         let schema_probe = organelle_manifest::validate_manifest_json(&serde_json::json!({

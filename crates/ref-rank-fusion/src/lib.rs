@@ -15,6 +15,9 @@ fn err(msg: impl Into<String>) -> OrganelleError {
 
 use std::collections::{HashMap, HashSet};
 pub fn rrf_fuse(lists: &[Vec<String>], k: f64) -> Vec<(String, f64)> {
+    // direct-API guard: non-finite/negative k would yield inf/NaN scores;
+    // fall back to the documented default k=60 (handle_op rejects instead)
+    let k = if k.is_finite() && k >= 0.0 { k } else { 60.0 };
     let mut scores: HashMap<String, f64> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
     for list in lists {
@@ -50,26 +53,41 @@ where
     out
 }
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("expected array of strings"))?
-        .iter()
+    let arr = v
+        .as_array()
+        .ok_or_else(|| err("expected array of strings"))?;
+    if arr.len() > 100_000 {
+        return Err(err("list too long (max 100000)"));
+    }
+    arr.iter()
         .map(|x| {
             x.as_str()
+                .filter(|s| s.chars().count() <= 4096)
                 .map(|s| s.to_string())
-                .ok_or_else(|| err("expected string"))
+                .ok_or_else(|| err("expected string (max 4096 chars)"))
         })
         .collect()
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "rrf" => {
-            let lists: Vec<Vec<String>> = input["lists"]
+            let raw_lists = input["lists"]
                 .as_array()
-                .ok_or_else(|| err("lists required"))?
-                .iter()
-                .map(str_list)
-                .collect::<Result<_, _>>()?;
-            let k = input["k"].as_f64().unwrap_or(60.0);
+                .ok_or_else(|| err("lists required"))?;
+            if raw_lists.len() > 10_000 {
+                return Err(err("too many lists (max 10000)"));
+            }
+            let lists: Vec<Vec<String>> =
+                raw_lists.iter().map(str_list).collect::<Result<_, _>>()?;
+            if lists.iter().map(|l| l.len()).sum::<usize>() > 1_000_000 {
+                return Err(err("too many entries (max 1000000)"));
+            }
+            // absent k defaults to 60; present-but-mistyped k is rejected,
+            // not silently defaulted
+            let k = match input.get("k") {
+                None => 60.0,
+                Some(v) => v.as_f64().ok_or_else(|| err("k must be a number"))?,
+            };
             if !k.is_finite() || k < 0.0 {
                 return Err(err("k must be finite >= 0"));
             }
@@ -81,6 +99,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let groups = input["groups"]
                 .as_object()
                 .ok_or_else(|| err("groups (id->group) required"))?;
+            if groups.len() > 100_000
+                || groups
+                    .values()
+                    .any(|g| g.as_str().is_none_or(|s| s.chars().count() > 4096))
+            {
+                return Err(err("groups must map id->group string (max 100000)"));
+            }
             let out = dedup_ranking(&ranking, |id| {
                 groups
                     .get(id)

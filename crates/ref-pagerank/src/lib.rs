@@ -32,7 +32,11 @@ fn adjacency(n: usize, edges: &[(usize, usize)]) -> Vec<Vec<usize>> {
     e.dedup();
     let mut adj = vec![Vec::new(); n];
     for (s, t) in e {
-        adj[s].push(t);
+        // direct-API guard: drop out-of-range edges instead of panicking
+        // (handle_op still rejects them)
+        if s < n && t < n {
+            adj[s].push(t);
+        }
     }
     adj
 }
@@ -44,6 +48,29 @@ pub fn pagerank_teleport(
     damping: f64,
 ) -> PageRankResult {
     let adj = adjacency(n, edges);
+    // direct-API guards: damping clamped to [0,1] (non-finite -> default);
+    // teleport resized to n, non-finite/negative entries zeroed, and
+    // renormalized when it does not already sum to 1 (uniform if empty)
+    let damping = if damping.is_finite() {
+        damping.clamp(0.0, 1.0)
+    } else {
+        DAMPING
+    };
+    let mut teleport: Vec<f64> = (0..n)
+        .map(|i| match teleport.get(i) {
+            Some(&x) if x.is_finite() && x > 0.0 => x,
+            _ => 0.0,
+        })
+        .collect();
+    let tsum: f64 = teleport.iter().sum();
+    if n > 0 && (!tsum.is_finite() || tsum <= 0.0) {
+        teleport = vec![1.0 / n as f64; n];
+    } else if (tsum - 1.0).abs() > 1e-9 {
+        for x in teleport.iter_mut() {
+            *x /= tsum;
+        }
+    }
+    let teleport = &teleport[..];
     let mut rank = teleport.to_vec();
     let mut next = vec![0.0f64; n];
     let mut iters = 0usize;
@@ -95,9 +122,17 @@ pub fn pagerank(n: usize, edges: &[(usize, usize)]) -> PageRankResult {
     pagerank_teleport(n, edges, &vec![1.0 / n as f64; n], DAMPING)
 }
 pub fn ppr(n: usize, edges: &[(usize, usize)], seeds: &[usize]) -> PageRankResult {
+    // seeds are a set: duplicates must not shrink the teleport mass below 1;
+    // out-of-range seeds dropped (handle_op rejects), none valid -> uniform
+    let mut uniq: Vec<usize> = seeds.iter().copied().filter(|&s| s < n).collect();
+    uniq.sort_unstable();
+    uniq.dedup();
+    if uniq.is_empty() {
+        return pagerank(n, edges);
+    }
     let mut teleport = vec![0.0f64; n];
-    let w = 1.0 / seeds.len() as f64;
-    for &s in seeds {
+    let w = 1.0 / uniq.len() as f64;
+    for &s in &uniq {
         teleport[s] = w;
     }
     pagerank_teleport(n, edges, &teleport, DAMPING)
@@ -120,11 +155,14 @@ fn parse_graph(input: &Value) -> Result<(usize, Vec<(usize, usize)>), OrganelleE
     if n == 0 || n > 1_000_000 {
         return Err(err("n out of range 1..=1000000"));
     }
-    let mut edges = Vec::new();
-    for e in input["edges"]
+    let raw_edges = input["edges"]
         .as_array()
-        .ok_or_else(|| err("edges (array of [src,dst]) required"))?
-    {
+        .ok_or_else(|| err("edges (array of [src,dst]) required"))?;
+    if raw_edges.len() > 100_000 {
+        return Err(err("too many edges (max 100000)"));
+    }
+    let mut edges = Vec::new();
+    for e in raw_edges {
         let a = e
             .as_array()
             .filter(|a| a.len() == 2)
@@ -140,16 +178,28 @@ fn parse_graph(input: &Value) -> Result<(usize, Vec<(usize, usize)>), OrganelleE
     Ok((n, edges))
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    if !matches!(op, "pagerank" | "ppr") {
+        return Err(OrganelleError::not_found(format!("unknown op {op}")));
+    }
     let (n, edges) = parse_graph(input)?;
     let r = match op {
         "pagerank" => pagerank(n, &edges),
         "ppr" => {
-            let seeds: Vec<usize> = input["seeds"]
+            let raw_seeds = input["seeds"]
                 .as_array()
-                .ok_or_else(|| err("seeds required"))?
+                .ok_or_else(|| err("seeds required"))?;
+            if raw_seeds.len() > 100_000 {
+                return Err(err("too many seeds (max 100000)"));
+            }
+            // mistyped seeds rejected, not silently dropped
+            let seeds: Vec<usize> = raw_seeds
                 .iter()
-                .filter_map(|v| v.as_u64().map(|x| x as usize))
-                .collect();
+                .map(|v| {
+                    v.as_u64()
+                        .map(|x| x as usize)
+                        .ok_or_else(|| err("seeds must be non-negative integers"))
+                })
+                .collect::<Result<_, _>>()?;
             if seeds.is_empty() || seeds.iter().any(|&s| s >= n) {
                 return Err(err("seeds empty/out of range"));
             }

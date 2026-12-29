@@ -1,7 +1,7 @@
 //! ref-union-find (codon `uf`) — inventory A22 union-find clustering
 //! (pattern-analysis-10x/waves/w2/rust/src/cluster.rs:12-83, verbatim logic)
 //! + A06 connected components (waves/w1/src/analytics.rs:59-110, adapted
-//! Graph->(n,edges); size-desc renumbering unchanged). ReadOnly, Proven.
+//!   Graph->(n,edges); size-desc renumbering unchanged). ReadOnly, Proven.
 use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
 use organelle_manifest::{
     Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence,
@@ -27,6 +27,11 @@ impl UnionFind {
         }
     }
     pub fn find(&mut self, mut x: usize) -> usize {
+        // direct-API guard: out-of-range index is its own root, no panic
+        // (handle_op still rejects out-of-range pairs/edges)
+        if x >= self.parent.len() {
+            return x;
+        }
         let mut root = x;
         while self.parent[root] != root {
             root = self.parent[root];
@@ -39,6 +44,9 @@ impl UnionFind {
         root
     }
     pub fn union(&mut self, a: usize, b: usize) {
+        if a >= self.parent.len() || b >= self.parent.len() {
+            return;
+        }
         let (ra, rb) = (self.find(a), self.find(b));
         if ra == rb {
             return;
@@ -73,7 +81,7 @@ pub fn cluster_pairs(
     let mut uf = UnionFind::new(n);
     let mut used = 0;
     for &(a, b, s) in pairs {
-        if s >= threshold {
+        if a < n && b < n && s >= threshold {
             uf.union(a, b);
             used += 1;
         }
@@ -95,6 +103,9 @@ pub fn connected_components(n: usize, edges: &[(usize, usize)]) -> ComponentsRes
         x
     }
     for &(s, o) in edges {
+        if s >= n || o >= n {
+            continue;
+        }
         let (rs, ro) = (find(&mut parent, s as u32), find(&mut parent, o as u32));
         if rs != ro {
             parent[rs as usize] = ro;
@@ -103,13 +114,13 @@ pub fn connected_components(n: usize, edges: &[(usize, usize)]) -> ComponentsRes
     let mut comp = vec![0u32; n];
     let mut remap: HashMap<u32, u32> = HashMap::new();
     let mut sizes: Vec<usize> = Vec::new();
-    for v in 0..n {
+    for (v, slot) in comp.iter_mut().enumerate() {
         let r = find(&mut parent, v as u32);
         let id = *remap.entry(r).or_insert_with(|| {
             sizes.push(0);
             (sizes.len() - 1) as u32
         });
-        comp[v] = id;
+        *slot = id;
         sizes[id as usize] += 1;
     }
     let mut order: Vec<usize> = (0..sizes.len()).collect();
@@ -138,17 +149,24 @@ fn parse_n(input: &Value) -> Result<usize, OrganelleError> {
     Ok(n)
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    if !matches!(op, "cluster" | "components") {
+        return Err(OrganelleError::not_found(format!("unknown op {op}")));
+    }
     let n = parse_n(input)?;
     match op {
         "cluster" => {
             let threshold = input["threshold"]
                 .as_f64()
-                .ok_or_else(|| err("threshold required"))?;
-            let mut pairs = Vec::new();
-            for p in input["pairs"]
+                .filter(|t| t.is_finite())
+                .ok_or_else(|| err("threshold (finite number) required"))?;
+            let raw_pairs = input["pairs"]
                 .as_array()
-                .ok_or_else(|| err("pairs required"))?
-            {
+                .ok_or_else(|| err("pairs required"))?;
+            if raw_pairs.len() > 100_000 {
+                return Err(err("too many pairs (max 100000)"));
+            }
+            let mut pairs = Vec::new();
+            for p in raw_pairs {
                 let a = p
                     .as_array()
                     .filter(|a| a.len() == 3)
@@ -166,11 +184,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"clusters": clusters, "pairs_used": used}))
         }
         "components" => {
-            let mut edges = Vec::new();
-            for e in input["edges"]
+            let raw_edges = input["edges"]
                 .as_array()
-                .ok_or_else(|| err("edges required"))?
-            {
+                .ok_or_else(|| err("edges required"))?;
+            if raw_edges.len() > 100_000 {
+                return Err(err("too many edges (max 100000)"));
+            }
+            let mut edges = Vec::new();
+            for e in raw_edges {
                 let a = e
                     .as_array()
                     .filter(|a| a.len() == 2)

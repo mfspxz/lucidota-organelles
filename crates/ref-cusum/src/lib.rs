@@ -23,7 +23,8 @@ pub fn median(mut v: Vec<f64>) -> f64 {
     if n % 2 == 1 {
         v[n / 2]
     } else {
-        (v[n / 2 - 1] + v[n / 2]) / 2.0
+        // a/2 + b/2: (a + b) / 2 overflows to inf for huge same-sign pairs
+        v[n / 2 - 1] / 2.0 + v[n / 2] / 2.0
     }
 }
 pub fn robust_sigma(y: &[f64]) -> f64 {
@@ -78,6 +79,17 @@ pub fn cusum(y: &[f64], cfg: &CusumConfig) -> Vec<CusumAlarm> {
     if y.len() < 2 {
         return vec![];
     }
+    // CUSUM in sigma units is scale-invariant; rescale extreme magnitudes
+    // so diffs/medians cannot overflow to inf/NaN (huge) or fall under the
+    // robust_sigma 1.0 fallback (tiny). Ordinary magnitudes untouched.
+    let max_abs = y.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    if max_abs.is_finite() && (max_abs > 1e100 || (max_abs > 0.0 && max_abs < 1e-100)) {
+        let scaled: Vec<f64> = y.iter().map(|v| v / max_abs).collect();
+        return cusum_inner(&scaled, cfg);
+    }
+    cusum_inner(y, cfg)
+}
+fn cusum_inner(y: &[f64], cfg: &CusumConfig) -> Vec<CusumAlarm> {
     let mut mu0 = median(y.to_vec());
     let mut sigma = robust_sigma(y);
     let (mut s_pos, mut s_neg) = (0.0f64, 0.0f64);
@@ -112,8 +124,8 @@ pub fn cusum(y: &[f64], cfg: &CusumConfig) -> Vec<CusumAlarm> {
             s_pos = 0.0;
             s_neg = 0.0;
             last_alarm = Some(i);
-            if rebaseline.is_none() {
-                rebaseline = Some((i + cfg.rebaseline_window, i + 1));
+            if rebaseline.is_none() && cfg.rebaseline_window > 0 {
+                rebaseline = Some((i.saturating_add(cfg.rebaseline_window), i + 1));
             }
         } else if gap_ok && s_neg < -h {
             alarms.push(CusumAlarm {
@@ -124,8 +136,8 @@ pub fn cusum(y: &[f64], cfg: &CusumConfig) -> Vec<CusumAlarm> {
             s_pos = 0.0;
             s_neg = 0.0;
             last_alarm = Some(i);
-            if rebaseline.is_none() {
-                rebaseline = Some((i + cfg.rebaseline_window, i + 1));
+            if rebaseline.is_none() && cfg.rebaseline_window > 0 {
+                rebaseline = Some((i.saturating_add(cfg.rebaseline_window), i + 1));
             }
         }
     }
@@ -134,9 +146,13 @@ pub fn cusum(y: &[f64], cfg: &CusumConfig) -> Vec<CusumAlarm> {
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "cusum" => {
-            let y: Vec<f64> = input["series"]
+            let raw_series = input["series"]
                 .as_array()
-                .ok_or_else(|| err("series required"))?
+                .ok_or_else(|| err("series required"))?;
+            if raw_series.len() > 100_000 {
+                return Err(err("series too long (max 100000)"));
+            }
+            let y: Vec<f64> = raw_series
                 .iter()
                 .map(|v| {
                     v.as_f64()
@@ -144,19 +160,37 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         .ok_or_else(|| err("series must be finite numbers"))
                 })
                 .collect::<Result<_, _>>()?;
+            // absent fields keep defaults; present-but-mistyped or
+            // out-of-range fields are rejected, not silently defaulted
             let d = CusumConfig::default();
-            let cfg = CusumConfig {
-                k_sigma: input["k_sigma"].as_f64().unwrap_or(d.k_sigma),
-                h_sigma: input["h_sigma"].as_f64().unwrap_or(d.h_sigma),
-                min_gap: input["min_gap"]
-                    .as_u64()
-                    .map(|x| x as usize)
-                    .unwrap_or(d.min_gap),
-                rebaseline_window: input["rebaseline_window"]
-                    .as_u64()
-                    .map(|x| x as usize)
-                    .unwrap_or(d.rebaseline_window),
+            let opt_f64 = |key: &str, default: f64| -> Result<f64, OrganelleError> {
+                match input.get(key) {
+                    None => Ok(default),
+                    Some(v) => v
+                        .as_f64()
+                        .filter(|x| x.is_finite())
+                        .ok_or_else(|| err(format!("{key} must be a finite number"))),
+                }
             };
+            let opt_usize = |key: &str, default: usize| -> Result<usize, OrganelleError> {
+                match input.get(key) {
+                    None => Ok(default),
+                    Some(v) => v
+                        .as_u64()
+                        .filter(|x| *x <= 1_000_000)
+                        .map(|x| x as usize)
+                        .ok_or_else(|| err(format!("{key} must be an integer 0..=1000000"))),
+                }
+            };
+            let cfg = CusumConfig {
+                k_sigma: opt_f64("k_sigma", d.k_sigma)?,
+                h_sigma: opt_f64("h_sigma", d.h_sigma)?,
+                min_gap: opt_usize("min_gap", d.min_gap)?,
+                rebaseline_window: opt_usize("rebaseline_window", d.rebaseline_window)?,
+            };
+            if !(0.0..=1e6).contains(&cfg.k_sigma) || !(cfg.h_sigma > 0.0 && cfg.h_sigma <= 1e6) {
+                return Err(err("k_sigma must be in [0,1e6], h_sigma in (0,1e6]"));
+            }
             let alarms = cusum(&y, &cfg);
             Ok(
                 serde_json::json!({"alarms": alarms.iter().map(|a| serde_json::json!(
