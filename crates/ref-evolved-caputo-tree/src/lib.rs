@@ -54,7 +54,7 @@ fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
     v.as_array()
         .ok_or_else(|| err("matrix (array of number arrays) required"))?
         .iter()
-        .map(|r| f64_list(r))
+        .map(f64_list)
         .collect()
 }
 #[allow(dead_code)]
@@ -105,14 +105,14 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
 
 fn gamma_lanczos(z0: f64) -> f64 {
     const C: [f64; 9] = [
-        0.99999999999980993,
+        0.999_999_999_999_809_9,
         676.5203681218851,
         -1259.1392167224028,
-        771.32342877765313,
-        -176.61502916214059,
+        771.323_428_777_653_1,
+        -176.615_029_162_140_6,
         12.507343278686905,
         -0.13857109526572012,
-        9.9843695780195716e-6,
+        9.984_369_578_019_572e-6,
         1.5056327351493116e-7,
     ];
     if z0 < 0.5 {
@@ -121,8 +121,8 @@ fn gamma_lanczos(z0: f64) -> f64 {
     }
     let z = z0 - 1.0;
     let mut x = C[0];
-    for i in 1..9 {
-        x += C[i] / (z + i as f64);
+    for (i, c) in C.iter().enumerate().skip(1) {
+        x += c / (z + i as f64);
     }
     let t = z + 7.5;
     (2.0 * std::f64::consts::PI).sqrt() * t.powf(z + 0.5) * (-t).exp() * x
@@ -148,20 +148,48 @@ fn contributions(input: &Value) -> Result<(Vec<f64>, Vec<f64>), OrganelleError> 
         .ok_or_else(|| err("nodes required"))?;
     let node_pt = |name: &str| -> Result<(f64, f64), OrganelleError> { point(&nodes[name]) };
     let root = text_of(input, "root")?;
+    if root.trim().is_empty() || !nodes.contains_key(&root) {
+        return Err(err("root must name a node"));
+    }
+    if nodes.len() > 10_000 {
+        return Err(err("nodes capped at 10000"));
+    }
     let path_weight = num_or(input, "path_weight", 0.2)?;
+    if path_weight < 0.0 {
+        return Err(err("path_weight must be >= 0"));
+    }
     let edges = input["edge_sequence"]
         .as_array()
         .ok_or_else(|| err("edge_sequence required"))?;
+    if edges.len() > 10_000 {
+        return Err(err("edge_sequence capped at 10000"));
+    }
     let mut adj: std::collections::BTreeMap<String, Vec<String>> =
         nodes.keys().map(|k| (k.clone(), Vec::new())).collect();
     let (mut material, mut path) = (Vec::new(), Vec::new());
     for e in edges {
+        let pair = e
+            .as_array()
+            .filter(|a| a.len() == 2)
+            .ok_or_else(|| err("edge must be [a, b]"))?;
         let (a, b) = (
-            e[0].as_str().unwrap_or("").to_string(),
-            e[1].as_str().unwrap_or("").to_string(),
+            pair[0].as_str().unwrap_or("").to_string(),
+            pair[1].as_str().unwrap_or("").to_string(),
         );
+        if a.trim().is_empty()
+            || b.trim().is_empty()
+            || a == b
+            || !nodes.contains_key(&a)
+            || !nodes.contains_key(&b)
+        {
+            return Err(err("edge endpoints must be distinct known nodes"));
+        }
         let (pa, pb) = (node_pt(&a)?, node_pt(&b)?);
-        material.push((pa.0 - pb.0).hypot(pa.1 - pb.1));
+        let m = (pa.0 - pb.0).hypot(pa.1 - pb.1);
+        if !m.is_finite() {
+            return Err(err("edge length not finite"));
+        }
+        material.push(m);
         adj.entry(a.clone()).or_default().push(b.clone());
         adj.entry(b.clone()).or_default().push(a.clone());
         let mut dist: std::collections::BTreeMap<String, f64> =
@@ -176,17 +204,36 @@ fn contributions(input: &Value) -> Result<(Vec<f64>, Vec<f64>), OrganelleError> 
                 }
             }
         }
-        path.push(path_weight * dist.values().sum::<f64>());
+        let pv = path_weight * dist.values().sum::<f64>();
+        if !pv.is_finite() {
+            return Err(err("path contribution not finite"));
+        }
+        path.push(pv);
     }
     Ok((material, path))
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
-        "gamma" => Ok(serde_json::json!({"gamma": gamma_lanczos(num(input, "z")?)})),
-        "weights" => Ok(serde_json::json!({"weights": caputo_weights(
-            input["num_steps"].as_u64().ok_or_else(|| err("num_steps required"))?
-                as usize,
-            num(input, "alpha")?)?})),
+        "gamma" => {
+            let z = num(input, "z")?;
+            if z <= 0.0 && z == z.trunc() {
+                return Err(err("gamma has poles at non-positive integers"));
+            }
+            let g = gamma_lanczos(z);
+            if !g.is_finite() {
+                return Err(err("gamma result not finite"));
+            }
+            Ok(serde_json::json!({"gamma": g}))
+        }
+        "weights" => {
+            let n = input["num_steps"]
+                .as_u64()
+                .ok_or_else(|| err("num_steps required (non-negative integer)"))?;
+            if n > 100_000 {
+                return Err(err("num_steps capped at 100000"));
+            }
+            Ok(serde_json::json!({"weights": caputo_weights(n as usize, num(input, "alpha")?)?}))
+        }
         "contributions" => {
             let (m, p) = contributions(input)?;
             Ok(serde_json::json!({"material": m, "path": p}))
@@ -203,23 +250,47 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .zip(&p)
                 .map(|((wi, mi), pi)| wi * (mi + pi))
                 .sum();
+            if !total.is_finite() {
+                return Err(err("cost not finite"));
+            }
             Ok(serde_json::json!({"cost": total}))
         }
         "derivative" => {
             let values = f64_list(&input["values"])?;
+            if values.len() > 10_000 {
+                return Err(err("values capped at 10000"));
+            }
             let alpha = num(input, "alpha")?;
             let dt = num_or(input, "dt", 1.0)?;
+            if dt <= 0.0 {
+                return Err(err("dt must be > 0"));
+            }
             if values.is_empty() {
                 return Ok(serde_json::json!({"derivative": []}));
             }
             if !(alpha > 0.0 && alpha <= 1.0) {
                 return Err(err("alpha must be in (0, 1]."));
             }
-            let window = input["window_size"].as_i64();
-            if let Some(w) = window {
-                if w < 1 {
-                    return Err(err("window_size must be None or a positive integer."));
+            let window = match input.get("window_size") {
+                None => None,
+                Some(v) => Some(
+                    v.as_i64()
+                        .filter(|w| *w >= 1)
+                        .ok_or_else(|| err("window_size must be a positive integer"))?,
+                ),
+            };
+            if alpha == 1.0 {
+                // Order-1 Caputo derivative is the ordinary first difference;
+                // the fractional formula degenerates (Gamma(0) pole) to zeros.
+                let mut deriv = vec![0.0];
+                for i in 1..values.len() {
+                    let d = (values[i] - values[i - 1]) / dt;
+                    if !d.is_finite() {
+                        return Err(err("derivative not finite"));
+                    }
+                    deriv.push(d);
                 }
+                return Ok(serde_json::json!({"derivative": deriv}));
             }
             let gamma_val = gamma_lanczos(1.0 - alpha);
             let mut deriv = vec![0.0];
@@ -234,7 +305,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     let d0 = ((i - j - 1) as f64).max(1e-12);
                     accum += (d1.powf(-alpha) - d0.powf(-alpha)) * (values[j + 1] - values[j]);
                 }
-                deriv.push(accum / (gamma_val * dt.powf(alpha)));
+                let d = accum / (gamma_val * dt.powf(alpha));
+                if !d.is_finite() {
+                    return Err(err("derivative not finite"));
+                }
+                deriv.push(d);
             }
             Ok(serde_json::json!({"derivative": deriv}))
         }

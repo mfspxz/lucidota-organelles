@@ -54,7 +54,7 @@ fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
     v.as_array()
         .ok_or_else(|| err("matrix (array of number arrays) required"))?
         .iter()
-        .map(|r| f64_list(r))
+        .map(f64_list)
         .collect()
 }
 #[allow(dead_code)]
@@ -120,24 +120,75 @@ fn update(xi: &[f64], m: &[Vec<f64>], beta: f64) -> Vec<f64> {
         .map(|j| m.iter().zip(&w).map(|(row, wi)| row[j] * wi).sum())
         .collect()
 }
+fn checked_matrix(v: &Value, what: &str) -> Result<Vec<Vec<f64>>, OrganelleError> {
+    let m = matrix(v)?;
+    if m.is_empty() || m.len() > 4096 {
+        return Err(err(format!("{what} rows must be in 1..=4096")));
+    }
+    let d = m[0].len();
+    if d == 0 || d > 4096 || m.iter().any(|r| r.len() != d) {
+        return Err(err(format!(
+            "{what} must be rectangular, row length 1..=4096"
+        )));
+    }
+    Ok(m)
+}
+fn finite(x: f64, what: &str) -> Result<f64, OrganelleError> {
+    if x.is_finite() {
+        Ok(x)
+    } else {
+        Err(err(format!("{what} not finite")))
+    }
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     let beta = num_or(input, "beta", 1.0)?;
+    if !(beta > 0.0 && beta <= 1e6) {
+        return Err(err("beta must be in (0, 1e6]"));
+    }
     match op {
         "energy" => {
             let xi = f64_list(&input["xi"])?;
-            let m = matrix(&input["M"])?;
+            let m = checked_matrix(&input["M"], "M")?;
+            if xi.is_empty() || m[0].len() != xi.len() {
+                return Err(err("xi length must match M row length"));
+            }
             let scores: Vec<f64> = matvec(&m, &xi).iter().map(|s| beta * s).collect();
+            if scores.iter().any(|v| !v.is_finite()) {
+                return Err(err("scores not finite"));
+            }
             let mx = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
             let lse = mx + scores.iter().map(|s| (s - mx).exp()).sum::<f64>().ln();
-            Ok(serde_json::json!({"energy": -lse / beta + 0.5 * dot(&xi, &xi)}))
+            Ok(serde_json::json!({"energy": finite(-lse / beta + 0.5 * dot(&xi, &xi), "energy")?}))
         }
-        "update" => Ok(serde_json::json!({"xi":
-            update(&f64_list(&input["xi"])?, &matrix(&input["M"])?, beta)})),
+        "update" => {
+            let xi = f64_list(&input["xi"])?;
+            let m = checked_matrix(&input["M"], "M")?;
+            if xi.is_empty() || m[0].len() != xi.len() {
+                return Err(err("xi length must match M row length"));
+            }
+            let out = update(&xi, &m, beta);
+            if out.iter().any(|v| !v.is_finite()) {
+                return Err(err("update not finite"));
+            }
+            Ok(serde_json::json!({"xi": out}))
+        }
         "retrieve" => {
             let mut xi = f64_list(&input["xi"])?;
-            let m = matrix(&input["M"])?;
-            let steps = input["steps"].as_i64().unwrap_or(10);
+            let m = checked_matrix(&input["M"], "M")?;
+            if xi.is_empty() || m[0].len() != xi.len() {
+                return Err(err("xi length must match M row length"));
+            }
+            let steps = match input.get("steps") {
+                None => 10,
+                Some(v) => v
+                    .as_i64()
+                    .filter(|n| (1..=100_000).contains(n))
+                    .ok_or_else(|| err("steps must be an integer in 1..=100000"))?,
+            };
             let tol = num_or(input, "tol", 1e-6)?;
+            if !(tol > 0.0 && tol <= 1e6) {
+                return Err(err("tol must be in (0, 1e6]"));
+            }
             let (mut done, mut converged) = (steps, false);
             for step in 1..=steps {
                 let new = update(&xi, &m, beta);
@@ -146,6 +197,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .zip(&xi)
                     .map(|(a, b)| (a - b).abs())
                     .fold(0.0, f64::max);
+                if new.iter().any(|v| !v.is_finite()) {
+                    return Err(err("retrieve iterate not finite"));
+                }
                 xi = new;
                 if delta < tol {
                     done = step;
@@ -156,12 +210,20 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"xi": xi, "steps": done,
                 "converged": converged}))
         }
-        "capacity" => Ok(serde_json::json!({"capacity":
-            (num(input, "d")? / 2.0).exp()})),
+        "capacity" => {
+            let d = num(input, "d")?;
+            if d != d.trunc() || !(1.0..=1000.0).contains(&d) {
+                return Err(err("d must be an integer in 1..=1000"));
+            }
+            Ok(serde_json::json!({"capacity": finite((d / 2.0).exp(), "capacity")?}))
+        }
         "attention" => {
-            let q = matrix(&input["Q"])?;
-            let k = matrix(&input["K"])?;
-            let v = matrix(&input["V"])?;
+            let q = checked_matrix(&input["Q"], "Q")?;
+            let k = checked_matrix(&input["K"], "K")?;
+            let v = checked_matrix(&input["V"], "V")?;
+            if q[0].len() != k[0].len() || k.len() != v.len() {
+                return Err(err("Q/K row lengths and K/V row counts must match"));
+            }
             let d = q.first().map_or(0, |r| r.len()) as f64;
             let b = if input.get("beta").is_some() {
                 beta
@@ -178,16 +240,25 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         .collect()
                 })
                 .collect();
+            if out.iter().flatten().any(|x| !x.is_finite()) {
+                return Err(err("attention output not finite"));
+            }
             Ok(serde_json::json!({"output": out}))
         }
         "store_patterns" => {
-            let p = matrix(&input["patterns"])?;
-            let n = matrix(&input["noise"])?;
+            let p = checked_matrix(&input["patterns"], "patterns")?;
+            let n = checked_matrix(&input["noise"], "noise")?;
+            if p.len() != n.len() || p[0].len() != n[0].len() {
+                return Err(err("patterns and noise shapes must match"));
+            }
             let out: Vec<Vec<f64>> = p
                 .iter()
                 .zip(&n)
                 .map(|(pr, nr)| pr.iter().zip(nr).map(|(a, b)| a + b).collect())
                 .collect();
+            if out.iter().flatten().any(|x| !x.is_finite()) {
+                return Err(err("stored patterns not finite"));
+            }
             Ok(serde_json::json!({"patterns": out}))
         }
         _ => Err(err(format!("unknown op {op}"))),

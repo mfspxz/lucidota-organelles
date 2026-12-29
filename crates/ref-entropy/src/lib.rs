@@ -62,27 +62,55 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let xs = input["observations"]
                 .as_array()
                 .ok_or_else(|| err("observations array required"))?;
-            if xs.is_empty() {
+            if xs.len() > 1_000_000 {
+                return Err(err("observations capped at 1000000"));
+            }
+            let is_dist = match input.get("is_distribution") {
+                None => false,
+                Some(v) => v
+                    .as_bool()
+                    .ok_or_else(|| err("is_distribution must be a bool"))?,
+            };
+            if xs.is_empty() && !is_dist {
                 return Ok(serde_json::json!({"entropy": 0.0, "n": 0}));
             }
-            let probs: Vec<f64> = if input["is_distribution"].as_bool().unwrap_or(false) {
+            let probs: Vec<f64> = if is_dist {
                 let p = f64_list(&input["observations"])?;
                 if p.iter().any(|&x| x < 0.0) || (p.iter().sum::<f64>() - 1.0).abs() > 1e-6 {
                     return Err(err("distribution must sum to 1"));
                 }
                 p
             } else {
-                // Counter over JSON values, first-seen order (Python Counter).
-                let mut counts: Vec<(String, usize)> = Vec::new();
-                for x in xs {
-                    let key = x.to_string();
-                    match counts.iter_mut().find(|(k, _)| *k == key) {
-                        Some((_, c)) => *c += 1,
-                        None => counts.push((key, 1)),
+                // Counter over JSON values (Python Counter parity: 1 == 1.0 == True).
+                fn key(x: &Value) -> String {
+                    match x {
+                        Value::Bool(b) => format!("i:{}", i64::from(*b)),
+                        Value::Number(n) => {
+                            if let Some(i) = n.as_i64() {
+                                format!("i:{i}")
+                            } else if let Some(u) = n.as_u64() {
+                                format!("u:{u}")
+                            } else {
+                                let f = n.as_f64().unwrap_or(f64::NAN);
+                                if f == f.trunc() && f.abs() < 9.223_372_036_854_776e18 {
+                                    format!("i:{}", f as i64)
+                                } else {
+                                    format!("f:{}", f.to_bits())
+                                }
+                            }
+                        }
+                        other => format!("j:{other}"),
                     }
                 }
+                let mut counts: std::collections::HashMap<String, usize> =
+                    std::collections::HashMap::new();
+                for x in xs {
+                    *counts.entry(key(x)).or_insert(0) += 1;
+                }
                 let total = xs.len() as f64;
-                counts.iter().map(|(_, c)| *c as f64 / total).collect()
+                let mut cs: Vec<usize> = counts.into_values().collect();
+                cs.sort_unstable();
+                cs.iter().map(|c| *c as f64 / total).collect()
             };
             Ok(serde_json::json!({"entropy": shannon_entropy_probs(&probs),
                 "n": xs.len(), "n_distinct_or_bins": probs.len()}))

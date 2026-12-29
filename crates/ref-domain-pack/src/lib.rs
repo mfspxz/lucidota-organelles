@@ -93,22 +93,42 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "workorders" => Ok(serde_json::json!({"workorders": WO.iter().map(|w|
             serde_json::json!({"name": w.0, "prompt": w.1, "out_file": w.2,
                 "prompt_chars": w.1.chars().count()})).collect::<Vec<_>>() })),
-        "payload" => Ok(serde_json::json!({"model": "llama-3.3-70b-versatile",
-            "temperature": 0.15,
-            "max_tokens": input["max_tokens"].as_u64().unwrap_or(2500),
-            "messages": [{"role": "user", "content": text_of(input, "prompt")?}]})),
+        "payload" => {
+            let prompt = text_of(input, "prompt")?;
+            if prompt.trim().is_empty() || prompt.chars().count() > 100_000 {
+                return Err(err("prompt must be non-blank, capped at 100000 chars"));
+            }
+            let max_tokens = match input.get("max_tokens") {
+                None => 2500,
+                Some(v) => v
+                    .as_u64()
+                    .filter(|n| (1..=1_000_000).contains(n))
+                    .ok_or_else(|| err("max_tokens must be an integer in 1..=1000000"))?,
+            };
+            Ok(serde_json::json!({"model": "llama-3.3-70b-versatile",
+                "temperature": 0.15,
+                "max_tokens": max_tokens,
+                "messages": [{"role": "user", "content": prompt}]}))
+        }
         "strip_fences" => {
             // groq_call fence extraction, exact.
-            let mut code = text_of(input, "content")?.trim().to_string();
+            let raw = text_of(input, "content")?;
+            if raw.chars().count() > 1_000_000 {
+                return Err(err("content capped at 1000000 chars"));
+            }
+            let mut code = raw.trim().to_string();
             if code.contains("```") {
-                code = code.splitn(2, "```").nth(1).unwrap().to_string();
+                code = code.split_once("```").unwrap().1.to_string();
                 if code.contains('\n') {
-                    code = code.splitn(2, '\n').nth(1).unwrap().to_string();
+                    code = code.split_once('\n').unwrap().1.to_string();
                 }
                 if let Some(i) = code.rfind("```") {
                     code.truncate(i);
                 }
                 code = code.trim().to_string();
+            }
+            if code.is_empty() {
+                return Err(err("no code content after fence stripping"));
             }
             Ok(serde_json::json!({"code": code, "bytes": code.len()}))
         }

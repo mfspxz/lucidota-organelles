@@ -54,7 +54,7 @@ fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
     v.as_array()
         .ok_or_else(|| err("matrix (array of number arrays) required"))?
         .iter()
-        .map(|r| f64_list(r))
+        .map(f64_list)
         .collect()
 }
 #[allow(dead_code)]
@@ -111,11 +111,18 @@ fn norm(a: &[f64]) -> f64 {
 // numpy FFT used by the source; parity tolerance covers summation order).
 type C = (f64, f64);
 fn cvec(v: &Value) -> Result<Vec<C>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("complex vector [[re,im],...] required"))?
-        .iter()
+    let arr = v
+        .as_array()
+        .ok_or_else(|| err("complex vector [[re,im],...] required"))?;
+    if arr.is_empty() || arr.len() > 8192 {
+        return Err(err("complex vector dimension must be in 1..=8192"));
+    }
+    arr.iter()
         .map(|p| {
             if let Some(x) = p.as_f64() {
+                if !x.is_finite() {
+                    return Err(err("finite numbers required"));
+                }
                 return Ok((x, 0.0));
             }
             let a = f64_list(p)?;
@@ -125,6 +132,25 @@ fn cvec(v: &Value) -> Result<Vec<C>, OrganelleError> {
             Ok((a[0], a[1]))
         })
         .collect()
+}
+fn same_dim(a: &[C], b: &[C]) -> Result<(), OrganelleError> {
+    if a.len() != b.len() {
+        return Err(err("hypervector dimensions must match"));
+    }
+    Ok(())
+}
+fn finite_vec(v: &[C]) -> Result<(), OrganelleError> {
+    if v.iter().any(|c| !c.0.is_finite() || !c.1.is_finite()) {
+        return Err(err("result not finite"));
+    }
+    Ok(())
+}
+fn checked_alpha(input: &Value) -> Result<f64, OrganelleError> {
+    let a = num(input, "alpha")?;
+    if a.abs() > 1e6 {
+        return Err(err("alpha magnitude capped at 1e6"));
+    }
+    Ok(a)
 }
 fn cjson(v: &[C]) -> Value {
     serde_json::json!(v.iter().map(|c| vec![c.0, c.1]).collect::<Vec<_>>())
@@ -190,7 +216,14 @@ fn bundle(hvs: &[Vec<C>], weights: Option<Vec<f64>>) -> Result<Vec<C>, Organelle
         return Err(err("all hypervectors must have equal dimension"));
     }
     let mut w = weights.unwrap_or_else(|| vec![1.0; hvs.len()]);
-    let s: f64 = w.iter().sum::<f64>() + 1e-30;
+    if w.len() != hvs.len() {
+        return Err(err("weights length must match hypervector count"));
+    }
+    let wsum: f64 = w.iter().sum();
+    if !wsum.is_finite() || wsum <= 0.0 {
+        return Err(err("weights must have a positive finite sum"));
+    }
+    let s: f64 = wsum + 1e-30;
     for v in w.iter_mut() {
         *v /= s;
     }
@@ -212,22 +245,31 @@ fn bundle(hvs: &[Vec<C>], weights: Option<Vec<f64>>) -> Result<Vec<C>, Organelle
             c.1 /= n;
         }
     }
+    finite_vec(&result)?;
     Ok(result)
 }
 fn cvec_list(v: &Value) -> Result<Vec<Vec<C>>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("array of complex vectors required"))?
-        .iter()
-        .map(cvec)
-        .collect()
+    let arr = v
+        .as_array()
+        .ok_or_else(|| err("array of complex vectors required"))?;
+    if arr.len() > 10_000 {
+        return Err(err("hypervector list capped at 10000"));
+    }
+    arr.iter().map(cvec).collect()
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
-        "bind" => Ok(serde_json::json!({"result":
-            cjson(&bind(&cvec(&input["X"])?, &cvec(&input["Y"])?))})),
+        "bind" => {
+            let (x, y) = (cvec(&input["X"])?, cvec(&input["Y"])?);
+            same_dim(&x, &y)?;
+            let r = bind(&x, &y);
+            finite_vec(&r)?;
+            Ok(serde_json::json!({"result": cjson(&r)}))
+        }
         "unbind" => {
             let z = cvec(&input["Z"])?;
             let y = cvec(&input["Y"])?;
+            same_dim(&z, &y)?;
             let fy = dft(&y, false);
             let fz = dft(&z, false);
             let prod: Vec<C> = fz
@@ -239,13 +281,22 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     (a.0 * inv.0 - a.1 * inv.1, a.0 * inv.1 + a.1 * inv.0)
                 })
                 .collect();
-            Ok(serde_json::json!({"result": cjson(&dft(&prod, true))}))
+            let r = dft(&prod, true);
+            finite_vec(&r)?;
+            Ok(serde_json::json!({"result": cjson(&r)}))
         }
-        "fractional_power" => Ok(serde_json::json!({"result":
-            cjson(&frac_power(&cvec(&input["Y"])?, num(input, "alpha")?))})),
-        "fractional_blend" => Ok(serde_json::json!({"result": cjson(&bind(
-            &cvec(&input["X"])?,
-            &frac_power(&cvec(&input["Y"])?, num(input, "alpha")?)))})),
+        "fractional_power" => {
+            let r = frac_power(&cvec(&input["Y"])?, checked_alpha(input)?);
+            finite_vec(&r)?;
+            Ok(serde_json::json!({"result": cjson(&r)}))
+        }
+        "fractional_blend" => {
+            let (x, y) = (cvec(&input["X"])?, cvec(&input["Y"])?);
+            same_dim(&x, &y)?;
+            let r = bind(&x, &frac_power(&y, checked_alpha(input)?));
+            finite_vec(&r)?;
+            Ok(serde_json::json!({"result": cjson(&r)}))
+        }
         "bundle" => {
             let w = if input.get("weights").is_some() {
                 Some(f64_list(&input["weights"])?)
@@ -255,15 +306,28 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"result":
                 cjson(&bundle(&cvec_list(&input["hvs"])?, w)?)}))
         }
-        "similarity" => Ok(serde_json::json!({"similarity":
-            similarity(&cvec(&input["X"])?, &cvec(&input["Y"])?)})),
+        "similarity" => {
+            let (x, y) = (cvec(&input["X"])?, cvec(&input["Y"])?);
+            same_dim(&x, &y)?;
+            let sim = similarity(&x, &y);
+            if !sim.is_finite() {
+                return Err(err("similarity not finite"));
+            }
+            Ok(serde_json::json!({"similarity": sim}))
+        }
         "cleanup" => {
             let q = cvec(&input["query"])?;
             let book = cvec_list(&input["codebook"])?;
             if book.is_empty() {
                 return Err(err("codebook must not be empty"));
             }
+            for hv in &book {
+                same_dim(&q, hv)?;
+            }
             let scores: Vec<f64> = book.iter().map(|hv| similarity(&q, hv)).collect();
+            if scores.iter().any(|v| !v.is_finite()) {
+                return Err(err("cleanup scores not finite"));
+            }
             let best = scores
                 .iter()
                 .enumerate()
@@ -279,6 +343,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 return Err(err("encode_sequence requires at least one item"));
             }
             let pos = cvec(&input["pos"])?;
+            for item in &items {
+                same_dim(item, &pos)?;
+            }
             let bound: Vec<Vec<C>> = items
                 .iter()
                 .enumerate()

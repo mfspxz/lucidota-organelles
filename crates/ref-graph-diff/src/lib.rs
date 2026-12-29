@@ -83,6 +83,41 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // partition -> {id: [attr_hash,...]} ; classes per diff.rs header.
             let (mut added, mut removed, mut changed, mut mult) =
                 (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            for side in [old, new] {
+                for (part, v) in side {
+                    let ids = v
+                        .as_object()
+                        .ok_or_else(|| err("partition must be an object of id -> [attr_hash]"))?;
+                    if part.trim().is_empty() {
+                        return Err(err("partition name must be non-blank"));
+                    }
+                    for (id, attrs) in ids {
+                        if id.trim().is_empty() {
+                            return Err(err("id must be non-blank"));
+                        }
+                        let attrs = attrs
+                            .as_array()
+                            .ok_or_else(|| err("attr hashes must be an array of strings"))?;
+                        if attrs
+                            .iter()
+                            .any(|a| a.as_str().is_none_or(|t| t.trim().is_empty()))
+                        {
+                            return Err(err("attr hashes must be non-blank strings"));
+                        }
+                    }
+                }
+            }
+            let total: usize = [old, new]
+                .iter()
+                .flat_map(|side| side.values())
+                .filter_map(|v| v.as_object())
+                .flat_map(|ids| ids.values())
+                .filter_map(|a| a.as_array())
+                .map(|a| a.len() + 1)
+                .sum();
+            if total > 100_000 {
+                return Err(err("diff input capped at 100000 entries"));
+            }
             let mut parts: Vec<String> = old.keys().chain(new.keys()).cloned().collect();
             parts.sort();
             parts.dedup();
@@ -113,7 +148,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                                         .filter_map(|v| v.as_str().map(String::from))
                                         .collect()
                                 })
-                                .unwrap_or_else(|| vec![a.to_string()]);
+                                .unwrap_or_default();
                             let mut bv: Vec<String> = b
                                 .as_array()
                                 .map(|x| {
@@ -121,7 +156,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                                         .filter_map(|v| v.as_str().map(String::from))
                                         .collect()
                                 })
-                                .unwrap_or_else(|| vec![b.to_string()]);
+                                .unwrap_or_default();
                             let (ac, bc) = (av.len(), bv.len());
                             av.sort();
                             bv.sort();
@@ -141,14 +176,20 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             let identical =
                 added.is_empty() && removed.is_empty() && changed.is_empty() && mult.is_empty();
+            for list in [&mut added, &mut removed, &mut changed, &mut mult] {
+                list.truncate(200);
+            }
             Ok(
                 serde_json::json!({"identical":identical,"exit_code":if identical{0}else{2},
    "detail_cap":200,"added":added,"removed":removed,"changed":changed,"multiplicity":mult}),
             )
         }
-        "exit_code" => Ok(
-            serde_json::json!({"exit_code":if input["identical"].as_bool().unwrap_or(false){0}else{2},"error_code":1}),
-        ),
+        "exit_code" => {
+            let identical = input["identical"]
+                .as_bool()
+                .ok_or_else(|| err("identical required (bool)"))?;
+            Ok(serde_json::json!({"exit_code": if identical { 0 } else { 2 }, "error_code": 1}))
+        }
         _ => Err(err(format!("unknown op {op}"))),
     }
 }
