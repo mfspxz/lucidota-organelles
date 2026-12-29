@@ -40,13 +40,26 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             for batch in input["batches"].as_array()
                 .ok_or_else(|| err("batches array required"))? {
                 for r in batch.as_array().ok_or_else(|| err("batch arrays required"))? {
+                    if !r.is_object() {
+                        return Err(err("record objects required"));
+                    }
                     let label = r["label"].as_i64().ok_or_else(|| err("label required"))?;
+                    // -1 is the weak-supervision abstain; any other
+                    // out-of-range label is malformed, not an abstain.
+                    if !(-1..=1).contains(&label) {
+                        return Err(err("label must be -1, 0, or 1"));
+                    }
+                    let doc = r["doc_id"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| err("doc_id required (non-empty string)"))?
+                        .to_string();
                     if label == 0 || label == 1 {
-                        let doc = r["doc_id"].as_str()
-                            .ok_or_else(|| err("doc_id required"))?.to_string();
                         if let Some(v) = votes.iter_mut().find(|(d, _)| *d == doc) {
                             v.1.push(label);
-                        } else { votes.push((doc, vec![label])); }
+                        } else {
+                            votes.push((doc, vec![label]));
+                        }
                     }
                 }
             }
@@ -66,16 +79,32 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 return Err(err("length mismatch"));
             }
             let threshold = num_or(input, "threshold", 0.65)?;
+            if !(0.0..=1.0).contains(&threshold) {
+                return Err(err("threshold must be in [0, 1]"));
+            }
             let mut errs: Vec<Value> = Vec::new();
-            for (doc, (g, p)) in docs.iter().zip(given.iter().zip(&probs)) {
-                let g = g.as_i64().ok_or_else(|| err("given ints required"))?;
+            for (i, (doc, (g, p))) in docs.iter().zip(given.iter().zip(&probs)).enumerate() {
+                if !doc.is_object() {
+                    return Err(err("doc objects required"));
+                }
+                let g = g
+                    .as_i64()
+                    .filter(|g| *g == 0 || *g == 1)
+                    .ok_or_else(|| err("given labels must be 0 or 1"))?;
+                if !(0.0..=1.0).contains(p) {
+                    return Err(err("probs must be in [0, 1]"));
+                }
+                // Missing id falls back to the doc index, not the
+                // count of errors found so far.
+                let id = match doc.get("id") {
+                    None => i.to_string(),
+                    Some(Value::String(s)) if !s.is_empty() => s.clone(),
+                    Some(_) => {
+                        return Err(err("doc id must be a non-empty string"));
+                    }
+                };
                 let errp = if g == 0 { *p } else { 1.0 - p };
                 if errp >= threshold {
-                    let id = match &doc["id"] {
-                        Value::String(s) => s.clone(),
-                        Value::Null => errs.len().to_string(),
-                        v => v.to_string(),
-                    };
                     errs.push(serde_json::json!({"doc_id": id, "given_label": g,
                         "suggested_label": 1 - g, "error_probability": errp}));
                 }

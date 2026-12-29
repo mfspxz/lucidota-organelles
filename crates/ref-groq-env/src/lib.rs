@@ -50,21 +50,46 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 const ALLOW: [&str; 4] = ["GROQ_API_KEY", "GROQ_BASE_URL", "GROQ_MODEL", "GROQ_GOAL_MODEL"];
+fn existing_env(input: &Value) -> Result<serde_json::Map<String, Value>, OrganelleError> {
+    let env = input["existing"]
+        .as_object()
+        .ok_or_else(|| err("existing object required"))?;
+    if env.values().any(|v| !v.is_string()) {
+        return Err(err("existing env values must be strings"));
+    }
+    Ok(env.clone())
+}
+fn opt_nonempty_str(input: &Value, key: &str) -> Result<Option<String>, OrganelleError> {
+    match input.get(key) {
+        None => Ok(None),
+        Some(Value::String(s)) if !s.is_empty() => Ok(Some(s.clone())),
+        Some(_) => Err(err(format!("{key} must be a non-empty string"))),
+    }
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         // load_groq_env parse loop; file contents caller-supplied in order.
         "parse" => {
-            let mut env: serde_json::Map<String, Value> = input["existing"].as_object()
-                .cloned().unwrap_or_default();
+            let mut env = existing_env(input)?;
             for text in str_list(&input["texts"])? {
                 for raw in text.lines() {
-                    let line = raw.trim();
-                    if line.is_empty() || line.starts_with('#') || !line.contains('=') { continue; }
+                    let line = raw.trim().trim_start_matches('\u{feff}').trim();
+                    if line.is_empty() || line.starts_with('#') || !line.contains('=') {
+                        continue;
+                    }
                     let (key, val) = line.split_once('=').unwrap();
                     let key = key.trim();
-                    if !ALLOW.contains(&key) { continue; }
+                    let key = key.strip_prefix("export ").map(str::trim).unwrap_or(key);
+                    if !ALLOW.contains(&key) {
+                        continue;
+                    }
                     // Python: val.strip().strip('"').strip("'") — strip chars.
                     let v = val.trim().trim_matches('"').trim_matches('\'');
+                    // An empty placeholder must not setdefault-block a
+                    // real value in a later file.
+                    if v.is_empty() {
+                        continue;
+                    }
                     env.entry(key.to_string())
                         .or_insert_with(|| Value::String(v.to_string()));
                 }
@@ -72,22 +97,41 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"env": Value::Object(env)}))
         }
         "paths" => {
-            let home = input["home"].as_str().unwrap_or("");
-            let secret = input["secret_env"].as_str().map(String::from)
-                .unwrap_or_else(|| format!("{home}/.config/lucidota/secrets.env"));
+            let home = opt_nonempty_str(input, "home")?;
+            let secret = match opt_nonempty_str(input, "secret_env")? {
+                Some(s) => s,
+                None => format!(
+                    "{}/.config/lucidota/secrets.env",
+                    home.ok_or_else(|| err("home required when secret_env absent"))?
+                ),
+            };
             let mut paths = vec![secret];
-            let flag = input["load_dotenv"].as_str().unwrap_or("").to_lowercase();
+            let flag = match input.get("load_dotenv") {
+                None => String::new(),
+                Some(Value::String(s)) => s.to_lowercase(),
+                Some(_) => return Err(err("load_dotenv must be a string")),
+            };
             if ["1", "true", "yes", "on"].contains(&flag.as_str()) {
-                paths.push(format!("{}/.env", input["root"].as_str().unwrap_or("")));
+                let root = opt_nonempty_str(input, "root")?
+                    .ok_or_else(|| err("root required when load_dotenv is set"))?;
+                paths.push(format!("{root}/.env"));
+            } else if input.get("root").is_some() {
+                opt_nonempty_str(input, "root")?;
             }
             Ok(serde_json::json!({"env_paths": paths}))
         }
         "key_file" => {
-            let mut env: serde_json::Map<String, Value> = input["existing"].as_object()
-                .cloned().unwrap_or_default();
-            if let Some(text) = input["text"].as_str() {
+            let mut env = existing_env(input)?;
+            if let Some(text) = input.get("text") {
+                let text = text
+                    .as_str()
+                    .ok_or_else(|| err("text must be a string"))?;
+                let text = text.trim();
+                if text.is_empty() {
+                    return Err(err("text must be non-empty when present"));
+                }
                 env.entry("GROQ_API_KEY".to_string())
-                    .or_insert_with(|| Value::String(text.trim().to_string()));
+                    .or_insert_with(|| Value::String(text.to_string()));
             }
             Ok(serde_json::json!({"env": Value::Object(env)}))
         }

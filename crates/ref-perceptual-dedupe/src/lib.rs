@@ -49,8 +49,13 @@ pub fn compute_dhash(values: &[f64]) -> String {
     digits.iter().map(|d| (b'0' + d) as char).collect()
 }
 pub fn compute_phash(values: &[f64]) -> u64 {
-    if values.is_empty() { return 0; }
-    let avg: f64 = values.iter().sum::<f64>() / values.len() as f64;
+    if values.is_empty() {
+        return 0;
+    }
+    // Divide before summing so huge finite values cannot overflow the
+    // mean to inf (which zeroed every bit).
+    let n = values.len() as f64;
+    let avg: f64 = values.iter().map(|v| v / n).sum();
     let mut bits: u64 = 0;
     for v in &values[..values.len().min(64)] {
         bits = (bits << 1) | u64::from(*v >= avg);
@@ -61,11 +66,19 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "dhash" => {
             let values = f64_list(&input["values"])?;
+            if values.len() < 2 {
+                return Err(err("dhash requires at least 2 values"));
+            }
             Ok(serde_json::json!({"hash": compute_dhash(&values),
-                "bits": values.len().saturating_sub(1)}))
+                "bits": values.len() - 1}))
         }
-        "phash" => Ok(serde_json::json!({"hash":
-            compute_phash(&f64_list(&input["values"])?)})),
+        "phash" => {
+            let values = f64_list(&input["values"])?;
+            if values.is_empty() || values.len() > 64 {
+                return Err(err("phash requires 1..=64 values"));
+            }
+            Ok(serde_json::json!({"hash": compute_phash(&values)}))
+        }
         "hamming" => {
             let a = input["a"].as_u64().ok_or_else(|| err("a required (u64)"))?;
             let b = input["b"].as_u64().ok_or_else(|| err("b required (u64)"))?;
@@ -74,9 +87,20 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "cluster" => {
             // Sorted-name iteration (serde_json object); Python used dict
             // insertion order — identical when names arrive sorted.
-            let hashes = input["hashes"].as_object()
+            let hashes = input["hashes"]
+                .as_object()
                 .ok_or_else(|| err("hashes object required"))?;
-            let max_distance = input["max_distance"].as_u64().unwrap_or(4) as u32;
+            if hashes.keys().any(|k| k.is_empty()) {
+                return Err(err("hash names must be non-empty"));
+            }
+            let max_distance = match input.get("max_distance") {
+                None => 4,
+                Some(v) => v
+                    .as_u64()
+                    .filter(|m| *m <= 64)
+                    .ok_or_else(|| err("max_distance must be an integer in 0..=64"))?
+                    as u32,
+            };
             let get = |k: &str| hashes[k].as_u64()
                 .ok_or_else(|| err("hash values must be u64"));
             let mut clusters: Vec<Vec<String>> = Vec::new();

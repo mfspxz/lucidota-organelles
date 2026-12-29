@@ -36,35 +36,89 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 pub fn length(a: (f64, f64), b: (f64, f64)) -> f64 {
     (a.0 - b.0).hypot(a.1 - b.1)
 }
+fn finite(v: f64, what: &str) -> Result<f64, OrganelleError> {
+    if v.is_finite() {
+        Ok(v)
+    } else {
+        Err(err(format!("{what} overflowed to non-finite")))
+    }
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
-        "length" => Ok(serde_json::json!({"length":
-            length(point(&input["a"])?, point(&input["b"])?)})),
+        "length" => Ok(serde_json::json!({"length": finite(
+            length(point(&input["a"])?, point(&input["b"])?),
+            "length",
+        )?})),
         "tree_cost" => {
-            let nodes_obj = input["nodes"].as_object()
+            let nodes_obj = input["nodes"]
+                .as_object()
                 .ok_or_else(|| err("nodes object required"))?;
+            if nodes_obj.is_empty() || nodes_obj.keys().any(|k| k.is_empty()) {
+                return Err(err("nodes must be non-empty with non-empty names"));
+            }
             let mut nodes: std::collections::HashMap<String, (f64, f64)> =
                 std::collections::HashMap::new();
-            for (k, v) in nodes_obj { nodes.insert(k.clone(), point(v)?); }
-            let root = input["root"].as_str()
-                .ok_or_else(|| err("root required"))?.to_string();
-            if !nodes.contains_key(&root) { return Err(err("root not in nodes")); }
+            for (k, v) in nodes_obj {
+                nodes.insert(k.clone(), point(v)?);
+            }
+            let root = input["root"]
+                .as_str()
+                .ok_or_else(|| err("root required"))?
+                .to_string();
+            if !nodes.contains_key(&root) {
+                return Err(err("root not in nodes"));
+            }
             let path_weight = num_or(input, "path_weight", 0.2)?;
-            let edges = input["edges"].as_array()
+            if path_weight < 0.0 {
+                return Err(err("path_weight must be non-negative"));
+            }
+            let edges = input["edges"]
+                .as_array()
                 .ok_or_else(|| err("edges array required"))?;
+            // A tree on n nodes has exactly n-1 edges; anything else is
+            // a cycle and/or a disconnected forest, whose partial DFS
+            // cost must not pass as a tree cost.
+            if edges.len() + 1 != nodes.len() {
+                return Err(err("edges must form a tree (n_nodes - 1 edges)"));
+            }
             let mut adj: std::collections::HashMap<String, Vec<String>> =
                 nodes.keys().map(|k| (k.clone(), Vec::new())).collect();
+            let mut seen: Vec<(String, String)> = Vec::new();
             let mut material = 0.0f64;
             for e in edges {
-                let pair = e.as_array().filter(|a| a.len() == 2)
+                let pair = e
+                    .as_array()
+                    .filter(|a| a.len() == 2)
                     .ok_or_else(|| err("edge must be [a, b]"))?;
-                let a = pair[0].as_str().ok_or_else(|| err("edge endpoints must be names"))?;
-                let b = pair[1].as_str().ok_or_else(|| err("edge endpoints must be names"))?;
-                let (pa, pb) = (nodes.get(a).ok_or_else(|| err("edge endpoint not in nodes"))?,
-                                nodes.get(b).ok_or_else(|| err("edge endpoint not in nodes"))?);
+                let a = pair[0]
+                    .as_str()
+                    .ok_or_else(|| err("edge endpoints must be names"))?;
+                let b = pair[1]
+                    .as_str()
+                    .ok_or_else(|| err("edge endpoints must be names"))?;
+                if a == b {
+                    return Err(err("self-loop edge is not a tree edge"));
+                }
+                let key = if a < b {
+                    (a.to_string(), b.to_string())
+                } else {
+                    (b.to_string(), a.to_string())
+                };
+                if seen.contains(&key) {
+                    return Err(err("duplicate edge"));
+                }
+                seen.push(key);
+                let (pa, pb) = (
+                    nodes
+                        .get(a)
+                        .ok_or_else(|| err("edge endpoint not in nodes"))?,
+                    nodes
+                        .get(b)
+                        .ok_or_else(|| err("edge endpoint not in nodes"))?,
+                );
                 adj.get_mut(a).unwrap().push(b.to_string());
                 adj.get_mut(b).unwrap().push(a.to_string());
-                material += length(*pa, *pb);
+                material = finite(material + length(*pa, *pb), "material")?;
             }
             // Python DFS: stack pop, dist insertion order = discovery order.
             let mut dist: Vec<(String, f64)> = vec![(root.clone(), 0.0)];
@@ -73,14 +127,18 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 let da = dist.iter().find(|(k, _)| *k == a).unwrap().1;
                 for b in adj[&a].clone() {
                     if !dist.iter().any(|(k, _)| *k == b) {
-                        let d = da + length(nodes[&a], nodes[&b]);
+                        let d = finite(da + length(nodes[&a], nodes[&b]), "distance")?;
                         dist.push((b.clone(), d));
                         stack.push(b);
                     }
                 }
             }
-            let path_sum: f64 = dist.iter().map(|(_, d)| d).sum();
-            Ok(serde_json::json!({"cost": material + path_weight * path_sum,
+            if dist.len() != nodes.len() {
+                return Err(err("nodes are disconnected from root"));
+            }
+            let path_sum = finite(dist.iter().map(|(_, d)| d).sum(), "path_sum")?;
+            let cost = finite(material + path_weight * path_sum, "cost")?;
+            Ok(serde_json::json!({"cost": cost,
                 "material": material, "path_sum": path_sum,
                 "n_nodes": nodes.len(), "n_reached": dist.len(),
                 "distances": dist.iter().map(|(k, d)| (k.clone(), *d))

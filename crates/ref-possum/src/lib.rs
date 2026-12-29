@@ -48,35 +48,79 @@ fn signature(e: &Entity) -> String {
     let s = if e.address_signature.is_empty() { &e.category } else { &e.address_signature };
     s.trim().to_lowercase()
 }
+fn lat_lon(lat: f64, lon: f64) -> Result<(f64, f64), OrganelleError> {
+    if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+        return Err(err("lat must be in [-90, 90], lon in [-180, 180]"));
+    }
+    Ok((lat, lon))
+}
+fn opt_str(e: &Value, key: &str) -> Result<String, OrganelleError> {
+    match e.get(key) {
+        None => Ok(String::new()),
+        Some(Value::String(s)) => Ok(s.clone()),
+        Some(_) => Err(err(format!("{key} must be a string"))),
+    }
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
-        "haversine" => Ok(serde_json::json!({"distance_m":
-            haversine_m(point(&input["a"])?, point(&input["b"])?)})),
+        "haversine" => {
+            let a = point(&input["a"])?;
+            let b = point(&input["b"])?;
+            Ok(serde_json::json!({"distance_m":
+                haversine_m(lat_lon(a.0, a.1)?, lat_lon(b.0, b.1)?)}))
+        }
         "filter" => {
             let delta = num_or(input, "delta_m", 75.0)?;
-            if delta < 0.0 { return Err(err("delta_m must be non-negative")); }
+            if delta < 0.0 {
+                return Err(err("delta_m must be non-negative"));
+            }
             let mut entities: Vec<Entity> = Vec::new();
-            for e in input["entities"].as_array().ok_or_else(|| err("entities array required"))? {
+            for e in input["entities"]
+                .as_array()
+                .ok_or_else(|| err("entities array required"))?
+            {
+                if !e.is_object() {
+                    return Err(err("entity objects required"));
+                }
+                let id = e["id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| err("entity id required (non-empty string)"))?
+                    .to_string();
+                if entities.iter().any(|x: &Entity| x.id == id) {
+                    return Err(err("duplicate entity id"));
+                }
+                let (lat, lon) = lat_lon(num(e, "lat")?, num(e, "lon")?)?;
                 entities.push(Entity {
-                    id: e["id"].as_str().ok_or_else(|| err("entity id required"))?.to_string(),
-                    lat: num(e, "lat")?, lon: num(e, "lon")?,
-                    category: e["category"].as_str().unwrap_or("").to_string(),
+                    id,
+                    lat,
+                    lon,
+                    category: opt_str(e, "category")?,
                     score: num_or(e, "score", 0.0)?,
-                    address_signature: e["address_signature"].as_str().unwrap_or("").to_string(),
+                    address_signature: opt_str(e, "address_signature")?,
                 });
             }
             let n_in = entities.len();
-            if input["sort_by_score"].as_bool().unwrap_or(true) {
+            let sort_by_score = match input.get("sort_by_score") {
+                None => true,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return Err(err("sort_by_score must be a bool")),
+            };
+            if sort_by_score {
                 entities.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap()
                     .then(a.id.cmp(&b.id)));
             }
             let mut selected: Vec<Entity> = Vec::new();
             for cand in entities {
                 let keep = !selected.iter().any(|ex| {
-                    (signature(&cand) == signature(ex)
-                        || cand.category.trim().to_lowercase()
-                            == ex.category.trim().to_lowercase())
-                    && haversine_m((cand.lat, cand.lon), (ex.lat, ex.lon)) <= delta
+                    // Empty signature/category never matches: two
+                    // uncategorised entities are not duplicates.
+                    let sig = signature(&cand);
+                    let cat = cand.category.trim().to_lowercase();
+                    ((!sig.is_empty() && sig == signature(ex))
+                        || (!cat.is_empty()
+                            && cat == ex.category.trim().to_lowercase()))
+                        && haversine_m((cand.lat, cand.lon), (ex.lat, ex.lon)) <= delta
                 });
                 if keep { selected.push(cand); }
             }

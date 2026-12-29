@@ -33,39 +33,64 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     Ok((a[0], a[1]))
 }
 
-fn key_of(e: &Value, key: &str) -> String {
-    match &e[key] { Value::String(s) => s.clone(), Value::Null => String::new(),
-                    v => v.to_string() }
+fn key_name(input: &Value) -> Result<String, OrganelleError> {
+    match input.get("key") {
+        None => Ok("type".to_string()),
+        Some(Value::String(s)) if !s.is_empty() => Ok(s.clone()),
+        Some(_) => Err(err("key must be a non-empty string")),
+    }
+}
+fn key_of(e: &Value, key: &str) -> Result<String, OrganelleError> {
+    if !e.is_object() {
+        return Err(err("event objects required"));
+    }
+    e[key]
+        .as_str()
+        .map(String::from)
+        .ok_or_else(|| err(format!("event {key} required (string)")))
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "sessionize" => {
             let gap = num_or(input, "gap_seconds", 1800.0)?;
-            let mut events: Vec<Value> = input["events"].as_array()
-                .ok_or_else(|| err("events array required"))?.clone();
-            events.sort_by(|a, b| a["t"].as_f64().unwrap_or(0.0)
-                .partial_cmp(&b["t"].as_f64().unwrap_or(0.0)).unwrap());
-            let (mut sessions, mut cur, mut last): (Vec<Vec<Value>>, Vec<Value>, Option<f64>)
-                = (vec![], vec![], None);
-            for e in events {
-                let t = e["t"].as_f64().unwrap_or(0.0);
+            if gap < 0.0 {
+                return Err(err("gap_seconds must be non-negative"));
+            }
+            let mut events: Vec<(f64, Value)> = Vec::new();
+            for e in input["events"]
+                .as_array()
+                .ok_or_else(|| err("events array required"))?
+            {
+                if !e.is_object() {
+                    return Err(err("event objects required"));
+                }
+                events.push((num(e, "t")?, e.clone()));
+            }
+            events.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+            let (mut sessions, mut cur, mut last): (Vec<Vec<Value>>, Vec<Value>, Option<f64>) =
+                (vec![], vec![], None);
+            for (t, e) in events {
                 if !cur.is_empty() && last.map(|l| t - l > gap).unwrap_or(false) {
                     sessions.push(std::mem::take(&mut cur));
                 }
-                cur.push(e); last = Some(t);
+                cur.push(e);
+                last = Some(t);
             }
-            if !cur.is_empty() { sessions.push(cur); }
+            if !cur.is_empty() {
+                sessions.push(cur);
+            }
             Ok(serde_json::json!({"sessions": sessions,
                 "n_sessions": sessions.len(),
                 "sizes": sessions.iter().map(|s| s.len()).collect::<Vec<_>>()}))
         }
         "bursts" => {
-            let key = input["key"].as_str().unwrap_or("type");
-            let events = input["events"].as_array()
+            let key = key_name(input)?;
+            let events = input["events"]
+                .as_array()
                 .ok_or_else(|| err("events array required"))?;
             let mut counts: Vec<(String, i64)> = Vec::new();
             for e in events {
-                let k = key_of(e, key);
+                let k = key_of(e, &key)?;
                 if let Some(c) = counts.iter_mut().find(|(n, _)| *n == k) { c.1 += 1; }
                 else { counts.push((k, 1)); }
             }
@@ -81,14 +106,29 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .collect::<Vec<_>>()}))
         }
         "motifs" => {
-            let key = input["key"].as_str().unwrap_or("type");
-            let min_support = input["min_support"].as_i64().unwrap_or(2);
+            let key = key_name(input)?;
+            let min_support = match input.get("min_support") {
+                None => 2,
+                Some(v) => v
+                    .as_i64()
+                    .filter(|m| *m >= 1)
+                    .ok_or_else(|| err("min_support must be an integer >= 1"))?,
+            };
             let mut counts: Vec<(Vec<String>, i64)> = Vec::new();
-            for s in input["sessions"].as_array()
-                .ok_or_else(|| err("sessions array required"))? {
-                let pattern: Vec<String> = s.as_array()
-                    .ok_or_else(|| err("session arrays required"))?
-                    .iter().map(|e| key_of(e, key)).collect();
+            for s in input["sessions"]
+                .as_array()
+                .ok_or_else(|| err("sessions array required"))?
+            {
+                let session = s
+                    .as_array()
+                    .ok_or_else(|| err("session arrays required"))?;
+                if session.is_empty() {
+                    return Err(err("sessions must be non-empty"));
+                }
+                let pattern: Vec<String> = session
+                    .iter()
+                    .map(|e| key_of(e, &key))
+                    .collect::<Result<_, _>>()?;
                 if let Some(c) = counts.iter_mut().find(|(p, _)| *p == pattern) { c.1 += 1; }
                 else { counts.push((pattern, 1)); }
             }
