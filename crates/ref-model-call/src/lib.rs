@@ -83,6 +83,16 @@ fn manifest() -> OrganelleManifest {
 pub struct ModelCall {
     manifest: OrganelleManifest,
     limiter: validated::NpcLimiter,
+    // Wave14 race fix: None = read MODEL_API_URL per call (production,
+    // unchanged). Some(base) pins the endpoint per instance so tests never
+    // mutate process-global env. The old ENV_LOCK serialized the env
+    // mutators, yet the live npc_line test still flaked (~1-3% of runs,
+    // reproduced 2/200 + 1/62): every mutator held the lock, so the
+    // remaining race was the stub server's single read() dropping the
+    // socket with unread request bytes (RST -> model_error -> fallback),
+    // and the panic then poisoned ENV_LOCK for the stub tests. Removing
+    // both the global and the partial read removes both races.
+    base_url_override: Option<Option<String>>,
 }
 
 pub fn organelle() -> Arc<dyn Organelle> {
@@ -92,6 +102,19 @@ pub fn organelle() -> Arc<dyn Organelle> {
             validated::DEFAULT_RATE_LIMIT,
             validated::DEFAULT_RATE_WINDOW_MS,
         ),
+        base_url_override: None,
+    })
+}
+
+#[cfg(test)]
+fn organelle_with_base(base: Option<String>) -> Arc<dyn Organelle> {
+    Arc::new(ModelCall {
+        manifest: manifest(),
+        limiter: validated::NpcLimiter::new(
+            validated::DEFAULT_RATE_LIMIT,
+            validated::DEFAULT_RATE_WINDOW_MS,
+        ),
+        base_url_override: Some(base),
     })
 }
 
@@ -110,6 +133,15 @@ fn stub_reply(messages: &Value) -> String {
 }
 
 impl ModelCall {
+    fn base_url(&self) -> Option<String> {
+        match &self.base_url_override {
+            Some(pinned) => pinned.clone(),
+            None => std::env::var("MODEL_API_URL")
+                .ok()
+                .filter(|b| !b.trim().is_empty()),
+        }
+    }
+
     fn npc_line(&self, host: &dyn HostRef, input: &Value) -> Result<Value, OrganelleError> {
         let npc_id = input["npc_id"].as_str().unwrap_or("");
         let topic = input["topic"].as_str().unwrap_or("");
@@ -140,9 +172,7 @@ impl ModelCall {
             .unwrap_or(validated::DEFAULT_DEADLINE_MS)
             .clamp(1, 30_000);
         let model = input["model"].as_str().unwrap_or("stub").to_string();
-        let base = std::env::var("MODEL_API_URL")
-            .ok()
-            .filter(|b| !b.trim().is_empty());
+        let base = self.base_url();
         let url = match &base {
             Some(b) => {
                 let u = format!("{}/chat/completions", b.trim_end_matches('/'));
@@ -225,8 +255,8 @@ impl Organelle for ModelCall {
         let messages = &input["messages"];
         let model = input["model"].as_str().unwrap_or("stub").to_string();
 
-        match std::env::var("MODEL_API_URL") {
-            Ok(base) if !base.trim().is_empty() => {
+        match self.base_url() {
+            Some(base) => {
                 let url = format!("{}/chat/completions", base.trim_end_matches('/'));
                 // P1 lane 3: the provider endpoint must pass the host's
                 // egress policy before any socket is opened.
@@ -264,17 +294,14 @@ mod tests {
     use super::*;
     use organelle_host::Host;
 
-    // MODEL_API_URL is process-global: tests that set/remove it must not run
-    // concurrently or they flake (live test sees stub mode and vice versa).
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // Wave14: no test mutates process-global MODEL_API_URL and no ENV_LOCK
+    // exists to poison. Each test pins its endpoint per instance via
+    // organelle_with_base, so tests are parallel-safe by construction.
 
     fn chat(messages: Value) -> Value {
-        let _guard = ENV_LOCK.lock().unwrap();
         let h = Host::new();
-        h.register(organelle()).unwrap();
+        h.register(organelle_with_base(None)).unwrap();
         let ctx = CallContext::new("test", vec!["model.call".to_string()]);
-        // Ensure stub mode regardless of ambient env.
-        std::env::remove_var("MODEL_API_URL");
         h.call(
             &ctx,
             "mc",
@@ -283,6 +310,59 @@ mod tests {
         )
         .unwrap()
         .output
+    }
+
+    /// Stub provider serving one body per connection, in order. Reads the
+    /// full request (headers + Content-Length body) before responding and
+    /// half-closes cleanly: the old single read() could drop the socket
+    /// with unread request bytes, RST-ing the client into model_error.
+    fn serve(bodies: Vec<&'static [u8]>) -> (u16, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            for body in bodies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req = Vec::new();
+                let mut buf = [0u8; 4096];
+                let header_end = loop {
+                    let n = stream.read(&mut buf).unwrap();
+                    assert!(n > 0, "client closed before full request");
+                    req.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let headers = String::from_utf8_lossy(&req[..header_end]).to_lowercase();
+                let content_length: usize = headers
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .map(|v| v.trim().parse().unwrap())
+                    .unwrap_or(0);
+                while req.len() < header_end + content_length {
+                    let n = stream.read(&mut buf).unwrap();
+                    assert!(n > 0, "client closed before full body");
+                    req.extend_from_slice(&buf[..n]);
+                }
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+                stream.write_all(body).unwrap();
+                stream.shutdown(std::net::Shutdown::Write).unwrap();
+            }
+        });
+        (port, handle)
+    }
+
+    fn live_host(port: u16) -> Arc<Host> {
+        let h = Host::new();
+        // P1 lane 3: the live provider path needs the endpoint allowlisted.
+        h.set_egress_policy(organelle_host::EgressPolicy::allowlist(&["127.0.0.1"]).unwrap());
+        h.register(organelle_with_base(Some(format!("http://127.0.0.1:{port}"))))
+            .unwrap();
+        h
     }
 
     #[test]
@@ -302,27 +382,9 @@ mod tests {
 
     #[test]
     fn live_provider_path_against_local_stub_server() {
-        let _guard = ENV_LOCK.lock().unwrap();
-        use std::io::{Read, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        std::thread::spawn(move || {
-            let (mut s, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 8192];
-            let _ = s.read(&mut buf);
-            let body = br#"{"choices":[{"message":{"content":"live-reply"}}]}"#;
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            let _ = s.write_all(resp.as_bytes());
-            let _ = s.write_all(body);
-        });
-        std::env::set_var("MODEL_API_URL", format!("http://127.0.0.1:{port}"));
-        let h = Host::new();
-        // P1 lane 3: the live provider path needs the endpoint allowlisted.
-        h.set_egress_policy(organelle_host::EgressPolicy::allowlist(&["127.0.0.1"]).unwrap());
-        h.register(organelle()).unwrap();
+        let (port, server) =
+            serve(vec![br#"{"choices":[{"message":{"content":"live-reply"}}]}"#]);
+        let h = live_host(port);
         let ctx = CallContext::new("test", vec!["model.call".to_string()]);
         let out = h
             .call(
@@ -333,7 +395,7 @@ mod tests {
             )
             .unwrap()
             .output;
-        std::env::remove_var("MODEL_API_URL");
+        server.join().unwrap();
         assert_eq!(out["stub"], serde_json::json!(false));
         assert_eq!(out["reply"], serde_json::json!("live-reply"));
     }
@@ -341,7 +403,7 @@ mod tests {
     #[test]
     fn without_capability_denied() {
         let h = Host::new();
-        h.register(organelle()).unwrap();
+        h.register(organelle_with_base(None)).unwrap();
         let ctx = CallContext::new("test", vec![]);
         let e = h
             .call(
@@ -356,10 +418,8 @@ mod tests {
 
     #[test]
     fn npc_line_stub_falls_back_honestly() {
-        let _guard = ENV_LOCK.lock().unwrap();
-        std::env::remove_var("MODEL_API_URL");
         let h = Host::new();
-        h.register(organelle()).unwrap();
+        h.register(organelle_with_base(None)).unwrap();
         let ctx = CallContext::new("test", vec!["model.call".to_string()]);
         let out = h
             .call(
@@ -380,28 +440,12 @@ mod tests {
 
     #[test]
     fn npc_line_live_valid_and_invalid_quarantined() {
-        let _guard = ENV_LOCK.lock().unwrap();
-        use std::io::{Read, Write};
         // attempt 1: banned URL line; attempt 2: valid. Retry feedback generic.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        std::thread::spawn(move || {
-            for body in [
-                br#"{"choices":[{"message":{"content":"{\"line\":\"see https://evil.example\",\"topic\":\"rumour\",\"confidence\":0.9}"}}]}"#.as_slice(),
-                br#"{"choices":[{"message":{"content":"{\"line\":\"Ferry is late again.\",\"topic\":\"rumour\",\"confidence\":0.7}"}}]}"#.as_slice(),
-            ] {
-                let (mut s, _) = listener.accept().unwrap();
-                let mut buf = [0u8; 16384];
-                let _ = s.read(&mut buf);
-                let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-                let _ = s.write_all(resp.as_bytes());
-                let _ = s.write_all(body);
-            }
-        });
-        std::env::set_var("MODEL_API_URL", format!("http://127.0.0.1:{port}"));
-        let h = Host::new();
-        h.set_egress_policy(organelle_host::EgressPolicy::allowlist(&["127.0.0.1"]).unwrap());
-        h.register(organelle()).unwrap();
+        let (port, server) = serve(vec![
+            br#"{"choices":[{"message":{"content":"{\"line\":\"see https://evil.example\",\"topic\":\"rumour\",\"confidence\":0.9}"}}]}"#,
+            br#"{"choices":[{"message":{"content":"{\"line\":\"Ferry is late again.\",\"topic\":\"rumour\",\"confidence\":0.7}"}}]}"#,
+        ]);
+        let h = live_host(port);
         let ctx = CallContext::new("test", vec!["model.call".to_string()]);
         let out = h
             .call(
@@ -414,7 +458,7 @@ mod tests {
             )
             .unwrap()
             .output;
-        std::env::remove_var("MODEL_API_URL");
+        server.join().unwrap();
         assert_eq!(out["line"], serde_json::json!("Ferry is late again."));
         assert_eq!(out["receipt"]["attempts"], serde_json::json!(2));
         assert_eq!(

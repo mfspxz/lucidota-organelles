@@ -54,19 +54,36 @@ fn factorial(n: i64) -> f64 { (1..=n).map(|i| i as f64).product() }
 fn kernel_weight(k: i64, f: i64) -> f64 {
     factorial(k) * factorial(f - k - 1) / factorial(f)
 }
+fn valid_kernel(k: i64, f: i64) -> Result<f64, OrganelleError> {
+    // Wave14: k>=f / negative / huge f used to yield 1.0 or NaN (JSON null)
+    // via empty-product factorials and inf/inf. 170! is the last finite f64
+    // factorial.
+    if !(1..=170).contains(&f) || k < 0 || k >= f {
+        return Err(err("require 1 <= feature_count <= 170 and 0 <= subset_size < feature_count"));
+    }
+    let w = kernel_weight(k, f);
+    if !w.is_finite() { return Err(err("kernel weight not finite")); }
+    Ok(w)
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
-        "kernel_weight" => Ok(serde_json::json!({"weight": kernel_weight(
+        "kernel_weight" => Ok(serde_json::json!({"weight": valid_kernel(
             input["subset_size"].as_i64().ok_or_else(|| err("subset_size required"))?,
-            input["feature_count"].as_i64().ok_or_else(|| err("feature_count required"))?)})),
+            input["feature_count"].as_i64().ok_or_else(|| err("feature_count required"))?)?})),
         "exact_shapley" => {
             // value_fn supplied as table indexed by coalition bitmask
             let values = f64_list(&input["values"])?;
-            let j = input["feature_index"].as_i64()
-                .ok_or_else(|| err("feature_index required"))? as usize;
-            let f = input["feature_count"].as_i64()
-                .ok_or_else(|| err("feature_count required"))? as usize;
-            if values.len() != 1usize << f || j >= f {
+            let j_raw = input["feature_index"].as_i64()
+                .ok_or_else(|| err("feature_index required"))?;
+            let f_raw = input["feature_count"].as_i64()
+                .ok_or_else(|| err("feature_count required"))?;
+            // Wave14: negative/huge counts cast to usize then panicked on
+            // 1 << f (debug) or wrapped (release).
+            if !(1..=30).contains(&f_raw) || j_raw < 0 || j_raw >= f_raw {
+                return Err(err("require 1 <= feature_count <= 30 and 0 <= feature_index < feature_count"));
+            }
+            let (j, f) = (j_raw as usize, f_raw as usize);
+            if values.len() != 1usize << f {
                 return Err(err("values must have 2^feature_count entries"));
             }
             let others: Vec<usize> = (0..f).filter(|&i| i != j).collect();
@@ -81,34 +98,58 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 total += kernel_weight(k, f as i64)
                     * (values[s | (1 << j)] - values[s]);
             }
+            if !total.is_finite() {
+                return Err(err("shapley value not finite"));
+            }
             Ok(serde_json::json!({"shapley_value": total,
                 "feature_index": j, "feature_count": f}))
         }
         "mean_abs" => {
             let names = str_list(&input["feature_names"])?;
-            let tensor = &input["tensor"];
-            let rows = tensor.as_array()
+            // Wave14: empty/duplicate/blank names and ragged or
+            // width-mismatched tensors used to panic (longer row), silently
+            // truncate (shorter row / min(names, sums)), or rank nothing.
+            if names.is_empty() || names.iter().any(|n| n.is_empty()) {
+                return Err(err("feature_names must be non-empty strings"));
+            }
+            let mut seen = std::collections::HashSet::new();
+            if names.iter().any(|n| !seen.insert(n)) {
+                return Err(err("feature_names must be unique"));
+            }
+            let rows = input["tensor"].as_array()
                 .ok_or_else(|| err("tensor required"))?;
+            if rows.is_empty() { return Err(err("unsupported_shap_tensor_shape")); }
             // ndim 2: rows x (features+bias); ndim 3: rows x classes x (..)
             let is3 = rows.first().and_then(|r| r.as_array())
                 .and_then(|r| r.first()).map(|v| v.is_array()).unwrap_or(false);
-            let mut sums: Vec<f64> = Vec::new();
-            let mut count = 0usize;
-            let add_row = |row: &[f64], sums: &mut Vec<f64>| {
-                if sums.is_empty() { *sums = vec![0.0; row.len().saturating_sub(1)]; }
-                for (i, v) in row[..row.len().saturating_sub(1)].iter().enumerate() {
+            let width = names.len() + 1;
+            let mut flat: Vec<Vec<f64>> = Vec::new();
+            if is3 {
+                for r in rows {
+                    let classes = r.as_array()
+                        .ok_or_else(|| err("unsupported_shap_tensor_shape"))?;
+                    if classes.is_empty() {
+                        return Err(err("unsupported_shap_tensor_shape"));
+                    }
+                    for c in classes { flat.push(f64_list(c)?); }
+                }
+            } else {
+                for r in rows { flat.push(f64_list(r)?); }
+            }
+            if flat.iter().any(|row| row.len() != width) {
+                return Err(err("tensor rows must have feature_names.len()+1 entries"));
+            }
+            let count = flat.len();
+            let mut sums = vec![0.0; names.len()];
+            for row in &flat {
+                for (i, v) in row[..names.len()].iter().enumerate() {
                     sums[i] += v.abs();
                 }
-            };
-            if is3 {
-                for r in rows { for c in r.as_array().unwrap() {
-                    add_row(&f64_list(c)?, &mut sums); count += 1; } }
-            } else {
-                for r in rows { add_row(&f64_list(r)?, &mut sums); count += 1; }
             }
-            if count == 0 { return Err(err("unsupported_shap_tensor_shape")); }
-            let n = names.len().min(sums.len());
-            let mut ranked: Vec<Value> = (0..n).map(|i| serde_json::json!({
+            if sums.iter().any(|s| !s.is_finite()) {
+                return Err(err("mean_abs_shap not finite"));
+            }
+            let mut ranked: Vec<Value> = (0..names.len()).map(|i| serde_json::json!({
                 "feature": names[i],
                 "mean_abs_shap": sums[i] / count as f64 })).collect();
             // Python sorted(reverse=True) is stable

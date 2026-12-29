@@ -75,8 +75,18 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "rank" => {
             let models = input["models"].as_array()
                 .ok_or_else(|| err("models array required"))?;
-            let ids: Vec<String> = models.iter()
-                .filter_map(|m| m["id"].as_str().map(String::from)).collect();
+            // Wave14: entries without a non-empty string id used to be
+            // silently dropped; duplicate ids silently collapsed.
+            let mut ids: Vec<String> = Vec::new();
+            for m in models {
+                let id = m.as_object().and_then(|o| o.get("id"))
+                    .and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+                    .ok_or_else(|| err("each model requires a non-empty string id"))?;
+                if ids.iter().any(|x| x == id) {
+                    return Err(err(format!("duplicate model id {id}")));
+                }
+                ids.push(id.to_string());
+            }
             let mut ranked: Vec<Value> = Vec::new();
             for (mid, i, o, s, role) in PRICE {
                 if ids.iter().any(|x| x == mid) {

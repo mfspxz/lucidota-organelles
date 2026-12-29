@@ -35,85 +35,266 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 #[allow(dead_code)] fn text_of(input:&Value,key:&str)->Result<String,OrganelleError>{input[key].as_str().map(String::from).ok_or_else(||err(format!("{key} required (string)")))}
 #[allow(dead_code)] fn sha256_hex(b:&[u8])->String{use sha2::{Digest,Sha256};Sha256::digest(b).iter().map(|x|format!("{x:02x}")).collect()}
 
-fn pint(v:&Value,d:i64)->i64{v.as_i64().or_else(||v.as_f64().map(|f|f as i64))
- .or_else(||v.as_str().and_then(|s|s.parse().ok())).unwrap_or(d)}
-fn has_mtime(p:&Value,s:&Value)->bool{
- let check=|v:&Value|->bool{match v{Value::String(t)=>t.contains("mtime_snapshot"),
-  Value::Array(a)=>a.iter().any(|x|x.as_str().map(|t|t.contains("mtime_snapshot")).unwrap_or(false)),
-  _=>false}};
- ["tags","tag","labels"].iter().any(|k|check(&p[k])||check(&s[k]))}
-fn ceiling(p:&Value,s:&Value)->i64{if has_mtime(p,s){256}else{512}}
-fn select(p:&Value,s:&Value,manifests:&[Value])->Vec<Value>{
- let mut requested:Vec<String>=Vec::new();
- for k in ["adapter_id","lora_adapter_id"]{if let Some(v)=p[k].as_str(){requested.push(v.into());}}
- for k in ["adapter_ids","lora_adapter_ids","lora_adapters"]{
-  match &p[k]{Value::String(t)=>requested.extend(t.split(',').map(|x|x.trim().to_string()).filter(|x|!x.is_empty())),
-   Value::Array(a)=>requested.extend(a.iter().filter_map(|x|x.as_str().map(String::from))),_=>{}}}
- let mut seen=std::collections::HashSet::new();let mut selected=Vec::new();
- for id in requested{if seen.insert(id.clone()){
-  selected.push(manifests.iter().find(|m|m["adapter_id"].as_str()==Some(&id)).cloned()
-   .unwrap_or_else(||serde_json::json!({"adapter_id":id,"status":"requested_missing_manifest"})));}}
- if let Some(sha)=s["digest"].as_str().or_else(||p["source_sha256"].as_str()).or_else(||p["sha256"].as_str()){
-  for m in manifests{if m["source_sha256"].as_str()==Some(sha)
-   &&!selected.iter().any(|x|x["adapter_id"]==m["adapter_id"]){selected.push(m.clone());}}}
- selected}
-pub fn handle_op(op:&str,input:&Value)->Result<Value,OrganelleError>{
- let p=&input["payload"];let s=&input["state"];
- let manifests:Vec<Value>=input["manifests"].as_array().cloned().unwrap_or_default();
- match op{
- "token_ceiling"=>Ok(serde_json::json!({"ceiling":ceiling(p,s)})),
- "select_adapters"=>Ok(serde_json::json!({"adapters":select(p,s,&manifests)})),
- "dual_engine"=>{let budget=pint(&p["budget_vram_mb"],4096).min(
-    if p["gpu_total_mb"].as_i64().unwrap_or(0)>0{p["gpu_total_mb"].as_i64().unwrap()}else{4096});
-  let resident=1250+1200;let headroom=(budget-resident-512).max(0);
-  Ok(serde_json::json!({"schema":"lucidota.dual_engine_residency_plan.v1","advisory_only":true,
-   "decision":if resident<=budget{"allow"}else{"defer"},"budget_mb":budget,
-   "estimated_resident_mb":resident,"adapter_headroom_mb":headroom,
-   "can_hot_swap_q4_lora":headroom>0,"lora_context_token_ceiling":ceiling(p,s),
-   "outbound_state":"draft_only"}))}
- "plan"=>{let budget=pint(&p["budget_vram_mb"],4096);
-  let reserve=pint(&p["vram_reserve_mb"],768);
-  let base_id=p["model_id"].as_str().or_else(||p["base_model_id"].as_str())
-    .unwrap_or("deepseek-1.5b-indy_reads-reads").to_string();
-  let base_mb=pint(&p["base_model_vram_mb"],1800);
-  let emb_mb=pint(&p["embedding_model_vram_mb"],384);
-  let emb_req=p["embedding_requested"].as_bool().unwrap_or(false)
-    ||p["dynamic_embedding"].as_bool().unwrap_or(false)||p["embedding_flash"].as_bool().unwrap_or(false);
-  let gpu_total=p["gpu_total_mb"].as_i64();let gpu_free=p["gpu_free_mb"].as_i64();
-  let eff=match gpu_total{Some(t)if t>0=>budget.min(t),_=>budget};
-  let max_res=(eff-reserve).max(0);
-  let alloc=(match gpu_free{Some(f)=>eff.min(f),None=>eff}-reserve).max(0);
-  let mut slots=Vec::new();let mut used=0i64;
-  let base_action=if base_mb>max_res{"reject_slot"}else if base_mb<=alloc{"load_model"}else{"defer_model"};
-  if base_action=="load_model"{used+=base_mb;}
-  slots.push(serde_json::json!({"action":base_action,"artifact_id":base_id,
-   "artifact_kind":"base_model","estimated_mb":base_mb}));
-  let mut remaining=(alloc-used).max(0);
-  for m in select(p,s,&manifests){
-   let id=m["adapter_id"].as_str().unwrap_or("unknown_adapter").to_string();
-   let mb=pint(&m["expected_vram_mb"],128);
-   let ready=m["hot_swap_ready"].as_bool().unwrap_or(false)
-     ||m["adapter_gguf_paths"].as_array().map(|a|!a.is_empty()).unwrap_or(false);
-   let action=if !ready{"defer_adapter"}
-    else if mb>max_res||base_mb+mb>max_res{"reject_slot"}
-    else if mb<=remaining&&base_action=="load_model"{"attach_adapter"}
-    else{"defer_adapter"};
-   if action=="attach_adapter"{remaining-=mb;used+=mb;}
-   slots.push(serde_json::json!({"action":action,"artifact_id":id,
-    "artifact_kind":"lora_adapter","estimated_mb":mb}));}
-  if emb_req{slots.push(serde_json::json!({
-   "action":if emb_mb<=max_res{"flash_embedding_then_evict"}else{"reject_slot"},
-   "artifact_id":p["embedding_model"].as_str().unwrap_or("embedding-mini"),
-   "artifact_kind":"embedding_model","estimated_mb":emb_mb}));}
-  let decision=if slots.iter().any(|x|x["action"].as_str()==Some("reject_slot")){"reject"}
-   else if slots.iter().any(|x|x["action"].as_str().map(|a|a.starts_with("defer")).unwrap_or(false)){"defer"}
-   else{"allow"};
-  Ok(serde_json::json!({"schema":"lucidota.model_vram_lora_preemption_plan.v1",
-   "advisory_only":true,"decision":decision,"budget_vram_mb":budget,
-   "effective_budget_mb":eff,"reserve_mb":reserve,"allocatable_now_mb":alloc,
-   "estimated_resident_mb":used,"headroom_after_attached_mb":max_res-used,
-   "slots":slots,"lora_context_token_ceiling":ceiling(p,s)}))}
- _=>Err(err(format!("unknown op {op}")))}}
+
+// Wave14: malformed fields used to silently default (pint), drop
+// (filter_map adapter ids), or inflate headroom (negative MB). Absent
+// fields keep their documented defaults; present-but-malformed is Err.
+// Integer strings remain accepted (upstream int() coercion); floats,
+// bools, nulls, negatives, and absurd magnitudes are rejected.
+const MAX_MB: i64 = 1_000_000_000_000;
+fn pint(v: &Value, d: i64) -> Result<i64, OrganelleError> {
+    let _ = d;
+    let n = match v.as_i64() {
+            Some(n) => n,
+            None => match v.as_str().and_then(|t| t.trim().parse::<i64>().ok()) {
+                Some(n) => n,
+                None => return Err(err("integer MB value required")),
+            },
+    };
+    if !(0..=MAX_MB).contains(&n) {
+        return Err(err("MB value out of range"));
+    }
+    Ok(n)
+}
+fn pint_field(p: &Value, key: &str, d: i64) -> Result<i64, OrganelleError> {
+    match p.get(key) {
+        None => Ok(d),
+        Some(v) => pint(v, d),
+    }
+}
+fn bool_field(p: &Value, key: &str) -> Result<bool, OrganelleError> {
+    match p.get(key) {
+        None => Ok(false),
+        Some(v) => v.as_bool()
+            .ok_or_else(|| err(format!("{key} must be a boolean"))),
+    }
+}
+fn str_field(p: &Value, key: &str) -> Result<Option<String>, OrganelleError> {
+    match p.get(key) {
+        None => Ok(None),
+        Some(v) => v.as_str().filter(|t| !t.is_empty()).map(|t| Some(t.to_string()))
+            .ok_or_else(|| err(format!("{key} must be a non-empty string"))),
+    }
+}
+fn has_mtime(p: &Value, s: &Value) -> Result<bool, OrganelleError> {
+    let mut found = false;
+    for src in [p, s] {
+        for k in ["tags", "tag", "labels"] {
+            match src.get(k) {
+                None => {}
+                Some(Value::String(t)) => found |= t.contains("mtime_snapshot"),
+                Some(Value::Array(a)) => {
+                    for x in a {
+                        let t = x.as_str()
+                            .ok_or_else(|| err(format!("{k} must contain strings")))?;
+                        found |= t.contains("mtime_snapshot");
+                    }
+                }
+                Some(_) => return Err(err(format!("{k} must be a string or string array"))),
+            }
+        }
+    }
+    Ok(found)
+}
+fn ceiling(p: &Value, s: &Value) -> Result<i64, OrganelleError> {
+    Ok(if has_mtime(p, s)? { 256 } else { 512 })
+}
+fn validate_manifests(manifests: &[Value]) -> Result<(), OrganelleError> {
+    let mut seen = std::collections::HashSet::new();
+    for m in manifests {
+        let obj = m.as_object()
+            .ok_or_else(|| err("each manifest must be an object"))?;
+        let id = obj.get("adapter_id").and_then(|v| v.as_str())
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| err("each manifest requires a non-empty adapter_id"))?;
+        if !seen.insert(id.to_string()) {
+            return Err(err(format!("duplicate manifest adapter_id {id}")));
+        }
+        if let Some(v) = obj.get("expected_vram_mb") { pint(v, 128)?; }
+        if let Some(v) = obj.get("hot_swap_ready") {
+            v.as_bool().ok_or_else(|| err("hot_swap_ready must be a boolean"))?;
+        }
+        if let Some(v) = obj.get("adapter_gguf_paths") {
+            let a = v.as_array()
+                .ok_or_else(|| err("adapter_gguf_paths must be an array"))?;
+            if a.iter().any(|x| x.as_str().is_none_or(|t| t.is_empty())) {
+                return Err(err("adapter_gguf_paths must contain non-empty strings"));
+            }
+        }
+        if let Some(v) = obj.get("source_sha256") {
+            if v.as_str().is_none_or(|t| t.is_empty()) {
+                return Err(err("source_sha256 must be a non-empty string"));
+            }
+        }
+    }
+    Ok(())
+}
+fn select(p: &Value, s: &Value, manifests: &[Value])
+    -> Result<Vec<Value>, OrganelleError> {
+    let mut requested: Vec<String> = Vec::new();
+    for k in ["adapter_id", "lora_adapter_id"] {
+        if let Some(v) = str_field(p, k)? { requested.push(v); }
+    }
+    for k in ["adapter_ids", "lora_adapter_ids", "lora_adapters"] {
+        match p.get(k) {
+            None => {}
+            Some(Value::String(t)) => requested.extend(
+                t.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty())),
+            Some(Value::Array(a)) => {
+                for x in a {
+                    let id = x.as_str().filter(|t| !t.is_empty())
+                        .ok_or_else(|| err(format!("{k} must contain non-empty strings")))?;
+                    requested.push(id.to_string());
+                }
+            }
+            Some(_) => return Err(err(format!("{k} must be a string or string array"))),
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut selected = Vec::new();
+    for id in requested {
+        if seen.insert(id.clone()) {
+            selected.push(manifests.iter()
+                .find(|m| m["adapter_id"].as_str() == Some(&id)).cloned()
+                .unwrap_or_else(|| serde_json::json!(
+                    {"adapter_id": id, "status": "requested_missing_manifest"})));
+        }
+    }
+    let sha = match str_field(s, "digest")? {
+        Some(v) => Some(v),
+        None => match str_field(p, "source_sha256")? {
+            Some(v) => Some(v),
+            None => str_field(p, "sha256")?,
+        },
+    };
+    if let Some(sha) = sha {
+        for m in manifests {
+            if m["source_sha256"].as_str() == Some(&sha)
+                && !selected.iter().any(|x| x["adapter_id"] == m["adapter_id"]) {
+                selected.push(m.clone());
+            }
+        }
+    }
+    Ok(selected)
+}
+pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    if !matches!(op, "plan" | "dual_engine" | "select_adapters" | "token_ceiling") {
+        return Err(err(format!("unknown op {op}")));
+    }
+    let p = input.get("payload").filter(|v| v.is_object())
+        .ok_or_else(|| err("payload object required"))?;
+    let empty = Value::Object(Default::default());
+    let s = match input.get("state") {
+        None => &empty,
+        Some(v) if v.is_object() => v,
+        Some(_) => return Err(err("state must be an object")),
+    };
+    let manifests: Vec<Value> = match input.get("manifests") {
+        None => {
+            if op == "select_adapters" {
+                return Err(err("manifests array required"));
+            }
+            Vec::new()
+        }
+        Some(v) => v.as_array().cloned()
+            .ok_or_else(|| err("manifests must be an array"))?,
+    };
+    validate_manifests(&manifests)?;
+    match op {
+        "token_ceiling" => Ok(serde_json::json!({"ceiling": ceiling(p, s)?})),
+        "select_adapters" => Ok(serde_json::json!(
+            {"adapters": select(p, s, &manifests)?})),
+        "dual_engine" => {
+            let gpu_total = pint_field(p, "gpu_total_mb", 0)?;
+            let budget = pint_field(p, "budget_vram_mb", 4096)?
+                .min(if gpu_total > 0 { gpu_total } else { 4096 });
+            let resident = 1250 + 1200;
+            let headroom = (budget - resident - 512).max(0);
+            Ok(serde_json::json!({
+                "schema": "lucidota.dual_engine_residency_plan.v1",
+                "advisory_only": true,
+                "decision": if resident <= budget { "allow" } else { "defer" },
+                "budget_mb": budget, "estimated_resident_mb": resident,
+                "adapter_headroom_mb": headroom,
+                "can_hot_swap_q4_lora": headroom > 0,
+                "lora_context_token_ceiling": ceiling(p, s)?,
+                "outbound_state": "draft_only"}))
+        }
+        "plan" => {
+            let budget = pint_field(p, "budget_vram_mb", 4096)?;
+            let reserve = pint_field(p, "vram_reserve_mb", 768)?;
+            let base_id = match str_field(p, "model_id")? {
+                Some(v) => v,
+                None => str_field(p, "base_model_id")?
+                    .unwrap_or_else(|| "deepseek-1.5b-indy_reads-reads".to_string()),
+            };
+            let base_mb = pint_field(p, "base_model_vram_mb", 1800)?;
+            let emb_mb = pint_field(p, "embedding_model_vram_mb", 384)?;
+            let emb_req = bool_field(p, "embedding_requested")?
+                || bool_field(p, "dynamic_embedding")?
+                || bool_field(p, "embedding_flash")?;
+            let gpu_total = pint_field(p, "gpu_total_mb", 0)?;
+            let gpu_free = match p.get("gpu_free_mb") {
+                None => None,
+                Some(v) => Some(pint(v, 0)?),
+            };
+            let eff = if gpu_total > 0 { budget.min(gpu_total) } else { budget };
+            let max_res = (eff - reserve).max(0);
+            let alloc = (match gpu_free {
+                Some(f) => eff.min(f),
+                None => eff,
+            } - reserve).max(0);
+            let mut slots = Vec::new();
+            let mut used = 0i64;
+            let base_action = if base_mb > max_res { "reject_slot" }
+                else if base_mb <= alloc { "load_model" } else { "defer_model" };
+            if base_action == "load_model" { used += base_mb; }
+            slots.push(serde_json::json!({"action": base_action,
+                "artifact_id": base_id, "artifact_kind": "base_model",
+                "estimated_mb": base_mb}));
+            let mut remaining = (alloc - used).max(0);
+            for m in select(p, s, &manifests)? {
+                let id = m["adapter_id"].as_str().unwrap_or("unknown_adapter").to_string();
+                let mb = pint_field(&m, "expected_vram_mb", 128)?;
+                let ready = bool_field(&m, "hot_swap_ready")?
+                    || m["adapter_gguf_paths"].as_array()
+                        .map(|a| !a.is_empty()).unwrap_or(false);
+                let action = if !ready { "defer_adapter" }
+                    else if mb > max_res || base_mb + mb > max_res { "reject_slot" }
+                    else if mb <= remaining && base_action == "load_model" {
+                        "attach_adapter"
+                    } else { "defer_adapter" };
+                if action == "attach_adapter" { remaining -= mb; used += mb; }
+                slots.push(serde_json::json!({"action": action,
+                    "artifact_id": id, "artifact_kind": "lora_adapter",
+                    "estimated_mb": mb}));
+            }
+            if emb_req {
+                slots.push(serde_json::json!({
+                    "action": if emb_mb <= max_res {
+                        "flash_embedding_then_evict"
+                    } else { "reject_slot" },
+                    "artifact_id": str_field(p, "embedding_model")?
+                        .unwrap_or_else(|| "embedding-mini".to_string()),
+                    "artifact_kind": "embedding_model", "estimated_mb": emb_mb}));
+            }
+            let decision = if slots.iter()
+                    .any(|x| x["action"].as_str() == Some("reject_slot")) { "reject" }
+                else if slots.iter().any(|x| x["action"].as_str()
+                    .map(|a| a.starts_with("defer")).unwrap_or(false)) { "defer" }
+                else { "allow" };
+            Ok(serde_json::json!({
+                "schema": "lucidota.model_vram_lora_preemption_plan.v1",
+                "advisory_only": true, "decision": decision,
+                "budget_vram_mb": budget, "effective_budget_mb": eff,
+                "reserve_mb": reserve, "allocatable_now_mb": alloc,
+                "estimated_resident_mb": used,
+                "headroom_after_attached_mb": max_res - used,
+                "slots": slots, "lora_context_token_ceiling": ceiling(p, s)?}))
+        }
+        _ => Err(err(format!("unknown op {op}"))),
+    }
+}
 
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {

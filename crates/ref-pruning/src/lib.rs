@@ -94,12 +94,19 @@ impl PyRandom {
 }
 
 pub fn prune_probability(t: f64, lam: f64, alpha: f64) -> Result<f64, OrganelleError> {
-    if t < 0.0 || lam < 0.0 || alpha < 0.0 {
-        return Err(err("t, lam, and alpha must be non-negative"));
+    // Wave14: NaN comparisons are false and f64::min(NaN, 1.0) == 1.0, so
+    // NaN/inf inputs silently became probability 1.0.
+    if !t.is_finite() || !lam.is_finite() || !alpha.is_finite()
+        || t < 0.0 || lam < 0.0 || alpha < 0.0 {
+        return Err(err("t, lam, and alpha must be finite and non-negative"));
     }
     Ok((lam * (-alpha * t).exp()).min(1.0))
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    // Wave14: unknown ops are rejected as unknown, not as missing t.
+    if !matches!(op, "probability" | "prune_edges") {
+        return Err(OrganelleError::not_found(format!("unknown op {op}")));
+    }
     let (t, lam, alpha) = (num(input, "t")?, num_or(input, "lam", 1.0)?,
         num_or(input, "alpha", 0.2)?);
     match op {

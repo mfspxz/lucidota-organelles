@@ -105,6 +105,33 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .collect::<Vec<_>>()})),
         "enrich" => {
             let row = &input["row"];
+            // Wave14: a missing/non-object row used to enrich to all-null
+            // fields with slot_count 0. Require the copied fields present
+            // and correctly typed; persona/alias may be explicit null.
+            let obj = row.as_object().ok_or_else(|| err("row object required"))?;
+            for k in ["vuuid", "name", "ternary_state", "authority"] {
+                if obj.get(k).and_then(|v| v.as_str()).is_none_or(|s| s.is_empty()) {
+                    return Err(err(format!("row.{k} required (non-empty string)")));
+                }
+            }
+            for k in ["persona", "alias"] {
+                match obj.get(k) {
+                    Some(Value::Null) => {}
+                    Some(v) if v.as_str().is_some() => {}
+                    _ => return Err(err(format!("row.{k} required (string or null)"))),
+                }
+            }
+            match obj.get("relevance_confidence_bps") {
+                Some(v) if v.as_i64().is_some_and(|n| n >= 0) => {}
+                _ => return Err(err("row.relevance_confidence_bps required (integer >= 0)")),
+            }
+            match obj.get("seed") {
+                Some(v) if v.as_i64().is_some() || v.as_str().is_some() => {}
+                _ => return Err(err("row.seed required (integer or string)")),
+            }
+            if obj.get("slots").and_then(|v| v.as_array()).is_none() {
+                return Err(err("row.slots required (array)"));
+            }
             let text = text_of(input, "text")?;
             let snippet: String = text.chars().take(200).collect();
             Ok(serde_json::json!({

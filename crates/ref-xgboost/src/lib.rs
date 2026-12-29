@@ -65,43 +65,116 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let y = f64_list(&input["y_true"])?;
             let m = f64_list(&input["margin"])?;
             if y.len() != m.len() { return Err(err("y_true/margin length mismatch")); }
+            // Wave14: labels outside [0, 1] are not binary-logistic labels.
+            if y.iter().any(|v| !(0.0..=1.0).contains(v)) {
+                return Err(err("y_true values must be in [0, 1]"));
+            }
             let p: Vec<f64> = m.iter().map(|x| sigmoid(*x)).collect();
             Ok(serde_json::json!({
                 "grad": p.iter().zip(&y).map(|(pi, yi)| pi - yi).collect::<Vec<_>>(),
                 "hess": p.iter().map(|pi| pi * (1.0 - pi)).collect::<Vec<_>>() }))
         }
-        "leaf_weight" => Ok(serde_json::json!({"weight":
-            -num(input, "gradient_sum")?
-            / (num(input, "hessian_sum")? + num_or(input, "reg_lambda", 1.0)?)})),
+        "leaf_weight" => {
+            let g = num(input, "gradient_sum")?;
+            let h = num(input, "hessian_sum")?;
+            let lam = num_or(input, "reg_lambda", 1.0)?;
+            // Wave14: h+lam <= 0 used to emit inf (JSON null) or a
+            // sign-flipped weight.
+            if h < 0.0 || lam < 0.0 || h + lam <= 0.0 {
+                return Err(err("hessian_sum and reg_lambda must be >= 0 with positive sum"));
+            }
+            let weight = -g / (h + lam);
+            if !weight.is_finite() { return Err(err("leaf weight not finite")); }
+            Ok(serde_json::json!({"weight": weight}))
+        }
         "split_gain" => {
             let (gl, hl) = (num(input, "left_gradient")?, num(input, "left_hessian")?);
             let (gr, hr) = (num(input, "right_gradient")?, num(input, "right_hessian")?);
             let lam = num_or(input, "reg_lambda", 1.0)?;
             let gamma = num_or(input, "gamma", 0.0)?;
+            // Wave14: negative hessians/lambda/gamma and zero denominators
+            // used to emit inf/NaN (JSON null) or nonsense gains.
+            if hl < 0.0 || hr < 0.0 || lam < 0.0 || gamma < 0.0
+                || hl + lam <= 0.0 || hr + lam <= 0.0 {
+                return Err(err("hessians, reg_lambda, gamma must be >= 0 with positive denominators"));
+            }
             let parent = (gl + gr) * (gl + gr) / (hl + hr + lam);
             let children = gl * gl / (hl + lam) + gr * gr / (hr + lam);
-            Ok(serde_json::json!({"gain": 0.5 * (children - parent) - gamma}))
+            let gain = 0.5 * (children - parent) - gamma;
+            if !gain.is_finite() { return Err(err("split gain not finite")); }
+            Ok(serde_json::json!({"gain": gain}))
         }
         "config_kwargs" => {
             let num_class = input["num_class"].as_i64()
                 .ok_or_else(|| err("num_class required"))?;
-            let cfg = &input["config"];
-            let s = |k: &str, d: &str| cfg[k].as_str().unwrap_or(d).to_string();
+            // Wave14: num_class 0/1/negative silently became binary, a
+            // non-object config and malformed fields silently defaulted,
+            // and an explicit non-binary objective was silently overridden.
+            if num_class < 2 { return Err(err("num_class must be >= 2")); }
+            let cfg = match input.get("config") {
+                None => &Value::Null,
+                Some(v) if v.is_object() => v,
+                Some(_) => return Err(err("config must be an object")),
+            };
+            let get_i = |k: &str, d: i64| -> Result<i64, OrganelleError> {
+                match cfg.get(k) {
+                    None => Ok(d),
+                    Some(v) => v.as_i64()
+                        .ok_or_else(|| err(format!("config.{k} must be an integer"))),
+                }
+            };
+            let get_f = |k: &str, d: f64| -> Result<f64, OrganelleError> {
+                match cfg.get(k) {
+                    None => Ok(d),
+                    Some(v) => v.as_f64().filter(|f| f.is_finite())
+                        .ok_or_else(|| err(format!("config.{k} must be a finite number"))),
+                }
+            };
+            let get_s = |k: &str, d: &str| -> Result<String, OrganelleError> {
+                match cfg.get(k) {
+                    None => Ok(d.to_string()),
+                    Some(v) => v.as_str().filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .ok_or_else(|| err(format!("config.{k} must be a non-empty string"))),
+                }
+            };
             let objective = if num_class > 2 {
-                s("objective", "multi:softprob")
-            } else { "binary:logistic".into() };
+                get_s("objective", "multi:softprob")?
+            } else {
+                let o = get_s("objective", "binary:logistic")?;
+                if o != "binary:logistic" {
+                    return Err(err("binary objective must be binary:logistic"));
+                }
+                o
+            };
+            let n_estimators = get_i("n_estimators", 96)?;
+            let learning_rate = get_f("learning_rate", 0.08)?;
+            let max_depth = get_i("max_depth", 5)?;
+            let subsample = get_f("subsample", 0.85)?;
+            let colsample = get_f("colsample_bytree", 0.85)?;
+            let reg_lambda = get_f("reg_lambda", 1.0)?;
+            let min_child = get_f("min_child_weight", 1.0)?;
+            let random_state = get_i("random_state", 414)?;
+            let n_jobs = get_i("n_jobs", -1)?;
+            if n_estimators <= 0 || learning_rate <= 0.0 || max_depth < 0
+                || !(0.0 < subsample && subsample <= 1.0)
+                || !(0.0 < colsample && colsample <= 1.0)
+                || reg_lambda < 0.0 || min_child < 0.0 || random_state < 0
+                || n_jobs == 0 || n_jobs < -1 {
+                return Err(err("config values out of range"));
+            }
             let mut out = serde_json::json!({
                 "objective": objective,
-                "n_estimators": cfg["n_estimators"].as_i64().unwrap_or(96),
-                "learning_rate": cfg["learning_rate"].as_f64().unwrap_or(0.08),
-                "max_depth": cfg["max_depth"].as_i64().unwrap_or(5),
-                "subsample": cfg["subsample"].as_f64().unwrap_or(0.85),
-                "colsample_bytree": cfg["colsample_bytree"].as_f64().unwrap_or(0.85),
-                "reg_lambda": cfg["reg_lambda"].as_f64().unwrap_or(1.0),
-                "min_child_weight": cfg["min_child_weight"].as_f64().unwrap_or(1.0),
-                "random_state": cfg["random_state"].as_i64().unwrap_or(414),
-                "n_jobs": cfg["n_jobs"].as_i64().unwrap_or(-1),
-                "eval_metric": s("eval_metric", "mlogloss"),
+                "n_estimators": n_estimators,
+                "learning_rate": learning_rate,
+                "max_depth": max_depth,
+                "subsample": subsample,
+                "colsample_bytree": colsample,
+                "reg_lambda": reg_lambda,
+                "min_child_weight": min_child,
+                "random_state": random_state,
+                "n_jobs": n_jobs,
+                "eval_metric": get_s("eval_metric", "mlogloss")?,
                 "tree_method": "hist" });
             if num_class > 2 { out["num_class"] = serde_json::json!(num_class); }
             Ok(serde_json::json!({"kwargs": out}))
