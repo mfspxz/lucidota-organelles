@@ -74,7 +74,8 @@ impl PyRandom {
         y
     }
     pub fn getrandbits(&mut self, k: u32) -> u64 {
-        if k <= 32 { (self.genrand_uint32() >> (32 - k)) as u64 }
+        if k == 0 { 0 }
+        else if k <= 32 { (self.genrand_uint32() >> (32 - k)) as u64 }
         else { ((self.genrand_uint32() as u64) << 32) | self.genrand_uint32() as u64 }
     }
     pub fn random(&mut self) -> f64 {
@@ -83,6 +84,7 @@ impl PyRandom {
         (a * 67108864.0 + b) / 9007199254740992.0
     }
     pub fn randbelow(&mut self, n: usize) -> usize {
+        if n <= 1 { return 0; }
         let k = (usize::BITS - n.leading_zeros()) as u32;
         loop { let r = self.getrandbits(k) as usize; if r < n { return r; } }
     }
@@ -147,14 +149,18 @@ fn vec_i64(v: &Value) -> Result<Vec<i64>, OrganelleError> {
 }
 pub fn bind(a: &[i64], b: &[i64]) -> Result<Vec<i64>, OrganelleError> {
     if a.len() != b.len() { return Err(err("vectors must have equal length")); }
-    Ok(a.iter().zip(b).map(|(x, y)| x * y).collect())
+    a.iter().zip(b).map(|(x, y)| x.checked_mul(*y)
+        .ok_or_else(|| err("vector element overflow"))).collect()
 }
 pub fn bundle(vectors: &[Vec<i64>]) -> Result<Vec<i64>, OrganelleError> {
     if vectors.is_empty() { return Err(err("at least one vector is required")); }
     let dim = vectors[0].len();
     if vectors.iter().any(|v| v.len() != dim) { return Err(err("vectors must have equal length")); }
     let mut sums = vec![0i64; dim];
-    for v in vectors { for (i, x) in v.iter().enumerate() { sums[i] += x; } }
+    for v in vectors { for (i, x) in v.iter().enumerate() {
+        sums[i] = sums[i].checked_add(*x)
+            .ok_or_else(|| err("vector element overflow"))?;
+    } }
     Ok(sums.iter().map(|&x| if x >= 0 { 1 } else { -1 }).collect())
 }
 pub fn permute(v: &[i64], shifts: i64) -> Vec<i64> {
@@ -168,7 +174,13 @@ pub fn permute(v: &[i64], shifts: i64) -> Vec<i64> {
 pub fn hdc_similarity(a: &[i64], b: &[i64]) -> Result<f64, OrganelleError> {
     if a.len() != b.len() { return Err(err("vectors must have equal length")); }
     if a.is_empty() { return Err(err("vectors must not be empty")); }
-    Ok(a.iter().zip(b).map(|(x, y)| x * y).sum::<i64>() as f64 / a.len() as f64)
+    let mut total: i64 = 0;
+    for (x, y) in a.iter().zip(b) {
+        total = total.checked_add(x.checked_mul(*y)
+            .ok_or_else(|| err("vector element overflow"))?)
+            .ok_or_else(|| err("vector element overflow"))?;
+    }
+    Ok(total as f64 / a.len() as f64)
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     let dim = input["dim"].as_u64().unwrap_or(10000) as usize;

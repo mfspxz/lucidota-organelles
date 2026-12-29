@@ -83,10 +83,17 @@ fn sheaf_of(input: &Value) -> Result<Sheaf, OrganelleError> {
     if input.get("nodes").is_some() { nodes = str_list(&input["nodes"])?; }
     if let Some(obj) = input["node_dims"].as_object() {
         for (k, v) in obj {
-            dims.insert(k.clone(), v.as_i64()
-                .ok_or_else(|| err("node_dims integers required"))? as usize);
+            let d = v.as_i64()
+                .ok_or_else(|| err("node_dims integers required"))?;
+            if !(0..=100_000).contains(&d) {
+                return Err(err("node_dims must be in 0..=100000"));
+            }
+            dims.insert(k.clone(), d as usize);
             if !nodes.contains(k) { nodes.push(k.clone()); }
         }
+    }
+    if nodes.iter().any(|n| !dims.contains_key(n)) {
+        return Err(err("nodes must all appear in node_dims"));
     }
     let mut edges = Vec::new();
     for e in input["edges"].as_array().ok_or_else(|| err("edges required"))? {
@@ -98,6 +105,7 @@ fn sheaf_of(input: &Value) -> Result<Sheaf, OrganelleError> {
     for r in input["restrictions"].as_array()
             .ok_or_else(|| err("restrictions required"))? {
         let pair = str_list(&r["edge"])?;
+        if pair.len() != 2 { return Err(err("restriction edge is [u, v] pair")); }
         restrictions.insert((pair[0].clone(), pair[1].clone()),
             (matrix(&r["src_map"])?, matrix(&r["dst_map"])?));
     }
@@ -122,6 +130,11 @@ impl Sheaf {
             let d = self.edge_dim(&e.0, &e.1)?;
             c1_off.insert(e.clone(), (pos, d)); pos += d;
         }
+        for (u, v) in &self.edges {
+            if !self.dims.contains_key(u) || !self.dims.contains_key(v) {
+                return Err(err(format!("edge node missing from node_dims ({u}, {v})")));
+            }
+        }
         let mut delta = vec![vec![0.0; c0_dim]; pos];
         for (u, v) in &self.edges {
             let (row_start, d_e) = c1_off[&(u.clone(), v.clone())];
@@ -132,6 +145,12 @@ impl Sheaf {
                     let (d, s) = &self.restrictions[&(v.clone(), u.clone())];
                     (s.clone(), d.clone())
                 };
+            if src_map.len() != d_e || dst_map.len() != d_e
+                || src_map.iter().any(|r| r.len() != self.dims[u])
+                || dst_map.iter().any(|r| r.len() != self.dims[v]) {
+                return Err(err(format!(
+                    "restriction map shape incompatible with edge ({u}, {v})")));
+            }
             for i in 0..d_e {
                 for j in 0..self.dims[u] {
                     delta[row_start + i][c0_off[u] + j] -= src_map[i][j];
@@ -147,7 +166,12 @@ impl Sheaf {
         let mut s = Vec::new();
         for n in &self.nodes {
             if input["sections"].get(n).is_some() {
-                s.extend(f64_list(&input["sections"][n])?);
+                let sec = f64_list(&input["sections"][n])?;
+                if sec.len() != self.dims[n] {
+                    return Err(err(format!(
+                        "section size does not match node dim ({n})")));
+                }
+                s.extend(sec);
             } else { s.extend(vec![0.0; self.dims[n]]); }
         }
         Ok(matvec(&self.coboundary()?, &s))
@@ -179,6 +203,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "identity" => {
             let dim = input["dim"].as_i64().ok_or_else(|| err("dim required"))?;
+            if !(0..=1024).contains(&dim) {
+                return Err(err("dim must be in 0..=1024"));
+            }
             let adj = input["adj"].as_object()
                 .ok_or_else(|| err("adj object required"))?;
             let mut all_nodes: Vec<String> = adj.keys().cloned().collect();

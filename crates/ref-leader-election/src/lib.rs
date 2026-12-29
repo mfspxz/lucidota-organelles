@@ -148,7 +148,10 @@ impl PyIntSet {
 }
 pub fn broadcast_probability(phase: i64, step: i64) -> Result<f64, OrganelleError> {
     if phase < 1 || step < 1 { return Err(err("phase and step must be positive")); }
-    Ok((1.0 / 2f64.powi((phase - step).max(0) as i32)).min(1.0))
+    // Clamp before the i32 cast: huge phase-step wrapped negative and
+    // yielded p=1.0 instead of ~0. 2^-1075 underflows to 0.0.
+    let exp = (phase - step).clamp(0, 1075) as i32;
+    Ok(2f64.powi(-exp).min(1.0))
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
@@ -160,6 +163,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let seed = input["seed"].as_i64()
                 .ok_or_else(|| err("seed required (integer; Python str/None seeds rejected)"))?;
             let phases = input["phases"].as_i64().unwrap_or(8);
+            if !(0..=1024).contains(&phases) {
+                return Err(err("phases must be in 0..=1024"));
+            }
             let mut nodes: Vec<i64> = Vec::new();
             let mut adj: std::collections::HashMap<i64, PyIntSet> = Default::default();
             for (k, v) in graph {

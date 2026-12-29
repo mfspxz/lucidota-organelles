@@ -78,6 +78,9 @@ fn broadcast(input: &Value, keys: &[&str])
     for k in keys {
         let v = if input[*k].is_array() { f64_list(&input[*k])? }
             else { vec![num(input, k)?] };
+        if v.is_empty() {
+            return Err(err(format!("{k} must not be empty")));
+        }
         n = n.max(v.len());
         cols.push(v);
     }
@@ -111,8 +114,11 @@ fn belief_update(input: &Value, mu_q: &[f64], obs: &[f64])
     let a = matrix(&input["A"])?;
     let sigma_obs = if input["sigma_obs"].is_array() {
         f64_list(&input["sigma_obs"])? } else { vec![num(input, "sigma_obs")?] };
-    if sigma_obs.iter().any(|s| *s <= 0.0) {
+    if sigma_obs.is_empty() || sigma_obs.iter().any(|s| *s <= 0.0) {
         return Err(err("sigma_obs must be strictly positive."));
+    }
+    if a.len() != obs.len() || a.iter().any(|r| r.len() != mu_q.len()) {
+        return Err(err("A shape incompatible with obs and mu_q."));
     }
     let eta = num_or(input, "eta", 0.1)?;
     let pred = matvec(&a, mu_q);
@@ -181,6 +187,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if preds.len() != obs.len() || preds.len() != precs.len() {
                 return Err(err("predictions, obs_list, and precisions must \
                     have equal length."));
+            }
+            if preds.iter().zip(&obs).any(|(p, o)| p.len() != o.len()) {
+                return Err(err(
+                    "prediction and observation rows must have equal length."));
             }
             if precs.iter().any(|p| *p < 0.0) {
                 return Err(err(

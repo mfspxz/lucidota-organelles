@@ -83,6 +83,10 @@ fn ssim(x: &[f64], y: &[f64], dynamic_range: f64, k1: f64, k2: f64)
 }
 fn kl(mu_q: &[f64], sigma_q: &[f64], mu_p: &[f64], sigma_p: &[f64])
     -> Result<f64, OrganelleError> {
+    if mu_q.len() != sigma_q.len() || mu_q.len() != mu_p.len()
+        || mu_q.len() != sigma_p.len() {
+        return Err(err("mu_q, sigma_q, mu_p, sigma_p must have equal length"));
+    }
     if sigma_q.iter().chain(sigma_p).any(|&s| s <= 0.0) {
         return Err(err("Standard deviations must be strictly positive."));
     }
@@ -97,6 +101,9 @@ fn free_energy(mu_q: &[f64], sigma_q: &[f64], mu_p: &[f64], sigma_p: &[f64],
     if sigma_obs.iter().any(|&s| s <= 0.0) {
         return Err(err("sigma_obs must be strictly positive."));
     }
+    if obs.len() != sigma_obs.len() || obs.len() != mu_q.len() {
+        return Err(err("obs, sigma_obs, mu_q must have equal length"));
+    }
     let recon = 0.5 * (0..obs.len()).map(|i| {
         (obs[i] - mu_q[i]).powi(2) / sigma_obs[i].powi(2)
             + (2.0 * std::f64::consts::PI * sigma_obs[i].powi(2)).ln()
@@ -108,7 +115,10 @@ fn belief_update(mu_q: &[f64], obs: &[f64], a: &[Vec<f64>],
     if sigma_obs.len() != obs.len() {
         return Err(err("sigma_obs must match observation dimensionality."));
     }
-    if a.len() != obs.len() || a.first().map_or(0, |r| r.len()) != mu_q.len() {
+    if sigma_obs.iter().any(|&s| s <= 0.0) {
+        return Err(err("sigma_obs must be strictly positive."));
+    }
+    if a.len() != obs.len() || a.iter().any(|r| r.len() != mu_q.len()) {
         return Err(err("A shape incompatible with obs and mu_q."));
     }
     let pred = matvec(a, mu_q);

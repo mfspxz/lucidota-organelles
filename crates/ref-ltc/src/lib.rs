@@ -96,14 +96,28 @@ fn cell_of(input: &Value) -> Result<Cell, OrganelleError> {
     }
     let attractor = if w.get("A").is_some() { f64_list(&w["A"])? }
         else { vec![num_or(w, "attractor", 1.0)?; hidden as usize] };
-    Ok(Cell { wx_f: matrix(&w["Wx_f"])?, wi_f: matrix(&w["WI_f"])?,
+    let cell = Cell { wx_f: matrix(&w["Wx_f"])?, wi_f: matrix(&w["WI_f"])?,
         b_f: f64_list(&w["b_f"])?, wx_tau: matrix(&w["Wx_tau"])?,
         wi_tau: matrix(&w["WI_tau"])?, b_tau: f64_list(&w["b_tau"])?,
         tau_base: num_or(w, "tau_base", 1.0)?,
-        epsilon: num_or(w, "epsilon", 0.01)?, attractor })
+        epsilon: num_or(w, "epsilon", 0.01)?, attractor };
+    // Shape validation: malformed weights indexed out of bounds in cell_step.
+    let (h, i) = (hidden as usize, inp as usize);
+    let shape = |m: &[Vec<f64>], rows: usize, cols: usize| {
+        m.len() == rows && m.iter().all(|r| r.len() == cols)
+    };
+    if !shape(&cell.wx_f, h, h) || !shape(&cell.wi_f, h, i)
+        || !shape(&cell.wx_tau, h, h) || !shape(&cell.wi_tau, h, i)
+        || cell.b_tau.len() != h || cell.attractor.len() != h {
+        return Err(err("weights shape incompatible with hidden/input size"));
+    }
+    Ok(cell)
 }
 fn cell_step(cell: &Cell, mut x: Vec<f64>, inp: &[f64], dt0: f64,
              max_sub_dt0: f64) -> Result<Vec<f64>, OrganelleError> {
+    if x.len() != cell.b_f.len() || inp.len() != cell.wi_f[0].len() {
+        return Err(err("x/I size does not match cell hidden/input size"));
+    }
     if dt0 <= 0.0 || !dt0.is_finite() { return Ok(x); }
     if !max_sub_dt0.is_finite() || max_sub_dt0 <= 0.0 {
         return Err(err("max_sub_dt must be a finite positive float"));
@@ -151,6 +165,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             for item in input["sequence"].as_array()
                     .ok_or_else(|| err("sequence [[t, I],...] required"))? {
                 let pair = item.as_array()
+                    .filter(|p| p.len() == 2)
                     .ok_or_else(|| err("sequence items [t, I] required"))?;
                 let t = pair[0].as_f64().ok_or_else(|| err("t required"))?;
                 let inp = f64_list(&pair[1])?;
@@ -169,6 +184,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "feature_hash" => {
             let text = text_of(input, "text")?;
             let dim = input["dim"].as_i64().unwrap_or(32);
+            if dim < 0 {
+                return Err(err("feature dimension must be non-negative"));
+            }
             if dim > MAX_FEATURE_DIM {
                 return Err(err(format!(
                     "feature dimension exceeds cap of {MAX_FEATURE_DIM}")));
