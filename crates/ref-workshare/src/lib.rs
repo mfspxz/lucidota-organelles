@@ -52,6 +52,9 @@ fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
 
 fn py_round(x: f64, ndigits: i32) -> f64 {
     // CPython round(): round-half-even on the exact binary value.
+    // x * 10^ndigits overflows to inf for huge x (JSON null downstream);
+    // at that magnitude 6-decimal rounding is the identity.
+    if !x.is_finite() || x.abs() > 1e290 { return x; }
     let p = 10f64.powi(ndigits);
     (x * p).round_ties_even() / p
 }
@@ -69,7 +72,19 @@ fn allocate(input: &Value) -> Result<Value, OrganelleError> {
         return Err(err("deterministic_target_pct must be between 0 and 100"));
     }
     if groups.is_empty() { return Err(err("groups required")); }
-    let det = total * target / 100.0;
+    if groups.iter().any(|g| g.is_empty()) {
+        return Err(err("group names must be non-empty"));
+    }
+    {
+        let mut sorted = groups.clone();
+        sorted.sort();
+        // Duplicates collapsed in savings' per-group map (silent loss).
+        if sorted.windows(2).any(|w| w[0] == w[1]) {
+            return Err(err("group names must be unique"));
+        }
+    }
+    // total * target overflows for huge total at target=100.
+    let det = total * (target / 100.0);
     let llm = total - det;
     let per_group = llm / groups.len() as f64;
     let lanes: Vec<Value> = groups.iter().map(|g| serde_json::json!({
@@ -106,8 +121,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "savings" => {
             let total = num(input, "total_units")?;
             let target = num_or(input, "deterministic_target_pct", 90.0)?;
-            let plan = allocate(&serde_json::json!({"total_units": total,
-                "deterministic_target_pct": target}))?;
+            // groups was silently ignored (malformed groups accepted,
+            // valid custom groups dropped) in savings.
+            let mut plan_inp = serde_json::json!({"total_units": total,
+                "deterministic_target_pct": target});
+            if let Some(g) = input.get("groups") {
+                plan_inp["groups"] = g.clone();
+            }
+            let plan = allocate(&plan_inp)?;
             let planned = plan["llm_units"].as_f64().unwrap();
             let mut per = serde_json::Map::new();
             for lane in plan["lanes"].as_array().unwrap() {

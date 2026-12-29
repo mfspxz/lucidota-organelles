@@ -67,7 +67,27 @@ fn transpose(a: &[Vec<f64>]) -> Vec<Vec<f64>> {
 #[allow(dead_code)]
 fn dot(a: &[f64], b: &[f64]) -> f64 { a.iter().zip(b).map(|(x, y)| x * y).sum() }
 
-fn packet_fields(packet: &Value) -> (String, String, Value) {
+fn packet_fields(packet: &Value) -> Result<(String, String, Value), OrganelleError> {
+    if !packet.is_object() { return Err(err("packet object required")); }
+    // Present-but-malformed fields were silently skipped/defaulted.
+    for k in ["text_surface", "raw_command", "text", "normalized_intent",
+              "intent", "source", "source_ref", "epistemic_flag"] {
+        if let Some(v) = packet.get(k) {
+            if !v.is_null() && !v.is_string() {
+                return Err(err(format!("packet.{k} must be a string")));
+            }
+        }
+    }
+    if let Some(v) = packet.get("ontology_terms") {
+        if !v.is_null() && !v.is_array() {
+            return Err(err("packet.ontology_terms must be an array"));
+        }
+    }
+    if let Some(v) = packet.get("payload") {
+        if !v.is_null() && !v.is_object() {
+            return Err(err("packet.payload must be an object"));
+        }
+    }
     let pick = |keys: &[&str]| keys.iter()
         .find_map(|k| packet[*k].as_str().filter(|s| !s.is_empty()))
         .unwrap_or("").to_string();
@@ -85,14 +105,19 @@ fn packet_fields(packet: &Value) -> (String, String, Value) {
         "payload": if packet["payload"].is_null()
             { serde_json::json!({}) } else { packet["payload"].clone() },
     });
-    (text, intent, context)
+    Ok((text, intent, context))
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "parse_context" => {
-            match input["text"].as_str() {
-                None | Some("") => Ok(serde_json::json!({"context": {}})),
-                Some(t) => {
+            match input.get("text") {
+                None => Ok(serde_json::json!({"context": {}})),
+                Some(v) if !v.is_string() =>
+                    Err(err("text must be a string")),
+                Some(v) if v.as_str() == Some("") =>
+                    Ok(serde_json::json!({"context": {}})),
+                Some(v) => {
+                    let t = v.as_str().unwrap();
                     let v: Value = serde_json::from_str(t)
                         .map_err(|e| err(format!("context must be valid JSON: {e}")))?;
                     if !v.is_object() { return Err(err("context must be a JSON object")); }
@@ -104,7 +129,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // FairyFuse backend route_command supplied as `route` dict;
             // packet normalization + channel stamps exact. The backend
             // receives text[:4096], intent, context (echoed for parity).
-            let (text, intent, context) = packet_fields(&input["packet"]);
+            let (text, intent, context) = packet_fields(&input["packet"])?;
             let mut route = input["route"].as_object()
                 .ok_or_else(|| err("route object required"))?.clone();
             route.insert("engine_channel".into(),
@@ -115,12 +140,23 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "backend_text": truncated, "backend_intent": intent,
                 "backend_context": context}))
         }
-        "heartbeat" => Ok(serde_json::json!({
-            "schema": "lucidota.fairyfuse.ternary_router_heartbeat.v1",
-            "created_at": text_of(input, "created_at")?,
-            "cycle": input["cycle"], "pid": input["pid"],
-            "always_on": true, "engine_channel": "cpu_fairyfuse_ternary",
-            "status": input["status"]})),
+        "heartbeat" => {
+            let created_at = text_of(input, "created_at")?;
+            let status = text_of(input, "status")?;
+            if created_at.is_empty() || status.is_empty() {
+                return Err(err("created_at and status must be non-empty"));
+            }
+            let cycle = input["cycle"].as_u64()
+                .ok_or_else(|| err("cycle required (non-negative integer)"))?;
+            let pid = input["pid"].as_u64().filter(|p| *p > 0)
+                .ok_or_else(|| err("pid required (positive integer)"))?;
+            Ok(serde_json::json!({
+                "schema": "lucidota.fairyfuse.ternary_router_heartbeat.v1",
+                "created_at": created_at,
+                "cycle": cycle, "pid": pid,
+                "always_on": true, "engine_channel": "cpu_fairyfuse_ternary",
+                "status": status}))
+        }
         _ => Err(err(format!("unknown op {op}"))),
     }
 }

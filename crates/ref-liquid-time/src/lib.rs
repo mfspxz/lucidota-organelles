@@ -77,7 +77,15 @@ fn sigmoid1(v: f64) -> f64 {
 }
 fn gate(input: &Value, x: &[f64], inp: &[f64])
     -> Result<Vec<f64>, OrganelleError> {
+    if x.is_empty() || inp.is_empty() {
+        return Err(err("x and I must be non-empty"));
+    }
     let w = matrix(&input["W"])?; let b = f64_list(&input["b"])?;
+    // Exact shapes: zip-truncation silently dropped units/inputs.
+    if w.len() != x.len() || b.len() != x.len()
+        || w.iter().any(|row| row.len() != x.len() + inp.len()) {
+        return Err(err("W must be [hidden][hidden+input], b must be [hidden]"));
+    }
     let concat: Vec<f64> = x.iter().chain(inp).cloned().collect();
     Ok(matvec(&w, &concat).iter().zip(&b)
         .map(|(s, bi)| sigmoid1(s + bi)).collect())
@@ -85,20 +93,29 @@ fn gate(input: &Value, x: &[f64], inp: &[f64])
 fn step(input: &Value, x: &[f64], inp: &[f64], dt: f64)
     -> Result<(Vec<f64>, f64), OrganelleError> {
     let tau = num(input, "tau")?; let a = f64_list(&input["A"])?;
+    if tau <= 0.0 { return Err(err("tau must be > 0")); }
+    if dt <= 0.0 { return Err(err("dt must be > 0")); }
+    if a.len() != x.len() { return Err(err("A must be [hidden]")); }
     let f = gate(input, x, inp)?;
     let x_new: Vec<f64> = x.iter().zip(&f).zip(&a)
         .map(|((xi, fi), ai)| xi + dt * (-(1.0 / tau + fi) * xi + fi * ai))
         .collect();
     let tau_sys = f.iter().map(|fi| tau / (1.0 + tau * fi)).sum::<f64>()
         / f.len() as f64;
+    if x_new.iter().any(|v| !v.is_finite()) || !tau_sys.is_finite() {
+        return Err(err("step produced non-finite output"));
+    }
     Ok((x_new, tau_sys))
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     let dt = num_or(input, "dt", 0.1)?;
     match op {
-        "sigmoid" => Ok(serde_json::json!({"y":
-            f64_list(&input["x"])?.iter().map(|v| sigmoid1(*v))
-                .collect::<Vec<_>>()})),
+        "sigmoid" => {
+            let x = f64_list(&input["x"])?;
+            if x.is_empty() { return Err(err("x must be non-empty")); }
+            Ok(serde_json::json!({"y":
+                x.iter().map(|v| sigmoid1(*v)).collect::<Vec<_>>()}))
+        }
         "f" => Ok(serde_json::json!({"f": gate(input,
             &f64_list(&input["x"])?, &f64_list(&input["I"])?)?})),
         "step" => {
@@ -108,9 +125,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "forward" => {
             let seq = matrix(&input["I_seq"])?;
+            if seq.is_empty() || seq.iter().any(|r| r.is_empty() || r.len() != seq[0].len()) {
+                return Err(err("I_seq must be non-empty with equal non-empty rows"));
+            }
             let hidden = f64_list(&input["A"])?.len();
+            if hidden == 0 { return Err(err("A must be non-empty")); }
             let mut x = if input.get("x0").is_some() {
-                f64_list(&input["x0"])? } else { vec![0.0; hidden] };
+                let x0 = f64_list(&input["x0"])?;
+                if x0.len() != hidden { return Err(err("x0 must be [hidden]")); }
+                x0
+            } else { vec![0.0; hidden] };
             let (mut xs, mut taus) = (Vec::new(), Vec::new());
             for inp in &seq {
                 let (nx, ts) = step(input, &x, inp, dt)?;

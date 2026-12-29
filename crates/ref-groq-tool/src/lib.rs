@@ -73,8 +73,18 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let chain = ROUTE_CHAINS.iter().find(|(k, _)| *k == route)
                 .map(|(_, v)| *v).ok_or_else(|| err(format!("unknown route {route}")))?;
             let active = str_list(&input["active"])?;
-            let allow_preview = input["allow_preview"].as_bool().unwrap_or(true);
-            if let Some(over) = input["model_override"].as_str() {
+            let allow_preview = match input.get("allow_preview") {
+                None => true,
+                Some(v) => v.as_bool()
+                    .ok_or_else(|| err("allow_preview must be a boolean"))?,
+            };
+            let over_owned = match input.get("model_override") {
+                None => None,
+                Some(v) => Some(v.as_str().filter(|s| !s.is_empty())
+                    .ok_or_else(|| err("model_override must be a non-empty string"))?
+                    .to_string()),
+            };
+            if let Some(over) = over_owned.as_deref() {
                 if !active.iter().any(|a| a == over) {
                     return Ok(serde_json::json!({"ok": false, "error":
                         format!("--model '{over}' is not active on Groq right now")}));
@@ -96,14 +106,36 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 active.iter().map(|a| format!("'{a}'")).collect::<Vec<_>>().join(", "))}))
         }
         "payload" => {
+            let model = text_of(input, "model")?;
+            if model.is_empty() { return Err(err("model must be non-empty")); }
+            let max_tokens = match input.get("max_tokens") {
+                None => 2048,
+                Some(v) => v.as_u64().filter(|n| *n > 0)
+                    .ok_or_else(|| err("max_tokens must be a positive integer"))?,
+            };
+            let temperature = match input.get("temperature") {
+                None => 0.2,
+                Some(_) => {
+                    let t = num(input, "temperature")?;
+                    if !(0.0..=2.0).contains(&t) {
+                        return Err(err("temperature must be between 0 and 2"));
+                    }
+                    t
+                }
+            };
+            let json_mode = match input.get("json_mode") {
+                None => false,
+                Some(v) => v.as_bool()
+                    .ok_or_else(|| err("json_mode must be a boolean"))?,
+            };
             let mut p = serde_json::json!({
-                "model": text_of(input, "model")?,
+                "model": model,
                 "messages": [
                     {"role": "system", "content": text_of(input, "system")?},
                     {"role": "user", "content": text_of(input, "prompt")?}],
-                "max_tokens": input["max_tokens"].as_u64().unwrap_or(2048),
-                "temperature": input["temperature"].as_f64().unwrap_or(0.2)});
-            if input["json_mode"].as_bool().unwrap_or(false) {
+                "max_tokens": max_tokens,
+                "temperature": temperature});
+            if json_mode {
                 p["response_format"] = serde_json::json!({"type": "json_object"});
             }
             Ok(p)
@@ -116,8 +148,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             "preview_models": PREVIEW,
             "stable_models": ["llama-3.3-70b-versatile", "openai/gpt-oss-120b"]})),
         "retry_sleep" => {
-            let attempt = input["attempt"].as_u64().unwrap_or(0);
-            let retries = input["retries"].as_u64().unwrap_or(0);
+            let attempt = input["attempt"].as_u64()
+                .ok_or_else(|| err("attempt required (non-negative integer)"))?;
+            let retries = match input.get("retries") {
+                None => 0,
+                Some(v) => v.as_u64()
+                    .ok_or_else(|| err("retries must be a non-negative integer"))?,
+            };
+            if attempt < retries && attempt > 63 {
+                return Err(err("attempt too large: 2^attempt overflows u64"));
+            }
             Ok(serde_json::json!({"sleep_secs": if attempt < retries {
                 Value::from(2u64.pow(attempt as u32)) } else { Value::Null }}))
         }

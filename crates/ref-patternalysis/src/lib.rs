@@ -77,6 +77,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "digest" => {
             let rows = input["rows"].as_array().ok_or_else(|| err("rows array required"))?;
+            // Missing/non-string file/finding silently became "".
+            for r in rows {
+                if !r.is_object()
+                    || r["file"].as_str().filter(|s| !s.is_empty()).is_none()
+                    || !r["finding"].is_string() {
+                    return Err(err("each row requires non-empty file and string finding"));
+                }
+            }
             let real: Vec<&Value> = rows.iter().filter(|r| {
                 let f = r["file"].as_str().unwrap_or("");
                 !NOISE.iter().any(|n| f.contains(n))
@@ -96,17 +104,30 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "payload" => {
             let i = input["lens_index"].as_u64().ok_or_else(|| err("lens_index required"))? as usize;
             let (t, p) = LENSES.get(i).ok_or_else(|| err("lens_index out of range"))?;
+            let real_count = input["real_count"].as_u64()
+                .ok_or_else(|| err("real_count required (non-negative integer)"))?;
+            let digest = text_of(input, "digest")?;
+            if real_count > 0 && digest.is_empty() {
+                return Err(err("digest must be non-empty when real_count > 0"));
+            }
             Ok(serde_json::json!({"model": "llama-3.3-70b-versatile", "temperature": 0.2,
                 "max_tokens": 650, "messages": [
                     {"role": "system", "content": SYS},
                     {"role": "user", "content": format!("LENS: {t}\n{p}\n\nFINDINGS ({}):\n{}",
-                        input["real_count"], text_of(input, "digest")?)}]}))
+                        real_count, digest)}]}))
         }
         // call() retry loop: 7 attempts; HTTP 429/403/503 sleep 4*(attempt+1),
         // other HTTP fails immediately, transport error sleeps 3.
         "retry_policy" => {
-            let attempt = input["attempt"].as_u64().unwrap_or(0);
-            let status = input["status"].as_i64();
+            let attempt = input["attempt"].as_u64()
+                .ok_or_else(|| err("attempt required (non-negative integer)"))?;
+            // Malformed status ("429") silently became transport-error.
+            let status = match input.get("status") {
+                None => return Err(err("status required (HTTP code or null)")),
+                Some(v) if v.is_null() => None,
+                Some(v) => Some(v.as_i64().filter(|c| (100..=599).contains(c))
+                    .ok_or_else(|| err("status must be an HTTP code or null"))?),
+            };
             if attempt >= 7 {
                 return Ok(serde_json::json!({"action": "fail",
                     "result": "(lens failed: exhausted retries)"}));

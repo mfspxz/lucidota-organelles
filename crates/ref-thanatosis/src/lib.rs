@@ -102,12 +102,19 @@ pub fn cooling(k: i64, t0: f64, alpha: f64) -> Result<f64, OrganelleError> {
     if k < 0 || t0 < 0.0 || !(0.0..=1.0).contains(&alpha) {
         return Err(err("invalid cooling parameters"));
     }
-    Ok(t0 * alpha.powi(k as i32))
+    // k as i32 truncates for k > i32::MAX (powi of a wrapped negative
+    // exponent gave inf/JSON null); powf is exact enough there and
+    // underflows to 0 for alpha < 1.
+    Ok(t0 * if k <= i32::MAX as i64 { alpha.powi(k as i32) } else { alpha.powf(k as f64) })
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
-        "acceptance" => Ok(serde_json::json!({"probability": acceptance(
-            num(input, "delta_e")?, num(input, "temperature")?)})),
+        "acceptance" => {
+            let temperature = num(input, "temperature")?;
+            if temperature < 0.0 { return Err(err("temperature must be >= 0")); }
+            Ok(serde_json::json!({"probability": acceptance(
+                num(input, "delta_e")?, temperature)}))
+        }
         "cooling" => Ok(serde_json::json!({"temperature": cooling(
             input["k"].as_i64().ok_or_else(|| err("k required"))?,
             num_or(input, "t0", 1.0)?, num_or(input, "alpha", 0.95)?)?})),
@@ -118,10 +125,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let p = acceptance(delta_e, temp);
             let seed = input["seed"].as_i64()
                 .ok_or_else(|| err("seed required (integer; Python str/None seeds rejected)"))?;
+            let dormancy_floor = num_or(input, "dormancy_floor", 0.05)?;
+            if dormancy_floor < 0.0 { return Err(err("dormancy_floor must be >= 0")); }
             let draw = PyRandom::new(seed as i128).random();
             Ok(serde_json::json!({"accept": draw <= p, "probability": p,
                 "temperature": temp,
-                "dormant": temp <= num_or(input, "dormancy_floor", 0.05)? && delta_e >= 0.0}))
+                "dormant": temp <= dormancy_floor && delta_e >= 0.0}))
         }
         _ => Err(err(format!("unknown op {op}"))),
     }
