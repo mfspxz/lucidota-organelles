@@ -9,44 +9,71 @@ use serde_json::Value;
 use std::sync::Arc;
 
 #[allow(dead_code)]
-fn err(msg: impl Into<String>) -> OrganelleError { OrganelleError::new("rejected", msg) }
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("number array required"))?
-        .iter().map(|x| x.as_f64().filter(|f| f.is_finite())
-            .ok_or_else(|| err("finite numbers required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("number array required"))?
+        .iter()
+        .map(|x| {
+            x.as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| err("finite numbers required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key].as_f64().filter(|f| f.is_finite())
+    input[key]
+        .as_f64()
+        .filter(|f| f.is_finite())
         .ok_or_else(|| err(format!("{key} required (finite number)")))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
-    if input.get(key).is_none() { Ok(default) } else { num(input, key) }
+    if input.get(key).is_none() {
+        Ok(default)
+    } else {
+        num(input, key)
+    }
 }
 #[allow(dead_code)]
 fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     let a = f64_list(v)?;
-    if a.len() != 2 { return Err(err("point must be [x, y]")); }
+    if a.len() != 2 {
+        return Err(err("point must be [x, y]"));
+    }
     Ok((a[0], a[1]))
 }
 
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("string array required"))?
-        .iter().map(|x| x.as_str().map(String::from)
-            .ok_or_else(|| err("string array required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("string array required"))?
+        .iter()
+        .map(|x| {
+            x.as_str()
+                .map(String::from)
+                .ok_or_else(|| err("string array required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key].as_str().map(String::from)
+    input[key]
+        .as_str()
+        .map(String::from)
         .ok_or_else(|| err(format!("{key} required (string)")))
 }
 #[allow(dead_code)]
 fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
-    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 fn py_json_compact(v: &Value) -> String {
@@ -60,43 +87,72 @@ fn py_json_compact(v: &Value) -> String {
                 n.to_string()
             } else if let Some(f) = n.as_f64() {
                 if f == 0.0 {
-                    if f.is_sign_negative() { "-0.0".into() } else { "0.0".into() }
+                    if f.is_sign_negative() {
+                        "-0.0".into()
+                    } else {
+                        "0.0".into()
+                    }
                 } else {
                     // Python repr(float): scientific iff exp < -4 or >= 16.
                     let sci = format!("{f:e}");
                     let (mant, exp) = sci.split_once('e').unwrap();
                     let exp: i32 = exp.parse().unwrap();
                     if (-4..16).contains(&exp) {
-                        if f == f.trunc() { format!("{f:.1}") } else { format!("{f}") }
+                        if f == f.trunc() {
+                            format!("{f:.1}")
+                        } else {
+                            format!("{f}")
+                        }
                     } else {
                         format!("{mant}e{}{:02}", if exp < 0 { "-" } else { "+" }, exp.abs())
                     }
                 }
-            } else { n.to_string() }
+            } else {
+                n.to_string()
+            }
         }
         Value::String(s) => {
             let mut out = String::from("\"");
             for c in s.chars() {
                 match c {
-                    '"' => out.push_str("\\\""), '\\' => out.push_str("\\\\"),
-                    '\n' => out.push_str("\\n"), '\r' => out.push_str("\\r"),
-                    '\t' => out.push_str("\\t"), '\u{08}' => out.push_str("\\b"),
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    '\u{08}' => out.push_str("\\b"),
                     '\u{0c}' => out.push_str("\\f"),
                     c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
                     c if (c as u32) < 0x7f => out.push(c),
                     c if (c as u32) <= 0xffff => out.push_str(&format!("\\u{:04x}", c as u32)),
-                    c => { let x = c as u32 - 0x10000;
-                           out.push_str(&format!("\\u{:04x}\\u{:04x}",
-                               0xd800 + (x >> 10), 0xdc00 + (x & 0x3ff))); }
+                    c => {
+                        let x = c as u32 - 0x10000;
+                        out.push_str(&format!(
+                            "\\u{:04x}\\u{:04x}",
+                            0xd800 + (x >> 10),
+                            0xdc00 + (x & 0x3ff)
+                        ));
+                    }
                 }
             }
-            out.push('"'); out
+            out.push('"');
+            out
         }
-        Value::Array(a) => format!("[{}]",
-            a.iter().map(py_json_compact).collect::<Vec<_>>().join(",")),
-        Value::Object(o) => format!("{{{}}}",
-            o.iter().map(|(k, v)| format!("{}:{}", py_json_compact(&Value::String(k.clone())),
-                py_json_compact(v))).collect::<Vec<_>>().join(",")),
+        Value::Array(a) => format!(
+            "[{}]",
+            a.iter().map(py_json_compact).collect::<Vec<_>>().join(",")
+        ),
+        Value::Object(o) => format!(
+            "{{{}}}",
+            o.iter()
+                .map(|(k, v)| format!(
+                    "{}:{}",
+                    py_json_compact(&Value::String(k.clone())),
+                    py_json_compact(v)
+                ))
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
     }
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
@@ -125,12 +181,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     return Err(err(format!("{key} must be non-empty")));
                 }
             }
-            let files_s = if files.is_empty() { "none specified".to_string() }
-                else { files.join(", ") };
+            let files_s = if files.is_empty() {
+                "none specified".to_string()
+            } else {
+                files.join(", ")
+            };
             let body = format!("You are a bounded LUCIDOTA Groq worker. Do exactly this {} slice, no repo mutation.\nONTOLOGY: {}\nTASK: {}\nFILES: {}\nRULES: local-first; no VRAM; no secrets; no completion claims without proof; keep answer terse.\nReturn JSON only: {{\"summary\":\"\",\"findings\":[],\"commands_to_run\":[],\"safe_patch_plan\":[],\"blockers\":[],\"next_small_step\":\"\"}}",
                 text_of(input, "kind")?, onto, text_of(input, "task")?, files_s);
-            Ok(serde_json::json!({"prompt": body, "prompt_sha256": sha256_hex(body.as_bytes()),
-                "prompt_chars": body.chars().count()}))
+            Ok(
+                serde_json::json!({"prompt": body, "prompt_sha256": sha256_hex(body.as_bytes()),
+                "prompt_chars": body.chars().count()}),
+            )
         }
         "sha" => Ok(serde_json::json!({"sha256": sha256_hex(text_of(input, "text")?.as_bytes())})),
         "parse_result" => {
@@ -140,27 +201,40 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     return Err(err("subreceipt must be object"));
                 }
             }
-            let mut sub: Option<String> = stdout.lines()
+            let mut sub: Option<String> = stdout
+                .lines()
                 .find(|l| l.starts_with("RECEIPT_PATH="))
                 .map(|l| l.split_once('=').unwrap().1.trim().to_string())
                 .filter(|s| !s.is_empty());
             let mut data = serde_json::json!({});
             if sub.is_none() {
-                for line in stdout.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).rev() {
+                for line in stdout
+                    .lines()
+                    .map(|l| l.trim())
+                    .filter(|l| !l.is_empty())
+                    .rev()
+                {
                     if line.starts_with('{') {
-                        if let Ok(v) = serde_json::from_str::<Value>(line) { data = v; break; }
+                        if let Ok(v) = serde_json::from_str::<Value>(line) {
+                            data = v;
+                            break;
+                        }
                     }
                 }
-                sub = data["visible_response"]["receipt_path"].as_str()
+                sub = data["visible_response"]["receipt_path"]
+                    .as_str()
                     .or_else(|| data["receipt_path"].as_str())
                     .or_else(|| data["report_path"].as_str())
-                    .filter(|s| !s.trim().is_empty()).map(String::from);
+                    .filter(|s| !s.trim().is_empty())
+                    .map(String::from);
             }
             // Subreceipt file content caller-supplied; merge {**data, **sd}.
             if sub.is_some() {
                 if let Some(sd) = input["subreceipt"].as_object() {
                     let mut merged = data.as_object().cloned().unwrap_or_default();
-                    for (k, v) in sd { merged.insert(k.clone(), v.clone()); }
+                    for (k, v) in sd {
+                        merged.insert(k.clone(), v.clone());
+                    }
                     data = Value::Object(merged);
                 }
             }
@@ -186,12 +260,27 @@ Contract { op: "parse_result".to_string(), description: "model_runner_result std
             algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
     }
 }
-pub struct Wrapped { manifest: OrganelleManifest }
-pub fn organelle() -> Arc<dyn Organelle> { Arc::new(Wrapped { manifest: manifest() }) }
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
 impl Organelle for Wrapped {
-    fn manifest(&self) -> OrganelleManifest { self.manifest.clone() }
-    fn handle(&self, _ctx: &CallContext, _host: &dyn HostRef, op: &str, input: Value)
-        -> Result<Value, OrganelleError> { handle_op(op, &input) }
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
 }
 #[cfg(test)]
 mod tests {

@@ -38,33 +38,19 @@ fn gamma_exact() {
 }
 #[test]
 fn derivative_exact() {
-    let o = handle_op(
-        "derivative",
-        &json!({"f":[0,1,4],"t":[0,1,2],"alpha":0.5}),
-    )
-    .unwrap();
+    let o = handle_op("derivative", &json!({"f":[0,1,4],"t":[0,1,2],"alpha":0.5})).unwrap();
     let d = o["derivative"].as_array().unwrap();
     approx(d[0].as_f64().unwrap(), 0.0);
     approx(d[1].as_f64().unwrap(), 0.7978845608028654);
     approx(d[2].as_f64().unwrap(), 2.8543125483703773);
-    let o = handle_op(
-        "derivative",
-        &json!({"f":[7,7,7],"t":[0,1,3],"alpha":0.25}),
-    )
-    .unwrap();
+    let o = handle_op("derivative", &json!({"f":[7,7,7],"t":[0,1,3],"alpha":0.25})).unwrap();
     assert_eq!(o["derivative"], json!([0.0, 0.0, 0.0]));
 }
 #[test]
 fn decay_exact() {
     let o = handle_op("decay", &json!({"t":[1,4],"alpha":0.5})).unwrap();
-    approx(
-        o["decay"][0].as_f64().unwrap(),
-        0.5641895835477563,
-    );
-    approx(
-        o["decay"][1].as_f64().unwrap(),
-        0.28209479177387814,
-    );
+    approx(o["decay"][0].as_f64().unwrap(), 0.5641895835477563);
+    approx(o["decay"][1].as_f64().unwrap(), 0.28209479177387814);
     let o = handle_op("decay", &json!({"t":[3],"alpha":2,"scale":2})).unwrap();
     approx(o["decay"][0].as_f64().unwrap(), 6.0);
     let o = handle_op("decay", &json!({"t":[0],"alpha":1,"scale":3})).unwrap();
@@ -95,34 +81,14 @@ fn gamma_and_derivative_malformed_rejected() {
     }
     for alpha in [json!(0), json!(1), json!(1.5), json!(-0.5), json!("0.5")] {
         assert!(
-            handle_op(
-                "derivative",
-                &json!({"f":[0,1],"t":[0,1],"alpha":alpha})
-            )
-            .is_err(),
+            handle_op("derivative", &json!({"f":[0,1],"t":[0,1],"alpha":alpha})).is_err(),
             "alpha={alpha}"
         );
     }
-    assert!(handle_op(
-        "derivative",
-        &json!({"f":[],"t":[],"alpha":0.5})
-    )
-    .is_err());
-    assert!(handle_op(
-        "derivative",
-        &json!({"f":[0,1],"t":[0,0],"alpha":0.5})
-    )
-    .is_err());
-    assert!(handle_op(
-        "derivative",
-        &json!({"f":[0,1,2],"t":[0,2,1],"alpha":0.5})
-    )
-    .is_err());
-    assert!(handle_op(
-        "derivative",
-        &json!({"f":[0,1],"t":[0],"alpha":0.5})
-    )
-    .is_err());
+    assert!(handle_op("derivative", &json!({"f":[],"t":[],"alpha":0.5})).is_err());
+    assert!(handle_op("derivative", &json!({"f":[0,1],"t":[0,0],"alpha":0.5})).is_err());
+    assert!(handle_op("derivative", &json!({"f":[0,1,2],"t":[0,2,1],"alpha":0.5})).is_err());
+    assert!(handle_op("derivative", &json!({"f":[0,1],"t":[0],"alpha":0.5})).is_err());
 }
 #[test]
 fn decay_and_ssm_malformed_rejected() {

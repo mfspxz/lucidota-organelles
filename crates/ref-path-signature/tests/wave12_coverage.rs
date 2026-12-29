@@ -5,7 +5,11 @@ fn lead_lag_exact() {
     let o = handle_op("lead_lag", &json!({"path":[[0,1],[2,3]]})).unwrap();
     assert_eq!(
         o["path"],
-        json!([[0.0, 1.0, 0.0, 1.0], [2.0, 3.0, 0.0, 1.0], [2.0, 3.0, 2.0, 3.0]])
+        json!([
+            [0.0, 1.0, 0.0, 1.0],
+            [2.0, 3.0, 0.0, 1.0],
+            [2.0, 3.0, 2.0, 3.0]
+        ])
     );
     let o = handle_op("lead_lag", &json!({"path":[[1,2]]})).unwrap();
     assert_eq!(o["path"], json!([[1.0, 2.0, 1.0, 2.0]]));
@@ -16,10 +20,7 @@ fn signature_exact() {
     let o = handle_op("signature", &p).unwrap();
     assert_eq!(o["levels"], json!([[3.0, 8.0], [0.0, 12.0, 0.0, 16.0]]));
     assert_eq!(o["signature_level1"], json!([3.0, 8.0]));
-    assert_eq!(
-        o["signature_level2"],
-        json!([[0.0, 12.0], [0.0, 16.0]])
-    );
+    assert_eq!(o["signature_level2"], json!([[0.0, 12.0], [0.0, 16.0]]));
     let o = handle_op(
         "signature_flat",
         &json!({"path":[[1,2],[4,6],[4,10]],"depth":1}),
@@ -42,11 +43,7 @@ fn signature_exact() {
 }
 #[test]
 fn logsig_and_normalize_exact() {
-    let o = handle_op(
-        "logsig_level2",
-        &json!({"path":[[1,2],[4,6],[4,10]]}),
-    )
-    .unwrap();
+    let o = handle_op("logsig_level2", &json!({"path":[[1,2],[4,6],[4,10]]})).unwrap();
     assert_eq!(o["logsig"], json!([[0.0, 12.0], [-12.0, 0.0]]));
     let o = handle_op("normalize", &json!({"path":[[1,1],[4,5]]})).unwrap();
     assert_eq!(o["path"], json!([[0.0, 0.0], [0.6, 0.8]]));
@@ -60,11 +57,7 @@ fn single_point_exact() {
     let o = handle_op("normalize", &json!({"path":[[5,5]]})).unwrap();
     assert_eq!(o["path"], json!([[0.0, 0.0]]));
     assert_eq!(o["total_variation"], json!(0.0));
-    let o = handle_op(
-        "signature",
-        &json!({"path":[[5,5]],"depth":2}),
-    )
-    .unwrap();
+    let o = handle_op("signature", &json!({"path":[[5,5]],"depth":2})).unwrap();
     assert_eq!(o["levels"], json!([[0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]));
     assert_eq!(o["signature_level1"], json!([0.0, 0.0]));
 }
@@ -84,10 +77,7 @@ fn ragged_and_empty_path_rejected() {
             json!([[0], [1, 2]]),
             json!([[0, 0], []]),
         ] {
-            assert!(
-                handle_op(op, &json!({"path":path})).is_err(),
-                "{op} {path}"
-            );
+            assert!(handle_op(op, &json!({"path":path})).is_err(), "{op} {path}");
         }
     }
 }
@@ -102,19 +92,11 @@ fn depth_malformed_rejected() {
         json!(100),
     ] {
         assert!(
-            handle_op(
-                "signature",
-                &json!({"path":[[0,0],[1,1]],"depth":depth})
-            )
-            .is_err(),
+            handle_op("signature", &json!({"path":[[0,0],[1,1]],"depth":depth})).is_err(),
             "depth={depth}"
         );
         assert!(
-            handle_op(
-                "lead_lag",
-                &json!({"path":[[0,0],[1,1]],"depth":depth})
-            )
-            .is_err(),
+            handle_op("lead_lag", &json!({"path":[[0,0],[1,1]],"depth":depth})).is_err(),
             "lead_lag depth={depth}"
         );
     }

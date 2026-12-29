@@ -83,36 +83,20 @@ fn reload_and_failed_eviction_are_atomic() {
 fn ceiling_and_action_malformed_rejected() {
     for ceiling in [json!("6000"), json!(6000.5), json!(true), json!(-1)] {
         assert!(
-            handle_op(
-                "simulate",
-                &json!({"ram_ceiling_mb":ceiling,"actions":[]})
-            )
-            .is_err(),
+            handle_op("simulate", &json!({"ram_ceiling_mb":ceiling,"actions":[]})).is_err(),
             "ceiling={ceiling}"
         );
     }
     assert!(handle_op("simulate", &json!({})).is_err());
     assert!(handle_op("simulate", &json!({"actions":{}})).is_err());
-    assert!(handle_op(
-        "simulate",
-        &json!({"actions":[{"model":"qwen-0.5b"}]})
-    )
-    .is_err());
+    assert!(handle_op("simulate", &json!({"actions":[{"model":"qwen-0.5b"}]})).is_err());
     assert!(handle_op(
         "simulate",
         &json!({"actions":[{"action":"unload","model":"qwen-0.5b"}]})
     )
     .is_err());
-    assert!(handle_op(
-        "simulate",
-        &json!({"actions":["load"]})
-    )
-    .is_err());
-    assert!(handle_op(
-        "simulate",
-        &json!({"actions":[{"action":"load"}]})
-    )
-    .is_err());
+    assert!(handle_op("simulate", &json!({"actions":["load"]})).is_err());
+    assert!(handle_op("simulate", &json!({"actions":[{"action":"load"}]})).is_err());
 }
 #[test]
 fn tier_malformed_rejected() {

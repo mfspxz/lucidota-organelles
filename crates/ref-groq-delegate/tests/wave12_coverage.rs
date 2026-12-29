@@ -19,7 +19,10 @@ fn prompt_exact() {
         &json!({"kind":"audit","ontology":{"a":1},"task":"t"}),
     )
     .unwrap();
-    assert!(o["prompt"].as_str().unwrap().contains("FILES: none specified"));
+    assert!(o["prompt"]
+        .as_str()
+        .unwrap()
+        .contains("FILES: none specified"));
 }
 #[test]
 fn prompt_ontology_serialization_exact() {
@@ -124,11 +127,7 @@ fn parse_result_malformed_rejected() {
         &json!({"stdout":"RECEIPT_PATH=/tmp/r.json","subreceipt":"x"})
     )
     .is_err());
-    assert!(handle_op(
-        "parse_result",
-        &json!({"stdout":"hello","subreceipt":[1]})
-    )
-    .is_err());
+    assert!(handle_op("parse_result", &json!({"stdout":"hello","subreceipt":[1]})).is_err());
     let o = handle_op(
         "parse_result",
         &json!({"stdout":"RECEIPT_PATH=\n{\"receipt_path\":\"/tmp/x.json\"}"}),
