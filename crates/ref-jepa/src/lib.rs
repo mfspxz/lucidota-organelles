@@ -75,11 +75,20 @@ fn normalize(v: Vec<f64>) -> Vec<f64> {
     let n = norm(&v);
     if n < 1e-12 { v } else { v.iter().map(|x| x / n).collect() }
 }
+fn check_linear(w: &[Vec<f64>], inp_len: usize, what: &str)
+    -> Result<(), OrganelleError> {
+    if w.iter().any(|r| r.len() != inp_len) {
+        return Err(err(format!("{what} rows must match input length")));
+    }
+    Ok(())
+}
 fn encoder(input: &Value, x: &[f64]) -> Result<Vec<f64>, OrganelleError> {
     let w = matrix(&input["W_enc"])?;
+    check_linear(&w, x.len(), "W_enc")?;
     let mut s = matvec(&w, x);
     if input.get("b_enc").is_some() {
         let b = f64_list(&input["b_enc"])?;
+        if b.len() != s.len() { return Err(err("b_enc length must match W_enc rows")); }
         for i in 0..s.len() { s[i] += b[i]; }
     }
     Ok(normalize(s))
@@ -88,9 +97,11 @@ fn predictor(input: &Value, s_y: &[f64], z: &[f64])
     -> Result<Vec<f64>, OrganelleError> {
     let w = matrix(&input["W_pred"])?;
     let inp: Vec<f64> = s_y.iter().chain(z).cloned().collect();
+    check_linear(&w, inp.len(), "W_pred")?;
     let mut p = matvec(&w, &inp);
     if input.get("b_pred").is_some() {
         let b = f64_list(&input["b_pred"])?;
+        if b.len() != p.len() { return Err(err("b_pred length must match W_pred rows")); }
         for i in 0..p.len() { p[i] += b[i]; }
     }
     Ok(normalize(p))
@@ -100,6 +111,9 @@ fn energy(input: &Value, x: &[f64], y: &[f64], z: &[f64])
     let s_x = encoder(input, x)?;
     let s_y = encoder(input, y)?;
     let p = predictor(input, &s_y, z)?;
+    if s_x.len() != p.len() {
+        return Err(err("encoder and predictor output lengths must match"));
+    }
     Ok(s_x.iter().zip(&p).map(|(a, b)| (a - b) * (a - b)).sum())
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
@@ -114,15 +128,22 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "loss_batch" => {
             let (x, y, z) = (matrix(&input["X"])?, matrix(&input["Y"])?,
                              matrix(&input["Z"])?);
+            if x.is_empty() || y.len() != x.len() || z.len() != x.len() {
+                return Err(err("X/Y/Z must be non-empty and equal length"));
+            }
             let mut total = 0.0;
             for i in 0..x.len() { total += energy(input, &x[i], &y[i], &z[i])?; }
             Ok(serde_json::json!({"loss": total / x.len() as f64}))
         }
         "collapse_check" => {
             let samples = matrix(&input["X_samples"])?;
+            if samples.is_empty() {
+                return Err(err("X_samples must be non-empty"));
+            }
             let reps: Vec<Vec<f64>> = samples.iter()
                 .map(|x| encoder(input, x)).collect::<Result<_, _>>()?;
             let d = reps.first().map_or(0, |r| r.len());
+            if d == 0 { return Err(err("encoder output must be non-empty")); }
             let mean_var = (0..d).map(|j| {
                 let mean = reps.iter().map(|r| r[j]).sum::<f64>()
                     / reps.len() as f64;
@@ -136,6 +157,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let z1 = matrix(&input["Z1"])?; let z2 = matrix(&input["Z2"])?;
             let (batch, d) = (z1.len() as f64,
                               z1.first().map_or(0, |r| r.len()));
+            if z1.len() < 2 || d == 0 || z2.len() != z1.len()
+                || z1.iter().chain(&z2).any(|r| r.len() != d) {
+                return Err(err("Z1/Z2 must share shape, batch >= 2, dim >= 1"));
+            }
+            if num_or(input, "lambda_var", 25.0)? < 0.0
+                || num_or(input, "lambda_cov", 1.0)? < 0.0 {
+                return Err(err("lambda_var/lambda_cov must be >= 0"));
+            }
             let var_term = |z: &[Vec<f64>]| -> f64 {
                 (0..d).map(|j| {
                     let mean = z.iter().map(|r| r[j]).sum::<f64>() / batch;

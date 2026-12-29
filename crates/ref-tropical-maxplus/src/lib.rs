@@ -96,16 +96,32 @@ fn layers_of(input: &Value)
     input["layers"].as_array().ok_or_else(|| err("layers required"))?.iter()
         .map(|l| Ok((matrix(&l["W"])?, f64_list(&l["b"])?))).collect()
 }
-fn network_eval(x: &[f64], layers: &[(Vec<Vec<f64>>, Vec<f64>)]) -> Vec<f64> {
+fn rectangular(m: &[Vec<f64>], what: &str) -> Result<(), OrganelleError> {
+    if let Some(first) = m.first() {
+        if m.iter().any(|r| r.len() != first.len()) {
+            return Err(err(format!("{what} rows must all have the same length")));
+        }
+    }
+    Ok(())
+}
+fn network_eval(x: &[f64], layers: &[(Vec<Vec<f64>>, Vec<f64>)])
+    -> Result<Vec<f64>, OrganelleError> {
     let mut h = x.to_vec();
     for (w, b) in layers {
+        rectangular(w, "layer W")?;
+        if b.len() != w.len() {
+            return Err(err("layer b length must match W rows"));
+        }
+        if w.iter().any(|r| r.len() != h.len()) {
+            return Err(err("layer W rows must match input length"));
+        }
         h = w.iter().zip(b).map(|(row, bi)| {
             let z = row.iter().zip(&h).map(|(wij, hj)| wij + hj)
                 .fold(f64::NEG_INFINITY, f64::max) + bi;
             z.max(0.0)
         }).collect();
     }
-    h
+    Ok(h)
 }
 fn linear_regions(w: &[f64], b: &[f64], x_min: f64, x_max: f64) -> Vec<f64> {
     let mut pts = Vec::new();
@@ -130,6 +146,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "t_ops" => {
             let a = matrix_inf(&input["A"])?; let b = matrix_inf(&input["B"])?;
+            rectangular(&a, "A")?;
+            rectangular(&b, "B")?;
+            if a.len() != b.len()
+                || a.first().map_or(0, |r| r.len())
+                    != b.first().map_or(0, |r| r.len()) {
+                return Err(err("A and B must have the same shape"));
+            }
+            if a.first().map_or(0, |r| r.len()) != b.len() {
+                return Err(err("A columns must match B rows for t_matmul"));
+            }
             let coeffs = f64_list_inf(&input["coeffs"])?;
             let xs = f64_list_inf(&input["x"])?;
             let poly: Vec<f64> = xs.iter().map(|x| coeffs.iter().enumerate()
@@ -147,24 +173,40 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "t_polyval": json_inf(&poly)}))
         }
         "network_eval" => Ok(serde_json::json!({"output":
-            network_eval(&f64_list(&input["x"])?, &layers_of(input)?)})),
+            network_eval(&f64_list(&input["x"])?, &layers_of(input)?)?})),
         "linear_regions" => {
             let range = f64_list(&input["x_range"])?;
-            Ok(serde_json::json!({"breakpoints": linear_regions(
-                &f64_list(&input["W"])?, &f64_list(&input["b"])?,
-                range[0], range[1])}))
+            if range.len() != 2 || range[0] > range[1] {
+                return Err(err("x_range must be [lo, hi] with lo <= hi"));
+            }
+            let (w, b) = (f64_list(&input["W"])?, f64_list(&input["b"])?);
+            if w.len() != b.len() {
+                return Err(err("W and b must have the same length"));
+            }
+            Ok(serde_json::json!({"breakpoints":
+                linear_regions(&w, &b, range[0], range[1])}))
         }
         "verify_bound" => {
             let layers = layers_of(input)?;
+            if layers.is_empty() { return Err(err("layers must be non-empty")); }
             let (x_min, x_max) = (num(input, "x_min")?, num(input, "x_max")?);
+            if x_min > x_max { return Err(err("x_min must be <= x_max")); }
+            if layers[0].0.iter().any(|r| r.len() != 1)
+                || layers[0].1.len() != layers[0].0.len() {
+                return Err(err("first layer must take scalar input"));
+            }
             let y_bound = num(input, "y_bound")?;
             let w0: Vec<f64> = layers[0].0.iter().flatten().cloned().collect();
             let mut candidates = vec![x_min, x_max];
             candidates.extend(linear_regions(&w0, &layers[0].1, x_min, x_max));
             candidates.sort_by(|a, b| a.partial_cmp(b).unwrap());
             candidates.dedup();
-            let ok = candidates.iter().all(|xc|
-                network_eval(&[*xc], &layers).iter().all(|o| *o <= y_bound));
+            let mut ok = true;
+            for xc in &candidates {
+                if !network_eval(&[*xc], &layers)?.iter().all(|o| *o <= y_bound) {
+                    ok = false;
+                }
+            }
             Ok(serde_json::json!({"within_bound": ok,
                 "candidates": candidates}))
         }

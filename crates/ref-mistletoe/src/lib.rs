@@ -75,9 +75,21 @@ use std::collections::BTreeMap;
 fn graph(input: &Value)
     -> Result<(Vec<String>, BTreeMap<String, Vec<String>>), OrganelleError> {
     let nodes = str_list(&input["nodes"])?;
+    let node_set: std::collections::BTreeSet<&str> =
+        nodes.iter().map(|s| s.as_str()).collect();
+    if node_set.len() != nodes.len() { return Err(err("nodes must be unique")); }
+    let obj = input["adj"].as_object()
+        .ok_or_else(|| err("adj object required"))?;
     let mut adj = BTreeMap::new();
-    if let Some(obj) = input["adj"].as_object() {
-        for (k, v) in obj { adj.insert(k.clone(), str_list(v)?); }
+    for (k, v) in obj {
+        if !node_set.contains(k.as_str()) {
+            return Err(err("adj key must be a node"));
+        }
+        let nbrs = str_list(v)?;
+        if nbrs.iter().any(|n| !node_set.contains(n.as_str())) {
+            return Err(err("adj neighbour must be a node"));
+        }
+        adj.insert(k.clone(), nbrs);
     }
     Ok((nodes, adj))
 }
@@ -148,10 +160,18 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "pagerank" | "degree" | "components" | "scores" => {
             let (nodes, adj) = graph(input)?;
-            let pr = pagerank(&nodes, &adj,
-                num_or(input, "damping", 0.85)?,
-                input["iterations"].as_i64().unwrap_or(100),
-                num_or(input, "tolerance", 1e-6)?);
+            let damping = num_or(input, "damping", 0.85)?;
+            if !(0.0..=1.0).contains(&damping) {
+                return Err(err("damping must be in [0,1]"));
+            }
+            let iterations = match input.get("iterations") {
+                None => 100,
+                Some(v) => v.as_i64().filter(|i| (0..=10000).contains(i))
+                    .ok_or_else(|| err("iterations must be int in [0,10000]"))?,
+            };
+            let tolerance = num_or(input, "tolerance", 1e-6)?;
+            if tolerance < 0.0 { return Err(err("tolerance must be >= 0")); }
+            let pr = pagerank(&nodes, &adj, damping, iterations, tolerance);
             let dc = degree(&nodes, &adj);
             let cc = components(&nodes, &adj);
             let pr_obj: serde_json::Map<String, Value> = pr.iter()

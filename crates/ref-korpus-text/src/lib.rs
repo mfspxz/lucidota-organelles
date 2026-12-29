@@ -141,8 +141,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "minhash" => {
             let text = text_of(input, "text")?;
-            let k = input["k"].as_u64().unwrap_or(64) as usize;
-            if k == 0 { return Err(err("k must be positive")); }
+            let k = match input.get("k") {
+                None => 64usize,
+                Some(v) => v.as_u64().filter(|k| (1..=4096).contains(k))
+                    .ok_or_else(|| err("k must be int in [1,4096]"))? as usize,
+            };
             let norm = normalize(&text);
             let words: Vec<&str> = norm.split_whitespace().collect();
             let mut shingles: Vec<String> = Vec::new();
@@ -176,6 +179,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // INT16_MAX supplied by caller; formatting exact.
             let values = f64_list(&input["values"])?;
             let max = num_or(input, "int16_max", 32767.0)?;
+            if max <= 0.0 { return Err(err("int16_max must be > 0")); }
             let lit = format!("[{}]", values.iter()
                 .map(|v| format!("{:.8}", v / max)).collect::<Vec<_>>().join(","));
             Ok(serde_json::json!({"vector_literal": lit}))

@@ -50,6 +50,14 @@ fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
         .ok_or_else(|| err(format!("{key} required (string)")))
 }
 
+fn rectangular(m: &[Vec<f64>], what: &str) -> Result<(), OrganelleError> {
+    if let Some(first) = m.first() {
+        if m.iter().any(|r| r.len() != first.len()) {
+            return Err(err(format!("{what} rows must all have the same length")));
+        }
+    }
+    Ok(())
+}
 fn lead_lag(path: &[Vec<f64>]) -> Vec<Vec<f64>> {
     let mut out = Vec::new();
     for t in 0..path.len().saturating_sub(1) {
@@ -91,7 +99,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "energy" => {
             let xi = f64_list(&input["xi"])?;
             let m = matrix(&input["M"])?;
+            rectangular(&m, "M")?;
+            if m.is_empty() || m.iter().any(|r| r.len() != xi.len()) {
+                return Err(err("M rows must match xi length and be non-empty"));
+            }
             let beta = num_or(input, "beta", 1.0)?;
+            if beta <= 0.0 { return Err(err("beta must be > 0")); }
             let scores: Vec<f64> = m.iter().map(|row|
                 beta * row.iter().zip(&xi).map(|(a, b)| a * b).sum::<f64>())
                 .collect();
@@ -102,10 +115,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "softmax": exps.iter().map(|e| e / sum).collect::<Vec<_>>(),
                 "lse": mx + sum.ln() }))
         }
-        "lead_lag" => Ok(serde_json::json!({"path":
-            lead_lag(&matrix(&input["path"])?)})),
+        "lead_lag" => {
+            let path = matrix(&input["path"])?;
+            rectangular(&path, "path")?;
+            Ok(serde_json::json!({"path": lead_lag(&path)}))
+        }
         "signature" => {
             let path = matrix(&input["path"])?;
+            rectangular(&path, "path")?;
             let (l1, l2) = signature(&path);
             let level1_direct: Vec<f64> = match (path.first(), path.last()) {
                 (Some(a), Some(b)) => b.iter().zip(a).map(|(x, y)| x - y).collect(),
@@ -125,9 +142,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "hybrid_update" => {
             let section = f64_list(&input["section"])?;
             let m = matrix(&input["M"])?;
+            rectangular(&m, "M")?;
+            if m.is_empty() || m.iter().any(|r| r.len() != section.len()) {
+                return Err(err("M rows must match section length and be non-empty"));
+            }
             let beta = num_or(input, "beta", 1.0)?;
+            if beta <= 0.0 { return Err(err("beta must be > 0")); }
             let e = energy(&section, &m, beta);
-            let transformed = lead_lag(&matrix(&input["path"])?);
+            let path = matrix(&input["path"])?;
+            rectangular(&path, "path")?;
+            let transformed = lead_lag(&path);
             let (sig0, _sig1) = signature(&transformed);
             let dot: f64 = sig0.iter().zip(&section)
                 .map(|(a, b)| a * b).sum();
@@ -139,7 +163,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let src = matrix(&input["src_map"])?;
             let dst = matrix(&input["dst_map"])?;
             let section = f64_list(&input["section"])?;
-            let transformed = lead_lag(&matrix(&input["path"])?);
+            rectangular(&src, "src_map")?;
+            rectangular(&dst, "dst_map")?;
+            let path = matrix(&input["path"])?;
+            rectangular(&path, "path")?;
+            let transformed = lead_lag(&path);
             let (sig0, sig1) = signature(&transformed);
             let flat1: Vec<f64> = sig1.iter().flatten().cloned().collect();
             // np.outer(sig, section): rows = sig entries, cols = section;
@@ -160,13 +188,26 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "validate_restriction" => {
             let dims: Vec<i64> = input["node_dims"].as_array()
                 .ok_or_else(|| err("node_dims required"))?.iter()
-                .map(|v| v.as_i64().unwrap_or(-1)).collect();
+                .map(|v| v.as_i64().filter(|d| *d >= 0)
+                    .ok_or_else(|| err("node_dims must be ints >= 0")))
+                .collect::<Result<_, _>>()?;
             let edge = input["edge"].as_array()
                 .ok_or_else(|| err("edge required"))?;
-            let (u, v) = (edge[0].as_i64().unwrap_or(-1) as usize,
-                          edge[1].as_i64().unwrap_or(-1) as usize);
+            if edge.len() != 2 { return Err(err("edge must be [u, v]")); }
+            let idx = |x: &Value| -> Result<usize, OrganelleError> {
+                let i = x.as_i64().filter(|i| *i >= 0)
+                    .ok_or_else(|| err("edge endpoints must be ints >= 0"))?
+                    as usize;
+                if i >= dims.len() {
+                    return Err(err("edge endpoint out of range"));
+                }
+                Ok(i)
+            };
+            let (u, v) = (idx(&edge[0])?, idx(&edge[1])?);
             let src = matrix(&input["src_map"])?;
             let dst = matrix(&input["dst_map"])?;
+            rectangular(&src, "src_map")?;
+            rectangular(&dst, "dst_map")?;
             if src.first().map(|r| r.len() as i64) != Some(dims[u]) {
                 return Err(err("src_map column dimension must match dim(node u)"));
             }
