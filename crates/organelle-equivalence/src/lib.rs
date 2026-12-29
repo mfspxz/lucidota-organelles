@@ -575,11 +575,23 @@ impl McpAdapter {
         input: Value,
     ) -> Result<Value, String> {
         // Find the generated tool for this codon.op (same mapping as stdio).
-        let tool = self
-            .tools
-            .iter()
-            .find(|t| t.codon == codon && t.op == op)
-            .ok_or_else(|| format!("no MCP tool for {codon}.{op}"))?;
+        // An organelle that does not declare MCP is unadvertised (filtered
+        // from tools/list) but still presentable by its guessed tool name:
+        // the surface routes it to the host, which denies + receipts the
+        // non-declared transport. Erroring locally here would leave the
+        // hostile matrix with a missing/stale receipt.
+        let tool_name = match self.tools.iter().find(|t| t.codon == codon && t.op == op) {
+            Some(t) => t.name.clone(),
+            None => {
+                let m = self
+                    .host
+                    .list_manifests()
+                    .into_iter()
+                    .find(|m| m.codon == codon)
+                    .ok_or_else(|| format!("no MCP tool for {codon}.{op}"))?;
+                format!("{}.{}", m.name, op)
+            }
+        };
         let id = self.next_id;
         self.next_id += 1;
         // P0: the envelope carries a host-issued grant; capabilities are
@@ -594,7 +606,7 @@ impl McpAdapter {
         }
         let msg = serde_json::json!({
             "jsonrpc": "2.0", "id": id, "method": "tools/call",
-            "params": {"name": tool.name, "arguments": args},
+            "params": {"name": tool_name, "arguments": args},
         });
         let resp = surface_mcp::dispatch(&self.host, &self.tools, &msg)
             .ok_or_else(|| "no response (notification?)".to_string())?;

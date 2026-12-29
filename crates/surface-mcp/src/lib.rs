@@ -378,9 +378,26 @@ pub fn dispatch(host: &Host, tools: &[McpTool], msg: &Value) -> Option<Value> {
                 .get("arguments")
                 .cloned()
                 .unwrap_or(Value::Object(serde_json::Map::new()));
-            match tools.iter().find(|t| t.name == name) {
+            // Unadvertised is not unknown: an organelle that does not
+            // declare MCP is filtered out of tools/list, but a guessed
+            // tools/call for it must still reach the host so the
+            // non-declared-transport denial is receipted identically to
+            // the other surfaces — never an unreceipted rpc_error.
+            let resolved = tools
+                .iter()
+                .find(|t| t.name == name)
+                .map(|t| (t.codon.clone(), t.op.clone()))
+                .or_else(|| {
+                    host.list_manifests().iter().find_map(|m| {
+                        m.contracts
+                            .iter()
+                            .find(|c| format!("{}.{}", m.name, c.op) == name)
+                            .map(|c| (m.codon.clone(), c.op.clone()))
+                    })
+                });
+            match resolved {
                 None => rpc_error(&id, -32602, format!("unknown tool {name}")),
-                Some(tool) => {
+                Some((codon, op)) => {
                     // P0: authenticate at the transport boundary. The grant
                     // is the only source of authority; any caller-supplied
                     // `capabilities` in the arguments are ignored (stripped
@@ -401,8 +418,8 @@ pub fn dispatch(host: &Host, tools: &[McpTool], msg: &Value) -> Option<Value> {
                     let raw_schema = host
                         .list_manifests()
                         .iter()
-                        .find(|m| m.codon == tool.codon)
-                        .and_then(|m| m.contract(&tool.op))
+                        .find(|m| m.codon == codon)
+                        .and_then(|m| m.contract(&op))
                         .map(|c| c.input_schema.clone());
                     let input = match forward_arguments(raw_schema.as_ref(), &args) {
                         Ok(v) => v,
@@ -424,8 +441,8 @@ pub fn dispatch(host: &Host, tools: &[McpTool], msg: &Value) -> Option<Value> {
                         &grant,
                         caller_claim.as_deref(),
                         organelle_manifest::Transport::Mcp,
-                        &tool.codon,
-                        &tool.op,
+                        &codon,
+                        &op,
                         input,
                     ) {
                         // P1: the receipt id rides with the invocation
