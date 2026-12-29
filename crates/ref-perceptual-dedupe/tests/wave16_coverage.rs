@@ -8,11 +8,7 @@ fn dhash_exact() {
     assert_eq!(out["hash"], json!("10"));
     assert_eq!(out["bits"], json!(4));
     // Strictly descending 10 values -> nine 1 bits = 511.
-    let desc = handle_op(
-        "dhash",
-        &json!({"values": [10, 9, 8, 7, 6, 5, 4, 3, 2, 1]}),
-    )
-    .unwrap();
+    let desc = handle_op("dhash", &json!({"values": [10, 9, 8, 7, 6, 5, 4, 3, 2, 1]})).unwrap();
     assert_eq!(desc["hash"], json!("511"));
     assert_eq!(desc["bits"], json!(9));
     // Ascending and equal neighbours give 0 bits (strict >).
@@ -80,11 +76,7 @@ fn cluster_exact() {
     assert_eq!(out["n_clusters"], json!(2));
     assert_eq!(out["n_hashes"], json!(3));
     // Default max_distance 4: b=15 is 4 from a (joins), c=31 is 5 (separate).
-    let dflt = handle_op(
-        "cluster",
-        &json!({"hashes": {"a": 0, "b": 15, "c": 31}}),
-    )
-    .unwrap();
+    let dflt = handle_op("cluster", &json!({"hashes": {"a": 0, "b": 15, "c": 31}})).unwrap();
     assert_eq!(dflt["clusters"], json!([["a", "b"], ["c"]]));
     let empty = handle_op("cluster", &json!({"hashes": {}})).unwrap();
     assert_eq!(empty["clusters"], json!([]));

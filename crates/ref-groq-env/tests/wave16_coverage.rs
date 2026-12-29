@@ -89,11 +89,7 @@ fn key_file_exact() {
     )
     .unwrap();
     assert_eq!(existing_wins["env"]["GROQ_API_KEY"], json!("existing"));
-    let set = handle_op(
-        "key_file",
-        &json!({"existing": {}, "text": "  fake-new\n"}),
-    )
-    .unwrap();
+    let set = handle_op("key_file", &json!({"existing": {}, "text": "  fake-new\n"})).unwrap();
     assert_eq!(set["env"]["GROQ_API_KEY"], json!("fake-new"));
     let absent = handle_op("key_file", &json!({"existing": {}})).unwrap();
     assert_eq!(absent["env"], json!({}));

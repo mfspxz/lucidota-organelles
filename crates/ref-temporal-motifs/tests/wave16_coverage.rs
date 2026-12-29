@@ -25,11 +25,7 @@ fn sessionize_exact() {
     assert_eq!(empty["n_sessions"], json!(0));
     assert_eq!(empty["sizes"], json!([]));
     // Default gap 1800: 0 and 1801 split.
-    let dflt = handle_op(
-        "sessionize",
-        &json!({"events": [{"t": 0}, {"t": 1801}]}),
-    )
-    .unwrap();
+    let dflt = handle_op("sessionize", &json!({"events": [{"t": 0}, {"t": 1801}]})).unwrap();
     assert_eq!(dflt["sizes"], json!([1, 1]));
 }
 
@@ -85,10 +81,7 @@ fn motifs_exact() {
         &json!({"sessions": [[{"type": "x"}], [{"type": "x"}], [{"type": "y"}]]}),
     )
     .unwrap();
-    assert_eq!(
-        dflt["motifs"],
-        json!([{"pattern": ["x"], "support": 2}])
-    );
+    assert_eq!(dflt["motifs"], json!([{"pattern": ["x"], "support": 2}]));
     let none = handle_op(
         "motifs",
         &json!({"min_support": 5, "sessions": [[{"type": "x"}]]}),

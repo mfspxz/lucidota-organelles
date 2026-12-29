@@ -130,9 +130,9 @@ fn haversine_malformed_rejected() {
 fn filter_malformed_rejected() {
     let one = |extra: serde_json::Value| {
         let mut e = json!({"id": "a", "lat": 0, "lon": 0, "category": "cafe"});
-        e.as_object_mut().unwrap().extend(
-            extra.as_object().unwrap().clone(),
-        );
+        e.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
         json!({"entities": [e]})
     };
     for bad in [

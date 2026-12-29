@@ -10,26 +10,42 @@ use serde_json::Value;
 use std::sync::Arc;
 
 #[allow(dead_code)]
-fn err(msg: impl Into<String>) -> OrganelleError { OrganelleError::new("rejected", msg) }
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("number array required"))?
-        .iter().map(|x| x.as_f64().filter(|f| f.is_finite())
-            .ok_or_else(|| err("finite numbers required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("number array required"))?
+        .iter()
+        .map(|x| {
+            x.as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| err("finite numbers required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key].as_f64().filter(|f| f.is_finite())
+    input[key]
+        .as_f64()
+        .filter(|f| f.is_finite())
         .ok_or_else(|| err(format!("{key} required (finite number)")))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
-    if input.get(key).is_none() { Ok(default) } else { num(input, key) }
+    if input.get(key).is_none() {
+        Ok(default)
+    } else {
+        num(input, key)
+    }
 }
 #[allow(dead_code)]
 fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     let a = f64_list(v)?;
-    if a.len() != 2 { return Err(err("point must be [x, y]")); }
+    if a.len() != 2 {
+        return Err(err("point must be [x, y]"));
+    }
     Ok((a[0], a[1]))
 }
 
@@ -37,15 +53,24 @@ pub fn haversine_m(a: (f64, f64), b: (f64, f64)) -> f64 {
     let (lat1, lon1) = (a.0.to_radians(), a.1.to_radians());
     let (lat2, lon2) = (b.0.to_radians(), b.1.to_radians());
     let (dlat, dlon) = (lat2 - lat1, lon2 - lon1);
-    let h = (dlat / 2.0).sin().powi(2)
-        + lat1.cos() * lat2.cos() * (dlon / 2.0).sin().powi(2);
+    let h = (dlat / 2.0).sin().powi(2) + lat1.cos() * lat2.cos() * (dlon / 2.0).sin().powi(2);
     2.0 * 6_371_000.0 * h.sqrt().min(1.0).asin()
 }
 #[derive(Clone)]
-struct Entity { id: String, lat: f64, lon: f64, category: String,
-                score: f64, address_signature: String }
+struct Entity {
+    id: String,
+    lat: f64,
+    lon: f64,
+    category: String,
+    score: f64,
+    address_signature: String,
+}
 fn signature(e: &Entity) -> String {
-    let s = if e.address_signature.is_empty() { &e.category } else { &e.address_signature };
+    let s = if e.address_signature.is_empty() {
+        &e.category
+    } else {
+        &e.address_signature
+    };
     s.trim().to_lowercase()
 }
 fn lat_lon(lat: f64, lon: f64) -> Result<(f64, f64), OrganelleError> {
@@ -107,8 +132,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 Some(_) => return Err(err("sort_by_score must be a bool")),
             };
             if sort_by_score {
-                entities.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap()
-                    .then(a.id.cmp(&b.id)));
+                entities
+                    .sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap().then(a.id.cmp(&b.id)));
             }
             let mut selected: Vec<Entity> = Vec::new();
             for cand in entities {
@@ -118,14 +143,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     let sig = signature(&cand);
                     let cat = cand.category.trim().to_lowercase();
                     ((!sig.is_empty() && sig == signature(ex))
-                        || (!cat.is_empty()
-                            && cat == ex.category.trim().to_lowercase()))
+                        || (!cat.is_empty() && cat == ex.category.trim().to_lowercase()))
                         && haversine_m((cand.lat, cand.lon), (ex.lat, ex.lon)) <= delta
                 });
-                if keep { selected.push(cand); }
+                if keep {
+                    selected.push(cand);
+                }
             }
-            Ok(serde_json::json!({"kept_ids": selected.iter().map(|e| &e.id).collect::<Vec<_>>(),
-                "n_in": n_in, "n_kept": selected.len()}))
+            Ok(
+                serde_json::json!({"kept_ids": selected.iter().map(|e| &e.id).collect::<Vec<_>>(),
+                "n_in": n_in, "n_kept": selected.len()}),
+            )
         }
         _ => Err(err(format!("unknown op {op}"))),
     }
@@ -134,24 +162,62 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
-        name: "possum".to_string(), codon: "po".to_string(),
-        version: "1.0.0".to_string(), description: "Reference possum diversity filter organelle (ALGOS possum_filter.py port)".to_string(),
-        contracts: vec![Contract { op: "haversine".to_string(), description: "Haversine distance in metres".to_string(), input_schema: serde_json::json!({"type":"object","required":["a", "b"]}), mutation_class: None, required_capability: None },
-Contract { op: "filter".to_string(), description: "Suppress near-duplicate entities within delta_m".to_string(), input_schema: serde_json::json!({"type":"object","required":["entities"]}), mutation_class: None, required_capability: None }],
-        authority: Authority { mutation_class: MutationClass::ReadOnly,
-            declared_valence: Valence::Proven, required_capability: None,
-            granted_capabilities: vec![] },
+        name: "possum".to_string(),
+        codon: "po".to_string(),
+        version: "1.0.0".to_string(),
+        description: "Reference possum diversity filter organelle (ALGOS possum_filter.py port)"
+            .to_string(),
+        contracts: vec![
+            Contract {
+                op: "haversine".to_string(),
+                description: "Haversine distance in metres".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["a", "b"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "filter".to_string(),
+                description: "Suppress near-duplicate entities within delta_m".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["entities"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+        ],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
         transports: Transport::all().to_vec(),
-        receipt_policy: ReceiptPolicy { content_addressed: true,
-            algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
     }
 }
-pub struct Wrapped { manifest: OrganelleManifest }
-pub fn organelle() -> Arc<dyn Organelle> { Arc::new(Wrapped { manifest: manifest() }) }
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
 impl Organelle for Wrapped {
-    fn manifest(&self) -> OrganelleManifest { self.manifest.clone() }
-    fn handle(&self, _ctx: &CallContext, _host: &dyn HostRef, op: &str, input: Value)
-        -> Result<Value, OrganelleError> { handle_op(op, &input) }
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
 }
 #[cfg(test)]
 mod tests {
