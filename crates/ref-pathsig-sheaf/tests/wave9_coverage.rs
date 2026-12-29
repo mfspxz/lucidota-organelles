@@ -24,6 +24,11 @@ fn signature_exact() {
     assert_eq!(v["level2"], json!([[2.0, 0.0], [2.0, 0.0]]));
     assert_eq!(v["signature_level1"], json!([3.0, 2.0]));
     assert_eq!(v["signature_level2"], json!([[2.0, 0.0], [4.0, 0.0]]));
+    // nonzero origin: translation-invariant, kills sign mutant on path[0]
+    let v = handle_op("signature", &json!({"path": [[1, 1], [2, 3], [4, 3]]})).unwrap();
+    assert_eq!(v["level1"], json!([3.0, 2.0]));
+    assert_eq!(v["level2"], json!([[2.0, 0.0], [2.0, 0.0]]));
+    assert_eq!(v["signature_level2"], json!([[2.0, 0.0], [4.0, 0.0]]));
 }
 #[test]
 fn energy_exact() {
