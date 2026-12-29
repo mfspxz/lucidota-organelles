@@ -1254,10 +1254,9 @@ pub fn evaluate_preset(preset: &DialPresetV1, m: &RunMetrics) -> Evaluation {
             reasons.push(format!("cap {name} exceeded: {observed} > {limit}"));
         }
     }
-    let distill_pct = m
-        .distilled
-        .saturating_mul(100)
-        .checked_div(m.total_items)
+    // Scaling a valid u64 count by 100 can overflow before division.
+    let distill_pct = (u128::from(m.distilled) * 100)
+        .checked_div(u128::from(m.total_items))
         .unwrap_or(0)
         .min(100) as u8;
     let f = &preset.floors;
@@ -1894,6 +1893,13 @@ mod tests {
             total_items: 100,
         };
         assert_eq!(evaluate_preset(forge, &good).verdict, Verdict::Pass);
+        // The 10% floor must hold across the full counter range.
+        let mut large = good;
+        large.total_items = 10_000_000_000_000_000_000;
+        large.distilled = 1_000_000_000_000_000_000;
+        assert_eq!(evaluate_preset(forge, &large).verdict, Verdict::Pass);
+        large.distilled -= 1;
+        assert_eq!(evaluate_preset(forge, &large).verdict, Verdict::Fail);
         let mut over_cap = good;
         over_cap.calls_used = forge.caps.max_calls + 1;
         let ev = evaluate_preset(forge, &over_cap);
