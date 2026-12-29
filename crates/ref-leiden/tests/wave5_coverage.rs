@@ -12,7 +12,7 @@ fn two_triangles_split_3_3() {
     assert_eq!(m[0], m[1]);
     assert_eq!(m[3], m[4]);
     assert_ne!(m[0], m[3]);
-    assert!(r["modularity"].as_f64().unwrap() > 0.3);
+    assert!((r["modularity"].as_f64().unwrap() - 0.35714285714285715).abs() < 1e-9);
 }
 #[test]
 fn deterministic_same_seed() {
