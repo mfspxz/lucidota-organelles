@@ -1514,7 +1514,6 @@ fn main() -> ExitCode {
     }
 }
 
-
 /// Rows 290/291 production consumer: normalize one provider failure
 /// through the adapter tables into the typed ToolError contract and
 /// print the agent projection (developer fields absent by
@@ -1554,9 +1553,8 @@ fn provider_error_mode(args: &Args) -> ExitCode {
             )
         }
         None => {
-            let detail = format!(
-                "provider {provider:?} status {status} unplaced by adapter tables"
-            );
+            let detail =
+                format!("provider {provider:?} status {status} unplaced by adapter tables");
             (
                 false,
                 json!({"ok": false, "provider": provider, "status": status,
@@ -1567,7 +1565,10 @@ fn provider_error_mode(args: &Args) -> ExitCode {
     };
     if let Some(ledger) = &args.ledger {
         let sink = ReceiptSink::new(ledger);
-        let principal = args.principal.clone().unwrap_or_else(|| "dispatcher".into());
+        let principal = args
+            .principal
+            .clone()
+            .unwrap_or_else(|| "dispatcher".into());
         let run_id = format!("provider-error-{provider}-{status}");
         if let Err(e) = sink.record_pipeline_outcome(&run_id, &principal, word, &body.to_string()) {
             eprintln!("dispatcher provider-error: recording outcome: {e}");
@@ -1575,7 +1576,11 @@ fn provider_error_mode(args: &Args) -> ExitCode {
         }
     }
     println!("{body}");
-    if ok { ExitCode::SUCCESS } else { ExitCode::from(2) }
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(2)
+    }
 }
 
 /// The boundary a host config declares, read minimally by the
@@ -1617,11 +1622,14 @@ fn supervise_mode(args: &Args, cfg: BoundaryCfg) -> ExitCode {
         }
     };
     let argv: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-    let mut child = match std::process::Command::new(&exe)
-        .args(&argv)
-        .env(CONFINED_CHILD_ENV, "1")
-        .spawn()
-    {
+    // env_clear: confined child must not inherit supervisor secrets
+    // (e.g. HOST_BOUNDARY_GRANT_KEY_HEX). Allowlist PATH only.
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.args(&argv).env_clear().env(CONFINED_CHILD_ENV, "1");
+    if let Some(path) = std::env::var_os("PATH") {
+        cmd.env("PATH", path);
+    }
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
             eprintln!("dispatcher supervisor: spawning confined child: {e}");
@@ -2077,9 +2085,13 @@ fn workrun_mode(args: &Args) -> ExitCode {
     let argv: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let mut cmd = std::process::Command::new(&exe);
     cmd.args(&argv)
+        .env_clear()
         .env(WORK_CHILD_ENV, "1")
         .env(WORK_LEASE_ENV, &claim.lease_id)
         .env(WORK_CLAIMANT_ENV, &claimant);
+    if let Some(path) = std::env::var_os("PATH") {
+        cmd.env("PATH", path);
+    }
     if let Some(c) = &credential {
         // The claim credential token is handed to this claim's
         // worker alone (env-only, like the other worker

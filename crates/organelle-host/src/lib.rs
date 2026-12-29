@@ -2142,6 +2142,21 @@ impl Host {
         self.inner.write().unwrap().authority.verify(token)
     }
 
+    /// Revoke one live grant by jti; enforced on every transport via
+    /// `call_with_grant`/`verify_grant` immediately, before expiry.
+    pub fn revoke_grant(&self, jti: &str) {
+        self.inner.write().unwrap().authority.revoke_grant(jti);
+    }
+
+    /// Revoke every live grant held by `principal`, immediately.
+    pub fn revoke_principal(&self, principal: &str) {
+        self.inner
+            .write()
+            .unwrap()
+            .authority
+            .revoke_principal(principal);
+    }
+
     /// External-surface entry point. Authenticates the grant, binds the
     /// optional claimed caller identity to the grant's subject, builds the
     /// `CallContext` from the grant alone, and dispatches. The denial /

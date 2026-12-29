@@ -27,10 +27,10 @@
 //!   randomness refuses to exist rather than minting forgeable grants.
 
 use hmac::{Hmac, Mac};
-use organelle_manifest::{canonical_json_checked, unix_now};
+use organelle_manifest::{canonical_json_checked, unix_now_checked};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
@@ -95,6 +95,11 @@ pub enum GrantErrorKind {
     /// The durable replay store could not retire the jti; fail closed
     /// rather than accept a grant whose single-use cannot be recorded.
     ReplayStoreUnavailable,
+    /// Grant (jti) or its principal was revoked before expiry.
+    Revoked,
+    /// Wall clock before epoch / unreadable: expiry cannot be
+    /// established, fail closed instead of reading now=0.
+    ClockUnavailable,
 }
 
 #[derive(Debug, Clone)]
@@ -111,6 +116,8 @@ impl std::fmt::Display for GrantError {
             GrantErrorKind::Replayed => "grant already used (replay)",
             GrantErrorKind::WrongEpoch => "grant key epoch not accepted",
             GrantErrorKind::ReplayStoreUnavailable => "replay store unavailable",
+            GrantErrorKind::Revoked => "grant revoked",
+            GrantErrorKind::ClockUnavailable => "clock unavailable",
         };
         write!(f, "{s}")
     }
@@ -257,6 +264,12 @@ pub struct GrantAuthority {
     key: [u8; 32],
     epoch: u64,
     replay: Box<dyn ReplayStore>,
+    /// Revocation lives in the authority itself so every transport
+    /// entering via `Host::call_with_grant` enforces it; the
+    /// host-boundary PrincipalRegistry layers registration checks on
+    /// top but is not on the shipped transport path.
+    revoked_jtis: HashSet<String>,
+    revoked_principals: HashSet<String>,
 }
 
 fn random_bytes(n: usize) -> std::io::Result<Vec<u8>> {
@@ -302,7 +315,13 @@ impl GrantAuthority {
         epoch: u64,
         replay: Box<dyn ReplayStore>,
     ) -> Self {
-        GrantAuthority { key, epoch, replay }
+        GrantAuthority {
+            key,
+            epoch,
+            replay,
+            revoked_jtis: HashSet::new(),
+            revoked_principals: HashSet::new(),
+        }
     }
 
     /// Create with a fresh 256-bit key from the OS CSPRNG. Fail-closed: if
@@ -319,7 +338,19 @@ impl GrantAuthority {
             key,
             epoch: 0,
             replay: Box::new(MemoryReplayStore::default()),
+            revoked_jtis: HashSet::new(),
+            revoked_principals: HashSet::new(),
         }
+    }
+
+    /// Revoke one grant by jti, effective immediately on verify.
+    pub fn revoke_grant(&mut self, jti: &str) {
+        self.revoked_jtis.insert(jti.to_string());
+    }
+
+    /// Revoke every grant held by a principal, effective immediately.
+    pub fn revoke_principal(&mut self, principal: &str) {
+        self.revoked_principals.insert(principal.to_string());
     }
 
     fn sign(&self, payload_hex: &str) -> String {
@@ -336,7 +367,8 @@ impl GrantAuthority {
         ttl_secs: u64,
         single_use: bool,
     ) -> String {
-        let now = unix_now();
+        let now =
+            unix_now_checked().expect("grant mint: wall clock before epoch — refusing to mint");
         let jti = hex::encode(random_bytes(16).expect("grant jti: /dev/urandom unavailable"));
         let payload = GrantPayload {
             v: GRANT_VERSION,
@@ -422,7 +454,21 @@ impl GrantAuthority {
         if payload.sub.is_empty() {
             return Err(malformed());
         }
-        let now = unix_now();
+        if self.revoked_jtis.contains(&payload.jti)
+            || self.revoked_principals.contains(&payload.sub)
+        {
+            return Err(GrantError {
+                kind: GrantErrorKind::Revoked,
+            });
+        }
+        let now = match unix_now_checked() {
+            Some(n) => n,
+            None => {
+                return Err(GrantError {
+                    kind: GrantErrorKind::ClockUnavailable,
+                })
+            }
+        };
         if payload.exp <= now {
             return Err(GrantError {
                 kind: GrantErrorKind::Expired,
@@ -534,6 +580,21 @@ mod tests {
         assert!(a.verify(&g).is_ok());
         let e = a.verify(&g).unwrap_err();
         assert_eq!(e.kind, GrantErrorKind::Replayed);
+    }
+
+    #[test]
+    fn revoked_grant_and_principal_fail_verification() {
+        let mut a = GrantAuthority::new();
+        let g = a.issue("alice", vec!["kv.write".to_string()], 300);
+        let (payload_hex, _) = g.split_once('.').unwrap();
+        let payload: GrantPayload =
+            serde_json::from_slice(&hex::decode(payload_hex).unwrap()).unwrap();
+        a.revoke_grant(&payload.jti);
+        assert_eq!(a.verify(&g).unwrap_err().kind, GrantErrorKind::Revoked);
+        let g2 = a.issue("bob", vec!["kv.write".to_string()], 300);
+        assert!(a.verify(&g2).is_ok());
+        a.revoke_principal("bob");
+        assert_eq!(a.verify(&g2).unwrap_err().kind, GrantErrorKind::Revoked);
     }
 
     #[test]

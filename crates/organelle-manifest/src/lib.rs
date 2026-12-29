@@ -1366,12 +1366,19 @@ pub fn utc_now_iso() -> String {
     )
 }
 
-/// Unix seconds now.
-pub fn unix_now() -> u64 {
+/// Unix seconds now, `None` if the wall clock is before the epoch
+/// (broken RTC). Security callers must fail closed on `None` rather
+/// than read it as 1970, which would un-expire every grant.
+pub fn unix_now_checked() -> Option<u64> {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+        .ok()
+        .map(|d| d.as_secs())
+}
+
+/// Unix seconds now (0 on a pre-epoch clock; display/non-security use).
+pub fn unix_now() -> u64 {
+    unix_now_checked().unwrap_or_default()
 }
 
 #[cfg(test)]
