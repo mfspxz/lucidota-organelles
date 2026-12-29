@@ -10,66 +10,102 @@ use serde_json::Value;
 use std::sync::Arc;
 
 #[allow(dead_code)]
-fn err(msg: impl Into<String>) -> OrganelleError { OrganelleError::new("rejected", msg) }
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("number array required"))?
-        .iter().map(|x| x.as_f64().filter(|f| f.is_finite())
-            .ok_or_else(|| err("finite numbers required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("number array required"))?
+        .iter()
+        .map(|x| {
+            x.as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| err("finite numbers required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key].as_f64().filter(|f| f.is_finite())
+    input[key]
+        .as_f64()
+        .filter(|f| f.is_finite())
         .ok_or_else(|| err(format!("{key} required (finite number)")))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
-    if input.get(key).is_none() { Ok(default) } else { num(input, key) }
+    if input.get(key).is_none() {
+        Ok(default)
+    } else {
+        num(input, key)
+    }
 }
 #[allow(dead_code)]
 fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     let a = f64_list(v)?;
-    if a.len() != 2 { return Err(err("point must be [x, y]")); }
+    if a.len() != 2 {
+        return Err(err("point must be [x, y]"));
+    }
     Ok((a[0], a[1]))
 }
 
 #[allow(dead_code)]
 fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("matrix (array of number arrays) required"))?
-        .iter().map(|r| f64_list(r)).collect()
+    v.as_array()
+        .ok_or_else(|| err("matrix (array of number arrays) required"))?
+        .iter()
+        .map(f64_list)
+        .collect()
 }
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("string array required"))?
-        .iter().map(|x| x.as_str().map(String::from)
-            .ok_or_else(|| err("string array required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("string array required"))?
+        .iter()
+        .map(|x| {
+            x.as_str()
+                .map(String::from)
+                .ok_or_else(|| err("string array required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key].as_str().map(String::from)
+    input[key]
+        .as_str()
+        .map(String::from)
         .ok_or_else(|| err(format!("{key} required (string)")))
 }
 #[allow(dead_code)]
 fn matvec(w: &[Vec<f64>], x: &[f64]) -> Vec<f64> {
-    w.iter().map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum()).collect()
+    w.iter()
+        .map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum())
+        .collect()
 }
 #[allow(dead_code)]
 fn matmul(a: &[Vec<f64>], b: &[Vec<f64>]) -> Vec<Vec<f64>> {
-    a.iter().map(|row| (0..b.first().map_or(0, |r| r.len()))
-        .map(|j| row.iter().zip(b).map(|(x, brow)| x * brow[j]).sum())
-        .collect()).collect()
+    a.iter()
+        .map(|row| {
+            (0..b.first().map_or(0, |r| r.len()))
+                .map(|j| row.iter().zip(b).map(|(x, brow)| x * brow[j]).sum())
+                .collect()
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn transpose(a: &[Vec<f64>]) -> Vec<Vec<f64>> {
     (0..a.first().map_or(0, |r| r.len()))
-        .map(|j| a.iter().map(|row| row[j]).collect()).collect()
+        .map(|j| a.iter().map(|row| row[j]).collect())
+        .collect()
 }
 #[allow(dead_code)]
-fn dot(a: &[f64], b: &[f64]) -> f64 { a.iter().zip(b).map(|(x, y)| x * y).sum() }
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
 
 const MAX_DB_ROWS: i64 = 1000;
 fn clamp_limit(limit: i64) -> i64 {
-    if limit < 1 { 1 } else if limit > MAX_DB_ROWS { MAX_DB_ROWS } else { limit }
+    limit.clamp(1, MAX_DB_ROWS)
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
@@ -78,21 +114,28 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "decay" => {
             let limit = clamp_limit(match input.get("limit") {
                 None => 20,
-                Some(v) => v.as_i64()
-                    .ok_or_else(|| err("limit must be an integer"))?,
+                Some(v) => v.as_i64().ok_or_else(|| err("limit must be an integer"))?,
             });
-            let rows_in = input["rows"].as_array().ok_or_else(|| err("rows array required"))?;
+            let rows_in = input["rows"]
+                .as_array()
+                .ok_or_else(|| err("rows array required"))?;
             let mut rows = Vec::new();
             for r in rows_in.iter().take(limit as usize) {
-                if !r.is_object() { return Err(err("row must be an object")); }
+                if !r.is_object() {
+                    return Err(err("row must be an object"));
+                }
                 let hours = num(r, "age_hours")?;
-                if hours < 0.0 { return Err(err("age_hours must be >= 0")); }
+                if hours < 0.0 {
+                    return Err(err("age_hours must be >= 0"));
+                }
                 let half_seconds = num(r, "half_life_seconds")?;
                 if half_seconds <= 0.0 {
                     return Err(err("half_life_seconds must be > 0"));
                 }
                 let signal = num(r, "signal_value")?;
-                if signal < 0.0 { return Err(err("signal_value must be >= 0")); }
+                if signal < 0.0 {
+                    return Err(err("signal_value must be >= 0"));
+                }
                 let decayed = signal * 0.5f64.powf(hours / (half_seconds / 3600.0));
                 if !decayed.is_finite() {
                     return Err(err("decayed_value overflowed to non-finite"));
@@ -112,12 +155,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             let execute = match input.get("execute") {
                 None => false,
-                Some(v) => v.as_bool()
+                Some(v) => v
+                    .as_bool()
                     .ok_or_else(|| err("execute must be a boolean"))?,
             };
             let signal_kind = match input.get("signal_kind") {
                 None => "used".to_string(),
-                Some(v) => v.as_str().filter(|s| !s.is_empty())
+                Some(v) => v
+                    .as_str()
+                    .filter(|s| !s.is_empty())
                     .map(String::from)
                     .ok_or_else(|| err("signal_kind must be a non-empty string"))?,
             };
@@ -127,7 +173,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             let pheromone_uuid = match input.get("pheromone_uuid") {
                 None | Some(Value::Null) => Value::Null,
-                Some(v) => v.as_str().filter(|s| !s.is_empty())
+                Some(v) => v
+                    .as_str()
+                    .filter(|s| !s.is_empty())
                     .map(|s| Value::String(s.to_string()))
                     .ok_or_else(|| err("pheromone_uuid must be a non-empty string or null"))?,
             };
@@ -147,25 +195,68 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
-        name: "pheromone".to_string(), codon: "pm".to_string(),
-        version: "1.0.0".to_string(), description: "Reference surface pheromone organelle (ALGOS pheromone.py port)".to_string(),
-        contracts: vec![Contract { op: "clamp_limit".to_string(), description: "Clamp row limit to [1, MAX_DB_ROWS=1000]".to_string(), input_schema: serde_json::json!({"type":"object","required":["limit"]}), mutation_class: None, required_capability: None },
-Contract { op: "decay".to_string(), description: "Half-life decay of supplied signal rows".to_string(), input_schema: serde_json::json!({"type":"object","required":["rows"]}), mutation_class: None, required_capability: None },
-Contract { op: "signal_report".to_string(), description: "Signal report shape (DB write rejected)".to_string(), input_schema: serde_json::json!({"type":"object","required":["surface_key"]}), mutation_class: None, required_capability: None }],
-        authority: Authority { mutation_class: MutationClass::ReadOnly,
-            declared_valence: Valence::Proven, required_capability: None,
-            granted_capabilities: vec![] },
+        name: "pheromone".to_string(),
+        codon: "pm".to_string(),
+        version: "1.0.0".to_string(),
+        description: "Reference surface pheromone organelle (ALGOS pheromone.py port)".to_string(),
+        contracts: vec![
+            Contract {
+                op: "clamp_limit".to_string(),
+                description: "Clamp row limit to [1, MAX_DB_ROWS=1000]".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["limit"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "decay".to_string(),
+                description: "Half-life decay of supplied signal rows".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["rows"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "signal_report".to_string(),
+                description: "Signal report shape (DB write rejected)".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["surface_key"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+        ],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
         transports: Transport::all().to_vec(),
-        receipt_policy: ReceiptPolicy { content_addressed: true,
-            algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
     }
 }
-pub struct Wrapped { manifest: OrganelleManifest }
-pub fn organelle() -> Arc<dyn Organelle> { Arc::new(Wrapped { manifest: manifest() }) }
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
 impl Organelle for Wrapped {
-    fn manifest(&self) -> OrganelleManifest { self.manifest.clone() }
-    fn handle(&self, _ctx: &CallContext, _host: &dyn HostRef, op: &str, input: Value)
-        -> Result<Value, OrganelleError> { handle_op(op, &input) }
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
 }
 #[cfg(test)]
 mod tests {

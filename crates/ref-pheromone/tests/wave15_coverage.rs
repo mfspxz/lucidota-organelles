@@ -6,7 +6,14 @@ fn approx(a: f64, b: f64) {
 
 #[test]
 fn clamp_limit_exact() {
-    for (limit, want) in [(-5, 1), (0, 1), (1, 1), (20, 20), (1000, 1000), (5000, 1000)] {
+    for (limit, want) in [
+        (-5, 1),
+        (0, 1),
+        (1, 1),
+        (20, 20),
+        (1000, 1000),
+        (5000, 1000),
+    ] {
         let out = handle_op("clamp_limit", &json!({"limit": limit})).unwrap();
         assert_eq!(out["limit"], json!(want), "{limit}");
     }

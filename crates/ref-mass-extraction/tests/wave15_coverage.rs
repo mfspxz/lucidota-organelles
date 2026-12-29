@@ -122,7 +122,9 @@ fn merge_labels_malformed_rejected() {
         let mut v = json!({"records": [{"id": "r1", "messages": []}],
                            "labels": [{"id": "r1"}],
                            "source_file": "s", "source_sha": "h", "now": "t"});
-        v.as_object_mut().unwrap().extend(patch.as_object().unwrap().clone());
+        v.as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
         v
     };
     for bad in [

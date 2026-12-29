@@ -10,7 +10,10 @@ fn prompt_exact() {
     .unwrap();
     let p = out["prompt"].as_str().unwrap();
     assert!(p.contains("RAW_GRAPH_WRITE"), "{p}");
-    assert!(p.contains("Script path: scripts/a.py\nScript content:\n---\nx=1\n---"), "{p}");
+    assert!(
+        p.contains("Script path: scripts/a.py\nScript content:\n---\nx=1\n---"),
+        "{p}"
+    );
     assert!(!p.contains("{path}") && !p.contains("{content}"), "{p}");
     // Default truncation is 6000 chars.
     let long = "a".repeat(6001);

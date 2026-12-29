@@ -19,8 +19,16 @@ fn count_exact() {
 #[test]
 fn lookup_exact() {
     for (symbol, index, block) in [
-        ("FACT_OBSERVED", 1, "Epistemology & Investigation (Diogenes)"),
-        ("DIOGENES_LANTERN_LIT", 69, "Epistemology & Investigation (Diogenes)"),
+        (
+            "FACT_OBSERVED",
+            1,
+            "Epistemology & Investigation (Diogenes)",
+        ),
+        (
+            "DIOGENES_LANTERN_LIT",
+            69,
+            "Epistemology & Investigation (Diogenes)",
+        ),
         ("PALANTIR_TRAP", 70, "Context & Narrative (Wizards)"),
         ("WIZARDS_WERE_WRONG", 139, "Context & Narrative (Wizards)"),
         ("ZERO_SLOP_CONSTANT", 140, "Logic & Code (Board Games)"),

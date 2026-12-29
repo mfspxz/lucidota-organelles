@@ -78,12 +78,12 @@ fn target_and_default_eta_exact() {
 fn shape_malformed_rejected() {
     for op in ["loss", "grad", "step", "forward"] {
         for bad in [
-            json!({"W": [[1, 2], [3]], "x": [1, 1]}),      // ragged W
-            json!({"W": [[1, 2, 3]], "x": [1, 1]}),        // row longer than x
-            json!({"W": [[1]], "x": [1, 1]}),              // row shorter than x
-            json!({"W": [[1, 2]], "x": [1, 1]}),           // non-square, no target
-            json!({"W": [], "x": [1]}),                    // empty W
-            json!({"W": [[]], "x": []}),                   // empty x
+            json!({"W": [[1, 2], [3]], "x": [1, 1]}), // ragged W
+            json!({"W": [[1, 2, 3]], "x": [1, 1]}),   // row longer than x
+            json!({"W": [[1]], "x": [1, 1]}),         // row shorter than x
+            json!({"W": [[1, 2]], "x": [1, 1]}),      // non-square, no target
+            json!({"W": [], "x": [1]}),               // empty W
+            json!({"W": [[]], "x": []}),              // empty x
             json!({"W": [[1, 2]], "x": [1, "a"]}),
             json!({"W": [[1, 2], [3, 4]], "x": [1, 1], "target": [1]}),
             json!({"W": [[1, 2]], "x": [1, 1], "target": [1, 2]}),
@@ -115,7 +115,10 @@ fn overflow_and_unknown_rejected() {
     for (op, bad) in [
         ("loss", json!({"W": [[1e308]], "x": [10]})),
         ("grad", json!({"W": [[1e308]], "x": [10]})),
-        ("step", json!({"W": [[1]], "x": [1], "eta": 1e308, "target": [1e308]})),
+        (
+            "step",
+            json!({"W": [[1]], "x": [1], "eta": 1e308, "target": [1e308]}),
+        ),
         ("forward", json!({"W": [[1e308]], "x": [10]})),
         ("sequence", json!({"W0": [[1e308]], "x_seq": [[10]]})),
         ("loss", json!({"W": [[1e200]], "x": [1e200]})),

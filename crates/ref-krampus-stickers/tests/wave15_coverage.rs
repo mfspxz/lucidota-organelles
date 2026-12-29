@@ -60,11 +60,7 @@ fn sticker_score_and_river_label_exact() {
         (5.0, 4.0, 10000),
         (-1.0, 4.0, 0),
     ] {
-        let out = handle_op(
-            "sticker_score",
-            &json!({"value": v, "full_scale": fs}),
-        )
-        .unwrap();
+        let out = handle_op("sticker_score", &json!({"value": v, "full_scale": fs})).unwrap();
         assert_eq!(out["score"], json!(want), "{v}/{fs}");
     }
     let label = |features: serde_json::Value, kind: &str| {
@@ -77,15 +73,24 @@ fn sticker_score_and_river_label_exact() {
     };
     // Precedence: velocity beats discipline; thresholds are strict >.
     assert_eq!(
-        label(json!({"telemetry_manic_velocity": 3, "telemetry_protocol_discipline": 9}), ""),
+        label(
+            json!({"telemetry_manic_velocity": 3, "telemetry_protocol_discipline": 9}),
+            ""
+        ),
         json!("rapidthink_velocity")
     );
     assert_eq!(
-        label(json!({"telemetry_manic_velocity": 2, "telemetry_protocol_discipline": 5}), ""),
+        label(
+            json!({"telemetry_manic_velocity": 2, "telemetry_protocol_discipline": 5}),
+            ""
+        ),
         json!("subtle_knife_discipline")
     );
     assert_eq!(
-        label(json!({"telemetry_manic_velocity": 2, "telemetry_protocol_discipline": 4}), ""),
+        label(
+            json!({"telemetry_manic_velocity": 2, "telemetry_protocol_discipline": 4}),
+            ""
+        ),
         json!("archive_component")
     );
     assert_eq!(
@@ -96,16 +101,31 @@ fn sticker_score_and_river_label_exact() {
         ),
         json!("cybernetic_merge")
     );
-    assert_eq!(label(json!({"goal_signal": 1}), "python_function"), json!("goal_or_todo"));
-    assert_eq!(label(json!({}), "python_function"), json!("algorithm_or_tool"));
-    assert_eq!(label(json!({}), "markdown_chunk"), json!("institutional_memory"));
+    assert_eq!(
+        label(json!({"goal_signal": 1}), "python_function"),
+        json!("goal_or_todo")
+    );
+    assert_eq!(
+        label(json!({}), "python_function"),
+        json!("algorithm_or_tool")
+    );
+    assert_eq!(
+        label(json!({}), "markdown_chunk"),
+        json!("institutional_memory")
+    );
     assert_eq!(label(json!({}), ""), json!("archive_component"));
 }
 
 #[test]
 fn links_empty_targets_not_extracted() {
     // Empty wikilinks and hostless bare schemes are not links.
-    for text in ["[[]]", "[[|anchor]]", "[[#frag]]", "go http:// now", "[a]()"] {
+    for text in [
+        "[[]]",
+        "[[|anchor]]",
+        "[[#frag]]",
+        "go http:// now",
+        "[a]()",
+    ] {
         let out = handle_op("links", &json!({"text": text})).unwrap();
         assert_eq!(out["links"], json!([]), "{text}");
     }
