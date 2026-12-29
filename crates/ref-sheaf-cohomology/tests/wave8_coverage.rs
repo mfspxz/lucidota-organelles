@@ -1,22 +1,37 @@
 use ref_sheaf_cohomology::handle_op;
 use serde_json::json;
 
-fn close(a: f64, b: f64) { assert!((a - b).abs() < 1e-12, "{a} != {b}"); }
+fn close(a: f64, b: f64) {
+    assert!((a - b).abs() < 1e-12, "{a} != {b}");
+}
 
 #[test]
 fn identity_triangle_delta_exact() {
-    let v = handle_op("identity", &json!({"dim":1,
-        "adj":{"a":["b","c"],"b":["a","c"],"c":["a","b"]}})).unwrap();
-    assert_eq!(v["edges"], json!([["a","b"],["a","c"],["b","c"]]));
-    assert_eq!(v["delta"], json!([[-1.0,1.0,0.0],[-1.0,0.0,1.0],[0.0,-1.0,1.0]]));
+    let v = handle_op(
+        "identity",
+        &json!({"dim":1,
+        "adj":{"a":["b","c"],"b":["a","c"],"c":["a","b"]}}),
+    )
+    .unwrap();
+    assert_eq!(v["edges"], json!([["a", "b"], ["a", "c"], ["b", "c"]]));
+    assert_eq!(
+        v["delta"],
+        json!([[-1.0, 1.0, 0.0], [-1.0, 0.0, 1.0], [0.0, -1.0, 1.0]])
+    );
 }
 
 #[test]
 fn identity_dim2_path_delta_exact() {
-    let v = handle_op("identity", &json!({"dim":2,
-        "adj":{"a":["b"],"b":["a"]}})).unwrap();
-    assert_eq!(v["delta"],
-        json!([[-1.0,0.0,1.0,0.0],[0.0,-1.0,0.0,1.0]]));
+    let v = handle_op(
+        "identity",
+        &json!({"dim":2,
+        "adj":{"a":["b"],"b":["a"]}}),
+    )
+    .unwrap();
+    assert_eq!(
+        v["delta"],
+        json!([[-1.0, 0.0, 1.0, 0.0], [0.0, -1.0, 0.0, 1.0]])
+    );
 }
 
 fn custom() -> serde_json::Value {
@@ -50,9 +65,9 @@ fn inconsistency_exact_and_sorted() {
     let v = handle_op("inconsistency", &input).unwrap();
     assert_eq!(v["residual"], json!([1.0, 2.0]));
     close(v["global_inconsistency"].as_f64().unwrap(), 5.0);
-    assert_eq!(v["inconsistent_edges"][0]["edge"], json!(["b","c"]));
+    assert_eq!(v["inconsistent_edges"][0]["edge"], json!(["b", "c"]));
     close(v["inconsistent_edges"][0]["norm"].as_f64().unwrap(), 2.0);
-    assert_eq!(v["inconsistent_edges"][1]["edge"], json!(["a","b"]));
+    assert_eq!(v["inconsistent_edges"][1]["edge"], json!(["a", "b"]));
     let mut tol = input.clone();
     tol["tol"] = json!(10.0);
     let v = handle_op("inconsistency", &tol).unwrap();
@@ -72,14 +87,18 @@ fn reversed_restriction_lookup() {
 #[test]
 fn malformed_rejected_not_panic() {
     // Negative dim cast to huge usize (alloc panic/OOM).
-    assert!(handle_op("identity", &json!({"dim":-1,
-        "adj":{"a":["b"],"b":["a"]}})).is_err());
+    assert!(handle_op(
+        "identity",
+        &json!({"dim":-1,
+        "adj":{"a":["b"],"b":["a"]}})
+    )
+    .is_err());
     let mut input = custom();
     input["node_dims"] = json!({"a":-2,"b":1});
     assert!(handle_op("coboundary", &input).is_err());
     // Edge naming a node absent from node_dims indexed dims[n] and panicked.
     let mut input = custom();
-    input["edges"] = json!([["a","zzz"]]);
+    input["edges"] = json!([["a", "zzz"]]);
     assert!(handle_op("coboundary", &input).is_err());
     // Restriction edge pair of length 1 panicked on pair[1].
     let mut input = custom();

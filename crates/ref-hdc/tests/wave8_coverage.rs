@@ -1,11 +1,12 @@
-use ref_hdc::{bind, bundle, handle_op, hdc_similarity, permute,
-              random_vector, symbol_vector};
+use ref_hdc::{bind, bundle, handle_op, hdc_similarity, permute, random_vector, symbol_vector};
 use serde_json::json;
 
 #[test]
 fn random_vector_matches_cpython_seed42() {
-    assert_eq!(random_vector(16, Some(42)),
-        vec![1,-1,-1,1,-1,-1,-1,-1,1,-1,1,1,1,1,-1,1]);
+    assert_eq!(
+        random_vector(16, Some(42)),
+        vec![1, -1, -1, 1, -1, -1, -1, -1, 1, -1, 1, 1, 1, 1, -1, 1]
+    );
     assert_eq!(random_vector(16, Some(42)), random_vector(16, Some(42)));
     assert_ne!(random_vector(16, Some(42)), random_vector(16, Some(43)));
     assert_eq!(random_vector(0, Some(42)), Vec::<i64>::new());
@@ -13,17 +14,19 @@ fn random_vector_matches_cpython_seed42() {
 
 #[test]
 fn symbol_vector_exact_cat() {
-    assert_eq!(symbol_vector("cat", 16),
-        vec![-1,-1,-1,1,1,-1,-1,1,-1,-1,1,-1,1,1,1,-1]);
+    assert_eq!(
+        symbol_vector("cat", 16),
+        vec![-1, -1, -1, 1, 1, -1, -1, 1, -1, -1, 1, -1, 1, 1, 1, -1]
+    );
     assert_eq!(symbol_vector("cat", 16), symbol_vector("cat", 16));
     let v = handle_op("symbol_vector", &json!({"symbol":"cat","dim":4})).unwrap();
-    assert_eq!(v["vector"], json!([-1,-1,-1,1]));
+    assert_eq!(v["vector"], json!([-1, -1, -1, 1]));
     assert_eq!(v["dim"], json!(4));
 }
 
 #[test]
 fn bind_exact_errors_and_overflow() {
-    assert_eq!(bind(&[1,-1,1], &[-1,-1,1]).unwrap(), vec![-1,1,1]);
+    assert_eq!(bind(&[1, -1, 1], &[-1, -1, 1]).unwrap(), vec![-1, 1, 1]);
     // Bind is its own inverse on bipolar vectors.
     let a = random_vector(64, Some(7));
     let b = random_vector(64, Some(8));
@@ -35,10 +38,12 @@ fn bind_exact_errors_and_overflow() {
 
 #[test]
 fn bundle_majority_tie_and_errors() {
-    assert_eq!(bundle(&[vec![1,1,-1], vec![1,-1,-1], vec![-1,1,1]]).unwrap(),
-        vec![1,1,-1]);
+    assert_eq!(
+        bundle(&[vec![1, 1, -1], vec![1, -1, -1], vec![-1, 1, 1]]).unwrap(),
+        vec![1, 1, -1]
+    );
     // Tie sums to 0 -> +1 per contract.
-    assert_eq!(bundle(&[vec![1,-1], vec![-1,1]]).unwrap(), vec![1,1]);
+    assert_eq!(bundle(&[vec![1, -1], vec![-1, 1]]).unwrap(), vec![1, 1]);
     assert!(bundle(&[]).is_err());
     assert!(bundle(&[vec![1], vec![1, -1]]).is_err());
     assert!(bundle(&[vec![i64::MAX], vec![1]]).is_err());
@@ -46,23 +51,28 @@ fn bundle_majority_tie_and_errors() {
 
 #[test]
 fn permute_exact_shifts() {
-    assert_eq!(permute(&[1,2,3,4], 1), vec![4,1,2,3]);
-    assert_eq!(permute(&[1,2,3,4], -1), vec![2,3,4,1]);
-    assert_eq!(permute(&[1,2,3,4], 4), vec![1,2,3,4]);
-    assert_eq!(permute(&[1,2,3,4], 6), vec![3,4,1,2]);
+    assert_eq!(permute(&[1, 2, 3, 4], 1), vec![4, 1, 2, 3]);
+    assert_eq!(permute(&[1, 2, 3, 4], -1), vec![2, 3, 4, 1]);
+    assert_eq!(permute(&[1, 2, 3, 4], 4), vec![1, 2, 3, 4]);
+    assert_eq!(permute(&[1, 2, 3, 4], 6), vec![3, 4, 1, 2]);
     assert_eq!(permute(&[], 3), Vec::<i64>::new());
     // Permute preserves similarity under a common shift.
     let a = random_vector(32, Some(1));
     let b = random_vector(32, Some(2));
-    assert_eq!(hdc_similarity(&permute(&a, 5), &permute(&b, 5)).unwrap(),
-               hdc_similarity(&a, &b).unwrap());
+    assert_eq!(
+        hdc_similarity(&permute(&a, 5), &permute(&b, 5)).unwrap(),
+        hdc_similarity(&a, &b).unwrap()
+    );
 }
 
 #[test]
 fn similarity_exact_and_op_errors() {
-    assert_eq!(hdc_similarity(&[1,-1,1,-1], &[1,-1,-1,-1]).unwrap(), 0.5);
-    assert_eq!(hdc_similarity(&[1,-1], &[1,-1]).unwrap(), 1.0);
-    assert_eq!(hdc_similarity(&[1,-1], &[-1,1]).unwrap(), -1.0);
+    assert_eq!(
+        hdc_similarity(&[1, -1, 1, -1], &[1, -1, -1, -1]).unwrap(),
+        0.5
+    );
+    assert_eq!(hdc_similarity(&[1, -1], &[1, -1]).unwrap(), 1.0);
+    assert_eq!(hdc_similarity(&[1, -1], &[-1, 1]).unwrap(), -1.0);
     assert!(hdc_similarity(&[], &[]).is_err());
     assert!(hdc_similarity(&[1], &[1, -1]).is_err());
     let v = handle_op("similarity", &json!({"a":[1,-1],"b":[1,1]})).unwrap();
