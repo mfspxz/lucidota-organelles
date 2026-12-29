@@ -180,6 +180,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "evolved-hoeffding-gini".to_string(), codon: "eh".to_string(),
         version: "1.0.0".to_string(), description: "Reference evolved Hoeffding-Gini organelle (ALGOS evolved gen1 hybrid hoeffding-tree/gini port)".to_string(),

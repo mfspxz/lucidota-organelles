@@ -80,6 +80,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "poikilotherm".to_string(), codon: "pk".to_string(),
         version: "1.0.0".to_string(), description: "Reference Schoolfield poikilotherm organelle (ALGOS poikilotherm_schoolfield.py port)".to_string(),

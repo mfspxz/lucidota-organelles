@@ -29,6 +29,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "cute-city-validator".to_string(), codon: "uv".to_string(),
         version: "0.1.0".to_string(),

@@ -344,6 +344,7 @@ fn valid_https(s: &str) -> bool {
 
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "ai-router".to_string(), codon: "ar".to_string(),
         version: "1.0.0".to_string(), description: "Reference ai-router size selection/timeouts/efficiency ordering (free-stack ai-router.js port)".to_string(),

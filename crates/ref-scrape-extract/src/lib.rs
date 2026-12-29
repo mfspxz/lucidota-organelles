@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "scrape-extract".to_string(),
         codon: "se".to_string(),

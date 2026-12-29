@@ -19,6 +19,7 @@ pub mod validated;
 
 fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "model-call".to_string(),
         codon: "mc".to_string(),

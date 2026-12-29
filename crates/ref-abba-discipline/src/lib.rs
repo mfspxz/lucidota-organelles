@@ -72,6 +72,7 @@ pub fn handle_op(op:&str,input:&Value)->Result<Value,OrganelleError>{match op{
 
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "abba-discipline".to_string(), codon: "ab".to_string(),
         version: "1.0.0".to_string(), description: "Reference ABBA claim discipline checker kernels (U15 port)".to_string(),

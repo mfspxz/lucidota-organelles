@@ -241,6 +241,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "ga-ttt".to_string(), codon: "gr".to_string(),
         version: "1.0.0".to_string(), description: "Reference GA-TTT rotor organelle (ALGOS ga_ttt_rotor.py port)".to_string(),

@@ -53,6 +53,7 @@ impl std::error::Error for EntropyError {}
 #[cfg(feature = "organelle")]
 fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "entropy-source".to_string(),
         codon: "es".to_string(),

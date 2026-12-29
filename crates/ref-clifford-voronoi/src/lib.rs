@@ -329,6 +329,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "clifford-voronoi".to_string(), codon: "cl".to_string(),
         version: "1.0.0".to_string(), description: "Reference Clifford-algebra Voronoi organelle (ALGOS distilled/clifford_voronoi.py port)".to_string(),

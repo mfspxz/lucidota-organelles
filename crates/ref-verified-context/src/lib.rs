@@ -49,6 +49,7 @@ mod organelle_impl {
 
     fn manifest() -> OrganelleManifest {
         OrganelleManifest {
+            index: 0,
             schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
             name: "verified-context".to_string(),
             codon: "vc".to_string(),

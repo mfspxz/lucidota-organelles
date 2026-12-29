@@ -100,7 +100,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 }
 fn contract(op: &str, d: &str) -> Contract { Contract { op: op.into(), description: d.into(), input_schema: json!({"type":"object"}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None } }
 pub fn manifest() -> OrganelleManifest {
-    OrganelleManifest { schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "router-capindex".to_string(), codon: "ci".to_string(), version: "0.1.0".to_string(),
+    OrganelleManifest { index: 0, schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "router-capindex".to_string(), codon: "ci".to_string(), version: "0.1.0".to_string(),
         description: "router-capindex typed capability index: can_feed compatibility, tokenize, index build+retrieve and SQLite round-trip over caller-supplied rows in temp dir (registry row 182)".to_string(),
         contracts: vec![contract("can_feed","typed compatibility: producer type -> consumer type (Exact/Compatible/NeedsCheck/Unknown/Incompatible)"),
             contract("tokenize","deterministic lowercase tokenization with camelCase splitting"),

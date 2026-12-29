@@ -6,6 +6,7 @@ use std::sync::Arc;
 pub struct Probe;
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.into(), name: "probe".into(), codon: "pb".into(),
         version: "1.0.0".into(), description: "probe".into(),
         contracts: vec![

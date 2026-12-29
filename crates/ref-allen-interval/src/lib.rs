@@ -69,6 +69,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 }
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "allen-interval".to_string(), codon: "al".to_string(),
         version: "1.0.0".to_string(), description: "Allen interval algebra: 13 relations + exact composition".to_string(),
         contracts: vec![Contract { op: "relate".to_string(), description: "Relation of interval a to interval b".to_string(), input_schema: serde_json::json!({"type":"object"}), mutation_class: None, required_capability: None },

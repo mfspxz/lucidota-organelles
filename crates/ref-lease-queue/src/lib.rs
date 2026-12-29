@@ -1147,6 +1147,7 @@ fn manifest() -> OrganelleManifest {
     let write = Some(MutationClass::Write);
     let read = Some(MutationClass::ReadOnly);
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "lease-queue".to_string(),
         codon: "lq".to_string(),

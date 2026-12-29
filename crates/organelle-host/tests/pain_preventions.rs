@@ -44,6 +44,7 @@ fn contract(op: &str, input_schema: Value) -> Contract {
 
 fn stub_manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "painstub".to_string(),
         codon: "ps".to_string(),

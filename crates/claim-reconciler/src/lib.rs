@@ -150,6 +150,7 @@ fn obj_schema(fields: &[(&str, &str, bool)]) -> Value {
 
 fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "claim-reconciler".to_string(),
         codon: "cr".to_string(),

@@ -622,6 +622,7 @@ fn canonical_json(value: &serde_json::Value) -> String {
 #[cfg(feature = "organelle")]
 fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "policy-gate".to_string(),
         codon: "pg".to_string(),

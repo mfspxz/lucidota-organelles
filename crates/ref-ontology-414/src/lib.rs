@@ -584,6 +584,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "ontology-414".to_string(), codon: "o4".to_string(),
         version: "1.0.0".to_string(), description: "Reference 414 Primitive Cries ontology table (kernel/global_ontology.py port; distinct from GO-50)".to_string(),

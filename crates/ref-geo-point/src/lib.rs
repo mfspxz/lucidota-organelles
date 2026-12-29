@@ -17,6 +17,7 @@ fn manifest() -> OrganelleManifest {
     let coord = serde_json::json!({"type": "number", "minimum": -180.0, "maximum": 180.0});
     let lat = serde_json::json!({"type": "number", "minimum": -90.0, "maximum": 90.0});
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "geo-point".to_string(),
         codon: "gp".to_string(),

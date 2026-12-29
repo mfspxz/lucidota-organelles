@@ -56,6 +56,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 }
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "benford".to_string(), codon: "bf".to_string(),
         version: "1.0.0".to_string(), description: "Benford first-digit analysis: chi-square, MAD, z".to_string(),
         contracts: vec![Contract { op: "analyze".to_string(), description: "First-digit conformity of a number set".to_string(), input_schema: serde_json::json!({"type":"object"}), mutation_class: None, required_capability: None },

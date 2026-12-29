@@ -165,6 +165,7 @@ fn manifest() -> OrganelleManifest {
             obj_schema(serde_json::json!({}), &[])),
     ];
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "lucidota-core".to_string(),
         codon: "lx".to_string(),

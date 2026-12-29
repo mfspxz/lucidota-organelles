@@ -263,6 +263,7 @@ pub fn manifest() -> OrganelleManifest {
     );
 
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "pl".to_string(),
         codon: "pl".to_string(),

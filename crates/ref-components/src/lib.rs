@@ -506,6 +506,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "components".to_string(), codon: "cc".to_string(),
         version: "1.0.0".to_string(), description: "Reference connected components + profile organelle (inventory A07, A09)".to_string(),

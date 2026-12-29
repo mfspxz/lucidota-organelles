@@ -157,6 +157,7 @@ fn contract(op: &str, description: &str) -> Contract {
 
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "luci2ota-core".to_string(),
         codon: "l1".to_string(),

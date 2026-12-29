@@ -68,6 +68,7 @@ impl Organelle for Boom {
 
 fn manifest(codon: &str, op: &str) -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: format!("effect-{codon}"),
         codon: codon.to_string(),

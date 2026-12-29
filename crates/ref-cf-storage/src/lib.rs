@@ -1417,6 +1417,7 @@ fn manifest() -> OrganelleManifest {
         }
     });
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "cf-storage".to_string(),
         codon: "cs".to_string(),

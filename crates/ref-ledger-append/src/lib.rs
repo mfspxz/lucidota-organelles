@@ -38,6 +38,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "ledger-append".to_string(),
         codon: "la".to_string(),

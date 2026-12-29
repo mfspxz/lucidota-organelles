@@ -972,6 +972,7 @@ fn manifest() -> OrganelleManifest {
     let mut execute_props = serde_json::Map::new();
     execute_props.insert("ref".into(), ref_schema.clone());
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "credential-broker".to_string(),
         codon: "cb".to_string(),

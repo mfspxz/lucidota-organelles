@@ -128,6 +128,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 }
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "isolation-forest".to_string(), codon: "if".to_string(),
         version: "1.0.0".to_string(), description: "Isolation Forest anomaly score (Liu, Ting & Zhou 2008), deterministic seeded".to_string(),
         contracts: vec![Contract { op: "score".to_string(), description: "Anomaly scores s=2^(-E[h]/c(psi)) for points".to_string(), input_schema: serde_json::json!({"type":"object","required":["points"]}), mutation_class: None, required_capability: None },

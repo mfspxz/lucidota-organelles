@@ -1158,6 +1158,7 @@ mod wasm {
 #[cfg(feature = "organelle")]
 fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "https-transport".to_string(),
         codon: "ht".to_string(),

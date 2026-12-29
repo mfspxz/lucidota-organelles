@@ -1938,6 +1938,7 @@ mod tests {
 
     fn base_manifest(codon: &str) -> OrganelleManifest {
         OrganelleManifest {
+            index: 0,
             schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
             name: format!("test-{codon}"),
             codon: codon.to_string(),

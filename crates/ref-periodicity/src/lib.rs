@@ -58,6 +58,7 @@ pub fn handle_op(op:&str,input:&Value)->Result<Value,OrganelleError>{
 
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "periodicity".to_string(), codon: "cy".to_string(),
         version: "1.0.0".to_string(), description: "Periodicity detection: inter-arrival histogram, dominant period, regularity (open-sable.periodicity-detection)".to_string(),
         contracts: vec![Contract { op: "detect".to_string(), description: "dominant period + regularity from timestamps".to_string(), input_schema: serde_json::json!({"type":"object"}), mutation_class: None, required_capability: None },

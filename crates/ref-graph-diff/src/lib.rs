@@ -67,6 +67,7 @@ pub fn handle_op(op:&str,input:&Value)->Result<Value,OrganelleError>{match op{
 
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "graph-diff".to_string(), codon: "gx".to_string(),
         version: "1.0.0".to_string(), description: "Reference graph snapshot content-hash diff (diff.rs A42 port)".to_string(),

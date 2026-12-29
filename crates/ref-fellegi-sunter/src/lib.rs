@@ -77,6 +77,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 }
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "fellegi-sunter".to_string(), codon: "fs".to_string(),
         version: "1.0.0".to_string(), description: "Fellegi-Sunter (1969) record-linkage weights, posterior and threshold classification".to_string(),
         contracts: vec![Contract { op: "score".to_string(), description: "Total weight, likelihood ratio and posterior match probability for one pair".to_string(), input_schema: serde_json::json!({"type":"object","required":["prior_match_prob","fields"]}), mutation_class: None, required_capability: None },

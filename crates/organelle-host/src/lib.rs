@@ -522,6 +522,10 @@ struct HostInner {
     /// before any invocation can route to it.
     identity_pins: HashMap<String, ToolIdentityPin>,
     organelles: HashMap<String, Vec<VersionedEntry>>,
+    /// Order-up index -> codon. Only non-zero manifest indices are
+    /// entered; uniqueness is enforced in `register`, so dispatch
+    /// by number resolves to exactly one codon or fails closed.
+    indices: HashMap<u16, String>,
     routes: HashMap<String, RoutePolicy>,
     route_history: HashMap<String, Vec<RoutePolicy>>,
     profiles: HashMap<String, Vec<String>>,
@@ -677,6 +681,7 @@ impl Host {
             inner: RwLock::new(HostInner {
                 identity_pins: HashMap::new(),
                 organelles: HashMap::new(),
+                indices: HashMap::new(),
                 routes: HashMap::new(),
                 route_history: HashMap::new(),
                 profiles: HashMap::new(),
@@ -1379,6 +1384,7 @@ impl Host {
         let codon = manifest.codon.clone();
         let version = manifest.version.clone();
         let name = manifest.name.clone();
+        let index = manifest.index;
 
         {
             let mut inner = self.inner.write().unwrap();
@@ -1386,6 +1392,31 @@ impl Host {
                 manifest: manifest.clone(),
                 organelle,
             };
+            // Order-up index uniqueness, same discipline as codon
+            // collision: a non-zero index names exactly one codon
+            // in this host, and a numbered organelle cannot be
+            // renumbered (or un-numbered) by a later version.
+            if index != 0 {
+                if let Some(owner) = inner.indices.get(&index) {
+                    if owner != &codon {
+                        return Err(vec![ManifestError {
+                            field: "index".to_string(),
+                            message: format!("index {index} already owned by codon {owner}"),
+                        }]);
+                    }
+                }
+            }
+            if let Some(versions) = inner.organelles.get(&codon) {
+                let existing = versions[0].manifest.index;
+                if existing != 0 && index != existing {
+                    return Err(vec![ManifestError {
+                        field: "index".to_string(),
+                        message: format!(
+                            "codon {codon} is index {existing}; version {version} may not renumber it to {index}"
+                        ),
+                    }]);
+                }
+            }
             match inner.organelles.get_mut(&codon) {
                 Some(versions) => {
                     if versions.iter().any(|v| v.manifest.name != name) {
@@ -1422,6 +1453,9 @@ impl Host {
                 manifest.contracts.iter().map(|c| c.op.clone()),
             );
             inner.state_fresh.insert((codon.clone(), version.clone()));
+            if index != 0 {
+                inner.indices.insert(index, codon.clone());
+            }
         }
 
         let binding = InvocationBinding::synthetic("host", &codon, "register", &version);
@@ -1607,6 +1641,83 @@ impl Host {
         input: Value,
     ) -> Result<CallOk, CallError> {
         self.call_with_gate2(ctx, codon, op, input, Some(Transport::Native))
+    }
+
+    /// Resolve an order-up index to its codon. `None` = no
+    /// registered organelle declares that number (including 0,
+    /// which is unnumbered by definition).
+    pub fn codon_for_index(&self, index: u16) -> Option<String> {
+        if index == 0 {
+            return None;
+        }
+        self.inner.read().unwrap().indices.get(&index).cloned()
+    }
+
+    /// Invoke by order-up number instead of codon — the native
+    /// form of ordering `166` and having it happen. Resolution is
+    /// index -> codon, then the identical gated call path; an
+    /// unknown number is a receipted denial, never a silent skip.
+    pub fn call_by_index(
+        &self,
+        ctx: &CallContext,
+        index: u16,
+        op: &str,
+        input: Value,
+    ) -> Result<CallOk, CallError> {
+        match self.codon_for_index(index) {
+            Some(codon) => self.call(ctx, &codon, op, input),
+            None => Err(self.denied_receipt(
+                &ctx.caller,
+                &format!("#{index}"),
+                op,
+                &input,
+                Some(Transport::Native),
+                format!("unknown organelle index {index}"),
+            )),
+        }
+    }
+
+    /// Grant-gated invoke by order-up number (transport surfaces).
+    /// Audience confinement compares against the resolved codon,
+    /// exactly as `call_with_grant` does.
+    pub fn call_with_grant_by_index(
+        &self,
+        grant: &str,
+        caller_claim: Option<&str>,
+        transport: Transport,
+        index: u16,
+        op: &str,
+        input: Value,
+    ) -> Result<CallOk, CallError> {
+        match self.codon_for_index(index) {
+            Some(codon) => self.call_with_grant(grant, caller_claim, transport, &codon, op, input),
+            None => Err(self.denied_receipt(
+                caller_claim.unwrap_or("unauthenticated"),
+                &format!("#{index}"),
+                op,
+                &input,
+                Some(transport),
+                format!("unknown organelle index {index}"),
+            )),
+        }
+    }
+
+    /// Run an ordered sequence of numbered steps — order
+    /// `1-150-2-2-166-7-14-5` as (index, op, input) triples and
+    /// each stage executes through the gated call path in order,
+    /// duplicates included. Stops at the first error (fail-closed:
+    /// later stages do not run on a broken chain); every executed
+    /// or refused stage has already emitted its own receipt.
+    pub fn call_order(
+        &self,
+        ctx: &CallContext,
+        steps: &[(u16, &str, Value)],
+    ) -> Result<Vec<CallOk>, CallError> {
+        let mut out = Vec::with_capacity(steps.len());
+        for (index, op, input) in steps {
+            out.push(self.call_by_index(ctx, *index, op, input.clone())?);
+        }
+        Ok(out)
     }
 
     /// Resolve once and authorize against that same resolution, with
@@ -2167,7 +2278,7 @@ impl Host {
         let verified = match self.verify_grant(grant) {
             Ok(v) => v,
             Err(e) => {
-                return Err(self.grant_denied(
+                return Err(self.denied_receipt(
                     caller_label,
                     codon,
                     op,
@@ -2179,7 +2290,7 @@ impl Host {
         };
         if let Some(claim) = caller_claim {
             if claim != verified.caller {
-                return Err(self.grant_denied(
+                return Err(self.denied_receipt(
                     caller_label,
                     codon,
                     op,
@@ -2194,7 +2305,7 @@ impl Host {
         // otherwise pass. Unscoped grants (audience None) are unaffected.
         if let Some(aud) = verified.audience.as_deref() {
             if aud != codon {
-                return Err(self.grant_denied(
+                return Err(self.denied_receipt(
                     caller_label,
                     codon,
                     op,
@@ -2231,7 +2342,7 @@ impl Host {
     /// `CallError` carrying its id (mirrors the Phase1::Stop arm: refusal
     /// without a receipt is a bug). The arrival transport is recorded even
     /// though no binding was established.
-    fn grant_denied(
+    fn denied_receipt(
         &self,
         caller: &str,
         codon: &str,
@@ -2909,6 +3020,7 @@ mod tests {
 
     fn test_manifest(codon: &str, version: &str, granted: Vec<String>) -> OrganelleManifest {
         OrganelleManifest {
+            index: 0,
             schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
             name: format!("test-{codon}"),
             codon: codon.to_string(),
@@ -3157,6 +3269,74 @@ mod tests {
         assert!(h.register(Arc::new(e)).is_err());
     }
 
+    fn numbered(codon: &str, version: &str, index: u16) -> Echo {
+        let mut m = test_manifest(codon, version, vec![]);
+        m.index = index;
+        Echo {
+            manifest: m,
+            tag: codon.to_string(),
+        }
+    }
+
+    #[test]
+    fn index_collision_rejected_same_codon_version_ok() {
+        let h = Host::new();
+        h.register(Arc::new(numbered("aa", "1.0.0", 166))).unwrap();
+        // A different codon claiming 166 is refused, naming the owner.
+        let err = h
+            .register(Arc::new(numbered("bb", "1.0.0", 166)))
+            .unwrap_err();
+        assert!(err.iter().any(|e| e.field == "index"), "{err:?}");
+        assert_eq!(h.codon_for_index(166).as_deref(), Some("aa"));
+        // Same codon, new version, same number: legal versioning.
+        h.register(Arc::new(numbered("aa", "2.0.0", 166))).unwrap();
+        // Renumbering (or un-numbering) by a later version: refused.
+        assert!(h.register(Arc::new(numbered("aa", "3.0.0", 167))).is_err());
+        assert!(h.register(Arc::new(numbered("aa", "3.0.0", 0))).is_err());
+        assert_eq!(h.codon_for_index(0), None);
+        assert_eq!(h.codon_for_index(999), None);
+    }
+
+    #[test]
+    fn call_by_index_and_order_sequence_dispatch_native() {
+        let h = Host::new();
+        h.register(Arc::new(numbered("aa", "1.0.0", 1))).unwrap();
+        h.register(Arc::new(numbered("bb", "1.0.0", 2))).unwrap();
+        h.register(Arc::new(numbered("cc", "1.0.0", 166))).unwrap();
+        let out = h
+            .call_by_index(&ctx(), 166, "echo", serde_json::json!({"x": 1}))
+            .unwrap();
+        assert_eq!(out.output["tag"], serde_json::json!("cc"));
+        // Order with duplicates: 1-2-2-166 happens, in order.
+        let steps: Vec<(u16, &str, Value)> = [1u16, 2, 2, 166]
+            .iter()
+            .map(|i| (*i, "echo", serde_json::json!({})))
+            .collect();
+        let outs = h.call_order(&ctx(), &steps).unwrap();
+        let tags: Vec<&str> = outs
+            .iter()
+            .map(|o| o.output["tag"].as_str().unwrap())
+            .collect();
+        assert_eq!(tags, vec!["aa", "bb", "bb", "cc"]);
+        // Unknown number: receipted denial, chain stops there.
+        let e = h
+            .call_by_index(&ctx(), 150, "echo", serde_json::json!({}))
+            .unwrap_err();
+        assert_eq!(e.verdict, CallVerdict::Denied);
+        assert!(
+            e.reason.contains("unknown organelle index 150"),
+            "{}",
+            e.reason
+        );
+        assert!(!e.receipt_id.is_empty());
+        let bad: Vec<(u16, &str, Value)> = vec![
+            (1, "echo", serde_json::json!({})),
+            (150, "echo", serde_json::json!({})),
+            (2, "echo", serde_json::json!({})),
+        ];
+        assert!(h.call_order(&ctx(), &bad).is_err());
+    }
+
     #[test]
     fn call_ok_emits_receipt() {
         let h = echo_host();
@@ -3305,7 +3485,7 @@ mod tests {
     }
 
     #[test]
-    fn grant_call_missing_grant_denied_never_allowed() {
+    fn grant_call_missing_denied_receipt_never_allowed() {
         let h = echo_host();
         for grant in ["", "garbage", "a.b"] {
             let e = h

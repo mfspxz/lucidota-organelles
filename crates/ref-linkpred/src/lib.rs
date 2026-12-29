@@ -606,6 +606,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "linkpred".to_string(), codon: "lp".to_string(),
         version: "1.0.0".to_string(), description: "Reference 2-hop link prediction organelle (inventory A10, A11)".to_string(),

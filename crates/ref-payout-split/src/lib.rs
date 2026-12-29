@@ -713,6 +713,7 @@ mod surface {
             }
         });
         OrganelleManifest {
+            index: 0,
             schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
             name: "payout-split".to_string(),
             codon: "ps".to_string(),

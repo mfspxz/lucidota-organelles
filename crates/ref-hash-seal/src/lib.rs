@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "hash-seal".to_string(),
         codon: "hs".to_string(),

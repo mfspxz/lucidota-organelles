@@ -22,6 +22,7 @@ fn contract(op: &str, description: &str) -> Contract {
 
 pub fn forge_manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "luci2ota-forge".to_string(),
         codon: "fg".to_string(),

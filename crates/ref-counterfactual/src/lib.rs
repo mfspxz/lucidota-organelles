@@ -85,6 +85,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "counterfactual".to_string(), codon: "cf".to_string(),
         version: "1.0.0".to_string(), description: "Reference counterfactual effects organelle (ALGOS counterfactual_effects.py port)".to_string(),

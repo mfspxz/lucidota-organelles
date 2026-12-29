@@ -72,6 +72,7 @@ mod organelle_impl {
 
     fn manifest() -> OrganelleManifest {
         OrganelleManifest {
+            index: 0,
             schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
             name: "ontology-judge".to_string(),
             codon: "oj".to_string(),

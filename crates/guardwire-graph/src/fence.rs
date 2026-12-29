@@ -449,6 +449,7 @@ pub fn manifest() -> OrganelleManifest {
         required_capability: None,
     };
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "publication-fence".to_string(),
         codon: "pf".to_string(),

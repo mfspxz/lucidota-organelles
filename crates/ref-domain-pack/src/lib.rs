@@ -89,6 +89,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "domain-pack".to_string(), codon: "do".to_string(),
         version: "1.0.0".to_string(), description: "Reference Groq domain-pack dispatch table (scripts/groq_domain_pack_dispatch.py port)".to_string(),

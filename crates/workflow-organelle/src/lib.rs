@@ -143,6 +143,11 @@ pub struct Port {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrganelleManifest {
+    /// Order-up number when the step ordered by number
+    /// (`organelle: "166"`), else 0 = ordered by name/codon.
+    /// Mirrors `organelle_manifest::OrganelleManifest::index`;
+    /// host dispatch resolves it via `call_by_index`.
+    pub index: u16,
     pub name: String,
     pub caps_provided: Vec<String>,
     /// Caps steps REQUIRE. Lowering must never claim these are provided.
@@ -420,6 +425,7 @@ pub fn lower(spec: &WorkflowSpec) -> Result<Lowered, CompileError> {
         let m = by_organelle
             .entry(s.organelle.clone())
             .or_insert_with(|| OrganelleManifest {
+                index: s.organelle.parse::<u16>().unwrap_or(0),
                 name: s.organelle.clone(),
                 caps_provided: vec![],
                 caps_required: vec![],
@@ -1719,6 +1725,18 @@ mod tests {
         }
         // Lifted spec itself lowers cleanly (round-trip closes).
         lower(&lifted.spec).unwrap();
+    }
+
+    #[test]
+    fn numeric_step_lowers_to_indexed_manifest() {
+        // Ordering by number: organelle "166" lowers with index 166;
+        // named organelles stay index 0.
+        let mut spec = demo_spec();
+        spec.steps[0].organelle = "166".into();
+        let lowered = lower(&spec).unwrap();
+        let numbered: Vec<u16> = lowered.manifests.iter().map(|m| m.index).collect();
+        assert!(numbered.contains(&166), "{numbered:?}");
+        assert_eq!(numbered.iter().filter(|i| **i == 0).count(), 2);
     }
 
     #[test]

@@ -193,6 +193,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "union-find".to_string(), codon: "uf".to_string(),
         version: "1.0.0".to_string(), description: "Reference union-find organelle: threshold clustering + connected components (inventory A22/A06)".to_string(),

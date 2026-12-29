@@ -53,6 +53,7 @@ pub fn handle_op(op:&str,input:&Value)->Result<Value,OrganelleError>{match op{
 
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "etl-flows".to_string(), codon: "e6".to_string(),
         version: "1.0.0".to_string(), description: "Reference ETL stage guard harness verdict kernels (A61 A62 A63 port)".to_string(),

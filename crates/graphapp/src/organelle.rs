@@ -42,6 +42,7 @@ const MAX_PROPOSALS: usize = 256;
 
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "graphapp".to_string(),
         codon: "gk".to_string(),

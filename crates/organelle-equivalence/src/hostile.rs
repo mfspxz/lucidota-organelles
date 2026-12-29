@@ -169,6 +169,7 @@ struct NativeOnly;
 impl Organelle for NativeOnly {
     fn manifest(&self) -> OrganelleManifest {
         OrganelleManifest {
+            index: 0,
             schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
             name: "native-only-probe".to_string(),
             codon: "nq".to_string(),
@@ -216,6 +217,7 @@ impl Organelle for VersionSkew {
             authority.required_capability = Some("vk.admin".to_string());
         }
         OrganelleManifest {
+            index: 0,
             schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
             name: "version-skew-probe".to_string(),
             codon: "vk".to_string(),
@@ -259,6 +261,7 @@ struct NestedProbe;
 impl Organelle for NestedProbe {
     fn manifest(&self) -> OrganelleManifest {
         OrganelleManifest {
+            index: 0,
             schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
             name: "nested-boundary-probe".to_string(),
             codon: "nx".to_string(),

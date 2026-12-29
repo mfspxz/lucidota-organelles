@@ -138,6 +138,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "dense-assoc".to_string(), codon: "da".to_string(),
         version: "1.0.0".to_string(), description: "Reference dense associative memory organelle (ALGOS dense_associative_memory.py port)".to_string(),

@@ -854,6 +854,7 @@ use std::sync::Arc;
 #[cfg(feature = "organelle")]
 fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "code-graph-parse".to_string(),
         codon: "cg".to_string(),

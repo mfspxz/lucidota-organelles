@@ -84,6 +84,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 }
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "bm25".to_string(), codon: "bm".to_string(),
         version: "1.0.0".to_string(), description: "BM25 ranking + Robertson IDF (Robertson & Zaragoza)".to_string(),
         contracts: vec![Contract { op: "rank".to_string(), description: "Rank documents against a query by exact BM25".to_string(), input_schema: serde_json::json!({"type":"object"}), mutation_class: None, required_capability: None },

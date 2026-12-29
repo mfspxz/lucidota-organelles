@@ -1134,6 +1134,7 @@ fn manifest() -> OrganelleManifest {
     let read = Some(MutationClass::ReadOnly);
     let cap = Some("breaker.quota".to_string());
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "breaker-quota".to_string(),
         codon: "bq".to_string(),

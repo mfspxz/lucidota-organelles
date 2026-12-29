@@ -70,6 +70,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 }
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "subjective-logic".to_string(), codon: "sj".to_string(),
         version: "1.0.0".to_string(), description: "Josang subjective logic: cumulative fusion, trust discounting".to_string(),
         contracts: vec![Contract { op: "fuse".to_string(), description: "Cumulative fusion of two binomial opinions".to_string(), input_schema: serde_json::json!({"type":"object","required":["a","b"]}), mutation_class: None, required_capability: None },

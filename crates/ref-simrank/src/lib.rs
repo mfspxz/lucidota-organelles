@@ -128,6 +128,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 }
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "simrank".to_string(), codon: "sp".to_string(),
         version: "1.0.0".to_string(), description: "SimRank structural-context similarity: exact fixed point over in-neighbourhoods, pair scores and top-k".to_string(),
         contracts: vec![Contract { op: "similarity".to_string(), description: "SimRank pair similarities (all pairs or requested pairs) at decay C".to_string(), input_schema: serde_json::json!({"type":"object","required":["edges"]}), mutation_class: None, required_capability: None },

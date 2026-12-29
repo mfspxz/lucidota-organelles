@@ -53,6 +53,7 @@ impl Organelle for Probe {
 
 fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "crash-probe".to_string(),
         codon: "cp".to_string(),

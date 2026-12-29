@@ -25,6 +25,7 @@ use std::sync::{
 
 fn manifest(codon: &str, op: &str, required_cap: &str, granted: Vec<String>) -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: format!("test-{codon}"),
         codon: codon.to_string(),

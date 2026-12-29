@@ -62,6 +62,7 @@ pub enum HashOutput {
 
 fn base_manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "typed-hash".to_string(),
         codon: CODON.to_string(),

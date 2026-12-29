@@ -959,6 +959,7 @@ fn manifest() -> OrganelleManifest {
     });
     let read = Some(MutationClass::ReadOnly);
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "edge-worker-shell".to_string(),
         codon: "ew".to_string(),

@@ -54,6 +54,7 @@ pub fn handle_op(op:&str,input:&Value)->Result<Value,OrganelleError>{
 
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "bounded-capture".to_string(), codon: "bt".to_string(),
         version: "1.0.0".to_string(), description: "Bounded capture: middle truncation with explicit loss metadata + sha256 (straitjacket.bounded-stream-capture)".to_string(),
         contracts: vec![Contract { op: "capture".to_string(), description: "truncate middle to bound with loss marker".to_string(), input_schema: serde_json::json!({"type":"object"}), mutation_class: None, required_capability: None },

@@ -1271,6 +1271,7 @@ fn manifest() -> OrganelleManifest {
         "run_id": {"type": "string", "minLength": 1}
     });
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "mem0-client".to_string(),
         codon: "m0".to_string(),

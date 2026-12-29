@@ -160,6 +160,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 }
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "temporal-network".to_string(), codon: "te".to_string(),
         version: "1.0.0".to_string(), description: "Temporal network analysis: earliest-arrival time-respecting paths and temporal reachability vs static".to_string(),
         contracts: vec![Contract { op: "earliest_arrival".to_string(), description: "Earliest arrival via time-respecting path (waiting allowed, FIFO)".to_string(), input_schema: serde_json::json!({"type":"object","required":["events","source","target","start_time"]}), mutation_class: None, required_capability: None },

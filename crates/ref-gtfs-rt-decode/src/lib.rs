@@ -823,6 +823,7 @@ fn manifest() -> OrganelleManifest {
         }
     });
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "gtfs-rt-decode".to_string(),
         codon: "gd".to_string(),

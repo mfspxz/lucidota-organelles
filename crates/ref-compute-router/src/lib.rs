@@ -287,6 +287,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "compute-router".to_string(), codon: "cx".to_string(),
         version: "1.0.0".to_string(), description: "Reference deterministic lexicographic compute router (compute/router.py port)".to_string(),

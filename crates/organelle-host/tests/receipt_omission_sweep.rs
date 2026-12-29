@@ -57,6 +57,7 @@ fn host() -> Arc<Host> {
     let h = Host::new();
     h.register(Arc::new(Sweep {
         manifest: OrganelleManifest {
+            index: 0,
             schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
             name: "sweep".to_string(),
             codon: "sw".to_string(),

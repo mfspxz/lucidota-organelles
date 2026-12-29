@@ -53,6 +53,7 @@ pub fn handle_op(op:&str,input:&Value)->Result<Value,OrganelleError>{
 
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "simhash".to_string(), codon: "sx".to_string(),
         version: "1.0.0".to_string(), description: "SimHash fingerprint + Hamming distance (Charikar 2002)".to_string(),
         contracts: vec![Contract { op: "fingerprint".to_string(), description: "64-bit SimHash of weighted features".to_string(), input_schema: serde_json::json!({"type":"object"}), mutation_class: None, required_capability: None },

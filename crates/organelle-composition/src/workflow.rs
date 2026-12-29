@@ -20,6 +20,7 @@ use workflow_organelle::{evaluate_preset, preset_by_id, DebtLedger, RunMetrics, 
 fn manifest() -> OrganelleManifest {
     let metric = serde_json::json!({"type": "integer", "minimum": 0});
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "workflow".to_string(),
         codon: "wf".to_string(),

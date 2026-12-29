@@ -83,6 +83,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 }
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "lof".to_string(), codon: "lo".to_string(),
         version: "1.0.0".to_string(), description: "Local Outlier Factor (Breunig et al. 2000), exact euclidean".to_string(),
         contracts: vec![Contract { op: "score".to_string(), description: "LOF score for every point".to_string(), input_schema: serde_json::json!({"type":"object","required":["points","k"]}), mutation_class: None, required_capability: None },

@@ -125,6 +125,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "epistemic".to_string(), codon: "ec".to_string(),
         version: "1.0.0".to_string(), description: "Reference epistemic certainty organelle (ALGOS epistemic_certainty.py port)".to_string(),

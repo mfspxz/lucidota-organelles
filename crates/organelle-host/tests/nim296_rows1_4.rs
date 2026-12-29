@@ -78,6 +78,7 @@ struct Probe {
 }
 fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "nim296-probe".into(),
         codon: "np".into(),

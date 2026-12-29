@@ -18,6 +18,7 @@ struct Probe {
 
 fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "probe".to_string(),
         codon: "pb".to_string(),

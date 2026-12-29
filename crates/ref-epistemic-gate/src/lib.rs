@@ -62,6 +62,7 @@ mod organelle_impl {
 
     fn manifest() -> OrganelleManifest {
         OrganelleManifest {
+            index: 0,
             schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
             name: "epistemic-gate".to_string(),
             codon: "eg".to_string(),

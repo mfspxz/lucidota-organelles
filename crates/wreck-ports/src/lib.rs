@@ -104,6 +104,7 @@ fn manifest_base(
     transports: Vec<Transport>,
 ) -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: name.to_string(),
         codon: codon.to_string(),

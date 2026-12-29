@@ -89,7 +89,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 }
 fn contract(op: &str, d: &str) -> Contract { Contract { op: op.into(), description: d.into(), input_schema: json!({"type":"object"}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None } }
 pub fn manifest() -> OrganelleManifest {
-    OrganelleManifest { schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "fabric-records".to_string(), codon: "fr".to_string(), version: "0.1.0".to_string(),
+    OrganelleManifest { index: 0, schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "fabric-records".to_string(), codon: "fr".to_string(), version: "0.1.0".to_string(),
         description: "fabric-records WAL receipt commit (evidence-required, replay-verified), hash-chained event log, content store, git policy (registry row 51); git-CLI inspector not exposed".to_string(),
         contracts: vec![contract("receipt_commit","begin+evidence+commit in fresh WAL, reopen-replay, report receipt (commit without evidence rejected by library)"),
             contract("event_chain","append events to hash-chained log, verify, from_records round-trip"),

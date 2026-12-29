@@ -599,6 +599,7 @@ fn manifest() -> OrganelleManifest {
     let write = Some(MutationClass::Write);
     let read = Some(MutationClass::ReadOnly);
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "replay-registry".to_string(),
         codon: "rr".to_string(),

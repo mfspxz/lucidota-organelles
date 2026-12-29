@@ -40,6 +40,7 @@ struct Corr {
 
 fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "corr".to_string(),
         codon: "co".to_string(),

@@ -150,6 +150,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 }
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "beta-record-linkage".to_string(), codon: "sa".to_string(),
         version: "1.0.0".to_string(), description: "Sadinle beta record linkage conjugate core: Beta posterior/predictive/credible interval, beta-binomial marginal, m/u field evidence".to_string(),
         contracts: vec![Contract { op: "posterior".to_string(), description: "Beta-Bernoulli conjugate posterior with credible interval and predictive".to_string(), input_schema: serde_json::json!({"type":"object","required":["alpha","beta","matches","nonmatches"]}), mutation_class: None, required_capability: None },

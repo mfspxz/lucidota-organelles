@@ -48,6 +48,7 @@ mod organelle_impl {
 
     fn manifest() -> OrganelleManifest {
         OrganelleManifest {
+            index: 0,
             schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
             name: "template-engine".to_string(),
             codon: "tj".to_string(),

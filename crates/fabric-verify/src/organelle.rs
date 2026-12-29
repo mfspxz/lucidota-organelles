@@ -54,7 +54,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 }
 fn contract(op: &str, d: &str) -> Contract { Contract { op: op.into(), description: d.into(), input_schema: json!({"type":"object"}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None } }
 pub fn manifest() -> OrganelleManifest {
-    OrganelleManifest { schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "fabric-verify".to_string(), codon: "fv".to_string(), version: "0.1.0".to_string(),
+    OrganelleManifest { index: 0, schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "fabric-verify".to_string(), codon: "fv".to_string(), version: "0.1.0".to_string(),
         description: "fabric-verify DSSE/in-toto parse (signatures NOT verified), coverage, normalize, redact (registry row 54); subprocess exec not exposed".to_string(),
         contracts: vec![contract("parse_statement","parse in-toto statement JSON + digest"),
             contract("parse_dsse","parse DSSE envelope, decode payload statement, key ids recorded not verified"),

@@ -10,6 +10,33 @@
 //! [`validate_manifest`] — fail-closed at the boundary.
 
 use serde::{Deserialize, Serialize};
+
+fn is_zero_u16(v: &u16) -> bool {
+    *v == 0
+}
+
+/// Parse an order-up sequence (`"1-150-2-2-166-7-14-5"`) into
+/// organelle indices. Duplicates are legal (order the same
+/// component twice). `0`, empty segments, non-numeric segments,
+/// and values above `u16::MAX` are refused — an order that cannot
+/// name a component must fail before anything executes.
+pub fn parse_order_sequence(s: &str) -> Result<Vec<u16>, String> {
+    if s.trim().is_empty() {
+        return Err("empty order sequence".to_string());
+    }
+    s.split('-')
+        .map(|seg| {
+            let seg = seg.trim();
+            let n: u32 = seg
+                .parse()
+                .map_err(|_| format!("invalid order segment {seg:?}"))?;
+            if n == 0 || n > u16::MAX as u32 {
+                return Err(format!("order index {n} out of range 1..=65535"));
+            }
+            Ok(n as u16)
+        })
+        .collect()
+}
 use serde_json::{Map, Value};
 
 pub mod painprev;
@@ -437,6 +464,14 @@ pub struct OrganelleManifest {
     pub name: String,
     /// 2-char dispatch codon, e.g. "kv". Token-efficient, per his design.
     pub codon: String,
+    /// Order-up number: the integer an operator orders this organelle
+    /// by (`1-150-2-2-166-7-14-5`). `0` = unnumbered (the pre-index
+    /// default; absent in JSON, so old manifests parse unchanged).
+    /// A non-zero index must be unique within a host — the host
+    /// refuses a second organelle claiming it, and refuses a new
+    /// version that renumbers an already-numbered organelle.
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub index: u16,
     /// Semver of the organelle implementation.
     pub version: String,
     pub description: String,
@@ -465,6 +500,11 @@ impl OrganelleManifest {
 
     pub fn contract(&self, op: &str) -> Option<&Contract> {
         self.contracts.iter().find(|c| c.op == op)
+    }
+
+    /// The order-up number, if this organelle declares one.
+    pub fn order_number(&self) -> Option<u16> {
+        (self.index != 0).then_some(self.index)
     }
 
     /// This manifest's versioned tool identity (C6): the fully
@@ -909,6 +949,7 @@ pub fn manifest_json_schema() -> Value {
             "schema_version": {"type": "string", "const": MANIFEST_SCHEMA_VERSION},
             "name": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,63}$"},
             "codon": {"type": "string", "pattern": "^[a-z0-9]{2}$"},
+            "index": {"type": "integer", "minimum": 0, "maximum": 65535},
             "version": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"},
             "description": {"type": "string", "minLength": 1},
             "contracts": {
@@ -1412,6 +1453,53 @@ mod tests {
         let (mc2, cap2) = m.authority_for("get");
         assert_eq!(mc2, MutationClass::ReadOnly);
         assert_eq!(cap2, None);
+    }
+
+    #[test]
+    fn index_absent_is_unnumbered_and_omitted_on_serialize() {
+        // Pre-index manifests parse unchanged: absent index = 0.
+        let m = validate_manifest_json(&good_manifest_json()).expect("must validate");
+        assert_eq!(m.index, 0);
+        assert_eq!(m.order_number(), None);
+        let v = serde_json::to_value(&m).unwrap();
+        assert!(v.get("index").is_none(), "0 must not serialize: {v}");
+    }
+
+    #[test]
+    fn index_roundtrips_and_out_of_range_rejected() {
+        let mut v = good_manifest_json();
+        v["index"] = serde_json::json!(166);
+        let m = validate_manifest_json(&v).expect("numbered manifest validates");
+        assert_eq!(m.order_number(), Some(166));
+        assert_eq!(
+            serde_json::to_value(&m).unwrap()["index"],
+            serde_json::json!(166)
+        );
+        for bad in [
+            serde_json::json!(65536),
+            serde_json::json!(-1),
+            serde_json::json!("166"),
+        ] {
+            let mut v = good_manifest_json();
+            v["index"] = bad;
+            assert!(validate_manifest_json(&v).is_err(), "index must be u16");
+        }
+        let s = manifest_json_schema();
+        assert_eq!(
+            s["properties"]["index"]["maximum"],
+            serde_json::json!(65535)
+        );
+    }
+
+    #[test]
+    fn parse_order_sequence_accepts_duplicates_rejects_garbage() {
+        assert_eq!(
+            parse_order_sequence("1-150-2-2-166-7-14-5").unwrap(),
+            vec![1, 150, 2, 2, 166, 7, 14, 5]
+        );
+        for bad in ["", "0", "1-0-2", "1--2", "a-b", "65536", "1-"] {
+            assert!(parse_order_sequence(bad).is_err(), "{bad:?} must refuse");
+        }
     }
 
     #[test]

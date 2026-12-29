@@ -78,6 +78,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "voronoi".to_string(), codon: "vo".to_string(),
         version: "1.0.0".to_string(), description: "Reference Voronoi assignment organelle (ALGOS voronoi_partition.py port)".to_string(),

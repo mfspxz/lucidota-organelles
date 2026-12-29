@@ -351,6 +351,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "leader-election".to_string(), codon: "le".to_string(),
         version: "1.0.0".to_string(), description: "Reference distributed leader election organelle (ALGOS distributed_leader_election.py port)".to_string(),

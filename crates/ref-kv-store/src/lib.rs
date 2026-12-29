@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 
 fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "kv-store".to_string(),
         codon: "kv".to_string(),

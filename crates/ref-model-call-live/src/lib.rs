@@ -2739,6 +2739,7 @@ where
 #[cfg(feature = "organelle")]
 fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "model-call-live".to_string(),
         codon: "ml".to_string(),

@@ -237,6 +237,7 @@ use std::sync::{Arc, Mutex};
 
 fn manifest() -> OrganelleManifest {
     OrganelleManifest {
+        index: 0,
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "truth-store".to_string(),
         codon: "ts".to_string(),

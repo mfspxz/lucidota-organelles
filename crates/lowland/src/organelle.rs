@@ -114,7 +114,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 }
 fn contract(op: &str, d: &str) -> Contract { Contract { op: op.into(), description: d.into(), input_schema: json!({"type":"object"}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None } }
 pub fn manifest() -> OrganelleManifest {
-    OrganelleManifest { schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "lowland".to_string(), codon: "lw".to_string(), version: "0.1.0".to_string(),
+    OrganelleManifest { index: 0, schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "lowland".to_string(), codon: "lw".to_string(), version: "0.1.0".to_string(),
         description: "lowland boundary enforcement: claim gates vs pinned anchor, strict record symmetry, torn-tail verdict, strict hex key decode (length only), recovery score (registry row 188)".to_string(),
         contracts: vec![contract("validate_claim","claim+embedded anchor+evidence vs caller-pinned anchor; empty claim/evidence or anchor mismatch never proven; signature check is caller-supplied set membership (no crypto in lowland)"),
             contract("validate_record","writer/reader symmetry: both forms strict schema:1 record objects, structurally equal"),

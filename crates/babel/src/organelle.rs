@@ -78,7 +78,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 }
 fn contract(op: &str, d: &str) -> Contract { Contract { op: op.into(), description: d.into(), input_schema: json!({"type":"object"}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None } }
 pub fn manifest() -> OrganelleManifest {
-    OrganelleManifest { schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "babel".to_string(), codon: "bb".to_string(), version: "0.1.0".to_string(),
+    OrganelleManifest { index: 0, schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "babel".to_string(), codon: "bb".to_string(), version: "0.1.0".to_string(),
         description: "babel metamorphic representation gate: check one graph/subject/transform/seed, batch gate verdict, cycle oracle vs DFS agreement, catalog (registry row 184); CLI batch file runner not exposed".to_string(),
         contracts: vec![contract("check","metamorphic check: built-in graph + subject + transform + seed -> verdict/residual/detail"),
             contract("gate_verdict","batch acceptance gate verdict + exit code (empty/vacuous/missing-gate batches fail)"),
