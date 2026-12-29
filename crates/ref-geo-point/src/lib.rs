@@ -79,7 +79,8 @@ fn haversine_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     let dlon = (lon2 - lon1).to_radians();
     let a = (dlat / 2.0).sin().powi(2)
         + lat1.to_radians().cos() * lat2.to_radians().cos() * (dlon / 2.0).sin().powi(2);
-    2.0 * EARTH_M * a.sqrt().asin()
+    // Clamp: fp rounding can push `a` marginally past 1 near antipodes.
+    2.0 * EARTH_M * a.clamp(0.0, 1.0).sqrt().asin()
 }
 
 impl Organelle for GeoPoint {
@@ -94,17 +95,33 @@ impl Organelle for GeoPoint {
         op: &str,
         input: Value,
     ) -> Result<Value, OrganelleError> {
-        let f = |k: &str| input[k].as_f64().unwrap_or(0.0);
+        // Wave27: direct handle must not default missing/mistyped
+        // coordinates to 0.0 or accept out-of-range values the schema
+        // would reject.
+        let coord = |k: &str, lo: f64, hi: f64| -> Result<f64, OrganelleError> {
+            input
+                .get(k)
+                .and_then(|v| v.as_f64())
+                .filter(|x| x.is_finite() && *x >= lo && *x <= hi)
+                .ok_or_else(|| {
+                    OrganelleError::failed(format!("{k} must be a number in [{lo}, {hi}]"))
+                })
+        };
+        let lat = |k: &str| coord(k, -90.0, 90.0);
+        let lon = |k: &str| coord(k, -180.0, 180.0);
         match op {
             "distance" => {
-                let m = haversine_m(f("lat1"), f("lon1"), f("lat2"), f("lon2"));
+                let m = haversine_m(lat("lat1")?, lon("lon1")?, lat("lat2")?, lon("lon2")?);
                 Ok(serde_json::json!({"meters": m}))
             }
             "in_bbox" => {
-                let inside = f("lat") >= f("min_lat")
-                    && f("lat") <= f("max_lat")
-                    && f("lon") >= f("min_lon")
-                    && f("lon") <= f("max_lon");
+                let (la, lo) = (lat("lat")?, lon("lon")?);
+                let (min_lat, max_lat) = (lat("min_lat")?, lat("max_lat")?);
+                let (min_lon, max_lon) = (lon("min_lon")?, lon("max_lon")?);
+                if min_lat > max_lat || min_lon > max_lon {
+                    return Err(OrganelleError::failed("bbox min must not exceed max"));
+                }
+                let inside = la >= min_lat && la <= max_lat && lo >= min_lon && lo <= max_lon;
                 Ok(serde_json::json!({"inside": inside}))
             }
             _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),

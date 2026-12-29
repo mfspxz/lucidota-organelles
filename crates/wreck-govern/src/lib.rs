@@ -27,10 +27,72 @@ use wreck_protocol::{ChangeClaim, Sha};
 // ---------------------------------------------------------------------------
 
 fn str_in(v: &Value, key: &str) -> Result<String, OrganelleError> {
-    v.get(key)
+    let s = v
+        .get(key)
         .and_then(|x| x.as_str())
-        .map(|s| s.to_string())
-        .ok_or_else(|| OrganelleError::failed(format!("missing string field {key:?}")))
+        .ok_or_else(|| OrganelleError::failed(format!("missing string field {key:?}")))?;
+    if s.len() > 100_000 {
+        return Err(failed(format!("string field {key:?} exceeds 100000 chars")));
+    }
+    Ok(s.to_string())
+}
+
+/// Wave27: optional fields keep their absent defaults, but a present
+/// mistyped/oversized value is an error, never a silent default.
+fn opt_merged(input: &Value) -> Result<HashSet<String>, OrganelleError> {
+    match input.get("merged") {
+        None => Ok(HashSet::new()),
+        Some(v) => {
+            let arr = v
+                .as_array()
+                .ok_or_else(|| failed("merged must be an array of strings".to_string()))?;
+            if arr.len() > 100_000 {
+                return Err(failed("merged exceeds 100000 entries".to_string()));
+            }
+            let mut out = HashSet::new();
+            for e in arr {
+                let s = e
+                    .as_str()
+                    .ok_or_else(|| failed("merged must be an array of strings".to_string()))?;
+                if s.len() > 4096 {
+                    return Err(failed("merged entry exceeds 4096 chars".to_string()));
+                }
+                out.insert(s.to_string());
+            }
+            Ok(out)
+        }
+    }
+}
+
+fn opt_in_flight(input: &Value) -> Result<Vec<ChangeView>, OrganelleError> {
+    match input.get("in_flight") {
+        None => Ok(Vec::new()),
+        Some(v) => {
+            let arr = v
+                .as_array()
+                .ok_or_else(|| failed("in_flight must be an array".to_string()))?;
+            if arr.len() > 10_000 {
+                return Err(failed("in_flight exceeds 10000 entries".to_string()));
+            }
+            serde_json::from_value(v.clone())
+                .map_err(|e| failed(format!("in_flight deserialize: {e}")))
+        }
+    }
+}
+
+fn opt_ts(input: &Value) -> Result<String, OrganelleError> {
+    match input.get("ts") {
+        None => Ok(String::new()),
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| failed("ts must be a string".to_string()))?;
+            if s.len() > 128 {
+                return Err(failed("ts exceeds 128 chars".to_string()));
+            }
+            Ok(s.to_string())
+        }
+    }
 }
 
 fn failed(s: String) -> OrganelleError {
@@ -190,6 +252,11 @@ impl Organelle for GovernOrganelle {
     ) -> Result<Value, OrganelleError> {
         match op {
             "propose" => {
+                if str_in(&input, "agent_id")?.trim().is_empty()
+                    || str_in(&input, "task_id")?.trim().is_empty()
+                {
+                    return Err(failed("agent_id and task_id must be non-empty".to_string()));
+                }
                 let claim = ChangeClaim::propose(
                     &str_in(&input, "change_id")?,
                     &str_in(&input, "agent_id")?,
@@ -221,10 +288,7 @@ impl Organelle for GovernOrganelle {
                         .get("policy")
                         .ok_or_else(|| failed("missing policy".to_string()))?,
                 )?;
-                let merged: HashSet<String> = input
-                    .get("merged")
-                    .and_then(|v| serde_json::from_value(v.clone()).ok())
-                    .unwrap_or_default();
+                let merged = opt_merged(&input)?;
                 let conflicts = wreck_graph::classify(&a, &b, &merged, &policy);
                 to_json(&conflicts)
             }
@@ -239,19 +303,9 @@ impl Organelle for GovernOrganelle {
                         .get("view")
                         .ok_or_else(|| failed("missing view".to_string()))?,
                 )?;
-                let in_flight: Vec<ChangeView> = input
-                    .get("in_flight")
-                    .and_then(|v| serde_json::from_value(v.clone()).ok())
-                    .unwrap_or_default();
-                let merged: HashSet<String> = input
-                    .get("merged")
-                    .and_then(|v| serde_json::from_value(v.clone()).ok())
-                    .unwrap_or_default();
-                let ts = input
-                    .get("ts")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
+                let in_flight = opt_in_flight(&input)?;
+                let merged = opt_merged(&input)?;
+                let ts = opt_ts(&input)?;
                 let policy = self
                     .canon
                     .lock()
@@ -299,7 +353,8 @@ impl Organelle for GovernOrganelle {
                 self.canon
                     .lock()
                     .map_err(|_| failed("canon lock poisoned".to_string()))?
-                    .insert(rule);
+                    .try_insert(rule)
+                    .map_err(failed)?;
                 Ok(serde_json::json!({"inserted": id}))
             }
             "canon_get" => {

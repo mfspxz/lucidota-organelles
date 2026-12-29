@@ -73,11 +73,39 @@ impl Organelle for ScrapeExtract {
         if op != "extract" {
             return Err(OrganelleError::not_found(format!("unknown op {op}")));
         }
-        let url = input["url"].as_str().unwrap_or("");
+        // Wave27: validate before egress; absent optional fields keep
+        // defaults (5000ms / 1MiB), present mistyped/out-of-range values
+        // (schema bounds) are errors, never silent defaults. Direct
+        // handle bypasses the host schema gate.
+        let url = input
+            .get("url")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| OrganelleError::failed("missing string field \"url\""))?;
+        if url.len() > 8192 || !url.starts_with("http://") || url.len() < 8 {
+            return Err(OrganelleError::failed(
+                "url must be an http:// URL of at most 8192 chars",
+            ));
+        }
+        let timeout_ms = match input.get("timeout_ms") {
+            None => 5000,
+            Some(v) => v
+                .as_u64()
+                .filter(|t| (1..=30_000).contains(t))
+                .ok_or_else(|| {
+                    OrganelleError::failed("timeout_ms must be an integer in 1..=30000")
+                })?,
+        };
+        let max_bytes = match input.get("max_bytes") {
+            None => 1_048_576usize,
+            Some(v) => v
+                .as_u64()
+                .filter(|t| (1..=10_000_000).contains(t))
+                .ok_or_else(|| {
+                    OrganelleError::failed("max_bytes must be an integer in 1..=10000000")
+                })? as usize,
+        };
         // P1 lane 3: host egress policy gates the fetch (default deny).
         host.approve_egress(url)?;
-        let timeout_ms = input["timeout_ms"].as_u64().unwrap_or(5000);
-        let max_bytes = input["max_bytes"].as_u64().unwrap_or(1_048_576) as usize;
         let r = ref_common::http_get(url, timeout_ms, max_bytes)
             .map_err(|e| OrganelleError::failed(e.to_string()))?;
         let html = String::from_utf8_lossy(&r.body);

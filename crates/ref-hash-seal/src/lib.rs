@@ -58,6 +58,36 @@ pub struct HashSeal {
     manifest: OrganelleManifest,
 }
 
+/// Wave27: bound data before recursive canonical hashing (depth/node
+/// caps, iterative walk). Explicit null remains valid data.
+fn check_data(v: &Value) -> Result<(), OrganelleError> {
+    let mut stack: Vec<(&Value, usize)> = vec![(v, 0)];
+    let mut nodes = 0usize;
+    while let Some((cur, depth)) = stack.pop() {
+        nodes += 1;
+        if nodes > 100_000 {
+            return Err(OrganelleError::failed("data exceeds 100000 nodes"));
+        }
+        if depth > 128 {
+            return Err(OrganelleError::failed("data exceeds depth 128"));
+        }
+        match cur {
+            Value::Array(a) => stack.extend(a.iter().map(|e| (e, depth + 1))),
+            Value::Object(o) => stack.extend(o.values().map(|e| (e, depth + 1))),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn data_in(input: &Value) -> Result<&Value, OrganelleError> {
+    let d = input
+        .get("data")
+        .ok_or_else(|| OrganelleError::failed("missing field \"data\""))?;
+    check_data(d)?;
+    Ok(d)
+}
+
 pub fn organelle() -> Arc<dyn Organelle> {
     Arc::new(HashSeal {
         manifest: manifest(),
@@ -78,7 +108,7 @@ impl Organelle for HashSeal {
     ) -> Result<Value, OrganelleError> {
         match op {
             "seal" => {
-                let digest = organelle_manifest::hash_value_checked(&input["data"])
+                let digest = organelle_manifest::hash_value_checked(data_in(&input)?)
                     .map_err(|e| OrganelleError::failed(format!("seal refused: {e}")))?;
                 Ok(serde_json::json!({
                     "sha256": digest,
@@ -86,9 +116,19 @@ impl Organelle for HashSeal {
                 }))
             }
             "verify" => {
-                let digest = organelle_manifest::hash_value_checked(&input["data"])
+                let digest = organelle_manifest::hash_value_checked(data_in(&input)?)
                     .map_err(|e| OrganelleError::failed(format!("verify refused: {e}")))?;
-                let claimed = input["sha256"].as_str().unwrap_or("");
+                let claimed = input
+                    .get("sha256")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| {
+                        s.len() == 64
+                            && s.bytes()
+                                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    })
+                    .ok_or_else(|| {
+                        OrganelleError::failed("sha256 must be 64 lowercase hex chars")
+                    })?;
                 Ok(serde_json::json!({
                     "match": digest == claimed,
                     "computed": digest,

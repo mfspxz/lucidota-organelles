@@ -82,8 +82,19 @@ impl Organelle for TextTransform {
         if op != "transform" {
             return Err(OrganelleError::not_found(format!("unknown op {op}")));
         }
-        let text = input["text"].as_str().unwrap_or("");
-        let mode = input["mode"].as_str().unwrap_or("");
+        // Wave27: direct handle must not silently default missing/mistyped
+        // required fields to "" (host schema gate is bypassable direct).
+        let text = input
+            .get("text")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| OrganelleError::failed("missing string field \"text\""))?;
+        if text.len() > 1_000_000 {
+            return Err(OrganelleError::failed("text exceeds 1000000 bytes"));
+        }
+        let mode = input
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| OrganelleError::failed("missing string field \"mode\""))?;
         let result = match mode {
             "upper" => Value::String(text.to_uppercase()),
             "lower" => Value::String(text.to_lowercase()),

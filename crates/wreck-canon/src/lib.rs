@@ -48,16 +48,71 @@ impl CanonStore {
         CanonStore::default()
     }
 
-    pub fn insert(&mut self, rule: CanonRule) {
+    /// Append-only insert: a duplicate id, an invalid rule, a
+    /// self-supersession, or a supersession cycle is refused — history
+    /// is never silently rewritten (wave27). Forward references
+    /// (superseding a not-yet-present id) remain allowed.
+    pub fn try_insert(&mut self, rule: CanonRule) -> Result<(), String> {
+        if rule.id.is_empty() || rule.id.len() > 256 {
+            return Err("wreck-canon: rule id must be 1..=256 chars".into());
+        }
+        if rule.statement.trim().is_empty() || rule.statement.len() > 100_000 {
+            return Err("wreck-canon: rule statement must be non-blank, <=100000 chars".into());
+        }
+        if rule.authority.trim().is_empty() || rule.authority.len() > 100_000 {
+            return Err("wreck-canon: rule authority must be non-blank, <=100000 chars".into());
+        }
+        if rule.created.is_empty() || rule.created.len() > 256 {
+            return Err("wreck-canon: rule created must be 1..=256 chars".into());
+        }
+        if rule.contract_file_patterns.len() > 1000
+            || rule
+                .contract_file_patterns
+                .iter()
+                .any(|p| p.is_empty() || p.len() > 4096)
+        {
+            return Err("wreck-canon: contract_file_patterns must be <=1000 non-empty patterns <=4096 chars".into());
+        }
+        if self.rules.contains_key(&rule.id) {
+            return Err(format!("wreck-canon: duplicate rule id {:?}", rule.id));
+        }
+        // Walk the supersession chain from the new rule; reaching its own
+        // id means self-supersession or a cycle (both would silently
+        // deactivate every rule in the loop).
+        let mut cur = rule.supersedes.as_deref();
+        let mut hops = 0usize;
+        while let Some(id) = cur {
+            if id == rule.id {
+                return Err(format!("wreck-canon: supersession cycle at {:?}", rule.id));
+            }
+            hops += 1;
+            if hops > self.rules.len() + 1 {
+                return Err("wreck-canon: supersession chain too long".into());
+            }
+            cur = self.rules.get(id).and_then(|r| r.supersedes.as_deref());
+        }
         self.rules.insert(rule.id.clone(), rule);
+        Ok(())
+    }
+
+    /// Legacy infallible insert: invalid/duplicate rules are refused
+    /// (first rule wins) instead of overwriting history.
+    pub fn insert(&mut self, rule: CanonRule) {
+        let _ = self.try_insert(rule);
     }
 
     pub fn from_json(json: &str) -> Result<Self, String> {
+        if json.len() > 10_000_000 {
+            return Err("wreck-canon: json exceeds 10000000 bytes".into());
+        }
         let rules: Vec<CanonRule> =
             serde_json::from_str(json).map_err(|e| format!("wreck-canon: {}", e))?;
+        if rules.len() > 100_000 {
+            return Err("wreck-canon: more than 100000 rules".into());
+        }
         let mut s = CanonStore::new();
         for r in rules {
-            s.insert(r);
+            s.try_insert(r)?;
         }
         Ok(s)
     }
