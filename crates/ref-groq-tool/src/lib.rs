@@ -9,80 +9,167 @@ use serde_json::Value;
 use std::sync::Arc;
 
 #[allow(dead_code)]
-fn err(msg: impl Into<String>) -> OrganelleError { OrganelleError::new("rejected", msg) }
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("number array required"))?
-        .iter().map(|x| x.as_f64().filter(|f| f.is_finite())
-            .ok_or_else(|| err("finite numbers required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("number array required"))?
+        .iter()
+        .map(|x| {
+            x.as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| err("finite numbers required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key].as_f64().filter(|f| f.is_finite())
+    input[key]
+        .as_f64()
+        .filter(|f| f.is_finite())
         .ok_or_else(|| err(format!("{key} required (finite number)")))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
-    if input.get(key).is_none() { Ok(default) } else { num(input, key) }
+    if input.get(key).is_none() {
+        Ok(default)
+    } else {
+        num(input, key)
+    }
 }
 #[allow(dead_code)]
 fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     let a = f64_list(v)?;
-    if a.len() != 2 { return Err(err("point must be [x, y]")); }
+    if a.len() != 2 {
+        return Err(err("point must be [x, y]"));
+    }
     Ok((a[0], a[1]))
 }
 
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("string array required"))?
-        .iter().map(|x| x.as_str().map(String::from)
-            .ok_or_else(|| err("string array required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("string array required"))?
+        .iter()
+        .map(|x| {
+            x.as_str()
+                .map(String::from)
+                .ok_or_else(|| err("string array required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key].as_str().map(String::from)
+    input[key]
+        .as_str()
+        .map(String::from)
         .ok_or_else(|| err(format!("{key} required (string)")))
 }
 #[allow(dead_code)]
 fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
-    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 const ROUTE_CHAINS: [(&str, &[&str]); 6] = [
-    ("scout", &["qwen/qwen3-32b", "openai/gpt-oss-120b", "llama-3.3-70b-versatile"]),
-    ("json", &["qwen/qwen3-32b", "openai/gpt-oss-120b", "llama-3.3-70b-versatile"]),
-    ("code", &["qwen/qwen3-32b", "openai/gpt-oss-120b", "llama-3.3-70b-versatile"]),
-    ("reason", &["openai/gpt-oss-120b", "qwen/qwen3-32b", "llama-3.3-70b-versatile"]),
-    ("critic", &["openai/gpt-oss-120b", "qwen/qwen3-32b", "llama-3.3-70b-versatile"]),
-    ("fallback", &["llama-3.3-70b-versatile"])
+    (
+        "scout",
+        &[
+            "qwen/qwen3-32b",
+            "openai/gpt-oss-120b",
+            "llama-3.3-70b-versatile",
+        ],
+    ),
+    (
+        "json",
+        &[
+            "qwen/qwen3-32b",
+            "openai/gpt-oss-120b",
+            "llama-3.3-70b-versatile",
+        ],
+    ),
+    (
+        "code",
+        &[
+            "qwen/qwen3-32b",
+            "openai/gpt-oss-120b",
+            "llama-3.3-70b-versatile",
+        ],
+    ),
+    (
+        "reason",
+        &[
+            "openai/gpt-oss-120b",
+            "qwen/qwen3-32b",
+            "llama-3.3-70b-versatile",
+        ],
+    ),
+    (
+        "critic",
+        &[
+            "openai/gpt-oss-120b",
+            "qwen/qwen3-32b",
+            "llama-3.3-70b-versatile",
+        ],
+    ),
+    ("fallback", &["llama-3.3-70b-versatile"]),
 ];
 const SYSTEM_PROMPTS: [(&str, &str); 6] = [
-    ("scout", "You are a fast scout. Return terse, structured findings. Be direct."),
-    ("json", "You return valid JSON only. No prose. No markdown fences."),
-    ("code", "You are a senior systems engineer. Return working code with brief explanation."),
-    ("reason", "You are a deep reasoning judge. Think step by step. Be adversarial."),
-    ("critic", "You are an adversarial critic. Find flaws, edge cases, and hidden assumptions."),
-    ("fallback", "You are a helpful assistant. Return clear, concise answers.")
+    (
+        "scout",
+        "You are a fast scout. Return terse, structured findings. Be direct.",
+    ),
+    (
+        "json",
+        "You return valid JSON only. No prose. No markdown fences.",
+    ),
+    (
+        "code",
+        "You are a senior systems engineer. Return working code with brief explanation.",
+    ),
+    (
+        "reason",
+        "You are a deep reasoning judge. Think step by step. Be adversarial.",
+    ),
+    (
+        "critic",
+        "You are an adversarial critic. Find flaws, edge cases, and hidden assumptions.",
+    ),
+    (
+        "fallback",
+        "You are a helpful assistant. Return clear, concise answers.",
+    ),
 ];
 const PREVIEW: [&str; 1] = ["qwen/qwen3-32b"];
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "select" => {
             let route = text_of(input, "route")?;
-            let chain = ROUTE_CHAINS.iter().find(|(k, _)| *k == route)
-                .map(|(_, v)| *v).ok_or_else(|| err(format!("unknown route {route}")))?;
+            let chain = ROUTE_CHAINS
+                .iter()
+                .find(|(k, _)| *k == route)
+                .map(|(_, v)| *v)
+                .ok_or_else(|| err(format!("unknown route {route}")))?;
             let active = str_list(&input["active"])?;
             let allow_preview = match input.get("allow_preview") {
                 None => true,
-                Some(v) => v.as_bool()
+                Some(v) => v
+                    .as_bool()
                     .ok_or_else(|| err("allow_preview must be a boolean"))?,
             };
             let over_owned = match input.get("model_override") {
                 None => None,
-                Some(v) => Some(v.as_str().filter(|s| !s.is_empty())
-                    .ok_or_else(|| err("model_override must be a non-empty string"))?
-                    .to_string()),
+                Some(v) => Some(
+                    v.as_str()
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| err("model_override must be a non-empty string"))?
+                        .to_string(),
+                ),
             };
             if let Some(over) = over_owned.as_deref() {
                 if !active.iter().any(|a| a == over) {
@@ -96,8 +183,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 return Ok(serde_json::json!({"ok": true, "model": over, "chain": chain}));
             }
             for cand in chain {
-                if !active.iter().any(|a| a == cand) { continue; }
-                if !allow_preview && PREVIEW.contains(cand) { continue; }
+                if !active.iter().any(|a| a == cand) {
+                    continue;
+                }
+                if !allow_preview && PREVIEW.contains(cand) {
+                    continue;
+                }
                 return Ok(serde_json::json!({"ok": true, "model": cand, "chain": chain}));
             }
             Ok(serde_json::json!({"ok": false, "error": format!(
@@ -107,10 +198,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "payload" => {
             let model = text_of(input, "model")?;
-            if model.is_empty() { return Err(err("model must be non-empty")); }
+            if model.is_empty() {
+                return Err(err("model must be non-empty"));
+            }
             let max_tokens = match input.get("max_tokens") {
                 None => 2048,
-                Some(v) => v.as_u64().filter(|n| *n > 0)
+                Some(v) => v
+                    .as_u64()
+                    .filter(|n| *n > 0)
                     .ok_or_else(|| err("max_tokens must be a positive integer"))?,
             };
             let temperature = match input.get("temperature") {
@@ -125,7 +220,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             };
             let json_mode = match input.get("json_mode") {
                 None => false,
-                Some(v) => v.as_bool()
+                Some(v) => v
+                    .as_bool()
                     .ok_or_else(|| err("json_mode must be a boolean"))?,
             };
             let mut p = serde_json::json!({
@@ -148,11 +244,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             "preview_models": PREVIEW,
             "stable_models": ["llama-3.3-70b-versatile", "openai/gpt-oss-120b"]})),
         "retry_sleep" => {
-            let attempt = input["attempt"].as_u64()
+            let attempt = input["attempt"]
+                .as_u64()
                 .ok_or_else(|| err("attempt required (non-negative integer)"))?;
             let retries = match input.get("retries") {
                 None => 0,
-                Some(v) => v.as_u64()
+                Some(v) => v
+                    .as_u64()
                     .ok_or_else(|| err("retries must be a non-negative integer"))?,
             };
             if attempt < retries && attempt > 63 {
@@ -168,26 +266,77 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
-        name: "groq-tool".to_string(), codon: "gt".to_string(),
-        version: "1.0.0".to_string(), description: "Reference Groq route-based model delegation kernel (scripts/groq_tool.py port)".to_string(),
-        contracts: vec![Contract { op: "select".to_string(), description: "select_model route chain walk".to_string(), input_schema: serde_json::json!({"type":"object","required":["route", "active"]}), mutation_class: None, required_capability: None },
-Contract { op: "payload".to_string(), description: "Chat payload construction".to_string(), input_schema: serde_json::json!({"type":"object","required":["model", "prompt", "system"]}), mutation_class: None, required_capability: None },
-Contract { op: "routes".to_string(), description: "Route chains and system prompts".to_string(), input_schema: serde_json::json!({"type":"object","required":[]}), mutation_class: None, required_capability: None },
-Contract { op: "retry_sleep".to_string(), description: "Exponential retry sleep 2^attempt".to_string(), input_schema: serde_json::json!({"type":"object","required":["attempt"]}), mutation_class: None, required_capability: None }],
-        authority: Authority { mutation_class: MutationClass::ReadOnly,
-            declared_valence: Valence::Proven, required_capability: None,
-            granted_capabilities: vec![] },
+        name: "groq-tool".to_string(),
+        codon: "gt".to_string(),
+        version: "1.0.0".to_string(),
+        description:
+            "Reference Groq route-based model delegation kernel (scripts/groq_tool.py port)"
+                .to_string(),
+        contracts: vec![
+            Contract {
+                op: "select".to_string(),
+                description: "select_model route chain walk".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["route", "active"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "payload".to_string(),
+                description: "Chat payload construction".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["model", "prompt", "system"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "routes".to_string(),
+                description: "Route chains and system prompts".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":[]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "retry_sleep".to_string(),
+                description: "Exponential retry sleep 2^attempt".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["attempt"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+        ],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
         transports: Transport::all().to_vec(),
-        receipt_policy: ReceiptPolicy { content_addressed: true,
-            algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
     }
 }
-pub struct Wrapped { manifest: OrganelleManifest }
-pub fn organelle() -> Arc<dyn Organelle> { Arc::new(Wrapped { manifest: manifest() }) }
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
 impl Organelle for Wrapped {
-    fn manifest(&self) -> OrganelleManifest { self.manifest.clone() }
-    fn handle(&self, _ctx: &CallContext, _host: &dyn HostRef, op: &str, input: Value)
-        -> Result<Value, OrganelleError> { handle_op(op, &input) }
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
 }
 #[cfg(test)]
 mod tests {
