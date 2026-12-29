@@ -108,26 +108,29 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
 use std::collections::BTreeMap;
 type Mv = BTreeMap<Vec<i64>, f64>;
 fn blade_sign(indices: &[i64]) -> (Vec<i64>, i64) {
-    let mut lst = indices.to_vec();
-    let mut sign: i64 = 1;
-    let mut n = lst.len();
-    let mut i = 0usize;
-    while i < n {
-        let mut j = 0usize;
-        while j + 1 < n.saturating_sub(i) {
-            if lst[j] > lst[j + 1] {
-                lst.swap(j, j + 1);
-                sign *= -1;
-            } else if lst[j] == lst[j + 1] {
-                lst.drain(j..j + 2);
-                n -= 2;
-                continue;
+    // Cl(n,0) basis-blade product: sign = (-1)^inversions, blade =
+    // indices occurring an odd number of times (e_i^2 = +1 cancels
+    // pairs). The previous bubble-pass version left non-adjacent
+    // duplicates uncancelled (e12*e12 gave -e1, not -1), which also
+    // made rotate's norm 0 and rotate always identity (wave7).
+    let mut inversions = 0usize;
+    for i in 0..indices.len() {
+        for j in i + 1..indices.len() {
+            if indices[i] > indices[j] {
+                inversions += 1;
             }
-            j += 1;
         }
-        i += 1;
     }
-    (lst, sign)
+    let mut counts: BTreeMap<i64, usize> = BTreeMap::new();
+    for &idx in indices {
+        *counts.entry(idx).or_insert(0) += 1;
+    }
+    let blade: Vec<i64> = counts
+        .into_iter()
+        .filter(|(_, c)| c % 2 == 1)
+        .map(|(idx, _)| idx)
+        .collect();
+    (blade, if inversions % 2 == 0 { 1 } else { -1 })
 }
 fn mv_clean(m: Mv) -> Mv {
     m.into_iter().filter(|(_, v)| v.abs() > 1e-15).collect()
@@ -300,7 +303,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 return Ok(serde_json::json!({"rotated": [x, y],
                     "mv": mv_json(&v, 2)}));
             }
-            let norm_sq = mv_scalar(&mv_inner(&plane, &plane));
+            // Grade-2 plane in Cl(n,0): inner(plane, plane) scalar is
+            // -|plane|^2 (e12^2 = -1), so norm via reverse: |plane|^2.
+            // Without this, norm_sq <= 0 always and rotate was identity.
+            let norm_sq = mv_scalar(&mv_inner(&mv_reverse(&plane), &plane));
             if norm_sq <= 0.0 {
                 let (x, y) = mv_point(&v);
                 return Ok(serde_json::json!({"rotated": [x, y],
