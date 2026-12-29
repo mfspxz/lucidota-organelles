@@ -129,8 +129,48 @@ mod organelle_impl {
         ) -> Result<Json, OrganelleError> {
             match op {
                 "render" => {
-                    let dir = input["templates_dir"].as_str().unwrap_or("");
-                    let template = input["template"].as_str().unwrap_or("");
+                    // Wave29: missing/mistyped fields silently defaulted
+                    // to ""/null and rendered against the cwd.
+                    let req_str = |k: &str| -> Result<&str, OrganelleError> {
+                        input[k]
+                            .as_str()
+                            .filter(|s| !s.is_empty() && s.len() <= 4096)
+                            .ok_or_else(|| {
+                                OrganelleError::failed(format!(
+                                    "{k} required string 1..=4096 chars"
+                                ))
+                            })
+                    };
+                    let dir = req_str("templates_dir")?;
+                    let template = req_str("template")?;
+                    if !input["context"].is_object() {
+                        return Err(OrganelleError::failed("context required object"));
+                    }
+                    fn bounds(v: &Json) -> Result<(), OrganelleError> {
+                        let mut stack: Vec<(&Json, usize)> = vec![(v, 0)];
+                        let (mut nodes, mut bytes) = (0usize, 0usize);
+                        while let Some((cur, depth)) = stack.pop() {
+                            nodes += 1;
+                            if depth > 64 || nodes > 100_000 || bytes > 4_000_000 {
+                                return Err(OrganelleError::failed(
+                                    "context exceeds depth/node/byte bounds",
+                                ));
+                            }
+                            match cur {
+                                Json::String(s) => bytes += s.len() + 2,
+                                Json::Array(a) => stack.extend(a.iter().map(|x| (x, depth + 1))),
+                                Json::Object(o) => {
+                                    for (k, x) in o {
+                                        bytes += k.len() + 3;
+                                        stack.push((x, depth + 1));
+                                    }
+                                }
+                                _ => bytes += 8,
+                            }
+                        }
+                        Ok(())
+                    }
+                    bounds(&input["context"])?;
                     let context = to_value(&input["context"]);
                     let mut renderer = Renderer::new(Path::new(dir));
                     let rendered = renderer

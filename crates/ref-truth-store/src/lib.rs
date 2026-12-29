@@ -59,6 +59,40 @@ pub fn content_id(entity: &str, payload: &serde_json::Value) -> String {
     hex::encode(Sha256::digest(canonical.as_bytes()))
 }
 
+/// Wave29 bounds: entity/payload were unbounded at every boundary, and
+/// canonical_json recurses (deep payloads overflow the stack).
+pub const MAX_ENTITY_CHARS: usize = 256;
+pub const MAX_PAYLOAD_BYTES: usize = 100_000;
+
+pub fn validate_record(entity: &str, payload: &serde_json::Value) -> Result<(), String> {
+    if entity.is_empty() || entity.chars().count() > MAX_ENTITY_CHARS {
+        return Err("entity must be 1..=256 chars".to_string());
+    }
+    let mut stack: Vec<(&serde_json::Value, usize)> = vec![(payload, 0)];
+    let (mut nodes, mut bytes) = (0usize, 0usize);
+    while let Some((cur, depth)) = stack.pop() {
+        nodes += 1;
+        if depth > 64 || nodes > 100_000 || bytes > MAX_PAYLOAD_BYTES {
+            return Err("payload exceeds depth/node/byte bounds".to_string());
+        }
+        match cur {
+            serde_json::Value::String(s) => bytes += s.len() + 2,
+            serde_json::Value::Array(a) => stack.extend(a.iter().map(|x| (x, depth + 1))),
+            serde_json::Value::Object(o) => {
+                for (k, x) in o {
+                    bytes += k.len() + 3;
+                    stack.push((x, depth + 1));
+                }
+            }
+            _ => bytes += 8,
+        }
+    }
+    if bytes > MAX_PAYLOAD_BYTES {
+        return Err("payload exceeds depth/node/byte bounds".to_string());
+    }
+    Ok(())
+}
+
 pub trait TruthStore {
     fn upsert(&mut self, entity: &str, payload: serde_json::Value) -> String;
     fn read(&self, id: &str) -> Option<&TruthRecord>;
@@ -148,6 +182,22 @@ pub struct FileTruthStore {
 impl FileTruthStore {
     pub fn open(path: impl Into<std::path::PathBuf>) -> std::io::Result<Self> {
         let path = path.into();
+        // Wave29: refuse symlinked/non-regular store files (append would
+        // write through the link to a target the caller never named).
+        if let Ok(md) = std::fs::symlink_metadata(&path) {
+            if md.file_type().is_symlink() || !md.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("truth-store {}: not a regular file", path.display()),
+                ));
+            }
+            if md.len() > 100_000_000 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("truth-store {}: file too large", path.display()),
+                ));
+            }
+        }
         let mut inner = MemoryTruthStore::default();
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
@@ -159,6 +209,12 @@ impl FileTruthStore {
                         continue;
                     }
                     let rec: TruthRecord = serde_json::from_str(line).map_err(|e| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("truth-store {} line {}: {e}", path.display(), n + 1),
+                        )
+                    })?;
+                    validate_record(&rec.entity, &rec.payload).map_err(|e| {
                         std::io::Error::new(
                             std::io::ErrorKind::InvalidData,
                             format!("truth-store {} line {}: {e}", path.display(), n + 1),
@@ -190,6 +246,16 @@ impl FileTruthStore {
         entity: &str,
         payload: serde_json::Value,
     ) -> std::io::Result<String> {
+        validate_record(entity, &payload)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        if let Ok(md) = std::fs::symlink_metadata(&self.path) {
+            if md.file_type().is_symlink() || !md.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "truth-store path is not a regular file",
+                ));
+            }
+        }
         let id = content_id(entity, &payload);
         if self.inner.read(&id).is_some() {
             return Ok(id);
@@ -314,6 +380,14 @@ impl Organelle for TruthStoreOrganelle {
                 if input.get("payload").is_none() {
                     return Err(OrganelleError::failed("upsert requires payload"));
                 }
+                validate_record(entity, &input["payload"]).map_err(OrganelleError::failed)?;
+                // Wave29: in-memory organelle store was unbounded; dedup
+                // re-upsert at cap remains a no-op success.
+                if store.len() >= 10_000
+                    && store.read(&content_id(entity, &input["payload"])).is_none()
+                {
+                    return Err(OrganelleError::failed("truth-store record cap 10000"));
+                }
                 let id = store.upsert(entity, input["payload"].clone());
                 Ok(serde_json::json!({"id": id, "len": store.len()}))
             }
@@ -321,6 +395,15 @@ impl Organelle for TruthStoreOrganelle {
                 let id = input["id"]
                     .as_str()
                     .ok_or_else(|| OrganelleError::failed("read requires string id"))?;
+                if id.len() != 64
+                    || !id
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                {
+                    return Err(OrganelleError::failed(
+                        "read id must be 64 lowercase hex chars",
+                    ));
+                }
                 match store.read(id) {
                     Some(rec) => Ok(serde_json::json!({
                         "found": true, "id": rec.id,

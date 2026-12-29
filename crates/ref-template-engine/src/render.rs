@@ -35,7 +35,38 @@ impl Renderer {
         if let Some(n) = self.parsed.get(rel_path) {
             return Ok(n.clone());
         }
-        let full = self.templates_dir.join(rel_path);
+        // Wave29: rel_path was joined unchecked — "../secret.txt",
+        // absolute paths, and symlinks escaping templates_dir all read
+        // arbitrary files. Require a plain relative path whose canonical
+        // target stays inside the canonical templates dir; cap size.
+        let rel = Path::new(rel_path);
+        let shape_ok = !rel_path.is_empty()
+            && rel_path.len() <= 4096
+            && !rel_path.contains('\\')
+            && rel
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)));
+        if !shape_ok {
+            return Err(format!(
+                "template path {rel_path:?} must be relative, no .."
+            ));
+        }
+        let base = self
+            .templates_dir
+            .canonicalize()
+            .map_err(|e| format!("templates_dir {}: {}", self.templates_dir.display(), e))?;
+        let full = base
+            .join(rel)
+            .canonicalize()
+            .map_err(|e| format!("cannot read template {}: {}", rel_path, e))?;
+        if !full.starts_with(&base) || full == base {
+            return Err(format!("template path {rel_path:?} escapes templates_dir"));
+        }
+        let md = std::fs::metadata(&full)
+            .map_err(|e| format!("cannot read template {}: {}", rel_path, e))?;
+        if !md.is_file() || md.len() > 1_000_000 {
+            return Err(format!("template {rel_path:?} not a regular file <= 1MB"));
+        }
         let src = std::fs::read_to_string(&full)
             .map_err(|e| format!("cannot read template {}: {}", rel_path, e))?;
         let nodes = parse_template(&src).map_err(|e| format!("template {}: {}", rel_path, e))?;
@@ -92,6 +123,10 @@ impl Renderer {
         out: &mut String,
     ) -> Result<(), String> {
         for node in nodes {
+            // Wave29: rendered output was unbounded (loop amplification).
+            if out.len() > 1_000_000 {
+                return Err("rendered output exceeds 1000000 bytes".to_string());
+            }
             match node {
                 Node::Text(t) => out.push_str(t),
                 Node::Output(e) => {

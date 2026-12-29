@@ -280,6 +280,53 @@ pub fn generate_fleet_bundle(fleet: &FleetSpec) -> Result<DeploymentBundle, Forg
     if fleet.nodes.is_empty() {
         return Err(ForgeError::EmptyFleet);
     }
+    // Wave29: fleet/node names flow into bundle file paths
+    // (spines/<name>/...) and manual headings; duplicates silently
+    // overwrote each other's spine files. Validate shape, uniqueness,
+    // and count before generating anything.
+    let invalid = |m: String| ForgeError::Invalid(m);
+    if fleet.fleet_name.is_empty()
+        || fleet.fleet_name.chars().count() > 128
+        || fleet.fleet_name.chars().any(|c| c.is_control())
+    {
+        return Err(invalid(
+            "fleet_name must be 1..=128 chars, no controls".into(),
+        ));
+    }
+    if fleet.nodes.len() > 64 {
+        return Err(invalid("at most 64 nodes".into()));
+    }
+    let mut names = std::collections::BTreeSet::new();
+    for node in &fleet.nodes {
+        let name = &node.hardware.name;
+        let shape_ok = !name.is_empty()
+            && name.chars().count() <= 64
+            && name
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+        if !shape_ok {
+            return Err(invalid(format!("unsafe node name {name:?}")));
+        }
+        if !names.insert(name.clone()) {
+            return Err(invalid(format!("duplicate node name {name:?}")));
+        }
+        if node.hardware.kind != NodeKind::CloudflareWorkersPaid
+            && (node.hardware.ram_mb == 0 || node.hardware.disk_gb == 0)
+        {
+            return Err(invalid(format!(
+                "node {name:?} needs ram_mb>=1 and disk_gb>=1"
+            )));
+        }
+        if node.policies.len() > 64 || node.capabilities.len() > 64 {
+            return Err(invalid(format!(
+                "node {name:?} policies/capabilities cap 64"
+            )));
+        }
+    }
 
     let mut compiled_ontologies = Vec::with_capacity(fleet.nodes.len());
     for node in &fleet.nodes {

@@ -1021,6 +1021,30 @@ fn issued_at_is_canonical(s: &str) -> bool {
         && b[19] == b'.'
         && (20..26).all(&digit)
         && b[26] == b'Z'
+        && {
+            // Wave29: shape alone admitted 2026-99-99T99:99:99; the date
+            // and time must also be real (leap years included).
+            let num = |a: usize, z: usize| {
+                s[a..z]
+                    .bytes()
+                    .fold(0u32, |acc, c| acc * 10 + u32::from(c - b'0'))
+            };
+            let (year, month, day) = (num(0, 4), num(5, 7), num(8, 10));
+            let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+            let days = match month {
+                1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+                4 | 6 | 9 | 11 => 30,
+                2 if leap => 29,
+                2 => 28,
+                _ => 0,
+            };
+            days > 0
+                && day >= 1
+                && day <= days
+                && num(11, 13) < 24
+                && num(14, 16) < 60
+                && num(17, 19) < 60
+        }
 }
 
 fn hex_decode_lenient(s: &str) -> Option<Vec<u8>> {
@@ -1227,8 +1251,55 @@ fn check_receipt_chain(signed: &[&Value]) -> Vec<String> {
 // validate(): all 10 checks, in the reference implementation's order.
 // ---------------------------------------------------------------------------
 
-pub fn validate(ds: &Value) -> Vec<String> {
+/// Wave29: present-but-mistyped dataset structure was silently treated as
+/// empty tables, so malformed datasets validated clean. Shape violations
+/// are reported first; absent tables keep their empty default.
+const DATASET_TABLES: [&str; 13] = [
+    "memberships",
+    "capabilities",
+    "work_orders",
+    "receipts",
+    "evidence",
+    "reservations",
+    "relationships",
+    "places",
+    "organizations",
+    "resources",
+    "artifacts",
+    "messages",
+    "schedules",
+];
+
+fn dataset_shape_violations(ds: &Value) -> Vec<String> {
     let mut violations = Vec::new();
+    let Some(obj) = ds.as_object() else {
+        return vec!["DATASET_MALFORMED: dataset must be object".to_string()];
+    };
+    for key in DATASET_TABLES {
+        if let Some(v) = obj.get(key) {
+            match v.as_array() {
+                Some(rows) => {
+                    for (i, row) in rows.iter().enumerate() {
+                        if !row.is_object() {
+                            violations
+                                .push(format!("DATASET_MALFORMED: {key}[{i}] must be object"));
+                        }
+                    }
+                }
+                None => violations.push(format!("DATASET_MALFORMED: {key} must be array")),
+            }
+        }
+    }
+    if let Some(v) = obj.get("receipt_keys") {
+        if !v.is_object() {
+            violations.push("DATASET_MALFORMED: receipt_keys must be object".to_string());
+        }
+    }
+    violations
+}
+
+pub fn validate(ds: &Value) -> Vec<String> {
+    let mut violations = dataset_shape_violations(ds);
     violations.extend(check_membership_one_active_per_pair(ds));
     violations.extend(check_capability_exactly_one_holder(ds));
     violations.extend(check_workorder_done_requires_proof(ds));

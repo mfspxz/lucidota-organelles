@@ -55,10 +55,11 @@ pub fn run_op(op: &str, input: &Value) -> Result<Value, String> {
                     .ok_or("input.hardware is required")?,
             )
             .map_err(|e| format!("input.hardware: {e}"))?;
-            let cloud = input
-                .get("cloud_peer_present")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            // Wave29: present-but-mistyped flags silently defaulted.
+            let cloud = match input.get("cloud_peer_present") {
+                None => false,
+                Some(v) => v.as_bool().ok_or("input.cloud_peer_present must be bool")?,
+            };
             serde_json::to_value(recommend_node_profile(&hw, cloud)).map_err(|e| e.to_string())
         }
         "bundle" => {
@@ -71,7 +72,11 @@ pub fn run_op(op: &str, input: &Value) -> Result<Value, String> {
             let bundle = generate_fleet_bundle(&fleet).map_err(|e| e.to_string())?;
             // Summary by default (bundle files are large); full
             // bundle only when explicitly requested.
-            if input.get("full").and_then(Value::as_bool) == Some(true) {
+            let full = match input.get("full") {
+                None => false,
+                Some(v) => v.as_bool().ok_or("input.full must be bool")?,
+            };
+            if full {
                 serde_json::to_value(&bundle).map_err(|e| e.to_string())
             } else {
                 Ok(json!({
@@ -109,10 +114,22 @@ pub fn dispatch_line(line: &str) -> Value {
                           "error": format!("malformed JSON line: {e}")})
         }
     };
-    let Some(op) = req.get("op").and_then(Value::as_str) else {
+    let Some(op) = req
+        .get("op")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
         return json!({"ok": false, "verdict": "Rejected",
-                      "error": "request requires string op"});
+                      "error": "request requires non-empty string op"});
     };
-    let input = req.get("input").cloned().unwrap_or_else(|| json!({}));
+    // Wave29: non-object input was silently treated as empty input.
+    let input = match req.get("input") {
+        None => json!({}),
+        Some(v @ Value::Object(_)) => v.clone(),
+        Some(_) => {
+            return json!({"ok": false, "verdict": "Rejected",
+                          "error": "request input must be object"})
+        }
+    };
     dispatch(op, &input)
 }

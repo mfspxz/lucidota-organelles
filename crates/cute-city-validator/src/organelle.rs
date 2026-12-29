@@ -13,12 +13,41 @@ fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
 
+/// Wave29: bound organelle inputs (iterative; canonical_json/validate
+/// recurse and clone per record).
+fn check_input_bounds(v: &Value) -> Result<(), OrganelleError> {
+    let mut stack: Vec<(&Value, usize)> = vec![(v, 0)];
+    let (mut nodes, mut bytes) = (0usize, 0usize);
+    while let Some((cur, depth)) = stack.pop() {
+        nodes += 1;
+        if depth > 64 || nodes > 100_000 || bytes > 1_000_000 {
+            return Err(err("input exceeds depth/node/byte bounds"));
+        }
+        match cur {
+            Value::String(s) => bytes += s.len() + 2,
+            Value::Array(a) => stack.extend(a.iter().map(|x| (x, depth + 1))),
+            Value::Object(o) => {
+                for (k, x) in o {
+                    bytes += k.len() + 3;
+                    stack.push((x, depth + 1));
+                }
+            }
+            _ => bytes += 8,
+        }
+    }
+    if bytes > 1_000_000 {
+        return Err(err("input exceeds depth/node/byte bounds"));
+    }
+    Ok(())
+}
+
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "validate" => {
             let ds = input
                 .get("dataset")
                 .ok_or_else(|| err("dataset required"))?;
+            check_input_bounds(ds)?;
             let errors = crate::validate(ds);
             Ok(
                 serde_json::json!({"valid": errors.is_empty(), "error_count": errors.len(), "errors": errors}),
@@ -26,12 +55,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "canonical_json" => {
             let v = input.get("value").ok_or_else(|| err("value required"))?;
+            check_input_bounds(v)?;
             Ok(serde_json::json!({"canonical": crate::canonical_json(v)}))
         }
         "receipt_digest" => {
             let r = input
                 .get("receipt")
                 .ok_or_else(|| err("receipt required"))?;
+            if !r.is_object() {
+                return Err(err("receipt must be object"));
+            }
+            check_input_bounds(r)?;
             Ok(serde_json::json!({"digest": crate::receipt_digest(r)}))
         }
         _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),

@@ -74,12 +74,33 @@ impl Organelle for HttpFetch {
         if op != "fetch" {
             return Err(OrganelleError::not_found(format!("unknown op {op}")));
         }
-        let url = input["url"].as_str().unwrap_or("");
+        // Wave29: missing/mistyped url became "" and unbounded
+        // timeout_ms/max_bytes were passed through (schema bounds were
+        // only enforced if the host validated). Validate here, before
+        // egress approval; absent fields keep their defaults.
+        let url = input["url"].as_str().filter(|u| {
+            (8..=4096).contains(&u.len())
+                && u.starts_with("http://")
+                && !u.chars().any(|c| c.is_whitespace() || c.is_control())
+        });
+        let Some(url) = url else {
+            return Err(OrganelleError::failed(
+                "url required: http:// string 8..=4096 chars, no whitespace/controls",
+            ));
+        };
+        let bounded = |k: &str, default: u64, max: u64| -> Result<u64, OrganelleError> {
+            match input.get(k) {
+                None => Ok(default),
+                Some(v) => v.as_u64().filter(|n| (1..=max).contains(n)).ok_or_else(|| {
+                    OrganelleError::failed(format!("{k} must be integer 1..={max}"))
+                }),
+            }
+        };
+        let timeout_ms = bounded("timeout_ms", 5000, 30_000)?;
+        let max_bytes = bounded("max_bytes", 262_144, 10_000_000)? as usize;
         // P1 lane 3: the host's egress allowlist is the policy. No policy
         // (default deny) or a non-allowlisted host -> denied, no socket.
         host.approve_egress(url)?;
-        let timeout_ms = input["timeout_ms"].as_u64().unwrap_or(5000);
-        let max_bytes = input["max_bytes"].as_u64().unwrap_or(262_144) as usize;
         match ref_common::http_get(url, timeout_ms, max_bytes) {
             Ok(r) => Ok(serde_json::json!({
                 "status": r.status,

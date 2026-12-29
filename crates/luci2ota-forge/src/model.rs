@@ -189,4 +189,6 @@ pub enum ForgeError {
     },
     #[error("fleet must contain at least one node")]
     EmptyFleet,
+    #[error("invalid fleet spec: {0}")]
+    Invalid(String),
 }

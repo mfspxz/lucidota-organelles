@@ -29,8 +29,16 @@ pub fn mine(
     if !(2..=16).contains(&max_len) {
         return Err(err("mine: max_len in 2..=16"));
     }
+    // Wave29: sequence count and token size were unbounded (direct mine()
+    // also accepted empty tokens the organelle boundary rejects).
+    if seqs.len() > 10_000 {
+        return Err(err("mine: at most 10000 sequences"));
+    }
     if seqs.iter().map(|s| s.len()).sum::<usize>() > 1_000_000 {
         return Err(err("mine: input too large"));
+    }
+    if seqs.iter().flatten().any(|t| t.is_empty() || t.len() > 256) {
+        return Err(err("mine: tokens must be 1..=256 chars"));
     }
     // pattern -> (support set of seq idx, occurrences)
     let mut map: BTreeMap<Vec<String>, (BTreeSet<usize>, usize)> = BTreeMap::new();
@@ -47,6 +55,11 @@ pub fn mine(
         .iter()
         .filter(|(_, v)| v.0.len() >= min_support)
         .collect();
+    // Wave29: unbounded pattern output (and quadratic maximal marking over
+    // it) — fail closed before the maximal pass.
+    if freq.len() > 10_000 {
+        return Err(err("mine: too many frequent patterns (cap 10000)"));
+    }
     // maximal: no longer frequent pattern with same support contains it contiguously
     let is_max = |p: &Vec<String>, sup: usize| {
         !freq.iter().any(|(q, v)| {
@@ -97,12 +110,27 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         .collect::<Result<Vec<_>, _>>()?,
                 );
             }
+            // Wave29: present-but-mistyped max_len silently defaulted to 4;
+            // absent keeps the default. Huge u64 values must not truncate.
+            let bounded = |v: &Value, what: &str| -> Result<usize, OrganelleError> {
+                let n = v
+                    .as_u64()
+                    .ok_or_else(|| err(format!("{what} must be a non-negative integer")))?;
+                usize::try_from(n).map_err(|_| err(format!("{what} too large")))
+            };
+            let max_len = match input.get("max_len") {
+                None => 4,
+                Some(v) => bounded(v, "max_len")?,
+            };
             mine(
                 &seqs,
-                input["min_support"]
-                    .as_u64()
-                    .ok_or_else(|| err("min_support required"))? as usize,
-                input["max_len"].as_u64().unwrap_or(4) as usize,
+                bounded(
+                    input
+                        .get("min_support")
+                        .ok_or_else(|| err("min_support required"))?,
+                    "min_support",
+                )?,
+                max_len,
             )
         }
         _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
