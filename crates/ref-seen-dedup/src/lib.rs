@@ -9,70 +9,113 @@ use serde_json::Value;
 use std::sync::Arc;
 
 #[allow(dead_code)]
-fn err(msg: impl Into<String>) -> OrganelleError { OrganelleError::new("rejected", msg) }
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("number array required"))?
-        .iter().map(|x| x.as_f64().filter(|f| f.is_finite())
-            .ok_or_else(|| err("finite numbers required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("number array required"))?
+        .iter()
+        .map(|x| {
+            x.as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| err("finite numbers required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key].as_f64().filter(|f| f.is_finite())
+    input[key]
+        .as_f64()
+        .filter(|f| f.is_finite())
         .ok_or_else(|| err(format!("{key} required (finite number)")))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
-    if input.get(key).is_none() { Ok(default) } else { num(input, key) }
+    if input.get(key).is_none() {
+        Ok(default)
+    } else {
+        num(input, key)
+    }
 }
 #[allow(dead_code)]
 fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     let a = f64_list(v)?;
-    if a.len() != 2 { return Err(err("point must be [x, y]")); }
+    if a.len() != 2 {
+        return Err(err("point must be [x, y]"));
+    }
     Ok((a[0], a[1]))
 }
 
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("string array required"))?
-        .iter().map(|x| x.as_str().map(String::from)
-            .ok_or_else(|| err("string array required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("string array required"))?
+        .iter()
+        .map(|x| {
+            x.as_str()
+                .map(String::from)
+                .ok_or_else(|| err("string array required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key].as_str().map(String::from)
+    input[key]
+        .as_str()
+        .map(String::from)
         .ok_or_else(|| err(format!("{key} required (string)")))
 }
 #[allow(dead_code)]
 fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
-    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
-const B2_IV: [u64; 8] = [0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b,
-    0xa54ff53a5f1d36f1, 0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b,
-    0x5be0cd19137e2179];
+const B2_IV: [u64; 8] = [
+    0x6a09e667f3bcc908,
+    0xbb67ae8584caa73b,
+    0x3c6ef372fe94f82b,
+    0xa54ff53a5f1d36f1,
+    0x510e527fade682d1,
+    0x9b05688c2b3e6c1f,
+    0x1f83d9abfb41bd6b,
+    0x5be0cd19137e2179,
+];
 const B2_SIGMA: [[usize; 16]; 12] = [
-    [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15], [14,10,4,8,9,15,13,6,1,12,0,2,11,7,5,3],
-    [11,8,12,0,5,2,15,13,10,14,3,6,7,1,9,4], [7,9,3,1,13,12,11,14,2,6,5,10,4,0,15,8],
-    [9,0,5,7,2,4,10,15,14,1,11,12,6,8,3,13], [2,12,6,10,0,11,8,3,4,13,7,5,15,14,1,9],
-    [12,5,1,15,14,13,4,10,0,7,6,3,9,2,8,11], [13,11,7,14,12,1,3,9,5,0,15,4,8,6,2,10],
-    [6,15,14,9,11,3,0,8,12,2,13,7,1,4,10,5], [10,2,8,4,7,6,1,5,15,11,9,14,3,12,13,0],
-    [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15], [14,10,4,8,9,15,13,6,1,12,0,2,11,7,5,3]];
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
+    [11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4],
+    [7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8],
+    [9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13],
+    [2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9],
+    [12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11],
+    [13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10],
+    [6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5],
+    [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0],
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
+];
 fn blake2b(outlen: usize, data: &[u8]) -> Vec<u8> {
     let mut h = B2_IV;
     h[0] ^= 0x0101_0000 ^ (outlen as u64); // keylen 0, fanout 1, depth 1
     let compress = |h: &mut [u64; 8], block: &[u8], t: u128, last: bool| {
         let mut m = [0u64; 16];
         for i in 0..16 {
-            m[i] = u64::from_le_bytes(block[i*8..i*8+8].try_into().unwrap());
+            m[i] = u64::from_le_bytes(block[i * 8..i * 8 + 8].try_into().unwrap());
         }
         let mut v = [0u64; 16];
         v[..8].copy_from_slice(h);
         v[8..].copy_from_slice(&B2_IV);
         v[12] ^= t as u64;
         v[13] ^= (t >> 64) as u64;
-        if last { v[14] = !v[14]; }
+        if last {
+            v[14] = !v[14];
+        }
         fn g(v: &mut [u64; 16], a: usize, b: usize, c: usize, d: usize, x: u64, y: u64) {
             v[a] = v[a].wrapping_add(v[b]).wrapping_add(x);
             v[d] = (v[d] ^ v[a]).rotate_right(32);
@@ -83,8 +126,7 @@ fn blake2b(outlen: usize, data: &[u8]) -> Vec<u8> {
             v[c] = v[c].wrapping_add(v[d]);
             v[b] = (v[b] ^ v[c]).rotate_right(63);
         }
-        for round in 0..12 {
-            let s = &B2_SIGMA[round];
+        for s in &B2_SIGMA {
             g(&mut v, 0, 4, 8, 12, m[s[0]], m[s[1]]);
             g(&mut v, 1, 5, 9, 13, m[s[2]], m[s[3]]);
             g(&mut v, 2, 6, 10, 14, m[s[4]], m[s[5]]);
@@ -94,11 +136,18 @@ fn blake2b(outlen: usize, data: &[u8]) -> Vec<u8> {
             g(&mut v, 2, 7, 8, 13, m[s[12]], m[s[13]]);
             g(&mut v, 3, 4, 9, 14, m[s[14]], m[s[15]]);
         }
-        for i in 0..8 { h[i] ^= v[i] ^ v[i+8]; }
+        for i in 0..8 {
+            h[i] ^= v[i] ^ v[i + 8];
+        }
     };
     let mut offset = 0usize;
     while data.len() - offset > 128 {
-        compress(&mut h, &data[offset..offset+128], (offset + 128) as u128, false);
+        compress(
+            &mut h,
+            &data[offset..offset + 128],
+            (offset + 128) as u128,
+            false,
+        );
         offset += 128;
     }
     let mut block = [0u8; 128];
@@ -106,7 +155,9 @@ fn blake2b(outlen: usize, data: &[u8]) -> Vec<u8> {
     block[..rem.len()].copy_from_slice(rem);
     compress(&mut h, &block, data.len() as u128, true);
     let mut out = Vec::with_capacity(64);
-    for word in h { out.extend_from_slice(&word.to_le_bytes()); }
+    for word in h {
+        out.extend_from_slice(&word.to_le_bytes());
+    }
     out.truncate(outlen);
     out
 }
@@ -119,39 +170,68 @@ fn normalize_url(raw: &str) -> String {
     // fragment dropped, default port dropped, tracking params dropped,
     // remaining query pairs sorted. Unparseable input returned trimmed.
     let s = raw.trim();
-    let Some((scheme, rest)) = s.split_once("://") else { return s.to_string() };
+    let Some((scheme, rest)) = s.split_once("://") else {
+        return s.to_string();
+    };
     let scheme = scheme.to_lowercase();
-    if scheme != "http" && scheme != "https" { return s.to_string(); }
+    if scheme != "http" && scheme != "https" {
+        return s.to_string();
+    }
     let (authority_path, _frag) = match rest.split_once('#') {
-        Some((a, f)) => (a, Some(f)), None => (rest, None) };
+        Some((a, f)) => (a, Some(f)),
+        None => (rest, None),
+    };
     let (authority_path, query) = match authority_path.split_once('?') {
-        Some((a, q)) => (a, Some(q)), None => (authority_path, None) };
+        Some((a, q)) => (a, Some(q)),
+        None => (authority_path, None),
+    };
     let (authority, path) = match authority_path.find('/') {
         Some(i) => (&authority_path[..i], &authority_path[i..]),
-        None => (authority_path, "/") };
+        None => (authority_path, "/"),
+    };
     if authority.is_empty() || authority.contains(char::is_whitespace) {
         return s.to_string();
     }
     let authority = authority.to_lowercase();
     let authority = if (scheme == "http" && authority.ends_with(":80"))
-        || (scheme == "https" && authority.ends_with(":443")) {
+        || (scheme == "https" && authority.ends_with(":443"))
+    {
         authority.rsplit_once(':').unwrap().0.to_string()
-    } else { authority };
-    const DROP: [&str; 10] = ["utm_source", "utm_medium", "utm_campaign",
-        "utm_term", "utm_content", "fbclid", "gclid", "msclkid", "mc_cid", "mc_eid"];
+    } else {
+        authority
+    };
+    const DROP: [&str; 10] = [
+        "utm_source",
+        "utm_medium",
+        "utm_campaign",
+        "utm_term",
+        "utm_content",
+        "fbclid",
+        "gclid",
+        "msclkid",
+        "mc_cid",
+        "mc_eid",
+    ];
     let mut kept: Vec<(String, String)> = Vec::new();
     if let Some(q) = query {
         for pair in q.split('&').filter(|p| !p.is_empty()) {
             let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-            if !DROP.contains(&k) { kept.push((k.to_string(), v.to_string())); }
+            if !DROP.contains(&k) {
+                kept.push((k.to_string(), v.to_string()));
+            }
         }
     }
     kept.sort();
     let mut out = format!("{scheme}://{authority}{path}");
     if !kept.is_empty() {
         out.push('?');
-        out.push_str(&kept.iter().map(|(k, v)| format!("{k}={v}"))
-            .collect::<Vec<_>>().join("&"));
+        out.push_str(
+            &kept
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("&"),
+        );
     }
     out
 }
@@ -160,14 +240,17 @@ fn json_escape(s: &str) -> String {
     let mut out = String::from("\"");
     for c in s.chars() {
         match c {
-            '"' => out.push_str("\\\""), '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"), '\r' => out.push_str("\\r"),
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
             c => out.push(c),
         }
     }
-    out.push('"'); out
+    out.push('"');
+    out
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
@@ -175,10 +258,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "item_id" => {
             // Item::new canonical: {"url":..,"title":trim,"summary":trim}
             // serde_json Map sorts keys (BTree): summary,title,url.
-            let canon = format!("{{\"summary\":{},\"title\":{},\"url\":{}}}",
+            let canon = format!(
+                "{{\"summary\":{},\"title\":{},\"url\":{}}}",
                 json_escape(text_of(input, "summary")?.trim()),
                 json_escape(text_of(input, "title")?.trim()),
-                json_escape(&normalize_url(&text_of(input, "url")?)));
+                json_escape(&normalize_url(&text_of(input, "url")?))
+            );
             // content_hash: first 32 bytes of blake2b-512 hex.
             let digest = blake2b(64, canon.as_bytes());
             let id: String = digest[..32].iter().map(|b| format!("{b:02x}")).collect();
@@ -187,12 +272,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "triple_id" => {
             // DedupKey serde struct order: subject,verb,object,valid_from,valid_to.
-            let canon = format!("{{\"subject\":{},\"verb\":{},\"object\":{},\"valid_from\":{},\"valid_to\":{}}}",
+            let canon = format!(
+                "{{\"subject\":{},\"verb\":{},\"object\":{},\"valid_from\":{},\"valid_to\":{}}}",
                 json_escape(&text_of(input, "subject")?),
                 json_escape(&text_of(input, "verb")?),
                 json_escape(&text_of(input, "object")?),
                 input["valid_from"].as_i64().unwrap_or(0),
-                input["valid_to"].as_i64().unwrap_or(i64::MAX));
+                input["valid_to"].as_i64().unwrap_or(i64::MAX)
+            );
             Ok(serde_json::json!({"id": sha256_hex(canon.as_bytes()), "canonical": canon}))
         }
         "load" => {
@@ -201,17 +288,25 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let mut rejected = 0u32;
             for line in text_of(input, "text")?.lines() {
                 let id = line.trim();
-                if id.is_empty() { continue; }
+                if id.is_empty() {
+                    continue;
+                }
                 if is_valid_id(id) {
-                    if !seen.iter().any(|x| x == id) { seen.push(id.to_string()); }
-                } else { rejected += 1; }
+                    if !seen.iter().any(|x| x == id) {
+                        seen.push(id.to_string());
+                    }
+                } else {
+                    rejected += 1;
+                }
             }
             if mode == "triple" && rejected > 0 {
                 return Ok(serde_json::json!({"ok": false, "rejected": rejected,
                     "error": format!("{rejected} malformed seen-set line(s) (not 64-hex) — refusing to load a corrupt dedup store")}));
             }
-            Ok(serde_json::json!({"ok": true, "seen": seen, "rejected": rejected,
-                "len": seen.len()}))
+            Ok(
+                serde_json::json!({"ok": true, "seen": seen, "rejected": rejected,
+                "len": seen.len()}),
+            )
         }
         "check" => {
             let mut seen: Vec<String> = str_list(&input["seen"]).unwrap_or_default();
@@ -221,7 +316,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 if seen.contains(&id) {
                     results.push(serde_json::json!({"id": id, "new": false}));
                 } else {
-                    seen.push(id.clone()); appended.push(id.clone());
+                    seen.push(id.clone());
+                    appended.push(id.clone());
                     results.push(serde_json::json!({"id": id, "new": true}));
                 }
             }
@@ -235,27 +331,85 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
-        name: "seen-dedup".to_string(), codon: "dx".to_string(),
-        version: "1.0.0".to_string(), description: "Reference content-addressed seen-set dedup (krx-dedup A47 + TripleDedupStore A48)".to_string(),
-        contracts: vec![Contract { op: "item_id".to_string(), description: "blake2b-512[:32] id over canonical item JSON".to_string(), input_schema: serde_json::json!({"type":"object","required":["title", "url", "summary"]}), mutation_class: None, required_capability: None },
-Contract { op: "normalize_url".to_string(), description: "Canonical URL form".to_string(), input_schema: serde_json::json!({"type":"object","required":["url"]}), mutation_class: None, required_capability: None },
-Contract { op: "triple_id".to_string(), description: "sha256 id over canonical DedupKey JSON".to_string(), input_schema: serde_json::json!({"type":"object","required":["subject", "verb", "object"]}), mutation_class: None, required_capability: None },
-Contract { op: "load".to_string(), description: "Parse persisted seen-set text (krx tolerate / triple fail-closed)".to_string(), input_schema: serde_json::json!({"type":"object","required":["text", "mode"]}), mutation_class: None, required_capability: None },
-Contract { op: "check".to_string(), description: "Check ids against seen-set, in order".to_string(), input_schema: serde_json::json!({"type":"object","required":["seen", "ids"]}), mutation_class: None, required_capability: None }],
-        authority: Authority { mutation_class: MutationClass::ReadOnly,
-            declared_valence: Valence::Proven, required_capability: None,
-            granted_capabilities: vec![] },
+        name: "seen-dedup".to_string(),
+        codon: "dx".to_string(),
+        version: "1.0.0".to_string(),
+        description:
+            "Reference content-addressed seen-set dedup (krx-dedup A47 + TripleDedupStore A48)"
+                .to_string(),
+        contracts: vec![
+            Contract {
+                op: "item_id".to_string(),
+                description: "blake2b-512[:32] id over canonical item JSON".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["title", "url", "summary"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "normalize_url".to_string(),
+                description: "Canonical URL form".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["url"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "triple_id".to_string(),
+                description: "sha256 id over canonical DedupKey JSON".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["subject", "verb", "object"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "load".to_string(),
+                description: "Parse persisted seen-set text (krx tolerate / triple fail-closed)"
+                    .to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["text", "mode"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "check".to_string(),
+                description: "Check ids against seen-set, in order".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["seen", "ids"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+        ],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
         transports: Transport::all().to_vec(),
-        receipt_policy: ReceiptPolicy { content_addressed: true,
-            algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
     }
 }
-pub struct Wrapped { manifest: OrganelleManifest }
-pub fn organelle() -> Arc<dyn Organelle> { Arc::new(Wrapped { manifest: manifest() }) }
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
 impl Organelle for Wrapped {
-    fn manifest(&self) -> OrganelleManifest { self.manifest.clone() }
-    fn handle(&self, _ctx: &CallContext, _host: &dyn HostRef, op: &str, input: Value)
-        -> Result<Value, OrganelleError> { handle_op(op, &input) }
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
 }
 #[cfg(test)]
 mod tests {

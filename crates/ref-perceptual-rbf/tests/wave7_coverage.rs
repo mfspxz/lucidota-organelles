@@ -50,9 +50,15 @@ fn phash_and_hamming_exact() {
         handle_op("phash", &json!({"values": [5, 5]})).unwrap()["phash"],
         "3"
     );
-    assert_eq!(handle_op("phash", &json!({"values": []})).unwrap()["phash"], "0");
+    assert_eq!(
+        handle_op("phash", &json!({"values": []})).unwrap()["phash"],
+        "0"
+    );
     // 10 ^ 9 = 3, popcount 2. String form accepted too.
-    assert_eq!(handle_op("hamming", &json!({"a": 10, "b": 9})).unwrap()["distance"], 2);
+    assert_eq!(
+        handle_op("hamming", &json!({"a": 10, "b": 9})).unwrap()["distance"],
+        2
+    );
     assert_eq!(
         handle_op("hamming", &json!({"a": "255", "b": 0})).unwrap()["distance"],
         8
@@ -88,11 +94,7 @@ fn solve_linear_exact_and_singular() {
     .unwrap();
     approx(out["x"][0].as_f64().unwrap(), 1.0);
     approx(out["x"][1].as_f64().unwrap(), 3.0);
-    assert!(handle_op(
-        "solve_linear",
-        &json!({"A": [[1, 2], [2, 4]], "b": [3, 6]})
-    )
-    .is_err());
+    assert!(handle_op("solve_linear", &json!({"A": [[1, 2], [2, 4]], "b": [3, 6]})).is_err());
 }
 
 #[test]

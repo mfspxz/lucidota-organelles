@@ -24,11 +24,7 @@ fn expansion_and_relevance_exact() {
 #[test]
 fn curator_ranks_by_relevance_desc_topk() {
     // beta 9036 > gamma 7789 > alpha 2326 (independent hashlib values).
-    let out = handle_op(
-        "curator",
-        &json!({"seeds": ["alpha", "beta", "gamma"]}),
-    )
-    .unwrap();
+    let out = handle_op("curator", &json!({"seeds": ["alpha", "beta", "gamma"]})).unwrap();
     assert_eq!(out["ranked"], json!(["beta", "gamma", "alpha"]));
     let top = handle_op(
         "curator",
@@ -70,7 +66,14 @@ fn scaffold_deterministic_and_slot_invariants() {
     let a = handle_op("scaffold", &input).unwrap();
     let b = handle_op("scaffold", &input).unwrap();
     assert_eq!(a, b);
-    let personas = ["ledger", "runner", "witness", "archivist", "carrier", "scribe"];
+    let personas = [
+        "ledger",
+        "runner",
+        "witness",
+        "archivist",
+        "carrier",
+        "scribe",
+    ];
     for slot in a["slots"].as_array().unwrap() {
         assert!(personas.contains(&slot["persona"].as_str().unwrap()));
         let t = slot["ternary_offset"].as_i64().unwrap();
@@ -83,11 +86,7 @@ fn scaffold_deterministic_and_slot_invariants() {
 
 #[test]
 fn scaffold_empty_villagers_baseline() {
-    let out = handle_op(
-        "scaffold",
-        &json!({"villagers": [], "fluid_slots": 0}),
-    )
-    .unwrap();
+    let out = handle_op("scaffold", &json!({"villagers": [], "fluid_slots": 0})).unwrap();
     assert_eq!(out["seed"], "lucidota-villager-baseline");
     assert_eq!(out["source_count"], 5000);
     assert_eq!(out["slot_count"], 29);

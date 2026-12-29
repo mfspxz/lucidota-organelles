@@ -20,7 +20,8 @@ fn normalize_url_canonical_form() {
         handle_op(
             "normalize_url",
             &json!({"url": "http://example.com:8080/x?gclid=zzz"})
-        ).unwrap()["url"],
+        )
+        .unwrap()["url"],
         "http://example.com:8080/x"
     );
     // All tracking params dropped -> no dangling '?'.
@@ -28,7 +29,8 @@ fn normalize_url_canonical_form() {
         handle_op(
             "normalize_url",
             &json!({"url": "https://e.com/p?utm_medium=m&fbclid=f"})
-        ).unwrap()["url"],
+        )
+        .unwrap()["url"],
         "https://e.com/p"
     );
     // Non-http input returned trimmed, unchanged.

@@ -13,7 +13,10 @@ fn slug_rules() {
         handle_op("slug", &json!({"model": "--a__b--"})).unwrap()["slug"],
         "a-b"
     );
-    assert_eq!(handle_op("slug", &json!({"model": ""})).unwrap()["slug"], "");
+    assert_eq!(
+        handle_op("slug", &json!({"model": ""})).unwrap()["slug"],
+        ""
+    );
 }
 
 #[test]
@@ -48,7 +51,8 @@ fn extract_verdict_last_wins_word_boundaries_tail() {
 #[test]
 fn normalize_answer_rules() {
     assert_eq!(
-        handle_op("normalize_answer", &json!({"content": "  Hello   WORLD. "})).unwrap()["normalized"],
+        handle_op("normalize_answer", &json!({"content": "  Hello   WORLD. "})).unwrap()
+            ["normalized"],
         "hello world"
     );
     assert_eq!(
@@ -155,11 +159,7 @@ fn ballot_job_spec_job_output_exact() {
     assert_eq!(spec["input"]["max_tokens"], 512);
     assert_eq!(spec["max_cost"], 0);
 
-    let unknown = handle_op(
-        "job_output",
-        &json!({"status": 500, "response": {}}),
-    )
-    .unwrap();
+    let unknown = handle_op("job_output", &json!({"status": 500, "response": {}})).unwrap();
     assert_eq!(unknown["state"], "unknown");
     let done = handle_op(
         "job_output",
