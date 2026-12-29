@@ -27,20 +27,14 @@ pub fn first_digit(x: f64) -> Result<u8, OrganelleError> {
     if !x.is_finite() || x == 0.0 {
         return Err(err("first_digit: finite non-zero required"));
     }
-    let mut m = x.abs();
-    // Scale by powers of ten; bounded because f64 exponent range is finite.
-    while m >= 10.0 {
-        m /= 10.0;
-    }
-    while m < 1.0 {
-        m *= 10.0;
-    }
-    let d = m.floor() as i64;
-    Ok(d.clamp(1, 9) as u8) // 9.999.. float edge stays 9, never 10
+    // Shortest scientific repr starts with the leading digit. Repeated
+    // *10//10 scaling accumulates error (1e-293 read as 9 before wave30).
+    let s = format!("{:e}", x.abs());
+    Ok(s.as_bytes()[0] - b'0')
 }
 pub fn analyze(numbers: &[f64]) -> Result<Value, OrganelleError> {
-    if numbers.is_empty() {
-        return Err(err("analyze: numbers required"));
+    if numbers.is_empty() || numbers.len() > 100_000 {
+        return Err(err("analyze: 1..=100000 numbers required"));
     }
     let mut counts = [0usize; 9];
     for &x in numbers {
@@ -82,6 +76,9 @@ pub fn analyze(numbers: &[f64]) -> Result<Value, OrganelleError> {
     )
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    if !input.is_object() {
+        return Err(err("input: object required"));
+    }
     match op {
         "analyze" => {
             let arr = input["numbers"]

@@ -42,12 +42,15 @@ pub fn sigmoid(x: f64) -> f64 {
     }
 }
 pub fn combine(input: &Value) -> Result<Value, OrganelleError> {
+    if !input.is_object() {
+        return Err(err("input: object required"));
+    }
     let prior = prob(&input["prior_prob"], "prior_prob")?;
     let ev = input["evidence"]
         .as_array()
         .ok_or_else(|| err("evidence: array required"))?;
-    if ev.is_empty() {
-        return Err(err("evidence: non-empty required"));
+    if ev.is_empty() || ev.len() > 10_000 {
+        return Err(err("evidence: 1..=10000 items required"));
     }
     let mut lo = logit(prior);
     let mut rows = Vec::with_capacity(ev.len());
@@ -55,8 +58,14 @@ pub fn combine(input: &Value) -> Result<Value, OrganelleError> {
         let name = e["name"]
             .as_str()
             .ok_or_else(|| err("evidence[].name: string required"))?;
-        if name.is_empty() {
-            return Err(err("evidence[].name: non-empty required"));
+        if name.is_empty() || name.len() > 256 {
+            return Err(err("evidence[].name: 1..=256 chars required"));
+        }
+        if !e.is_object() {
+            return Err(err("evidence[]: object required"));
+        }
+        if e.get("likelihood_ratio").is_some() && e.get("observed").is_some() {
+            return Err(err("evidence[]: observed only with sensitivity form"));
         }
         let has_lr = e.get("likelihood_ratio").is_some();
         let has_sf = e.get("sensitivity").is_some() || e.get("false_positive_rate").is_some();
@@ -83,8 +92,14 @@ pub fn combine(input: &Value) -> Result<Value, OrganelleError> {
                 (1.0 - sens) / (1.0 - fpr)
             }
         };
+        if !lr.is_finite() || lr <= 0.0 {
+            return Err(err("evidence[]: likelihood ratio overflow"));
+        }
         let contrib = lr.ln();
         lo += contrib;
+        if !lo.is_finite() {
+            return Err(err("evidence[]: log-odds overflow"));
+        }
         rows.push(serde_json::json!({"name": name, "likelihood_ratio": lr,
             "log_lr": contrib, "running_log_odds": lo, "running_prob": sigmoid(lo)}));
     }
@@ -95,6 +110,9 @@ pub fn combine(input: &Value) -> Result<Value, OrganelleError> {
     )
 }
 pub fn convert(input: &Value) -> Result<Value, OrganelleError> {
+    if !input.is_object() {
+        return Err(err("input: object required"));
+    }
     match (input.get("prob"), input.get("log_odds")) {
         (Some(p), None) => {
             let p = prob(p, "prob")?;
@@ -104,8 +122,10 @@ pub fn convert(input: &Value) -> Result<Value, OrganelleError> {
             let x = x
                 .as_f64()
                 .ok_or_else(|| err("log_odds: numeric required"))?;
-            if !x.is_finite() {
-                return Err(err("log_odds: finite required"));
+            // exp(x) overflows above ln(f64::MAX); inf odds serialized as
+            // JSON null before wave30
+            if !x.is_finite() || x > f64::MAX.ln() {
+                return Err(err("log_odds: finite and <= ln(f64::MAX) required"));
             }
             Ok(serde_json::json!({"log_odds": x, "prob": sigmoid(x), "odds": x.exp()}))
         }
@@ -222,7 +242,7 @@ mod tests {
     }
     #[test]
     fn extreme_log_odds_stable() {
-        let o = convert(&serde_json::json!({"log_odds": 800.0})).unwrap();
+        let o = convert(&serde_json::json!({"log_odds": 709.0})).unwrap();
         assert_eq!(o["prob"], 1.0);
         let o = convert(&serde_json::json!({"log_odds": -800.0})).unwrap();
         assert_eq!(o["prob"], 0.0);

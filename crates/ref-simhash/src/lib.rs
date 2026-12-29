@@ -20,17 +20,17 @@ fn feature_hash(token: &str) -> u64 {
     u64::from_be_bytes(h[..8].try_into().unwrap())
 }
 pub fn fingerprint(features: &[(String, f64)]) -> Result<Value, OrganelleError> {
-    if features.is_empty() {
-        return Err(err("fingerprint: features required"));
+    if features.is_empty() || features.len() > 10_000 {
+        return Err(err("fingerprint: 1..=10000 features required"));
     }
     let mut votes = [0f64; 64];
     let mut total = 0f64;
     for (tok, w) in features {
-        if tok.is_empty() {
-            return Err(err("fingerprint: empty token"));
+        if tok.is_empty() || tok.len() > 256 {
+            return Err(err("fingerprint: token 1..=256 bytes"));
         }
-        if !w.is_finite() || *w == 0.0 {
-            return Err(err("fingerprint: weights must be finite non-zero"));
+        if !w.is_finite() || *w == 0.0 || w.abs() > 1_000_000.0 {
+            return Err(err("fingerprint: weights finite non-zero, |w| <= 1e6"));
         }
         let h = feature_hash(&tok.to_lowercase());
         total += w.abs();
@@ -69,6 +69,9 @@ pub fn distance(a: u64, b: u64) -> Value {
     serde_json::json!({"hamming":d,"similarity":1.0-d as f64/64.0,"cosine_estimate":cos_est})
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    if !input.is_object() {
+        return Err(err("input: object required"));
+    }
     match op {
         "fingerprint" => {
             let arr = input["features"]
@@ -78,13 +81,21 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             for x in arr {
                 match x {
                     Value::String(s) => f.push((s.clone(), 1.0)),
-                    _ => f.push((
+                    Value::Object(_) => f.push((
                         x["token"]
                             .as_str()
                             .ok_or_else(|| err("features[].token required"))?
                             .to_string(),
-                        x["weight"].as_f64().unwrap_or(1.0),
+                        // absent weight defaults to 1.0; present-but-mistyped
+                        // must not silently default (wave30)
+                        match x.get("weight") {
+                            None => 1.0,
+                            Some(w) => w
+                                .as_f64()
+                                .ok_or_else(|| err("features[].weight: numeric required"))?,
+                        },
                     )),
+                    _ => return Err(err("features[]: string or {token,weight} required")),
                 }
             }
             fingerprint(&f)

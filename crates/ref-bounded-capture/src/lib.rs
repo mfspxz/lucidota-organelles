@@ -21,11 +21,16 @@ pub fn sha(s: &str) -> String {
         .map(|b| format!("{b:02x}"))
         .collect()
 }
+pub const MAX_TEXT_CHARS: usize = 1_000_000;
+pub const MAX_MAX_CHARS: usize = 1_000_000;
 pub fn capture(text: &str, max_chars: usize) -> Result<Value, OrganelleError> {
-    let chars: Vec<char> = text.chars().collect();
-    if max_chars < 32 {
-        return Err(err("capture: max_chars >= 32 (marker must fit)"));
+    if !(32..=MAX_MAX_CHARS).contains(&max_chars) {
+        return Err(err("capture: max_chars 32..=1000000 (marker must fit)"));
     }
+    if text.chars().count() > MAX_TEXT_CHARS {
+        return Err(err("capture: text <= 1000000 chars"));
+    }
+    let chars: Vec<char> = text.chars().collect();
     let digest = sha(text);
     if chars.len() <= max_chars {
         return Ok(
@@ -64,6 +69,9 @@ pub fn capture(text: &str, max_chars: usize) -> Result<Value, OrganelleError> {
 }
 /// Verify a capture against its original: digest, bound, head/tail fidelity.
 pub fn verify(original: &str, captured: &str, max_chars: usize) -> Result<Value, OrganelleError> {
+    if captured.chars().count() > MAX_TEXT_CHARS {
+        return Err(err("verify: captured <= 1000000 chars"));
+    }
     let expect = capture(original, max_chars)?;
     Ok(
         serde_json::json!({"valid":expect["captured"].as_str()==Some(captured),
@@ -71,6 +79,9 @@ pub fn verify(original: &str, captured: &str, max_chars: usize) -> Result<Value,
     )
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    if !input.is_object() {
+        return Err(err("input: object required"));
+    }
     let text = input["text"].as_str().ok_or_else(|| err("text required"))?;
     let max = input["max_chars"]
         .as_u64()

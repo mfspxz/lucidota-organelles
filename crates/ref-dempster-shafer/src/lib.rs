@@ -21,6 +21,9 @@ fn parse_source(v: &Value, frame: &[String]) -> Result<Mass, OrganelleError> {
     let obj = v
         .as_object()
         .ok_or_else(|| err("sources[]: object of subset->mass required"))?;
+    if obj.len() > 512 {
+        return Err(err("sources[]: <= 512 focal elements"));
+    }
     let mut m: Mass = BTreeMap::new();
     let mut sum = 0f64;
     for (k, val) in obj {
@@ -33,7 +36,11 @@ fn parse_source(v: &Value, frame: &[String]) -> Result<Mass, OrganelleError> {
         } else {
             let mut s: Vec<String> = k.split(',').map(|x| x.trim().to_string()).collect();
             s.sort();
+            let before = s.len();
             s.dedup();
+            if s.len() != before {
+                return Err(err(format!("duplicate hypothesis in subset {k}")));
+            }
             if s.iter().any(|x| !frame.contains(x)) {
                 return Err(err(format!("unknown hypothesis in subset {k}")));
             }
@@ -51,17 +58,22 @@ fn parse_source(v: &Value, frame: &[String]) -> Result<Mass, OrganelleError> {
     Ok(m.into_iter().filter(|(_, v)| *v > 0.0).collect())
 }
 pub fn combine(frame: &[String], sources: &[Value]) -> Result<Value, OrganelleError> {
-    if frame.len() < 2 {
-        return Err(err("frame: at least 2 hypotheses required"));
+    if !(2..=64).contains(&frame.len()) {
+        return Err(err("frame: 2..=64 hypotheses required"));
     }
     let mut f = frame.to_vec();
     f.sort();
     f.dedup();
-    if f.len() != frame.len() || f.iter().any(|x| x.is_empty()) {
-        return Err(err("frame: unique non-empty hypotheses"));
+    if f.len() != frame.len()
+        || f.iter()
+            .any(|x| x.is_empty() || x.len() > 64 || x.contains(',') || x == "theta")
+    {
+        return Err(err(
+            "frame: unique hypotheses, 1..=64 chars, no comma, not \"theta\"",
+        ));
     }
-    if sources.is_empty() {
-        return Err(err("sources required"));
+    if sources.is_empty() || sources.len() > 64 {
+        return Err(err("sources: 1..=64 required"));
     }
     let mut acc = parse_source(&sources[0], &f)?;
     let mut conflicts = Vec::new();
@@ -76,6 +88,9 @@ pub fn combine(frame: &[String], sources: &[Value]) -> Result<Value, OrganelleEr
                     k += ma * mb;
                 } else {
                     *next.entry(inter).or_insert(0.0) += ma * mb;
+                    if next.len() > 8192 {
+                        return Err(err("combined focal elements > 8192"));
+                    }
                 }
             }
         }
@@ -120,6 +135,9 @@ pub fn combine(frame: &[String], sources: &[Value]) -> Result<Value, OrganelleEr
     )
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    if !input.is_object() {
+        return Err(err("input: object required"));
+    }
     match op {
         "combine" => {
             let frame: Vec<String> = input["frame"]

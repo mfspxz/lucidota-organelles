@@ -34,17 +34,24 @@ pub fn weight(fields: &Value) -> Result<(f64, Vec<Value>), OrganelleError> {
     let arr = fields
         .as_array()
         .ok_or_else(|| err("fields: array required"))?;
-    if arr.is_empty() {
-        return Err(err("fields: non-empty required"));
+    if arr.is_empty() || arr.len() > 1024 {
+        return Err(err("fields: 1..=1024 required"));
     }
     let mut total = 0.0;
     let mut rows = Vec::with_capacity(arr.len());
+    let mut names = std::collections::BTreeSet::new();
     for f in arr {
+        if !f.is_object() {
+            return Err(err("fields[]: object required"));
+        }
         let name = f["name"]
             .as_str()
             .ok_or_else(|| err("fields[].name: string required"))?;
-        if name.is_empty() {
-            return Err(err("fields[].name: non-empty required"));
+        if name.is_empty() || name.len() > 256 {
+            return Err(err("fields[].name: 1..=256 chars required"));
+        }
+        if !names.insert(name.to_string()) {
+            return Err(err("fields[]: duplicate field name"));
         }
         let m = prob(&f["m"], "fields[].m")?;
         let u = prob(&f["u"], "fields[].u")?;
@@ -56,16 +63,28 @@ pub fn weight(fields: &Value) -> Result<(f64, Vec<Value>), OrganelleError> {
         } else {
             ((1.0 - m) / (1.0 - u)).log2()
         };
+        if !w.is_finite() {
+            return Err(err("fields[]: weight overflow (m/u ratio)"));
+        }
         total += w;
+        if !total.is_finite() {
+            return Err(err("fields: total weight overflow"));
+        }
         rows.push(serde_json::json!({"name": name, "m": m, "u": u, "agree": agree, "weight": w}));
     }
     Ok((total, rows))
 }
 pub fn score(input: &Value) -> Result<Value, OrganelleError> {
+    if !input.is_object() {
+        return Err(err("input: object required"));
+    }
     let prior = prob(&input["prior_match_prob"], "prior_match_prob")?;
     let (w, rows) = weight(&input["fields"])?;
     let lr = 2f64.powf(w);
     let post_odds = prior / (1.0 - prior) * lr;
+    if !lr.is_finite() || !post_odds.is_finite() {
+        return Err(err("score: likelihood ratio overflow"));
+    }
     Ok(
         serde_json::json!({"fields": rows, "total_weight": w, "likelihood_ratio": lr,
         "prior_match_prob": prior, "posterior_odds": post_odds,
@@ -74,6 +93,9 @@ pub fn score(input: &Value) -> Result<Value, OrganelleError> {
     )
 }
 pub fn classify(input: &Value) -> Result<Value, OrganelleError> {
+    if !input.is_object() {
+        return Err(err("input: object required"));
+    }
     let upper = input["upper"]
         .as_f64()
         .ok_or_else(|| err("upper: numeric required"))?;
@@ -86,15 +108,21 @@ pub fn classify(input: &Value) -> Result<Value, OrganelleError> {
     let pairs = input["pairs"]
         .as_array()
         .ok_or_else(|| err("pairs: array required"))?;
-    if pairs.is_empty() {
-        return Err(err("pairs: non-empty required"));
+    if pairs.is_empty() || pairs.len() > 10_000 {
+        return Err(err("pairs: 1..=10000 required"));
     }
     let (mut nm, mut np, mut nn) = (0u64, 0u64, 0u64);
     let mut rows = Vec::with_capacity(pairs.len());
     for p in pairs {
+        if !p.is_object() {
+            return Err(err("pairs[]: object required"));
+        }
         let id = p["id"]
             .as_str()
             .ok_or_else(|| err("pairs[].id: string required"))?;
+        if id.is_empty() || id.len() > 256 {
+            return Err(err("pairs[].id: 1..=256 chars required"));
+        }
         let (w, _) = weight(&p["fields"])?;
         let class = if w >= upper {
             nm += 1;
