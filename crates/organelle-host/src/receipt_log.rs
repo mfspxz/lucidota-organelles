@@ -246,12 +246,12 @@ impl ReceiptLog {
     /// caller's next step (`append` syncs immediately; a batch syncs
     /// once at commit).
     fn write_frame(&mut self, body: &[u8]) -> Result<(), String> {
-        let mut buf = Vec::with_capacity(12 + body.len());
-        buf.extend_from_slice(LOG_MAGIC);
-        buf.extend_from_slice(&(body.len() as u64).to_le_bytes());
-        buf.extend_from_slice(body);
+        let mut header = [0u8; 12];
+        header[..4].copy_from_slice(LOG_MAGIC);
+        header[4..].copy_from_slice(&(body.len() as u64).to_le_bytes());
         self.file
-            .write_all(&buf)
+            .write_all(&header)
+            .and_then(|()| self.file.write_all(body))
             .map_err(|e| format!("receipt log write {}: {e}", self.path.display()))
     }
 }

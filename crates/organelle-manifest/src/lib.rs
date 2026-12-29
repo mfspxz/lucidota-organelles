@@ -1168,19 +1168,34 @@ pub fn canonical_json(v: &Value) -> String {
             Value::Number(n) => out.push_str(&n.to_string()),
             Value::String(s) => {
                 out.push('"');
-                for c in s.chars() {
-                    match c {
-                        '"' => out.push_str("\\\""),
-                        '\\' => out.push_str("\\\\"),
-                        '\u{8}' => out.push_str("\\b"),
-                        '\u{c}' => out.push_str("\\f"),
-                        '\n' => out.push_str("\\n"),
-                        '\r' => out.push_str("\\r"),
-                        '\t' => out.push_str("\\t"),
-                        c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-                        c => out.push(c),
+                // Copy maximal unescaped runs with one push_str; escape
+                // table unchanged, output bytes identical. Per-char push
+                // made 64MiB receipt notes pay 64M debug pushes per hash.
+                // Escape-triggering bytes are ASCII, so run bounds are
+                // char boundaries; non-ASCII stays inside runs verbatim.
+                let bytes = s.as_bytes();
+                let mut run_start = 0;
+                for (i, &b) in bytes.iter().enumerate() {
+                    let esc: Option<&str> = match b {
+                        b'"' => Some("\\\""),
+                        b'\\' => Some("\\\\"),
+                        0x08 => Some("\\b"),
+                        0x0c => Some("\\f"),
+                        b'\n' => Some("\\n"),
+                        b'\r' => Some("\\r"),
+                        b'\t' => Some("\\t"),
+                        _ => None,
+                    };
+                    if esc.is_some() || b < 0x20 {
+                        out.push_str(&s[run_start..i]);
+                        match esc {
+                            Some(e) => out.push_str(e),
+                            None => out.push_str(&format!("\\u{:04x}", b)),
+                        }
+                        run_start = i + 1;
                     }
                 }
+                out.push_str(&s[run_start..]);
                 out.push('"');
             }
             Value::Array(a) => {
@@ -1209,7 +1224,7 @@ pub fn canonical_json(v: &Value) -> String {
             }
         }
     }
-    let mut s = String::new();
+    let mut s = String::with_capacity(256);
     write(v, &mut s);
     s
 }

@@ -4,8 +4,8 @@ use ref_credential_broker::*;
 use ref_https_transport::{HttpsRequest, HttpsResponse, HttpsTransport, TransportError};
 use std::sync::{Arc, Mutex};
 
-#[derive(Clone, Default)]
 type SeenRequests = Arc<Mutex<Vec<(String, Vec<(String, String)>)>>>;
+#[derive(Clone, Default)]
 struct FakeTransport { seen: SeenRequests }
 impl HttpsTransport for FakeTransport {
     fn send(&self, req: &HttpsRequest) -> Result<HttpsResponse, TransportError> {
