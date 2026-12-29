@@ -194,6 +194,85 @@ fn row283_confined_run_and_probe_boundary() {
 }
 
 #[test]
+fn row283_key_fd_delivery_and_probe_keyless() {
+    // Wave17: the supervisor env_clears the confined child, so the
+    // grant key crosses over a one-shot pipe fd, never the child's
+    // environment. Confined run over the stdin transport proves
+    // the key fd and the request stdin coexist.
+    let base = tmpdir("keyfd");
+    let cfg = host_config(json!({
+        "execution_boundary": {"cpu_seconds": 30, "wall_seconds": 60}
+    }));
+    let run = run_dispatcher(&base.join("stdin"), &cfg, &injection_request(7), true, &[]);
+    assert_eq!(
+        run.code,
+        Some(0),
+        "stderr: {} report: {}",
+        run.stderr,
+        run.report
+    );
+    assert_eq!(run.report["verdict"], json!("COMPLETED"), "{}", run.report);
+
+    // Missing supervisor key: fail fast in the supervisor with the
+    // host-construction error; no keyless child is spawned.
+    let dir = base.join("nokey");
+    std::fs::create_dir_all(&dir).unwrap();
+    let config_path = dir.join("host.json");
+    std::fs::write(&config_path, cfg.to_string()).unwrap();
+    let request_path = dir.join("request.json");
+    std::fs::write(&request_path, injection_request(8).to_string()).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_dispatcher"))
+        .arg("run")
+        .args(["--config", &config_path.to_string_lossy()])
+        .args(["--request", &request_path.to_string_lossy()])
+        .args(["--ledger", &dir.join("ledger.jsonl").to_string_lossy()])
+        .args(["--effects", &dir.join("effects.jsonl").to_string_lossy()])
+        .args(["--out-dir", &dir.join("out").to_string_lossy()])
+        .args(["--provenance", "operator"])
+        .env_remove("HOST_BOUNDARY_GRANT_KEY_HEX")
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.status.code(), Some(1), "missing key: {text}");
+    assert!(
+        text.contains("HOST_BOUNDARY_GRANT_KEY_HEX is not set"),
+        "{text}"
+    );
+    assert!(!dir.join("out/report.json").exists(), "no child ran");
+
+    // Probe builds no host and receives no key: it completes with
+    // the grant key absent from the supervisor environment too.
+    let probe_dir = base.join("probe");
+    std::fs::create_dir_all(&probe_dir).unwrap();
+    let probe_config = probe_dir.join("host.json");
+    std::fs::write(&probe_config, cfg.to_string()).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_dispatcher"))
+        .arg("probe")
+        .args(["--config", &probe_config.to_string_lossy()])
+        .args([
+            "--ledger",
+            &probe_dir.join("ledger.jsonl").to_string_lossy(),
+        ])
+        .args(["--kind", "compute"])
+        .env_remove("HOST_BOUNDARY_GRANT_KEY_HEX")
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.status.code(), Some(0), "keyless probe: {text}");
+    assert!(text.contains("COMPLETED"), "{text}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
 fn row285_publication_fence_crash_reconcile() {
     let base = tmpdir("fence");
     let cfg = host_config(json!({}));

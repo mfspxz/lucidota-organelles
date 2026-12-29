@@ -130,6 +130,34 @@
 //! keeps the legacy unconfined path — named as a remaining
 //! deficiency in the P6 receipt, not silently upgraded.
 //!
+//! Grant-key delivery to the confined child (wave17, row283):
+//! the supervisor `env_clear`s the child, so the grant key never
+//! rides the child's environment (visible in `/proc/<pid>/environ`
+//! and inherited by anything the child might spawn) or its argv
+//! (visible in `ps`). For `run` only, the supervisor decodes
+//! `$HOST_BOUNDARY_GRANT_KEY_HEX` itself and writes the raw 32
+//! bytes into a one-shot pipe whose read end the child inherits;
+//! the child learns only the fd number
+//! (`GUARDWIRE_DISPATCHER_GRANT_KEY_FD`, not a secret), reads
+//! exactly 32 bytes, closes the fd and removes the marker before
+//! confinement is installed and before the request is read, then
+//! builds the host with `Host::with_key`. `probe` builds no host
+//! and receives no key at all. A missing/malformed supervisor key
+//! fails in the supervisor with the same host-construction error
+//! the unconfined path produces; no child is spawned keyless.
+//! Residual, stated plainly: the confined child IS the host (it
+//! mints packets and writes the ledger in-process), so the key
+//! necessarily lives in its memory after delivery — fd delivery
+//! removes the environ/argv/filesystem copies and every other
+//! supervisor secret, it does not make the host keyless. Making
+//! the child truly keyless means splitting host authority into
+//! the supervisor (mint/receipt RPC) — a larger redesign, not
+//! claimed here. Non-secret operator switches the child
+//! legitimately reads (fault injection, probe target) are
+//! allowlisted by name; everything else stays cleared, so a
+//! production run still refuses a live fault-injection switch
+//! instead of silently dropping it at the boundary.
+//!
 //! Fault injection (assurance testing only, development posture
 //! only since P7): if the environment variable
 //! `GUARDWIRE_DISPATCHER_CRASH_AFTER_INTENT` is set, the
@@ -521,6 +549,12 @@ struct GovernorGrantCfg {
 /// Environment-only (like the host key and the P3 crash hook): no
 /// config or run data can make a process believe it is the child.
 const CONFINED_CHILD_ENV: &str = "GUARDWIRE_DISPATCHER_CONFINED_CHILD";
+
+/// Fd number (not a secret) of the one-shot pipe the supervisor
+/// writes the raw grant key into for a confined `run` child.
+/// Environment-only, set by the supervisor after `env_clear`; the
+/// child removes it as soon as the key is read.
+const GRANT_KEY_FD_ENV: &str = "GUARDWIRE_DISPATCHER_GRANT_KEY_FD";
 
 /// One compiled constraint from `mf compile`'s `predicates.json`:
 /// a JSON-Logic predicate over the fields of the surface it targets.
@@ -1082,15 +1116,60 @@ fn parse_host_config(raw: &Value, config_dir: &Path) -> Result<HostSettings, Str
 }
 
 fn build_host(cfg: &HostSettings) -> Result<Host, String> {
-    let mut host = Host::from_env_var(
-        host_boundary::GRANT_KEY_ENV,
-        &cfg.key_id,
-        &cfg.operator,
-        &cfg.principals,
-        ResourcePolicyRef(cfg.resource_policy_ref.clone()),
-        CapabilityRef(cfg.promotion_capability.clone()),
-    )
-    .map_err(|e| format!("host construction failed: {e}"))?;
+    // Confined child: the supervisor delivered the raw key over an
+    // inherited pipe fd (see GRANT_KEY_FD_ENV) — the key is never
+    // in this process's environment. Unconfined: the operator's
+    // environment variable, as before.
+    let mut host = match std::env::var(GRANT_KEY_FD_ENV) {
+        Ok(fd_text) => {
+            std::env::remove_var(GRANT_KEY_FD_ENV);
+            let fd: i32 = fd_text.parse().ok().filter(|fd| *fd > 2).ok_or_else(|| {
+                "host construction failed: grant key fd marker is malformed".to_string()
+            })?;
+            use std::io::Read;
+            use std::os::unix::io::FromRawFd;
+            // SAFETY: the supervisor created this pipe and handed
+            // the read end to exactly this child; taking ownership
+            // here closes it on drop, before confinement/request.
+            let mut pipe = unsafe { std::fs::File::from_raw_fd(fd) };
+            let mut key = [0u8; 32];
+            let read = pipe
+                .read_exact(&mut key)
+                .and_then(|()| {
+                    let mut extra = [0u8; 1];
+                    match pipe.read(&mut extra)? {
+                        0 => Ok(()),
+                        _ => Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "grant key pipe carried more than 32 bytes",
+                        )),
+                    }
+                })
+                .map_err(|e| format!("host construction failed: reading grant key fd: {e}"));
+            drop(pipe);
+            read?;
+            let host = Host::with_key(
+                key,
+                &cfg.key_id,
+                &cfg.operator,
+                &cfg.principals,
+                ResourcePolicyRef(cfg.resource_policy_ref.clone()),
+                CapabilityRef(cfg.promotion_capability.clone()),
+            )
+            .map_err(|e| format!("host construction failed: {e}"));
+            key.fill(0);
+            host?
+        }
+        Err(_) => Host::from_env_var(
+            host_boundary::GRANT_KEY_ENV,
+            &cfg.key_id,
+            &cfg.operator,
+            &cfg.principals,
+            ResourcePolicyRef(cfg.resource_policy_ref.clone()),
+            CapabilityRef(cfg.promotion_capability.clone()),
+        )
+        .map_err(|e| format!("host construction failed: {e}"))?,
+    };
     for (name, policy) in &cfg.policies {
         host.register_policy(name, policy.clone());
     }
@@ -1622,20 +1701,113 @@ fn supervise_mode(args: &Args, cfg: BoundaryCfg) -> ExitCode {
         }
     };
     let argv: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-    // env_clear: confined child must not inherit supervisor secrets
-    // (e.g. HOST_BOUNDARY_GRANT_KEY_HEX). Allowlist PATH only.
+    // Grant-key delivery (wave17 row283): a confined `run` child
+    // builds the host, so it needs the key — but never through
+    // its environment or argv. The supervisor decodes its own
+    // $HOST_BOUNDARY_GRANT_KEY_HEX and writes the raw bytes into
+    // a one-shot pipe; only the fd number crosses in the child's
+    // environment. `probe` builds no host and gets no key. A
+    // missing/malformed key fails here, with the unconfined
+    // path's host-construction error, before any child spawns.
+    // (read end inherited by the child, write end kept here, key)
+    let mut key_pipe: Option<(i32, i32, [u8; 32])> = None;
+    if args.mode == "run" {
+        let raw = match std::env::var(host_boundary::GRANT_KEY_ENV) {
+            Ok(v) => v,
+            Err(_) => {
+                eprintln!(
+                    "dispatcher: host construction failed: environment variable {} is not set",
+                    host_boundary::GRANT_KEY_ENV
+                );
+                return ExitCode::from(1);
+            }
+        };
+        let key: [u8; 32] = match hex::decode(raw.trim()).ok().and_then(|b| b.try_into().ok()) {
+            Some(k) => k,
+            None => {
+                eprintln!(
+                    "dispatcher: host construction failed: environment variable {} is not a 64-char hex key",
+                    host_boundary::GRANT_KEY_ENV
+                );
+                return ExitCode::from(1);
+            }
+        };
+        let mut fds = [0i32; 2];
+        // SAFETY: pipe2/fcntl on a fresh two-element array; both
+        // ends are CLOEXEC, then the read end's CLOEXEC is cleared
+        // so exactly that end survives into the child.
+        let pipe_ok = unsafe {
+            libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) == 0
+                && libc::fcntl(fds[0], libc::F_SETFD, 0) == 0
+        };
+        if !pipe_ok {
+            unsafe {
+                libc::close(fds[0]);
+                libc::close(fds[1]);
+            }
+            eprintln!(
+                "dispatcher supervisor: creating grant key pipe: {}",
+                std::io::Error::last_os_error()
+            );
+            return ExitCode::from(1);
+        }
+        key_pipe = Some((fds[0], fds[1], key));
+    }
+    // env_clear: confined child must not inherit supervisor
+    // secrets (e.g. HOST_BOUNDARY_GRANT_KEY_HEX, PL_CKPT_KEY).
+    // Allowlist by name: PATH, the probe target, and the
+    // non-secret fault-injection switches the child itself
+    // checks — dropping those silently would disable both the
+    // development crash hooks and the production refusal of a
+    // live switch.
     let mut cmd = std::process::Command::new(&exe);
     cmd.args(&argv).env_clear().env(CONFINED_CHILD_ENV, "1");
-    if let Some(path) = std::env::var_os("PATH") {
-        cmd.env("PATH", path);
+    for name in [
+        "PATH",
+        "GUARDWIRE_PROBE_TARGET",
+        "GUARDWIRE_DISPATCHER_CRASH_AFTER_INTENT",
+        "GUARDWIRE_DISPATCHER_CRASH_AFTER_ANCHOR",
+        CRASH_AFTER_EFFECT_ENV,
+        RUN_STALL_ENV,
+        RUN_STALL_BEFORE_COMMIT_ENV,
+        RUN_STALL_BEFORE_CONFIRM_ENV,
+    ] {
+        if let Some(v) = std::env::var_os(name) {
+            cmd.env(name, v);
+        }
+    }
+    if let Some((read_fd, _, _)) = key_pipe {
+        cmd.env(GRANT_KEY_FD_ENV, read_fd.to_string());
     }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
             eprintln!("dispatcher supervisor: spawning confined child: {e}");
+            if let Some((read_fd, write_fd, _)) = key_pipe {
+                unsafe {
+                    libc::close(read_fd);
+                    libc::close(write_fd);
+                }
+            }
             return ExitCode::from(1);
         }
     };
+    if let Some((read_fd, write_fd, mut key)) = key_pipe {
+        use std::io::Write;
+        use std::os::unix::io::FromRawFd;
+        // The child owns the read end now; closing ours is what
+        // lets its exact-length read see EOF after 32 bytes.
+        unsafe { libc::close(read_fd) };
+        // SAFETY: write end was created above and not yet closed.
+        let mut pipe = unsafe { std::fs::File::from_raw_fd(write_fd) };
+        // 32 bytes fit the pipe buffer, so this cannot block on a
+        // child that has not read yet; a child that died first
+        // turns it into a broken pipe, and its exit status below
+        // is the report.
+        let _ = pipe.write_all(&key);
+        drop(pipe);
+        key.fill(0);
+    }
     let pid = child.id();
     let start = std::time::Instant::now();
     let wall = std::time::Duration::from_secs(cfg.wall_seconds);
@@ -3994,34 +4166,47 @@ fn run_mode(args: &Args) -> ExitCode {
     // under a config that declared a boundary.
     if std::env::var_os(CONFINED_CHILD_ENV).is_some() {
         if let Some(b) = cfg.boundary {
-            let parent_of = |p: &Path| p.parent().map(|x| x.to_path_buf());
-            let mut read_paths: Vec<PathBuf> = vec![config_dir.to_path_buf()];
+            // A bare filename's parent is "" and the stdin
+            // transport's request path is "-": neither is a
+            // Landlock path. "" made confined stdin runs fail
+            // confinement outright (wave17); a bare filename
+            // lives in ".", and stdin needs no read path at all.
+            let parent_of = |p: &Path| match p.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+                _ => PathBuf::from("."),
+            };
+            let config_read = if config_dir.as_os_str().is_empty() {
+                PathBuf::from(".")
+            } else {
+                config_dir.to_path_buf()
+            };
+            let mut read_paths: Vec<PathBuf> = vec![config_read];
             let mut write_paths: Vec<PathBuf> = Vec::new();
-            if let Some(p) = parent_of(request_path) {
-                read_paths.push(p);
+            if request_path.as_os_str() != "-" {
+                read_paths.push(parent_of(request_path));
             }
-            if let Some(p) = args.packet_in.as_ref().and_then(|x| parent_of(x)) {
-                read_paths.push(p);
+            if let Some(p) = &args.packet_in {
+                read_paths.push(parent_of(p));
             }
             if let Some(e) = &args.evidence_dir {
                 read_paths.push(e.clone());
             }
             for p in [ledger_path, effects_path] {
-                if let Some(parent) = parent_of(p) {
-                    let _ = std::fs::create_dir_all(&parent);
-                    write_paths.push(parent);
-                }
+                let parent = parent_of(p);
+                let _ = std::fs::create_dir_all(&parent);
+                write_paths.push(parent);
             }
             // A leased run's lease store is a declared run path
             // too (enforcement coverage): its parent is writable
             // inside the boundary, like the ledger's.
-            if let Some(p) = args.leases.as_ref().and_then(|x| parent_of(x)) {
+            if let Some(leases) = &args.leases {
+                let p = parent_of(leases);
                 let _ = std::fs::create_dir_all(&p);
                 write_paths.push(p);
             }
             write_paths.push(out_dir.to_path_buf());
-            if let Some(p) = args.packet_out.as_ref().and_then(|x| parent_of(x)) {
-                write_paths.push(p);
+            if let Some(p) = &args.packet_out {
+                write_paths.push(parent_of(p));
             }
             let spec = BoundarySpec {
                 cpu_seconds: b.cpu_seconds,
