@@ -49,49 +49,105 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     Ok((a[0], a[1]))
 }
 
-fn estimate(input: &Value) -> Result<(Option<f64>, Option<(f64, f64)>), OrganelleError> {
+fn mean(xs: &[f64]) -> f64 {
+    // Incremental mean: sum-overflow safe for huge finite values.
+    let mut m = 0.0;
+    for (i, x) in xs.iter().enumerate() {
+        m += (x - m) / (i + 1) as f64;
+    }
+    m
+}
+fn pstdev(xs: &[f64]) -> f64 {
+    if xs.len() <= 1 {
+        return 0.0;
+    }
+    let m = mean(xs);
+    let scale = xs.iter().map(|v| (v - m).abs()).fold(0.0f64, f64::max);
+    if scale == 0.0 {
+        return 0.0;
+    }
+    let var_scaled = xs.iter().map(|v| ((v - m) / scale).powi(2)).sum::<f64>() / xs.len() as f64;
+    scale * var_scaled.sqrt()
+}
+fn confounders(input: &Value, tname: &str, oname: &str) -> Result<Vec<String>, OrganelleError> {
+    match input.get("confounders") {
+        None => Ok(Vec::new()),
+        Some(v) => {
+            let list = v
+                .as_array()
+                .ok_or_else(|| err("confounders must be a string array"))?;
+            let mut out: Vec<String> = Vec::new();
+            for c in list {
+                let c = c
+                    .as_str()
+                    .filter(|c| !c.trim().is_empty())
+                    .ok_or_else(|| err("confounders must be non-blank strings"))?;
+                if c == tname || c == oname {
+                    return Err(err("confounder collides with treatment/outcome"));
+                }
+                if out.iter().any(|x| x == c) {
+                    return Err(err("confounders must be unique"));
+                }
+                out.push(c.to_string());
+            }
+            Ok(out)
+        }
+    }
+}
+type Estimate = (Option<f64>, Option<(f64, f64)>);
+fn estimate(input: &Value) -> Result<Estimate, OrganelleError> {
     let tname = input["treatment"]
         .as_str()
-        .ok_or_else(|| err("treatment required"))?;
+        .filter(|t| !t.trim().is_empty())
+        .ok_or_else(|| err("treatment required (non-blank string)"))?;
     let oname = input["outcome"]
         .as_str()
-        .ok_or_else(|| err("outcome required"))?;
-    let data = &input["data"];
-    let t = if data.get(tname).is_some() {
-        f64_list(&data[tname])?
-    } else {
-        vec![]
-    };
-    let y = if data.get(oname).is_some() {
-        f64_list(&data[oname])?
-    } else {
-        vec![]
-    };
-    if t.is_empty() || t.len() != y.len() {
+        .filter(|t| !t.trim().is_empty())
+        .ok_or_else(|| err("outcome required (non-blank string)"))?;
+    if tname == oname {
+        return Err(err("treatment and outcome must differ"));
+    }
+    confounders(input, tname, oname)?;
+    let data = input["data"]
+        .as_object()
+        .ok_or_else(|| err("data must be an object of columns"))?;
+    let tcol = data
+        .get(tname)
+        .ok_or_else(|| err("treatment column missing"))?;
+    let ycol = data
+        .get(oname)
+        .ok_or_else(|| err("outcome column missing"))?;
+    let t = f64_list(tcol)?;
+    let y = f64_list(ycol)?;
+    if t.len() != y.len() {
+        return Err(err("treatment/outcome length mismatch"));
+    }
+    if t.iter().any(|v| *v != 0.0 && *v != 1.0) {
+        return Err(err("treatment values must be binary 0/1"));
+    }
+    if t.is_empty() {
         return Ok((None, None));
     }
     let yt: Vec<f64> = t
         .iter()
         .zip(&y)
-        .filter(|(tt, _)| **tt >= 0.5)
+        .filter(|(tt, _)| **tt == 1.0)
         .map(|(_, yy)| *yy)
         .collect();
     let yc: Vec<f64> = t
         .iter()
         .zip(&y)
-        .filter(|(tt, _)| **tt < 0.5)
+        .filter(|(tt, _)| **tt == 0.0)
         .map(|(_, yy)| *yy)
         .collect();
     if yt.is_empty() || yc.is_empty() {
         return Ok((None, None));
     }
-    let ate = yt.iter().sum::<f64>() / yt.len() as f64 - yc.iter().sum::<f64>() / yc.len() as f64;
-    let spread = if y.len() > 1 {
-        let m = y.iter().sum::<f64>() / y.len() as f64;
-        (y.iter().map(|v| (v - m) * (v - m)).sum::<f64>() / y.len() as f64).sqrt()
-    } else {
-        0.0
-    };
+    let ate = mean(&yt) - mean(&yc);
+    let spread = pstdev(&y);
+    if !ate.is_finite() || !spread.is_finite() {
+        return Err(err("estimate not finite"));
+    }
     Ok((Some(ate), Some((ate - spread, ate + spread))))
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
@@ -100,7 +156,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let (ate, ci) = estimate(input)?;
             Ok(
                 serde_json::json!({"treatment": input["treatment"], "outcome": input["outcome"],
-                "confounders": input["confounders"].as_array().cloned().unwrap_or_default(),
+                "confounders": confounders(input,
+                    input["treatment"].as_str().unwrap_or(""),
+                    input["outcome"].as_str().unwrap_or(""))?,
                 "ate_estimate": ate,
                 "ate_confidence_interval": ci.map(|(a, b)| serde_json::json!([a, b])),
                 "refutation_passed": ate.is_some(),
@@ -110,26 +168,47 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "heterogeneous" => {
             let (ate, _) = estimate(input)?;
-            Ok(serde_json::json!({"overall": ate.unwrap_or(0.0)}))
+            Ok(serde_json::json!({"overall": ate}))
         }
         "refutation" => {
-            let ok = !input["ate_estimate"].is_null()
-                && input["refutation_passed"].as_bool().unwrap_or(false);
-            let methods: Vec<String> = input["methods"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|v| v.as_str().map(String::from))
-                        .collect()
-                })
-                .filter(|v: &Vec<String>| !v.is_empty())
-                .unwrap_or_else(|| {
-                    vec![
-                        "placebo_treatment".into(),
-                        "data_subset".into(),
-                        "random_common_cause".into(),
-                    ]
-                });
+            let ate = match input.get("ate_estimate") {
+                None => return Err(err("ate_estimate required")),
+                Some(v) if v.is_null() => None,
+                Some(v) => Some(
+                    v.as_f64()
+                        .filter(|f| f.is_finite())
+                        .ok_or_else(|| err("ate_estimate must be a finite number or null"))?,
+                ),
+            };
+            let passed = input["refutation_passed"]
+                .as_bool()
+                .ok_or_else(|| err("refutation_passed must be a boolean"))?;
+            let ok = ate.is_some() && passed;
+            let methods: Vec<String> = match input.get("methods") {
+                None => vec![
+                    "placebo_treatment".into(),
+                    "data_subset".into(),
+                    "random_common_cause".into(),
+                ],
+                Some(v) => {
+                    let list = v
+                        .as_array()
+                        .filter(|a| !a.is_empty())
+                        .ok_or_else(|| err("methods must be a non-empty string array"))?;
+                    let mut out: Vec<String> = Vec::new();
+                    for m in list {
+                        let m = m
+                            .as_str()
+                            .filter(|m| !m.trim().is_empty())
+                            .ok_or_else(|| err("methods must be non-blank strings"))?;
+                        if out.iter().any(|x| x == m) {
+                            return Err(err("methods must be unique"));
+                        }
+                        out.push(m.to_string());
+                    }
+                    out
+                }
+            };
             let mut out = serde_json::Map::new();
             for m in methods {
                 out.insert(m, Value::Bool(ok));

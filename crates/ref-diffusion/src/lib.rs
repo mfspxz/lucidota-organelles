@@ -54,7 +54,7 @@ fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
     v.as_array()
         .ok_or_else(|| err("matrix (array of number arrays) required"))?
         .iter()
-        .map(|r| f64_list(r))
+        .map(f64_list)
         .collect()
 }
 #[allow(dead_code)]
@@ -108,6 +108,9 @@ fn norm(a: &[f64]) -> f64 {
 }
 
 fn schedule(t: i64, kind: &str) -> Result<Vec<f64>, OrganelleError> {
+    if !(1..=100_000).contains(&t) {
+        return Err(err("T must be an integer in [1, 100000]"));
+    }
     let clip = |v: f64| v.clamp(1e-9, 1.0);
     match kind {
         "cosine" => {
@@ -140,9 +143,19 @@ fn schedule(t: i64, kind: &str) -> Result<Vec<f64>, OrganelleError> {
         ))),
     }
 }
-fn weighting(t: i64, alpha_bars: &[f64]) -> f64 {
+fn check_alpha_bars(ab: &[f64]) -> Result<(), OrganelleError> {
+    if ab.is_empty() || ab.iter().any(|a| !(0.0..=1.0).contains(a)) {
+        return Err(err("alpha_bars must be non-empty with values in [0, 1]"));
+    }
+    Ok(())
+}
+fn weighting(t: i64, alpha_bars: &[f64]) -> Result<f64, OrganelleError> {
+    check_alpha_bars(alpha_bars)?;
+    if t < 0 || t as usize >= alpha_bars.len() {
+        return Err(err(format!("t={t} outside [0, {}]", alpha_bars.len() - 1)));
+    }
     let ab = alpha_bars[t as usize].clamp(0.0, 1.0 - 1e-9);
-    (ab / (1.0 - ab)).clamp(0.01, 100.0)
+    Ok((ab / (1.0 - ab)).clamp(0.01, 100.0))
 }
 fn t_seq_of(input: &Value) -> Result<Vec<i64>, OrganelleError> {
     input["t_seq"]
@@ -152,21 +165,35 @@ fn t_seq_of(input: &Value) -> Result<Vec<i64>, OrganelleError> {
         .map(|v| v.as_i64().ok_or_else(|| err("t_seq integers required")))
         .collect()
 }
+fn check_shape(a: &[Vec<f64>], b: &[Vec<f64>], what: &str) -> Result<(), OrganelleError> {
+    if a.len() != b.len() || a.iter().zip(b).any(|(ra, rb)| ra.len() != rb.len()) {
+        return Err(err(format!("{what} shape mismatch")));
+    }
+    Ok(())
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
-        "schedule" => Ok(serde_json::json!({"alpha_bars": schedule(
-            input["T"].as_i64().ok_or_else(|| err("T required"))?,
-            input["schedule"].as_str().unwrap_or("cosine"))?})),
+        "schedule" => {
+            let kind = match input.get("schedule") {
+                None => "cosine",
+                Some(v) => v.as_str().ok_or_else(|| err("schedule must be a string"))?,
+            };
+            Ok(serde_json::json!({"alpha_bars": schedule(
+                input["T"].as_i64().ok_or_else(|| err("T required"))?,
+                kind)?}))
+        }
         "add_noise" => {
             let x0 = matrix(&input["x0"])?;
             let ts = t_seq_of(input)?;
             let ab = f64_list(&input["alpha_bars"])?;
+            check_alpha_bars(&ab)?;
             let eps = matrix(&input["epsilon"])?;
             if x0.len() != ts.len() {
                 return Err(err(
                     "x0 and t_seq must have matching first-dimension length",
                 ));
             }
+            check_shape(&x0, &eps, "x0/epsilon")?;
             let mut noisy = Vec::new();
             for i in 0..x0.len() {
                 if ts[i] < 0 || ts[i] as usize >= ab.len() {
@@ -177,13 +204,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     )));
                 }
                 let a = ab[ts[i] as usize];
-                noisy.push(
-                    x0[i]
-                        .iter()
-                        .zip(&eps[i])
-                        .map(|(x, e)| a.sqrt() * x + (1.0 - a).sqrt() * e)
-                        .collect::<Vec<_>>(),
-                );
+                let row: Vec<f64> = x0[i]
+                    .iter()
+                    .zip(&eps[i])
+                    .map(|(x, e)| a.sqrt() * x + (1.0 - a).sqrt() * e)
+                    .collect();
+                if !row.iter().all(|v| v.is_finite()) {
+                    return Err(err("x_noisy not finite"));
+                }
+                noisy.push(row);
             }
             Ok(serde_json::json!({"x_noisy": noisy, "epsilon": eps}))
         }
@@ -197,31 +226,48 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     "cosine",
                 )?
             };
-            Ok(serde_json::json!({"lambda": weighting(t, &ab)}))
+            Ok(serde_json::json!({"lambda": weighting(t, &ab)?}))
         }
         "loss" => {
             let x0 = matrix(&input["x0"])?;
             let pred = matrix(&input["eps_pred"])?;
             let ts = t_seq_of(input)?;
             let ab = f64_list(&input["alpha_bars"])?;
+            check_alpha_bars(&ab)?;
             let eps = matrix(&input["epsilon"])?;
-            if x0.len() != pred.len() {
-                return Err(err("x0 and eps_pred shape mismatch"));
+            if x0.is_empty() {
+                return Err(err("x0 must be non-empty"));
+            }
+            check_shape(&x0, &pred, "x0/eps_pred")?;
+            check_shape(&x0, &eps, "x0/epsilon")?;
+            if ts.len() != x0.len() {
+                return Err(err("t_seq length must match x0"));
             }
             let mut loss = 0.0;
             for i in 0..x0.len() {
                 let diff: Vec<f64> = eps[i].iter().zip(&pred[i]).map(|(a, b)| a - b).collect();
-                loss += weighting(ts[i], &ab) * dot(&diff, &diff);
+                loss += weighting(ts[i], &ab)? * dot(&diff, &diff);
+            }
+            if !loss.is_finite() {
+                return Err(err("loss not finite"));
             }
             Ok(serde_json::json!({"loss": loss}))
         }
         "sample_t" => {
             let n = input["N"].as_i64().ok_or_else(|| err("N required"))?;
+            if !(0..=100_000).contains(&n) {
+                return Err(err("N must be an integer in [0, 100000]"));
+            }
             let t = input["T"].as_i64().ok_or_else(|| err("T required"))?;
             if t < 1 {
                 return Err(err(format!("T={t} must be >= 1")));
             }
-            let clean = input["clean_prefix"].as_i64().unwrap_or(0);
+            let clean = match input.get("clean_prefix") {
+                None => 0,
+                Some(v) => v
+                    .as_i64()
+                    .ok_or_else(|| err("clean_prefix must be an integer"))?,
+            };
             if clean < 0 || clean > n {
                 return Err(err(format!("clean_prefix={clean} must be in [0, {n}].")));
             }
@@ -231,12 +277,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .iter()
                 .map(|v| v.as_i64().ok_or_else(|| err("draws integers required")))
                 .collect::<Result<_, _>>()?;
-            let mut seq = vec![0i64; n as usize];
-            for (i, d) in draws.iter().enumerate() {
-                if clean as usize + i < seq.len() {
-                    seq[clean as usize + i] = *d;
-                }
+            if draws.len() as i64 != n - clean {
+                return Err(err("draws length must equal N - clean_prefix"));
             }
+            if draws.iter().any(|d| *d < 0 || *d > t) {
+                return Err(err(format!("draws must be in [0, {t}]")));
+            }
+            let mut seq = vec![0i64; clean as usize];
+            seq.extend(draws);
             Ok(serde_json::json!({"t_seq": seq}))
         }
         _ => Err(err(format!("unknown op {op}"))),

@@ -54,7 +54,7 @@ fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
     v.as_array()
         .ok_or_else(|| err("matrix (array of number arrays) required"))?
         .iter()
-        .map(|r| f64_list(r))
+        .map(f64_list)
         .collect()
 }
 #[allow(dead_code)]
@@ -135,24 +135,48 @@ fn mv_clean(m: Mv) -> Mv {
     m.into_iter().filter(|(_, v)| v.abs() > 1e-15).collect()
 }
 fn mv_parse(v: &Value) -> Result<(Mv, i64), OrganelleError> {
-    let n = v["n"].as_i64().ok_or_else(|| err("mv.n required"))?;
-    let mut m = Mv::new();
-    for pair in v["components"]
+    let n = v["n"]
+        .as_i64()
+        .filter(|n| (0..=64).contains(n))
+        .ok_or_else(|| err("mv.n must be an integer in [0, 64]"))?;
+    let comps = v["components"]
         .as_array()
-        .ok_or_else(|| err("mv.components required"))?
-    {
+        .ok_or_else(|| err("mv.components required"))?;
+    if comps.len() > 4096 {
+        return Err(err("mv.components exceeds 4096"));
+    }
+    let mut m = Mv::new();
+    for pair in comps {
+        let pair = pair
+            .as_array()
+            .filter(|a| a.len() == 2)
+            .ok_or_else(|| err("component must be [blade, coef]"))?;
         let blade: Vec<i64> = pair[0]
             .as_array()
             .ok_or_else(|| err("blade array"))?
             .iter()
             .map(|x| x.as_i64().ok_or_else(|| err("blade int")))
             .collect::<Result<_, _>>()?;
-        let coef = pair[1].as_f64().ok_or_else(|| err("coef number"))?;
+        // Canonical blades only: strictly increasing indices in [0, n).
+        if blade.iter().any(|i| *i < 0 || *i >= n) || blade.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(err("blade indices must be strictly increasing in [0, n)"));
+        }
+        let coef = pair[1]
+            .as_f64()
+            .filter(|f| f.is_finite())
+            .ok_or_else(|| err("coef finite number"))?;
         if coef.abs() > 1e-15 {
-            m.insert(blade, coef);
+            *m.entry(blade).or_insert(0.0) += coef;
         }
     }
-    Ok((m, n))
+    Ok((mv_clean(m), n))
+}
+fn mv_finite(m: &Mv) -> Result<(), OrganelleError> {
+    if m.values().all(|v| v.is_finite()) {
+        Ok(())
+    } else {
+        Err(err("multivector result not finite"))
+    }
 }
 fn mv_json(m: &Mv, n: i64) -> Value {
     serde_json::json!({"n": n, "components":
@@ -188,6 +212,7 @@ fn mv_mul(a: &Mv, b: &Mv) -> Mv {
     }
     mv_clean(r)
 }
+#[allow(dead_code)]
 fn mv_inner(a: &Mv, b: &Mv) -> Mv {
     mv_scale(&mv_add(&mv_mul(a, b), &mv_mul(b, a)), 0.5)
 }
@@ -204,6 +229,7 @@ fn mv_reverse(a: &Mv) -> Mv {
         })
         .collect()
 }
+#[allow(dead_code)]
 fn mv_grade(a: &Mv, k: usize) -> Mv {
     a.iter()
         .filter(|(b, _)| b.len() == k)
@@ -214,7 +240,7 @@ fn mv_scalar(a: &Mv) -> f64 {
     a.get(&Vec::new()).copied().unwrap_or(0.0)
 }
 
-fn vec_mv(v: &[f64], n: i64) -> Mv {
+fn vec_mv(v: &[f64], _n: i64) -> Mv {
     mv_clean(
         v.iter()
             .enumerate()
@@ -238,7 +264,11 @@ fn apply_rotor(r: &Mv, x: &[f64]) -> Vec<f64> {
 fn forward(w: &[Vec<f64>], r: &Mv, x: &[f64], eta_w: f64, eta_r: f64) -> (Vec<Vec<f64>>, Mv) {
     let x_rot = apply_rotor(r, x);
     let pred = matvec(w, &x_rot);
-    let residual: Vec<f64> = pred.iter().zip(&x_rot).map(|(p, xr)| p - xr).collect();
+    let residual: Vec<f64> = pred
+        .iter()
+        .enumerate()
+        .map(|(i, p)| p - x_rot.get(i).copied().unwrap_or(0.0))
+        .collect();
     let w_new: Vec<Vec<f64>> = w
         .iter()
         .enumerate()
@@ -283,32 +313,80 @@ fn residency(total_mb: i64) -> (&'static str, i64) {
         (budget - resident - 512).max(0),
     )
 }
+
+fn strict_bool(input: &Value, key: &str, default: bool) -> Result<bool, OrganelleError> {
+    match input.get(key) {
+        None => Ok(default),
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| err(format!("{key} must be a boolean"))),
+    }
+}
+fn gpu_total_mb(input: &Value) -> Result<i64, OrganelleError> {
+    match input.get("gpu_total_mb") {
+        None => Ok(4096),
+        Some(v) => v
+            .as_i64()
+            .filter(|n| *n >= 0)
+            .ok_or_else(|| err("gpu_total_mb must be an integer >= 0")),
+    }
+}
+fn check_w_x(w: &[Vec<f64>], x: &[f64]) -> Result<(), OrganelleError> {
+    if w.is_empty() || x.is_empty() {
+        return Err(err("W and x must be non-empty"));
+    }
+    if w.iter().any(|row| row.len() != x.len()) {
+        return Err(err("W rows must all have length len(x)"));
+    }
+    Ok(())
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "product" => {
             let (a, na) = mv_parse(&input["a"])?;
             let (b, nb) = mv_parse(&input["b"])?;
-            let n = na.max(nb);
+            if na != nb {
+                return Err(err("multivector dimensions must match"));
+            }
+            let n = na;
+            mv_finite(&mv_mul(&a, &b))?;
+            mv_finite(&mv_outer(&a, &b))?;
             Ok(serde_json::json!({"geometric": mv_json(&mv_mul(&a, &b), n),
                 "outer": mv_json(&mv_outer(&a, &b), n),
                 "reverse_a": mv_json(&mv_reverse(&a), na),
                 "scalar_a": mv_scalar(&a)}))
         }
         "apply_rotor" => {
-            let (r, _) = mv_parse(&input["R"])?;
-            Ok(serde_json::json!({"rotated":
-                apply_rotor(&r, &f64_list(&input["x"])?)}))
+            let (r, rn) = mv_parse(&input["R"])?;
+            let x = f64_list(&input["x"])?;
+            if x.is_empty() || x.len() as i64 != rn {
+                return Err(err("x length must equal rotor dimension n >= 1"));
+            }
+            if mv_scalar(&mv_mul(&r, &mv_reverse(&r))) <= 0.0 {
+                return Err(err("rotor must be non-zero"));
+            }
+            let rotated = apply_rotor(&r, &x);
+            if !rotated.iter().all(|v| v.is_finite()) {
+                return Err(err("rotated result not finite"));
+            }
+            Ok(serde_json::json!({"rotated": rotated}))
         }
         "forward" => {
             let w = matrix(&input["W"])?;
             let (r, rn) = mv_parse(&input["R"])?;
+            let x = f64_list(&input["x"])?;
+            check_w_x(&w, &x)?;
             let (w_new, r_new) = forward(
                 &w,
                 &r,
-                &f64_list(&input["x"])?,
+                &x,
                 num_or(input, "eta_w", 0.01)?,
                 num_or(input, "eta_r", 0.001)?,
             );
+            if !w_new.iter().flatten().all(|v| v.is_finite()) {
+                return Err(err("W_new not finite"));
+            }
+            mv_finite(&r_new)?;
             Ok(serde_json::json!({"W_new": w_new, "R_new": mv_json(&r_new, rn)}))
         }
         "hybrid" => {
@@ -317,26 +395,37 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let (mut r, rn) = mv_parse(&input["R0"])?;
             let eta_w = num_or(input, "eta_w", 0.01)?;
             let eta_r = num_or(input, "eta_r", 0.001)?;
-            let total_mb = input["gpu_total_mb"].as_i64().unwrap_or(4096);
+            let total_mb = gpu_total_mb(input)?;
             let (decision, _) = residency(total_mb);
             let (ew, er) = if decision == "allow" {
                 (eta_w, eta_r)
             } else {
                 (eta_w * 0.5, eta_r * 0.5)
             };
+            if x_seq.is_empty() {
+                return Err(err("x_seq must be non-empty"));
+            }
             let mut h = Vec::new();
             for x in &x_seq {
+                check_w_x(&w, x)?;
                 let (w2, r2) = forward(&w, &r, x, ew, er);
+                if !w2.iter().flatten().all(|v| v.is_finite()) {
+                    return Err(err("W not finite"));
+                }
+                mv_finite(&r2)?;
                 w = w2;
                 r = r2;
                 h.push(matvec(&w, &apply_rotor(&r, x)));
+            }
+            if !h.iter().flatten().all(|v| v.is_finite()) {
+                return Err(err("H not finite"));
             }
             Ok(serde_json::json!({"H": h, "W_final": w,
                 "R_final": mv_json(&r, rn), "decision": decision}))
         }
         "residency" => {
-            let total = if input["include_gpu"].as_bool().unwrap_or(true) {
-                input["gpu_total_mb"].as_i64().unwrap_or(4096)
+            let total = if strict_bool(input, "include_gpu", true)? {
+                gpu_total_mb(input)?
             } else {
                 4096
             };

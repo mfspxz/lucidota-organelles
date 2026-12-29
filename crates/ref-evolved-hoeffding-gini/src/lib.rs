@@ -54,7 +54,7 @@ fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
     v.as_array()
         .ok_or_else(|| err("matrix (array of number arrays) required"))?
         .iter()
-        .map(|r| f64_list(r))
+        .map(f64_list)
         .collect()
 }
 #[allow(dead_code)]
@@ -107,7 +107,12 @@ fn hoeffding_bound(r: f64, delta: f64, n: i64) -> Result<f64, OrganelleError> {
     if r <= 0.0 || !(delta > 0.0 && delta < 1.0) || n <= 0 {
         return Err(err("r > 0, 0 < delta < 1, n > 0 required"));
     }
-    Ok(((r * r * (1.0 / delta).ln()) / (2.0 * n as f64)).sqrt())
+    let eps = ((r * r * (1.0 / delta).ln()) / (2.0 * n as f64)).sqrt();
+    if eps.is_finite() {
+        Ok(eps)
+    } else {
+        Err(err("epsilon not finite"))
+    }
 }
 fn should_split(
     best: f64,
@@ -117,6 +122,13 @@ fn should_split(
     n: i64,
     tie: f64,
 ) -> Result<Value, OrganelleError> {
+    if !(0.0..=1.0).contains(&best)
+        || !(0.0..=1.0).contains(&second)
+        || best < second
+        || !(0.0..=1.0).contains(&tie)
+    {
+        return Err(err("gains/tie must be in [0, 1] with best >= second"));
+    }
     let eps = hoeffding_bound(r, delta, n)?;
     let gap = best - second;
     let split = gap > eps || eps < tie;
@@ -130,36 +142,89 @@ fn should_split(
     Ok(serde_json::json!({"should_split": split, "epsilon": eps,
         "gain_gap": gap, "reason": reason}))
 }
-fn impurity(counts: &[f64]) -> f64 {
-    let total: f64 = counts.iter().sum();
-    if total == 0.0 {
-        return 0.0;
+fn check_counts(counts: &[f64], require_positive: bool) -> Result<(), OrganelleError> {
+    if counts.is_empty() || counts.iter().any(|c| *c < 0.0) {
+        return Err(err("counts must be non-empty and non-negative"));
     }
-    1.0 - counts.iter().map(|c| (c / total).powi(2)).sum::<f64>()
+    if require_positive && counts.iter().sum::<f64>() <= 0.0 {
+        return Err(err("counts must have positive total"));
+    }
+    Ok(())
 }
-fn gain(parent: &[f64], left: &[f64], right: &[f64]) -> f64 {
-    let n_parent: f64 = parent.iter().sum();
-    if n_parent == 0.0 {
+fn impurity(counts: &[f64]) -> f64 {
+    // Scaled by max count: sum-overflow safe.
+    let scale = counts.iter().copied().fold(0.0f64, f64::max);
+    if scale == 0.0 {
         return 0.0;
     }
-    impurity(parent)
-        - (left.iter().sum::<f64>() / n_parent) * impurity(left)
-        - (right.iter().sum::<f64>() / n_parent) * impurity(right)
+    let scaled: Vec<f64> = counts.iter().map(|c| c / scale).collect();
+    let total: f64 = scaled.iter().sum();
+    1.0 - scaled.iter().map(|c| (c / total).powi(2)).sum::<f64>()
+}
+fn gain(parent: &[f64], left: &[f64], right: &[f64]) -> Result<f64, OrganelleError> {
+    check_counts(parent, true)?;
+    check_counts(left, false)?;
+    check_counts(right, false)?;
+    if left.len() != parent.len() || right.len() != parent.len() {
+        return Err(err("parent/left/right lengths must match"));
+    }
+    for i in 0..parent.len() {
+        let tol = 1e-9 * parent[i].abs().max(1.0);
+        if (left[i] + right[i] - parent[i]).abs() > tol {
+            return Err(err("left + right must partition parent"));
+        }
+    }
+    // Weights via max-scaled sums: overflow safe for huge counts.
+    let scale = parent.iter().copied().fold(0.0f64, f64::max);
+    let wsum = |xs: &[f64]| xs.iter().map(|x| x / scale).sum::<f64>();
+    let n_parent = wsum(parent);
+    let g = impurity(parent)
+        - (wsum(left) / n_parent) * impurity(left)
+        - (wsum(right) / n_parent) * impurity(right);
+    if g.is_finite() {
+        Ok(g)
+    } else {
+        Err(err("gain not finite"))
+    }
 }
 fn gains(input: &Value) -> Result<Vec<(String, f64)>, OrganelleError> {
     let parent = f64_list(&input["parent"])?;
+    check_counts(&parent, true)?;
     let splits = input["splits"]
         .as_object()
         .ok_or_else(|| err("splits required"))?;
     // JSON object iteration sorted-key (Python insertion order adaptation).
     let mut out = Vec::new();
     for (attr, pair) in splits {
+        if attr.trim().is_empty() {
+            return Err(err("split attribute must be non-blank"));
+        }
+        let pair = pair
+            .as_array()
+            .filter(|a| a.len() == 2)
+            .ok_or_else(|| err("split must be [left, right]"))?;
         out.push((
             attr.clone(),
-            gain(&parent, &f64_list(&pair[0])?, &f64_list(&pair[1])?),
+            gain(&parent, &f64_list(&pair[0])?, &f64_list(&pair[1])?)?,
         ));
     }
     Ok(out)
+}
+fn n_samples(input: &Value) -> Result<i64, OrganelleError> {
+    match input.get("n_samples") {
+        None => Ok(1),
+        Some(v) => v
+            .as_i64()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| err("n_samples must be an integer > 0")),
+    }
+}
+fn max_gain(parent: &[f64]) -> Result<f64, OrganelleError> {
+    check_counts(parent, true)?;
+    if parent.len() < 2 {
+        return Err(err("parent must have at least 2 classes"));
+    }
+    Ok(1.0 - 1.0 / parent.len() as f64)
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
@@ -176,28 +241,40 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         ),
         "gini_coefficient" => {
             let mut xs = f64_list(&input["values"])?;
-            xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            let sum: f64 = xs.iter().sum();
-            if xs.is_empty() || sum == 0.0 {
-                return Ok(serde_json::json!({"gini": 0.0}));
+            if xs.is_empty() {
+                return Err(err("values must be non-empty"));
             }
-            if xs[0] < 0.0 {
+            if xs.iter().any(|x| *x < 0.0) {
                 return Err(err("values must be non-negative"));
             }
-            let n = xs.len() as f64;
-            let g: f64 = xs
+            xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let scale = xs[xs.len() - 1];
+            if scale == 0.0 {
+                return Ok(serde_json::json!({"gini": 0.0}));
+            }
+            // Scale-invariant: divide by max before summing (overflow safe).
+            let scaled: Vec<f64> = xs.iter().map(|x| x / scale).collect();
+            let sum: f64 = scaled.iter().sum();
+            let n = scaled.len() as f64;
+            let g: f64 = scaled
                 .iter()
                 .enumerate()
                 .map(|(i, x)| (2.0 * (i + 1) as f64 - n - 1.0) * x)
                 .sum::<f64>()
                 / (n * sum);
+            if !g.is_finite() {
+                return Err(err("gini not finite"));
+            }
             Ok(serde_json::json!({"gini": g}))
         }
-        "impurity" => Ok(serde_json::json!(
-            {"impurity": impurity(&f64_list(&input["counts"])?)})),
+        "impurity" => {
+            let counts = f64_list(&input["counts"])?;
+            check_counts(&counts, true)?;
+            Ok(serde_json::json!({"impurity": impurity(&counts)}))
+        }
         "gain" => Ok(serde_json::json!({"gain": gain(
             &f64_list(&input["parent"])?, &f64_list(&input["left"])?,
-            &f64_list(&input["right"])?)})),
+            &f64_list(&input["right"])?)?})),
         "gains" => {
             let obj: serde_json::Map<String, Value> = gains(input)?
                 .into_iter()
@@ -217,14 +294,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             sorted.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
             let (best_attr, best_gain) = sorted[0].clone();
             let second = if sorted.len() > 1 { sorted[1].1 } else { 0.0 };
-            let k = parent.len();
-            let max_gain = if k > 0 { 1.0 - 1.0 / k as f64 } else { 1.0 };
             let mut decision = should_split(
                 best_gain,
                 second,
-                max_gain,
+                max_gain(&parent)?,
                 num_or(input, "delta", 1e-7)?,
-                input["n_samples"].as_i64().unwrap_or(1),
+                n_samples(input)?,
                 num_or(input, "tie_threshold", 0.05)?,
             )?;
             decision["chosen_attr"] =
@@ -237,14 +312,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "score" => {
             let parent = f64_list(&input["parent"])?;
-            let k = parent.len();
-            let max_gain = if k > 0 { 1.0 - 1.0 / k as f64 } else { 1.0 };
             Ok(serde_json::json!({
                 "gain": gain(&parent, &f64_list(&input["left"])?,
-                             &f64_list(&input["right"])?),
-                "epsilon": hoeffding_bound(max_gain,
+                             &f64_list(&input["right"])?)?,
+                "epsilon": hoeffding_bound(max_gain(&parent)?,
                     num_or(input, "delta", 1e-7)?,
-                    input["n_samples"].as_i64().unwrap_or(1))?}))
+                    n_samples(input)?)?}))
         }
         _ => Err(err(format!("unknown op {op}"))),
     }

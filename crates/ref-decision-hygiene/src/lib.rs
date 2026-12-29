@@ -54,7 +54,7 @@ fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
     v.as_array()
         .ok_or_else(|| err("matrix (array of number arrays) required"))?
         .iter()
-        .map(|r| f64_list(r))
+        .map(f64_list)
         .collect()
 }
 #[allow(dead_code)]
@@ -92,7 +92,7 @@ fn is_word(c: char) -> bool {
 fn match_alt(pat: &[char], text: &[char], mut ti: usize) -> Option<usize> {
     let mut pi = 0;
     while pi < pat.len() {
-        if pat[pi] == '\\' && pi + 2 < pat.len() + 0 && pi + 2 <= pat.len() - 1 {
+        if pat[pi] == '\\' && pi + 2 < pat.len() {
             let (kind, quant) = (pat[pi + 1], pat[pi + 2]);
             if quant == '+' || quant == '?' {
                 let pred = |c: char| match kind {
@@ -186,17 +186,46 @@ fn counts(text: &str) -> Value {
       "scarcity_count": count_pattern(text, &["broke","homeless","last\\s+\\$?\\d+","\\$\\s?\\d+\\s+to my name","can't afford","cannot afford","rent due","no money","starving","desperate","no sleep","exhausted"]),
       "risk_count": count_pattern(text, &["kill","die","suicide","suicidal","self[- ]?harm","overdose","hurt myself","danger","unsafe","crisis","collapse"]) })
 }
-fn score(c: &Value) -> (i64, &'static str) {
-    let g = |k: &str| c[k].as_i64().unwrap_or(0);
-    let positive = g("evidence_count") * 1600
-        + g("planning_count") * 1200
-        + g("delay_count") * 1400
-        + g("support_count") * 1000
-        + g("boundary_count") * 1200
-        + g("outcome_count") * 800;
-    let negative = g("impulsive_count") * 1500 + g("scarcity_count") * 700 + g("risk_count") * 1200;
-    let s = (positive - negative).clamp(-10000, 10000);
-    let label = if g("risk_count") != 0 && s < 2500 {
+const COUNT_KEYS: [&str; 9] = [
+    "evidence_count",
+    "planning_count",
+    "delay_count",
+    "support_count",
+    "boundary_count",
+    "outcome_count",
+    "impulsive_count",
+    "scarcity_count",
+    "risk_count",
+];
+fn score(c: &Value) -> Result<(i64, &'static str), OrganelleError> {
+    let obj = c
+        .as_object()
+        .ok_or_else(|| err("counts must be an object"))?;
+    for k in obj.keys() {
+        if !COUNT_KEYS.contains(&k.as_str()) {
+            return Err(err(format!("unknown count {k}")));
+        }
+    }
+    let g = |k: &str| -> Result<i128, OrganelleError> {
+        match obj.get(k) {
+            None => Ok(0),
+            Some(v) => v
+                .as_i64()
+                .filter(|n| (0..=1_000_000_000).contains(n))
+                .map(|n| n as i128)
+                .ok_or_else(|| err(format!("{k} must be an integer in [0, 1000000000]"))),
+        }
+    };
+    let positive = g("evidence_count")? * 1600
+        + g("planning_count")? * 1200
+        + g("delay_count")? * 1400
+        + g("support_count")? * 1000
+        + g("boundary_count")? * 1200
+        + g("outcome_count")? * 800;
+    let negative =
+        g("impulsive_count")? * 1500 + g("scarcity_count")? * 700 + g("risk_count")? * 1200;
+    let s = (positive - negative).clamp(-10000, 10000) as i64;
+    let label = if g("risk_count")? != 0 && s < 2500 {
         "critical_risk_or_pain_signal"
     } else if s >= 7000 {
         "high_decision_hygiene"
@@ -207,22 +236,53 @@ fn score(c: &Value) -> (i64, &'static str) {
     } else {
         "neutral_or_unclear"
     };
-    (s, label)
+    Ok((s, label))
+}
+fn valid_month(ts: &str) -> bool {
+    let b = ts.as_bytes();
+    b.len() >= 7
+        && b[..4].iter().all(|c| c.is_ascii_digit())
+        && b[4] == b'-'
+        && b[5].is_ascii_digit()
+        && b[6].is_ascii_digit()
+        && (1..=12).contains(&ts[5..7].parse::<u32>().unwrap_or(0))
+}
+fn valid_date(ts: &str) -> bool {
+    let b = ts.as_bytes();
+    valid_month(ts)
+        && b.len() >= 10
+        && b[7] == b'-'
+        && b[8].is_ascii_digit()
+        && b[9].is_ascii_digit()
+        && (1..=31).contains(&ts[8..10].parse::<u32>().unwrap_or(0))
+}
+fn row_score(r: &Value) -> Result<i64, OrganelleError> {
+    r["score"]
+        .as_i64()
+        .filter(|n| (-100_000..=100_000).contains(n))
+        .ok_or_else(|| err("score must be an integer in [-100000, 100000]"))
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "counts" => {
             let c = counts(&text_of(input, "text")?);
-            let (s, label) = score(&c);
+            let (s, label) = score(&c)?;
             Ok(serde_json::json!({"counts": c, "score": s, "label": label}))
         }
         "score" => {
-            let (s, label) = score(&input["counts"]);
+            let (s, label) = score(&input["counts"])?;
             Ok(serde_json::json!({"score": s, "label": label}))
         }
         "excerpt" => {
             let text = text_of(input, "text")?;
-            let n = input["n"].as_i64().unwrap_or(260) as usize;
+            let n = match input.get("n") {
+                None => 260usize,
+                Some(v) => v
+                    .as_i64()
+                    .filter(|n| (0..=100_000).contains(n))
+                    .map(|n| n as usize)
+                    .ok_or_else(|| err("n must be an integer in [0, 100000]"))?,
+            };
             let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
             Ok(serde_json::json!({"excerpt":
                 collapsed.chars().take(n).collect::<String>()}))
@@ -233,14 +293,18 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .as_array()
                 .ok_or_else(|| err("rows required"))?
             {
-                let key = match r["occurred_at"].as_str() {
-                    Some(ts) => ts.chars().take(7).collect::<String>(),
+                let key = match r.get("occurred_at") {
                     None => "unknown".into(),
+                    Some(v) if v.is_null() => "unknown".into(),
+                    Some(v) => {
+                        let ts = v
+                            .as_str()
+                            .filter(|ts| valid_month(ts))
+                            .ok_or_else(|| err("occurred_at must be YYYY-MM..."))?;
+                        ts.chars().take(7).collect::<String>()
+                    }
                 };
-                buckets
-                    .entry(key)
-                    .or_default()
-                    .push(r["score"].as_i64().ok_or_else(|| err("score required"))?);
+                buckets.entry(key).or_default().push(row_score(r)?);
             }
             let out: Vec<Value> = buckets
                 .iter()
@@ -251,34 +315,45 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     let median = if sorted.len() % 2 == 1 {
                         sorted[m] as f64
                     } else {
-                        (sorted[m - 1] + sorted[m]) as f64 / 2.0
+                        (sorted[m - 1] as i128 + sorted[m] as i128) as f64 / 2.0
                     };
                     serde_json::json!({"month": k, "n": v.len(),
                     "avg_score": py_round(
-                        v.iter().sum::<i64>() as f64 / v.len() as f64, 2),
+                        v.iter().map(|x| *x as i128).sum::<i128>() as f64 / v.len() as f64, 2),
                     "median_score": median })
                 })
                 .collect();
             Ok(serde_json::json!({"months": out}))
         }
         "compare_halves" => {
-            let mut dated: Vec<&Value> = input["rows"]
+            let rows = input["rows"]
                 .as_array()
-                .ok_or_else(|| err("rows required"))?
-                .iter()
-                .filter(|r| !r["occurred_at"].is_null())
-                .collect();
-            dated.sort_by(|a, b| a["occurred_at"].as_str().cmp(&b["occurred_at"].as_str()));
+                .ok_or_else(|| err("rows required"))?;
+            let mut dated: Vec<(&Value, i64)> = Vec::new();
+            for r in rows {
+                match r.get("occurred_at") {
+                    None => continue,
+                    Some(v) if v.is_null() => continue,
+                    Some(v) => {
+                        if !v.as_str().is_some_and(valid_date) {
+                            return Err(err("occurred_at must be YYYY-MM-DD..."));
+                        }
+                        dated.push((r, row_score(r)?));
+                    }
+                }
+            }
+            dated.sort_by(|a, b| {
+                a.0["occurred_at"]
+                    .as_str()
+                    .cmp(&b.0["occurred_at"].as_str())
+            });
             if dated.len() < 2 {
                 return Ok(serde_json::json!({"available": false,
                     "reason": "need at least two dated decision signals"}));
             }
             let half = dated.len() / 2;
-            let avg = |rs: &[&Value]| {
-                rs.iter()
-                    .map(|r| r["score"].as_i64().unwrap_or(0))
-                    .sum::<i64>() as f64
-                    / rs.len() as f64
+            let avg = |rs: &[(&Value, i64)]| {
+                rs.iter().map(|r| r.1 as i128).sum::<i128>() as f64 / rs.len() as f64
             };
             let (early, late) = (avg(&dated[..half]), avg(&dated[half..]));
             let delta = late - early;

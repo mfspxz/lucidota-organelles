@@ -177,7 +177,7 @@ fn literal_fallback(text: &str, labels: &[String], case_sensitive: bool) -> Vec<
         candidates.sort();
         candidates.dedup();
         // Python: sorted(candidates, key=len, reverse=True) — stable.
-        candidates.sort_by(|a, b| b.chars().count().cmp(&a.chars().count()));
+        candidates.sort_by_key(|a| std::cmp::Reverse(a.chars().count()));
         for phrase in candidates {
             if phrase.trim().is_empty() {
                 continue;
@@ -233,7 +233,7 @@ fn code_fallback(text: &str) -> Vec<Value> {
                 let before_ok = text[..m.start()]
                     .chars()
                     .last()
-                    .map_or(true, |c| !(c.is_alphanumeric() || c == '_'));
+                    .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
                 if !before_ok {
                     continue;
                 }
@@ -245,7 +245,7 @@ fn code_fallback(text: &str) -> Vec<Value> {
                     break;
                 }
             }
-            if entity.as_deref().map_or(true, |e| e.trim().is_empty()) {
+            if entity.as_deref().is_none_or(|e| e.trim().is_empty()) {
                 let cand = m.as_str().trim();
                 if cand.is_empty() {
                     continue;
@@ -301,33 +301,78 @@ fn cap_text(text: &str) -> (String, bool) {
     let truncated = text.chars().count() > MAX_TEXT_CHARS;
     (text.chars().take(MAX_TEXT_CHARS).collect(), truncated)
 }
+
+fn strict_bool(input: &Value, key: &str, default: bool) -> Result<bool, OrganelleError> {
+    match input.get(key) {
+        None => Ok(default),
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| err(format!("{key} must be a boolean"))),
+    }
+}
+fn check_labels(labels: &[String], allow_empty: bool) -> Result<(), OrganelleError> {
+    if labels.is_empty() && !allow_empty {
+        return Err(err("labels must be non-empty"));
+    }
+    if labels.len() > MAX_LABELS {
+        return Err(err("labels exceeds 64"));
+    }
+    for (i, l) in labels.iter().enumerate() {
+        if l.trim().is_empty() {
+            return Err(err("labels must be non-blank"));
+        }
+        if labels[..i].contains(l) {
+            return Err(err("labels must be unique"));
+        }
+    }
+    Ok(())
+}
+fn check_text_cap(text: &str) -> Result<(), OrganelleError> {
+    if text.chars().count() > MAX_TEXT_CHARS {
+        return Err(err("text exceeds 20000 chars"));
+    }
+    Ok(())
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "literal" => {
             let labels = str_list(&input["labels"])?;
+            check_labels(&labels, false)?;
+            let text = text_of(input, "text")?;
+            check_text_cap(&text)?;
             Ok(serde_json::json!({"spans": literal_fallback(
-                &text_of(input, "text")?, &labels,
-                input["case_sensitive"].as_bool().unwrap_or(false))}))
+                &text, &labels,
+                strict_bool(input, "case_sensitive", false)?)}))
         }
         "code_fallback" => {
-            let mut spans = code_fallback(&text_of(input, "text")?);
-            if let Some(labels) = input["labels"].as_array() {
-                let keep: Vec<String> = labels
-                    .iter()
-                    .filter_map(|l| l.as_str().map(String::from))
-                    .collect();
+            let text = text_of(input, "text")?;
+            check_text_cap(&text)?;
+            let mut spans = code_fallback(&text);
+            if input.get("labels").is_some() {
+                let keep = str_list(&input["labels"])?;
+                check_labels(&keep, true)?;
                 spans.retain(|s| keep.iter().any(|k| k == s["label"].as_str().unwrap_or("")));
             }
             Ok(serde_json::json!({"spans": spans}))
         }
         "parse_labels" => {
-            let labels: Vec<String> = match input["raw"].as_str() {
-                None | Some("") => DEFAULT_LABELS.iter().map(|s| s.to_string()).collect(),
-                Some(raw) => raw
-                    .split(',')
-                    .map(|p| p.trim().to_string())
-                    .filter(|p| !p.is_empty())
-                    .collect(),
+            let labels: Vec<String> = match input.get("raw") {
+                None => DEFAULT_LABELS.iter().map(|s| s.to_string()).collect(),
+                Some(v) => match v.as_str() {
+                    Some("") => DEFAULT_LABELS.iter().map(|s| s.to_string()).collect(),
+                    Some(raw) => {
+                        let parts: Vec<String> = raw
+                            .split(',')
+                            .map(|p| p.trim().to_string())
+                            .filter(|p| !p.is_empty())
+                            .collect();
+                        if parts.is_empty() {
+                            return Err(err("raw contains no labels"));
+                        }
+                        parts
+                    }
+                    None => return Err(err("raw must be a string")),
+                },
             };
             Ok(
                 serde_json::json!({"labels": labels.into_iter().take(MAX_LABELS)
@@ -335,21 +380,43 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             )
         }
         "extract" => {
-            if input.get("model").map_or(false, |m| !m.is_null()) {
+            if input.get("model").is_some_and(|m| !m.is_null()) {
                 return Err(err("GLiNER model backend is not in this organelle; \
                     fallback only (labelled)"));
             }
             let (text, truncated) = cap_text(&text_of(input, "text")?);
-            let mut labels = str_list(&input["labels"]).unwrap_or_default();
+            let mut labels = match input.get("labels") {
+                None => Vec::new(),
+                Some(_) => str_list(&input["labels"])?,
+            };
             if labels.is_empty() {
                 labels = DEFAULT_LABELS.iter().map(|s| s.to_string()).collect();
+            } else {
+                // Validate before the documented 64-label truncation.
+                for (i, l) in labels.iter().enumerate() {
+                    if l.trim().is_empty() {
+                        return Err(err("labels must be non-blank"));
+                    }
+                    if labels[..i].contains(l) {
+                        return Err(err("labels must be unique"));
+                    }
+                }
             }
-            labels.retain(|l| !l.trim().is_empty());
             labels.truncate(MAX_LABELS);
-            let no_fallback = input["no_fallback"].as_bool().unwrap_or(false);
-            let availability = input["availability"]
-                .as_str()
-                .unwrap_or("ModuleNotFoundError: No module named 'gliner'");
+            let no_fallback = strict_bool(input, "no_fallback", false)?;
+            let availability = match input.get("availability") {
+                None => "ModuleNotFoundError: No module named 'gliner'".to_string(),
+                Some(v) => v
+                    .as_str()
+                    .filter(|a| !a.trim().is_empty())
+                    .map(String::from)
+                    .ok_or_else(|| err("availability must be a non-blank string"))?,
+            };
+            if let Some(g) = input.get("generated_at") {
+                if !g.is_null() && g.as_str().is_none_or(|t| t.trim().is_empty()) {
+                    return Err(err("generated_at must be a non-blank string"));
+                }
+            }
             let (spans, backend) = if no_fallback {
                 (Vec::new(), "gliner_missing_or_model_unspecified")
             } else {
