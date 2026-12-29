@@ -67,13 +67,29 @@ fn params(input: &Value) -> Result<Params, OrganelleError> {
     })
 }
 pub fn step(u: f64, x: f64, y: f64, p: Params) -> Result<(f64, f64), OrganelleError> {
-    if p.dt < 0.0 {
-        return Err(err("dt must be non-negative"));
+    if ![u, x, y, p.dt, p.gain, p.decay_x, p.decay_y, p.eps]
+        .iter()
+        .all(|v| v.is_finite())
+    {
+        return Err(err("finite numbers required"));
+    }
+    if p.dt < 0.0 || p.dt > 1e6 {
+        return Err(err("dt out of range"));
+    }
+    if p.eps <= 0.0 || p.eps > 1.0 {
+        return Err(err("eps out of range"));
+    }
+    if p.gain.abs() > 1e6 || p.decay_x.abs() > 1e6 || p.decay_y.abs() > 1e6 {
+        return Err(err("gain/decay out of range"));
     }
     let ratio = u / x.abs().max(p.eps);
     let dy = p.gain * ratio - p.decay_y * y;
     let dx = u - p.decay_x * x;
-    Ok((x + p.dt * dx, y + p.dt * dy))
+    let out = (x + p.dt * dx, y + p.dt * dy);
+    if !out.0.is_finite() || !out.1.is_finite() {
+        return Err(err("state out of range"));
+    }
+    Ok(out)
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     let p = params(input)?;
@@ -84,6 +100,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "series" => {
             let inputs = f64_list(&input["inputs"])?;
+            if inputs.len() > 100_000 {
+                return Err(err("inputs out of range"));
+            }
             let (mut x, mut y) = (num_or(input, "x0", 1.0)?, num_or(input, "y0", 0.0)?);
             let mut out = Vec::new();
             for u in &inputs {

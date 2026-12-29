@@ -50,14 +50,28 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 }
 
 pub fn gini_coefficient(values: &[f64]) -> Result<f64, OrganelleError> {
+    if values.len() > 1_000_000 {
+        return Err(err("values out of range"));
+    }
+    if values.iter().any(|x| !x.is_finite()) {
+        return Err(err("finite numbers required"));
+    }
+    if values.iter().any(|x| *x < 0.0) {
+        return Err(err("values must be non-negative"));
+    }
     let mut xs: Vec<f64> = values.to_vec();
     xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    // Scale huge inputs so total/numerator cannot overflow to inf/NaN (JSON null);
+    // gini is scale-invariant, ordinary magnitudes keep the exact original path.
+    if let Some(max) = xs.last() {
+        if *max > 1e100 {
+            let m = *max;
+            xs.iter_mut().for_each(|x| *x /= m);
+        }
+    }
     let total: f64 = xs.iter().sum();
     if xs.is_empty() || total == 0.0 {
         return Ok(0.0);
-    }
-    if xs[0] < 0.0 {
-        return Err(err("values must be non-negative"));
     }
     let n = xs.len() as f64;
     let num: f64 = xs
@@ -65,7 +79,11 @@ pub fn gini_coefficient(values: &[f64]) -> Result<f64, OrganelleError> {
         .enumerate()
         .map(|(i, x)| (2.0 * (i + 1) as f64 - n - 1.0) * x)
         .sum();
-    Ok(num / (n * total))
+    let g = num / (n * total);
+    if !g.is_finite() {
+        return Err(err("gini out of range"));
+    }
+    Ok(g)
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {

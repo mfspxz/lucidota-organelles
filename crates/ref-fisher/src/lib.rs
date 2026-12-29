@@ -49,17 +49,38 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     Ok((a[0], a[1]))
 }
 
-pub fn gaussian_beam(theta: f64, center: f64, width: f64) -> Result<f64, OrganelleError> {
+fn check_beam_inputs(theta: f64, center: f64, width: f64) -> Result<(), OrganelleError> {
+    if !theta.is_finite() || !center.is_finite() || !width.is_finite() {
+        return Err(err("finite numbers required"));
+    }
     if width <= 0.0 {
         return Err(err("width must be positive"));
     }
+    Ok(())
+}
+pub fn gaussian_beam(theta: f64, center: f64, width: f64) -> Result<f64, OrganelleError> {
+    check_beam_inputs(theta, center, width)?;
     let z = (theta - center) / width;
+    // |z| >= 40: exp(-z^2/2) underflows to 0 anyway; avoids inf*inf NaN paths.
+    if !z.is_finite() || z.abs() >= 40.0 {
+        return Ok(0.0);
+    }
     Ok((-0.5 * z * z).exp())
 }
 pub fn fisher_score(theta: f64, center: f64, width: f64, eps: f64) -> Result<f64, OrganelleError> {
+    check_beam_inputs(theta, center, width)?;
+    if !eps.is_finite() || eps <= 0.0 || eps > 1.0 {
+        return Err(err("eps out of range"));
+    }
     let intensity = gaussian_beam(theta, center, width)?.max(eps);
-    let derivative = intensity * (-(theta - center) / (width * width));
-    Ok(derivative * derivative / intensity)
+    // (theta-center)/width^2 == z/width: avoids width^2 over/underflow.
+    let z = (theta - center) / width;
+    let factor = z / width;
+    let score = intensity * factor * factor;
+    if !score.is_finite() {
+        return Err(err("score out of range"));
+    }
+    Ok(score)
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
@@ -70,6 +91,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             num_or(input, "eps", 1e-12)?)?})),
         "best_angle" => {
             let cands = f64_list(&input["candidates"])?;
+            if cands.len() > 100_000 {
+                return Err(err("candidates out of range"));
+            }
             if cands.is_empty() {
                 return Err(err("candidates required"));
             }
@@ -91,7 +115,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             Ok(serde_json::json!({"theta": best, "score": best_key.0}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

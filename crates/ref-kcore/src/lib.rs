@@ -24,7 +24,7 @@ pub fn k_core(n: usize, edges: &[(usize, usize)]) -> KCoreResult {
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut e: Vec<(usize, usize)> = edges
         .iter()
-        .filter(|(a, b)| a != b)
+        .filter(|(a, b)| a != b && *a < n && *b < n)
         .map(|&(a, b)| if a < b { (a, b) } else { (b, a) })
         .collect();
     e.sort_unstable();
@@ -92,11 +92,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if n > 1_000_000 {
                 return Err(err("n out of range"));
             }
-            let mut edges = Vec::new();
-            for e in input["edges"]
+            let raw_edges = input["edges"]
                 .as_array()
-                .ok_or_else(|| err("edges required"))?
-            {
+                .ok_or_else(|| err("edges required"))?;
+            if raw_edges.len() > 1_000_000 {
+                return Err(err("edges out of range"));
+            }
+            let mut edges = Vec::new();
+            for e in raw_edges {
                 let a = e
                     .as_array()
                     .filter(|a| a.len() == 2)

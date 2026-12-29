@@ -34,6 +34,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let b = input["b"]
                 .as_str()
                 .ok_or_else(|| err("b (string) required"))?;
+            // Levenshtein/Jaro are quadratic; cap length (chars) against hang class.
+            if a.chars().count() > 4096 || b.chars().count() > 4096 {
+                return Err(err("string out of range"));
+            }
             Ok(
                 serde_json::json!({"jaro_winkler": jaro_winkler(a, b), "jaro": jaro(a, b),
                 "normalized_levenshtein": normalized_levenshtein(a, b)}),
