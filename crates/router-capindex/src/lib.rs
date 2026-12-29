@@ -1012,3 +1012,32 @@ pub fn canonical_dump(index: &Index) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn type_parse_roundtrip_and_reject() {
+        for s in ["Digest", "Proposal<Receipt>", "Verified<Proposal<Text>>", "Unknown"] {
+            assert_eq!(TypeExpr::parse(s).unwrap().to_string(), s);
+        }
+        assert!(TypeExpr::parse("Proposal<Receipt").is_err());
+        assert!(TypeExpr::parse("Float").is_err());
+    }
+    #[test]
+    fn can_feed_rules() {
+        let d = TypeExpr::Digest;
+        assert_eq!(can_feed(&d, &d), Compat::Exact);
+        assert_eq!(can_feed(&TypeExpr::Unknown, &d), Compat::Unknown);
+        let prop = TypeExpr::Proposal(Box::new(d.clone()));
+        let ver = TypeExpr::Verified(Box::new(d.clone()));
+        assert_eq!(can_feed(&prop, &ver), Compat::NeedsCheck);
+        assert_eq!(can_feed(&prop, &d), Compat::Incompatible);
+        assert_eq!(can_feed(&d, &ver), Compat::Incompatible);
+        assert_eq!(can_feed(&ver, &d), Compat::Compatible);
+    }
+    #[test]
+    fn tokenize_deterministic() {
+        assert_eq!(tokenize("Hash-Chain, hash chain!"), tokenize("hash chain hash-chain"));
+    }
+}
