@@ -360,8 +360,10 @@ mod tests {
         let h = Host::new();
         // P1 lane 3: the live provider path needs the endpoint allowlisted.
         h.set_egress_policy(organelle_host::EgressPolicy::allowlist(&["127.0.0.1"]).unwrap());
-        h.register(organelle_with_base(Some(format!("http://127.0.0.1:{port}"))))
-            .unwrap();
+        h.register(organelle_with_base(Some(format!(
+            "http://127.0.0.1:{port}"
+        ))))
+        .unwrap();
         h
     }
 
@@ -382,8 +384,9 @@ mod tests {
 
     #[test]
     fn live_provider_path_against_local_stub_server() {
-        let (port, server) =
-            serve(vec![br#"{"choices":[{"message":{"content":"live-reply"}}]}"#]);
+        let (port, server) = serve(vec![
+            br#"{"choices":[{"message":{"content":"live-reply"}}]}"#,
+        ]);
         let h = live_host(port);
         let ctx = CallContext::new("test", vec!["model.call".to_string()]);
         let out = h

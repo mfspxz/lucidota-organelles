@@ -8,33 +8,72 @@ use serde_json::Value;
 use std::sync::Arc;
 
 #[allow(dead_code)]
-fn err(msg: impl Into<String>) -> OrganelleError { OrganelleError::new("rejected", msg) }
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array().ok_or_else(|| err("number array required"))?
-        .iter().map(|x| x.as_f64().filter(|f| f.is_finite())
-            .ok_or_else(|| err("finite numbers required"))).collect()
+    v.as_array()
+        .ok_or_else(|| err("number array required"))?
+        .iter()
+        .map(|x| {
+            x.as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| err("finite numbers required"))
+        })
+        .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key].as_f64().filter(|f| f.is_finite())
+    input[key]
+        .as_f64()
+        .filter(|f| f.is_finite())
         .ok_or_else(|| err(format!("{key} required (finite number)")))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
-    if input.get(key).is_none() { Ok(default) } else { num(input, key) }
+    if input.get(key).is_none() {
+        Ok(default)
+    } else {
+        num(input, key)
+    }
 }
 #[allow(dead_code)]
 fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     let a = f64_list(v)?;
-    if a.len() != 2 { return Err(err("point must be [x, y]")); }
+    if a.len() != 2 {
+        return Err(err("point must be [x, y]"));
+    }
     Ok((a[0], a[1]))
 }
 
-#[allow(dead_code)] fn str_list(v:&Value)->Result<Vec<String>,OrganelleError>{v.as_array().ok_or_else(||err("string array required"))?.iter().map(|x|x.as_str().map(String::from).ok_or_else(||err("string array required"))).collect()}
-#[allow(dead_code)] fn text_of(input:&Value,key:&str)->Result<String,OrganelleError>{input[key].as_str().map(String::from).ok_or_else(||err(format!("{key} required (string)")))}
-#[allow(dead_code)] fn sha256_hex(b:&[u8])->String{use sha2::{Digest,Sha256};Sha256::digest(b).iter().map(|x|format!("{x:02x}")).collect()}
-
+#[allow(dead_code)]
+fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
+    v.as_array()
+        .ok_or_else(|| err("string array required"))?
+        .iter()
+        .map(|x| {
+            x.as_str()
+                .map(String::from)
+                .ok_or_else(|| err("string array required"))
+        })
+        .collect()
+}
+#[allow(dead_code)]
+fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
+    input[key]
+        .as_str()
+        .map(String::from)
+        .ok_or_else(|| err(format!("{key} required (string)")))
+}
+#[allow(dead_code)]
+fn sha256_hex(b: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(b)
+        .iter()
+        .map(|x| format!("{x:02x}"))
+        .collect()
+}
 
 // Wave14: malformed fields used to silently default (pint), drop
 // (filter_map adapter ids), or inflate headroom (negative MB). Absent
@@ -45,11 +84,11 @@ const MAX_MB: i64 = 1_000_000_000_000;
 fn pint(v: &Value, d: i64) -> Result<i64, OrganelleError> {
     let _ = d;
     let n = match v.as_i64() {
+        Some(n) => n,
+        None => match v.as_str().and_then(|t| t.trim().parse::<i64>().ok()) {
             Some(n) => n,
-            None => match v.as_str().and_then(|t| t.trim().parse::<i64>().ok()) {
-                Some(n) => n,
-                None => return Err(err("integer MB value required")),
-            },
+            None => return Err(err("integer MB value required")),
+        },
     };
     if !(0..=MAX_MB).contains(&n) {
         return Err(err("MB value out of range"));
@@ -65,14 +104,18 @@ fn pint_field(p: &Value, key: &str, d: i64) -> Result<i64, OrganelleError> {
 fn bool_field(p: &Value, key: &str) -> Result<bool, OrganelleError> {
     match p.get(key) {
         None => Ok(false),
-        Some(v) => v.as_bool()
+        Some(v) => v
+            .as_bool()
             .ok_or_else(|| err(format!("{key} must be a boolean"))),
     }
 }
 fn str_field(p: &Value, key: &str) -> Result<Option<String>, OrganelleError> {
     match p.get(key) {
         None => Ok(None),
-        Some(v) => v.as_str().filter(|t| !t.is_empty()).map(|t| Some(t.to_string()))
+        Some(v) => v
+            .as_str()
+            .filter(|t| !t.is_empty())
+            .map(|t| Some(t.to_string()))
             .ok_or_else(|| err(format!("{key} must be a non-empty string"))),
     }
 }
@@ -85,7 +128,8 @@ fn has_mtime(p: &Value, s: &Value) -> Result<bool, OrganelleError> {
                 Some(Value::String(t)) => found |= t.contains("mtime_snapshot"),
                 Some(Value::Array(a)) => {
                     for x in a {
-                        let t = x.as_str()
+                        let t = x
+                            .as_str()
                             .ok_or_else(|| err(format!("{k} must contain strings")))?;
                         found |= t.contains("mtime_snapshot");
                     }
@@ -102,20 +146,27 @@ fn ceiling(p: &Value, s: &Value) -> Result<i64, OrganelleError> {
 fn validate_manifests(manifests: &[Value]) -> Result<(), OrganelleError> {
     let mut seen = std::collections::HashSet::new();
     for m in manifests {
-        let obj = m.as_object()
+        let obj = m
+            .as_object()
             .ok_or_else(|| err("each manifest must be an object"))?;
-        let id = obj.get("adapter_id").and_then(|v| v.as_str())
+        let id = obj
+            .get("adapter_id")
+            .and_then(|v| v.as_str())
             .filter(|t| !t.is_empty())
             .ok_or_else(|| err("each manifest requires a non-empty adapter_id"))?;
         if !seen.insert(id.to_string()) {
             return Err(err(format!("duplicate manifest adapter_id {id}")));
         }
-        if let Some(v) = obj.get("expected_vram_mb") { pint(v, 128)?; }
+        if let Some(v) = obj.get("expected_vram_mb") {
+            pint(v, 128)?;
+        }
         if let Some(v) = obj.get("hot_swap_ready") {
-            v.as_bool().ok_or_else(|| err("hot_swap_ready must be a boolean"))?;
+            v.as_bool()
+                .ok_or_else(|| err("hot_swap_ready must be a boolean"))?;
         }
         if let Some(v) = obj.get("adapter_gguf_paths") {
-            let a = v.as_array()
+            let a = v
+                .as_array()
                 .ok_or_else(|| err("adapter_gguf_paths must be an array"))?;
             if a.iter().any(|x| x.as_str().is_none_or(|t| t.is_empty())) {
                 return Err(err("adapter_gguf_paths must contain non-empty strings"));
@@ -129,20 +180,26 @@ fn validate_manifests(manifests: &[Value]) -> Result<(), OrganelleError> {
     }
     Ok(())
 }
-fn select(p: &Value, s: &Value, manifests: &[Value])
-    -> Result<Vec<Value>, OrganelleError> {
+fn select(p: &Value, s: &Value, manifests: &[Value]) -> Result<Vec<Value>, OrganelleError> {
     let mut requested: Vec<String> = Vec::new();
     for k in ["adapter_id", "lora_adapter_id"] {
-        if let Some(v) = str_field(p, k)? { requested.push(v); }
+        if let Some(v) = str_field(p, k)? {
+            requested.push(v);
+        }
     }
     for k in ["adapter_ids", "lora_adapter_ids", "lora_adapters"] {
         match p.get(k) {
             None => {}
             Some(Value::String(t)) => requested.extend(
-                t.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty())),
+                t.split(',')
+                    .map(|x| x.trim().to_string())
+                    .filter(|x| !x.is_empty()),
+            ),
             Some(Value::Array(a)) => {
                 for x in a {
-                    let id = x.as_str().filter(|t| !t.is_empty())
+                    let id = x
+                        .as_str()
+                        .filter(|t| !t.is_empty())
                         .ok_or_else(|| err(format!("{k} must contain non-empty strings")))?;
                     requested.push(id.to_string());
                 }
@@ -154,10 +211,16 @@ fn select(p: &Value, s: &Value, manifests: &[Value])
     let mut selected = Vec::new();
     for id in requested {
         if seen.insert(id.clone()) {
-            selected.push(manifests.iter()
-                .find(|m| m["adapter_id"].as_str() == Some(&id)).cloned()
-                .unwrap_or_else(|| serde_json::json!(
-                    {"adapter_id": id, "status": "requested_missing_manifest"})));
+            selected.push(
+                manifests
+                    .iter()
+                    .find(|m| m["adapter_id"].as_str() == Some(&id))
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        serde_json::json!(
+                    {"adapter_id": id, "status": "requested_missing_manifest"})
+                    }),
+            );
         }
     }
     let sha = match str_field(s, "digest")? {
@@ -170,7 +233,8 @@ fn select(p: &Value, s: &Value, manifests: &[Value])
     if let Some(sha) = sha {
         for m in manifests {
             if m["source_sha256"].as_str() == Some(&sha)
-                && !selected.iter().any(|x| x["adapter_id"] == m["adapter_id"]) {
+                && !selected.iter().any(|x| x["adapter_id"] == m["adapter_id"])
+            {
                 selected.push(m.clone());
             }
         }
@@ -178,10 +242,15 @@ fn select(p: &Value, s: &Value, manifests: &[Value])
     Ok(selected)
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
-    if !matches!(op, "plan" | "dual_engine" | "select_adapters" | "token_ceiling") {
+    if !matches!(
+        op,
+        "plan" | "dual_engine" | "select_adapters" | "token_ceiling"
+    ) {
         return Err(err(format!("unknown op {op}")));
     }
-    let p = input.get("payload").filter(|v| v.is_object())
+    let p = input
+        .get("payload")
+        .filter(|v| v.is_object())
         .ok_or_else(|| err("payload object required"))?;
     let empty = Value::Object(Default::default());
     let s = match input.get("state") {
@@ -196,7 +265,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             Vec::new()
         }
-        Some(v) => v.as_array().cloned()
+        Some(v) => v
+            .as_array()
+            .cloned()
             .ok_or_else(|| err("manifests must be an array"))?,
     };
     validate_manifests(&manifests)?;
@@ -206,8 +277,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             {"adapters": select(p, s, &manifests)?})),
         "dual_engine" => {
             let gpu_total = pint_field(p, "gpu_total_mb", 0)?;
-            let budget = pint_field(p, "budget_vram_mb", 4096)?
-                .min(if gpu_total > 0 { gpu_total } else { 4096 });
+            let budget = pint_field(p, "budget_vram_mb", 4096)?.min(if gpu_total > 0 {
+                gpu_total
+            } else {
+                4096
+            });
             let resident = 1250 + 1200;
             let headroom = (budget - resident - 512).max(0);
             Ok(serde_json::json!({
@@ -238,33 +312,57 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 None => None,
                 Some(v) => Some(pint(v, 0)?),
             };
-            let eff = if gpu_total > 0 { budget.min(gpu_total) } else { budget };
+            let eff = if gpu_total > 0 {
+                budget.min(gpu_total)
+            } else {
+                budget
+            };
             let max_res = (eff - reserve).max(0);
             let alloc = (match gpu_free {
                 Some(f) => eff.min(f),
                 None => eff,
-            } - reserve).max(0);
+            } - reserve)
+                .max(0);
             let mut slots = Vec::new();
             let mut used = 0i64;
-            let base_action = if base_mb > max_res { "reject_slot" }
-                else if base_mb <= alloc { "load_model" } else { "defer_model" };
-            if base_action == "load_model" { used += base_mb; }
+            let base_action = if base_mb > max_res {
+                "reject_slot"
+            } else if base_mb <= alloc {
+                "load_model"
+            } else {
+                "defer_model"
+            };
+            if base_action == "load_model" {
+                used += base_mb;
+            }
             slots.push(serde_json::json!({"action": base_action,
                 "artifact_id": base_id, "artifact_kind": "base_model",
                 "estimated_mb": base_mb}));
             let mut remaining = (alloc - used).max(0);
             for m in select(p, s, &manifests)? {
-                let id = m["adapter_id"].as_str().unwrap_or("unknown_adapter").to_string();
+                let id = m["adapter_id"]
+                    .as_str()
+                    .unwrap_or("unknown_adapter")
+                    .to_string();
                 let mb = pint_field(&m, "expected_vram_mb", 128)?;
                 let ready = bool_field(&m, "hot_swap_ready")?
-                    || m["adapter_gguf_paths"].as_array()
-                        .map(|a| !a.is_empty()).unwrap_or(false);
-                let action = if !ready { "defer_adapter" }
-                    else if mb > max_res || base_mb + mb > max_res { "reject_slot" }
-                    else if mb <= remaining && base_action == "load_model" {
-                        "attach_adapter"
-                    } else { "defer_adapter" };
-                if action == "attach_adapter" { remaining -= mb; used += mb; }
+                    || m["adapter_gguf_paths"]
+                        .as_array()
+                        .map(|a| !a.is_empty())
+                        .unwrap_or(false);
+                let action = if !ready {
+                    "defer_adapter"
+                } else if mb > max_res || base_mb + mb > max_res {
+                    "reject_slot"
+                } else if mb <= remaining && base_action == "load_model" {
+                    "attach_adapter"
+                } else {
+                    "defer_adapter"
+                };
+                if action == "attach_adapter" {
+                    remaining -= mb;
+                    used += mb;
+                }
                 slots.push(serde_json::json!({"action": action,
                     "artifact_id": id, "artifact_kind": "lora_adapter",
                     "estimated_mb": mb}));
@@ -278,11 +376,21 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         .unwrap_or_else(|| "embedding-mini".to_string()),
                     "artifact_kind": "embedding_model", "estimated_mb": emb_mb}));
             }
-            let decision = if slots.iter()
-                    .any(|x| x["action"].as_str() == Some("reject_slot")) { "reject" }
-                else if slots.iter().any(|x| x["action"].as_str()
-                    .map(|a| a.starts_with("defer")).unwrap_or(false)) { "defer" }
-                else { "allow" };
+            let decision = if slots
+                .iter()
+                .any(|x| x["action"].as_str() == Some("reject_slot"))
+            {
+                "reject"
+            } else if slots.iter().any(|x| {
+                x["action"]
+                    .as_str()
+                    .map(|a| a.starts_with("defer"))
+                    .unwrap_or(false)
+            }) {
+                "defer"
+            } else {
+                "allow"
+            };
             Ok(serde_json::json!({
                 "schema": "lucidota.model_vram_lora_preemption_plan.v1",
                 "advisory_only": true, "decision": decision,
@@ -299,26 +407,77 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
-        name: "model-vram".to_string(), codon: "vm".to_string(),
-        version: "1.0.0".to_string(), description: "Reference model VRAM LoRA preemption planner kernels (model_vram_scheduler.py port)".to_string(),
-        contracts: vec![Contract { op: "plan".to_string(), description: "VRAM slot plan allow/defer/reject (GPU caller-supplied)".to_string(), input_schema: serde_json::json!({"type":"object","required":["payload"]}), mutation_class: None, required_capability: None },
-Contract { op: "dual_engine".to_string(), description: "Dual-engine residency envelope".to_string(), input_schema: serde_json::json!({"type":"object","required":["payload"]}), mutation_class: None, required_capability: None },
-Contract { op: "select_adapters".to_string(), description: "Select adapters from caller-supplied manifests".to_string(), input_schema: serde_json::json!({"type":"object","required":["payload", "manifests"]}), mutation_class: None, required_capability: None },
-Contract { op: "token_ceiling".to_string(), description: "LoRA context token ceiling".to_string(), input_schema: serde_json::json!({"type":"object","required":["payload"]}), mutation_class: None, required_capability: None }],
-        authority: Authority { mutation_class: MutationClass::ReadOnly,
-            declared_valence: Valence::Proven, required_capability: None,
-            granted_capabilities: vec![] },
+        name: "model-vram".to_string(),
+        codon: "vm".to_string(),
+        version: "1.0.0".to_string(),
+        description:
+            "Reference model VRAM LoRA preemption planner kernels (model_vram_scheduler.py port)"
+                .to_string(),
+        contracts: vec![
+            Contract {
+                op: "plan".to_string(),
+                description: "VRAM slot plan allow/defer/reject (GPU caller-supplied)".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["payload"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "dual_engine".to_string(),
+                description: "Dual-engine residency envelope".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["payload"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "select_adapters".to_string(),
+                description: "Select adapters from caller-supplied manifests".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["payload", "manifests"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "token_ceiling".to_string(),
+                description: "LoRA context token ceiling".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["payload"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+        ],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
         transports: Transport::all().to_vec(),
-        receipt_policy: ReceiptPolicy { content_addressed: true,
-            algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
     }
 }
-pub struct Wrapped { manifest: OrganelleManifest }
-pub fn organelle() -> Arc<dyn Organelle> { Arc::new(Wrapped { manifest: manifest() }) }
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
 impl Organelle for Wrapped {
-    fn manifest(&self) -> OrganelleManifest { self.manifest.clone() }
-    fn handle(&self, _ctx: &CallContext, _host: &dyn HostRef, op: &str, input: Value)
-        -> Result<Value, OrganelleError> { handle_op(op, &input) }
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
 }
 #[cfg(test)]
 mod tests {
