@@ -50,10 +50,13 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 }
 
 fn ratio(a: i64, b: i64) -> f64 {
-    if b <= 0 {
+    // Callers validate 0 <= a <= b; b == 0 is the consistent 0/0 case,
+    // defined as 1.0 upstream. No clamp: impossible counts are rejected,
+    // not laundered into clean-looking ratios.
+    if b == 0 {
         1.0
     } else {
-        (a as f64 / b as f64).clamp(0.0, 1.0)
+        a as f64 / b as f64
     }
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
@@ -71,11 +74,21 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 g("unknown_displayed_as_ok")?,
                 g("exports_missing_audit_step")?,
             );
+            if [cwe, tce, dok, uok, ema].iter().any(|n| *n < 0) {
+                return Err(err("counts must be non-negative"));
+            }
+            if cwe > tce {
+                return Err(err(
+                    "claims_with_evidence cannot exceed total_claims_emitted",
+                ));
+            }
             Ok(serde_json::json!({
                 "anti_slop_ratio": ratio(cwe, tce),
-                "cockpit_honesty": if dok + uok <= 0 { 1.0 }
-                    else { (dok as f64 / (dok + uok) as f64).clamp(0.0, 1.0) },
-                "audit_debt": ema.max(0) as f64}))
+                // f64 sum: dok + uok as i64 overflows at i64::MAX.
+                "cockpit_honesty": if dok == 0 && uok == 0 { 1.0 }
+                    else { dok as f64 / (dok as f64 + uok as f64) },
+                // Exact count, not an f64 approximation of it.
+                "audit_debt": ema}))
         }
         _ => Err(err(format!("unknown op {op}"))),
     }

@@ -75,11 +75,37 @@ fn sha256_hex(b: &[u8]) -> String {
         .collect()
 }
 
+fn messages_of(input: &Value) -> Result<Vec<Value>, OrganelleError> {
+    let msgs = input["messages"]
+        .as_array()
+        .ok_or_else(|| err("messages required (array)"))?;
+    if msgs.is_empty() {
+        return Err(err("messages must be non-empty"));
+    }
+    for m in msgs {
+        let role = m["role"]
+            .as_str()
+            .ok_or_else(|| err("message role required (string)"))?;
+        if role.trim().is_empty() {
+            return Err(err("message role must be non-blank"));
+        }
+        if m["content"].as_str().is_none() {
+            return Err(err("message content required (string)"));
+        }
+    }
+    Ok(msgs.clone())
+}
+
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "build_messages" => {
-            let system = input["system"].as_str().unwrap_or("");
+            // system/prompt are manifest-required; mistyped/missing must
+            // not silently become "".
+            let system = text_of(input, "system")?;
             let prompt = text_of(input, "prompt")?;
+            if prompt.trim().is_empty() {
+                return Err(err("prompt must be non-blank"));
+            }
             let mut msgs = Vec::new();
             if !system.trim().is_empty() {
                 msgs.push(serde_json::json!({"role":"system","content":system}));
@@ -88,11 +114,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"messages":msgs}))
         }
         "message_receipts" => {
-            let log = input["log_prompts"].as_bool().unwrap_or(false);
-            let rows: Vec<Value> = input["messages"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
+            let log = match input.get("log_prompts") {
+                None => false,
+                Some(v) => v.as_bool().ok_or_else(|| err("log_prompts must be bool"))?,
+            };
+            let rows: Vec<Value> = messages_of(input)?
                 .iter()
                 .map(|m| {
                     let c = m["content"].as_str().unwrap_or("");
@@ -106,10 +132,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .collect();
             Ok(serde_json::json!({"receipts":rows}))
         }
-        "payload" => Ok(
-            serde_json::json!({"model":input["model"].as_str().unwrap_or("llama-3.1-8b-instant"),
-   "messages":input["messages"],"base_url":"https://api.groq.com/openai/v1"}),
-        ),
+        "payload" => {
+            let model = text_of(input, "model")?;
+            if model.trim().is_empty() {
+                return Err(err("model must be non-blank"));
+            }
+            Ok(serde_json::json!({"model":model,
+   "messages":messages_of(input)?,"base_url":"https://api.groq.com/openai/v1"}))
+        }
         _ => Err(err(format!("unknown op {op}"))),
     }
 }

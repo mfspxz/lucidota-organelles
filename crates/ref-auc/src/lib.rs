@@ -4,7 +4,6 @@ use organelle_manifest::{
     Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence,
     MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
 };
-use serde::Serialize;
 use serde_json::Value;
 use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
@@ -32,8 +31,8 @@ pub fn auc_mann_whitney(pos: &[f64], neg: &[f64]) -> f64 {
             j += 1;
         }
         let avg_rank = (i + j + 1) as f64 / 2.0;
-        for k in i..j {
-            if all[k].1 {
+        for item in &all[i..j] {
+            if item.1 {
                 rank_sum_pos += avg_rank;
             }
         }

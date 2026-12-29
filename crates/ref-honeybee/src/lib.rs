@@ -49,24 +49,48 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     Ok((a[0], a[1]))
 }
 
+fn nonneg(v: f64, key: &str) -> Result<f64, OrganelleError> {
+    if v < 0.0 {
+        Err(err(format!("{key} must be non-negative")))
+    } else {
+        Ok(v)
+    }
+}
+fn flows(input: &Value, key: &str) -> Result<Vec<f64>, OrganelleError> {
+    let xs = f64_list(&input[key])?;
+    if xs.iter().any(|x| *x < 0.0) {
+        return Err(err(format!("{key} entries must be non-negative")));
+    }
+    Ok(xs)
+}
+fn dance(delta: f64, input: &Value) -> Result<f64, OrganelleError> {
+    let base = nonneg(num_or(input, "base", 1.0)?, "base")?;
+    let gain = nonneg(num_or(input, "gain", 1.0)?, "gain")?;
+    // limit < 0 panics f64::clamp(0.0, limit); reject it instead.
+    let limit = nonneg(num_or(input, "limit", 10.0)?, "limit")?;
+    // gain*delta overflow is +inf, which clamps to limit: saturation,
+    // not a null. delta/base/gain are finite, so no NaN can arise.
+    Ok((base + gain * delta).clamp(0.0, limit))
+}
+
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "update" => {
-            let alpha = num_or(input, "alpha", 1.0)?;
-            let beta = num_or(input, "beta", 1.0)?;
-            let dt = num_or(input, "dt", 1.0)?;
-            let delta = alpha * f64_list(&input["inflow"])?.iter().sum::<f64>()
-                - beta * f64_list(&input["outflow"])?.iter().sum::<f64>();
-            let store = (num(input, "store")? + dt * delta).max(0.0);
+            let alpha = nonneg(num_or(input, "alpha", 1.0)?, "alpha")?;
+            let beta = nonneg(num_or(input, "beta", 1.0)?, "beta")?;
+            let dt = nonneg(num_or(input, "dt", 1.0)?, "dt")?;
+            let store0 = nonneg(num(input, "store")?, "store")?;
+            let delta = alpha * flows(input, "inflow")?.iter().sum::<f64>()
+                - beta * flows(input, "outflow")?.iter().sum::<f64>();
+            let store = (store0 + dt * delta).max(0.0);
+            if !delta.is_finite() || !store.is_finite() {
+                return Err(err("store/delta out of finite range"));
+            }
             Ok(serde_json::json!({"store": store, "delta": delta,
-                "dance_duration": (num_or(input, "base", 1.0)?
-                    + num_or(input, "gain", 1.0)? * delta)
-                    .clamp(0.0, num_or(input, "limit", 10.0)?)}))
+                "dance_duration": dance(delta, input)?}))
         }
         "dance" => Ok(serde_json::json!({"dance_duration":
-            (num_or(input, "base", 1.0)? + num_or(input, "gain", 1.0)?
-                * num(input, "delta_store")?)
-            .clamp(0.0, num_or(input, "limit", 10.0)?)})),
+            dance(num(input, "delta_store")?, input)?})),
         _ => Err(err(format!("unknown op {op}"))),
     }
 }

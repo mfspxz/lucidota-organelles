@@ -67,10 +67,28 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if m <= 0.0 || lever <= 0.0 {
                 return Err(err("mass and neck_lever must be positive"));
             }
-            let sphericity = (l * w * h).powf(1.0 / 3.0) / l;
-            let flatness = (l + w) / (2.0 * h);
-            let righting = m.powf(b) * (k * flatness).exp() / lever;
+            if b < 0.0 || k < 0.0 {
+                return Err(err("b and k must be non-negative"));
+            }
             let max_index = num_or(input, "max_index", 10.0)?;
+            if max_index <= 0.0 {
+                return Err(err("max_index must be positive"));
+            }
+            // Log/scaled forms: the naive products overflow to inf (JSON
+            // null) or underflow to 0 for huge/tiny equal dimensions,
+            // whose true indices are exactly 1.
+            let sphericity = ((w.ln() + h.ln() - 2.0 * l.ln()) / 3.0).exp();
+            let s = l.max(w).max(h);
+            let flatness = (l / s + w / s) / (2.0 * (h / s));
+            let righting = (b * m.ln() + k * flatness - lever.ln()).exp();
+            if !sphericity.is_finite()
+                || sphericity == 0.0
+                || !flatness.is_finite()
+                || !righting.is_finite()
+                || righting == 0.0
+            {
+                return Err(err("indices out of finite range"));
+            }
             Ok(serde_json::json!({"sphericity_index": sphericity,
                 "flatness_index": flatness, "righting_time_index": righting,
                 "recovery_priority": (righting / max_index).clamp(0.0, 1.0)}))
