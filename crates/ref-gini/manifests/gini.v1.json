@@ -1,0 +1,36 @@
+{
+ "authority": {
+  "declared_valence": "proven",
+  "granted_capabilities": [],
+  "mutation_class": "read_only",
+  "required_capability": null
+ },
+ "codon": "gi",
+ "contracts": [
+  {
+   "description": "Gini inequality coefficient of non-negative values",
+   "input_schema": {
+    "required": [
+     "values"
+    ],
+    "type": "object"
+   },
+   "op": "gini"
+  }
+ ],
+ "description": "Reference Gini coefficient organelle (ALGOS gini_coefficient.py port)",
+ "name": "gini",
+ "receipt_policy": {
+  "algorithm": "sha256",
+  "chain": true,
+  "content_addressed": true
+ },
+ "schema_version": "1",
+ "transports": [
+  "native",
+  "unix_socket",
+  "mcp",
+  "rest"
+ ],
+ "version": "1.0.0"
+}

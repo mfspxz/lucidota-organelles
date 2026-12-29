@@ -1,0 +1,47 @@
+{
+  "schema_version": "1",
+  "name": "possum",
+  "codon": "po",
+  "version": "1.0.0",
+  "description": "Reference possum diversity filter organelle (ALGOS possum_filter.py port)",
+  "contracts": [
+    {
+      "op": "haversine",
+      "description": "Haversine distance in metres",
+      "input_schema": {
+        "required": [
+          "a",
+          "b"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "filter",
+      "description": "Suppress near-duplicate entities within delta_m",
+      "input_schema": {
+        "required": [
+          "entities"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

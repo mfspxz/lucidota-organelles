@@ -1,0 +1,37 @@
+{
+ "authority": {
+  "declared_valence": "proven",
+  "granted_capabilities": [],
+  "mutation_class": "read_only",
+  "required_capability": null
+ },
+ "codon": "si",
+ "contracts": [
+  {
+   "description": "Structural similarity of equal-length samples",
+   "input_schema": {
+    "required": [
+     "x",
+     "y"
+    ],
+    "type": "object"
+   },
+   "op": "ssim"
+  }
+ ],
+ "description": "Reference SSIM organelle (ALGOS ssim.py port)",
+ "name": "ssim",
+ "receipt_policy": {
+  "algorithm": "sha256",
+  "chain": true,
+  "content_addressed": true
+ },
+ "schema_version": "1",
+ "transports": [
+  "native",
+  "unix_socket",
+  "mcp",
+  "rest"
+ ],
+ "version": "1.0.0"
+}

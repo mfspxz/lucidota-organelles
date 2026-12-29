@@ -1,0 +1,14 @@
+[package]
+name = "ref-eventd-kernels"
+version = "1.0.0"
+edition = "2021"
+description = "Reference eventd watch kernels: debounce, ledger tail, interval change (eventd/src/main.rs port)"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+organelle-manifest = { workspace = true }
+organelle-host = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }

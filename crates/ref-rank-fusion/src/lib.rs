@@ -1,0 +1,183 @@
+//! ref-rank-fusion (codon `rf`) — inventory A16 RRF (k=60) + A17 dedup-aware
+//! ranking. Ported verbatim-logic from pattern-analysis-10x/waves/w2/rust/src/
+//! rank.rs:16-58 (`rrf_fuse`, `dedup_ranking`). ReadOnly, Proven.
+use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
+use organelle_manifest::{
+    Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence,
+    MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
+};
+use serde_json::Value;
+use std::sync::Arc;
+
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
+
+use std::collections::{HashMap, HashSet};
+pub fn rrf_fuse(lists: &[Vec<String>], k: f64) -> Vec<(String, f64)> {
+    let mut scores: HashMap<String, f64> = HashMap::new();
+    let mut order: Vec<String> = Vec::new();
+    for list in lists {
+        for (i, id) in list.iter().enumerate() {
+            let e = scores.entry(id.clone()).or_insert_with(|| {
+                order.push(id.clone());
+                0.0
+            });
+            *e += 1.0 / (k + (i + 1) as f64);
+        }
+    }
+    let mut fused: Vec<(String, f64)> = order
+        .into_iter()
+        .map(|id| {
+            let s = scores[&id];
+            (id, s)
+        })
+        .collect();
+    fused.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    fused
+}
+pub fn dedup_ranking<F>(ranking: &[String], group_of: F) -> Vec<String>
+where
+    F: Fn(&str) -> String,
+{
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for id in ranking {
+        if seen.insert(group_of(id)) {
+            out.push(id.clone());
+        }
+    }
+    out
+}
+fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
+    v.as_array()
+        .ok_or_else(|| err("expected array of strings"))?
+        .iter()
+        .map(|x| {
+            x.as_str()
+                .map(|s| s.to_string())
+                .ok_or_else(|| err("expected string"))
+        })
+        .collect()
+}
+pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    match op {
+        "rrf" => {
+            let lists: Vec<Vec<String>> = input["lists"]
+                .as_array()
+                .ok_or_else(|| err("lists required"))?
+                .iter()
+                .map(str_list)
+                .collect::<Result<_, _>>()?;
+            let k = input["k"].as_f64().unwrap_or(60.0);
+            if !k.is_finite() || k < 0.0 {
+                return Err(err("k must be finite >= 0"));
+            }
+            Ok(serde_json::json!({"fused": rrf_fuse(&lists, k).iter()
+                .map(|(id, s)| serde_json::json!({"id": id, "score": s})).collect::<Vec<_>>()}))
+        }
+        "dedup" => {
+            let ranking = str_list(&input["ranking"])?;
+            let groups = input["groups"]
+                .as_object()
+                .ok_or_else(|| err("groups (id->group) required"))?;
+            let out = dedup_ranking(&ranking, |id| {
+                groups
+                    .get(id)
+                    .and_then(|g| g.as_str())
+                    .unwrap_or(id)
+                    .to_string()
+            });
+            Ok(serde_json::json!({"ranking": out}))
+        }
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+    }
+}
+
+pub fn manifest() -> OrganelleManifest {
+    OrganelleManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
+        name: "rank-fusion".to_string(),
+        codon: "rf".to_string(),
+        version: "1.0.0".to_string(),
+        description:
+            "Reference rank fusion organelle: RRF + dedup-aware ranking (inventory A16/A17)"
+                .to_string(),
+        contracts: vec![
+            Contract {
+                op: "rrf".to_string(),
+                description: "reciprocal rank fusion k=60 default".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["lists"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "dedup".to_string(),
+                description: "collapse ranking to one per group, best rank kept".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["ranking", "groups"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+        ],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
+        transports: Transport::all().to_vec(),
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
+    }
+}
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
+impl Organelle for Wrapped {
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn known() {
+        let f = rrf_fuse(
+            &[vec!["x".into(), "y".into()], vec!["y".into(), "z".into()]],
+            60.0,
+        );
+        assert_eq!(f[0].0, "y");
+        assert_eq!(f[1].0, "x");
+        assert_eq!(f[2].0, "z");
+        let d = dedup_ranking(
+            &["a1".into(), "b1".into(), "a2".into(), "c1".into()],
+            |id| id[..1].to_string(),
+        );
+        assert_eq!(d, vec!["a1", "b1", "c1"]);
+    }
+
+    #[test]
+    fn manifest_validates() {
+        let m = serde_json::to_value(manifest()).unwrap();
+        assert!(organelle_manifest::validate_manifest_json(&m).is_ok());
+    }
+}

@@ -1,0 +1,261 @@
+//! ref-fellegi-sunter (codon `fs`) — Fellegi–Sunter record linkage
+//! (1969): per-field agreement weight log2(m/u), disagreement weight
+//! log2((1-m)/(1-u)), total weight W, posterior odds = prior odds *
+//! 2^W; classify by upper/lower weight thresholds into
+//! match / possible / non-match (the FS decision rule with an
+//! explicit clerical-review region). Acquired wave6 cap311 from
+//! unmapped `algo:1a-fellegi-sunter-1969-the-foundation-full-derivation`.
+//! m = P(agree | match), u = P(agree | non-match), caller-supplied
+//! (estimation/EM is a separate capability, not silently invented).
+//! Conditional independence of fields given match status is the FS
+//! assumption and is stated in every output. Fail-closed: m/u/prior
+//! outside (0,1), empty fields, upper <= lower thresholds.
+use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
+use organelle_manifest::{
+    Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence,
+    MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
+};
+use serde_json::Value;
+use std::sync::Arc;
+fn err(m: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", m)
+}
+fn prob(v: &Value, what: &str) -> Result<f64, OrganelleError> {
+    let x = v
+        .as_f64()
+        .ok_or_else(|| err(format!("{what}: numeric required")))?;
+    if !(x > 0.0 && x < 1.0) {
+        return Err(err(format!("{what}: (0,1) exclusive required")));
+    }
+    Ok(x)
+}
+/// (total weight W, per-field rows) for one comparison vector.
+pub fn weight(fields: &Value) -> Result<(f64, Vec<Value>), OrganelleError> {
+    let arr = fields
+        .as_array()
+        .ok_or_else(|| err("fields: array required"))?;
+    if arr.is_empty() {
+        return Err(err("fields: non-empty required"));
+    }
+    let mut total = 0.0;
+    let mut rows = Vec::with_capacity(arr.len());
+    for f in arr {
+        let name = f["name"]
+            .as_str()
+            .ok_or_else(|| err("fields[].name: string required"))?;
+        if name.is_empty() {
+            return Err(err("fields[].name: non-empty required"));
+        }
+        let m = prob(&f["m"], "fields[].m")?;
+        let u = prob(&f["u"], "fields[].u")?;
+        let agree = f["agree"]
+            .as_bool()
+            .ok_or_else(|| err("fields[].agree: boolean required"))?;
+        let w = if agree {
+            (m / u).log2()
+        } else {
+            ((1.0 - m) / (1.0 - u)).log2()
+        };
+        total += w;
+        rows.push(serde_json::json!({"name": name, "m": m, "u": u, "agree": agree, "weight": w}));
+    }
+    Ok((total, rows))
+}
+pub fn score(input: &Value) -> Result<Value, OrganelleError> {
+    let prior = prob(&input["prior_match_prob"], "prior_match_prob")?;
+    let (w, rows) = weight(&input["fields"])?;
+    let lr = 2f64.powf(w);
+    let post_odds = prior / (1.0 - prior) * lr;
+    Ok(
+        serde_json::json!({"fields": rows, "total_weight": w, "likelihood_ratio": lr,
+        "prior_match_prob": prior, "posterior_odds": post_odds,
+        "posterior_match_prob": post_odds / (1.0 + post_odds),
+        "assumption": "fields conditionally independent given match status (Fellegi-Sunter)"}),
+    )
+}
+pub fn classify(input: &Value) -> Result<Value, OrganelleError> {
+    let upper = input["upper"]
+        .as_f64()
+        .ok_or_else(|| err("upper: numeric required"))?;
+    let lower = input["lower"]
+        .as_f64()
+        .ok_or_else(|| err("lower: numeric required"))?;
+    if !upper.is_finite() || !lower.is_finite() || upper <= lower {
+        return Err(err("thresholds: finite upper > lower required"));
+    }
+    let pairs = input["pairs"]
+        .as_array()
+        .ok_or_else(|| err("pairs: array required"))?;
+    if pairs.is_empty() {
+        return Err(err("pairs: non-empty required"));
+    }
+    let (mut nm, mut np, mut nn) = (0u64, 0u64, 0u64);
+    let mut rows = Vec::with_capacity(pairs.len());
+    for p in pairs {
+        let id = p["id"]
+            .as_str()
+            .ok_or_else(|| err("pairs[].id: string required"))?;
+        let (w, _) = weight(&p["fields"])?;
+        let class = if w >= upper {
+            nm += 1;
+            "match"
+        } else if w <= lower {
+            nn += 1;
+            "non_match"
+        } else {
+            np += 1;
+            "possible"
+        };
+        rows.push(serde_json::json!({"id": id, "total_weight": w, "class": class}));
+    }
+    Ok(
+        serde_json::json!({"pairs": rows, "upper": upper, "lower": lower,
+        "counts": {"match": nm, "possible": np, "non_match": nn},
+        "assumption": "fields conditionally independent given match status (Fellegi-Sunter)"}),
+    )
+}
+pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    match op {
+        "score" => score(input),
+        "classify" => classify(input),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+    }
+}
+pub fn manifest() -> OrganelleManifest {
+    OrganelleManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
+        name: "fellegi-sunter".to_string(),
+        codon: "fs".to_string(),
+        version: "1.0.0".to_string(),
+        description:
+            "Fellegi-Sunter (1969) record-linkage weights, posterior and threshold classification"
+                .to_string(),
+        contracts: vec![
+            Contract {
+                op: "score".to_string(),
+                description:
+                    "Total weight, likelihood ratio and posterior match probability for one pair"
+                        .to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["prior_match_prob","fields"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "classify".to_string(),
+                description:
+                    "Match/possible/non-match classification of pairs by weight thresholds"
+                        .to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["upper","lower","pairs"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+        ],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
+        transports: Transport::all().to_vec(),
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
+    }
+}
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
+impl Organelle for Wrapped {
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _c: &CallContext,
+        _h: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fields(agree: [bool; 2]) -> Value {
+        serde_json::json!([
+        {"name":"surname","m":0.9,"u":0.01,"agree":agree[0]},
+        {"name":"dob","m":0.95,"u":0.001,"agree":agree[1]}])
+    }
+    #[test]
+    fn manifest_validates() {
+        assert!(organelle_manifest::validate_manifest_json(
+            &serde_json::to_value(manifest()).unwrap()
+        )
+        .is_ok());
+    }
+    #[test]
+    fn weights_exact() {
+        let (w, rows) = weight(&fields([true, true])).unwrap();
+        assert!((rows[0]["weight"].as_f64().unwrap() - 90f64.log2()).abs() < 1e-12);
+        assert!((w - (90f64.log2() + 950f64.log2())).abs() < 1e-12);
+        let (w2, _) = weight(&fields([false, false])).unwrap();
+        let expect = (0.1f64 / 0.99).log2() + (0.05f64 / 0.999).log2();
+        assert!((w2 - expect).abs() < 1e-12);
+    }
+    #[test]
+    fn posterior_exact() {
+        // prior 0.001, both agree: LR=90*950=85500
+        let o = score(&serde_json::json!({"prior_match_prob":0.001,"fields":fields([true,true])}))
+            .unwrap();
+        assert!((o["likelihood_ratio"].as_f64().unwrap() - 85500.0).abs() < 1e-6);
+        let odds = 0.001 / 0.999 * 85500.0;
+        assert!((o["posterior_match_prob"].as_f64().unwrap() - odds / (1.0 + odds)).abs() < 1e-12);
+    }
+    #[test]
+    fn disagreement_lowers_posterior() {
+        let hi = score(&serde_json::json!({"prior_match_prob":0.5,"fields":fields([true,true])}))
+            .unwrap();
+        let lo = score(&serde_json::json!({"prior_match_prob":0.5,"fields":fields([false,false])}))
+            .unwrap();
+        assert!(hi["posterior_match_prob"].as_f64().unwrap() > 0.99);
+        assert!(lo["posterior_match_prob"].as_f64().unwrap() < 0.01);
+    }
+    #[test]
+    fn classify_three_regions() {
+        let o = classify(&serde_json::json!({"upper":10.0,"lower":0.0,"pairs":[
+            {"id":"a","fields":fields([true,true])},
+            {"id":"b","fields":fields([true,false])},
+            {"id":"c","fields":fields([false,false])}]}))
+        .unwrap();
+        assert_eq!(
+            o["counts"],
+            serde_json::json!({"match":1,"possible":1,"non_match":1})
+        );
+        assert_eq!(o["pairs"][1]["class"], "possible");
+    }
+    #[test]
+    fn fail_closed() {
+        assert!(
+            score(&serde_json::json!({"prior_match_prob":1.0,"fields":fields([true,true])}))
+                .is_err()
+        );
+        assert!(score(&serde_json::json!({"prior_match_prob":0.5,"fields":[]})).is_err());
+        assert!(score(&serde_json::json!({"prior_match_prob":0.5,"fields":[
+            {"name":"x","m":1.0,"u":0.1,"agree":true}]}))
+        .is_err());
+        assert!(
+            classify(&serde_json::json!({"upper":0.0,"lower":0.0,"pairs":[
+            {"id":"a","fields":fields([true,true])}]}))
+            .is_err()
+        );
+        assert!(handle_op("x", &serde_json::json!({})).is_err());
+    }
+}

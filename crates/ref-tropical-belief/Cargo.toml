@@ -1,0 +1,13 @@
+[package]
+name = "ref-tropical-belief"
+version = "1.0.0"
+edition = "2021"
+description = "Reference tropical MAP belief organelle (ALGOS tropical_map_belief.py port)"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+organelle-manifest = { workspace = true }
+organelle-host = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

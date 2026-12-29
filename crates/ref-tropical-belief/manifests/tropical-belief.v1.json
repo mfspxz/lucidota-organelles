@@ -1,0 +1,102 @@
+{
+  "schema_version": "1",
+  "name": "tropical-belief",
+  "codon": "mb",
+  "version": "1.0.0",
+  "description": "Reference tropical MAP belief organelle (ALGOS tropical_map_belief.py port)",
+  "contracts": [
+    {
+      "op": "t_ops",
+      "description": "t_add/t_mul/t_matmul/t_polyval (null=-inf)",
+      "input_schema": {
+        "required": [
+          "A",
+          "B"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "tree_metrics",
+      "description": "Adjacency, edge lengths, distances",
+      "input_schema": {
+        "required": [
+          "nodes",
+          "edges",
+          "root"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "bayes",
+      "description": "Marginal/update/entropy/log_to_prob",
+      "input_schema": {
+        "required": [
+          "prior",
+          "likelihood",
+          "false_positive",
+          "log_vals"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "tropical_bayes_log",
+      "description": "Tropical Bayes update in log space",
+      "input_schema": {
+        "required": [
+          "prior_log",
+          "likelihood_log",
+          "false_pos_log"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "propagation",
+      "description": "Tropical tree propagation",
+      "input_schema": {
+        "required": [
+          "nodes",
+          "edges",
+          "root",
+          "init_log_belief"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "hybrid_score",
+      "description": "Hybrid decision score",
+      "input_schema": {
+        "required": [
+          "nodes",
+          "edges",
+          "root",
+          "prior",
+          "likelihood",
+          "false_positive"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

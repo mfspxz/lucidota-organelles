@@ -1,0 +1,22 @@
+[package]
+name = "luci2ota-forge"
+version = "0.1.0"
+edition = "2021"
+description = "Vendored luci2ota-forge (row192, codon fg): deterministic fleet configurator, default-deny verifier, dual-recall docs, system-zero spines"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+luci2ota-core = { path = "../luci2ota-core" }
+luci2ota-layer2 = { path = "../luci2ota-layer2" }
+luci2ota-layer3 = { path = "../luci2ota-layer3" }
+luci2ota-layer4 = { path = "../luci2ota-layer4" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = "2"
+organelle-host = { workspace = true }
+organelle-manifest = { workspace = true }
+sha2 = "0.10"
+
+[dev-dependencies]
+proptest = "1.11"

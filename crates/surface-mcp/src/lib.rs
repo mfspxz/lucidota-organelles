@@ -30,10 +30,14 @@ pub struct McpTool {
     pub input_schema: Value,
     pub codon: String,
     pub op: String,
-    /// C3 annotations projection (requirements + behavior) for this
-    /// tool, surfaced under `_meta` in `tools/list`. `None` unless
-    /// the tool was generated with verified annotations
-    /// ([`generate_tools_annotated`]).
+    /// Capability a grant must carry for this tool to be discoverable
+    /// (row 11 scoped discovery) and callable. `None` = no capability
+    /// required; still only listed to a verified grant holder.
+    pub required_capability: Option<String>,
+    /// `_meta` projection for this tool in `tools/list`: always the
+    /// manifest-derived identity/requirements/behavior facts
+    /// ([`manifest_meta`], rows 292/295), overlaid with verified C3
+    /// annotations when generated via [`generate_tools_annotated`].
     pub meta: Option<Value>,
 }
 
@@ -77,10 +81,60 @@ fn with_envelope_fields(schema: &Value) -> Value {
     schema
 }
 
+/// Manifest-derived `_meta` for one tool (nim296 rows 292/295,
+/// night lane L): versioned tool identity (name@version + derived
+/// digest, row 295) and the requirements/behavior facts the
+/// registered manifest itself declares (row 292) — required
+/// capability as the authorization requirement, read-only from the
+/// effective mutation class, declared transports, receipt policy.
+/// Only manifest facts are projected: secrets/metadata requirements
+/// are NOT asserted empty here (unknown is not empty); those arrive
+/// only through verified C3 annotations
+/// ([`generate_tools_annotated`]), which overlay this base.
+fn manifest_meta(m: &organelle_manifest::OrganelleManifest, op: &str) -> Value {
+    let id = m.tool_identity();
+    let (mutation_class, required_capability) = m.authority_for(op);
+    let authorization = match required_capability {
+        Some(cap) => serde_json::json!({
+            "provider_id": "organelle-host",
+            "provider_type": "capability-grant",
+            "oauth2_scopes": [cap],
+        }),
+        None => Value::Null,
+    };
+    serde_json::json!({
+        "identity": {
+            "fqn": id.fqn,
+            "name": id.name,
+            "version": id.version,
+            "digest": id.digest,
+            "codon": m.codon,
+            "op": op,
+        },
+        "requirements": { "authorization": authorization },
+        "behavior": {
+            "read_only": mutation_class == organelle_manifest::MutationClass::ReadOnly,
+            "mutation_class": mutation_class,
+        },
+        "transports": m.transports.iter().map(|t| t.as_str()).collect::<Vec<_>>(),
+        "receipt_policy": {
+            "content_addressed": m.receipt_policy.content_addressed,
+            "algorithm": m.receipt_policy.algorithm,
+            "chain": m.receipt_policy.chain,
+        },
+    })
+}
+
 /// Generate the tool list from currently registered (routed) manifests.
 pub fn generate_tools(host: &Host) -> Vec<McpTool> {
     let mut tools = Vec::new();
     for m in host.list_manifests() {
+        // Never advertise what the host will always deny: an
+        // organelle that does not declare the MCP transport (e.g.
+        // wp, native+unix only) must not appear in tools/list.
+        if !m.transports.contains(&organelle_manifest::Transport::Mcp) {
+            continue;
+        }
         for c in &m.contracts {
             tools.push(McpTool {
                 name: format!("{}.{}", m.name, c.op),
@@ -88,7 +142,8 @@ pub fn generate_tools(host: &Host) -> Vec<McpTool> {
                 input_schema: with_envelope_fields(&c.input_schema),
                 codon: m.codon.clone(),
                 op: c.op.clone(),
-                meta: None,
+                required_capability: m.authority_for(&c.op).1.map(|s| s.to_string()),
+                meta: Some(manifest_meta(&m, &c.op)),
             });
         }
     }
@@ -119,7 +174,16 @@ pub fn generate_tools_annotated(
             }
             for t in tools.iter_mut().filter(|t| t.codon == m.codon) {
                 if let Some(meta) = ann.tool_meta(&t.op) {
-                    t.meta = Some(meta);
+                    // Overlay verified annotation keys on the
+                    // manifest-derived base; identity survives.
+                    match (&mut t.meta, meta) {
+                        (Some(Value::Object(base)), Value::Object(overlay)) => {
+                            for (k, v) in overlay {
+                                base.insert(k, v);
+                            }
+                        }
+                        (slot, meta) => *slot = Some(meta),
+                    }
                 }
             }
         }
@@ -167,7 +231,8 @@ pub fn generate_tools_typed(dispatcher: &TypedDispatcher) -> Vec<McpTool> {
                 input_schema: schema,
                 codon: m.base.codon.clone(),
                 op: c.op.clone(),
-                meta: None,
+                required_capability: m.base.authority_for(&c.op).1.map(|s| s.to_string()),
+                meta: Some(manifest_meta(&m.base, &c.op)),
             });
         }
     }
@@ -250,6 +315,64 @@ fn forward_arguments(
     }
 }
 
+/// Row 11 — scoped discovery. `tools/list` is grant-filtered: the
+/// caller presents its host-issued grant as `params.grant`; the host
+/// verifies it (signature, expiry, replay) and only tools whose
+/// `required_capability` is conferred by that grant (or which require
+/// none) are projected — name, schema and `_meta` alike. A missing,
+/// forged or expired grant is an error, never the full registry:
+/// unauthenticated enumeration of the surface is the defect this
+/// closes. Caller-supplied `capabilities`/`caller` params are ignored;
+/// scope comes from the verified grant alone. An audience-scoped
+/// grant additionally sees only its own codon. Note: verifying a
+/// single-use grant here consumes it (host replay semantics) —
+/// discovery grants should be ordinary grants.
+fn scoped_tools_list(host: &Host, tools: &[McpTool], params: &Value) -> Result<Value, String> {
+    let grant = params
+        .get("grant")
+        .and_then(|g| g.as_str())
+        .filter(|g| !g.is_empty())
+        .ok_or_else(|| "tools/list requires a valid grant".to_string())?;
+    let verified = host
+        .verify_grant(grant)
+        .map_err(|e| format!("tools/list grant refused: {e}"))?;
+    let visible: Vec<Value> = tools
+        .iter()
+        .filter(|t| match &verified.audience {
+            Some(codon) => &t.codon == codon,
+            None => true,
+        })
+        .filter(|t| match &t.required_capability {
+            None => true,
+            Some(cap) => verified.capabilities.iter().any(|c| c == cap),
+        })
+        .map(tool_json)
+        .collect();
+    Ok(serde_json::json!({ "tools": visible }))
+}
+
+/// Resolve a `tools/call` name that is absent from the advertised tool
+/// list because its organelle does not declare the MCP transport
+/// (`generate_tools` never advertises it). The call still reaches the
+/// host so the refusal is the host's receipted "not declared" denial —
+/// identical verdict/reason/receipt shape to the unix and REST
+/// surfaces, which address codons directly (hostile-matrix
+/// equivalence). This path can never execute: the host checks the
+/// declared transports before capability or invocation. A name with
+/// no registered manifest (e.g. Zone B `ts` in a client build, not
+/// registered at all) stays an unknown-tool protocol error.
+fn unadvertised_non_mcp(host: &Host, name: &str) -> Option<(String, String)> {
+    host.list_manifests()
+        .into_iter()
+        .filter(|m| !m.transports.contains(&organelle_manifest::Transport::Mcp))
+        .find_map(|m| {
+            m.contracts
+                .iter()
+                .find(|c| format!("{}.{}", m.name, c.op) == name)
+                .map(|c| (m.codon.clone(), c.op.clone()))
+        })
+}
+
 /// Dispatch one JSON-RPC message against the host. Returns `None` for
 /// notifications (no `id`) — the caller sends no response. Pure w.r.t. the
 /// wire: `serve_stdio` is just this function over stdin/stdout, and the
@@ -267,21 +390,24 @@ pub fn dispatch(host: &Host, tools: &[McpTool], msg: &Value) -> Option<Value> {
                 "serverInfo": {"name": "parkwreck-organelle-host", "version": "1.0.0"},
             }),
         ),
-        "tools/list" => rpc_result(
-            &id,
-            serde_json::json!({
-                "tools": tools.iter().map(tool_json).collect::<Vec<_>>(),
-            }),
-        ),
+        "tools/list" => match scoped_tools_list(host, tools, &params) {
+            Ok(result) => rpc_result(&id, result),
+            Err(e) => rpc_error(&id, -32001, e),
+        },
         "tools/call" => {
             let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
             let args = params
                 .get("arguments")
                 .cloned()
                 .unwrap_or(Value::Object(serde_json::Map::new()));
-            match tools.iter().find(|t| t.name == name) {
+            let resolved = tools
+                .iter()
+                .find(|t| t.name == name)
+                .map(|t| (t.codon.clone(), t.op.clone()))
+                .or_else(|| unadvertised_non_mcp(host, name));
+            match resolved {
                 None => rpc_error(&id, -32602, format!("unknown tool {name}")),
-                Some(tool) => {
+                Some((codon, op)) => {
                     // P0: authenticate at the transport boundary. The grant
                     // is the only source of authority; any caller-supplied
                     // `capabilities` in the arguments are ignored (stripped
@@ -302,8 +428,8 @@ pub fn dispatch(host: &Host, tools: &[McpTool], msg: &Value) -> Option<Value> {
                     let raw_schema = host
                         .list_manifests()
                         .iter()
-                        .find(|m| m.codon == tool.codon)
-                        .and_then(|m| m.contract(&tool.op))
+                        .find(|m| m.codon == codon)
+                        .and_then(|m| m.contract(&op))
                         .map(|c| c.input_schema.clone());
                     let input = match forward_arguments(raw_schema.as_ref(), &args) {
                         Ok(v) => v,
@@ -321,12 +447,12 @@ pub fn dispatch(host: &Host, tools: &[McpTool], msg: &Value) -> Option<Value> {
                             ));
                         }
                     };
-                    match host.call_with_grant(
+                    let mut response = match host.call_with_grant(
                         &grant,
                         caller_claim.as_deref(),
                         organelle_manifest::Transport::Mcp,
-                        &tool.codon,
-                        &tool.op,
+                        &codon,
+                        &op,
                         input,
                     ) {
                         // P1: the receipt id rides with the invocation
@@ -351,7 +477,14 @@ pub fn dispatch(host: &Host, tools: &[McpTool], msg: &Value) -> Option<Value> {
                                 "receipt": e.receipt_id,
                             }),
                         ),
+                    };
+                    if let Some(id) = response["result"]["receipt"].as_str() {
+                        if let Some(chat) = host.chat_for_response(&op, id) {
+                            response["result"]["_meta"] =
+                                serde_json::json!({"cc.cutecity/chat":chat});
+                        }
                     }
+                    response
                 }
             }
         }
@@ -389,12 +522,10 @@ pub fn dispatch_typed(
                 "serverInfo": {"name": "parkwreck-organelle-host", "version": "1.0.0"},
             }),
         ),
-        "tools/list" => rpc_result(
-            &id,
-            serde_json::json!({
-                "tools": tools.iter().map(tool_json).collect::<Vec<_>>(),
-            }),
-        ),
+        "tools/list" => match scoped_tools_list(dispatcher.host(), tools, &params) {
+            Ok(result) => rpc_result(&id, result),
+            Err(e) => rpc_error(&id, -32001, e),
+        },
         "tools/call" => {
             let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
             let args = params
@@ -601,12 +732,18 @@ mod tests {
         assert_eq!(meta["requirements"]["secrets"][0], "api_key");
         assert_eq!(meta["behavior"]["read_only"], false);
         let get = tools.iter().find(|t| t.name == "kv-store.get").unwrap();
-        assert!(get.meta.is_none(), "unannotated op carries no meta");
+        // Unannotated op still carries the manifest-derived base
+        // (identity/requirements, rows 292/295) but no annotation
+        // secrets are asserted for it.
+        let get_meta = get.meta.as_ref().expect("base meta present");
+        assert_eq!(get_meta["identity"]["digest"], id.digest);
+        assert!(get_meta["requirements"].get("secrets").is_none());
         // The tools/list wire shape carries _meta for the annotated tool.
+        let list_grant = h.issue_grant("test", vec!["kv.write".to_string()], 300);
         let resp = dispatch(
             &h,
             &tools,
-            &serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
+            &serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {"grant": list_grant}}),
         )
         .unwrap();
         let listed = resp["result"]["tools"].as_array().unwrap();
@@ -621,7 +758,16 @@ mod tests {
             contracts: contracts_for_bad,
         };
         let tools = generate_tools_annotated(&h, &[bad]);
-        assert!(tools.iter().all(|t| t.meta.is_none()));
+        // Unverified annotations never surface: no secrets key on
+        // any tool, while the manifest-derived identity remains.
+        assert!(tools.iter().all(|t| t
+            .meta
+            .as_ref()
+            .map(|m| m["requirements"].get("secrets").is_none()
+                && m["identity"]["digest"]
+                    .as_str()
+                    .is_some_and(|d| d.len() == 64))
+            .unwrap_or(false)));
     }
 
     #[test]
@@ -636,6 +782,105 @@ mod tests {
         let put = tools.iter().find(|t| t.name == "kv-store.put").unwrap();
         assert_eq!(put.codon, "kv");
         assert_eq!(put.op, "put");
+    }
+
+    /// Wave13 G0: a registered organelle that does not declare MCP is
+    /// never advertised, but a guessed-name `tools/call` must still
+    /// reach the host and return its receipted "not declared" denial
+    /// (unix/REST equivalence) — not an unreceipted unknown-tool
+    /// error. A name with no registered manifest at all (Zone B `ts`
+    /// in a client build) stays unknown-tool with no receipt.
+    #[test]
+    fn non_declared_transport_call_is_receipted_denial_not_unknown_tool() {
+        use organelle_host::{CallVerdict, Organelle, OrganelleError};
+        use organelle_manifest::{
+            Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport,
+            Valence, MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
+        };
+        struct NativeOnly;
+        impl Organelle for NativeOnly {
+            fn manifest(&self) -> OrganelleManifest {
+                OrganelleManifest {
+                    schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
+                    name: "native-only-probe".to_string(),
+                    codon: "nq".to_string(),
+                    version: "1.0.0".to_string(),
+                    description: "native transport only".to_string(),
+                    contracts: vec![Contract {
+                        op: "ping".to_string(),
+                        description: "ping".to_string(),
+                        input_schema: serde_json::json!({"type": "object"}),
+                        mutation_class: None,
+                        required_capability: None,
+                    }],
+                    authority: Authority {
+                        mutation_class: MutationClass::ReadOnly,
+                        declared_valence: Valence::Proven,
+                        required_capability: None,
+                        granted_capabilities: vec![],
+                    },
+                    transports: vec![Transport::Native],
+                    receipt_policy: ReceiptPolicy {
+                        content_addressed: true,
+                        algorithm: RECEIPT_ALGORITHM.to_string(),
+                        chain: true,
+                    },
+                }
+            }
+            fn handle(
+                &self,
+                _ctx: &organelle_host::CallContext,
+                _host: &dyn organelle_host::HostRef,
+                _op: &str,
+                _input: Value,
+            ) -> Result<Value, OrganelleError> {
+                Ok(serde_json::json!({"pong": true}))
+            }
+        }
+        let h = host();
+        h.register(Arc::new(NativeOnly)).unwrap();
+        let tools = generate_tools(&h);
+        assert!(
+            tools.iter().all(|t| t.codon != "nq"),
+            "non-MCP organelle must not be advertised"
+        );
+        let grant = h.issue_grant("test", vec![], 300);
+        let resp = dispatch(
+            &h,
+            &tools,
+            &serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "native-only-probe.ping",
+                           "arguments": {"grant": grant, "caller": "test"}},
+            }),
+        )
+        .unwrap();
+        assert!(resp.get("error").is_none(), "not a protocol error: {resp}");
+        assert_eq!(resp["result"]["isError"], true);
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("not declared"), "denial reason: {text}");
+        let receipt_id = resp["result"]["receipt"].as_str().unwrap_or("");
+        assert!(!receipt_id.is_empty(), "denial carries a receipt id");
+        let receipt = h.last_receipt().expect("receipt recorded");
+        assert_eq!(receipt.id, receipt_id);
+        assert_eq!(receipt.verdict, CallVerdict::Denied);
+        assert_eq!(receipt.codon, "nq");
+        assert_eq!(receipt.transport, Some(Transport::Mcp));
+
+        // Unregistered name: unknown tool, and no new receipt.
+        let grant = h.issue_grant("test", vec![], 300);
+        let resp = dispatch(
+            &h,
+            &tools,
+            &serde_json::json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "truth-store.upsert",
+                           "arguments": {"grant": grant, "caller": "test"}},
+            }),
+        )
+        .unwrap();
+        assert_eq!(resp["error"]["code"], -32602);
+        assert_eq!(h.last_receipt().unwrap().id, receipt_id);
     }
 
     #[test]
@@ -853,8 +1098,9 @@ mod tests {
     fn typed_tools_list_via_dispatch() {
         let d = typed_dispatcher();
         let tools = generate_tools_typed(&d);
+        let list_grant = d.host().issue_grant("test", vec![], 300);
         let msg = serde_json::json!({
-            "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {},
+            "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {"grant": list_grant},
         });
         let resp = dispatch_typed(&d, &tools, &msg).expect("response");
         let listed = resp["result"]["tools"].as_array().unwrap();
@@ -1030,5 +1276,116 @@ mod tests {
             resp["result"]["truth"]["status"],
             serde_json::json!("proven")
         );
+    }
+
+    /// Row 11 exit test — scoped discovery, two roles, 7 assertions.
+    /// Role A holds kv.write only, role B ledger.write only, same host.
+    #[test]
+    fn scoped_tools_list_two_role_seven_assertions() {
+        use std::collections::BTreeSet;
+        let h = Host::new();
+        h.register(ref_kv_store::organelle()).unwrap();
+        h.register(ref_ledger_append::organelle()).unwrap();
+        h.register(ref_text_transform::organelle()).unwrap();
+        let tools = generate_tools(&h);
+        let list = |params: Value| -> Value {
+            dispatch(
+                &h,
+                &tools,
+                &serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": params}),
+            )
+            .unwrap()
+        };
+        let names = |resp: &Value| -> BTreeSet<String> {
+            resp["result"]["tools"]
+                .as_array()
+                .expect("tools array")
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let grant_a = h.issue_grant("alice", vec!["kv.write".to_string()], 300);
+        let grant_b = h.issue_grant("bob", vec!["ledger.write".to_string()], 300);
+        let expected = |cap: &str| -> BTreeSet<String> {
+            tools
+                .iter()
+                .filter(|t| match &t.required_capability {
+                    None => true,
+                    Some(c) => c == cap,
+                })
+                .map(|t| t.name.clone())
+                .collect()
+        };
+        // 1. Exact set equality per role; X/Y tools disjoint.
+        let a = names(&list(serde_json::json!({"grant": grant_a})));
+        let b = names(&list(serde_json::json!({"grant": grant_b})));
+        assert_eq!(a, expected("kv.write"));
+        assert_eq!(b, expected("ledger.write"));
+        assert!(a.contains("kv-store.put") && !a.contains("ledger-append.append"));
+        assert!(b.contains("ledger-append.append") && !b.contains("kv-store.put"));
+        // 2. No grant / forged / expired: error, never the full set.
+        for params in [
+            serde_json::json!({}),
+            serde_json::json!({"grant": ""}),
+            serde_json::json!({"grant": "00.00"}),
+            serde_json::json!({"grant": h.issue_grant("alice", vec!["kv.write".to_string()], 0)}),
+        ] {
+            let resp = list(params);
+            assert!(resp.get("error").is_some(), "must refuse: {resp}");
+            assert!(resp.get("result").is_none());
+        }
+        // 3. Guessing a hidden tool name under grant A: refusal, denial
+        //    receipt emitted, zero effect (no ledger file written).
+        let resp = dispatch(
+            &h,
+            &tools,
+            &serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "ledger-append.append", "arguments": {
+                    "grant": grant_a, "caller": "alice",
+                    "entry": {"x": 1}, "ledger_path": "/tmp/lane5-must-not-exist.jsonl"}}}),
+        )
+        .unwrap();
+        assert_eq!(resp["result"]["isError"], serde_json::json!(true));
+        let rid = resp["result"]["receipt"].as_str().expect("denial receipt");
+        assert_eq!(
+            h.receipt_by_id(rid).unwrap().verdict,
+            organelle_host::CallVerdict::Denied
+        );
+        assert!(!std::path::Path::new("/tmp/lane5-must-not-exist.jsonl").exists());
+        // 4. Grant invalidated between list and call: a single-use grant
+        //    consumed once is refused on replay for both list and call.
+        //    (No revocation registry exists yet — rows 18/61; expiry and
+        //    replay are the invalidation mechanisms at HEAD.)
+        let single = h.issue_single_use_grant("alice", vec!["kv.write".to_string()], 300);
+        let (err1, _) = tools_call(
+            &h,
+            &tools,
+            3,
+            "kv-store.put",
+            serde_json::json!({"grant": single, "caller": "alice", "key": "k", "value": 1}),
+        );
+        assert!(!err1);
+        assert!(list(serde_json::json!({"grant": single}))
+            .get("error")
+            .is_some());
+        // 5. Caller-supplied capabilities/caller params never widen scope.
+        let widened = names(&list(serde_json::json!({
+            "grant": grant_a, "caller": "bob",
+            "capabilities": ["ledger.write", "admin.*"]})));
+        assert_eq!(widened, a);
+        // 6. Interleaved sessions A/B: no cross-session leakage.
+        for _ in 0..3 {
+            assert_eq!(names(&list(serde_json::json!({"grant": grant_a}))), a);
+            assert_eq!(names(&list(serde_json::json!({"grant": grant_b}))), b);
+        }
+        // 7. Scoped projection is strictly smaller than the full registry.
+        let scoped_bytes = serde_json::to_string(&list(serde_json::json!({"grant": grant_a})))
+            .unwrap()
+            .len();
+        let full_bytes: usize = tools
+            .iter()
+            .map(|t| serde_json::to_string(&tool_json(t)).unwrap().len())
+            .sum();
+        assert!(scoped_bytes < full_bytes, "{scoped_bytes} !< {full_bytes}");
     }
 }

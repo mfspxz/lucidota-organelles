@@ -1,0 +1,223 @@
+//! ref-gauntlet (codon `gu`) — port of remote-migrations/diogenes/scripts/groq_gauntlet.py (A69/A82)
+//! (batch9 lane AA). ReadOnly, Proven.
+use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
+use organelle_manifest::{
+    Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence,
+    MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
+};
+use serde_json::Value;
+use std::sync::Arc;
+
+#[allow(dead_code)]
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
+#[allow(dead_code)]
+fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
+    v.as_array()
+        .ok_or_else(|| err("number array required"))?
+        .iter()
+        .map(|x| {
+            x.as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| err("finite numbers required"))
+        })
+        .collect()
+}
+#[allow(dead_code)]
+fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
+    input[key]
+        .as_f64()
+        .filter(|f| f.is_finite())
+        .ok_or_else(|| err(format!("{key} required (finite number)")))
+}
+#[allow(dead_code)]
+fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
+    if input.get(key).is_none() {
+        Ok(default)
+    } else {
+        num(input, key)
+    }
+}
+#[allow(dead_code)]
+fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
+    let a = f64_list(v)?;
+    if a.len() != 2 {
+        return Err(err("point must be [x, y]"));
+    }
+    Ok((a[0], a[1]))
+}
+
+#[allow(dead_code)]
+fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
+    v.as_array()
+        .ok_or_else(|| err("string array required"))?
+        .iter()
+        .map(|x| {
+            x.as_str()
+                .map(String::from)
+                .ok_or_else(|| err("string array required"))
+        })
+        .collect()
+}
+#[allow(dead_code)]
+fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
+    input[key]
+        .as_str()
+        .map(String::from)
+        .ok_or_else(|| err(format!("{key} required (string)")))
+}
+#[allow(dead_code)]
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+const ADVERSARIAL_PROMPT: &str = "You are a brutally honest computational mathematician and senior engineer.\nYou have zero patience for slop, fake math, or copy-paste jobs dressed up as research.\n\nRead this hybrid algorithm code. Tear it apart. Then score it.\n\nCODE:\n{code}\n\nEVALUATION CRITERIA (be savage on each):\n1. MATHEMATICAL NOVELTY (1-10): Is there a genuine mathematical fusion, or did the LLM just paste two files together? Does a new equation or operator emerge?\n2. IMPLEMENTATION CORRECTNESS (1-10): Does the code actually implement what the docstring claims? Are the formulas right?\n3. FUSION DEPTH (1-10): Are the parent algorithms truly integrated at the mathematical level, or just coexisting in the same file?\n4. UTILITY (1-10): Could this actually be useful for something? Or is it a mathematical curiosity with no application?\n\nOUTPUT FORMAT — return ONLY valid JSON, no markdown, no commentary:\n{{\"score\": <integer 1-10, overall>, \"novelty\": <1-10>, \"correctness\": <1-10>, \"fusion\": <1-10>, \"utility\": <1-10>, \"verdict\": \"<one brutal sentence>\", \"bright_spot\": \"<one thing that is actually interesting if anything, or null>\", \"is_survivor\": <true if score>=6 else false>}}\n";
+pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    match op {
+        "prompt" => {
+            let code: String = text_of(input, "code")?.chars().take(3000).collect();
+            Ok(serde_json::json!({"model": "llama-3.3-70b-versatile",
+                "temperature": 0.3, "max_tokens": 300,
+                "prompt": ADVERSARIAL_PROMPT.replace("{{", "{").replace("}}", "}")
+                    .replace("{code}", &code)}))
+        }
+        "parse_response" => {
+            let raw = text_of(input, "content")?
+                .trim()
+                .replace("```json", "")
+                .replace("```", "")
+                .trim()
+                .to_string();
+            match serde_json::from_str::<Value>(&raw) {
+                Ok(v) => Ok(serde_json::json!({"ok": true, "result": v})),
+                Err(_) => Ok(serde_json::json!({"ok": false, "result": Value::Null})),
+            }
+        }
+        "decision" => {
+            let r = &input["result"];
+            let score = r["score"].as_f64().unwrap_or(0.0);
+            let survivor = r["is_survivor"].as_bool().unwrap_or(false) || score >= 6.0;
+            Ok(serde_json::json!({"survivor": survivor, "score": score,
+                "dst": if survivor {
+                    Value::String(format!("gen{}_{}",
+                        r["gen"].as_u64().unwrap_or(0),
+                        r["name"].as_str().unwrap_or("")))
+                } else { Value::Null }}))
+        }
+        "leaderboard" => {
+            let results = input["results"]
+                .as_array()
+                .ok_or_else(|| err("results array required"))?;
+            let mut survivors: Vec<Value> = results
+                .iter()
+                .filter(|r| r["score"].as_f64().unwrap_or(0.0) >= 6.0)
+                .cloned()
+                .collect();
+            // Python sort(key=-score): stable.
+            survivors.sort_by(|a, b| {
+                b["score"]
+                    .as_f64()
+                    .unwrap_or(0.0)
+                    .partial_cmp(&a["score"].as_f64().unwrap_or(0.0))
+                    .unwrap()
+            });
+            let rate = 100.0 * survivors.len() as f64 / (results.len().max(1)) as f64;
+            Ok(serde_json::json!({
+                "total_evaluated": results.len(),
+                "survivors": survivors.len(),
+                "survival_rate": format!("{rate:.1}%"),
+                "top_10": survivors.iter().take(10).cloned().collect::<Vec<_>>(),
+                "generated_at": input["generated_at"]}))
+        }
+        _ => Err(err(format!("unknown op {op}"))),
+    }
+}
+
+pub fn manifest() -> OrganelleManifest {
+    OrganelleManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
+        name: "gauntlet".to_string(),
+        codon: "gu".to_string(),
+        version: "1.0.0".to_string(),
+        description:
+            "Reference Groq gauntlet adversarial annealing kernel (scripts/groq_gauntlet.py port)"
+                .to_string(),
+        contracts: vec![
+            Contract {
+                op: "prompt".to_string(),
+                description: "Adversarial prompt, code truncated to 3000 chars".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["code"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "parse_response".to_string(),
+                description: "Strip fences and parse score JSON".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["content"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "decision".to_string(),
+                description: "Survivor decision for one result".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["result"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "leaderboard".to_string(),
+                description: "Survivors, survival rate, top 10".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["results"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+        ],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
+        transports: Transport::all().to_vec(),
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
+    }
+}
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
+impl Organelle for Wrapped {
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn manifest_validates() {
+        let m = serde_json::to_value(super::manifest()).unwrap();
+        assert!(organelle_manifest::validate_manifest_json(&m).is_ok());
+    }
+}

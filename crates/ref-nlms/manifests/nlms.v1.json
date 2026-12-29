@@ -1,0 +1,60 @@
+{
+ "authority": {
+  "declared_valence": "proven",
+  "granted_capabilities": [],
+  "mutation_class": "read_only",
+  "required_capability": null
+ },
+ "codon": "nl",
+ "contracts": [
+  {
+   "description": "Dot product weights . x (zip-truncated, Python semantics)",
+   "input_schema": {
+    "required": [
+     "weights",
+     "x"
+    ],
+    "type": "object"
+   },
+   "op": "predict"
+  },
+  {
+   "description": "One NLMS update; returns next weights and error",
+   "input_schema": {
+    "required": [
+     "weights",
+     "x",
+     "target"
+    ],
+    "type": "object"
+   },
+   "op": "update"
+  },
+  {
+   "description": "Iterated update over samples [[x, target], ...]",
+   "input_schema": {
+    "required": [
+     "weights",
+     "samples"
+    ],
+    "type": "object"
+   },
+   "op": "train"
+  }
+ ],
+ "description": "Reference NLMS adaptive filter organelle (ALGOS nlms.py port)",
+ "name": "nlms",
+ "receipt_policy": {
+  "algorithm": "sha256",
+  "chain": true,
+  "content_addressed": true
+ },
+ "schema_version": "1",
+ "transports": [
+  "native",
+  "unix_socket",
+  "mcp",
+  "rest"
+ ],
+ "version": "1.0.0"
+}

@@ -12,9 +12,11 @@ pub mod envelope;
 pub mod hedge;
 pub mod idem;
 pub mod metrics;
+pub mod organelle;
 pub mod orphan;
 pub mod output;
 pub mod progress;
+pub mod receipt_store;
 pub mod retry;
 pub mod timeouts;
 

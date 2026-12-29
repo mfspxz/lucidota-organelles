@@ -1,0 +1,89 @@
+{
+  "schema_version": "1",
+  "name": "ttt-linear",
+  "codon": "tl",
+  "version": "1.0.0",
+  "description": "Reference TTT-linear organelle (ALGOS ttt_linear.py port)",
+  "contracts": [
+    {
+      "op": "loss",
+      "description": "TTT reconstruction loss",
+      "input_schema": {
+        "required": [
+          "W",
+          "x"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "grad",
+      "description": "TTT gradient",
+      "input_schema": {
+        "required": [
+          "W",
+          "x"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "step",
+      "description": "One TTT weight update",
+      "input_schema": {
+        "required": [
+          "W",
+          "x"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "forward",
+      "description": "Update then project",
+      "input_schema": {
+        "required": [
+          "W",
+          "x"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "sequence",
+      "description": "TTT over a sequence, explicit W0",
+      "input_schema": {
+        "required": [
+          "x_seq",
+          "W0"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "init",
+      "description": "numpy RNG init (rejected)",
+      "input_schema": {
+        "required": [],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

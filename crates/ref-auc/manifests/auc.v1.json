@@ -1,0 +1,37 @@
+{
+  "schema_version": "1",
+  "name": "auc",
+  "codon": "au",
+  "version": "1.0.0",
+  "description": "Reference Mann-Whitney AUC organelle (inventory A14)",
+  "contracts": [
+    {
+      "op": "auc",
+      "description": "Mann-Whitney AUC, average ranks for ties",
+      "input_schema": {
+        "required": [
+          "pos",
+          "neg"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

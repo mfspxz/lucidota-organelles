@@ -1,0 +1,19 @@
+[package]
+name = "canon"
+version = "0.1.0"
+edition = "2024"
+description = "Vendored canon (codon cn): hash-chained normative stores, BM25 search, fail-closed writes"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+fs2 = "0.4.3"
+serde_json = { workspace = true }
+sha2 = "0.11.0"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+organelle-host = { workspace = true }
+organelle-manifest = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,259 @@
+//! ref-patternalysis (codon `pa`) — port of remote-migrations/diogenes/scripts/groq_patternalysis.py (A67)
+//! (batch9 lane AA). ReadOnly, Proven.
+use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
+use organelle_manifest::{
+    Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence,
+    MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
+};
+use serde_json::Value;
+use std::sync::Arc;
+
+#[allow(dead_code)]
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
+#[allow(dead_code)]
+fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
+    v.as_array()
+        .ok_or_else(|| err("number array required"))?
+        .iter()
+        .map(|x| {
+            x.as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| err("finite numbers required"))
+        })
+        .collect()
+}
+#[allow(dead_code)]
+fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
+    input[key]
+        .as_f64()
+        .filter(|f| f.is_finite())
+        .ok_or_else(|| err(format!("{key} required (finite number)")))
+}
+#[allow(dead_code)]
+fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
+    if input.get(key).is_none() {
+        Ok(default)
+    } else {
+        num(input, key)
+    }
+}
+#[allow(dead_code)]
+fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
+    let a = f64_list(v)?;
+    if a.len() != 2 {
+        return Err(err("point must be [x, y]"));
+    }
+    Ok((a[0], a[1]))
+}
+
+#[allow(dead_code)]
+fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
+    v.as_array()
+        .ok_or_else(|| err("string array required"))?
+        .iter()
+        .map(|x| {
+            x.as_str()
+                .map(String::from)
+                .ok_or_else(|| err("string array required"))
+        })
+        .collect()
+}
+#[allow(dead_code)]
+fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
+    input[key]
+        .as_str()
+        .map(String::from)
+        .ok_or_else(|| err(format!("{key} required (string)")))
+}
+#[allow(dead_code)]
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+const NOISE: [&str; 6] = [
+    "BOOKS/",
+    "tests/poison_drop/",
+    "KNOWLEDGE_LIBRARY/",
+    ".claw/sessions/",
+    "/__pycache__/",
+    "07_SURFACES/",
+];
+const LENSES: [(&str, &str); 20] = [
+    ("Severity & volume", "Real ROT/STENCH/WHIFF mix; what kind of bullshit dominates."),
+    ("False-positive rate", "How much is the audit's OWN noise/hallucination; characterize the false-positive patterns."),
+    ("Swallowed exceptions", "Map silent-failure sites (except: pass/return None); rank by risk."),
+    ("Undefined/dead references", "Real functional bugs: missing functions, broken calls, undefined names."),
+    ("Theater by subsystem", "Which directories concentrate fake-done; name the worst offenders."),
+    ("Status-claim theater", "Hardcoded OK / GO_ROUTE_OK / writes_performed:false style fake-success."),
+    ("TODO/FIXME in load-bearing paths", "Separate real incomplete critical work from noise."),
+    ("Config/paths pointing nowhere", "Dangling paths, dead endpoints, missing files referenced."),
+    ("Duplicated/drifted logic", "Forked code that has drifted out of sync."),
+    ("Legacy/corpse code", "Retired/legacy code still referenced from live paths."),
+    ("Naming-integrity drift", "Names/docstrings that contradict actual behavior."),
+    ("Receipts/claims without effect", "Proof-theater: claims of done with no real effect."),
+    ("GONN spine integrity", "Risks specifically to custody/queue/gate/graph-promotion correctness."),
+    ("Highest-leverage fixes", "The few fixes that would kill the most findings."),
+    ("Quick wins", "Cheap one-line fixes worth doing immediately."),
+    ("Systemic root causes", "The handful of root causes behind many findings."),
+    ("What's NOT bullshit", "False alarms to confidently dismiss."),
+    ("Rust/PG/Python placement", "Per the law (data->Postgres, stable->Rust, volatile->Python): what should move where."),
+    ("Test/coverage gaps", "Coverage gaps implied by the findings."),
+    ("Executive verdict", "One paragraph: real theater %, and overall honesty of the system.")
+];
+const SYS: &str = "You are a ruthless senior code-quality analyst reviewing bullshit-audit findings (format 'file: finding') from a self-built AI system called LUCIDOTA. Analyze ONLY through the requested lens. Be concrete, cite real files, no fluff, 4-7 tight bullets. If the findings themselves are noise/false-positive under this lens, say so plainly.";
+pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    match op {
+        "digest" => {
+            let rows = input["rows"]
+                .as_array()
+                .ok_or_else(|| err("rows array required"))?;
+            let real: Vec<&Value> = rows
+                .iter()
+                .filter(|r| {
+                    let f = r["file"].as_str().unwrap_or("");
+                    !NOISE.iter().any(|n| f.contains(n))
+                })
+                .collect();
+            let digest = real
+                .iter()
+                .map(|r| {
+                    let finding = r["finding"].as_str().unwrap_or("");
+                    let collapsed = finding.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let truncated: String = collapsed.chars().take(140).collect();
+                    format!("{}: {}", r["file"].as_str().unwrap_or(""), truncated)
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            Ok(
+                serde_json::json!({"raw_count": rows.len(), "real_count": real.len(),
+                "digest": digest}),
+            )
+        }
+        "lenses" => Ok(serde_json::json!({"lenses": LENSES.iter()
+            .map(|l| serde_json::json!({"title": l.0, "prompt": l.1}))
+            .collect::<Vec<_>>() })),
+        "payload" => {
+            let i = input["lens_index"]
+                .as_u64()
+                .ok_or_else(|| err("lens_index required"))? as usize;
+            let (t, p) = LENSES
+                .get(i)
+                .ok_or_else(|| err("lens_index out of range"))?;
+            Ok(
+                serde_json::json!({"model": "llama-3.3-70b-versatile", "temperature": 0.2,
+                "max_tokens": 650, "messages": [
+                    {"role": "system", "content": SYS},
+                    {"role": "user", "content": format!("LENS: {t}\n{p}\n\nFINDINGS ({}):\n{}",
+                        input["real_count"], text_of(input, "digest")?)}]}),
+            )
+        }
+        // call() retry loop: 7 attempts; HTTP 429/403/503 sleep 4*(attempt+1),
+        // other HTTP fails immediately, transport error sleeps 3.
+        "retry_policy" => {
+            let attempt = input["attempt"].as_u64().unwrap_or(0);
+            let status = input["status"].as_i64();
+            if attempt >= 7 {
+                return Ok(serde_json::json!({"action": "fail",
+                    "result": "(lens failed: exhausted retries)"}));
+            }
+            match status {
+                Some(429) | Some(403) | Some(503) => Ok(serde_json::json!({
+                    "action": "retry", "sleep_secs": 4 * (attempt + 1)})),
+                Some(code) => Ok(serde_json::json!({"action": "fail",
+                    "result": format!("(lens failed: HTTP {code})")})),
+                None => Ok(serde_json::json!({"action": "retry", "sleep_secs": 3})),
+            }
+        }
+        _ => Err(err(format!("unknown op {op}"))),
+    }
+}
+
+pub fn manifest() -> OrganelleManifest {
+    OrganelleManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
+        name: "patternalysis".to_string(),
+        codon: "pa".to_string(),
+        version: "1.0.0".to_string(),
+        description:
+            "Reference Groq patternalysis lens/digest kernel (scripts/groq_patternalysis.py port)"
+                .to_string(),
+        contracts: vec![
+            Contract {
+                op: "digest".to_string(),
+                description: "Noise-filter findings and build digest".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["rows"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "lenses".to_string(),
+                description: "The 20 analysis lenses".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":[]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "payload".to_string(),
+                description: "Chat payload for one lens".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["lens_index", "real_count", "digest"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "retry_policy".to_string(),
+                description: "429/403/503 retry sleep policy".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["attempt", "status"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+        ],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
+        transports: Transport::all().to_vec(),
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
+    }
+}
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
+impl Organelle for Wrapped {
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn manifest_validates() {
+        let m = serde_json::to_value(super::manifest()).unwrap();
+        assert!(organelle_manifest::validate_manifest_json(&m).is_ok());
+    }
+}

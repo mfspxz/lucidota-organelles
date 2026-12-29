@@ -1,0 +1,13 @@
+[package]
+name = "ref-trigram-search"
+version = "1.0.0"
+edition = "2021"
+description = "Trigram substring search organelle (cap301)"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+organelle-manifest = { workspace = true }
+organelle-host = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

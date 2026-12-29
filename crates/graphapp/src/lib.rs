@@ -44,6 +44,8 @@ pub mod engine;
 pub mod hlc;
 pub mod journal;
 pub mod merge;
+#[cfg(feature = "governed")]
+pub mod organelle;
 pub mod selfcorrect;
 pub mod sha256;
 pub mod util;

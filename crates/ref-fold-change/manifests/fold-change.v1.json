@@ -1,0 +1,48 @@
+{
+ "authority": {
+  "declared_valence": "proven",
+  "granted_capabilities": [],
+  "mutation_class": "read_only",
+  "required_capability": null
+ },
+ "codon": "fd",
+ "contracts": [
+  {
+   "description": "One Euler step of the feed-forward fold-change state",
+   "input_schema": {
+    "required": [
+     "u",
+     "x",
+     "y"
+    ],
+    "type": "object"
+   },
+   "op": "step"
+  },
+  {
+   "description": "Response series over inputs from (x0, y0)",
+   "input_schema": {
+    "required": [
+     "inputs"
+    ],
+    "type": "object"
+   },
+   "op": "series"
+  }
+ ],
+ "description": "Reference fold-change detection organelle (ALGOS fold_change_detection.py port)",
+ "name": "fold-change",
+ "receipt_policy": {
+  "algorithm": "sha256",
+  "chain": true,
+  "content_addressed": true
+ },
+ "schema_version": "1",
+ "transports": [
+  "native",
+  "unix_socket",
+  "mcp",
+  "rest"
+ ],
+ "version": "1.0.0"
+}

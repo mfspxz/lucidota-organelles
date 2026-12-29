@@ -1,0 +1,48 @@
+{
+  "schema_version": "1",
+  "name": "label-foundry",
+  "codon": "lf",
+  "version": "1.0.0",
+  "description": "Reference label foundry organelle (ALGOS label_foundry.py port)",
+  "contracts": [
+    {
+      "op": "aggregate",
+      "description": "Majority-vote weak-supervision aggregation",
+      "input_schema": {
+        "required": [
+          "batches"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "errors",
+      "description": "Find label errors by model probability",
+      "input_schema": {
+        "required": [
+          "docs",
+          "given",
+          "probs"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

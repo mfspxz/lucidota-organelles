@@ -66,10 +66,14 @@ fn willow_provenance_token_roundtrip() {
         "willow token: attester {} epoch {} ts {}",
         token.attester_pubkey_hex, token.epoch, token.timestamp
     );
-    WillowProvenance::verify(&token).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    WillowProvenance::verify(&token, &willow.trust_roots(), now).unwrap();
     println!("willow verify: OK");
     let mut forged = token.clone();
     forged.message = b"receipt rcpt_8842 FABRICATED".to_vec();
-    assert!(WillowProvenance::verify(&forged).is_err());
+    assert!(WillowProvenance::verify(&forged, &willow.trust_roots(), now).is_err());
     println!("willow tampered message: refused, as required");
 }

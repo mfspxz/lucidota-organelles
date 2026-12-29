@@ -1,0 +1,25 @@
+[package]
+name = "luci2ota-core"
+version = "0.1.0"
+edition = "2021"
+description = "Vendored luci2ota-core (row192 forge closure): intake kernel and trait ports"
+license.workspace = true
+repository.workspace = true
+
+[features]
+membrane = ["dep:organelle-host", "dep:organelle-manifest"]
+
+[dependencies]
+blake3 = "1.8"
+ed25519-dalek = { version = "2.2", features = ["rand_core"] }
+hex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = "2"
+
+organelle-host = { workspace = true, optional = true }
+organelle-manifest = { workspace = true, optional = true }
+
+[dev-dependencies]
+proptest = "1.11"
+rand = "0.8"

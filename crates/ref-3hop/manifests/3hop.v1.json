@@ -1,0 +1,64 @@
+{
+ "authority": {
+  "declared_valence": "proven",
+  "granted_capabilities": [],
+  "mutation_class": "read_only",
+  "required_capability": null
+ },
+ "codon": "t3",
+ "contracts": [
+  {
+   "description": "A24-A28 3-hop candidates scored L3-norm/L3-RA/Katz-3/raw; top_k optional",
+   "input_schema": {
+    "required": [
+     "n",
+     "edges",
+     "node_types"
+    ],
+    "type": "object"
+   },
+   "op": "candidates"
+  },
+  {
+   "description": "Precision/recall@k + AUC per 3-hop model vs supplied positives",
+   "input_schema": {
+    "required": [
+     "n",
+     "edges",
+     "node_types",
+     "positives"
+    ],
+    "type": "object"
+   },
+   "op": "evaluate"
+  },
+  {
+   "description": "A28 BFS distances from src, max_depth optional (default 3)",
+   "input_schema": {
+    "required": [
+     "n",
+     "edges",
+     "node_types",
+     "src"
+    ],
+    "type": "object"
+   },
+   "op": "distances"
+  }
+ ],
+ "description": "Reference 3-hop link prediction organelle (inventory A24-A28)",
+ "name": "3hop",
+ "receipt_policy": {
+  "algorithm": "sha256",
+  "chain": true,
+  "content_addressed": true
+ },
+ "schema_version": "1",
+ "transports": [
+  "native",
+  "unix_socket",
+  "mcp",
+  "rest"
+ ],
+ "version": "1.0.0"
+}

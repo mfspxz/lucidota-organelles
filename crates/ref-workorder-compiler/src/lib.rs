@@ -1,0 +1,188 @@
+//! ref-workorder-compiler (codon `wc`) — port of remote-migrations/diogenes/scripts/groq_workorder_compiler.py (A78)
+//! (batch9 lane AA). ReadOnly, Proven.
+use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
+use organelle_manifest::{
+    Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence,
+    MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
+};
+use serde_json::Value;
+use std::sync::Arc;
+
+#[allow(dead_code)]
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
+#[allow(dead_code)]
+fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
+    v.as_array()
+        .ok_or_else(|| err("number array required"))?
+        .iter()
+        .map(|x| {
+            x.as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| err("finite numbers required"))
+        })
+        .collect()
+}
+#[allow(dead_code)]
+fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
+    input[key]
+        .as_f64()
+        .filter(|f| f.is_finite())
+        .ok_or_else(|| err(format!("{key} required (finite number)")))
+}
+#[allow(dead_code)]
+fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
+    if input.get(key).is_none() {
+        Ok(default)
+    } else {
+        num(input, key)
+    }
+}
+#[allow(dead_code)]
+fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
+    let a = f64_list(v)?;
+    if a.len() != 2 {
+        return Err(err("point must be [x, y]"));
+    }
+    Ok((a[0], a[1]))
+}
+
+#[allow(dead_code)]
+fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
+    v.as_array()
+        .ok_or_else(|| err("string array required"))?
+        .iter()
+        .map(|x| {
+            x.as_str()
+                .map(String::from)
+                .ok_or_else(|| err("string array required"))
+        })
+        .collect()
+}
+#[allow(dead_code)]
+fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
+    input[key]
+        .as_str()
+        .map(String::from)
+        .ok_or_else(|| err(format!("{key} required (string)")))
+}
+#[allow(dead_code)]
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    match op {
+        "compile" => {
+            let workflows = input["workflows"].as_array().cloned().unwrap_or_default();
+            let batch_size = (input["batch_size"].as_i64().unwrap_or(8)).max(1) as usize;
+            let batches: Vec<Value> = workflows
+                .chunks(batch_size)
+                .map(|c| Value::Array(c.to_vec()))
+                .collect();
+            Ok(serde_json::json!({
+                "schema": "lucidota.groq.workorder_compiler.v1",
+                "generated_at": input["generated_at"],
+                "source_path": input["source_path"],
+                "workflow_count": workflows.len(),
+                "batch_size": batch_size,
+                "batch_count": batches.len(),
+                "workflows": workflows, "batches": batches}))
+        }
+        "latest" => {
+            // sorted(candidates, key=mtime)[-1]; stable for equal mtimes.
+            let cands = input["candidates"]
+                .as_array()
+                .ok_or_else(|| err("candidates array required"))?;
+            if cands.is_empty() {
+                return Err(err(format!(
+                    "no gap workflow receipts in {}",
+                    input["source_dir"].as_str().unwrap_or("")
+                )));
+            }
+            let mut best = &cands[0];
+            for c in &cands[1..] {
+                if c["mtime"].as_f64().unwrap_or(0.0) >= best["mtime"].as_f64().unwrap_or(0.0) {
+                    best = c;
+                }
+            }
+            Ok(serde_json::json!({"path": best["path"]}))
+        }
+        _ => Err(err(format!("unknown op {op}"))),
+    }
+}
+
+pub fn manifest() -> OrganelleManifest {
+    OrganelleManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
+        name: "workorder-compiler".to_string(),
+        codon: "wc".to_string(),
+        version: "1.0.0".to_string(),
+        description:
+            "Reference Groq workorder batch compiler (scripts/groq_workorder_compiler.py port)"
+                .to_string(),
+        contracts: vec![
+            Contract {
+                op: "compile".to_string(),
+                description: "Batch workflows into Groq-safe batches".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["workflows"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "latest".to_string(),
+                description: "Latest gap workflow by mtime".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["candidates"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+        ],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
+        transports: Transport::all().to_vec(),
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
+    }
+}
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
+impl Organelle for Wrapped {
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn manifest_validates() {
+        let m = serde_json::to_value(super::manifest()).unwrap();
+        assert!(organelle_manifest::validate_manifest_json(&m).is_ok());
+    }
+}

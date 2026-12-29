@@ -1,0 +1,103 @@
+//! ref-string-sim (codon `ss`) — inventory A20 Jaro-Winkler + A21 Normalized
+//! Levenshtein. Ported from pattern-analysis-10x/waves/w2/rust/src/sim.rs:9-25
+//! (thin strsim wrappers, same strsim dep). ReadOnly, Proven.
+use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
+use organelle_manifest::{
+    Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence,
+    MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
+};
+use serde_json::Value;
+use std::sync::Arc;
+
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
+
+pub fn jaro_winkler(a: &str, b: &str) -> f64 {
+    strsim::jaro_winkler(a, b)
+}
+pub fn jaro(a: &str, b: &str) -> f64 {
+    strsim::jaro(a, b)
+}
+pub fn normalized_levenshtein(a: &str, b: &str) -> f64 {
+    strsim::normalized_levenshtein(a, b)
+}
+pub fn basename(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    match op {
+        "similarity" => {
+            let a = input["a"]
+                .as_str()
+                .ok_or_else(|| err("a (string) required"))?;
+            let b = input["b"]
+                .as_str()
+                .ok_or_else(|| err("b (string) required"))?;
+            Ok(
+                serde_json::json!({"jaro_winkler": jaro_winkler(a, b), "jaro": jaro(a, b),
+                "normalized_levenshtein": normalized_levenshtein(a, b)}),
+            )
+        }
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+    }
+}
+
+pub fn manifest() -> OrganelleManifest {
+    OrganelleManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
+        name: "string-sim".to_string(), codon: "ss".to_string(),
+        version: "1.0.0".to_string(), description: "Reference string similarity organelle: Jaro-Winkler + normalized Levenshtein (inventory A20/A21)".to_string(),
+        contracts: vec![
+            Contract { op: "similarity".to_string(), description: "jaro_winkler, jaro, normalized_levenshtein in [0,1]".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["a", "b"]}),
+                mutation_class: None, required_capability: None }
+        ],
+        authority: Authority { mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven, required_capability: None,
+            granted_capabilities: vec![] },
+        transports: Transport::all().to_vec(),
+        receipt_policy: ReceiptPolicy { content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
+    }
+}
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
+impl Organelle for Wrapped {
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn known_values() {
+        assert_eq!(jaro_winkler("abc", "abc"), 1.0);
+        assert!((jaro_winkler("MARTHA", "MARHTA") - 0.961).abs() < 0.001);
+        assert!((jaro_winkler("DWAYNE", "DUANE") - 0.84).abs() < 0.01);
+        assert_eq!(basename("a/b/c.rs"), "c.rs");
+    }
+
+    #[test]
+    fn manifest_validates() {
+        let m = serde_json::to_value(manifest()).unwrap();
+        assert!(organelle_manifest::validate_manifest_json(&m).is_ok());
+    }
+}

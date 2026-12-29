@@ -1,0 +1,95 @@
+{
+  "schema_version": "1",
+  "name": "pathsig-sheaf",
+  "codon": "pz",
+  "version": "1.0.0",
+  "description": "Reference pathsig sheaf organelle (ALGOS pathsig_sheaf_restriction.py port)",
+  "contracts": [
+    {
+      "op": "energy",
+      "description": "Dense-associative energy",
+      "input_schema": {
+        "required": [
+          "xi",
+          "M"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "lead_lag",
+      "description": "Lead-lag transform",
+      "input_schema": {
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "signature",
+      "description": "Level1/level2 signature (source broadcast semantics)",
+      "input_schema": {
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "hybrid_update",
+      "description": "Hybrid section update",
+      "input_schema": {
+        "required": [
+          "section",
+          "M",
+          "path"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "update_restriction",
+      "description": "Restriction map update",
+      "input_schema": {
+        "required": [
+          "src_map",
+          "dst_map",
+          "section",
+          "path"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "validate_restriction",
+      "description": "Restriction dimension validation",
+      "input_schema": {
+        "required": [
+          "node_dims",
+          "edge",
+          "src_map",
+          "dst_map"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

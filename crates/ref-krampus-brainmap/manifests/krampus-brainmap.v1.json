@@ -1,0 +1,54 @@
+{
+  "schema_version": "1",
+  "name": "krampus-brainmap",
+  "codon": "kb",
+  "version": "1.0.0",
+  "description": "Reference Krampus brain-map projection organelle (ALGOS krampus_brainmap.py port)",
+  "contracts": [
+    {
+      "op": "full_features",
+      "description": "Merge supplied extractor feature dicts in order",
+      "input_schema": {
+        "required": [],
+        "type": "object"
+      }
+    },
+    {
+      "op": "master_vector",
+      "description": "20+ dim master vector from feature dict",
+      "input_schema": {
+        "required": [
+          "features"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "brain_xyz",
+      "description": "3-axis projection of master vector",
+      "input_schema": {
+        "required": [
+          "master"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

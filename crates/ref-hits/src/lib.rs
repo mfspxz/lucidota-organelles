@@ -1,0 +1,357 @@
+//! ref-hits (codon `hi`) — Kleinberg HITS hub/authority (1999):
+//! a = A^T h, h = A a, L2-normalized each iteration, converge on L1 delta.
+//! Acquired wave5 cap307 from unmapped
+//! `algo:3a-hits-hub-authority-with-the-convergence-proof-kleinberg-1999`.
+//! Exact deterministic power iteration; fail-closed on empty graph,
+//! unknown endpoint (when `nodes` given), bad tol/iterations. Duplicate
+//! edges deduplicated and counted, not hidden. Non-convergence is
+//! reported (`converged:false`), never dressed as success.
+use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
+use organelle_manifest::{
+    Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence,
+    MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
+};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+fn err(m: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", m)
+}
+
+pub struct Graph {
+    pub nodes: Vec<String>,
+    pub edges: Vec<(usize, usize)>,
+    pub dupes: usize,
+}
+pub fn parse_graph(input: &Value) -> Result<Graph, OrganelleError> {
+    let raw = input["edges"]
+        .as_array()
+        .ok_or_else(|| err("edges: array required"))?;
+    if raw.is_empty() {
+        return Err(err("edges: non-empty required"));
+    }
+    let mut declared: Option<BTreeSet<String>> = None;
+    if let Some(ns) = input.get("nodes") {
+        let arr = ns.as_array().ok_or_else(|| err("nodes: array required"))?;
+        let mut set = BTreeSet::new();
+        for n in arr {
+            set.insert(
+                n.as_str()
+                    .ok_or_else(|| err("nodes[]: string required"))?
+                    .to_string(),
+            );
+        }
+        if set.is_empty() {
+            return Err(err("nodes: non-empty required"));
+        }
+        declared = Some(set);
+    }
+    let mut node_set: BTreeSet<String> = declared.clone().unwrap_or_default();
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for e in raw {
+        let (f, t) = if let Some(a) = e.as_array() {
+            if a.len() != 2 {
+                return Err(err("edges[]: [from,to] pair required"));
+            }
+            (a[0].as_str(), a[1].as_str())
+        } else {
+            (e["from"].as_str(), e["to"].as_str())
+        };
+        let f = f
+            .ok_or_else(|| err("edges[]: from string required"))?
+            .to_string();
+        let t = t
+            .ok_or_else(|| err("edges[]: to string required"))?
+            .to_string();
+        if f.is_empty() || t.is_empty() {
+            return Err(err("edges[]: empty node id"));
+        }
+        if let Some(d) = &declared {
+            if !d.contains(&f) || !d.contains(&t) {
+                return Err(err(format!("edges[]: endpoint not in nodes: {f}->{t}")));
+            }
+        }
+        node_set.insert(f.clone());
+        node_set.insert(t.clone());
+        pairs.push((f, t));
+    }
+    let nodes: Vec<String> = node_set.into_iter().collect();
+    let idx: BTreeMap<&str, usize> = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.as_str(), i))
+        .collect();
+    let mut seen = BTreeSet::new();
+    let mut edges = Vec::new();
+    let mut dupes = 0;
+    for (f, t) in pairs {
+        let e = (idx[f.as_str()], idx[t.as_str()]);
+        if seen.insert(e) {
+            edges.push(e);
+        } else {
+            dupes += 1;
+        }
+    }
+    Ok(Graph {
+        nodes,
+        edges,
+        dupes,
+    })
+}
+fn normalize(v: &mut [f64]) -> Result<(), OrganelleError> {
+    let n = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+    if n == 0.0 || !n.is_finite() {
+        return Err(err(
+            "degenerate graph: zero norm (no edges into/out of support)",
+        ));
+    }
+    for x in v.iter_mut() {
+        *x /= n;
+    }
+    Ok(())
+}
+/// One HITS sweep: authority from hub, then hub from new authority.
+pub fn step(g: &Graph, hub: &[f64]) -> Result<(Vec<f64>, Vec<f64>), OrganelleError> {
+    if hub.len() != g.nodes.len() {
+        return Err(err("hub: length must match nodes"));
+    }
+    let mut a = vec![0.0; g.nodes.len()];
+    for &(f, t) in &g.edges {
+        a[t] += hub[f];
+    }
+    normalize(&mut a)?;
+    let mut h = vec![0.0; g.nodes.len()];
+    for &(f, t) in &g.edges {
+        h[f] += a[t];
+    }
+    normalize(&mut h)?;
+    Ok((a, h))
+}
+pub fn rank(input: &Value) -> Result<Value, OrganelleError> {
+    let g = parse_graph(input)?;
+    let tol = input["tol"].as_f64().unwrap_or(1e-12);
+    if !(tol > 0.0 && tol < 1.0) {
+        return Err(err("tol: (0,1) required"));
+    }
+    let max_iter = input["max_iter"].as_u64().unwrap_or(1000);
+    if max_iter == 0 || max_iter > 1_000_000 {
+        return Err(err("max_iter: 1..=1000000 required"));
+    }
+    let n = g.nodes.len();
+    let mut hub = vec![1.0 / (n as f64).sqrt(); n];
+    let mut auth = hub.clone();
+    let (mut iters, mut delta, mut converged) = (0u64, f64::INFINITY, false);
+    for i in 1..=max_iter {
+        let (a, h) = step(&g, &hub)?;
+        delta = a.iter().zip(&auth).map(|(x, y)| (x - y).abs()).sum::<f64>()
+            + h.iter().zip(&hub).map(|(x, y)| (x - y).abs()).sum::<f64>();
+        auth = a;
+        hub = h;
+        iters = i;
+        if delta < tol {
+            converged = true;
+            break;
+        }
+    }
+    let mut rows: Vec<Value> = (0..n)
+        .map(|i| {
+            serde_json::json!(
+        {"node": g.nodes[i], "authority": auth[i], "hub": hub[i]})
+        })
+        .collect();
+    rows.sort_by(|x, y| {
+        y["authority"]
+            .as_f64()
+            .unwrap()
+            .partial_cmp(&x["authority"].as_f64().unwrap())
+            .unwrap()
+            .then(x["node"].as_str().cmp(&y["node"].as_str()))
+    });
+    Ok(
+        serde_json::json!({"nodes": rows, "node_count": n, "edge_count": g.edges.len(),
+        "duplicate_edges_dropped": g.dupes, "iterations": iters, "converged": converged,
+        "final_delta": delta, "tol": tol}),
+    )
+}
+pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    match op {
+        "rank" => rank(input),
+        "step" => {
+            let g = parse_graph(input)?;
+            let hub_map = input["hub"]
+                .as_object()
+                .ok_or_else(|| err("hub: object node->weight required"))?;
+            let mut hub = vec![0.0; g.nodes.len()];
+            for (k, v) in hub_map {
+                let i = g
+                    .nodes
+                    .iter()
+                    .position(|n| n == k)
+                    .ok_or_else(|| err(format!("hub: unknown node {k}")))?;
+                let w = v.as_f64().ok_or_else(|| err("hub[]: numeric required"))?;
+                if !w.is_finite() || w < 0.0 {
+                    return Err(err("hub[]: finite >=0 required"));
+                }
+                hub[i] = w;
+            }
+            let (a, h) = step(&g, &hub)?;
+            let to_map = |v: &[f64]| -> Value {
+                g.nodes
+                    .iter()
+                    .zip(v)
+                    .map(|(n, x)| (n.clone(), serde_json::json!(x)))
+                    .collect::<serde_json::Map<_, _>>()
+                    .into()
+            };
+            Ok(serde_json::json!({"authority": to_map(&a), "hub": to_map(&h)}))
+        }
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+    }
+}
+pub fn manifest() -> OrganelleManifest {
+    OrganelleManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
+        name: "hits".to_string(),
+        codon: "hi".to_string(),
+        version: "1.0.0".to_string(),
+        description: "Kleinberg HITS hub/authority power iteration".to_string(),
+        contracts: vec![
+            Contract {
+                op: "rank".to_string(),
+                description: "Converged hub/authority scores for a directed graph".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["edges"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "step".to_string(),
+                description: "One HITS sweep from given hub weights".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["edges","hub"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+        ],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
+        transports: Transport::all().to_vec(),
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
+    }
+}
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
+impl Organelle for Wrapped {
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _c: &CallContext,
+        _h: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn inp(edges: Vec<(&str, &str)>) -> Value {
+        serde_json::json!({"edges": edges.iter().map(|(f,t)| serde_json::json!([f,t])).collect::<Vec<_>>()})
+    }
+    #[test]
+    fn manifest_validates() {
+        assert!(organelle_manifest::validate_manifest_json(
+            &serde_json::to_value(manifest()).unwrap()
+        )
+        .is_ok());
+    }
+    #[test]
+    fn star_authority_wins() {
+        // a,b,c -> d ; d is sole authority, a=b=c hubs
+        let o = rank(&inp(vec![("a", "d"), ("b", "d"), ("c", "d")])).unwrap();
+        assert_eq!(o["converged"], true);
+        assert_eq!(o["nodes"][0]["node"], "d");
+        assert!((o["nodes"][0]["authority"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+        let hub_a = o["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["node"] == "a")
+            .unwrap()["hub"]
+            .as_f64()
+            .unwrap();
+        assert!((hub_a - 1.0 / 3f64.sqrt()).abs() < 1e-9);
+    }
+    #[test]
+    fn mutual_pair_equal() {
+        let o = rank(&inp(vec![("a", "b"), ("b", "a")])).unwrap();
+        for r in o["nodes"].as_array().unwrap() {
+            assert!((r["authority"].as_f64().unwrap() - 1.0 / 2f64.sqrt()).abs() < 1e-9);
+        }
+    }
+    #[test]
+    fn chain_end_authority() {
+        // a->b->c: A^T A=diag(0,1,1), auth b=c=1/sqrt2, a=0 (degenerate, honest)
+        let o = rank(&inp(vec![("a", "b"), ("b", "c")])).unwrap();
+        assert_eq!(o["converged"], true);
+        let get = |n: &str| {
+            o["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["node"] == n)
+                .unwrap()["authority"]
+                .as_f64()
+                .unwrap()
+        };
+        assert!(get("a").abs() < 1e-9);
+        assert!((get("b") - 1.0 / 2f64.sqrt()).abs() < 1e-9);
+        assert!((get("c") - 1.0 / 2f64.sqrt()).abs() < 1e-9);
+    }
+    #[test]
+    fn dupes_counted_and_nodes_enforced() {
+        let mut v = inp(vec![("a", "b"), ("a", "b")]);
+        v["nodes"] = serde_json::json!(["a", "b", "z"]);
+        let o = rank(&v).unwrap();
+        assert_eq!(o["duplicate_edges_dropped"], 1);
+        assert_eq!(o["node_count"], 3);
+        let mut bad = inp(vec![("a", "q")]);
+        bad["nodes"] = serde_json::json!(["a", "b"]);
+        assert!(rank(&bad).is_err());
+    }
+    #[test]
+    fn step_exact() {
+        let o = handle_op(
+            "step",
+            &serde_json::json!(
+        {"edges":[["a","d"],["b","d"]],"hub":{"a":1.0,"b":1.0}}),
+        )
+        .unwrap();
+        assert!((o["authority"]["d"].as_f64().unwrap() - 1.0).abs() < 1e-12);
+        assert!((o["hub"]["a"].as_f64().unwrap() - 1.0 / 2f64.sqrt()).abs() < 1e-12);
+    }
+    #[test]
+    fn fail_closed() {
+        assert!(rank(&serde_json::json!({"edges":[]})).is_err());
+        assert!(rank(&serde_json::json!({})).is_err());
+        let mut v = inp(vec![("a", "b")]);
+        v["tol"] = serde_json::json!(0.0);
+        assert!(rank(&v).is_err());
+        assert!(handle_op("x", &serde_json::json!({})).is_err());
+    }
+}

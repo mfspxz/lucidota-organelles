@@ -1,0 +1,37 @@
+{
+  "schema_version": "1",
+  "name": "episodes",
+  "codon": "ep",
+  "version": "1.0.0",
+  "description": "Reference episode mining organelle (inventory A33)",
+  "contracts": [
+    {
+      "op": "mine",
+      "description": "WINEPI episode mining over day windows; config optional",
+      "input_schema": {
+        "required": [
+          "events",
+          "type_names"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

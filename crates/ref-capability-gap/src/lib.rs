@@ -1,0 +1,282 @@
+//! ref-capability-gap (codon `ga`) — capability-gap detection:
+//! normalized missing-set calculation + frequency counting.
+//!
+//! Acquired 2026-12-27 (all-night lane W, capability 297 demo) from the
+//! unmapped algo row `algo:open-sable-capability-gap-detection`
+//! ("missing-set calculation / normalized hashing, frequency counting").
+//! This is the metabolism's own OBSERVE organ: given what is required and
+//! what is available, it names the exact gap — deterministically, with
+//! content hashes so two runs over the same sets are provably identical.
+//!
+//! Normalization (the "normalized hashing" half): trim, lowercase, and
+//! collapse every run of `[-_ \t]` to a single `-`; empty ids are rejected
+//! (fail-closed, never silently dropped). Sets are deduplicated after
+//! normalization; the number of duplicates dropped is reported, not hidden.
+use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
+use organelle_manifest::{
+    Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence,
+    MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
+};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
+
+/// Normalize one capability id. Empty-after-normalization is an error.
+pub fn normalize_id(raw: &str) -> Result<String, OrganelleError> {
+    let mut out = String::with_capacity(raw.len());
+    let mut last_dash = true; // suppress leading separator run
+    for c in raw.trim().chars() {
+        if matches!(c, '-' | '_' | ' ' | '\t') {
+            if !last_dash {
+                out.push('-');
+                last_dash = true;
+            }
+        } else {
+            out.extend(c.to_lowercase());
+            last_dash = false;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        return Err(err(format!("capability id normalizes to empty: {raw:?}")));
+    }
+    Ok(out)
+}
+
+fn id_list(v: &Value, key: &str) -> Result<Vec<String>, OrganelleError> {
+    let arr = v
+        .as_array()
+        .ok_or_else(|| err(format!("{key}: array of id strings required")))?;
+    arr.iter()
+        .map(|x| {
+            x.as_str()
+                .ok_or_else(|| err(format!("{key}: every id must be a string")))
+                .and_then(normalize_id)
+        })
+        .collect()
+}
+
+/// sha256 of the canonical form: sorted unique ids, one per line, trailing \n.
+pub fn set_hash(set: &BTreeSet<String>) -> String {
+    let mut h = Sha256::new();
+    for id in set {
+        h.update(id.as_bytes());
+        h.update(b"\n");
+    }
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub struct Gap {
+    pub missing: BTreeSet<String>,
+    pub present: BTreeSet<String>,
+    pub surplus: BTreeSet<String>,
+    pub required: BTreeSet<String>,
+    pub available: BTreeSet<String>,
+    pub duplicates_dropped: usize,
+}
+
+/// The missing-set calculation: missing = required − available.
+pub fn gap(required_raw: &[String], available_raw: &[String]) -> Gap {
+    let required: BTreeSet<String> = required_raw.iter().cloned().collect();
+    let available: BTreeSet<String> = available_raw.iter().cloned().collect();
+    let duplicates_dropped =
+        (required_raw.len() - required.len()) + (available_raw.len() - available.len());
+    Gap {
+        missing: required.difference(&available).cloned().collect(),
+        present: required.intersection(&available).cloned().collect(),
+        surplus: available.difference(&required).cloned().collect(),
+        required,
+        available,
+        duplicates_dropped,
+    }
+}
+
+fn gap_json(g: &Gap) -> Value {
+    let coverage = if g.required.is_empty() {
+        1.0
+    } else {
+        g.present.len() as f64 / g.required.len() as f64
+    };
+    serde_json::json!({
+        "missing": g.missing.iter().collect::<Vec<_>>(),
+        "present": g.present.iter().collect::<Vec<_>>(),
+        "surplus": g.surplus.iter().collect::<Vec<_>>(),
+        "counts": {
+            "required": g.required.len(),
+            "available": g.available.len(),
+            "present": g.present.len(),
+            "missing": g.missing.len(),
+            "surplus": g.surplus.len(),
+            "duplicates_dropped": g.duplicates_dropped,
+        },
+        "coverage": coverage,
+        "complete": g.missing.is_empty(),
+        "hashes": {
+            "required": set_hash(&g.required),
+            "available": set_hash(&g.available),
+            "missing": set_hash(&g.missing),
+        },
+    })
+}
+
+pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    match op {
+        "gap" => {
+            let required = id_list(&input["required"], "required")?;
+            let available = id_list(&input["available"], "available")?;
+            Ok(gap_json(&gap(&required, &available)))
+        }
+        "frequency" => {
+            let items = id_list(&input["items"], "items")?;
+            let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+            for it in &items {
+                *counts.entry(it.clone()).or_insert(0) += 1;
+            }
+            // Deterministic order: count desc, then id asc (stable tie-break).
+            let mut ranked: Vec<(&String, &usize)> = counts.iter().collect();
+            ranked.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+            Ok(serde_json::json!({
+                "total": items.len(),
+                "distinct": counts.len(),
+                "counts": ranked.iter()
+                    .map(|(id, n)| serde_json::json!({"id": id, "count": n}))
+                    .collect::<Vec<_>>(),
+            }))
+        }
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+    }
+}
+
+pub fn manifest() -> OrganelleManifest {
+    OrganelleManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
+        name: "capability-gap".to_string(),
+        codon: "ga".to_string(),
+        version: "1.0.0".to_string(),
+        description: "Capability-gap detection: normalized missing-set calculation + frequency counting (open-sable.capability-gap-detection)".to_string(),
+        contracts: vec![
+            Contract { op: "gap".to_string(), description: "missing = required - available over normalized ids, with coverage and set hashes".to_string(), input_schema: serde_json::json!({"type":"object","required":["required","available"]}), mutation_class: None, required_capability: None },
+            Contract { op: "frequency".to_string(), description: "frequency counting over normalized ids, count-desc/id-asc deterministic ranking".to_string(), input_schema: serde_json::json!({"type":"object","required":["items"]}), mutation_class: None, required_capability: None },
+        ],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
+        transports: Transport::all().to_vec(),
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
+    }
+}
+
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
+impl Organelle for Wrapped {
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_validates() {
+        let m = serde_json::to_value(manifest()).unwrap();
+        assert!(organelle_manifest::validate_manifest_json(&m).is_ok());
+    }
+
+    #[test]
+    fn normalization_collapses_variants() {
+        assert_eq!(
+            normalize_id(" Capability_Gap  Detection ").unwrap(),
+            "capability-gap-detection"
+        );
+        assert_eq!(
+            normalize_id("capability-gap-detection").unwrap(),
+            "capability-gap-detection"
+        );
+        assert!(normalize_id("  -- ").is_err());
+        assert!(normalize_id("").is_err());
+    }
+
+    #[test]
+    fn gap_is_exact_missing_set() {
+        let req = vec!["a".into(), "b".into(), "c".into(), "b".into()];
+        let av = vec!["b".into(), "d".into()];
+        let g = gap(&req, &av);
+        assert_eq!(g.missing.iter().collect::<Vec<_>>(), vec!["a", "c"]);
+        assert_eq!(g.present.len(), 1);
+        assert_eq!(g.surplus.iter().collect::<Vec<_>>(), vec!["d"]);
+        assert_eq!(g.duplicates_dropped, 1);
+    }
+
+    #[test]
+    fn set_hash_is_order_independent_and_content_sensitive() {
+        let a: BTreeSet<String> = ["x".into(), "y".into()].into_iter().collect();
+        let b: BTreeSet<String> = ["y".into(), "x".into()].into_iter().collect();
+        let c: BTreeSet<String> = ["x".into()].into_iter().collect();
+        assert_eq!(set_hash(&a), set_hash(&b));
+        assert_ne!(set_hash(&a), set_hash(&c));
+        // Empty set hashes the empty string.
+        assert_eq!(
+            set_hash(&BTreeSet::new()),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+
+    #[test]
+    fn frequency_tie_breaks_by_id() {
+        let out = handle_op(
+            "frequency",
+            &serde_json::json!({"items": ["B", "a", "b", "A", "c"]}),
+        )
+        .unwrap();
+        assert_eq!(out["total"], 5);
+        assert_eq!(out["distinct"], 3);
+        assert_eq!(out["counts"][0], serde_json::json!({"id": "a", "count": 2}));
+        assert_eq!(out["counts"][1], serde_json::json!({"id": "b", "count": 2}));
+    }
+
+    #[test]
+    fn unknown_op_and_bad_input_reject() {
+        assert!(handle_op("nope", &serde_json::json!({})).is_err());
+        assert!(handle_op(
+            "gap",
+            &serde_json::json!({"required": [1], "available": []})
+        )
+        .is_err());
+        assert!(handle_op(
+            "gap",
+            &serde_json::json!({"required": [" "], "available": []})
+        )
+        .is_err());
+    }
+}

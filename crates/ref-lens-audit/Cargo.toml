@@ -1,0 +1,13 @@
+[package]
+name = "ref-lens-audit"
+version = "1.0.0"
+edition = "2021"
+description = "Reference ternary lens audit organelle (ALGOS ternary_lens_audit.py port)"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+organelle-manifest = { workspace = true }
+organelle-host = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

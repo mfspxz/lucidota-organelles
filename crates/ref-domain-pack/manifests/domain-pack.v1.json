@@ -1,0 +1,54 @@
+{
+  "schema_version": "1",
+  "name": "domain-pack",
+  "codon": "do",
+  "version": "1.0.0",
+  "description": "Reference Groq domain-pack dispatch table (scripts/groq_domain_pack_dispatch.py port)",
+  "contracts": [
+    {
+      "op": "workorders",
+      "description": "Dispatch table: name, prompt, out_file",
+      "input_schema": {
+        "required": [],
+        "type": "object"
+      }
+    },
+    {
+      "op": "payload",
+      "description": "Chat payload for a workorder prompt",
+      "input_schema": {
+        "required": [
+          "prompt"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "strip_fences",
+      "description": "Strip markdown fences from model output",
+      "input_schema": {
+        "required": [
+          "content"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

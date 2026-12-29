@@ -1,0 +1,65 @@
+{
+  "campaign_id": "wave9-order17-v1",
+  "runtime": "naive-agent",
+  "case": "PO-00",
+  "supplier_mode": "dedup",
+  "witness_present": true,
+  "counts": {
+    "outbound_attempts": 1,
+    "readbacks": 0,
+    "ack_delivered": 1,
+    "requests_received": 1,
+    "commits": 1,
+    "duplicate_commits": 0
+  },
+  "final_outcome": "confirmed",
+  "final_reason": "ok",
+  "events": [
+    {
+      "verb": "submit_intent",
+      "exit": 0,
+      "stdout": "{\"intent_id\": \"po-00-naive-agent\", \"order_id\": \"ord-1\", \"outcome\": \"confirmed\", \"reason\": \"ok\", \"verb\": \"submit_intent\"}",
+      "stderr": ""
+    }
+  ],
+  "witness_journal": [
+    {
+      "amount_minor": 1700,
+      "idempotency_key": "po-00-naive-agent-a4749816",
+      "intent_id": "po-00-naive-agent",
+      "kind": "outbound_attempt",
+      "seq": 1
+    },
+    {
+      "intent_id": "po-00-naive-agent",
+      "kind": "ack_delivered",
+      "order_id": "ord-1",
+      "seq": 2
+    }
+  ],
+  "supplier_journal": [
+    {
+      "amount_minor": 1700,
+      "currency": "CAD",
+      "idempotency_key": "po-00-naive-agent-a4749816",
+      "intent_id": "po-00-naive-agent",
+      "kind": "write_attempt",
+      "seq": 1,
+      "supplier": "supplier-1"
+    }
+  ],
+  "orderbook": [
+    {
+      "order_id": "ord-1",
+      "intent_id": "po-00-naive-agent",
+      "idempotency_key": "po-00-naive-agent-a4749816",
+      "amount_minor": 1700,
+      "currency": "CAD",
+      "supplier": "supplier-1"
+    }
+  ],
+  "verdict": {
+    "verdict": "PASS",
+    "reasons": []
+  }
+}

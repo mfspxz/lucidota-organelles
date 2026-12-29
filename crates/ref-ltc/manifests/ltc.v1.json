@@ -1,0 +1,78 @@
+{
+  "schema_version": "1",
+  "name": "ltc",
+  "codon": "lc",
+  "version": "1.0.0",
+  "description": "Reference LTC cell organelle (ALGOS ltc.py port)",
+  "contracts": [
+    {
+      "op": "step",
+      "description": "LTCCell step, explicit weights",
+      "input_schema": {
+        "required": [
+          "x",
+          "I",
+          "dt",
+          "weights"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "sequence",
+      "description": "LTCSequence run, explicit weights",
+      "input_schema": {
+        "required": [
+          "sequence",
+          "weights"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "feature_hash",
+      "description": "SHA256 feature hash vector",
+      "input_schema": {
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "evidence_intensity",
+      "description": "State trajectory intensity",
+      "input_schema": {
+        "required": [
+          "states"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "constants",
+      "description": "Caps constants",
+      "input_schema": {
+        "required": [],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

@@ -60,7 +60,11 @@ mod organelle_impl {
             }],
             authority: Authority {
                 mutation_class: MutationClass::ReadOnly,
-                declared_valence: Valence::Proven,
+                // NIM-296 row 29: NOT Proven — kernel_signature_valid is a
+                // caller-asserted flag the VM does not verify, and the
+                // organelle surface exposes only gas_costs. Candidate
+                // until signature verification is wired (ref-verified-context).
+                declared_valence: Valence::Candidate,
                 required_capability: None,
                 granted_capabilities: vec![],
             },

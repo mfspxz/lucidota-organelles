@@ -33,10 +33,7 @@ impl Rng {
 }
 
 /// Lowercase hex for a 32-byte digest (diagnostics / bench output).
+/// Shim to the canonical hex in ontology-core (canon S1).
 pub fn hex32(d: &[u8; 32]) -> String {
-    let mut s = String::with_capacity(64);
-    for b in d {
-        s.push_str(&format!("{b:02x}"));
-    }
-    s
+    ontology_core::hex(d)
 }

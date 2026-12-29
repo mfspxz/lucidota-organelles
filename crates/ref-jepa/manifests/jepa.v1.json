@@ -1,0 +1,107 @@
+{
+  "schema_version": "1",
+  "name": "jepa",
+  "codon": "je",
+  "version": "1.0.0",
+  "description": "Reference JEPA energy organelle (ALGOS jepa_energy.py port)",
+  "contracts": [
+    {
+      "op": "encoder",
+      "description": "Normalized linear encoder",
+      "input_schema": {
+        "required": [
+          "x",
+          "W_enc"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "predictor",
+      "description": "Normalized predictor on [s_y; z]",
+      "input_schema": {
+        "required": [
+          "s_y",
+          "z",
+          "W_pred"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "energy",
+      "description": "JEPA energy ||s_x - p_hat||^2",
+      "input_schema": {
+        "required": [
+          "x",
+          "y",
+          "z",
+          "W_enc",
+          "W_pred"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "loss_batch",
+      "description": "Mean batch energy",
+      "input_schema": {
+        "required": [
+          "X",
+          "Y",
+          "Z",
+          "W_enc",
+          "W_pred"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "collapse_check",
+      "description": "Mean rep variance + collapsed flag",
+      "input_schema": {
+        "required": [
+          "W_enc",
+          "X_samples"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "vicreg",
+      "description": "VICReg variance+covariance regularizer",
+      "input_schema": {
+        "required": [
+          "Z1",
+          "Z2"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "init",
+      "description": "numpy RNG init (rejected)",
+      "input_schema": {
+        "required": [],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

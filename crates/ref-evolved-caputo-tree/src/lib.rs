@@ -1,0 +1,292 @@
+//! ref-evolved-caputo-tree (codon `et`) — exact port of
+//! remote-migrations/diogenes/ALGOS/evolved/GAUNTLET_SURVIVORS/gen1_hybrid_caputo_fractional_minimum_cost_tree_m35_s7.py
+//! (batch8 lane Z). ReadOnly, Proven.
+use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
+use organelle_manifest::{
+    Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence,
+    MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
+};
+use serde_json::Value;
+use std::sync::Arc;
+
+#[allow(dead_code)]
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
+#[allow(dead_code)]
+fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
+    v.as_array()
+        .ok_or_else(|| err("number array required"))?
+        .iter()
+        .map(|x| {
+            x.as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| err("finite numbers required"))
+        })
+        .collect()
+}
+#[allow(dead_code)]
+fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
+    input[key]
+        .as_f64()
+        .filter(|f| f.is_finite())
+        .ok_or_else(|| err(format!("{key} required (finite number)")))
+}
+#[allow(dead_code)]
+fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
+    if input.get(key).is_none() {
+        Ok(default)
+    } else {
+        num(input, key)
+    }
+}
+#[allow(dead_code)]
+fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
+    let a = f64_list(v)?;
+    if a.len() != 2 {
+        return Err(err("point must be [x, y]"));
+    }
+    Ok((a[0], a[1]))
+}
+
+#[allow(dead_code)]
+fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
+    v.as_array()
+        .ok_or_else(|| err("matrix (array of number arrays) required"))?
+        .iter()
+        .map(f64_list)
+        .collect()
+}
+#[allow(dead_code)]
+fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
+    v.as_array()
+        .ok_or_else(|| err("string array required"))?
+        .iter()
+        .map(|x| {
+            x.as_str()
+                .map(String::from)
+                .ok_or_else(|| err("string array required"))
+        })
+        .collect()
+}
+#[allow(dead_code)]
+fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
+    input[key]
+        .as_str()
+        .map(String::from)
+        .ok_or_else(|| err(format!("{key} required (string)")))
+}
+#[allow(dead_code)]
+fn matvec(w: &[Vec<f64>], x: &[f64]) -> Vec<f64> {
+    w.iter()
+        .map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum())
+        .collect()
+}
+#[allow(dead_code)]
+fn matmul(a: &[Vec<f64>], b: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    a.iter()
+        .map(|row| {
+            (0..b.first().map_or(0, |r| r.len()))
+                .map(|j| row.iter().zip(b).map(|(x, brow)| x * brow[j]).sum())
+                .collect()
+        })
+        .collect()
+}
+#[allow(dead_code)]
+fn transpose(a: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    (0..a.first().map_or(0, |r| r.len()))
+        .map(|j| a.iter().map(|row| row[j]).collect())
+        .collect()
+}
+#[allow(dead_code)]
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+fn gamma_lanczos(z0: f64) -> f64 {
+    const C: [f64; 9] = [
+        0.999_999_999_999_809_9,
+        676.5203681218851,
+        -1259.1392167224028,
+        771.323_428_777_653_1,
+        -176.615_029_162_140_6,
+        12.507343278686905,
+        -0.13857109526572012,
+        9.984_369_578_019_572e-6,
+        1.5056327351493116e-7,
+    ];
+    if z0 < 0.5 {
+        return std::f64::consts::PI
+            / ((std::f64::consts::PI * z0).sin() * gamma_lanczos(1.0 - z0));
+    }
+    let z = z0 - 1.0;
+    let mut x = C[0];
+    for (i, &coefficient) in C.iter().enumerate().skip(1) {
+        x += coefficient / (z + i as f64);
+    }
+    let t = z + 7.5;
+    (2.0 * std::f64::consts::PI).sqrt() * t.powf(z + 0.5) * (-t).exp() * x
+}
+fn caputo_weights(num_steps: usize, alpha: f64) -> Result<Vec<f64>, OrganelleError> {
+    if !(alpha > 0.0 && alpha <= 1.0) {
+        return Err(err("alpha must be in (0, 1]."));
+    }
+    if num_steps == 0 {
+        return Ok(Vec::new());
+    }
+    let t = (num_steps - 1) as f64;
+    let g = gamma_lanczos(alpha);
+    let phi: Vec<f64> = (0..num_steps)
+        .map(|k| (t - k as f64).max(1e-12).powf(alpha - 1.0) / g)
+        .collect();
+    let sum: f64 = phi.iter().sum();
+    Ok(phi.iter().map(|v| v / sum).collect())
+}
+fn contributions(input: &Value) -> Result<(Vec<f64>, Vec<f64>), OrganelleError> {
+    let nodes = input["nodes"]
+        .as_object()
+        .ok_or_else(|| err("nodes required"))?;
+    let node_pt = |name: &str| -> Result<(f64, f64), OrganelleError> { point(&nodes[name]) };
+    let root = text_of(input, "root")?;
+    let path_weight = num_or(input, "path_weight", 0.2)?;
+    let edges = input["edge_sequence"]
+        .as_array()
+        .ok_or_else(|| err("edge_sequence required"))?;
+    let mut adj: std::collections::BTreeMap<String, Vec<String>> =
+        nodes.keys().map(|k| (k.clone(), Vec::new())).collect();
+    let (mut material, mut path) = (Vec::new(), Vec::new());
+    for e in edges {
+        let (a, b) = (
+            e[0].as_str().unwrap_or("").to_string(),
+            e[1].as_str().unwrap_or("").to_string(),
+        );
+        let (pa, pb) = (node_pt(&a)?, node_pt(&b)?);
+        material.push((pa.0 - pb.0).hypot(pa.1 - pb.1));
+        adj.entry(a.clone()).or_default().push(b.clone());
+        adj.entry(b.clone()).or_default().push(a.clone());
+        let mut dist: std::collections::BTreeMap<String, f64> =
+            [(root.clone(), 0.0)].into_iter().collect();
+        let mut queue: std::collections::VecDeque<String> = [root.clone()].into_iter().collect();
+        while let Some(cur) = queue.pop_front() {
+            for nb in adj.get(&cur).cloned().unwrap_or_default() {
+                if !dist.contains_key(&nb) {
+                    let (pc, pn) = (node_pt(&cur)?, node_pt(&nb)?);
+                    dist.insert(nb.clone(), dist[&cur] + (pc.0 - pn.0).hypot(pc.1 - pn.1));
+                    queue.push_back(nb);
+                }
+            }
+        }
+        path.push(path_weight * dist.values().sum::<f64>());
+    }
+    Ok((material, path))
+}
+pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    match op {
+        "gamma" => Ok(serde_json::json!({"gamma": gamma_lanczos(num(input, "z")?)})),
+        "weights" => Ok(serde_json::json!({"weights": caputo_weights(
+            input["num_steps"].as_u64().ok_or_else(|| err("num_steps required"))?
+                as usize,
+            num(input, "alpha")?)?})),
+        "contributions" => {
+            let (m, p) = contributions(input)?;
+            Ok(serde_json::json!({"material": m, "path": p}))
+        }
+        "cost" => {
+            let (m, p) = contributions(input)?;
+            if m.is_empty() {
+                return Ok(serde_json::json!({"cost": 0.0}));
+            }
+            let w = caputo_weights(m.len(), num_or(input, "alpha", 0.5)?)?;
+            let total: f64 = w
+                .iter()
+                .zip(&m)
+                .zip(&p)
+                .map(|((wi, mi), pi)| wi * (mi + pi))
+                .sum();
+            Ok(serde_json::json!({"cost": total}))
+        }
+        "derivative" => {
+            let values = f64_list(&input["values"])?;
+            let alpha = num(input, "alpha")?;
+            let dt = num_or(input, "dt", 1.0)?;
+            if values.is_empty() {
+                return Ok(serde_json::json!({"derivative": []}));
+            }
+            if !(alpha > 0.0 && alpha <= 1.0) {
+                return Err(err("alpha must be in (0, 1]."));
+            }
+            let window = input["window_size"].as_i64();
+            if let Some(w) = window {
+                if w < 1 {
+                    return Err(err("window_size must be None or a positive integer."));
+                }
+            }
+            let gamma_val = gamma_lanczos(1.0 - alpha);
+            let mut deriv = vec![0.0];
+            for i in 1..values.len() {
+                let start = match window {
+                    None => 0,
+                    Some(w) => (i as i64 - w).max(0) as usize,
+                };
+                let mut accum = 0.0;
+                for j in start..i {
+                    let d1 = ((i - j) as f64).max(1e-12);
+                    let d0 = ((i - j - 1) as f64).max(1e-12);
+                    accum += (d1.powf(-alpha) - d0.powf(-alpha)) * (values[j + 1] - values[j]);
+                }
+                deriv.push(accum / (gamma_val * dt.powf(alpha)));
+            }
+            Ok(serde_json::json!({"derivative": deriv}))
+        }
+        _ => Err(err(format!("unknown op {op}"))),
+    }
+}
+
+pub fn manifest() -> OrganelleManifest {
+    OrganelleManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
+        name: "evolved-caputo-tree".to_string(), codon: "et".to_string(),
+        version: "1.0.0".to_string(), description: "Reference evolved Caputo fractional tree organelle (ALGOS evolved gen1 hybrid caputo/min-cost-tree port)".to_string(),
+        contracts: vec![Contract { op: "gamma".to_string(), description: "Lanczos Gamma(z)".to_string(), input_schema: serde_json::json!({"type":"object","required":["z"]}), mutation_class: None, required_capability: None },
+Contract { op: "weights".to_string(), description: "Normalized Caputo kernel weights".to_string(), input_schema: serde_json::json!({"type":"object","required":["num_steps", "alpha"]}), mutation_class: None, required_capability: None },
+Contract { op: "contributions".to_string(), description: "Incremental material/path contributions".to_string(), input_schema: serde_json::json!({"type":"object","required":["nodes", "edge_sequence", "root"]}), mutation_class: None, required_capability: None },
+Contract { op: "cost".to_string(), description: "Fractional tree cost".to_string(), input_schema: serde_json::json!({"type":"object","required":["nodes", "edge_sequence", "root"]}), mutation_class: None, required_capability: None },
+Contract { op: "derivative".to_string(), description: "Discrete Caputo derivative".to_string(), input_schema: serde_json::json!({"type":"object","required":["values", "alpha"]}), mutation_class: None, required_capability: None }],
+        authority: Authority { mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven, required_capability: None,
+            granted_capabilities: vec![] },
+        transports: Transport::all().to_vec(),
+        receipt_policy: ReceiptPolicy { content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
+    }
+}
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
+impl Organelle for Wrapped {
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn manifest_validates() {
+        let m = serde_json::to_value(super::manifest()).unwrap();
+        assert!(organelle_manifest::validate_manifest_json(&m).is_ok());
+    }
+}

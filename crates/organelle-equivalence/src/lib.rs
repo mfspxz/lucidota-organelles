@@ -25,6 +25,17 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Unique socket suffix per adapter instance. The path used to be
+/// pid-only: parallel adapters in one process (test threads) shared
+/// one socket path, spawn_server unlinked+rebound it, and a grant
+/// minted by host A was presented to host B — "grant signature
+/// invalid" (different per-host keys), the nim296_row10 failure.
+fn next_socket_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
 pub mod hostile;
 pub use hostile::{
     build_hostile_cases, build_hostile_host, build_hostile_token, build_typed_hostile_cases,
@@ -442,7 +453,11 @@ pub struct UnixAdapter {
 impl UnixAdapter {
     pub fn new(outbox_dir: &str, cas_dir: &str) -> Self {
         let mut path = std::env::temp_dir();
-        path.push(format!("organelle-eq-{}.sock", std::process::id()));
+        path.push(format!(
+            "organelle-eq-{}-{}.sock",
+            std::process::id(),
+            next_socket_id()
+        ));
         let host = hostile::build_hostile_host(outbox_dir, cas_dir);
         let server = surface_unix::spawn_server(host.clone(), &path).expect("unix surface spawn");
         // Give the accept loop a moment to bind.
@@ -560,11 +575,22 @@ impl McpAdapter {
         input: Value,
     ) -> Result<Value, String> {
         // Find the generated tool for this codon.op (same mapping as stdio).
-        let tool = self
-            .tools
-            .iter()
-            .find(|t| t.codon == codon && t.op == op)
-            .ok_or_else(|| format!("no MCP tool for {codon}.{op}"))?;
+        // A registered organelle that does not declare MCP is never
+        // advertised, so it has no generated tool; present it by its
+        // manifest name anyway — a hostile client guessing the name —
+        // so dispatch reaches the host and the refusal is the receipted
+        // "not declared" denial, as on unix/REST. Only a codon with no
+        // registered manifest at all is a harness error here.
+        let tool_name = match self.tools.iter().find(|t| t.codon == codon && t.op == op) {
+            Some(t) => t.name.clone(),
+            None => self
+                .host
+                .list_manifests()
+                .into_iter()
+                .find(|m| m.codon == codon && m.contract(op).is_some())
+                .map(|m| format!("{}.{}", m.name, op))
+                .ok_or_else(|| format!("no MCP tool for {codon}.{op}"))?,
+        };
         let id = self.next_id;
         self.next_id += 1;
         // P0: the envelope carries a host-issued grant; capabilities are
@@ -579,7 +605,7 @@ impl McpAdapter {
         }
         let msg = serde_json::json!({
             "jsonrpc": "2.0", "id": id, "method": "tools/call",
-            "params": {"name": tool.name, "arguments": args},
+            "params": {"name": tool_name, "arguments": args},
         });
         let resp = surface_mcp::dispatch(&self.host, &self.tools, &msg)
             .ok_or_else(|| "no response (notification?)".to_string())?;
@@ -891,7 +917,11 @@ pub struct TypedUnixAdapter {
 impl TypedUnixAdapter {
     pub fn new() -> Self {
         let mut path = std::env::temp_dir();
-        path.push(format!("organelle-eq-typed-{}.sock", std::process::id()));
+        path.push(format!(
+            "organelle-eq-typed-{}-{}.sock",
+            std::process::id(),
+            next_socket_id()
+        ));
         let dispatcher = build_typed_dispatcher();
         let server =
             surface_unix::spawn_server_typed(dispatcher.clone(), &path).expect("typed unix spawn");
@@ -1245,6 +1275,13 @@ impl TransportAdapter for TypedRestAdapter {
 /// (minus `produced_at`) ARE part of the payload: they must match
 /// across paths. A receipt with no typed outcome (untyped calls,
 /// refusals) carries null truth/provenance.
+fn canonical_caps(caps: &[String]) -> Vec<String> {
+    let mut v: Vec<String> = caps.to_vec();
+    v.sort();
+    v.dedup();
+    v
+}
+
 pub fn receipt_payload(r: &organelle_host::Receipt) -> Value {
     let (truth, provenance) = match &r.typed_outcome {
         Some(t) => {
@@ -1266,8 +1303,10 @@ pub fn receipt_payload(r: &organelle_host::Receipt) -> Value {
         "output_hash": r.output_hash,
         // F6-H10: the granted caps are part of the domain outcome —
         // stripping them made cross-transport capability differences
-        // invisible to the typed matrix.
-        "granted_capabilities": r.granted_capabilities,
+        // invisible to the typed matrix. Row 10: canonical sort+dedup —
+        // cap ORDER is transport presentation, cap SET is domain truth:
+        // reordering must compare equal, changing the set must not.
+        "granted_capabilities": canonical_caps(&r.granted_capabilities),
         "truth": truth,
         "provenance": provenance,
     })
@@ -1463,7 +1502,7 @@ pub fn build_scenarios(fixture_url: &str, ledger_path: &str, outbox_dir: &str) -
     let mut oj_no_denominator = oj_claim.clone();
     oj_no_denominator["denominator"] = Value::Null;
     let fc_id = organelle_manifest::sha256_hex(b"cas-content");
-    let hs_digest = organelle_manifest::hash_value(&serde_json::json!("abc"));
+    let hs_digest = organelle_manifest::hash_value_checked(&serde_json::json!("abc")).unwrap();
     let outbox_owned = outbox_dir.to_string();
 
     vec![
@@ -1754,9 +1793,9 @@ pub fn build_typed_scenarios() -> Vec<Scenario> {
     // idempotency is by the full (key, value, parent) triple, and a
     // bare re-commit would parent onto the moving head instead.
     // "A second pass costs nothing" stays literally true.
-    let tc_vh1 = ref_typed_commit::value_hash_for(&serde_json::json!("hello"));
+    let tc_vh1 = ref_typed_commit::value_hash_for(&serde_json::json!("hello")).unwrap();
     let tc_id1 = ref_typed_commit::commit_id_for("greeting", &tc_vh1, "");
-    let tc_vh2 = ref_typed_commit::value_hash_for(&serde_json::json!("goodbye"));
+    let tc_vh2 = ref_typed_commit::value_hash_for(&serde_json::json!("goodbye")).unwrap();
     let tc_id2 = ref_typed_commit::commit_id_for("farewell", &tc_vh2, &tc_id1);
     let tc_caps = caps(&["tc.commit"]);
     let tc_unknown = "00".repeat(32);
@@ -1907,6 +1946,7 @@ mod tests {
             output_hash: "bb".to_string(),
             verdict: CallVerdict::Ok,
             valence: Valence::Proven,
+            chat: None,
             typed_outcome: Some(serde_json::json!({
                 "truth": {"status": "proven", "basis": "test"},
                 "provenance": {

@@ -1,0 +1,46 @@
+{
+  "schema_version": "1",
+  "name": "abba-discipline",
+  "codon": "ab",
+  "version": "1.0.0",
+  "description": "Reference ABBA claim discipline checker kernels (U15 port)",
+  "contracts": [
+    {
+      "op": "audit",
+      "description": "Audit one RFC text for five lenses + section + local label",
+      "input_schema": {
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "report",
+      "description": "Build discipline report from caller-supplied rows",
+      "input_schema": {
+        "required": [
+          "rows"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

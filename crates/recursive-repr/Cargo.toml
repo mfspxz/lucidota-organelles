@@ -1,0 +1,13 @@
+[package]
+name = "recursive-repr"
+version = "0.1.0"
+edition = "2021"
+description = "Vendored recursive-repr (codon mg): content-addressed Pattern micrographs"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ontology-core = { path = "../ontology-core" }
+organelle-host = { workspace = true }
+organelle-manifest = { workspace = true }
+serde_json = { workspace = true }

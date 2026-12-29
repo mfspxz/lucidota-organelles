@@ -153,15 +153,17 @@ pub fn admit_run_request(raw: &Value) -> Result<AdmittedWork, AdmissionError> {
     // evidence about the work, never the work's own assertions of authority.
     record.insert(
         "brief_sha256".into(),
-        Value::String(replay::canonical_hash(&Value::String(
-            work.brief_markdown.clone(),
-        ))),
+        Value::String(
+            replay::canonical_hash(&Value::String(work.brief_markdown.clone()))
+                .expect("string canonical hash cannot refuse"),
+        ),
     );
     record.insert(
         "claim_sha256".into(),
-        Value::String(replay::canonical_hash(&Value::String(
-            work.claim_text.clone(),
-        ))),
+        Value::String(
+            replay::canonical_hash(&Value::String(work.claim_text.clone()))
+                .expect("string canonical hash cannot refuse"),
+        ),
     );
     records::validate_record(
         OP_RECORD_KIND,
@@ -170,7 +172,7 @@ pub fn admit_run_request(raw: &Value) -> Result<AdmittedWork, AdmissionError> {
         OP_RECORD_ALLOWED,
     )
     .map_err(AdmissionError::Record)?;
-    let record = records::seal(record, None);
+    let record = records::seal(record, None).map_err(AdmissionError::Record)?;
     Ok(AdmittedWork { work, record })
 }
 

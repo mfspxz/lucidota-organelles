@@ -1,0 +1,14 @@
+[package]
+name = "ref-krampus-chrono"
+version = "1.0.0"
+edition = "2021"
+description = "Reference Krampus chrono date extraction organelle (ALGOS krampus_chrono.py port)"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+organelle-manifest = { workspace = true }
+organelle-host = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+regex = "1"

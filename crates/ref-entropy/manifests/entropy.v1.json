@@ -1,0 +1,36 @@
+{
+ "authority": {
+  "declared_valence": "proven",
+  "granted_capabilities": [],
+  "mutation_class": "read_only",
+  "required_capability": null
+ },
+ "codon": "en",
+ "contracts": [
+  {
+   "description": "Shannon entropy (bits) of observations or a probability distribution",
+   "input_schema": {
+    "required": [
+     "observations"
+    ],
+    "type": "object"
+   },
+   "op": "entropy"
+  }
+ ],
+ "description": "Reference Shannon entropy organelle (ALGOS shannon_entropy.py port)",
+ "name": "entropy",
+ "receipt_policy": {
+  "algorithm": "sha256",
+  "chain": true,
+  "content_addressed": true
+ },
+ "schema_version": "1",
+ "transports": [
+  "native",
+  "unix_socket",
+  "mcp",
+  "rest"
+ ],
+ "version": "1.0.0"
+}

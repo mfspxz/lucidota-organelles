@@ -14,6 +14,8 @@
 pub mod claims;
 pub mod clarify;
 pub mod invariant;
+#[cfg(feature = "membrane")]
+pub mod organelle;
 pub mod packet;
 pub mod pipeline;
 pub mod predicate;

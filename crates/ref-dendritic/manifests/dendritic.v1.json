@@ -1,0 +1,85 @@
+{
+  "schema_version": "1",
+  "name": "dendritic",
+  "codon": "dn",
+  "version": "1.0.0",
+  "description": "Reference dendritic compartment HH organelle (ALGOS dendritic_compartment.py port)",
+  "contracts": [
+    {
+      "op": "currents",
+      "description": "Na/K/leak currents",
+      "input_schema": {
+        "required": [
+          "V",
+          "m",
+          "h",
+          "n"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "gates",
+      "description": "Alpha/beta gate rates",
+      "input_schema": {
+        "required": [
+          "V"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "step",
+      "description": "One compartment Euler step",
+      "input_schema": {
+        "required": [
+          "V",
+          "gating",
+          "adj_V",
+          "I_syn"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "simulate",
+      "description": "Tree simulation traces",
+      "input_schema": {
+        "required": [
+          "node_order",
+          "adj",
+          "V0",
+          "I_syn"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "build_linear",
+      "description": "Linear dendrite adjacency",
+      "input_schema": {
+        "required": [
+          "n_compartments"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

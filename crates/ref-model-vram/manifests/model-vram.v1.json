@@ -1,0 +1,67 @@
+{
+  "schema_version": "1",
+  "name": "model-vram",
+  "codon": "vm",
+  "version": "1.0.0",
+  "description": "Reference model VRAM LoRA preemption planner kernels (model_vram_scheduler.py port)",
+  "contracts": [
+    {
+      "op": "plan",
+      "description": "VRAM slot plan allow/defer/reject (GPU caller-supplied)",
+      "input_schema": {
+        "required": [
+          "payload"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "dual_engine",
+      "description": "Dual-engine residency envelope",
+      "input_schema": {
+        "required": [
+          "payload"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "select_adapters",
+      "description": "Select adapters from caller-supplied manifests",
+      "input_schema": {
+        "required": [
+          "payload",
+          "manifests"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "token_ceiling",
+      "description": "LoRA context token ceiling",
+      "input_schema": {
+        "required": [
+          "payload"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

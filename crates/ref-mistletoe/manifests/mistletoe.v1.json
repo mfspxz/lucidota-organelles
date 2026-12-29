@@ -1,0 +1,78 @@
+{
+  "schema_version": "1",
+  "name": "mistletoe",
+  "codon": "mi",
+  "version": "1.0.0",
+  "description": "Reference mistletoe graph organelle (ALGOS mistletoe_graph.py port)",
+  "contracts": [
+    {
+      "op": "pagerank",
+      "description": "Mistletoe PageRank variant",
+      "input_schema": {
+        "required": [
+          "nodes",
+          "adj"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "degree",
+      "description": "Degree centrality",
+      "input_schema": {
+        "required": [
+          "nodes",
+          "adj"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "components",
+      "description": "Connected components",
+      "input_schema": {
+        "required": [
+          "nodes",
+          "adj"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "scores",
+      "description": "run_mistletoe_scores composition, graph supplied",
+      "input_schema": {
+        "required": [
+          "nodes",
+          "adj"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "load",
+      "description": "psql loaders (rejected)",
+      "input_schema": {
+        "required": [],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

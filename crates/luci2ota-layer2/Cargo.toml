@@ -1,0 +1,23 @@
+[package]
+name = "luci2ota-layer2"
+version = "0.1.0"
+edition = "2021"
+description = "Vendored luci2ota-layer2 (row192 forge closure): ontology, provenance graph, workflow"
+license.workspace = true
+repository.workspace = true
+
+[features]
+membrane = ["dep:organelle-host", "dep:organelle-manifest"]
+
+[dependencies]
+luci2ota-core = { path = "../luci2ota-core" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = "2"
+
+organelle-host = { workspace = true, optional = true }
+organelle-manifest = { workspace = true, optional = true }
+
+[dev-dependencies]
+proptest = "1.11"
+ed25519-dalek = { version = "2.2", features = ["rand_core"] }

@@ -1,0 +1,62 @@
+{
+  "schema_version": "1",
+  "name": "ontology-414",
+  "codon": "o4",
+  "version": "1.0.0",
+  "description": "Reference 414 Primitive Cries ontology table (kernel/global_ontology.py port; distinct from GO-50)",
+  "contracts": [
+    {
+      "op": "lookup",
+      "description": "Symbol -> 1-based index and block",
+      "input_schema": {
+        "required": [
+          "symbol"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "block",
+      "description": "Block -> symbols",
+      "input_schema": {
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "symbols",
+      "description": "Symbol slice by offset/limit",
+      "input_schema": {
+        "required": [],
+        "type": "object"
+      }
+    },
+    {
+      "op": "count",
+      "description": "Symbol and block counts",
+      "input_schema": {
+        "required": [],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

@@ -1,0 +1,118 @@
+{
+  "schema_version": "1",
+  "name": "evolved-hoeffding-gini",
+  "codon": "eh",
+  "version": "1.0.0",
+  "description": "Reference evolved Hoeffding-Gini organelle (ALGOS evolved gen1 hybrid hoeffding-tree/gini port)",
+  "contracts": [
+    {
+      "op": "bound",
+      "description": "Hoeffding bound",
+      "input_schema": {
+        "required": [
+          "r",
+          "delta",
+          "n"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "should_split",
+      "description": "Hoeffding split test",
+      "input_schema": {
+        "required": [
+          "best_gain",
+          "second_best_gain",
+          "r",
+          "delta",
+          "n"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "gini_coefficient",
+      "description": "Gini inequality coefficient",
+      "input_schema": {
+        "required": [
+          "values"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "impurity",
+      "description": "Gini impurity",
+      "input_schema": {
+        "required": [
+          "counts"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "gain",
+      "description": "Gini gain of split",
+      "input_schema": {
+        "required": [
+          "parent",
+          "left",
+          "right"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "gains",
+      "description": "Per-attribute Gini gains",
+      "input_schema": {
+        "required": [
+          "parent",
+          "splits"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "hybrid",
+      "description": "Hybrid split decision",
+      "input_schema": {
+        "required": [
+          "parent",
+          "splits"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "score",
+      "description": "Gain + epsilon score",
+      "input_schema": {
+        "required": [
+          "parent",
+          "left",
+          "right"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

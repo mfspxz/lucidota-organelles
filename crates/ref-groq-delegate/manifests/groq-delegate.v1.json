@@ -1,0 +1,58 @@
+{
+  "schema_version": "1",
+  "name": "groq-delegate",
+  "codon": "dg",
+  "version": "1.0.0",
+  "description": "Reference Groq goal delegate prompt/receipt kernel (scripts/groq_goal_delegate.py port)",
+  "contracts": [
+    {
+      "op": "prompt",
+      "description": "Bounded worker prompt construction",
+      "input_schema": {
+        "required": [
+          "task",
+          "kind",
+          "ontology"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "sha",
+      "description": "sha256 hex of text",
+      "input_schema": {
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "parse_result",
+      "description": "model_runner_result stdout/subreceipt parsing",
+      "input_schema": {
+        "required": [
+          "stdout"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

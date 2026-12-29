@@ -247,7 +247,13 @@ fn run_wire(sc: &Value, root_dir: &Path, wire_host: &WireHost) -> Value {
         }
     }
     let state = clog.replay().unwrap_or(Value::Null);
-    let state_hash = replay::canonical_hash(&state);
+    let state_hash = match replay::canonical_hash(&state) {
+        Ok(h) => h,
+        Err(e) => {
+            step(&mut steps, &mut log, "replay", false, e);
+            return blocked(steps, log, "BLOCKED_AT_REPLAY");
+        }
+    };
     let replay_again = |_: &Value| clog.replay().unwrap_or(Value::Null);
     match invariant::check(
         |v: &Value| replay::canonical_hash(v),

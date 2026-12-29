@@ -3,8 +3,7 @@
 //! Register inference endpoints with provider, model, transport, capabilities,
 //! context window, structured-output support, and enabled status.
 //!
-//! Worker R1: replace the `todo!()` bodies with production implementations.
-//! Public signatures are frozen; add private helpers freely.
+//! Production implementation; duplicate IDs rejected, listings ID-sorted.
 
 use fabric_types::{EndpointId, FabricError, ModelId, ProviderId, QualityTier, Result};
 use serde::{Deserialize, Serialize};

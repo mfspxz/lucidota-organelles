@@ -1,0 +1,57 @@
+{
+  "schema_version": "1",
+  "name": "percyphon-comms",
+  "codon": "pc",
+  "version": "1.0.0",
+  "description": "Reference Percyphon comms filter organelle (ALGOS percyphon_comms_filter.py port)",
+  "contracts": [
+    {
+      "op": "classify",
+      "description": "Classify comms pattern in text",
+      "input_schema": {
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "batch",
+      "description": "Classify batch of texts",
+      "input_schema": {
+        "required": [
+          "texts"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "enrich",
+      "description": "Enrich supplied villager row with classification",
+      "input_schema": {
+        "required": [
+          "row",
+          "text"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

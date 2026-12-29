@@ -1,0 +1,12 @@
+[package]
+name = "twotier"
+version = "0.1.0"
+edition = "2021"
+description = "Vendored twotier (codon tw): two-tier model routing + escalation policy"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+organelle-host = { workspace = true }
+organelle-manifest = { workspace = true }
+serde_json = { workspace = true }

@@ -1,0 +1,113 @@
+{
+  "schema_version": "1",
+  "name": "perceptual-rbf",
+  "codon": "pb",
+  "version": "1.0.0",
+  "description": "Reference perceptual RBF kernel organelle (ALGOS perceptual_rbf_kernel.py port)",
+  "contracts": [
+    {
+      "op": "signal_scores",
+      "description": "Signal/noise scores",
+      "input_schema": {
+        "required": [
+          "size"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "phash",
+      "description": "Perceptual hash of values",
+      "input_schema": {
+        "required": [
+          "values"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "hamming",
+      "description": "Hamming distance",
+      "input_schema": {
+        "required": [
+          "a",
+          "b"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "kernel",
+      "description": "Combined euclidean+hamming kernel",
+      "input_schema": {
+        "required": [
+          "xs",
+          "hs"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "solve_linear",
+      "description": "Gauss-Jordan solve",
+      "input_schema": {
+        "required": [
+          "A",
+          "b"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "fit_predict",
+      "description": "Fit hybrid surrogate + predict",
+      "input_schema": {
+        "required": [
+          "points",
+          "values",
+          "x",
+          "h"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "decide",
+      "description": "hybrid_decide burst/standby/recover",
+      "input_schema": {
+        "required": [
+          "size",
+          "observations"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "cluster_hashes",
+      "description": "Cluster byte items by phash",
+      "input_schema": {
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

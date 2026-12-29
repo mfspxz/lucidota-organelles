@@ -1,0 +1,128 @@
+{
+  "schema_version": "1",
+  "name": "ai-router",
+  "codon": "ar",
+  "version": "1.0.0",
+  "description": "Reference ai-router size selection/timeouts/efficiency ordering (free-stack ai-router.js port)",
+  "contracts": [
+    {
+      "op": "select_nvidia",
+      "description": "Size-based NVIDIA model selection",
+      "input_schema": {
+        "required": [
+          "messages"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "timeout",
+      "description": "Per-model attempt timeout",
+      "input_schema": {
+        "required": [
+          "model"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "efficiency",
+      "description": "effScore + efficiency ordering of lanes/models",
+      "input_schema": {
+        "required": [
+          "lanes"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "free_catalog",
+      "description": "OpenRouter free-model catalog filter",
+      "input_schema": {
+        "required": [
+          "payload"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "pace",
+      "description": "Token-bucket pacing take/left",
+      "input_schema": {
+        "required": [
+          "name",
+          "now_ms"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "classify_sig",
+      "description": "Failure signature classification",
+      "input_schema": {
+        "required": [
+          "msg"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "pin",
+      "description": "Explicit model pin parsing",
+      "input_schema": {
+        "required": [
+          "model",
+          "lanes"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "validate_kv_lane",
+      "description": "KV lane record validation",
+      "input_schema": {
+        "required": [
+          "kv"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "tokens_of",
+      "description": "Usage token extraction",
+      "input_schema": {
+        "required": [
+          "data"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "week_start",
+      "description": "Monday 00:00 UTC week start",
+      "input_schema": {
+        "required": [
+          "ts_ms"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

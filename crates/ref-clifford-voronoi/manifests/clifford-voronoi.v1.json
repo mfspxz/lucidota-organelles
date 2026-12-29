@@ -1,0 +1,71 @@
+{
+  "schema_version": "1",
+  "name": "clifford-voronoi",
+  "codon": "cl",
+  "version": "1.0.0",
+  "description": "Reference Clifford-algebra Voronoi organelle (ALGOS distilled/clifford_voronoi.py port)",
+  "contracts": [
+    {
+      "op": "product",
+      "description": "Geometric/inner/outer product + reverse/grade",
+      "input_schema": {
+        "required": [
+          "a",
+          "b"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "distance",
+      "description": "MV Euclidean distance + nearest seed",
+      "input_schema": {
+        "required": [
+          "point",
+          "seeds"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "partition",
+      "description": "Voronoi partition by MV distance",
+      "input_schema": {
+        "required": [
+          "points",
+          "seeds"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "rotate",
+      "description": "Rotor rotate point toward target",
+      "input_schema": {
+        "required": [
+          "v",
+          "target",
+          "angle"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

@@ -44,6 +44,8 @@ pub enum ComposeError {
     BadKeyMaterial,
     #[error("signature does not verify — artifact was altered or signed by another key")]
     SignatureInvalid,
+    #[error("signer is not the pinned trust root for this role")]
+    UnpinnedSigner,
 }
 
 /// A pt-forged gate verdict signed by a pt-keystore role key.
@@ -61,6 +63,16 @@ pub struct SignedVerdict {
 
 /// Run nothing, change nothing: take a verdict the gate already produced
 /// and sign it with a keystore key.
+///
+/// DEPRECATED (Q10 consumer audit 2026-12-26): zero production
+/// consumers estate-wide (only this crate's tests and frozen
+/// snapshots of it). The legacy form binds no purpose/caller/op/
+/// expiry, so a signature replays across contexts. Use
+/// [`sign_verdict_bound`] + [`verify_signed_verdict_bound_pinned`].
+#[deprecated(
+    since = "1.0.0",
+    note = "unbound verdict signature replays across contexts; use sign_verdict_bound"
+)]
 pub fn sign_verdict(
     ks: &Keystore,
     role: KeyRole,
@@ -81,6 +93,17 @@ pub fn sign_verdict(
 /// enclosed pubkey over the exact enclosed bytes; only then is the
 /// verdict parsed and returned. A tampered verdict fails here, not at
 /// some later consumer.
+///
+/// DEPRECATED (Q10): self-asserted signer pubkey, no pinned trust
+/// root, no binding/freshness check — a widened-scope verdict minted
+/// anywhere verifies here. Authorization must use
+/// [`verify_signed_verdict_bound_pinned`] (host form: the `vc`
+/// organelle's `verify_signed_verdict_bound` op). Zero production
+/// consumers found estate-wide 2026-12-26.
+#[deprecated(
+    since = "1.0.0",
+    note = "unpinned, unbound verification; use verify_signed_verdict_bound_pinned"
+)]
 pub fn verify_signed_verdict(sv: &SignedVerdict) -> Result<GateVerdict, ComposeError> {
     let pk_bytes: [u8; 32] = hex::decode(&sv.signer_pubkey)
         .map_err(|e| ComposeError::BadHex(e.to_string()))?
@@ -125,4 +148,256 @@ pub fn verified_context(
         kernel_signature_valid: valid,
         confirmations,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Domain-separated bound verdicts (Wave 2 row 30)
+//
+// Legacy `sign_verdict` signs verdict bytes only: no purpose, epoch,
+// freshness, caller, operation, or state digest — a valid signature
+// replays across contexts. The bound form signs a domain-separated,
+// length-prefixed payload binding all of those; verification checks
+// the expected context and expiry BEFORE parsing the verdict.
+// Legacy functions are #[deprecated] (Q10: zero production consumers
+// estate-wide); new callers use
+// the bound form. Signer enrollment pinning is rows 5/47/295.
+// ---------------------------------------------------------------------------
+
+pub const BOUND_DOMAIN: &str = "lucidota/verified-context/v1";
+
+/// Context a bound verdict is issued for. Every field is inside the
+/// signature; changing any of them invalidates it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerdictBinding {
+    pub purpose: String,
+    pub epoch: u64,
+    pub issued_at: u64,
+    pub expires_at: u64,
+    pub caller: String,
+    pub operation: String,
+    /// Hex digest of the state the verdict was issued against.
+    pub state_digest: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedVerdictBound {
+    pub binding: VerdictBinding,
+    pub verdict_json: String,
+    pub signer_role: KeyRole,
+    pub signer_pubkey: String,
+    pub signature: String,
+}
+
+fn bound_payload(binding: &VerdictBinding, role: KeyRole, verdict_json: &str) -> Vec<u8> {
+    fn field(out: &mut Vec<u8>, bytes: &[u8]) {
+        out.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+        out.extend_from_slice(bytes);
+    }
+    let mut out = Vec::new();
+    field(&mut out, BOUND_DOMAIN.as_bytes());
+    field(&mut out, binding.purpose.as_bytes());
+    field(&mut out, &binding.epoch.to_be_bytes());
+    field(&mut out, &binding.issued_at.to_be_bytes());
+    field(&mut out, &binding.expires_at.to_be_bytes());
+    field(&mut out, binding.caller.as_bytes());
+    field(&mut out, binding.operation.as_bytes());
+    field(&mut out, binding.state_digest.as_bytes());
+    field(&mut out, format!("{role:?}").as_bytes());
+    field(&mut out, verdict_json.as_bytes());
+    out
+}
+
+/// A binding is an authorization scope, not a label (Lane C row 30):
+/// empty purpose/caller/operation, a non-digest state binding, or an
+/// empty validity window would silently widen what a signed verdict
+/// can authorize. Enforced at mint AND verify AND host enrollment —
+/// previously only enrollment checked, so a signer could mint (and
+/// the unpinned verifier accept) a widened-scope verdict.
+fn validate_binding(binding: &VerdictBinding) -> Result<(), ComposeError> {
+    if binding.expires_at <= binding.issued_at {
+        return Err(ComposeError::Serde(
+            "binding expires_at must exceed issued_at".into(),
+        ));
+    }
+    for (field, value) in [
+        ("purpose", &binding.purpose),
+        ("caller", &binding.caller),
+        ("operation", &binding.operation),
+    ] {
+        if value.trim().is_empty() {
+            return Err(ComposeError::Serde(format!(
+                "binding {field} must be non-empty"
+            )));
+        }
+    }
+    let digest = hex::decode(binding.state_digest.trim())
+        .map_err(|e| ComposeError::BadHex(e.to_string()))?;
+    if digest.len() != 32 {
+        return Err(ComposeError::Serde(
+            "binding state_digest must be 64 hex chars (32 bytes)".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub fn sign_verdict_bound(
+    ks: &Keystore,
+    role: KeyRole,
+    binding: VerdictBinding,
+    verdict: &GateVerdict,
+) -> Result<SignedVerdictBound, ComposeError> {
+    validate_binding(&binding)?;
+    let verdict_json =
+        serde_json::to_string(verdict).map_err(|e| ComposeError::Serde(e.to_string()))?;
+    let sig = ks.sign(role, &bound_payload(&binding, role, &verdict_json))?;
+    Ok(SignedVerdictBound {
+        binding,
+        verdict_json,
+        signer_role: role,
+        signer_pubkey: hex::encode(ks.pubkey(role)?.to_bytes()),
+        signature: hex::encode(sig.to_bytes()),
+    })
+}
+
+/// Verify a bound verdict for exactly `expected` context at `now`.
+/// Wrong purpose/caller/operation/state/epoch, expiry, or a tampered
+/// binding field all refuse before the verdict is parsed.
+pub fn verify_signed_verdict_bound(
+    sv: &SignedVerdictBound,
+    expected: &VerdictBinding,
+    now: u64,
+) -> Result<GateVerdict, ComposeError> {
+    validate_binding(&sv.binding)?;
+    validate_binding(expected)?;
+    if &sv.binding != expected {
+        return Err(ComposeError::SignatureInvalid);
+    }
+    if now < sv.binding.issued_at || now >= sv.binding.expires_at {
+        return Err(ComposeError::SignatureInvalid);
+    }
+    let pk_bytes: [u8; 32] = hex::decode(&sv.signer_pubkey)
+        .map_err(|e| ComposeError::BadHex(e.to_string()))?
+        .as_slice()
+        .try_into()
+        .map_err(|_| ComposeError::BadKeyMaterial)?;
+    let sig_bytes: [u8; 64] = hex::decode(&sv.signature)
+        .map_err(|e| ComposeError::BadHex(e.to_string()))?
+        .as_slice()
+        .try_into()
+        .map_err(|_| ComposeError::BadKeyMaterial)?;
+    let vk = VerifyingKey::from_bytes(&pk_bytes).map_err(|_| ComposeError::BadKeyMaterial)?;
+    let sig = Signature::from_bytes(&sig_bytes);
+    vk.verify(
+        &bound_payload(&sv.binding, sv.signer_role, &sv.verdict_json),
+        &sig,
+    )
+    .map_err(|_| ComposeError::SignatureInvalid)?;
+    serde_json::from_str(&sv.verdict_json).map_err(|e| ComposeError::Serde(e.to_string()))
+}
+
+/// Authenticated bound verification (Wave 3 row 30): the enclosed
+/// pubkey is NEVER trusted. The HOST pins the enrolled signer pubkey
+/// (hex) + role out-of-band; a self-signed verdict from any other key
+/// refuses as `UnpinnedSigner` before signature/context checks.
+/// This is the only form consumers may use for authorization.
+///
+/// OP-BOUNDARY LAW (Wave 4 row 30): `expected`, `now`, `pinned_role`
+/// and `pinned_pubkey_hex` are host trust decisions. They must come
+/// from host config / trust store (see [`HostVerdictTrust`]), NEVER
+/// from op/caller input — a caller who supplies the pin can self-pin
+/// its own key, choose a binding matching its forgery, and pick a
+/// `now` inside the validity window, and every check passes.
+pub fn verify_signed_verdict_bound_pinned(
+    sv: &SignedVerdictBound,
+    expected: &VerdictBinding,
+    now: u64,
+    pinned_role: KeyRole,
+    pinned_pubkey_hex: &str,
+) -> Result<GateVerdict, ComposeError> {
+    if sv.signer_role != pinned_role
+        || !sv
+            .signer_pubkey
+            .eq_ignore_ascii_case(pinned_pubkey_hex.trim())
+    {
+        return Err(ComposeError::UnpinnedSigner);
+    }
+    verify_signed_verdict_bound(sv, expected, now)
+}
+
+/// Host-side trust store for bound-verdict verification (Wave 4
+/// row 30 op boundary). Constructed by the HOST at wiring time from
+/// its own config/enrollment — pinned role, pinned pubkey, expected
+/// binding, and the clock all live here, so the op surface accepts
+/// only the signed verdict itself and a caller has no field through
+/// which to self-pin, rebind, or time-travel.
+#[derive(Debug, Clone)]
+pub struct HostVerdictTrust {
+    pinned_role: KeyRole,
+    pinned_pubkey_hex: String,
+    expected_binding: VerdictBinding,
+    clock: fn() -> u64,
+}
+
+fn system_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+impl HostVerdictTrust {
+    /// Enroll a trust root with the host system clock. The pubkey is
+    /// validated as 32-byte hex and the binding window as non-empty
+    /// at enrollment, not per call.
+    pub fn new(
+        pinned_role: KeyRole,
+        pinned_pubkey_hex: impl Into<String>,
+        expected_binding: VerdictBinding,
+    ) -> Result<Self, ComposeError> {
+        Self::with_clock(
+            pinned_role,
+            pinned_pubkey_hex,
+            expected_binding,
+            system_now_secs,
+        )
+    }
+
+    /// As [`HostVerdictTrust::new`] with a host-supplied clock (the
+    /// host's time source — still never caller input).
+    pub fn with_clock(
+        pinned_role: KeyRole,
+        pinned_pubkey_hex: impl Into<String>,
+        expected_binding: VerdictBinding,
+        clock: fn() -> u64,
+    ) -> Result<Self, ComposeError> {
+        let pinned_pubkey_hex = pinned_pubkey_hex.into();
+        let pk: [u8; 32] = hex::decode(pinned_pubkey_hex.trim())
+            .map_err(|e| ComposeError::BadHex(e.to_string()))?
+            .as_slice()
+            .try_into()
+            .map_err(|_| ComposeError::BadKeyMaterial)?;
+        VerifyingKey::from_bytes(&pk).map_err(|_| ComposeError::BadKeyMaterial)?;
+        validate_binding(&expected_binding)?;
+        Ok(Self {
+            pinned_role,
+            pinned_pubkey_hex,
+            expected_binding,
+            clock,
+        })
+    }
+
+    pub fn expected_binding(&self) -> &VerdictBinding {
+        &self.expected_binding
+    }
+
+    /// Verify against the enrolled pin/binding at host time.
+    pub fn verify(&self, sv: &SignedVerdictBound) -> Result<GateVerdict, ComposeError> {
+        verify_signed_verdict_bound_pinned(
+            sv,
+            &self.expected_binding,
+            (self.clock)(),
+            self.pinned_role,
+            &self.pinned_pubkey_hex,
+        )
+    }
 }

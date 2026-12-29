@@ -25,26 +25,33 @@
 
 use organelle_manifest::painprev;
 use organelle_manifest::{
-    canonical_json, hash_value, sha256_hex, utc_now_iso, validate_annotations,
-    validate_manifest_json, ContractAnnotations, ExecutionModel, ManifestAnnotations,
-    ManifestError, MutationClass, OrganelleManifest, ToolIdentity, ToolIdentityPin, Transport,
-    Valence,
+    canonical_json_checked, canonical_total_value, hash_value_checked, hash_value_total,
+    sha256_hex, utc_now_iso, validate_annotations, validate_manifest_json, ContractAnnotations,
+    ExecutionModel, ManifestAnnotations, ManifestError, MutationClass, OrganelleManifest,
+    ToolIdentity, ToolIdentityPin, Transport, Valence,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, RwLock,
 };
 
+mod chat;
+pub use chat::{ChatRecord, ChatTurn};
 mod authority;
-pub use authority::{GrantAuthority, GrantError, GrantErrorKind, VerifiedGrant};
+pub use authority::{
+    FileReplayStore, GrantAuthority, GrantError, GrantErrorKind, MemoryReplayStore, ReplayStore,
+    VerifiedGrant,
+};
 mod policy;
 pub use policy::{EgressPolicy, HostPattern};
 mod receipt_log;
-pub use receipt_log::{EffectStateLog, HostEffectState, ReceiptAnchor, RecoveryOutcome};
+pub use receipt_log::{
+    quarantine_path, EffectStateLog, HostEffectState, ReceiptAnchor, RecoveryOutcome,
+};
 
 // ---------------------------------------------------------------------------
 // Organelle trait (the protein side of the membrane)
@@ -366,6 +373,10 @@ pub struct Receipt {
     /// pre-F3 receipt ids recompute exactly).
     #[serde(default)]
     pub typed_outcome: Option<Value>,
+    /// Per-message attribution for hosted chat. Omit entirely for older
+    /// records and unrelated calls, preserving their byte and ID contracts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<ChatRecord>,
     /// Previous receipt id, or "GENESIS".
     pub prev: String,
     pub note: Option<String>,
@@ -391,11 +402,27 @@ impl Receipt {
         if let Some(t) = &self.typed_outcome {
             body["typed_outcome"] = t.clone();
         }
+        if let Some(chat) = &self.chat {
+            body["chat"] = serde_json::json!(chat);
+        }
         body
     }
 
-    fn compute_id(&self) -> String {
-        sha256_hex(canonical_json(&self.body_json()).as_bytes())
+    /// Recompute the content-addressed id from the canonical body.
+    /// Public so an offline verifier consumer (e2e-consumer `verify`)
+    /// can check a durable ORL1 record without trusting the host
+    /// process (spec F5/row 229). Golden-vector pinned downstream.
+    pub fn compute_id(&self) -> String {
+        // Body fields are strings/ints by construction; the one
+        // arbitrary field (typed_outcome) is total-encoded at
+        // attach time (wave6), so new receipts are in-domain.
+        // Legacy receipts carrying a raw float typed_outcome still
+        // recompute here for old-chain verification only.
+        sha256_hex(
+            canonical_json_checked(&self.body_json())
+                .unwrap_or_else(|_| organelle_manifest::canonical_json(&self.body_json()))
+                .as_bytes(),
+        )
     }
 }
 
@@ -595,6 +622,15 @@ struct HostInner {
     /// pair. Freshness is per registered version: a newly registered
     /// version starts fresh (its store is the new instance's).
     state_fresh: HashSet<(String, String)>,
+    /// F6: canonical paths of host-owned audit infrastructure
+    /// (receipt log, effect log, durable replay store + quarantine
+    /// sidecars). Organelle writes resolving to these are denied in
+    /// `approve_write_path*` even under an approved root with a
+    /// legitimate grant: a `ledger.write` holder must not append
+    /// into the audit logs it is audited by.
+    protected_paths: Vec<PathBuf>,
+    /// F2: durable replay store attached (startup-only, once).
+    durable_replay: bool,
 }
 
 /// F6-H4: removes the typed-outcome stash entry for one trace id
@@ -671,6 +707,8 @@ impl Host {
                 annotations: Vec::new(),
                 surfaces: painprev::SurfaceRegistry::new(),
                 state_fresh: HashSet::new(),
+                protected_paths: Vec::new(),
+                durable_replay: false,
             }),
         })
     }
@@ -721,6 +759,75 @@ impl Host {
         id
     }
 
+    /// Group-commit emission (row 4): emit a batch of receipt shells
+    /// as one durable group via `ReceiptLog::append_batch` — frames
+    /// stream unsynced, ONE `sync_all` commits the group, and ids
+    /// are returned (acknowledged) ONLY after that covering sync,
+    /// so an acked batch id is exactly as durable as an
+    /// `emit_receipt` id. `seq`/`prev`/`id` are assigned here, in
+    /// batch order, overwriting whatever the shells carry — the
+    /// chain is host-owned, callers supply content only.
+    ///
+    /// Denial/failure semantics:
+    /// - Empty batch: `Err`, nothing written, host unharmed (an ack
+    ///   covering nothing would be a vacuous truth).
+    /// - No receipt log attached: ids are process-integrity only,
+    ///   identical to `emit_receipt` without persistence.
+    /// - Log append/sync failure: NO ids are acked and the host
+    ///   panics while holding the write lock, poisoning itself —
+    ///   the same fail-closed posture as `emit_receipt`, because
+    ///   frames before the failing record may already be in the
+    ///   file unacked; continuing would reuse their seq/prev and
+    ///   fork the chain. Restart and reconcile against recovery
+    ///   (complete unacked frames may be present; they were never
+    ///   acknowledged).
+    pub fn emit_receipts_batch(&self, mut shells: Vec<Receipt>) -> Result<Vec<String>, String> {
+        if shells.iter().any(|r| r.chat.is_some()) {
+            return Err("chat attribution is issued only by host dispatch".into());
+        }
+        if shells.is_empty() {
+            return Err("emit_receipts_batch: empty batch — nothing to acknowledge".to_string());
+        }
+        let mut inner = self.inner.write().unwrap();
+        let mut prev = inner
+            .receipts
+            .last()
+            .map(|p| p.id.clone())
+            .unwrap_or_else(|| "GENESIS".to_string());
+        for r in &mut shells {
+            inner.receipt_seq += 1;
+            r.seq = inner.receipt_seq;
+            r.prev = prev;
+            r.id = r.compute_id();
+            prev = r.id.clone();
+        }
+        if let Some(log) = inner.receipt_log.as_mut() {
+            match log.append_batch(&shells) {
+                Ok(ack) => {
+                    // Ack only what the covering sync made durable:
+                    // the ack must cover exactly this batch, head
+                    // included, or the audit trail is lying.
+                    if ack.count != shells.len()
+                        || ack.head_id != shells.last().unwrap().id
+                    {
+                        panic!(
+                            "receipt log batch ack mismatch (count {} vs {}, head {}): refusing to serve without a durable audit trail",
+                            ack.count,
+                            shells.len(),
+                            ack.head_id
+                        );
+                    }
+                }
+                Err(e) => panic!(
+                    "receipt log batch append failed ({e}): no batch ids acknowledged; refusing to serve without a durable audit trail"
+                ),
+            }
+        }
+        let ids: Vec<String> = shells.iter().map(|r| r.id.clone()).collect();
+        inner.receipts.extend(shells);
+        Ok(ids)
+    }
+
     /// Build a receipt shell from the invocation binding established
     /// pre-execution (P1): the receipt carries the bound tuple, it never
     /// re-derives identity, version, or capabilities.
@@ -744,10 +851,11 @@ impl Host {
             caller: binding.caller.clone(),
             granted_capabilities: binding.granted_capabilities.clone(),
             transport: binding.transport,
-            input_hash: hash_value(input),
+            input_hash: hash_value_total(input),
             output_hash,
             verdict,
             valence,
+            chat: None,
             typed_outcome: None,
             prev: String::new(),
             note,
@@ -883,6 +991,7 @@ impl Host {
                 }
             }
         }
+        Self::protect_path(&mut inner, &path);
         Ok(recovery.outcome)
     }
 
@@ -918,6 +1027,9 @@ impl Host {
     /// in handle, or confirm failure). They are the reconciliation
     /// queue; the caller decides whether serving may start with them
     /// outstanding. This method does not reconcile or re-execute them.
+    /// A torn tail repaired during recovery is surfaced separately
+    /// via [`Host::effect_log_recovered_torn_bytes`] (row 227), and
+    /// its bytes are preserved in the quarantine sidecar.
     pub fn enable_effect_log(&self, raw: &str) -> Result<Vec<String>, String> {
         // Patch 0009: check-before-open under the write lock, as
         // enable_receipt_log. Also seed effect_seq past every
@@ -936,6 +1048,7 @@ impl Host {
         let unknown = log.unknown_keys();
         inner.effect_seq = inner.effect_seq.max(log.max_host_seq());
         inner.effect_log = Some(log);
+        Self::protect_path(&mut inner, &path);
         Ok(unknown)
     }
 
@@ -947,6 +1060,53 @@ impl Host {
             .effect_log
             .as_ref()
             .map(|l| l.path.clone())
+    }
+
+    /// F6: register a host-owned path as protected from organelle
+    /// writes (exact canonical path + `.quarantine` sidecar).
+    fn protect_path(inner: &mut HostInner, path: &Path) {
+        for cand in [path.to_path_buf(), receipt_log::quarantine_path(path)] {
+            if !inner.protected_paths.contains(&cand) {
+                inner.protected_paths.push(cand);
+            }
+        }
+    }
+
+    /// F2: attach the durable single-use replay store at `raw`
+    /// (under an approved write root). Startup-only, once, before
+    /// serving: spent jtis then survive restart under a stable
+    /// grant key. The path becomes F6-protected. Refuses a second
+    /// attach rather than silently swapping stores mid-flight.
+    pub fn enable_durable_replay(&self, raw: &str) -> Result<PathBuf, String> {
+        let mut inner = self.inner.write().unwrap();
+        if inner.durable_replay {
+            return Err("durable replay store already enabled".to_string());
+        }
+        let path = policy::resolve_write_path(&inner.write_roots, raw)?;
+        let store = authority::FileReplayStore::open(&path)
+            .map_err(|e| format!("replay store open {}: {e}", path.display()))?;
+        inner.authority.set_replay_store(Box::new(store));
+        inner.durable_replay = true;
+        Self::protect_path(&mut inner, &path);
+        Ok(path)
+    }
+
+    /// Whether the durable replay store is attached (F2).
+    pub fn durable_replay_enabled(&self) -> bool {
+        self.inner.read().unwrap().durable_replay
+    }
+
+    /// Torn-tail bytes effect-log recovery quarantined + truncated
+    /// at attach (row 227; 0 = clean or log not enabled — the
+    /// latter is visible via [`Host::effect_log_path`]).
+    pub fn effect_log_recovered_torn_bytes(&self) -> u64 {
+        self.inner
+            .read()
+            .unwrap()
+            .effect_log
+            .as_ref()
+            .map(|l| l.recovered_torn_tail_bytes())
+            .unwrap_or(0)
     }
 
     /// UNKNOWN effect keys currently outstanding (reserved, never
@@ -1282,7 +1442,7 @@ impl Host {
             ReceiptKind::Registration,
             &binding,
             &manifest_value,
-            hash_value(&manifest_value),
+            hash_value_total(&manifest_value),
             CallVerdict::Ok,
             Valence::Proven,
             Some(format!("registered {name} {version}")),
@@ -1636,6 +1796,28 @@ impl Host {
         // the handler does NOT run — executing unreserved is exactly
         // the gap this closes. Denied/rejected calls never reach here
         // and reserve nothing (no effect attempted).
+        // Bind the admitted caller, never an identity from an input message.
+        // Check continuity before any provider call or effect reservation.
+        let mut chat = if binding.op == "chat" && matches!(binding.codon.as_str(), "mc" | "ml") {
+            Some(ChatRecord::begin(self, ctx, &input).map_err(|reason| {
+                let receipt_id = self.emit_receipt(Self::receipt_shell(
+                    ReceiptKind::Invocation,
+                    &binding,
+                    &input,
+                    format!("rejected:{reason}"),
+                    CallVerdict::Rejected,
+                    Valence::Candidate,
+                    Some(reason.clone()),
+                ));
+                CallError {
+                    verdict: CallVerdict::Rejected,
+                    reason,
+                    receipt_id,
+                }
+            })?)
+        } else {
+            None
+        };
         let effect_key = match self.reserve_effect(&binding, ctx) {
             Ok(key) => key,
             Err(reason) => {
@@ -1655,21 +1837,51 @@ impl Host {
                 });
             }
         };
+        let mut panic_payload: Option<Box<dyn std::any::Any + Send>> = None;
         let (mut verdict, mut output_hash, mut valence, mut note, mut result): (
             CallVerdict,
             String,
             Valence,
             Option<String>,
             Result<Value, CallError>,
-        ) = match rc.organelle.handle(ctx, self, &binding.op, input.clone()) {
-            Ok(output) => (
+        ) = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rc.organelle.handle(ctx, self, &binding.op, input.clone())
+        })) {
+            // Row 2 receipt-omission sweep, adjudicated against
+            // M40-E2: a panic mid-effect means outcome UNKNOWN, never
+            // Failed/Disproven, and the panic must propagate. When an
+            // effect-reserve UNKNOWN marker exists it carries the
+            // truth (no receipt, no confirm); when none exists, one
+            // Candidate-valence receipt is emitted before resuming
+            // the unwind, so no exit path is silent.
+            Err(payload) => {
+                let msg = payload
+                    .downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "non-string panic payload".to_string());
+                let reason = format!("handler panicked: {msg}");
+                panic_payload = Some(payload);
+                (
+                    CallVerdict::Failed,
+                    "failed:panic".to_string(),
+                    Valence::Candidate,
+                    Some(reason.clone()),
+                    Err(CallError {
+                        verdict: CallVerdict::Failed,
+                        reason,
+                        receipt_id: String::new(),
+                    }),
+                )
+            }
+            Ok(Ok(output)) => (
                 CallVerdict::Ok,
-                hash_value(&output),
+                hash_value_total(&output),
                 rc.manifest.authority.declared_valence,
                 None,
                 Ok(output),
             ),
-            Err(e) => (
+            Ok(Err(e)) => (
                 CallVerdict::Failed,
                 format!("failed:{}", e.code),
                 Valence::Disproven,
@@ -1771,9 +1983,25 @@ impl Host {
             note,
         );
         if verdict == CallVerdict::Ok {
-            receipt.typed_outcome = typed_outcome;
+            // Wave6: total-encode so the receipt-id preimage is
+            // always in the canonical number domain, even if a
+            // typed adapter recorded float provenance values.
+            receipt.typed_outcome = typed_outcome.map(|t| canonical_total_value(&t));
         }
-        let receipt_id = self.emit_receipt(receipt);
+        if let (Some(record), Ok(output)) = (&mut chat, &result) {
+            record.finish(output);
+        }
+        receipt.chat = chat;
+        let receipt_id = if panic_payload.is_some() && effect_key.is_some() {
+            // UNKNOWN marker carries the truth; a receipt here would
+            // falsely resolve the effect. Propagate below.
+            String::new()
+        } else {
+            self.emit_receipt(receipt)
+        };
+        if let Some(payload) = panic_payload {
+            std::panic::resume_unwind(payload);
+        }
         // M40-E2 confirm-after-receipt: bind the effect state to the
         // durable receipt id. If confirm cannot be made durable, the
         // UNKNOWN marker remains (the honest state) and a successful
@@ -2491,7 +2719,8 @@ impl Host {
             ReceiptKind::ProfileActivate,
             &binding,
             &serde_json::json!({"profile": name, "codons": codons}),
-            hash_value(&serde_json::json!(codons)),
+            hash_value_checked(&serde_json::json!(codons))
+                .expect("codon names are canonical strings"),
             CallVerdict::Ok,
             Valence::Proven,
             Some(format!("activated profile \"{name}\" (was {prev:?})")),
@@ -2572,7 +2801,8 @@ impl Host {
             ReceiptKind::RouteChange,
             &binding,
             &serde_json::json!({"policy": format!("{policy:?}")}),
-            hash_value(&serde_json::json!(format!("{policy:?}"))),
+            hash_value_checked(&serde_json::json!(format!("{policy:?}")))
+                .expect("policy rendering is a canonical string"),
             CallVerdict::Ok,
             Valence::Proven,
             Some(format!("route for {codon}: {prev:?} -> {policy:?}")),
@@ -2639,8 +2869,18 @@ impl HostRef for Host {
     }
 
     fn approve_write_path(&self, raw: &str) -> Result<PathBuf, OrganelleError> {
-        let roots = self.inner.read().unwrap().write_roots.clone();
-        policy::resolve_write_path(&roots, raw).map_err(OrganelleError::denied)
+        let (roots, protected) = {
+            let inner = self.inner.read().unwrap();
+            (inner.write_roots.clone(), inner.protected_paths.clone())
+        };
+        let resolved = policy::resolve_write_path(&roots, raw).map_err(OrganelleError::denied)?;
+        if protected.contains(&resolved) {
+            return Err(OrganelleError::denied(format!(
+                "write denied: {} is a protected host audit path (F6)",
+                resolved.display()
+            )));
+        }
+        Ok(resolved)
     }
 
     fn approve_write_path_for(&self, caller: &str, raw: &str) -> Result<PathBuf, OrganelleError> {
@@ -2655,8 +2895,21 @@ impl HostRef for Host {
                 .collect();
             (inner.write_roots.clone(), own, foreign)
         };
-        policy::resolve_write_path_scoped(&global, own.as_deref(), &foreign, raw)
-            .map_err(OrganelleError::denied)
+        let resolved = policy::resolve_write_path_scoped(&global, own.as_deref(), &foreign, raw)
+            .map_err(OrganelleError::denied)?;
+        if self
+            .inner
+            .read()
+            .unwrap()
+            .protected_paths
+            .contains(&resolved)
+        {
+            return Err(OrganelleError::denied(format!(
+                "write denied: {} is a protected host audit path (F6)",
+                resolved.display()
+            )));
+        }
+        Ok(resolved)
     }
 
     fn approve_egress(&self, url: &str) -> Result<(), OrganelleError> {
@@ -2955,7 +3208,7 @@ mod tests {
         let r = rs.last().unwrap();
         assert_eq!(r.verdict, CallVerdict::Ok);
         assert_eq!(r.codon, "te");
-        assert_eq!(r.output_hash, hash_value(&out.output));
+        assert_eq!(r.output_hash, hash_value_total(&out.output));
         assert!(!r.id.is_empty());
         // P1: the result carries the EXACT receipt id of this invocation —
         // no global "latest receipt" read is needed or used.
@@ -3216,6 +3469,98 @@ mod tests {
         // Recompute: same body -> same id.
         let again = r.compute_id();
         assert_eq!(again, r.id);
+    }
+
+    #[test]
+    fn emit_receipts_batch_differential_vs_individual_append() {
+        // Row 4: group commit through the host must be
+        // indistinguishable from per-receipt emission — same ids,
+        // same seq/prev chain, same head, byte-identical log file —
+        // differing only in sync count. Identical shells (fixed ts)
+        // into two fresh hosts with durable logs.
+        fn shell(i: usize) -> Receipt {
+            Receipt {
+                id: String::new(),
+                ts: "2026-01-01T00:00:00Z".to_string(),
+                seq: 0,
+                kind: ReceiptKind::Checkpoint,
+                codon: "te".to_string(),
+                op: format!("batch-{i}"),
+                manifest_version: "1.0.0".to_string(),
+                caller: "test".to_string(),
+                granted_capabilities: Vec::new(),
+                transport: None,
+                input_hash: "in".to_string(),
+                output_hash: "out".to_string(),
+                verdict: CallVerdict::Ok,
+                valence: Valence::Candidate,
+                chat: None,
+                typed_outcome: None,
+                prev: String::new(),
+                note: Some(format!("n{i}")),
+            }
+        }
+        fn host_with_log(tag: &str) -> (Arc<Host>, PathBuf) {
+            let dir =
+                std::env::temp_dir().join(format!("org-host-batch-{}-{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let host = Host::new();
+            host.set_write_roots(vec![dir.clone()]).unwrap();
+            let log = dir.join("receipts.log");
+            let outcome = host.enable_receipt_log(log.to_str().unwrap()).unwrap();
+            assert_eq!(outcome, RecoveryOutcome::Fresh);
+            (host, dir)
+        }
+        let shells: Vec<Receipt> = (0..16).map(shell).collect();
+
+        let (individual, dir_a) = host_with_log("individual");
+        // Empty batch is a denial, not a vacuous ack, and writes nothing.
+        assert!(individual.emit_receipts_batch(Vec::new()).is_err());
+        assert!(individual.receipts().is_empty());
+        let ids_a: Vec<String> = shells
+            .iter()
+            .cloned()
+            .map(|r| individual.emit_receipt(r))
+            .collect();
+
+        let (batch, dir_b) = host_with_log("batch");
+        let ids_b = batch.emit_receipts_batch(shells).unwrap();
+
+        assert_eq!(ids_a, ids_b, "batch ack ids == individual ids");
+        let chain = |h: &Host| {
+            h.receipts()
+                .iter()
+                .map(|r| (r.seq, r.prev.clone(), r.id.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(chain(&individual), chain(&batch));
+        assert_eq!(
+            individual.last_receipt().unwrap().id,
+            batch.last_receipt().unwrap().id,
+            "identical chain head"
+        );
+        assert_eq!(individual.verify_chain().unwrap(), 16);
+        assert_eq!(batch.verify_chain().unwrap(), 16);
+        assert_eq!(
+            std::fs::read(dir_a.join("receipts.log")).unwrap(),
+            std::fs::read(dir_b.join("receipts.log")).unwrap(),
+            "durable log bytes identical: batch framing == append framing"
+        );
+        // Both logs reload clean with the same head (acked = durable).
+        drop(individual);
+        drop(batch);
+        for dir in [&dir_a, &dir_b] {
+            let host = Host::new();
+            host.set_write_roots(vec![dir.clone()]).unwrap();
+            let outcome = host
+                .enable_receipt_log(dir.join("receipts.log").to_str().unwrap())
+                .unwrap();
+            assert_eq!(outcome, RecoveryOutcome::Loaded { count: 16 });
+            assert_eq!(host.last_receipt().unwrap().id, *ids_a.last().unwrap());
+        }
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
     }
 
     #[test]

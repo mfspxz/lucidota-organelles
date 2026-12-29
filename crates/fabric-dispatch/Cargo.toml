@@ -2,7 +2,7 @@
 name = "fabric-dispatch"
 version = "0.1.0"
 edition = "2021"
-license = "MIT"
+license = "Apache-2.0"
 description = "Dispatcher and runtime for the dispatch fabric (T061-T070)"
 
 [dependencies]
@@ -15,3 +15,7 @@ fs2 = "0.4.3"
 sha2 = "0.10"
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "time", "macros"] }
+# de organelle surface (rows 49/50): host membrane + manifest only;
+# no cycle (organelle-host does not depend on fabric-dispatch).
+organelle-host = { workspace = true }
+organelle-manifest = { workspace = true }

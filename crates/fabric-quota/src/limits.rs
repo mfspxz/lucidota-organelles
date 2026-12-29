@@ -4,8 +4,8 @@
 //! limits independently. Unknown limits remain unknown (`None`), never
 //! defaulted or invented.
 //!
-//! Worker Q1: replace the `todo!()` bodies with production implementations.
-//! Public signatures are frozen; add private helpers freely.
+//! Production implementation; unknown limits stay unknown (fail closed
+//! at reservation/admission call sites, never invented here).
 
 use serde::{Deserialize, Serialize};
 

@@ -1,0 +1,15 @@
+[package]
+name = "babel"
+version = "0.1.0"
+edition = "2021"
+license = "Unlicense"
+description = "Vendored babel (registry row 184): deterministic metamorphic representation testing engine (std-only)"
+
+[features]
+membrane = ["dep:organelle-host", "dep:organelle-manifest", "dep:serde_json"]
+
+[dependencies]
+ontology-core = { path = "../ontology-core" }
+serde_json = { workspace = true, optional = true }
+organelle-host = { workspace = true, optional = true }
+organelle-manifest = { workspace = true, optional = true }

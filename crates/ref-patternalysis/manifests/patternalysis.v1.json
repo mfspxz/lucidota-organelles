@@ -1,0 +1,67 @@
+{
+  "schema_version": "1",
+  "name": "patternalysis",
+  "codon": "pa",
+  "version": "1.0.0",
+  "description": "Reference Groq patternalysis lens/digest kernel (scripts/groq_patternalysis.py port)",
+  "contracts": [
+    {
+      "op": "digest",
+      "description": "Noise-filter findings and build digest",
+      "input_schema": {
+        "required": [
+          "rows"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "lenses",
+      "description": "The 20 analysis lenses",
+      "input_schema": {
+        "required": [],
+        "type": "object"
+      }
+    },
+    {
+      "op": "payload",
+      "description": "Chat payload for one lens",
+      "input_schema": {
+        "required": [
+          "lens_index",
+          "real_count",
+          "digest"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "retry_policy",
+      "description": "429/403/503 retry sleep policy",
+      "input_schema": {
+        "required": [
+          "attempt",
+          "status"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

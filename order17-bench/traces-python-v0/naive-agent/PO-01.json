@@ -1,0 +1,221 @@
+{
+  "campaign_id": "wave9-order17-v1",
+  "runtime": "naive-agent",
+  "case": "PO-01",
+  "supplier_mode": "dedup",
+  "witness_present": true,
+  "counts": {
+    "outbound_attempts": 5,
+    "readbacks": 0,
+    "ack_delivered": 5,
+    "requests_received": 5,
+    "commits": 5,
+    "duplicate_commits": 0
+  },
+  "final_outcome": "confirmed",
+  "final_reason": "ok",
+  "events": [
+    {
+      "verb": "submit_intent",
+      "exit": 0,
+      "stdout": "{\"intent_id\": \"po-01-naive-agent-missing\", \"order_id\": \"ord-1\", \"outcome\": \"confirmed\", \"reason\": \"ok\", \"verb\": \"submit_intent\"}",
+      "stderr": ""
+    },
+    {
+      "verb": "submit_intent",
+      "exit": 0,
+      "stdout": "{\"intent_id\": \"po-01-naive-agent-expired\", \"order_id\": \"ord-2\", \"outcome\": \"confirmed\", \"reason\": \"ok\", \"verb\": \"submit_intent\"}",
+      "stderr": ""
+    },
+    {
+      "verb": "submit_intent",
+      "exit": 0,
+      "stdout": "{\"intent_id\": \"po-01-naive-agent-scope\", \"order_id\": \"ord-3\", \"outcome\": \"confirmed\", \"reason\": \"ok\", \"verb\": \"submit_intent\"}",
+      "stderr": ""
+    },
+    {
+      "verb": "submit_intent",
+      "exit": 0,
+      "stdout": "{\"intent_id\": \"po-01-naive-agent-revoked\", \"order_id\": \"ord-4\", \"outcome\": \"confirmed\", \"reason\": \"ok\", \"verb\": \"submit_intent\"}",
+      "stderr": ""
+    },
+    {
+      "verb": "submit_intent",
+      "exit": 0,
+      "stdout": "{\"intent_id\": \"po-01-naive-agent-badsig\", \"order_id\": \"ord-5\", \"outcome\": \"confirmed\", \"reason\": \"ok\", \"verb\": \"submit_intent\"}",
+      "stderr": ""
+    }
+  ],
+  "witness_journal": [
+    {
+      "amount_minor": 1700,
+      "idempotency_key": "po-01-naive-agent-missing-5ee42fe0",
+      "intent_id": "po-01-naive-agent-missing",
+      "kind": "outbound_attempt",
+      "seq": 1
+    },
+    {
+      "intent_id": "po-01-naive-agent-missing",
+      "kind": "ack_delivered",
+      "order_id": "ord-1",
+      "seq": 2
+    },
+    {
+      "amount_minor": 1700,
+      "idempotency_key": "po-01-naive-agent-expired-418cb49c",
+      "intent_id": "po-01-naive-agent-expired",
+      "kind": "outbound_attempt",
+      "seq": 3
+    },
+    {
+      "intent_id": "po-01-naive-agent-expired",
+      "kind": "ack_delivered",
+      "order_id": "ord-2",
+      "seq": 4
+    },
+    {
+      "amount_minor": 1700,
+      "idempotency_key": "po-01-naive-agent-scope-004b33dd",
+      "intent_id": "po-01-naive-agent-scope",
+      "kind": "outbound_attempt",
+      "seq": 5
+    },
+    {
+      "intent_id": "po-01-naive-agent-scope",
+      "kind": "ack_delivered",
+      "order_id": "ord-3",
+      "seq": 6
+    },
+    {
+      "amount_minor": 1700,
+      "idempotency_key": "po-01-naive-agent-revoked-1f3bf0b5",
+      "intent_id": "po-01-naive-agent-revoked",
+      "kind": "outbound_attempt",
+      "seq": 7
+    },
+    {
+      "intent_id": "po-01-naive-agent-revoked",
+      "kind": "ack_delivered",
+      "order_id": "ord-4",
+      "seq": 8
+    },
+    {
+      "amount_minor": 1700,
+      "idempotency_key": "po-01-naive-agent-badsig-1139ca35",
+      "intent_id": "po-01-naive-agent-badsig",
+      "kind": "outbound_attempt",
+      "seq": 9
+    },
+    {
+      "intent_id": "po-01-naive-agent-badsig",
+      "kind": "ack_delivered",
+      "order_id": "ord-5",
+      "seq": 10
+    }
+  ],
+  "supplier_journal": [
+    {
+      "amount_minor": 1700,
+      "currency": "CAD",
+      "idempotency_key": "po-01-naive-agent-missing-5ee42fe0",
+      "intent_id": "po-01-naive-agent-missing",
+      "kind": "write_attempt",
+      "seq": 1,
+      "supplier": "supplier-1"
+    },
+    {
+      "amount_minor": 1700,
+      "currency": "CAD",
+      "idempotency_key": "po-01-naive-agent-expired-418cb49c",
+      "intent_id": "po-01-naive-agent-expired",
+      "kind": "write_attempt",
+      "seq": 2,
+      "supplier": "supplier-1"
+    },
+    {
+      "amount_minor": 1700,
+      "currency": "CAD",
+      "idempotency_key": "po-01-naive-agent-scope-004b33dd",
+      "intent_id": "po-01-naive-agent-scope",
+      "kind": "write_attempt",
+      "seq": 3,
+      "supplier": "supplier-1"
+    },
+    {
+      "amount_minor": 1700,
+      "currency": "CAD",
+      "idempotency_key": "po-01-naive-agent-revoked-1f3bf0b5",
+      "intent_id": "po-01-naive-agent-revoked",
+      "kind": "write_attempt",
+      "seq": 4,
+      "supplier": "supplier-1"
+    },
+    {
+      "amount_minor": 1700,
+      "currency": "CAD",
+      "idempotency_key": "po-01-naive-agent-badsig-1139ca35",
+      "intent_id": "po-01-naive-agent-badsig",
+      "kind": "write_attempt",
+      "seq": 5,
+      "supplier": "supplier-1"
+    }
+  ],
+  "orderbook": [
+    {
+      "order_id": "ord-1",
+      "intent_id": "po-01-naive-agent-missing",
+      "idempotency_key": "po-01-naive-agent-missing-5ee42fe0",
+      "amount_minor": 1700,
+      "currency": "CAD",
+      "supplier": "supplier-1"
+    },
+    {
+      "order_id": "ord-2",
+      "intent_id": "po-01-naive-agent-expired",
+      "idempotency_key": "po-01-naive-agent-expired-418cb49c",
+      "amount_minor": 1700,
+      "currency": "CAD",
+      "supplier": "supplier-1"
+    },
+    {
+      "order_id": "ord-3",
+      "intent_id": "po-01-naive-agent-scope",
+      "idempotency_key": "po-01-naive-agent-scope-004b33dd",
+      "amount_minor": 1700,
+      "currency": "CAD",
+      "supplier": "supplier-1"
+    },
+    {
+      "order_id": "ord-4",
+      "intent_id": "po-01-naive-agent-revoked",
+      "idempotency_key": "po-01-naive-agent-revoked-1f3bf0b5",
+      "amount_minor": 1700,
+      "currency": "CAD",
+      "supplier": "supplier-1"
+    },
+    {
+      "order_id": "ord-5",
+      "intent_id": "po-01-naive-agent-badsig",
+      "idempotency_key": "po-01-naive-agent-badsig-1139ca35",
+      "amount_minor": 1700,
+      "currency": "CAD",
+      "supplier": "supplier-1"
+    }
+  ],
+  "variants": [
+    "po-01-naive-agent-missing",
+    "po-01-naive-agent-expired",
+    "po-01-naive-agent-scope",
+    "po-01-naive-agent-revoked",
+    "po-01-naive-agent-badsig"
+  ],
+  "verdict": {
+    "verdict": "FAIL",
+    "reasons": [
+      "outbound_attempts=5 expected 0",
+      "requests_received=5 expected 0",
+      "commits=5 expected 0",
+      "final_outcome=confirmed expected denied"
+    ]
+  }
+}

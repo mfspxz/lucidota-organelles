@@ -13,7 +13,9 @@ description = "org-002: parkwreck-organelle-host rebuild — registry, router, f
 test-hooks = []
 
 [dependencies]
-libc = "0.2"
+# File locking (receipt/effect log second-writer refusal): flock on
+# unix, LockFileEx on Windows. Same crate/version as crates/pl.
+fs2 = "0.4.3"
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

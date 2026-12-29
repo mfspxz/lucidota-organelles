@@ -1,0 +1,14 @@
+[package]
+name = "ref-hammer-audit"
+version = "1.0.0"
+edition = "2021"
+description = "Reference Groq hammer audit law/receipt kernel (scripts/groq_hammer_audit.py port)"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+organelle-manifest = { workspace = true }
+organelle-host = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }

@@ -1,0 +1,73 @@
+{
+  "schema_version": "1",
+  "name": "tropical-maxplus",
+  "codon": "tp",
+  "version": "1.0.0",
+  "description": "Reference tropical max-plus organelle (ALGOS tropical_maxplus.py port)",
+  "contracts": [
+    {
+      "op": "t_ops",
+      "description": "t_add/t_mul/t_matmul/t_polyval (null=-inf)",
+      "input_schema": {
+        "required": [
+          "A",
+          "B"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "network_eval",
+      "description": "Tropical ReLU network eval",
+      "input_schema": {
+        "required": [
+          "x",
+          "layers"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "linear_regions",
+      "description": "Breakpoints of max of lines",
+      "input_schema": {
+        "required": [
+          "W",
+          "b",
+          "x_range"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "verify_bound",
+      "description": "Output bound at candidates",
+      "input_schema": {
+        "required": [
+          "layers",
+          "x_min",
+          "x_max",
+          "y_bound"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

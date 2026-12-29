@@ -1,0 +1,102 @@
+{
+  "schema_version": "1",
+  "name": "quorum-vote",
+  "codon": "qv",
+  "version": "1.0.0",
+  "description": "Reference Exchange quorum ballot tally (exchange/voting/vote.py port)",
+  "contracts": [
+    {
+      "op": "slug",
+      "description": "Model slug",
+      "input_schema": {
+        "required": [
+          "model"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "extract_verdict",
+      "description": "Last AUTHORIZED/UNKNOWN/DENIED in tail",
+      "input_schema": {
+        "required": [
+          "content"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "normalize_answer",
+      "description": "Normalized answer clustering form",
+      "input_schema": {
+        "required": [
+          "content"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "tally",
+      "description": "Quorum tally for verdict/answer ballots",
+      "input_schema": {
+        "required": [
+          "type",
+          "votes"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "ballot",
+      "description": "Prompt, prompt hash, ballot id",
+      "input_schema": {
+        "required": [
+          "type",
+          "text",
+          "now_epoch"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "job_spec",
+      "description": "Exchange job spec for one voter",
+      "input_schema": {
+        "required": [
+          "ballot_id",
+          "voter",
+          "prompt"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "job_output",
+      "description": "Parse Exchange job response",
+      "input_schema": {
+        "required": [
+          "response",
+          "status"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

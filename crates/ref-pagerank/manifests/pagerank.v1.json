@@ -1,0 +1,49 @@
+{
+ "schema_version": "1",
+ "name": "pagerank",
+ "codon": "pr",
+ "version": "1.0.0",
+ "description": "Reference PageRank + Personalized PageRank organelle (inventory A01/A02)",
+ "contracts": [
+  {
+   "op": "pagerank",
+   "description": "power-iteration PageRank, damping 0.85 default",
+   "input_schema": {
+    "required": [
+     "n",
+     "edges"
+    ],
+    "type": "object"
+   }
+  },
+  {
+   "op": "ppr",
+   "description": "personalized PageRank from seed set",
+   "input_schema": {
+    "required": [
+     "n",
+     "edges",
+     "seeds"
+    ],
+    "type": "object"
+   }
+  }
+ ],
+ "authority": {
+  "mutation_class": "read_only",
+  "declared_valence": "proven",
+  "required_capability": null,
+  "granted_capabilities": []
+ },
+ "transports": [
+  "native",
+  "unix_socket",
+  "mcp",
+  "rest"
+ ],
+ "receipt_policy": {
+  "content_addressed": true,
+  "algorithm": "sha256",
+  "chain": true
+ }
+}

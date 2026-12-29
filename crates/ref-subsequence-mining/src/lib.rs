@@ -1,0 +1,206 @@
+//! ref-subsequence-mining (codon `sm`) — frequent contiguous subsequence
+//! mining (workflow discovery). Acquired wave2 lane3 cap299 from unmapped
+//! `algo:open-sable-workflow-discovery` ("frequent contiguous subsequence
+//! mining, PrefixSpan family"). Exact n-gram support counting with maximal
+//! marking; bounded input, fail-closed. Support = #sequences containing the
+//! pattern at least once; occurrences = total (overlapping) count.
+use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
+use organelle_manifest::{
+    Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence,
+    MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
+};
+use serde_json::Value;
+use std::sync::Arc;
+fn err(m: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", m)
+}
+use std::collections::{BTreeMap, BTreeSet};
+pub fn mine(
+    seqs: &[Vec<String>],
+    min_support: usize,
+    max_len: usize,
+) -> Result<Value, OrganelleError> {
+    if seqs.is_empty() {
+        return Err(err("mine: sequences required"));
+    }
+    if min_support == 0 || min_support > seqs.len() {
+        return Err(err("mine: min_support in 1..=sequences"));
+    }
+    if !(2..=16).contains(&max_len) {
+        return Err(err("mine: max_len in 2..=16"));
+    }
+    if seqs.iter().map(|s| s.len()).sum::<usize>() > 1_000_000 {
+        return Err(err("mine: input too large"));
+    }
+    // pattern -> (support set of seq idx, occurrences)
+    let mut map: BTreeMap<Vec<String>, (BTreeSet<usize>, usize)> = BTreeMap::new();
+    for (i, seq) in seqs.iter().enumerate() {
+        for len in 2..=max_len.min(seq.len()) {
+            for w in seq.windows(len) {
+                let e = map.entry(w.to_vec()).or_default();
+                e.0.insert(i);
+                e.1 += 1;
+            }
+        }
+    }
+    let freq: Vec<_> = map
+        .iter()
+        .filter(|(_, v)| v.0.len() >= min_support)
+        .collect();
+    // maximal: no longer frequent pattern with same support contains it contiguously
+    let is_max = |p: &Vec<String>, sup: usize| {
+        !freq.iter().any(|(q, v)| {
+            q.len() > p.len() && v.0.len() == sup && q.windows(p.len()).any(|w| w == p.as_slice())
+        })
+    };
+    let mut rows: Vec<Value> = freq
+        .iter()
+        .map(|(p, v)| {
+            serde_json::json!({
+        "pattern":p,"support":v.0.len(),"occurrences":v.1,"maximal":is_max(p,v.0.len())})
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        b["support"]
+            .as_u64()
+            .cmp(&a["support"].as_u64())
+            .then(
+                b["pattern"]
+                    .as_array()
+                    .unwrap()
+                    .len()
+                    .cmp(&a["pattern"].as_array().unwrap().len()),
+            )
+            .then(a["pattern"].to_string().cmp(&b["pattern"].to_string()))
+    });
+    Ok(serde_json::json!({"sequences":seqs.len(),"min_support":min_support,"patterns":rows}))
+}
+pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    match op {
+        "mine" => {
+            let raw = input["sequences"]
+                .as_array()
+                .ok_or_else(|| err("sequences: array of token arrays"))?;
+            let mut seqs = Vec::new();
+            for s in raw {
+                let a = s
+                    .as_array()
+                    .ok_or_else(|| err("each sequence must be an array"))?;
+                seqs.push(
+                    a.iter()
+                        .map(|t| {
+                            t.as_str()
+                                .filter(|x| !x.is_empty())
+                                .map(str::to_string)
+                                .ok_or_else(|| err("tokens must be non-empty strings"))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?,
+                );
+            }
+            mine(
+                &seqs,
+                input["min_support"]
+                    .as_u64()
+                    .ok_or_else(|| err("min_support required"))? as usize,
+                input["max_len"].as_u64().unwrap_or(4) as usize,
+            )
+        }
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+    }
+}
+
+pub fn manifest() -> OrganelleManifest {
+    OrganelleManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "subsequence-mining".to_string(), codon: "sm".to_string(),
+        version: "1.0.0".to_string(), description: "Frequent contiguous subsequence mining for workflow discovery (open-sable.workflow-discovery)".to_string(),
+        contracts: vec![Contract { op: "mine".to_string(), description: "frequent contiguous patterns with support/occurrences/maximal".to_string(), input_schema: serde_json::json!({"type":"object"}), mutation_class: None, required_capability: None }],
+        authority: Authority { mutation_class: MutationClass::ReadOnly, declared_valence: Valence::Proven, required_capability: None, granted_capabilities: vec![] },
+        transports: Transport::all().to_vec(),
+        receipt_policy: ReceiptPolicy { content_addressed: true, algorithm: RECEIPT_ALGORITHM.into(), chain: true },
+    }
+}
+
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
+impl Organelle for Wrapped {
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _c: &CallContext,
+        _h: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn seqs() -> Vec<Vec<String>> {
+        vec![
+            vec!["a".into(), "b".into(), "c".into(), "a".into(), "b".into()],
+            vec!["x".into(), "a".into(), "b".into(), "c".into()],
+            vec!["a".into(), "b".into(), "d".into()],
+        ]
+    }
+    #[test]
+    fn manifest_validates() {
+        assert!(organelle_manifest::validate_manifest_json(
+            &serde_json::to_value(manifest()).unwrap()
+        )
+        .is_ok());
+    }
+    #[test]
+    fn support_and_occurrences() {
+        let o = mine(&seqs(), 2, 3).unwrap();
+        let p = o["patterns"].as_array().unwrap();
+        let ab = p
+            .iter()
+            .find(|r| r["pattern"] == serde_json::json!(["a", "b"]))
+            .unwrap();
+        assert_eq!(ab["support"], 3);
+        assert_eq!(ab["occurrences"], 4);
+        assert_eq!(ab["maximal"], true);
+        let abc = p
+            .iter()
+            .find(|r| r["pattern"] == serde_json::json!(["a", "b", "c"]))
+            .unwrap();
+        assert_eq!(abc["support"], 2);
+        assert_eq!(abc["maximal"], true);
+        let bc = p
+            .iter()
+            .find(|r| r["pattern"] == serde_json::json!(["b", "c"]))
+            .unwrap();
+        assert_eq!(bc["maximal"], false);
+    }
+    #[test]
+    fn below_support_excluded() {
+        let o = mine(&seqs(), 3, 4).unwrap();
+        assert!(o["patterns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["support"].as_u64().unwrap() >= 3));
+    }
+    #[test]
+    fn deterministic_order() {
+        assert_eq!(mine(&seqs(), 2, 3).unwrap(), mine(&seqs(), 2, 3).unwrap());
+    }
+    #[test]
+    fn fail_closed() {
+        assert!(mine(&[], 1, 2).is_err());
+        assert!(mine(&seqs(), 0, 2).is_err());
+        assert!(mine(&seqs(), 9, 2).is_err());
+        assert!(mine(&seqs(), 1, 1).is_err());
+    }
+}

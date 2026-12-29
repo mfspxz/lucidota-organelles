@@ -1,0 +1,93 @@
+{
+  "schema_version": "1",
+  "name": "epistemic",
+  "codon": "ec",
+  "version": "1.0.0",
+  "description": "Reference epistemic certainty organelle (ALGOS epistemic_certainty.py port)",
+  "contracts": [
+    {
+      "op": "certainty",
+      "description": "Certainty flag with caps",
+      "input_schema": {
+        "required": [
+          "label",
+          "confidence_bps",
+          "authority_class",
+          "rationale"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "filesystem_observation",
+      "description": "FACT filesystem observation flag",
+      "input_schema": {
+        "required": [
+          "sha256",
+          "path"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "parser_extraction",
+      "description": "PROBABLE/BULLSHIT parser flag",
+      "input_schema": {
+        "required": [
+          "sha256",
+          "extract_method"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "abductive_hypothesis",
+      "description": "POSSIBLE hypothesis flag",
+      "input_schema": {
+        "required": [],
+        "type": "object"
+      }
+    },
+    {
+      "op": "comment_prior",
+      "description": "SURE_MAYBE comment flag",
+      "input_schema": {
+        "required": [],
+        "type": "object"
+      }
+    },
+    {
+      "op": "contradiction",
+      "description": "BULLSHIT contradiction flag",
+      "input_schema": {
+        "required": [],
+        "type": "object"
+      }
+    },
+    {
+      "op": "normalize_flag",
+      "description": "Normalize flag label",
+      "input_schema": {
+        "required": [],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

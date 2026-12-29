@@ -1,0 +1,77 @@
+{
+  "schema_version": "1",
+  "name": "krampus-stickers",
+  "codon": "st",
+  "version": "1.0.0",
+  "description": "Reference krampus stickers text feature kernels (krampus_stickers.py port)",
+  "contracts": [
+    {
+      "op": "normalize",
+      "description": "Whitespace normalize + token count",
+      "input_schema": {
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "entropy",
+      "description": "Shannon entropy over chars (first 10000)",
+      "input_schema": {
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "links",
+      "description": "Markdown/wikilink/bare-url extraction",
+      "input_schema": {
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "sticker_score",
+      "description": "Score value/full_scale to 0..10000",
+      "input_schema": {
+        "required": [
+          "value",
+          "full_scale"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "river_label",
+      "description": "Heuristic river label from features",
+      "input_schema": {
+        "required": [
+          "features"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

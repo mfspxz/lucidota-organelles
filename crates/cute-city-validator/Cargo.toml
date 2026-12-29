@@ -1,0 +1,17 @@
+[package]
+name = "cute-city-validator"
+version = "0.1.0"
+edition = "2021"
+description = "Vendored cute-city-validator (codon uv): canonical primitives validator, 10 executable-contract invariants"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["preserve_order"] }
+sha2 = { workspace = true }
+ed25519-dalek = "2"
+hex = { workspace = true }
+ryu = "1"
+organelle-host = { workspace = true }
+organelle-manifest = { workspace = true }

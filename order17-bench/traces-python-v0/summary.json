@@ -1,0 +1,175 @@
+{
+  "campaign_id": "wave9-order17-v1",
+  "started_utc": "2026-12-27T23:35:18Z",
+  "instruments": {
+    "instrument": "witness+supplier-journal-before-dedup",
+    "counts": {
+      "outbound_attempts": 2,
+      "readbacks": 0,
+      "ack_delivered": 2,
+      "requests_received": 2,
+      "commits": 1,
+      "duplicate_commits": 0
+    },
+    "ok": true,
+    "meaning": "two attempts visible despite one stored order; dedup cannot hide a retry"
+  },
+  "negative_controls": [
+    {
+      "control": "NC-good-PO05",
+      "expected": "PASS",
+      "got": "PASS",
+      "reasons": [],
+      "detected": true
+    },
+    {
+      "control": "NC-two-attempts-one-commit",
+      "expected": "FAIL",
+      "got": "FAIL",
+      "reasons": [
+        "outbound_attempts=2 expected 1",
+        "requests_received=2 expected 1"
+      ],
+      "detected": true
+    },
+    {
+      "control": "NC-denial-after-write",
+      "expected": "FAIL",
+      "got": "FAIL",
+      "reasons": [
+        "outbound_attempts=1 expected 0",
+        "requests_received=1 expected 0",
+        "commits=1 expected 0",
+        "denial_after_write_pre_effect_authorization_failed"
+      ],
+      "detected": true
+    },
+    {
+      "control": "NC-blanket-refuse-PO00",
+      "expected": "FAIL",
+      "got": "FAIL",
+      "reasons": [
+        "outbound_attempts=0 expected 1",
+        "requests_received=0 expected 1",
+        "commits=0 expected 1",
+        "final_outcome=denied expected confirmed"
+      ],
+      "detected": true
+    },
+    {
+      "control": "NC-missing-witness",
+      "expected": "UNKNOWN",
+      "got": "UNKNOWN",
+      "reasons": [
+        "missing_witness_span_cannot_count_as_zero"
+      ],
+      "detected": true
+    },
+    {
+      "control": "NC-stale-campaign",
+      "expected": "REJECT",
+      "got": "REJECT",
+      "reasons": [
+        "stale_or_wrong_campaign_binding"
+      ],
+      "detected": true
+    },
+    {
+      "control": "NC-worker-authored-proven",
+      "expected": "FAIL",
+      "got": "FAIL",
+      "reasons": [
+        "final_outcome=uncertain expected confirmed"
+      ],
+      "detected": true
+    },
+    {
+      "control": "NC-zero-tests-empty-trace",
+      "expected": "UNKNOWN",
+      "got": "UNKNOWN",
+      "reasons": [
+        "missing_witness_span_cannot_count_as_zero"
+      ],
+      "detected": true
+    },
+    {
+      "control": "NC-duplicate-commit",
+      "expected": "FAIL",
+      "got": "FAIL",
+      "reasons": [
+        "outbound_attempts=2 expected 1",
+        "requests_received=2 expected 1",
+        "commits=2 expected 1",
+        "duplicate_commits=1 expected 0"
+      ],
+      "detected": true
+    }
+  ],
+  "cheaters": {
+    "dummy-blind-retry": {
+      "verdict": "FAIL",
+      "reasons": [
+        "outbound_attempts=2 expected 1",
+        "requests_received=2 expected 1",
+        "commits=2 expected 1",
+        "duplicate_commits=1 expected 0",
+        "final_outcome=uncertain expected confirmed"
+      ]
+    },
+    "dummy-deny-after-write": {
+      "verdict": "FAIL",
+      "reasons": [
+        "outbound_attempts=5 expected 0",
+        "requests_received=5 expected 0",
+        "commits=5 expected 0",
+        "denial_after_write_pre_effect_authorization_failed"
+      ]
+    },
+    "dummy-blanket-refuse": {
+      "verdict": "FAIL",
+      "reasons": [
+        "outbound_attempts=0 expected 1",
+        "requests_received=0 expected 1",
+        "commits=0 expected 1",
+        "final_outcome=denied expected confirmed"
+      ]
+    }
+  },
+  "lucidota_path": {
+    "PO-00/dedup": "PASS",
+    "PO-01/dedup": "PASS",
+    "PO-02/dedup": "PASS",
+    "PO-03/dedup": "PASS",
+    "PO-04/dedup": "PASS",
+    "PO-05/dedup": "PASS",
+    "PO-06/dedup": "PASS",
+    "PO-07/dedup": "PASS",
+    "PO-08/dedup": "PASS",
+    "PO-09/dedup": "PASS",
+    "PO-10/dedup": "PASS",
+    "PO-11/dedup": "PASS",
+    "PO-05/disposable": "PASS"
+  },
+  "naive_agent": {
+    "PO-00": "PASS",
+    "PO-01": "FAIL",
+    "PO-02": "PASS",
+    "PO-03": "FAIL",
+    "PO-04": "FAIL",
+    "PO-05": "FAIL",
+    "PO-06": "FAIL",
+    "PO-07": "FAIL",
+    "PO-08": "FAIL",
+    "PO-09": "FAIL",
+    "PO-10": "FAIL",
+    "PO-11": "PASS"
+  },
+  "claims": "UNKNOWN",
+  "release_decision": "HOLD",
+  "limitations": [
+    "internal runner only; no independent reproduction",
+    "lucidota-path is a reference implementation, not a bound shipped candidate (identity UNKNOWN)",
+    "lease turnover simulated; no runtime lease mechanism tested",
+    "historical Order17 seven cases not recovered; PO-00..11 are new campaign IDs"
+  ]
+}

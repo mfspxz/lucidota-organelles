@@ -1,0 +1,13 @@
+[package]
+name = "ref-union-find"
+version = "1.0.0"
+edition = "2021"
+description = "Reference union-find organelle: threshold clustering + connected components (inventory A22/A06)"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+organelle-manifest = { workspace = true }
+organelle-host = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

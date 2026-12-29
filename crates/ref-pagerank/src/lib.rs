@@ -1,0 +1,247 @@
+//! ref-pagerank (codon `pr`) — inventory A01 PageRank + A02 Personalized PageRank.
+//! Ported from pattern-analysis-10x/waves/w1/src/pagerank.rs:22-96
+//! (`pagerank_teleport`/`pagerank`/`ppr`/`top_k`), proven there. Adaptation:
+//! crate::graph::Graph replaced by explicit (n, edges) input; edges deduped+
+//! sorted to match the original loader's deduped-edge semantics. Iteration,
+//! damping, dangling-mass-via-teleport, tolerance unchanged. ReadOnly, Proven.
+use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
+use organelle_manifest::{
+    Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence,
+    MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
+};
+use serde_json::Value;
+use std::sync::Arc;
+
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
+
+pub const DAMPING: f64 = 0.85;
+pub const TOL: f64 = 1e-8;
+pub const MAX_ITERS: usize = 200;
+#[derive(Debug, Clone)]
+pub struct PageRankResult {
+    pub scores: Vec<f64>,
+    pub iters: usize,
+    pub l1_delta: f64,
+}
+
+fn adjacency(n: usize, edges: &[(usize, usize)]) -> Vec<Vec<usize>> {
+    let mut e: Vec<(usize, usize)> = edges.to_vec();
+    e.sort_unstable();
+    e.dedup();
+    let mut adj = vec![Vec::new(); n];
+    for (s, t) in e {
+        adj[s].push(t);
+    }
+    adj
+}
+/// Power iteration with custom teleport (must sum to 1). Port of pagerank_teleport.
+pub fn pagerank_teleport(
+    n: usize,
+    edges: &[(usize, usize)],
+    teleport: &[f64],
+    damping: f64,
+) -> PageRankResult {
+    let adj = adjacency(n, edges);
+    let mut rank = teleport.to_vec();
+    let mut next = vec![0.0f64; n];
+    let mut iters = 0usize;
+    let mut delta = f64::INFINITY;
+    let out_recip: Vec<f64> = adj
+        .iter()
+        .map(|a| {
+            if a.is_empty() {
+                0.0
+            } else {
+                1.0 / a.len() as f64
+            }
+        })
+        .collect();
+    let dangling: Vec<usize> = (0..n).filter(|&v| adj[v].is_empty()).collect();
+    for it in 0..MAX_ITERS {
+        iters = it + 1;
+        let dangling_mass: f64 = dangling.iter().map(|&v| rank[v]).sum();
+        let base = (1.0 - damping) + damping * dangling_mass;
+        for v in 0..n {
+            next[v] = base * teleport[v];
+        }
+        for s in 0..n {
+            let contrib = damping * rank[s] * out_recip[s];
+            if contrib == 0.0 {
+                continue;
+            }
+            for &t in &adj[s] {
+                next[t] += contrib;
+            }
+        }
+        delta = rank
+            .iter()
+            .zip(next.iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum();
+        std::mem::swap(&mut rank, &mut next);
+        if delta < TOL {
+            break;
+        }
+    }
+    PageRankResult {
+        scores: rank,
+        iters,
+        l1_delta: delta,
+    }
+}
+pub fn pagerank(n: usize, edges: &[(usize, usize)]) -> PageRankResult {
+    pagerank_teleport(n, edges, &vec![1.0 / n as f64; n], DAMPING)
+}
+pub fn ppr(n: usize, edges: &[(usize, usize)], seeds: &[usize]) -> PageRankResult {
+    let mut teleport = vec![0.0f64; n];
+    let w = 1.0 / seeds.len() as f64;
+    for &s in seeds {
+        teleport[s] = w;
+    }
+    pagerank_teleport(n, edges, &teleport, DAMPING)
+}
+pub fn top_k(scores: &[f64], k: usize) -> Vec<(usize, f64)> {
+    let mut idx: Vec<usize> = (0..scores.len()).collect();
+    idx.sort_by(|&a, &b| {
+        scores[b]
+            .partial_cmp(&scores[a])
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.cmp(&b))
+    });
+    idx.truncate(k);
+    idx.into_iter().map(|i| (i, scores[i])).collect()
+}
+fn parse_graph(input: &Value) -> Result<(usize, Vec<(usize, usize)>), OrganelleError> {
+    let n = input["n"]
+        .as_u64()
+        .ok_or_else(|| err("n (positive integer) required"))? as usize;
+    if n == 0 || n > 1_000_000 {
+        return Err(err("n out of range 1..=1000000"));
+    }
+    let mut edges = Vec::new();
+    for e in input["edges"]
+        .as_array()
+        .ok_or_else(|| err("edges (array of [src,dst]) required"))?
+    {
+        let a = e
+            .as_array()
+            .filter(|a| a.len() == 2)
+            .ok_or_else(|| err("edge must be [src,dst]"))?;
+        let (s, t) = (a[0].as_u64(), a[1].as_u64());
+        match (s, t) {
+            (Some(s), Some(t)) if (s as usize) < n && (t as usize) < n => {
+                edges.push((s as usize, t as usize))
+            }
+            _ => return Err(err("edge endpoint out of range")),
+        }
+    }
+    Ok((n, edges))
+}
+pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    let (n, edges) = parse_graph(input)?;
+    let r = match op {
+        "pagerank" => pagerank(n, &edges),
+        "ppr" => {
+            let seeds: Vec<usize> = input["seeds"]
+                .as_array()
+                .ok_or_else(|| err("seeds required"))?
+                .iter()
+                .filter_map(|v| v.as_u64().map(|x| x as usize))
+                .collect();
+            if seeds.is_empty() || seeds.iter().any(|&s| s >= n) {
+                return Err(err("seeds empty/out of range"));
+            }
+            ppr(n, &edges, &seeds)
+        }
+        _ => return Err(OrganelleError::not_found(format!("unknown op {op}"))),
+    };
+    Ok(
+        serde_json::json!({"scores": r.scores, "iters": r.iters, "l1_delta": r.l1_delta,
+        "top_k": top_k(&r.scores, 10).iter().map(|(i, s)| serde_json::json!({"node": i, "score": s})).collect::<Vec<_>>()}),
+    )
+}
+
+pub fn manifest() -> OrganelleManifest {
+    OrganelleManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
+        name: "pagerank".to_string(),
+        codon: "pr".to_string(),
+        version: "1.0.0".to_string(),
+        description: "Reference PageRank + Personalized PageRank organelle (inventory A01/A02)"
+            .to_string(),
+        contracts: vec![
+            Contract {
+                op: "pagerank".to_string(),
+                description: "power-iteration PageRank, damping 0.85 default".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["n", "edges"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "ppr".to_string(),
+                description: "personalized PageRank from seed set".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["n", "edges", "seeds"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+        ],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
+        transports: Transport::all().to_vec(),
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
+    }
+}
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
+impl Organelle for Wrapped {
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn known_graph() {
+        // Original w1 fixture: 0->1->2->0, 3->0.
+        let e = vec![(0, 1), (1, 2), (2, 0), (3, 0)];
+        let r = pagerank(4, &e);
+        assert!((r.scores.iter().sum::<f64>() - 1.0).abs() < 1e-6);
+        assert!(r.scores[0] > r.scores[1] && r.scores[3] < r.scores[1]);
+        let p = ppr(4, &e, &[3]);
+        assert!(p.scores[3] > r.scores[3]);
+        assert_eq!(top_k(&p.scores, 1)[0].0, 0);
+    }
+
+    #[test]
+    fn manifest_validates() {
+        let m = serde_json::to_value(manifest()).unwrap();
+        assert!(organelle_manifest::validate_manifest_json(&m).is_ok());
+    }
+}

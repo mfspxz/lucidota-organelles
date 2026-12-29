@@ -1,0 +1,58 @@
+{
+  "schema_version": "1",
+  "name": "ternary-router",
+  "codon": "tu",
+  "version": "1.0.0",
+  "description": "Reference FairyFuse ternary router organelle (ALGOS ternary_router.py port)",
+  "contracts": [
+    {
+      "op": "parse_context",
+      "description": "Parse context JSON object string",
+      "input_schema": {
+        "required": [],
+        "type": "object"
+      }
+    },
+    {
+      "op": "route_packet",
+      "description": "Normalize packet + merge supplied backend route",
+      "input_schema": {
+        "required": [
+          "packet",
+          "route"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "heartbeat",
+      "description": "Daemon heartbeat receipt shape",
+      "input_schema": {
+        "required": [
+          "created_at",
+          "cycle",
+          "pid",
+          "status"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

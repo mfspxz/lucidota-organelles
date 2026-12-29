@@ -1,0 +1,39 @@
+{
+  "schema_version": "1",
+  "name": "serpentina",
+  "codon": "sr",
+  "version": "1.0.0",
+  "description": "Reference serpentina self-righting organelle (ALGOS serpentina_self_righting.py port)",
+  "contracts": [
+    {
+      "op": "assess",
+      "description": "Sphericity/flatness/righting-time/recovery-priority (labelled composition)",
+      "input_schema": {
+        "required": [
+          "length",
+          "width",
+          "height",
+          "mass"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

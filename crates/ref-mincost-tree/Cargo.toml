@@ -1,0 +1,13 @@
+[package]
+name = "ref-mincost-tree"
+version = "1.0.0"
+edition = "2021"
+description = "Reference minimum-cost tree scoring organelle (ALGOS minimum_cost_tree.py port)"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+organelle-manifest = { workspace = true }
+organelle-host = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

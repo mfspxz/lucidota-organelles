@@ -929,33 +929,100 @@ fn vc_verified_context() {
         true,
     );
     assert!(verdict.admitted);
-    let signed =
-        ref_verified_context::sign_verdict(&ks, ref_keystore::KeyRole::Master, &verdict).unwrap();
+    let binding = ref_verified_context::VerdictBinding {
+        purpose: "equivalence".into(),
+        epoch: 1,
+        issued_at: 1_000,
+        expires_at: 2_000,
+        caller: "lane6".into(),
+        operation: "verify".into(),
+        state_digest: "ab".repeat(32),
+    };
+    let signed = ref_verified_context::sign_verdict_bound(
+        &ks,
+        ref_keystore::KeyRole::Master,
+        binding.clone(),
+        &verdict,
+    )
+    .unwrap();
+    // Wave 4 row 30 op boundary: pin/binding/now are HOST trust
+    // config (organelle_with_trust), never caller input. The default
+    // composition registers the fail-closed shell (no trust store
+    // enrolled), so even a real signed verdict refuses through the
+    // bus until a host wires its trust store. Positive verification
+    // is covered in ref-verified-context unit tests.
+    let mk = |sv: &ref_verified_context::SignedVerdictBound| {
+        json!({
+            "signed_verdict": serde_json::to_value(sv).unwrap(),
+        })
+    };
+    let input = mk(&signed);
+    let r = bus_call(
+        &host,
+        &[],
+        "vc",
+        "verify_signed_verdict_bound",
+        input.clone(),
+    );
+    record(&mut calls, "vc", "verify_signed_verdict_bound", &input, &r);
+    assert!(
+        r.is_err(),
+        "no host trust enrolled: must fail closed, got {r:?}"
+    );
 
-    let input = json!({"signed_verdict": serde_json::to_value(&signed).unwrap()});
-    let r = bus_call(&host, &[], "vc", "verify_signed_verdict", input.clone());
-    record(&mut calls, "vc", "verify_signed_verdict", &input, &r);
-    let (out, _) = r.expect("verify_signed_verdict through the bus");
-    assert_eq!(out["valid"], json!(true), "real signature verifies: {out}");
+    // Negative self-pin: caller supplying its own pin/binding/now
+    // (the old op accepted this and returned valid:true) is rejected.
+    let mut self_pin = mk(&signed);
+    self_pin["expected_binding"] = serde_json::to_value(&binding).unwrap();
+    self_pin["now"] = json!(1_500);
+    self_pin["pinned_role"] = json!("Master");
+    self_pin["pinned_pubkey"] = json!(signed.signer_pubkey.clone());
+    let r = bus_call(
+        &host,
+        &[],
+        "vc",
+        "verify_signed_verdict_bound",
+        self_pin.clone(),
+    );
+    record(
+        &mut calls,
+        "vc",
+        "verify_signed_verdict_bound",
+        &self_pin,
+        &r,
+    );
+    assert!(
+        r.is_err(),
+        "caller-supplied trust fields must be rejected, got {r:?}"
+    );
 
     // Negative: a verdict altered after signing (admitted flipped on a
     // blocked claim) must not verify — valid:false is the output.
     let blocked =
         ref_evidence_gate::gate("the whole system is 100% production ready", "PASS", true);
     assert!(!blocked.admitted);
-    let mut forged =
-        ref_verified_context::sign_verdict(&ks, ref_keystore::KeyRole::Master, &blocked).unwrap();
+    let mut forged = ref_verified_context::sign_verdict_bound(
+        &ks,
+        ref_keystore::KeyRole::Master,
+        binding.clone(),
+        &blocked,
+    )
+    .unwrap();
     forged.verdict_json = forged
         .verdict_json
         .replace("\"admitted\":false", "\"admitted\":true");
-    let input = json!({"signed_verdict": serde_json::to_value(&forged).unwrap()});
-    let r = bus_call(&host, &[], "vc", "verify_signed_verdict", input.clone());
-    record(&mut calls, "vc", "verify_signed_verdict", &input, &r);
-    let (out, _) = r.expect("tampered packet returns a verdict");
-    assert_eq!(
-        out["valid"],
-        json!(false),
-        "tampered verdict refused: {out}"
+    let input = mk(&forged);
+    let r = bus_call(
+        &host,
+        &[],
+        "vc",
+        "verify_signed_verdict_bound",
+        input.clone(),
+    );
+    record(&mut calls, "vc", "verify_signed_verdict_bound", &input, &r);
+    assert!(
+        r.is_err(),
+        "tampered packet refused (fail-closed shell): {r:?}"
     );
 
     finish("vc", vec![log], json!({}), calls);

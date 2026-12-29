@@ -1,0 +1,78 @@
+{
+  "schema_version": "1",
+  "name": "indy-vector",
+  "codon": "iv",
+  "version": "1.0.0",
+  "description": "Reference INDY learning vector organelle (ALGOS indy_learning_vector.py port)",
+  "contracts": [
+    {
+      "op": "tokenize",
+      "description": "Whitespace tokens with char spans",
+      "input_schema": {
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "chunk",
+      "description": "Chunk text by tokens with sha256 ids",
+      "input_schema": {
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "ontology_hits",
+      "description": "GO term hits in text",
+      "input_schema": {
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "learning_vector",
+      "description": "Build learning vector from chunks",
+      "input_schema": {
+        "required": [
+          "chunks",
+          "source_ref"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "lora_rows",
+      "description": "LoRA rows from chunks",
+      "input_schema": {
+        "required": [
+          "chunks",
+          "source_ref"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

@@ -1,0 +1,57 @@
+{
+ "authority": {
+  "declared_valence": "proven",
+  "granted_capabilities": [],
+  "mutation_class": "read_only",
+  "required_capability": null
+ },
+ "codon": "mh",
+ "contracts": [
+  {
+   "description": "MinHash signature of tokens (or text shingles); k/width optional",
+   "input_schema": {
+    "required": [
+     "tokens"
+    ],
+    "type": "object"
+   },
+   "op": "signature"
+  },
+  {
+   "description": "Estimated Jaccard from signatures or token/text sets a/b",
+   "input_schema": {
+    "required": [
+     "a",
+     "b"
+    ],
+    "type": "object"
+   },
+   "op": "similarity"
+  },
+  {
+   "description": "Word shingles of text; width optional (default 5)",
+   "input_schema": {
+    "required": [
+     "text"
+    ],
+    "type": "object"
+   },
+   "op": "shingles"
+  }
+ ],
+ "description": "Reference MinHash organelle (ALGOS minhash.py port)",
+ "name": "minhash",
+ "receipt_policy": {
+  "algorithm": "sha256",
+  "chain": true,
+  "content_addressed": true
+ },
+ "schema_version": "1",
+ "transports": [
+  "native",
+  "unix_socket",
+  "mcp",
+  "rest"
+ ],
+ "version": "1.0.0"
+}

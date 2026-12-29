@@ -1,0 +1,390 @@
+//! ref-quorum-vote (codon `qv`) — port of exchange/voting/vote.py (A59)
+//! (batch9 lane AA). ReadOnly, Proven.
+use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
+use organelle_manifest::{
+    Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence,
+    MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
+};
+use serde_json::Value;
+use std::sync::Arc;
+
+#[allow(dead_code)]
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
+#[allow(dead_code)]
+fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
+    v.as_array()
+        .ok_or_else(|| err("number array required"))?
+        .iter()
+        .map(|x| {
+            x.as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| err("finite numbers required"))
+        })
+        .collect()
+}
+#[allow(dead_code)]
+fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
+    input[key]
+        .as_f64()
+        .filter(|f| f.is_finite())
+        .ok_or_else(|| err(format!("{key} required (finite number)")))
+}
+#[allow(dead_code)]
+fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
+    if input.get(key).is_none() {
+        Ok(default)
+    } else {
+        num(input, key)
+    }
+}
+#[allow(dead_code)]
+fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
+    let a = f64_list(v)?;
+    if a.len() != 2 {
+        return Err(err("point must be [x, y]"));
+    }
+    Ok((a[0], a[1]))
+}
+
+#[allow(dead_code)]
+fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
+    v.as_array()
+        .ok_or_else(|| err("string array required"))?
+        .iter()
+        .map(|x| {
+            x.as_str()
+                .map(String::from)
+                .ok_or_else(|| err("string array required"))
+        })
+        .collect()
+}
+#[allow(dead_code)]
+fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
+    input[key]
+        .as_str()
+        .map(String::from)
+        .ok_or_else(|| err(format!("{key} required (string)")))
+}
+#[allow(dead_code)]
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn slug(model: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = true; // strip leading
+    for c in model.to_lowercase().chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+            last_dash = false;
+        } else if !last_dash {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    out.trim_end_matches('-').to_string()
+}
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    match op {
+        "slug" => Ok(serde_json::json!({"slug": slug(&text_of(input, "model")?)})),
+        "extract_verdict" => {
+            let content = text_of(input, "content")?;
+            let chars: Vec<char> = content.chars().collect();
+            let tail: String = chars[chars.len().saturating_sub(300)..].iter().collect();
+            let mut hits: Vec<&str> = Vec::new();
+            for word in ["AUTHORIZED", "UNKNOWN", "DENIED"] {
+                let mut start = 0;
+                while let Some(i) = tail[start..].find(word) {
+                    let i = start + i;
+                    let before_ok = tail[..i].chars().last().is_none_or(|c| !is_word(c));
+                    let after_ok = tail[i + word.len()..]
+                        .chars()
+                        .next()
+                        .is_none_or(|c| !is_word(c));
+                    if before_ok && after_ok {
+                        hits.push((i, word).1);
+                    }
+                    start = i + word.len();
+                }
+            }
+            // hits collected per-word; re-sort by position via rescan:
+            let mut best: Option<(usize, &str)> = None;
+            for word in ["AUTHORIZED", "UNKNOWN", "DENIED"] {
+                let mut start = 0;
+                while let Some(i) = tail[start..].find(word) {
+                    let i = start + i;
+                    let before_ok = tail[..i].chars().last().is_none_or(|c| !is_word(c));
+                    let after_ok = tail[i + word.len()..]
+                        .chars()
+                        .next()
+                        .is_none_or(|c| !is_word(c));
+                    if before_ok && after_ok && best.is_none_or(|(bi, _)| i > bi) {
+                        best = Some((i, word));
+                    }
+                    start = i + word.len();
+                }
+            }
+            let _ = hits;
+            Ok(serde_json::json!({"verdict": best.map(|(_, w)| w).unwrap_or("INVALID")}))
+        }
+        "normalize_answer" => {
+            let t = text_of(input, "content")?.trim().to_lowercase();
+            let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
+            let t = t
+                .trim_end_matches(['.', '\u{201d}', '"', '\''])
+                .trim()
+                .to_string();
+            let t: String = t.chars().take(200).collect();
+            Ok(serde_json::json!({"normalized": t}))
+        }
+        "tally" => {
+            let votes = input["votes"]
+                .as_array()
+                .ok_or_else(|| err("votes array required"))?;
+            let valid: Vec<&Value> = votes
+                .iter()
+                .filter(|v| v["valid"].as_bool().unwrap_or(false))
+                .collect();
+            let n = votes.len();
+            let quorum = n / 2 + 1;
+            if valid.len() < quorum {
+                return Ok(serde_json::json!({"verdict": "EXPIRED", "detail":
+                    {"reason": format!("quorum {quorum} not reached ({} valid)", valid.len())}}));
+            }
+            if input["type"].as_str() == Some("verdict") {
+                // counts in first-seen order; max() keeps first maximum.
+                let mut counts: Vec<(String, usize)> = Vec::new();
+                for v in &valid {
+                    let k = v["vote"].as_str().unwrap_or("").to_string();
+                    match counts.iter_mut().find(|(c, _)| *c == k) {
+                        Some(e) => e.1 += 1,
+                        None => counts.push((k, 1)),
+                    }
+                }
+                let (top, topn) = counts
+                    .iter()
+                    .fold(&counts[0], |a, b| if b.1 > a.1 { b } else { a })
+                    .clone();
+                let counts_json: serde_json::Map<String, Value> = counts
+                    .iter()
+                    .map(|(k, c)| (k.clone(), serde_json::json!(c)))
+                    .collect();
+                if (topn as f64) > valid.len() as f64 / 2.0 {
+                    Ok(serde_json::json!({"verdict": top, "detail":
+                        {"counts": counts_json, "majority": true}}))
+                } else {
+                    Ok(serde_json::json!({"verdict": "INCONCLUSIVE", "detail":
+                        {"counts": counts_json, "majority": false,
+                         "note": "no majority -> UNKNOWN per design"}}))
+                }
+            } else {
+                let mut clusters: Vec<(String, Vec<String>)> = Vec::new();
+                for v in &valid {
+                    let k = v["normalized"].as_str().unwrap_or("").to_string();
+                    match clusters.iter_mut().find(|(c, _)| *c == k) {
+                        Some(e) => e.1.push(v["model"].as_str().unwrap_or("").into()),
+                        None => clusters.push((k, vec![v["model"].as_str().unwrap_or("").into()])),
+                    }
+                }
+                let (top_norm, members) = clusters
+                    .iter()
+                    .fold(
+                        &clusters[0],
+                        |a, b| if b.1.len() > a.1.len() { b } else { a },
+                    )
+                    .clone();
+                let clusters_json: serde_json::Map<String, Value> = clusters
+                    .iter()
+                    .map(|(k, m)| (k.clone(), serde_json::json!(m.len())))
+                    .collect();
+                if (members.len() as f64) > valid.len() as f64 / 2.0 {
+                    Ok(serde_json::json!({"verdict": top_norm, "detail":
+                        {"clusters": clusters_json, "majority": true}}))
+                } else {
+                    Ok(serde_json::json!({"verdict": "INCONCLUSIVE", "detail":
+                        {"clusters": clusters_json, "majority": false}}))
+                }
+            }
+        }
+        "ballot" => {
+            let suffix = if input["type"].as_str() == Some("verdict") {
+                "\nEvaluate the proposition above. Think step by step, then give your\nfinal verdict on its own line at the very end, exactly one word:\nAUTHORIZED or UNKNOWN or DENIED.\n\nFinal verdict:"
+            } else {
+                "\nAnswer with the final answer only, no explanation:"
+            };
+            let prompt = format!("{}\n{}", text_of(input, "text")?.trim_end(), suffix);
+            let hash = sha256_hex(prompt.as_bytes());
+            let prompt_hash = &hash[..16];
+            let now = input["now_epoch"].as_i64().unwrap_or(0);
+            Ok(
+                serde_json::json!({"prompt": prompt, "prompt_hash": prompt_hash,
+                "ballot_id": format!("bal_{prompt_hash}_{:05}", now.rem_euclid(100000)),
+                "default_voters": ["openai/gpt-oss-20b", "z-ai/glm-5.3-flash",
+                    "nvidia/nemotron-3.5-lightning-30b-a3b"]}),
+            )
+        }
+        "job_spec" => {
+            let voter = text_of(input, "voter")?;
+            Ok(serde_json::json!({
+                "organelle": "voting", "capability": "inference",
+                "input": {"messages": [{"role": "user",
+                    "content": text_of(input, "prompt")?}],
+                    "model": voter, "temperature": 0, "max_tokens": 512},
+                "idempotency_key": format!("ballot_{}_{}",
+                    text_of(input, "ballot_id")?, slug(&voter)),
+                "data_class": "public", "max_cost": 0}))
+        }
+        "job_output" => {
+            if input["status"].as_i64() != Some(200) {
+                return Ok(
+                    serde_json::json!({"state": "unknown", "content": Value::Null,
+                    "receipt_id": Value::Null, "model_actual": Value::Null}),
+                );
+            }
+            let r = &input["response"];
+            let state = r["job"]["state"].clone();
+            let mut model_actual = Value::Null;
+            if let Some(exs) = r["executions"].as_array() {
+                for ex in exs {
+                    if !ex["actual_model"].is_null() {
+                        model_actual = ex["actual_model"].clone();
+                    }
+                }
+            }
+            if let Some(rcs) = r["receipts"].as_array() {
+                for rc in rcs {
+                    if rc["result"].as_str() != Some("ok") {
+                        continue;
+                    }
+                    let dec: Value = rc["decision"]
+                        .as_str()
+                        .and_then(|s| serde_json::from_str(s).ok())
+                        .unwrap_or_else(|| serde_json::json!({}));
+                    if let Some(content) = dec["output"]["content"].as_str() {
+                        if !content.is_empty() {
+                            return Ok(serde_json::json!({"state": "done",
+                                "content": content, "receipt_id": rc["id"],
+                                "model_actual": model_actual}));
+                        }
+                    }
+                }
+            }
+            Ok(serde_json::json!({"state": state, "content": Value::Null,
+                "receipt_id": Value::Null, "model_actual": model_actual}))
+        }
+        _ => Err(err(format!("unknown op {op}"))),
+    }
+}
+
+pub fn manifest() -> OrganelleManifest {
+    OrganelleManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
+        name: "quorum-vote".to_string(),
+        codon: "qv".to_string(),
+        version: "1.0.0".to_string(),
+        description: "Reference Exchange quorum ballot tally (exchange/voting/vote.py port)"
+            .to_string(),
+        contracts: vec![
+            Contract {
+                op: "slug".to_string(),
+                description: "Model slug".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["model"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "extract_verdict".to_string(),
+                description: "Last AUTHORIZED/UNKNOWN/DENIED in tail".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["content"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "normalize_answer".to_string(),
+                description: "Normalized answer clustering form".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["content"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "tally".to_string(),
+                description: "Quorum tally for verdict/answer ballots".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["type", "votes"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "ballot".to_string(),
+                description: "Prompt, prompt hash, ballot id".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["type", "text", "now_epoch"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "job_spec".to_string(),
+                description: "Exchange job spec for one voter".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["ballot_id", "voter", "prompt"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "job_output".to_string(),
+                description: "Parse Exchange job response".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["response", "status"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+        ],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
+        transports: Transport::all().to_vec(),
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
+    }
+}
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
+impl Organelle for Wrapped {
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn manifest_validates() {
+        let m = serde_json::to_value(super::manifest()).unwrap();
+        assert!(organelle_manifest::validate_manifest_json(&m).is_ok());
+    }
+}

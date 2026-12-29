@@ -1,0 +1,14 @@
+[package]
+name = "ref-batch-launcher"
+version = "1.0.0"
+edition = "2021"
+description = "Reference Groq batch launcher plan/command kernel (scripts/groq_batch_launcher.py port)"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+organelle-manifest = { workspace = true }
+organelle-host = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }

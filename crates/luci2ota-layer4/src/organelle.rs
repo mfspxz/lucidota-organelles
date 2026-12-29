@@ -1,0 +1,184 @@
+//! Membrane adapter (codon `l4`) over the vendored luci2ota-layer4
+//! DocForge (registry row 194): compile numbered markdown into a
+//! dual-recall manual, lookup/search sections, render llms.txt /
+//! machine graph / human HTML, deterministic set diff. Ops call the
+//! real library directly; stateless per call.
+use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
+use organelle_manifest::{
+    Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence,
+    MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
+};
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+use crate::docforge::{compile_manual, CompiledManual};
+
+fn err(m: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", m)
+}
+fn compile(input: &Value) -> Result<CompiledManual, OrganelleError> {
+    let markdown = input["markdown"]
+        .as_str()
+        .ok_or_else(|| err("markdown required"))?;
+    if markdown.len() > 1_048_576 {
+        return Err(err("markdown capped at 1MiB"));
+    }
+    compile_manual(
+        input["title"].as_str().unwrap_or("manual"),
+        input["version"].as_str().unwrap_or("0.1.0"),
+        markdown,
+    )
+    .map_err(|e| err(e.to_string()))
+}
+
+pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    match op {
+        "compile_manual" => {
+            let m = compile(input)?;
+            Ok(json!({
+                "title": m.title, "version": m.version,
+                "manual_digest_hex": m.manual_digest.to_hex(),
+                "sections": m.sections.iter().map(|s| json!({
+                    "id": s.id, "title": s.title, "level": s.level,
+                    "parent": s.parent, "children": s.children, "xrefs": s.xrefs,
+                    "body_digest_hex": s.body_digest.to_hex(),
+                })).collect::<Vec<_>>(),
+            }))
+        }
+        "lookup" => {
+            let m = compile(input)?;
+            let id = input["id"].as_str().ok_or_else(|| err("id required"))?;
+            match m.lookup(id) {
+                Some(s) => Ok(serde_json::to_value(s).map_err(|e| err(e.to_string()))?),
+                None => Err(OrganelleError::not_found(format!("no section {id}"))),
+            }
+        }
+        "search" => {
+            let m = compile(input)?;
+            let query = input["query"]
+                .as_str()
+                .ok_or_else(|| err("query required"))?;
+            let hits: Vec<Value> = m
+                .search(query)
+                .into_iter()
+                .take(64)
+                .map(|s| json!({"id": s.id, "title": s.title}))
+                .collect();
+            Ok(json!({"hits": hits}))
+        }
+        "render" => {
+            let m = compile(input)?;
+            let format = input["format"].as_str().unwrap_or("llms_txt");
+            let body = match format {
+                "llms_txt" => m.render_llms_txt(),
+                "machine_graph_json" => m.render_machine_graph_json(),
+                "human_html" => m.render_human_html(),
+                other => return Err(err(format!("unknown format {other}"))),
+            };
+            Ok(json!({"format": format, "body": body}))
+        }
+        "set_diff" => {
+            let strs = |k: &str| -> Result<Vec<String>, OrganelleError> {
+                let a = input[k]
+                    .as_array()
+                    .ok_or_else(|| err(format!("{k} required")))?;
+                if a.len() > 4096 {
+                    return Err(err(format!("{k} capped at 4096")));
+                }
+                Ok(a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect())
+            };
+            let (added, removed) = crate::deterministic_set_diff(&strs("before")?, &strs("after")?);
+            Ok(json!({"added": added, "removed": removed}))
+        }
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+    }
+}
+
+fn contract(op: &str, description: &str) -> Contract {
+    Contract {
+        op: op.to_string(),
+        description: description.to_string(),
+        input_schema: json!({"type": "object"}),
+        mutation_class: Some(MutationClass::ReadOnly),
+        required_capability: None,
+    }
+}
+
+pub fn manifest() -> OrganelleManifest {
+    OrganelleManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
+        name: "luci2ota-layer4".to_string(),
+        codon: "l4".to_string(),
+        version: "0.1.0".to_string(),
+        description: "luci2ota layer4 DocForge dual-recall manual compilation/lookup/search/render + set diff (registry row 194)".to_string(),
+        contracts: vec![
+            contract("compile_manual", "compile numbered markdown to dual-recall manual summary"),
+            contract("lookup", "lookup one section by numbered id"),
+            contract("search", "search sections by query"),
+            contract("render", "render llms_txt / machine_graph_json / human_html"),
+            contract("set_diff", "deterministic added/removed set diff"),
+        ],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Candidate,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
+        transports: Transport::all().to_vec(),
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
+    }
+}
+
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
+impl Organelle for Wrapped {
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _c: &CallContext,
+        _h: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const MD: &str =
+        "# 1 Overview\nSystem captures evidence. See → 1.1.\n\n## 1.1 Quickstart\nRun init.\n";
+    #[test]
+    fn manifest_validates() {
+        assert!(organelle_manifest::validate_manifest_json(
+            &serde_json::to_value(manifest()).unwrap()
+        )
+        .is_ok());
+    }
+    #[test]
+    fn compile_search_render_and_fail_closed() {
+        let m = handle_op("compile_manual", &json!({"title": "T", "markdown": MD})).unwrap();
+        assert_eq!(m["sections"].as_array().unwrap().len(), 2);
+        let s = handle_op("search", &json!({"markdown": MD, "query": "quickstart"})).unwrap();
+        assert_eq!(s["hits"][0]["id"], "1.1");
+        let r = handle_op("render", &json!({"markdown": MD, "format": "llms_txt"})).unwrap();
+        assert!(r["body"].as_str().unwrap().contains("machine-recall"));
+        assert!(handle_op("compile_manual", &json!({"markdown": "no sections"})).is_err());
+        assert!(handle_op("nope", &json!({})).is_err());
+    }
+}

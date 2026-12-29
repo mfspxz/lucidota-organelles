@@ -1,0 +1,69 @@
+{
+  "schema_version": "1",
+  "name": "hammer-audit",
+  "codon": "ha",
+  "version": "1.0.0",
+  "description": "Reference Groq hammer audit law/receipt kernel (scripts/groq_hammer_audit.py port)",
+  "contracts": [
+    {
+      "op": "prompt",
+      "description": "Law auditor prompt for one script",
+      "input_schema": {
+        "required": [
+          "path",
+          "content"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "parse_response",
+      "description": "Parse auditor JSON response (fence strip)",
+      "input_schema": {
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "receipt",
+      "description": "Aggregate findings into audit receipt",
+      "input_schema": {
+        "required": [
+          "findings",
+          "ts"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "recent_filter",
+      "description": "Filter changed paths to scripts/*.py existing",
+      "input_schema": {
+        "required": [
+          "changed",
+          "existing"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

@@ -1,0 +1,50 @@
+{
+  "schema_version": "1",
+  "name": "rsa",
+  "codon": "rs",
+  "version": "1.0.0",
+  "description": "Reference textbook RSA organelle (ALGOS rsa_cipher.py port, demos/tests only)",
+  "contracts": [
+    {
+      "op": "encrypt",
+      "description": "pow(message, e, n)",
+      "input_schema": {
+        "required": [
+          "message",
+          "e",
+          "n"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "decrypt",
+      "description": "pow(ciphertext, d, n)",
+      "input_schema": {
+        "required": [
+          "ciphertext",
+          "d",
+          "n"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

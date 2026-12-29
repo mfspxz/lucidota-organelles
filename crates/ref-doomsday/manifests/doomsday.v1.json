@@ -1,0 +1,38 @@
+{
+ "authority": {
+  "declared_valence": "proven",
+  "granted_capabilities": [],
+  "mutation_class": "read_only",
+  "required_capability": null
+ },
+ "codon": "dc",
+ "contracts": [
+  {
+   "description": "Weekday 0=Sunday..6=Saturday for a Gregorian date",
+   "input_schema": {
+    "required": [
+     "year",
+     "month",
+     "day"
+    ],
+    "type": "object"
+   },
+   "op": "weekday"
+  }
+ ],
+ "description": "Reference calendar weekday organelle (ALGOS doomsday_calendar.py port)",
+ "name": "doomsday",
+ "receipt_policy": {
+  "algorithm": "sha256",
+  "chain": true,
+  "content_addressed": true
+ },
+ "schema_version": "1",
+ "transports": [
+  "native",
+  "unix_socket",
+  "mcp",
+  "rest"
+ ],
+ "version": "1.0.0"
+}

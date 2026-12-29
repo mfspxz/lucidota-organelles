@@ -1,0 +1,22 @@
+[package]
+name = "lucidota-core"
+version = "0.1.0"
+edition = "2021"
+description = "Vendored lucidota-core (codon lx): correction memory, claim gate, receipt discipline, fleet supervision"
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "lucidota_core"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+chrono = { version = "0.4", features = ["serde"] }
+organelle-host = { workspace = true }
+organelle-manifest = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

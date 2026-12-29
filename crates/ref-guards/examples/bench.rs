@@ -50,7 +50,7 @@ fn main() {
         let mut m = Map::new();
         m.insert("kind".into(), json!("decision"));
         m.insert("n".into(), json!(i));
-        entries.push(records::seal(m, head.as_deref()));
+        entries.push(records::seal(m, head.as_deref()).unwrap());
     }
     per("chain verify (100 records)", 2_000, || {
         records::verify_chain(&entries).unwrap();

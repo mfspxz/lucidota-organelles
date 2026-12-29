@@ -1,0 +1,9 @@
+[package]
+name = "order17-bench"
+version = "0.1.0"
+edition = "2021"
+
+# Zero dependencies. Pure std. Extension of the verbatim pasted bench
+# (../order17-bench-verbatim): PO-00..11 + PO-09S, SIGKILL barriers,
+# durable journals, 3-verb JSON-stdio adapter, 8 counters.
+[dependencies]

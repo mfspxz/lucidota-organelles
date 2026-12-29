@@ -23,6 +23,34 @@ pub struct ReceiptHash(pub Digest32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EpochId(pub u64);
 
+// ---- GO-50 lock identity: THE single source (canon S3, 2026-12-24) ----
+// Transcribed verbatim from GO_ONTOLOGY_v1_LOCK.md §1 rows 1-50, pinned
+// to that file's sha256. Labels/order unchanged; no ontology semantics
+// decided here. organelle-typed re-exports these names; no second copy
+// may land. ref-ontology-terms bootstrap definitions are a DIFFERENT
+// legacy term set (4/50 overlap) and are NOT this lock.
+pub const GO50_LOCK_ID: &str = "GO-50";
+pub const GO50_LOCK_VERSION: &str = "v1";
+pub const GO50_LOCK_SOURCE: &str = "GO_ONTOLOGY_v1_LOCK.md";
+pub const GO50_LOCK_SHA256: &str =
+    "d8210a4c569a069be2daf383ff6fcd88bcbf95d447199b2882660f79f07f84c1";
+#[rustfmt::skip]
+pub const GO50_TERMS: [&str; 50] = [
+    "ENTITY", "ATTRIBUTE", "RELATIONSHIP", "FRICTION", "LEVERAGE",
+    "VISIBILITY", "ACTION", "EVENT", "TIME", "PATTERN",
+    "HYPOTHESIS", "CLAIM", "EVIDENCE", "IDENTITY", "SIGNAL",
+    "GLOW", "KIND", "TOOL", "PROCESS", "NAUGHTY",
+    "NICE", "GROUP", "OPERATOR", "MODE", "COMMENT",
+    "REALITY", "WORKING_REALITY", "CONTRADICTION", "ANCHOR", "NARRATIVE",
+    "CONTEXT", "FRAME", "LOVE", "BOUNDARY", "THRESHOLD",
+    "TRIGGER", "CONSEQUENCE", "DEPENDENCY", "CONSTRAINT", "CAPACITY",
+    "RESOURCE", "TENSION", "INFLUENCE", "TRANSITION", "STATE",
+    "PHASE", "VECTOR", "DIMENSION", "TERNARY_STATE", "ATTUNEMENT",
+];
+pub fn go50_contains(term: &str) -> bool {
+    GO50_TERMS.contains(&term)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EpistemicState {
     Proven,
@@ -253,20 +281,45 @@ pub fn validate_merge(
     Ok(())
 }
 
-// ---- single canonical SHA-256 (FIPS 180-4) + hex; deduped 2026-12-23 ----
-// receipt-choke/workflow-organelle re-export these; no second copy in workspace.
+// ---- single canonical SHA-256 (FIPS 180-4) + hex (canon S1, 2026-12-24) ----
+// THE workspace implementation: std-only, zero dependencies, so every
+// crate (incl. wasm cores) can shim to it without importing a transport
+// or host. Other crates keep their public names as re-export shims;
+// no second hand-rolled copy may land (differential corpus:
+// organelle-equivalence/tests/canon_golden.rs). Direct `sha2`-crate
+// call sites elsewhere compute the same specified digest; the named
+// sha256_hex/hex helpers all resolve here.
+/// Lowercase hex of arbitrary bytes.
+pub fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+/// Hex decode; `None` on odd length, non-hex, or non-ASCII input
+/// (byte-slicing non-ASCII would panic). Uppercase accepted, matching
+/// the `hex` crate and prior local helpers.
+pub fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) || !s.is_ascii() {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect()
+}
 pub fn hex(d: &Digest32) -> String {
-    d.iter().map(|b| format!("{b:02x}")).collect()
+    hex_encode(d)
 }
 pub fn unhex(s: &str) -> Option<Digest32> {
-    if s.len() != 64 || !s.is_ascii() {
-        return None;
-    } // byte-slicing non-ASCII would panic
-    let mut out = [0u8; 32];
-    for i in 0..32 {
-        out[i] = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
-    }
-    Some(out)
+    hex_decode(s)?.try_into().ok()
+}
+/// SHA-256 of `data`, lowercase hex.
+pub fn sha256_hex(data: &[u8]) -> String {
+    hex_encode(&sha256(data))
 }
 
 // SHA-256 FIPS 180-4, same algorithm as case-routing ontology-core.
@@ -481,6 +534,20 @@ mod tests {
         );
         ok.prev_hash = existing.payload_hash;
         assert!(validate_merge(existing, ok).is_ok());
+    }
+    #[test]
+    fn go50_lock_single_source_frozen() {
+        assert_eq!(GO50_TERMS.len(), 50);
+        assert_eq!(GO50_TERMS[0], "ENTITY");
+        assert_eq!(GO50_TERMS[49], "ATTUNEMENT");
+        assert_eq!(
+            sha256_hex(GO50_TERMS.join("\n").as_bytes()),
+            "44cf9af5a13d3873ba5a4eccd48f05715a1bdee19381031d9e4861c58de1d1e8"
+        );
+        assert!(go50_contains("TERNARY_STATE") && !go50_contains("OBJECT"));
+        let mut sorted = GO50_TERMS;
+        sorted.sort_unstable();
+        assert!(sorted.windows(2).all(|w| w[0] != w[1]), "duplicate seat");
     }
     #[test]
     fn fuzz_fork() {

@@ -1,0 +1,254 @@
+//! ref-thanatosis (codon `tn`) — exact port of
+//! remote-migrations/diogenes/ALGOS/thanatosis.py
+//! (batch5 lane R). ReadOnly, Proven.
+use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
+use organelle_manifest::{
+    Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence,
+    MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
+};
+use serde_json::Value;
+use std::sync::Arc;
+
+#[allow(dead_code)]
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
+#[allow(dead_code)]
+fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
+    v.as_array()
+        .ok_or_else(|| err("number array required"))?
+        .iter()
+        .map(|x| {
+            x.as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| err("finite numbers required"))
+        })
+        .collect()
+}
+#[allow(dead_code)]
+fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
+    input[key]
+        .as_f64()
+        .filter(|f| f.is_finite())
+        .ok_or_else(|| err(format!("{key} required (finite number)")))
+}
+#[allow(dead_code)]
+fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
+    if input.get(key).is_none() {
+        Ok(default)
+    } else {
+        num(input, key)
+    }
+}
+#[allow(dead_code)]
+fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
+    let a = f64_list(v)?;
+    if a.len() != 2 {
+        return Err(err("point must be [x, y]"));
+    }
+    Ok((a[0], a[1]))
+}
+
+// CPython random.Random (int seed) exact port, minimal subset: MT19937
+// init_by_array + random() (same code as batch3 ref-bandit/ref-hdc).
+pub struct PyRandom {
+    mt: [u32; 624],
+    idx: usize,
+}
+impl PyRandom {
+    pub fn new(seed: i128) -> Self {
+        let mut r = PyRandom {
+            mt: [0; 624],
+            idx: 624,
+        };
+        let mut key: Vec<u32> = Vec::new();
+        let mut s = seed.unsigned_abs();
+        if s == 0 {
+            key.push(0);
+        }
+        while s > 0 {
+            key.push((s & 0xffff_ffff) as u32);
+            s >>= 32;
+        }
+        r.init_by_array(&key);
+        r
+    }
+    fn init_genrand(&mut self, s: u32) {
+        self.mt[0] = s;
+        for i in 1..624 {
+            self.mt[i] = 1812433253u32
+                .wrapping_mul(self.mt[i - 1] ^ (self.mt[i - 1] >> 30))
+                .wrapping_add(i as u32);
+        }
+        self.idx = 624;
+    }
+    fn init_by_array(&mut self, key: &[u32]) {
+        self.init_genrand(19650218);
+        let (mut i, mut j) = (1usize, 0usize);
+        for _ in 0..624.max(key.len()) {
+            self.mt[i] = (self.mt[i]
+                ^ ((self.mt[i - 1] ^ (self.mt[i - 1] >> 30)).wrapping_mul(1664525)))
+            .wrapping_add(key[j])
+            .wrapping_add(j as u32);
+            i += 1;
+            j += 1;
+            if i >= 624 {
+                self.mt[0] = self.mt[623];
+                i = 1;
+            }
+            if j >= key.len() {
+                j = 0;
+            }
+        }
+        for _ in 0..623 {
+            self.mt[i] = (self.mt[i]
+                ^ ((self.mt[i - 1] ^ (self.mt[i - 1] >> 30)).wrapping_mul(1566083941)))
+            .wrapping_sub(i as u32);
+            i += 1;
+            if i >= 624 {
+                self.mt[0] = self.mt[623];
+                i = 1;
+            }
+        }
+        self.mt[0] = 0x8000_0000;
+    }
+    pub fn genrand_uint32(&mut self) -> u32 {
+        if self.idx >= 624 {
+            for i in 0..624 {
+                let y = (self.mt[i] & 0x8000_0000) | (self.mt[(i + 1) % 624] & 0x7fff_ffff);
+                self.mt[i] =
+                    self.mt[(i + 397) % 624] ^ (y >> 1) ^ if y & 1 == 1 { 0x9908_b0df } else { 0 };
+            }
+            self.idx = 0;
+        }
+        let mut y = self.mt[self.idx];
+        self.idx += 1;
+        y ^= y >> 11;
+        y ^= (y << 7) & 0x9d2c_5680;
+        y ^= (y << 15) & 0xefc6_0000;
+        y ^= y >> 18;
+        y
+    }
+    pub fn random(&mut self) -> f64 {
+        let a = (self.genrand_uint32() >> 5) as f64;
+        let b = (self.genrand_uint32() >> 6) as f64;
+        (a * 67108864.0 + b) / 9007199254740992.0
+    }
+}
+
+pub fn acceptance(delta_e: f64, temperature: f64) -> f64 {
+    if delta_e < 0.0 {
+        1.0
+    } else if temperature <= 0.0 {
+        0.0
+    } else {
+        (-delta_e / temperature).exp()
+    }
+}
+pub fn cooling(k: i64, t0: f64, alpha: f64) -> Result<f64, OrganelleError> {
+    if k < 0 || t0 < 0.0 || !(0.0..=1.0).contains(&alpha) {
+        return Err(err("invalid cooling parameters"));
+    }
+    Ok(t0 * alpha.powi(k as i32))
+}
+pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    match op {
+        "acceptance" => Ok(serde_json::json!({"probability": acceptance(
+            num(input, "delta_e")?, num(input, "temperature")?)})),
+        "cooling" => Ok(serde_json::json!({"temperature": cooling(
+            input["k"].as_i64().ok_or_else(|| err("k required"))?,
+            num_or(input, "t0", 1.0)?, num_or(input, "alpha", 0.95)?)?})),
+        "decide" => {
+            let delta_e = num(input, "delta_e")?;
+            let temp = cooling(
+                input["k"].as_i64().ok_or_else(|| err("k required"))?,
+                num_or(input, "t0", 1.0)?,
+                num_or(input, "alpha", 0.95)?,
+            )?;
+            let p = acceptance(delta_e, temp);
+            let seed = input["seed"]
+                .as_i64()
+                .ok_or_else(|| err("seed required (integer; Python str/None seeds rejected)"))?;
+            let draw = PyRandom::new(seed as i128).random();
+            Ok(serde_json::json!({"accept": draw <= p, "probability": p,
+                "temperature": temp,
+                "dormant": temp <= num_or(input, "dormancy_floor", 0.05)? && delta_e >= 0.0}))
+        }
+        _ => Err(err(format!("unknown op {op}"))),
+    }
+}
+
+pub fn manifest() -> OrganelleManifest {
+    OrganelleManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
+        name: "thanatosis".to_string(),
+        codon: "tn".to_string(),
+        version: "1.0.0".to_string(),
+        description: "Reference thanatosis organelle (ALGOS thanatosis.py port)".to_string(),
+        contracts: vec![
+            Contract {
+                op: "acceptance".to_string(),
+                description: "Annealing acceptance probability".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["delta_e", "temperature"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "cooling".to_string(),
+                description: "Geometric cooling temperature".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["k"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "decide".to_string(),
+                description: "Dormancy decision with seeded draw".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["delta_e", "k", "seed"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+        ],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
+        transports: Transport::all().to_vec(),
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
+    }
+}
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
+impl Organelle for Wrapped {
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn manifest_validates() {
+        let m = serde_json::to_value(super::manifest()).unwrap();
+        assert!(organelle_manifest::validate_manifest_json(&m).is_ok());
+    }
+}

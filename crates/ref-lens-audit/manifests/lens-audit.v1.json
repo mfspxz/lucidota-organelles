@@ -1,0 +1,56 @@
+{
+  "schema_version": "1",
+  "name": "lens-audit",
+  "codon": "ta",
+  "version": "1.0.0",
+  "description": "Reference ternary lens audit organelle (ALGOS ternary_lens_audit.py port)",
+  "contracts": [
+    {
+      "op": "enforce",
+      "description": "Fast-path rule findings for a candidate",
+      "input_schema": {
+        "required": [
+          "candidate"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "validate_manifest",
+      "description": "Validate vendor classifications",
+      "input_schema": {
+        "required": [
+          "manifest"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "report",
+      "description": "Build audit report (hits supplied)",
+      "input_schema": {
+        "required": [
+          "manifest"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

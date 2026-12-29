@@ -87,13 +87,8 @@ fn digest_for(version: u64, endpoints: &[Endpoint]) -> String {
 }
 
 fn hex_of(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        s.push(HEX[(b >> 4) as usize] as char);
-        s.push(HEX[(b & 0xf) as usize] as char);
-    }
-    s
+    // Canonical hex (canon S1).
+    ontology_core::hex_encode(bytes)
 }
 
 #[cfg(test)]

@@ -60,14 +60,17 @@
 //! (interfaces + wiring, no fake production implementations — see
 //! [`RoleStateOracle`] and [`GovernAuthorizer`]):
 //! - [`RoleStateOracle`] — the live role/state oracle, consulted at
-//!   call time to close the Phase 0 TOCTOU window. No production
-//!   implementation exists (GAP F4-G1): the only live Exchange state
-//!   is in D1, reachable only from the Workers runtime.
-//! - [`GovernAuthorizer`] — Exchange `govern()` as the authorization
-//!   authority at the effect-policy stage. No production
-//!   implementation exists (GAP F4-G2): `govern()` needs a live `Db`
-//!   the host process cannot reach, plus an async bridge this
-//!   synchronous host does not have.
+//!   call time to close the Phase 0 TOCTOU window. Production
+//!   implementation: [`FileRoleStateOracle`] (live local operator
+//!   state file, re-read per call, night lane V). Exchange D1 lease
+//!   state remains unreachable from this host (GAP F4-G1 residual).
+//! - [`GovernAuthorizer`] — authorization authority at the
+//!   effect-policy stage. Production implementation:
+//!   [`FileGovernAuthorizer`] (deterministic local policy gates over
+//!   the govern job spec, night lane V). Exchange `govern()` itself
+//!   still needs a live `Db` this host cannot reach (GAP F4-G2
+//!   residual); no Exchange semantics are claimed for the local
+//!   gates.
 //!
 //! # What is deliberately NOT here
 //!
@@ -85,46 +88,27 @@ use organelle_host::{
     CallContext, CallError, Host, HostRef, Organelle, OrganelleError, RoutePolicy,
 };
 use organelle_manifest::{
-    hash_value, utc_now_iso, validate_input_against_schema, validate_manifest_json,
-    validate_schema_shape, ManifestError, OrganelleManifest, Transport,
+    hash_value_checked, hash_value_total, utc_now_iso, validate_input_against_schema,
+    validate_manifest_json, validate_schema_shape, ManifestError, OrganelleManifest, Transport,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 // ---------------------------------------------------------------------------
 // Ontology locks
 // ---------------------------------------------------------------------------
 
-/// The GO-50 global ontology lock: the 50 seats of the board, transcribed
-/// verbatim from `GO_ONTOLOGY_v1_LOCK.md` §1 (rows 1–50, in seat
-/// order). The board file itself is READ-ONLY and lives outside this repo
-/// at `go50-lab/canonical/GO_ONTOLOGY_v1_LOCK.md`; this list is the
-/// runtime's copy, pinned to the file's sha256 below.
-/// Status of the board file: RATIFIED — LOCKED, countersigned as canonical
-/// by the operator (ruling D1, 2026-11-27); the runtime validates against
-/// it as the canonical versioned artifact per the Phase 1 mission.
-pub const GO50_LOCK_ID: &str = "GO-50";
-pub const GO50_LOCK_VERSION: &str = "v1";
-pub const GO50_LOCK_SOURCE: &str = "GO_ONTOLOGY_v1_LOCK.md";
-pub const GO50_LOCK_SHA256: &str =
-    "d8210a4c569a069be2daf383ff6fcd88bcbf95d447199b2882660f79f07f84c1";
-// Rows are the board's seat rows (1-5, 6-10, ...); keep the layout.
-#[rustfmt::skip]
-pub const GO50_TERMS: [&str; 50] = [
-    "ENTITY", "ATTRIBUTE", "RELATIONSHIP", "FRICTION", "LEVERAGE",
-    "VISIBILITY", "ACTION", "EVENT", "TIME", "PATTERN",
-    "HYPOTHESIS", "CLAIM", "EVIDENCE", "IDENTITY", "SIGNAL",
-    "GLOW", "KIND", "TOOL", "PROCESS", "NAUGHTY",
-    "NICE", "GROUP", "OPERATOR", "MODE", "COMMENT",
-    "REALITY", "WORKING_REALITY", "CONTRADICTION", "ANCHOR", "NARRATIVE",
-    "CONTEXT", "FRAME", "LOVE", "BOUNDARY", "THRESHOLD",
-    "TRIGGER", "CONSEQUENCE", "DEPENDENCY", "CONSTRAINT", "CAPACITY",
-    "RESOURCE", "TENSION", "INFLUENCE", "TRANSITION", "STATE",
-    "PHASE", "VECTOR", "DIMENSION", "TERNARY_STATE", "ATTUNEMENT",
-];
+/// GO-50 lock identity lives in ontology-core (canon S3 single source);
+/// these re-exports preserve every existing name/value. Labels unchanged.
+pub use ontology_core::{
+    GO50_LOCK_ID, GO50_LOCK_SHA256, GO50_LOCK_SOURCE, GO50_LOCK_VERSION, GO50_TERMS,
+};
+
+pub mod production;
+pub use production::{FileGovernAuthorizer, FileRoleStateOracle};
 
 /// Domain-ring lock id. NO canonical DO-25 lock exists for the typed
 /// fabric's domain: the only 25-term domain ontology on record is the
@@ -195,12 +179,26 @@ impl LockRegistry {
     /// authored and inserted via [`LockRegistry::insert`].
     pub fn with_go50() -> Self {
         let mut r = LockRegistry::default();
-        r.insert(OntologyLock::go50());
+        r.insert(OntologyLock::go50())
+            .expect("embedded GO-50 lock is pinned");
         r
     }
 
-    pub fn insert(&mut self, lock: OntologyLock) {
+    /// NIM-296 rows 8/9: a GO-50 lock must match the pinned term set
+    /// exactly, not merely self-report the pinned sha. Previously a
+    /// rogue lock carrying the correct sha string but arbitrary terms
+    /// silently replaced GO-50 in the registry.
+    pub fn insert(&mut self, lock: OntologyLock) -> Result<(), String> {
+        if lock.id == GO50_LOCK_ID {
+            let pinned: BTreeSet<String> = GO50_TERMS.iter().map(|t| t.to_string()).collect();
+            if lock.source_sha256 != GO50_LOCK_SHA256 || lock.terms != pinned {
+                return Err(
+                    "refusing GO-50 lock: sha/term set does not match the pinned lock".into(),
+                );
+            }
+        }
         self.locks.insert(lock.id.clone(), lock);
+        Ok(())
     }
 
     pub fn get(&self, id: &str) -> Option<&OntologyLock> {
@@ -581,7 +579,7 @@ impl PayloadProvenance {
     pub fn computed_locally(input: &Value, produced_by: impl Into<String>) -> Self {
         PayloadProvenance {
             source: ProvenanceSource::ComputedLocally,
-            input_hash: hash_value(input),
+            input_hash: hash_value_total(input),
             produced_by: produced_by.into(),
             produced_at: utc_now_iso(),
         }
@@ -993,7 +991,8 @@ impl std::error::Error for OracleError {}
 /// grant issued before a lease expired or authority was withdrawn does
 /// not outlive the state it was issued against.
 ///
-/// HONEST STATUS (GAP F4-G1): no production implementation exists.
+/// HONEST STATUS (GAP F4-G1): production implementation is
+/// [`FileRoleStateOracle`] (production.rs, live local state).
 /// The only live Exchange state lives in D1, bound to the Cloudflare
 /// Worker (`lucidota-exchange`); the only production `Db` impl is
 /// `D1Db` (wasm32/Workers-only, `exchange-worker`), and the local
@@ -1076,7 +1075,8 @@ impl std::error::Error for GovernError {}
 /// Exchange `govern()` as the dispatcher's authorization authority,
 /// consulted at the effect-policy stage (before the host call).
 ///
-/// HONEST STATUS (GAP F4-G2): no production implementation exists.
+/// HONEST STATUS (GAP F4-G2): production implementation is
+/// [`FileGovernAuthorizer`] (production.rs, local policy gates).
 /// `govern()` (`exchange-core/src/govern.rs:61`) is `async fn
 /// govern(db: &dyn Db, spec: &Value, env: &Env)`; the host process
 /// cannot supply either input today — the only production `Db` is the
@@ -1098,11 +1098,28 @@ pub trait GovernAuthorizer: Send + Sync {
 // Dispatcher errors + results
 // ---------------------------------------------------------------------------
 
+/// Audit record for a pre-host refusal (Wave 2 row 8). Previously
+/// pre-host denials carried an empty receipt id — an audit hole: a
+/// refused call left no resolvable record. The dispatcher now records
+/// one denial receipt per pre-host refusal, content-addressed, and the
+/// error carries its id. This is NOT a host receipt (no invocation
+/// reached the membrane, no organelle executed); it is the dispatcher's
+/// own refusal record, resolvable via
+/// [`TypedDispatcher::denial_receipt`]. Host refusals still carry the
+/// host receipt id via [`CallError`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DenialReceipt {
+    pub receipt_id: String,
+    pub seq: u64,
+    pub caller: String,
+    pub codon: String,
+    pub op: String,
+    pub verdict: String,
+    pub reason: String,
+    pub ts_utc: String,
+}
+
 /// What the dispatcher returns when it refuses or the host refuses.
-/// Pre-host refusals (envelope, ontology, PT Coin, not-typed) carry NO
-/// receipt id: no invocation reached the membrane, so no host receipt
-/// exists — and this crate does not invent a second receipt for them.
-/// Host refusals carry the host receipt id via [`CallError`].
 #[derive(Debug, Clone)]
 pub enum TypedDispatchError {
     InvalidEnvelope(String),
@@ -1152,6 +1169,13 @@ pub enum TypedDispatchError {
         receipt_id: String,
         message: String,
     },
+    /// A pre-host refusal with its recorded denial receipt (row 8).
+    /// `source` is the underlying refusal; `receipt_id` resolves in
+    /// the dispatcher's denial store. No organelle executed.
+    Denied {
+        receipt_id: String,
+        source: Box<TypedDispatchError>,
+    },
 }
 
 impl std::fmt::Display for TypedDispatchError {
@@ -1184,6 +1208,7 @@ impl std::fmt::Display for TypedDispatchError {
             TypedDispatchError::MalformedTypedOutcome { message, .. } => {
                 write!(f, "malformed typed outcome: {message}")
             }
+            TypedDispatchError::Denied { source, .. } => write!(f, "{source}"),
         }
     }
 }
@@ -1215,22 +1240,29 @@ impl TypedDispatchError {
             | TypedDispatchError::MalformedTypedOutcome { .. }
             | TypedDispatchError::OracleUnavailable(_)
             | TypedDispatchError::GovernUnavailable(_) => "Failed",
+            TypedDispatchError::Denied { source, .. } => source.verdict(),
         }
     }
 
-    /// The host receipt id, when one exists. Host refusals carry
-    /// one; so do the typed-outcome failures (the host call DID
-    /// execute — F6-H3). Pre-host refusals (envelope, ontology, PT
-    /// Coin, oracle, govern) return the empty string — no invocation
-    /// reached the membrane, so no host receipt exists (F3-G4
-    /// boundary, kept).
+    /// The receipt id for this refusal. Host refusals carry the host
+    /// receipt id; typed-outcome failures too (the host call DID
+    /// execute — F6-H3). Pre-host refusals carry a denial receipt id
+    /// (row 8) resolving in the dispatcher's denial store — never
+    /// empty for errors returned by `dispatch`.
     pub fn receipt_id(&self) -> String {
         match self {
             TypedDispatchError::Host(e) => e.receipt_id.clone(),
             TypedDispatchError::MissingTypedOutcome { receipt_id, .. }
-            | TypedDispatchError::MalformedTypedOutcome { receipt_id, .. } => receipt_id.clone(),
+            | TypedDispatchError::MalformedTypedOutcome { receipt_id, .. }
+            | TypedDispatchError::Denied { receipt_id, .. } => receipt_id.clone(),
             _ => String::new(),
         }
+    }
+
+    /// True when this is a pre-host refusal recorded as a denial
+    /// receipt (no organelle executed).
+    pub fn is_denial(&self) -> bool {
+        matches!(self, TypedDispatchError::Denied { .. })
     }
 }
 
@@ -1433,6 +1465,8 @@ pub struct TypedDispatcher {
     /// unconfigured: authorization is the host's grant/capability
     /// model, as before.
     govern: Option<Arc<dyn GovernAuthorizer>>,
+    /// Denial receipts for pre-host refusals (row 8), append-only.
+    denials: Mutex<Vec<DenialReceipt>>,
 }
 
 impl TypedDispatcher {
@@ -1445,6 +1479,7 @@ impl TypedDispatcher {
             pt_coin: Box::new(NoPtCoinAdmission),
             oracle: None,
             govern: None,
+            denials: Mutex::new(Vec::new()),
         }
     }
 
@@ -1461,6 +1496,7 @@ impl TypedDispatcher {
             pt_coin,
             oracle: None,
             govern: None,
+            denials: Mutex::new(Vec::new()),
         }
     }
 
@@ -1524,8 +1560,7 @@ impl TypedDispatcher {
                 lock.source_sha256, GO50_LOCK_SHA256
             ));
         }
-        self.locks.write().unwrap().insert(lock);
-        Ok(())
+        self.locks.write().unwrap().insert(lock)
     }
 
     /// Register a typed organelle: validate its V1 manifest against
@@ -1627,11 +1662,66 @@ impl TypedDispatcher {
         out
     }
 
+    /// Resolve a denial receipt by id (row 8).
+    pub fn denial_receipt(&self, receipt_id: &str) -> Option<DenialReceipt> {
+        self.denials
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|d| d.receipt_id == receipt_id)
+            .cloned()
+    }
+
+    pub fn denial_receipts(&self) -> Vec<DenialReceipt> {
+        self.denials.lock().unwrap().clone()
+    }
+
     /// Dispatch one typed invocation through the staged pipeline (see
-    /// the struct docs for the stage map). Pre-host refusals return
-    /// errors without receipts (no invocation reached the membrane);
-    /// host refusals carry the host receipt id.
+    /// the struct docs for the stage map). Pre-host refusals are
+    /// recorded as denial receipts and carry their id (row 8); host
+    /// refusals carry the host receipt id.
     pub fn dispatch(
+        &self,
+        envelope: InvocationEnvelope,
+    ) -> Result<TypedCallOk, TypedDispatchError> {
+        let (caller, codon, op) = (
+            envelope.caller.clone(),
+            envelope.codon.clone(),
+            envelope.op.clone(),
+        );
+        match self.dispatch_inner(envelope) {
+            Err(e) if e.receipt_id().is_empty() => {
+                let mut denials = self.denials.lock().unwrap();
+                let seq = denials.len() as u64 + 1;
+                let reason = e.to_string();
+                let receipt_id = format!(
+                    "denial-{}",
+                    &hash_value_checked(&serde_json::json!({
+                        "seq": seq, "caller": caller, "codon": codon,
+                        "op": op, "reason": reason,
+                    }))
+                    .expect("denial fields are canonical")[..32]
+                );
+                denials.push(DenialReceipt {
+                    receipt_id: receipt_id.clone(),
+                    seq,
+                    caller,
+                    codon,
+                    op,
+                    verdict: e.verdict().to_string(),
+                    reason,
+                    ts_utc: utc_now_iso(),
+                });
+                Err(TypedDispatchError::Denied {
+                    receipt_id,
+                    source: Box::new(e),
+                })
+            }
+            other => other,
+        }
+    }
+
+    fn dispatch_inner(
         &self,
         envelope: InvocationEnvelope,
     ) -> Result<TypedCallOk, TypedDispatchError> {
@@ -1722,7 +1812,7 @@ impl TypedDispatcher {
         // time — the Phase 0 TOCTOU closure. Only when configured;
         // unconfigured = grants govern (GAP F4-G1). Deny and
         // unavailability both fail closed, before any host call, so a
-        // denied call emits no receipt and reaches no organelle.
+        // denied call reaches no organelle (denial receipt recorded).
         if let Some(oracle) = &self.oracle {
             let decision = oracle
                 .live_state(&RoleStateQuery {
@@ -1943,7 +2033,11 @@ mod tests {
     }
 
     fn temp_dir(name: &str) -> PathBuf {
-        let p = std::env::temp_dir().join(format!("go50-f3-{name}-{}", std::process::id()));
+        // Unique per call, not just per process: pid+name collides across
+        // concurrent test binaries and stale dirs from killed runs.
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!("go50-f3-{name}-{}-{seq}", std::process::id()));
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         p
@@ -2061,14 +2155,16 @@ mod tests {
         // mechanism. A test-only DO lock makes the same binding pass.
         // (This lock is a test fixture, NOT a canonical DO-25 lock.)
         let mut locks = LockRegistry::with_go50();
-        locks.insert(OntologyLock {
-            id: DO25_LOCK_ID.to_string(),
-            version: "test-1".to_string(),
-            status: "test-fixture".to_string(),
-            source: "test".to_string(),
-            source_sha256: "test".to_string(),
-            terms: ["GATE".to_string()].into_iter().collect(),
-        });
+        locks
+            .insert(OntologyLock {
+                id: DO25_LOCK_ID.to_string(),
+                version: "test-1".to_string(),
+                status: "test-fixture".to_string(),
+                source: "test".to_string(),
+                source_sha256: "test".to_string(),
+                terms: ["GATE".to_string()].into_iter().collect(),
+            })
+            .unwrap();
         let mut m = good_v1("te");
         m.ontology.domain = vec!["GATE".to_string()];
         assert!(validate_manifest_v1(&m, &locks).is_ok());
@@ -2191,7 +2287,10 @@ mod tests {
                 serde_json::json!({"text": "x"}),
             ))
             .unwrap_err();
-        assert!(matches!(err, TypedDispatchError::NotTyped(_)), "{err:?}");
+        assert!(
+            matches!(&err, TypedDispatchError::Denied { source, .. } if matches!(&**source, TypedDispatchError::NotTyped(_))),
+            "{err:?}"
+        );
     }
 
     #[test]
@@ -2203,7 +2302,7 @@ mod tests {
         env.capabilities = vec!["te.write".to_string()];
         let err = d.dispatch(env).unwrap_err();
         assert!(
-            matches!(err, TypedDispatchError::InvalidEnvelope(_)),
+            matches!(&err, TypedDispatchError::Denied { source, .. } if matches!(&**source, TypedDispatchError::InvalidEnvelope(_))),
             "{err:?}"
         );
     }
@@ -2469,11 +2568,19 @@ mod tests {
         *oracle.allow.lock().unwrap() = false;
         let err = d.dispatch(echo_envelope()).unwrap_err();
         assert!(
-            matches!(err, TypedDispatchError::OracleDenied(ref m) if m.contains("lease expired")),
+            matches!(&err, TypedDispatchError::Denied { source, .. } if matches!(&**source, TypedDispatchError::OracleDenied(m) if m.contains("lease expired"))),
             "{err:?}"
         );
         assert_eq!(err.verdict(), "Denied");
-        assert!(err.receipt_id().is_empty(), "pre-host denial: no receipt");
+        assert!(
+            !err.receipt_id().is_empty(),
+            "pre-host denial carries denial receipt id"
+        );
+        assert!(err.is_denial());
+        let denial = d
+            .denial_receipt(&err.receipt_id())
+            .expect("denial resolvable");
+        assert_eq!(denial.verdict, "Denied");
         // The denied call emitted no receipt and reached no organelle.
         assert_eq!(d.host().receipts().len(), baseline + 1);
         assert_eq!(oracle.calls.lock().unwrap().len(), 2);
@@ -2485,7 +2592,7 @@ mod tests {
         let baseline = d.host().receipts().len();
         let err = d.dispatch(echo_envelope()).unwrap_err();
         assert!(
-            matches!(err, TypedDispatchError::OracleUnavailable(_)),
+            matches!(&err, TypedDispatchError::Denied { source, .. } if matches!(&**source, TypedDispatchError::OracleUnavailable(_))),
             "{err:?}"
         );
         assert_eq!(err.verdict(), "Failed");
@@ -2500,11 +2607,19 @@ mod tests {
         let baseline = d.host().receipts().len();
         let err = d.dispatch(echo_envelope()).unwrap_err();
         assert!(
-            matches!(err, TypedDispatchError::GovernDenied { ref gate, .. } if gate == "CAPABILITY"),
+            matches!(&err, TypedDispatchError::Denied { source, .. } if matches!(&**source, TypedDispatchError::GovernDenied { gate, .. } if gate == "CAPABILITY")),
             "{err:?}"
         );
         assert_eq!(err.verdict(), "Denied");
-        assert!(err.receipt_id().is_empty(), "pre-host denial: no receipt");
+        assert!(
+            !err.receipt_id().is_empty(),
+            "pre-host denial carries denial receipt id"
+        );
+        assert!(err.is_denial());
+        let denial = d
+            .denial_receipt(&err.receipt_id())
+            .expect("denial resolvable");
+        assert_eq!(denial.verdict, "Denied");
         assert_eq!(d.host().receipts().len(), baseline);
     }
 
@@ -2514,7 +2629,7 @@ mod tests {
         let baseline = d.host().receipts().len();
         let err = d.dispatch(echo_envelope()).unwrap_err();
         assert!(
-            matches!(err, TypedDispatchError::GovernUnavailable(_)),
+            matches!(&err, TypedDispatchError::Denied { source, .. } if matches!(&**source, TypedDispatchError::GovernUnavailable(_))),
             "{err:?}"
         );
         assert_eq!(err.verdict(), "Failed");
@@ -2660,7 +2775,9 @@ mod tests {
                 serde_json::json!({"text": "x"}),
             ))
             .unwrap_err();
-        assert!(matches!(err, TypedDispatchError::InvalidEnvelope(_)));
+        assert!(
+            matches!(&err, TypedDispatchError::Denied { source, .. } if matches!(&**source, TypedDispatchError::InvalidEnvelope(_)))
+        );
     }
 
     /// F6 (prove-sound): replacing the GO-50 lock under a registered
@@ -2668,19 +2785,22 @@ mod tests {
     /// re-resolution), it does not silently keep serving.
     #[test]
     fn f6_lock_replacement_fails_next_dispatch() {
+        // NIM-296 rows 8/9 strengthened this: a GO-50 lock whose term
+        // set differs from the pinned set is now refused at insert
+        // (previously accepted, then next dispatch failed). The pinned
+        // lock remains in force, so dispatch still succeeds.
         let d = dispatcher_with_echo();
         let mut lock = OntologyLock::go50();
         lock.terms.remove("TOOL");
-        let _ = d.insert_lock(lock);
-        let err = d
+        assert!(d.insert_lock(lock).is_err(), "rogue GO-50 lock refused");
+        assert!(d
             .dispatch(InvocationEnvelope::native(
                 "test",
                 "te",
                 "echo",
                 serde_json::json!({"text": "x"}),
             ))
-            .unwrap_err();
-        assert!(matches!(err, TypedDispatchError::OntologyRefused(_)));
+            .is_ok());
     }
 
     /// F6-H3: two V1 manifests for the same codon in one discovery
@@ -2744,11 +2864,15 @@ mod tests {
                 serde_json::json!({"text": "x"}),
             ))
             .unwrap_err();
+        assert!(!err.receipt_id().is_empty(), "denial receipt id present");
         match err {
-            TypedDispatchError::NotTyped(msg) => {
-                assert!(msg.contains("discovery-only"), "message: {msg}");
-            }
-            other => panic!("expected NotTyped(discovery-only), got {other:?}"),
+            TypedDispatchError::Denied { source, .. } => match *source {
+                TypedDispatchError::NotTyped(msg) => {
+                    assert!(msg.contains("discovery-only"), "message: {msg}");
+                }
+                other => panic!("expected NotTyped(discovery-only), got {other:?}"),
+            },
+            other => panic!("expected Denied(NotTyped), got {other:?}"),
         }
         assert_eq!(
             calls.load(std::sync::atomic::Ordering::SeqCst),
@@ -2871,5 +2995,45 @@ mod tests {
             validate_manifest_v1(&bad_prop, &locks).is_err(),
             "unknown property type must be rejected"
         );
+    }
+
+    #[test]
+    fn row8_prehost_denial_receipt_resolvable_no_execution() {
+        // Hostile envelope: unknown codon. Error must carry a non-empty
+        // denial receipt id resolvable in the store, host receipts and
+        // organelle executions unchanged (negative control).
+        let d = dispatcher_with_echo();
+        let baseline = d.host().receipts().len();
+        let err = d
+            .dispatch(InvocationEnvelope::native(
+                "mallory",
+                "zz",
+                "echo",
+                serde_json::json!({"text": "x"}),
+            ))
+            .unwrap_err();
+        assert!(err.is_denial());
+        assert!(!err.receipt_id().is_empty());
+        let denial = d.denial_receipt(&err.receipt_id()).expect("resolvable");
+        assert_eq!(denial.caller, "mallory");
+        assert_eq!(denial.codon, "zz");
+        assert_eq!(denial.verdict, "Rejected");
+        assert!(denial.reason.contains("zz"));
+        assert_eq!(
+            d.host().receipts().len(),
+            baseline,
+            "no host receipt, no execution"
+        );
+        // Distinct denials get distinct ids.
+        let err2 = d
+            .dispatch(InvocationEnvelope::native(
+                "mallory",
+                "zz",
+                "echo",
+                serde_json::json!({"text": "x"}),
+            ))
+            .unwrap_err();
+        assert_ne!(err.receipt_id(), err2.receipt_id());
+        assert_eq!(d.denial_receipts().len(), 2);
     }
 }

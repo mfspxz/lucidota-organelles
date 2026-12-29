@@ -1,0 +1,462 @@
+//! ref-bridges (codon `br`) — A08 iterative Tarjan bridges + A15 deterministic stratified holdout, verbatim w1/src/bridges.rs:32-204 + rng.rs; Graph shim only. ReadOnly, Proven.
+use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
+use organelle_manifest::{
+    Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence,
+    MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
+};
+use serde_json::Value;
+use std::sync::Arc;
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
+
+// ---- Graph shim: same fields/methods the ported code uses, built from
+// explicit (n, edges[, node_types, type_names, node_ids]) input. ----
+pub const GRAPH_CODE: u8 = 0;
+pub const GRAPH_KNOWLEDGE: u8 = 1;
+pub fn predicate_name(id: u8) -> &'static str {
+    match id {
+        0 => "defines",
+        1 => "listed_in",
+        2 => "parent",
+        3 => "contains_link",
+        4 => "imports",
+        5 => "contains",
+        _ => "?",
+    }
+}
+#[derive(Debug, Clone)]
+pub struct NodeMeta {
+    pub id: String,
+    pub graph: u8,
+    pub type_id: u8,
+    pub status: String,
+}
+pub struct Graph {
+    pub nodes: Vec<NodeMeta>,
+    pub type_names: Vec<String>,
+    pub edges: Vec<(u32, u32, u8)>,
+    pub und_simple: Vec<Vec<u32>>,
+    pub und_typed: Vec<Vec<(u32, u8)>>,
+}
+impl Graph {
+    pub fn n_nodes(&self) -> usize {
+        self.nodes.len()
+    }
+    pub fn und_degree(&self, v: usize) -> usize {
+        self.und_simple[v].len()
+    }
+    pub fn type_name(&self, v: usize) -> &str {
+        self.type_names
+            .get(self.nodes[v].type_id as usize)
+            .map(|s| s.as_str())
+            .unwrap_or("?")
+    }
+}
+fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
+    let n = input["n"].as_u64().ok_or_else(|| err("n required"))? as usize;
+    if n > 1_000_000 {
+        return Err(err("n out of range"));
+    }
+    let mut edges: Vec<(u32, u32, u8)> = Vec::new();
+    for e in input["edges"]
+        .as_array()
+        .ok_or_else(|| err("edges required"))?
+    {
+        let a = e
+            .as_array()
+            .filter(|a| a.len() == 2 || a.len() == 3)
+            .ok_or_else(|| err("edge must be [a,b] or [a,b,pred]"))?;
+        let (x, y) = (a[0].as_u64(), a[1].as_u64());
+        let p = if a.len() == 3 {
+            a[2].as_u64().unwrap_or(0) as u8
+        } else {
+            0
+        };
+        match (x, y) {
+            (Some(x), Some(y)) if (x as usize) < n && (y as usize) < n => {
+                if x != y {
+                    edges.push((x as u32, y as u32, p));
+                }
+            }
+            _ => return Err(err("edge out of range")),
+        }
+    }
+    edges.sort_unstable();
+    edges.dedup();
+    let types: Vec<u8> = input["node_types"]
+        .as_array()
+        .map(|a| a.iter().map(|v| v.as_u64().unwrap_or(0) as u8).collect())
+        .unwrap_or_default();
+    let ids: Vec<String> = input["node_ids"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|v| v.as_str().unwrap_or("").to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    let nodes = (0..n)
+        .map(|i| NodeMeta {
+            id: ids.get(i).cloned().unwrap_or_else(|| i.to_string()),
+            graph: 0,
+            type_id: types.get(i).copied().unwrap_or(0),
+            status: String::new(),
+        })
+        .collect();
+    let type_names: Vec<String> = input["type_names"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|v| v.as_str().unwrap_or("?").to_string())
+                .collect()
+        })
+        .unwrap_or_else(|| vec!["?".to_string()]);
+    let mut und_typed: Vec<Vec<(u32, u8)>> = vec![Vec::new(); n];
+    for &(s, o, p) in &edges {
+        und_typed[s as usize].push((o, p));
+        und_typed[o as usize].push((s, p));
+    }
+    let mut und_simple = Vec::with_capacity(n);
+    for adj in und_typed.iter_mut() {
+        adj.sort_unstable();
+        adj.dedup();
+        let mut simple: Vec<u32> = adj.iter().map(|&(v, _)| v).collect();
+        simple.dedup();
+        und_simple.push(simple);
+    }
+    Ok(Graph {
+        nodes,
+        type_names,
+        edges,
+        und_simple,
+        und_typed,
+    })
+}
+// Deterministic RNG (xorshift64*) — no external dependency, fixed seeds make
+// every run reproducible. Used for Leiden node order, betweenness source
+// sampling, and link-prediction holdout/negative sampling.
+
+#[derive(Clone, Debug)]
+pub struct Rng {
+    state: u64,
+}
+
+impl Rng {
+    pub fn new(seed: u64) -> Self {
+        // xorshift must never be seeded with 0.
+        Self {
+            state: if seed == 0 { 0x9E3779B97F4A7C15 } else { seed },
+        }
+    }
+
+    #[inline]
+    pub fn next_u64(&mut self) -> u64 {
+        let mut x = self.state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.state = x;
+        x.wrapping_mul(0x2545F4914F6CDD1D)
+    }
+
+    #[inline]
+    pub fn next_usize(&mut self, n: usize) -> usize {
+        if n == 0 {
+            return 0;
+        }
+        (self.next_u64() % (n as u64)) as usize
+    }
+
+    #[inline]
+    pub fn next_f64(&mut self) -> f64 {
+        // 53-bit precision uniform in [0, 1).
+        ((self.next_u64() >> 11) as f64) * (1.0 / 9007199254740992.0)
+    }
+
+    /// Fisher–Yates shuffle, in place.
+    pub fn shuffle<T>(&mut self, xs: &mut [T]) {
+        let n = xs.len();
+        for i in (1..n).rev() {
+            let j = self.next_usize(i + 1);
+            xs.swap(i, j);
+        }
+    }
+
+    /// Sample `k` distinct indices from `0..n` (partial Fisher–Yates).
+    pub fn sample_distinct(&mut self, n: usize, k: usize) -> Vec<usize> {
+        let k = k.min(n);
+        let mut idx: Vec<usize> = (0..n).collect();
+        for i in 0..k {
+            let j = i + self.next_usize(n - i);
+            idx.swap(i, j);
+        }
+        idx.truncate(k);
+        idx
+    }
+}
+use std::collections::{BTreeMap, HashSet};
+/// Holdout seed — same numeric value as W1's SEED, so the only deliberate
+/// difference from W1's holdout is the deterministic predicate order.
+pub const HOLDOUT_SEED: u64 = 0x005E_ED20_2611_19A1;
+pub const HOLDOUT_FRAC: f64 = 0.10;
+/// Separate stream for negative sampling (independent of holdout draws).
+pub const NEGATIVE_SEED: u64 = 0x00BE_EF20_2611_1901;
+pub const NEG_PER_POS: usize = 10;
+/// Cap on the sampled alternate-path analysis (BFS per edge is O(n)).
+pub const ALT_PATH_SAMPLE: usize = 200;
+/// Cap on the train-edge baseline sample for the temporal comparison.
+pub const TRAIN_EDGE_TS_SAMPLE: usize = 20_000;
+
+/// Undirected deduped pairs with the first-seen directed predicate — the
+/// same convention as `assembly::u1::undirected_pairs` (3hop-linkpred-r2),
+/// so counts agree. (Was: `linkpred::undirected_pairs`; the w1 2-hop
+/// module was retired by the W6 3-hop integration, D-L3-1.)
+pub fn undirected_pairs(g: &Graph) -> Vec<(u32, u32, u8)> {
+    let mut seen = HashSet::new();
+    let mut pairs = Vec::new();
+    for &(s, o, p) in &g.edges {
+        let (a, b) = if s < o { (s, o) } else { (o, s) };
+        if seen.insert((a, b)) {
+            pairs.push((a, b, p));
+        }
+    }
+    pairs
+}
+
+/// Exact bridges of an undirected pair list, iterative Tarjan (disc/low).
+/// Edge ids disambiguate parallel traversals; the input must already be
+/// deduped to simple pairs.
+pub fn find_bridges_from_pairs(n: usize, pairs: &[(u32, u32, u8)]) -> Vec<(u32, u32)> {
+    let mut adj: Vec<Vec<(u32, usize)>> = vec![Vec::new(); n];
+    for (eid, &(a, b, _)) in pairs.iter().enumerate() {
+        adj[a as usize].push((b, eid));
+        adj[b as usize].push((a, eid));
+    }
+    let mut disc = vec![u32::MAX; n];
+    let mut low = vec![0u32; n];
+    let mut timer = 0u32;
+    let mut bridges: Vec<(u32, u32)> = Vec::new();
+    // Frame: (node, parent edge id, next neighbour index).
+    for start in 0..n {
+        if disc[start] != u32::MAX {
+            continue;
+        }
+        disc[start] = timer;
+        low[start] = timer;
+        timer += 1;
+        let mut stack: Vec<(usize, usize, usize)> = vec![(start, usize::MAX, 0)];
+        while let Some(&(v, parent_edge, idx)) = stack.last() {
+            if idx < adj[v].len() {
+                stack.last_mut().unwrap().2 += 1;
+                let (w, eid) = adj[v][idx];
+                if eid == parent_edge {
+                    continue;
+                }
+                let w = w as usize;
+                if disc[w] != u32::MAX {
+                    // Back edge to an ancestor (a visited descendant has
+                    // disc > disc[v] and cannot lower low[v] — no-op).
+                    if disc[w] < low[v] {
+                        low[v] = disc[w];
+                    }
+                } else {
+                    disc[w] = timer;
+                    low[w] = timer;
+                    timer += 1;
+                    stack.push((w, eid, 0));
+                }
+            } else {
+                stack.pop();
+                if let Some(&(pv, _, _)) = stack.last() {
+                    if low[v] > disc[pv] {
+                        let (a, b) = if pv < v {
+                            (pv as u32, v as u32)
+                        } else {
+                            (v as u32, pv as u32)
+                        };
+                        bridges.push((a, b));
+                    }
+                    if low[v] < low[pv] {
+                        low[pv] = low[v];
+                    }
+                }
+            }
+        }
+    }
+    bridges.sort_unstable();
+    bridges.dedup();
+    bridges
+}
+
+pub fn find_bridges(g: &Graph) -> Vec<(u32, u32)> {
+    find_bridges_from_pairs(g.n_nodes(), &undirected_pairs(g))
+}
+
+type Edge = (u32, u32, u8);
+
+/// Stratified 10% holdout by predicate, DETERMINISTIC: predicates are
+/// visited in ascending id order (BTreeMap), each shuffled with the seeded
+/// RNG. W1's version iterated a `HashMap`, whose order varies per process.
+pub fn stratified_holdout(g: &Graph, seed: u64) -> (Vec<Edge>, Vec<Edge>) {
+    let pairs = undirected_pairs(g);
+    let mut by_pred: BTreeMap<u8, Vec<Edge>> = BTreeMap::new();
+    for p in pairs {
+        by_pred.entry(p.2).or_default().push(p);
+    }
+    let mut rng = Rng::new(seed);
+    let mut train = Vec::new();
+    let mut held = Vec::new();
+    for (_pred, mut ps) in by_pred {
+        rng.shuffle(&mut ps);
+        let k = ((ps.len() as f64) * HOLDOUT_FRAC).round() as usize;
+        for (i, pr) in ps.into_iter().enumerate() {
+            if i < k {
+                held.push(pr);
+            } else {
+                train.push(pr);
+            }
+        }
+    }
+    (train, held)
+}
+
+/// Sorted undirected adjacency from a pair list.
+pub fn build_adj(n: usize, pairs: &[(u32, u32, u8)]) -> Vec<Vec<u32>> {
+    let mut adj: Vec<Vec<u32>> = vec![Vec::new(); n];
+    for &(a, b, _) in pairs {
+        adj[a as usize].push(b);
+        adj[b as usize].push(a);
+    }
+    for nbrs in adj.iter_mut() {
+        nbrs.sort_unstable();
+        nbrs.dedup();
+    }
+    adj
+}
+
+/// Iterative-DFS components over an explicit adjacency (train graph).
+/// Returns (component id per node, sizes sorted descending).
+pub fn components_from_adj(adj: &[Vec<u32>]) -> (Vec<u32>, Vec<usize>) {
+    let n = adj.len();
+    let mut comp = vec![u32::MAX; n];
+    let mut sizes = Vec::new();
+    let mut stack: Vec<u32> = Vec::new();
+    let mut next_id: u32 = 0;
+    for start in 0..n {
+        if comp[start] != u32::MAX {
+            continue;
+        }
+        let cid = next_id;
+        next_id += 1;
+        let mut size = 0usize;
+        comp[start] = cid;
+        stack.push(start as u32);
+        while let Some(v) = stack.pop() {
+            size += 1;
+            for &w in &adj[v as usize] {
+                let w = w as usize;
+                if comp[w] == u32::MAX {
+                    comp[w] = cid;
+                    stack.push(w as u32);
+                }
+            }
+        }
+        sizes.push(size);
+    }
+    sizes.sort_unstable_by(|a, b| b.cmp(a));
+    (comp, sizes)
+}
+pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    match op {
+        "bridges" => {
+            let g = graph_from_input(input)?;
+            let b = find_bridges(&g);
+            Ok(serde_json::json!({"bridges": b, "n_bridges": b.len(),
+                "n_pairs": undirected_pairs(&g).len()}))
+        }
+        "holdout" => {
+            let g = graph_from_input(input)?;
+            let seed = input["seed"].as_u64().unwrap_or(HOLDOUT_SEED);
+            let (train, held) = stratified_holdout(&g, seed);
+            let fmt = |ps: &[(u32, u32, u8)]| {
+                ps.iter()
+                    .map(|&(a, b, p)| serde_json::json!([a, b, p]))
+                    .collect::<Vec<_>>()
+            };
+            Ok(serde_json::json!({"train": fmt(&train), "held": fmt(&held),
+                "n_train": train.len(), "n_held": held.len(), "frac": HOLDOUT_FRAC}))
+        }
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+    }
+}
+
+pub fn manifest() -> OrganelleManifest {
+    OrganelleManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
+        name: "bridges".to_string(),
+        codon: "br".to_string(),
+        version: "1.0.0".to_string(),
+        description: "Reference bridges + stratified holdout organelle (inventory A08, A15)"
+            .to_string(),
+        contracts: vec![
+            Contract {
+                op: "bridges".to_string(),
+                description: "Exact bridges, iterative Tarjan lowlink, undirected".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["n","edges"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "holdout".to_string(),
+                description: "Deterministic stratified 10% holdout by predicate; seed optional"
+                    .to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["n","edges"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+        ],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
+        transports: Transport::all().to_vec(),
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
+    }
+}
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
+impl Organelle for Wrapped {
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn manifest_validates() {
+        let m = serde_json::to_value(super::manifest()).unwrap();
+        assert!(organelle_manifest::validate_manifest_json(&m).is_ok());
+    }
+}

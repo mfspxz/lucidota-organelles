@@ -1,0 +1,127 @@
+{
+  "schema_version": "1",
+  "name": "hard-truth",
+  "codon": "hu",
+  "version": "1.0.0",
+  "description": "Reference hard-truth math organelle (ALGOS hard_truth_math.py port)",
+  "contracts": [
+    {
+      "op": "words",
+      "description": "Word tokens",
+      "input_schema": {
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "lsm_vector",
+      "description": "LSM function-word vector",
+      "input_schema": {
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "lsm_score",
+      "description": "LSM score between vectors",
+      "input_schema": {
+        "required": [
+          "a",
+          "b"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "stable_hash",
+      "description": "SHA256 prefix hash",
+      "input_schema": {
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "stylometry",
+      "description": "Stylometry feature vector",
+      "input_schema": {
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "persona_label",
+      "description": "Persona pattern label",
+      "input_schema": {
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "train_hinge",
+      "description": "Hinge classifier training",
+      "input_schema": {
+        "required": [
+          "samples"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "softmax",
+      "description": "Softmax",
+      "input_schema": {
+        "required": [
+          "scores"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "parse_vector",
+      "description": "Parse vector text",
+      "input_schema": {
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "parse_iso",
+      "description": "Parse ISO datetime to epoch",
+      "input_schema": {
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

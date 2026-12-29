@@ -1,0 +1,98 @@
+{
+  "schema_version": "1",
+  "name": "algebra",
+  "codon": "ag",
+  "version": "1.0.0",
+  "description": "Reference algebra primitives BaseViability/TourScore/Risk/Accumulation/Val (w6-algebra port)",
+  "contracts": [
+    {
+      "op": "base_viability",
+      "description": "V_day = rides*fare - costs",
+      "input_schema": {
+        "required": [
+          "rides",
+          "fare",
+          "rent_day",
+          "licence_day",
+          "labour_day",
+          "energy_day"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "tour_score",
+      "description": "Score = sum(w_i*x_i)",
+      "input_schema": {
+        "required": [
+          "terms"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "risk",
+      "description": "R = L*S*E, R_mitigated, band",
+      "input_schema": {
+        "required": [
+          "l",
+          "s",
+          "e",
+          "m"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "accumulation",
+      "description": "EV capped accumulation + cap check",
+      "input_schema": {
+        "required": [
+          "gains",
+          "cap_stat",
+          "cap_total",
+          "ev_unit"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "val_op",
+      "description": "Val arithmetic with unknown propagation",
+      "input_schema": {
+        "required": [
+          "a",
+          "b",
+          "op",
+          "unit"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "contracts",
+      "description": "Machine-readable formula contracts",
+      "input_schema": {
+        "required": [],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

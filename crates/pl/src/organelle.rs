@@ -295,7 +295,11 @@ pub struct Pl {
 
 /// Legacy standalone organelle (CLI/tests): env/default ledger path,
 /// probes unapproved. NOT for production registration (lane3d: pl is
-/// not membrane-bound in this form).
+/// not membrane-bound in this form). Row 48: compiled out unless the
+/// `legacy-ungated` feature is explicitly enabled (crate tests enable it
+/// via dev-dependency self-reference), so production composition cannot
+/// register the ungated form by accident — it does not exist to call.
+#[cfg(any(test, feature = "legacy-ungated"))]
 pub fn organelle() -> Arc<dyn Organelle> {
     Arc::new(Pl {
         manifest: manifest(),
@@ -693,7 +697,7 @@ fn op_checkpoint(ctx: &Ctx) -> Result<Value, OrganelleError> {
         let sk = checkpoint::read_ed_key().map_err(OrganelleError::failed)?;
         let kid = checkpoint::ed_key_id(&sk.verifying_key());
         let records = entries.len();
-        let m = checkpoint::build_signed_record_v2(&sk, &entries);
+        let m = checkpoint::build_signed_record_v3(&sk, &entries);
         append(ctx, m)?;
         return Ok(json!({"root": root, "signed": true, "records": records,
                          "sig_alg": "ed25519", "signer_key_id": kid}));
@@ -1008,7 +1012,11 @@ mod tests {
     /// -> audit -> verify_chain.
     #[test]
     fn registers_and_runs_full_lifecycle_with_receipts() {
-        let dir = std::env::temp_dir().join(format!("pl-organelle-test-{}", std::process::id()));
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("pl-organelle-test-{}-{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let ledger_p = dir.join("ledger.jsonl");
         unsafe { std::env::set_var("PL_LEDGER", &ledger_p) };

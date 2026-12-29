@@ -1,0 +1,80 @@
+{
+  "schema_version": "1",
+  "name": "p6-dedup",
+  "codon": "p6",
+  "version": "1.0.0",
+  "description": "Reference P6 content-hash grouping fan-out near-empty filter (u1/u4/u6 A43 A45 A46 port)",
+  "contracts": [
+    {
+      "op": "canonical_key",
+      "description": "Canonical model+config key",
+      "input_schema": {
+        "required": [
+          "model",
+          "config"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "group_by_hash",
+      "description": "Group chunk refs by content hash, rep=first sorted",
+      "input_schema": {
+        "required": [
+          "refs"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "fan_out",
+      "description": "Representative fan-out completion plan (DB caller-applied)",
+      "input_schema": {
+        "required": [
+          "members",
+          "rep_chunk_id",
+          "content_sha256",
+          "model",
+          "config"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "is_filtered",
+      "description": "Near-empty filter whitespace/separators",
+      "input_schema": {
+        "required": [
+          "text",
+          "scope"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "constants",
+      "description": "Lease/heartbeat/batch constants",
+      "input_schema": {
+        "required": [],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

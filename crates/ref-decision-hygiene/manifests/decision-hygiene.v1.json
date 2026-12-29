@@ -1,0 +1,76 @@
+{
+  "schema_version": "1",
+  "name": "decision-hygiene",
+  "codon": "dh",
+  "version": "1.0.0",
+  "description": "Reference decision hygiene organelle (ALGOS decision_hygiene.py port)",
+  "contracts": [
+    {
+      "op": "counts",
+      "description": "Regex feature counts + score/label (composition)",
+      "input_schema": {
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "score",
+      "description": "Score from feature counts",
+      "input_schema": {
+        "required": [
+          "counts"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "excerpt",
+      "description": "Whitespace-collapsed excerpt",
+      "input_schema": {
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "monthly",
+      "description": "Monthly score buckets",
+      "input_schema": {
+        "required": [
+          "rows"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "compare_halves",
+      "description": "Early vs late score comparison",
+      "input_schema": {
+        "required": [
+          "rows"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

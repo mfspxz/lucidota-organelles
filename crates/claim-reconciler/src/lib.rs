@@ -114,8 +114,9 @@
 
 use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
 use organelle_manifest::{
-    canonical_json, sha256_hex, utc_now_iso, Authority, Contract, MutationClass, OrganelleManifest,
-    ReceiptPolicy, Transport, Valence, MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
+    canonical_json_checked, sha256_hex, utc_now_iso, Authority, Contract, MutationClass,
+    OrganelleManifest, ReceiptPolicy, Transport, Valence, MANIFEST_SCHEMA_VERSION,
+    RECEIPT_ALGORITHM,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -400,12 +401,15 @@ fn check_store_path(path: &Path) -> Result<(), OrganelleError> {
     Ok(())
 }
 
-fn entry_hash(prev_hash: &str, seq: u64, entry: &Value) -> String {
+fn entry_hash(prev_hash: &str, seq: u64, entry: &Value) -> Result<String, OrganelleError> {
     let mut preimage = String::with_capacity(64 + 20 + 256);
     preimage.push_str(prev_hash);
     preimage.push_str(&seq.to_string());
-    preimage.push_str(&canonical_json(entry));
-    sha256_hex(preimage.as_bytes())
+    preimage.push_str(
+        &canonical_json_checked(entry)
+            .map_err(|e| OrganelleError::failed(format!("entry refused: {e}")))?,
+    );
+    Ok(sha256_hex(preimage.as_bytes()))
 }
 
 fn read_store(path: &Path) -> Result<Vec<StoredEntry>, OrganelleError> {
@@ -539,19 +543,21 @@ fn append_locked(path: &Path, entry: Value) -> Result<StoredEntry, OrganelleErro
         .last()
         .map(|e| e.entry_hash.clone())
         .unwrap_or_else(|| GENESIS_HASH.to_string());
-    let hash = entry_hash(&prev_hash, seq, &entry);
+    let hash = entry_hash(&prev_hash, seq, &entry)?;
     let stored = StoredEntry {
         seq,
         prev_hash: prev_hash.clone(),
         entry: entry.clone(),
         entry_hash: hash.clone(),
     };
-    let line = canonical_json(&json!({
+    let line = canonical_json_checked(&json!({
         "seq": seq,
         "prev_hash": prev_hash,
         "entry": entry,
         "entry_hash": hash,
-    })) + "\n";
+    }))
+    .map_err(|e| OrganelleError::failed(format!("entry refused: {e}")))?
+        + "\n";
     std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -581,7 +587,13 @@ fn verify_store(path: &str) -> Result<Value, OrganelleError> {
             return Ok(json!({"ok": false, "break_at_seq": e.seq,
                 "reason": "prev_hash does not match previous entry_hash"}));
         }
-        let recomputed = entry_hash(&e.prev_hash, e.seq, &e.entry);
+        let recomputed = match entry_hash(&e.prev_hash, e.seq, &e.entry) {
+            Ok(h) => h,
+            Err(_) => {
+                return Ok(json!({"ok": false, "break_at_seq": e.seq,
+                    "reason": "entry outside canonical number domain"}))
+            }
+        };
         if recomputed != e.entry_hash {
             return Ok(json!({"ok": false, "break_at_seq": e.seq,
                 "reason": "entry_hash mismatch: stored bytes do not match sealed entry"}));
@@ -1940,10 +1952,13 @@ mod tests {
         let mut out = String::new();
         for (seq, entry) in entries.iter().enumerate() {
             let seq = seq as u64;
-            let hash = entry_hash(&prev, seq, entry);
-            out.push_str(&canonical_json(&json!({
-                "seq": seq, "prev_hash": prev, "entry": entry, "entry_hash": hash,
-            })));
+            let hash = entry_hash(&prev, seq, entry).unwrap();
+            out.push_str(
+                &canonical_json_checked(&json!({
+                    "seq": seq, "prev_hash": prev, "entry": entry, "entry_hash": hash,
+                }))
+                .unwrap(),
+            );
             out.push('\n');
             prev = hash;
         }

@@ -1,0 +1,81 @@
+{
+  "schema_version": "1",
+  "name": "xgboost",
+  "codon": "xg",
+  "version": "1.0.0",
+  "description": "Reference XGBoost objective organelle (ALGOS xgboost_objective.py port)",
+  "contracts": [
+    {
+      "op": "sigmoid",
+      "description": "Sigmoid of margin(s)",
+      "input_schema": {
+        "required": [
+          "margin"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "grad_hess",
+      "description": "Binary logistic gradient/hessian",
+      "input_schema": {
+        "required": [
+          "y_true",
+          "margin"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "leaf_weight",
+      "description": "Optimal leaf weight",
+      "input_schema": {
+        "required": [
+          "gradient_sum",
+          "hessian_sum"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "split_gain",
+      "description": "Split gain",
+      "input_schema": {
+        "required": [
+          "left_gradient",
+          "left_hessian",
+          "right_gradient",
+          "right_hessian"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "config_kwargs",
+      "description": "XGBClassifier kwargs from config (composition)",
+      "input_schema": {
+        "required": [
+          "num_class"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

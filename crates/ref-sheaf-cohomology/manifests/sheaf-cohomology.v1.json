@@ -1,0 +1,75 @@
+{
+  "schema_version": "1",
+  "name": "sheaf-cohomology",
+  "codon": "sc",
+  "version": "1.0.0",
+  "description": "Reference sheaf cohomology organelle (ALGOS sheaf_cohomology.py port)",
+  "contracts": [
+    {
+      "op": "coboundary",
+      "description": "Coboundary operator delta",
+      "input_schema": {
+        "required": [
+          "node_dims",
+          "edges",
+          "restrictions"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "residual",
+      "description": "Consistency residual delta@s",
+      "input_schema": {
+        "required": [
+          "node_dims",
+          "edges",
+          "restrictions",
+          "sections"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "inconsistency",
+      "description": "Global inconsistency + inconsistent edges",
+      "input_schema": {
+        "required": [
+          "node_dims",
+          "edges",
+          "restrictions",
+          "sections"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "identity",
+      "description": "Identity sheaf from adjacency",
+      "input_schema": {
+        "required": [
+          "adj",
+          "dim"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

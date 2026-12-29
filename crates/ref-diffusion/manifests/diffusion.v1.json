@@ -1,0 +1,86 @@
+{
+  "schema_version": "1",
+  "name": "diffusion",
+  "codon": "df",
+  "version": "1.0.0",
+  "description": "Reference diffusion forcing organelle (ALGOS diffusion_forcing.py port)",
+  "contracts": [
+    {
+      "op": "schedule",
+      "description": "Cosine/linear alpha_bars",
+      "input_schema": {
+        "required": [
+          "T"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "add_noise",
+      "description": "Noise sequence with supplied epsilon",
+      "input_schema": {
+        "required": [
+          "x0",
+          "t_seq",
+          "alpha_bars",
+          "epsilon"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "weighting",
+      "description": "SNR weighting lambda",
+      "input_schema": {
+        "required": [
+          "t",
+          "T"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "loss",
+      "description": "Diffusion forcing loss, supplied epsilon",
+      "input_schema": {
+        "required": [
+          "x0",
+          "eps_pred",
+          "t_seq",
+          "alpha_bars",
+          "epsilon"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "sample_t",
+      "description": "Causal t_seq from supplied draws",
+      "input_schema": {
+        "required": [
+          "N",
+          "T",
+          "draws"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

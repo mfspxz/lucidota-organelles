@@ -1,0 +1,58 @@
+{
+  "schema_version": "1",
+  "name": "groq-chat",
+  "codon": "gm",
+  "version": "1.0.0",
+  "description": "Reference Groq chat bridge message receipt kernels (A71 port)",
+  "contracts": [
+    {
+      "op": "build_messages",
+      "description": "Build system+user messages",
+      "input_schema": {
+        "required": [
+          "system",
+          "prompt"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "message_receipts",
+      "description": "Per-message char count + sha256 receipts",
+      "input_schema": {
+        "required": [
+          "messages"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "payload",
+      "description": "Chat completions payload shape (API caller-applied)",
+      "input_schema": {
+        "required": [
+          "model",
+          "messages"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

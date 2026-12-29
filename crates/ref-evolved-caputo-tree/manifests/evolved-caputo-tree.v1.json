@@ -1,0 +1,82 @@
+{
+  "schema_version": "1",
+  "name": "evolved-caputo-tree",
+  "codon": "et",
+  "version": "1.0.0",
+  "description": "Reference evolved Caputo fractional tree organelle (ALGOS evolved gen1 hybrid caputo/min-cost-tree port)",
+  "contracts": [
+    {
+      "op": "gamma",
+      "description": "Lanczos Gamma(z)",
+      "input_schema": {
+        "required": [
+          "z"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "weights",
+      "description": "Normalized Caputo kernel weights",
+      "input_schema": {
+        "required": [
+          "num_steps",
+          "alpha"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "contributions",
+      "description": "Incremental material/path contributions",
+      "input_schema": {
+        "required": [
+          "nodes",
+          "edge_sequence",
+          "root"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "cost",
+      "description": "Fractional tree cost",
+      "input_schema": {
+        "required": [
+          "nodes",
+          "edge_sequence",
+          "root"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "derivative",
+      "description": "Discrete Caputo derivative",
+      "input_schema": {
+        "required": [
+          "values",
+          "alpha"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

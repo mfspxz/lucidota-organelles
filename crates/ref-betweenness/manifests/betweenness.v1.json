@@ -1,0 +1,37 @@
+{
+  "schema_version": "1",
+  "name": "betweenness",
+  "codon": "bw",
+  "version": "1.0.0",
+  "description": "Reference approximate betweenness organelle (inventory A04)",
+  "contracts": [
+    {
+      "op": "betweenness",
+      "description": "RK-sampled Brandes betweenness, undirected; epsilon/delta/seed optional",
+      "input_schema": {
+        "required": [
+          "n",
+          "edges"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

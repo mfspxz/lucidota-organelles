@@ -1,0 +1,444 @@
+//! ref-retrieval-eval (codon `re`) — A18 brute-force cosine self-retrieval + exact tie probe (ModelIndex top_n/tie_stats verbatim w4-retrieval.rs:234-308, rayon par-iter -> sequential iter, same math/order) + A19 known-item eval harness summarize verbatim w4-retrieval.rs:416-468 + rank.rs:58-134 (rank_of_answer/distinct/HitSummary); RRF/dedup composed from ref-rank-fusion (rf), not re-ported. DB/FTS replaced by supplied ranked lists + vectors (rows L2-normalized at input, as at DB load). ReadOnly, Proven.
+use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
+use organelle_manifest::{
+    Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence,
+    MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
+};
+use serde::Serialize;
+use serde_json::Value;
+use std::sync::Arc;
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
+
+fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
+    v.as_array()
+        .ok_or_else(|| err("string array required"))?
+        .iter()
+        .map(|x| {
+            x.as_str()
+                .map(|s| s.to_string())
+                .ok_or_else(|| err("string array required"))
+        })
+        .collect()
+}
+fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
+    v.as_array()
+        .ok_or_else(|| err("number array required"))?
+        .iter()
+        .map(|x| {
+            x.as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| err("finite numbers required"))
+        })
+        .collect()
+}
+use std::collections::{HashMap, HashSet};
+const RRF_K: f64 = 60.0;
+const TOP_N: usize = 50;
+const TIE_EPS: f32 = 1e-6;
+#[derive(Serialize, Default, Clone)]
+struct QueryResult {
+    query_id: String,
+    chunk_id: String,
+    model: String,
+    rank_fts_phrase: Option<usize>,
+    rank_fts_term: Option<usize>,
+    rank_vector_raw: Option<usize>,
+    rank_vector_dedup: Option<usize>,
+    rank_rrf_raw: Option<usize>,
+    rank_rrf_dedup: Option<usize>,
+    oracle_in_pool: bool,
+    vector_top10_distinct_texts: usize,
+    vector_top50_distinct_texts: usize,
+}
+#[derive(Serialize)]
+struct EvalSummary {
+    fts_phrase: HitSummary,
+    fts_term: HitSummary,
+    vector_raw: HitSummary,
+    vector_dedup: HitSummary,
+    rrf_raw: HitSummary,
+    rrf_dedup: HitSummary,
+    oracle_hit_at_10: f64,
+    reranker_gap_points: f64,
+    headroom_rate: f64,
+    mean_vector_top10_distinct: f64,
+    mean_vector_top50_distinct: f64,
+}
+
+#[derive(Serialize)]
+struct EvalBlock {
+    name: String,
+    eval_seed: String,
+    n_queries: usize,
+    per_query: Vec<QueryResult>,
+    summary: EvalSummary,
+}
+struct ModelIndex {
+    dim: usize,
+    ids: Vec<String>,
+    data: Vec<f32>,
+}
+
+impl ModelIndex {
+    fn get(&self, i: usize) -> &[f32] {
+        let s = i * self.dim;
+        &self.data[s..s + self.dim]
+    }
+
+    fn top_n(&self, qi: usize, keep: usize) -> Vec<(usize, f32)> {
+        let q = self.get(qi);
+        let dim = self.dim;
+        let mut scored: Vec<(usize, f32)> = (0..self.ids.len())
+            .map(|i| {
+                let v = self.get(i);
+                let mut dot = 0f32;
+                for d in 0..dim {
+                    dot += q[d] * v[d];
+                }
+                (i, dot)
+            })
+            .collect();
+        let k = keep.min(scored.len());
+        scored.select_nth_unstable_by(k.saturating_sub(1), |a, b| {
+            b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        scored.truncate(k);
+        scored.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| self.ids[a.0].cmp(&self.ids[b.0]))
+        });
+        scored
+    }
+
+    /// Exact tie statistics for the self-query at row `qi`: the number of
+    /// rows at cosine >= 1 - TIE_EPS (the sim-1.0 tie group, self
+    /// included) and the self chunk's rank within the tie under
+    /// deterministic id-ascending tie-breaking (= 1 + #tie members with
+    /// a smaller chunk id). One full parallel pass; no top-N truncation,
+    /// so tie groups larger than any kept depth are still exact.
+    fn tie_stats(&self, qi: usize) -> (usize, usize) {
+        let q = self.get(qi);
+        let dim = self.dim;
+        // Anchor the tie threshold to the self dot product (not to 1.0):
+        // after f32 normalization the self dot is 1.0 ± ~1e-7, and
+        // identical blobs score exactly the self dot. This guarantees the
+        // self row is always in its own tie group.
+        let self_dot: f32 = q.iter().map(|x| x * x).sum();
+        let threshold = self_dot - TIE_EPS;
+        let self_id = &self.ids[qi];
+        let (tie_n, smaller_n) = (0..self.ids.len())
+            .map(|i| {
+                let v = self.get(i);
+                let mut dot = 0f32;
+                for d in 0..dim {
+                    dot += q[d] * v[d];
+                }
+                if dot >= threshold {
+                    (1usize, usize::from(self.ids[i] < *self_id))
+                } else {
+                    (0, 0)
+                }
+            })
+            .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+        (tie_n, smaller_n + 1)
+    }
+}
+/// 1-based rank of the first answer-set member in a ranking, or None.
+pub fn rank_of_answer(ranking: &[String], answers: &HashSet<String>) -> Option<usize> {
+    ranking
+        .iter()
+        .position(|id| answers.contains(id))
+        .map(|i| i + 1)
+}
+
+/// Number of distinct groups represented in the first `n` ranks.
+pub fn distinct_in_top<F>(ranking: &[String], n: usize, group_of: F) -> usize
+where
+    F: Fn(&str) -> String,
+{
+    ranking
+        .iter()
+        .take(n)
+        .map(|id| group_of(id))
+        .collect::<HashSet<_>>()
+        .len()
+}
+
+/// Aggregate hit-rate summary over per-query ranks.
+#[derive(Debug, Default, Clone, serde::Serialize)]
+pub struct HitSummary {
+    pub n: usize,
+    pub hit_at_1: usize,
+    pub hit_at_5: usize,
+    pub hit_at_10: usize,
+    pub hit_at_50: usize,
+    pub mrr: f64,
+    /// Mean rank of the answer among hits (None if no hits).
+    pub mean_hit_rank: Option<f64>,
+}
+
+impl HitSummary {
+    pub fn from_ranks(ranks: &[Option<usize>]) -> Self {
+        let n = ranks.len();
+        let mut s = HitSummary {
+            n,
+            ..Default::default()
+        };
+        let mut rr_sum = 0.0;
+        let mut hit_ranks: Vec<f64> = Vec::new();
+        for r in ranks.iter().flatten() {
+            let r = *r;
+            if r <= 1 {
+                s.hit_at_1 += 1;
+            }
+            if r <= 5 {
+                s.hit_at_5 += 1;
+            }
+            if r <= 10 {
+                s.hit_at_10 += 1;
+            }
+            if r <= 50 {
+                s.hit_at_50 += 1;
+            }
+            rr_sum += 1.0 / r as f64;
+            hit_ranks.push(r as f64);
+        }
+        s.mrr = if n > 0 { rr_sum / n as f64 } else { 0.0 };
+        s.mean_hit_rank = if hit_ranks.is_empty() {
+            None
+        } else {
+            Some(hit_ranks.iter().sum::<f64>() / hit_ranks.len() as f64)
+        };
+        s
+    }
+
+    pub fn rate_at_10(&self) -> f64 {
+        if self.n == 0 {
+            0.0
+        } else {
+            self.hit_at_10 as f64 / self.n as f64
+        }
+    }
+}
+fn summarize(name: &str, seed: &str, per_query: Vec<QueryResult>) -> EvalBlock {
+    let ranks = |f: fn(&QueryResult) -> Option<usize>| -> Vec<Option<usize>> {
+        per_query.iter().map(f).collect()
+    };
+    let s_phrase = HitSummary::from_ranks(&ranks(|r| r.rank_fts_phrase));
+    let s_term = HitSummary::from_ranks(&ranks(|r| r.rank_fts_term));
+    let s_vraw = HitSummary::from_ranks(&ranks(|r| r.rank_vector_raw));
+    let s_vdedup = HitSummary::from_ranks(&ranks(|r| r.rank_vector_dedup));
+    let s_rrf_raw = HitSummary::from_ranks(&ranks(|r| r.rank_rrf_raw));
+    let s_rrf_dedup = HitSummary::from_ranks(&ranks(|r| r.rank_rrf_dedup));
+    let n = per_query.len() as f64;
+    let oracle_rate = per_query.iter().filter(|r| r.oracle_in_pool).count() as f64 / n.max(1.0);
+    let headroom = per_query
+        .iter()
+        .filter(|r| r.oracle_in_pool && r.rank_rrf_dedup.map(|rk| rk > 10).unwrap_or(true))
+        .count() as f64
+        / n.max(1.0);
+    let mean_top10_distinct = per_query
+        .iter()
+        .map(|r| r.vector_top10_distinct_texts as f64)
+        .sum::<f64>()
+        / n.max(1.0);
+    let mean_top50_distinct = per_query
+        .iter()
+        .map(|r| r.vector_top50_distinct_texts as f64)
+        .sum::<f64>()
+        / n.max(1.0);
+    EvalBlock {
+        name: name.to_string(),
+        eval_seed: seed.to_string(),
+        n_queries: per_query.len(),
+        per_query,
+        summary: EvalSummary {
+            fts_phrase: s_phrase,
+            fts_term: s_term,
+            vector_raw: s_vraw,
+            vector_dedup: s_vdedup,
+            rrf_raw: s_rrf_raw,
+            rrf_dedup: s_rrf_dedup.clone(),
+            oracle_hit_at_10: oracle_rate,
+            reranker_gap_points: (oracle_rate - s_rrf_dedup.rate_at_10()) * 100.0,
+            headroom_rate: headroom,
+            mean_vector_top10_distinct: mean_top10_distinct,
+            mean_vector_top50_distinct: mean_top50_distinct,
+        },
+    }
+}
+
+fn id_list(v: &Value) -> Vec<String> {
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    match op {
+        "self_retrieval" => {
+            let ids = str_list(&input["ids"])?;
+            let rows = input["vectors"]
+                .as_array()
+                .ok_or_else(|| err("vectors required"))?;
+            if rows.len() != ids.len() || ids.is_empty() {
+                return Err(err("ids/vectors length mismatch"));
+            }
+            let dim = rows[0].as_array().map(|a| a.len()).unwrap_or(0);
+            if dim == 0 {
+                return Err(err("vectors must be non-empty"));
+            }
+            let mut data: Vec<f32> = Vec::with_capacity(ids.len() * dim);
+            for r in rows {
+                let v = f64_list(r)?;
+                if v.len() != dim {
+                    return Err(err("ragged vectors"));
+                }
+                let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+                if norm == 0.0 {
+                    return Err(err("zero vector"));
+                }
+                data.extend(v.iter().map(|x| (x / norm) as f32));
+            }
+            let qi = match input["query_index"].as_u64() {
+                Some(i) if (i as usize) < ids.len() => i as usize,
+                _ => match input["query_id"]
+                    .as_str()
+                    .and_then(|q| ids.iter().position(|id| id == q))
+                {
+                    Some(i) => i,
+                    None => return Err(err("query_index or query_id required")),
+                },
+            };
+            let keep = input["keep"].as_u64().unwrap_or(TOP_N as u64) as usize;
+            let index = ModelIndex {
+                dim,
+                ids: ids.clone(),
+                data,
+            };
+            let top = index.top_n(qi, keep);
+            let (tie_size, self_rank) = index.tie_stats(qi);
+            Ok(
+                serde_json::json!({"query_id": ids[qi], "dim": dim, "n_rows": ids.len(),
+                "tie_size": tie_size, "self_rank_id_asc": self_rank,
+                "top": top.iter().map(|(i, s)| serde_json::json!({"id": ids[*i], "cosine": s}))
+                    .collect::<Vec<_>>()}),
+            )
+        }
+        "eval" => {
+            let queries = input["queries"]
+                .as_array()
+                .ok_or_else(|| err("queries required"))?;
+            let groups: HashMap<String, String> = input["groups"]
+                .as_object()
+                .map(|o| {
+                    o.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let group_of = |id: &str| groups.get(id).cloned().unwrap_or_else(|| id.to_string());
+            let mut per_query: Vec<QueryResult> = Vec::with_capacity(queries.len());
+            for q in queries {
+                let chunk_id = q["chunk_id"].as_str().unwrap_or("").to_string();
+                let answers: HashSet<String> = id_list(&q["answer_ids"]).into_iter().collect();
+                if answers.is_empty() {
+                    return Err(err("answer_ids required per query"));
+                }
+                let fts_p = id_list(&q["fts_phrase"]);
+                let fts_t = id_list(&q["fts_term"]);
+                let vraw_ids = id_list(&q["vector_raw"]);
+                let vdedup = ref_rank_fusion::dedup_ranking(&vraw_ids, group_of);
+                let vraw50: Vec<String> = vraw_ids.iter().take(TOP_N).cloned().collect();
+                let vdedup50: Vec<String> = vdedup.iter().take(TOP_N).cloned().collect();
+                let fused_raw: Vec<String> =
+                    ref_rank_fusion::rrf_fuse(&[fts_p.clone(), fts_t.clone(), vraw50], RRF_K)
+                        .into_iter()
+                        .map(|(id, _)| id)
+                        .collect();
+                let fused_dedup: Vec<String> =
+                    ref_rank_fusion::rrf_fuse(&[fts_p.clone(), fts_t.clone(), vdedup50], RRF_K)
+                        .into_iter()
+                        .map(|(id, _)| id)
+                        .collect();
+                let mut pool: HashSet<String> = HashSet::new();
+                pool.extend(fts_p.iter().cloned());
+                pool.extend(fts_t.iter().cloned());
+                pool.extend(vraw_ids.iter().take(TOP_N).cloned());
+                per_query.push(QueryResult {
+                    query_id: q["query_id"].as_str().unwrap_or(&chunk_id).to_string(),
+                    chunk_id,
+                    model: q["model"].as_str().unwrap_or("supplied").to_string(),
+                    rank_fts_phrase: rank_of_answer(&fts_p, &answers),
+                    rank_fts_term: rank_of_answer(&fts_t, &answers),
+                    rank_vector_raw: rank_of_answer(&vraw_ids, &answers),
+                    rank_vector_dedup: rank_of_answer(&vdedup, &answers),
+                    rank_rrf_raw: rank_of_answer(&fused_raw, &answers),
+                    rank_rrf_dedup: rank_of_answer(&fused_dedup, &answers),
+                    oracle_in_pool: pool.iter().any(|id| answers.contains(id)),
+                    vector_top10_distinct_texts: distinct_in_top(&vraw_ids, 10, group_of),
+                    vector_top50_distinct_texts: distinct_in_top(&vraw_ids, 50, group_of),
+                });
+            }
+            let block = summarize(
+                input["name"].as_str().unwrap_or("supplied"),
+                input["seed"].as_str().unwrap_or("supplied"),
+                per_query,
+            );
+            Ok(serde_json::to_value(&block).unwrap())
+        }
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+    }
+}
+
+pub fn manifest() -> OrganelleManifest {
+    OrganelleManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
+        name: "retrieval-eval".to_string(), codon: "re".to_string(),
+        version: "1.0.0".to_string(), description: "Reference retrieval eval organelle (inventory A18, A19)".to_string(),
+        contracts: vec![Contract { op: "self_retrieval".to_string(), description: "A18 brute-force cosine top-k + exact sim-1.0 tie stats for a self-query".to_string(), input_schema: serde_json::json!({"type":"object","required":["ids","vectors"]}), mutation_class: None, required_capability: None },
+Contract { op: "eval".to_string(), description: "A19 known-item eval: FTS phrase/term + vector + RRF ranks, oracle + reranker gap".to_string(), input_schema: serde_json::json!({"type":"object","required":["queries"]}), mutation_class: None, required_capability: None }],
+        authority: Authority { mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven, required_capability: None,
+            granted_capabilities: vec![] },
+        transports: Transport::all().to_vec(),
+        receipt_policy: ReceiptPolicy { content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
+    }
+}
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
+impl Organelle for Wrapped {
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn manifest_validates() {
+        let m = serde_json::to_value(super::manifest()).unwrap();
+        assert!(organelle_manifest::validate_manifest_json(&m).is_ok());
+    }
+}

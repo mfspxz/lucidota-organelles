@@ -7,7 +7,8 @@
 //! (`HOST_BOUNDARY_GRANT_KEY_HEX`, host-boundary's default grant-key
 //! variable), principals and resource policies come from a host-side
 //! config file, and the run side supplies exactly one thing — a
-//! run-request file containing a `ScenarioWork` and nothing else.
+//! run request containing a `ScenarioWork` and nothing else, via
+//! `--request PATH` or `--request -` (stdin; night lane K).
 //! Authority-shaped fields in the request are schema errors at
 //! admission, exactly as the crate's tests prove.
 //!
@@ -288,6 +289,111 @@ fn dogfood_graph() -> ScGraph {
     g
 }
 
+/// Row 65: parse the host config's `graph` object into a typed,
+/// bounds-checked substrate. Shape: {n, is_evidence[], evidence_value[],
+/// layer[], deps[][]}; every array length == n, deps in range, no
+/// self-deps, n in 1..=1024 (config-injection bounds).
+fn parse_graph_config(raw: &Value) -> Result<Option<ScGraph>, String> {
+    let Some(g) = raw.get("graph") else {
+        return Ok(None);
+    };
+    let err = |m: &str| format!("host config graph: {m}");
+    let n = g
+        .get("n")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| err("n must be an integer"))? as usize;
+    if n == 0 || n > 1024 {
+        return Err(err("n must be in 1..=1024"));
+    }
+    let bools = |k: &str| -> Result<Vec<bool>, String> {
+        let a = g
+            .get(k)
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| err(&format!("{k} must be an array")))?;
+        if a.len() != n {
+            return Err(err(&format!("{k} length != n")));
+        }
+        a.iter()
+            .map(|v| {
+                v.as_bool()
+                    .ok_or_else(|| err(&format!("{k} entries must be bool")))
+            })
+            .collect()
+    };
+    let i64s = |k: &str| -> Result<Vec<i64>, String> {
+        let a = g
+            .get(k)
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| err(&format!("{k} must be an array")))?;
+        if a.len() != n {
+            return Err(err(&format!("{k} length != n")));
+        }
+        a.iter()
+            .map(|v| {
+                v.as_i64()
+                    .ok_or_else(|| err(&format!("{k} entries must be integers")))
+            })
+            .collect()
+    };
+    let deps_raw = g
+        .get("deps")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| err("deps must be an array"))?;
+    if deps_raw.len() != n {
+        return Err(err("deps length != n"));
+    }
+    let mut deps: Vec<Vec<u32>> = Vec::with_capacity(n);
+    for (i, d) in deps_raw.iter().enumerate() {
+        let a = d
+            .as_array()
+            .ok_or_else(|| err("deps entries must be arrays"))?;
+        if a.len() > n {
+            return Err(err("deps fan-in exceeds n"));
+        }
+        let mut row = Vec::with_capacity(a.len());
+        for v in a {
+            let j = v.as_u64().ok_or_else(|| err("dep must be an integer"))? as usize;
+            if j >= n || j == i {
+                return Err(err("dep out of range or self-dep"));
+            }
+            row.push(j as u32);
+        }
+        deps.push(row);
+    }
+    let mut graph = ScGraph {
+        n: n as u32,
+        is_evidence: bools("is_evidence")?,
+        evidence_value: i64s("evidence_value")?,
+        layer: i64s("layer")?
+            .into_iter()
+            .map(|v| v.max(0) as u32)
+            .collect(),
+        deps,
+        dependents: Vec::new(),
+    };
+    graph.finalize();
+    Ok(Some(graph))
+}
+
+/// Row 65 selection law: config graph wins; dogfood only behind an
+/// explicit `--fixture` in development posture; otherwise refuse by
+/// name. Returns (graph, source identity for the run report).
+fn select_graph(
+    configured: Option<&ScGraph>,
+    fixture: bool,
+    production: bool,
+) -> Result<(ScGraph, String), String> {
+    if let Some(g) = configured {
+        let digest = sha256_hex(format!("{g:?}").as_bytes());
+        return Ok((g.clone(), format!("host-config:{digest}")));
+    }
+    if fixture && !production {
+        return Ok((dogfood_graph(), "fixture:dogfood".to_string()));
+    }
+    Err("no substrate graph configured: host config must state `graph`          (the dogfood fixture runs only with --fixture under development posture)"
+        .to_string())
+}
+
 type DogfoodEngine = Engine<SelfCorrect, SequentialBackend, 16>;
 
 fn settled_engine(graph: &ScGraph) -> DogfoodEngine {
@@ -363,6 +469,11 @@ struct HostSettings {
     /// claim before the publication intent, publication = lease
     /// completion. Absent here, the seams run exactly as before.
     work_lease: Option<WorkLeasePolicy>,
+    /// Row 65: host-configured substrate graph (`graph` object).
+    /// Absent + no explicit `--fixture` (development only) => the
+    /// injection/merge seams refuse; the dogfood fixture is never
+    /// silently the production substrate.
+    graph: Option<ScGraph>,
 }
 
 /// The host config's `execution_boundary` values (Sun Eater P6).
@@ -893,6 +1004,7 @@ fn parse_host_config(raw: &Value, config_dir: &Path) -> Result<HostSettings, Str
     // workrun/cancel modes apply (see `work_cfg`), shared so the
     // two paths can never disagree about what the host stated.
     let work_lease = parse_work_lease_policy(raw)?;
+    let graph = parse_graph_config(raw)?;
     let asm = raw.get("assembly").cloned().unwrap_or(Value::Null);
     let max_class = match asm.get("max_class").and_then(|v| v.as_str()) {
         Some("Operator") => AuthorityClass::Operator,
@@ -965,6 +1077,7 @@ fn parse_host_config(raw: &Value, config_dir: &Path) -> Result<HostSettings, Str
         predicates,
         hooks,
         work_lease,
+        graph,
     })
 }
 
@@ -1082,6 +1195,12 @@ struct Args {
     /// P10: the work ignores cancel tokens (`workrun`, proof of the
     /// kill fallback). Stated as `--stubborn true`.
     stubborn: bool,
+    /// Row 65: explicit dogfood-fixture selection (development only).
+    fixture: bool,
+    /// Rows 290/291: provider-error mode inputs.
+    provider: Option<String>,
+    status: Option<u16>,
+    retry_after: Option<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -1109,9 +1228,18 @@ fn parse_args() -> Result<Args, String> {
         duration_ms: None,
         reason: None,
         stubborn: false,
+        fixture: false,
+        provider: None,
+        status: None,
+        retry_after: None,
     };
     let mut i = 2;
     while i < argv.len() {
+        if argv[i] == "--fixture" {
+            a.fixture = true;
+            i += 1;
+            continue;
+        }
         let (flag, val) = (argv[i].as_str(), argv.get(i + 1).cloned());
         let need = |f: &str| val.clone().ok_or_else(|| format!("{f} needs a value"));
         match flag {
@@ -1143,6 +1271,15 @@ fn parse_args() -> Result<Args, String> {
                 )
             }
             "--reason" => a.reason = Some(need(flag)?),
+            "--provider" => a.provider = Some(need(flag)?),
+            "--status" => {
+                a.status = Some(
+                    need(flag)?
+                        .parse()
+                        .map_err(|_| "--status must be an HTTP status integer".to_string())?,
+                )
+            }
+            "--retry-after" => a.retry_after = Some(need(flag)?),
             "--stubborn" => a.stubborn = need(flag)? == "true",
             other => return Err(format!("unknown argument {other}")),
         }
@@ -1367,10 +1504,82 @@ fn main() -> ExitCode {
             }
         }
         "cancel" => cancel_mode(&args),
+        // Rows 290/291: typed tool errors + provider adapter tables
+        // as a production consumer surface (night lane M).
+        "provider-error" => provider_error_mode(&args),
         other => {
-            eprintln!("dispatcher: unknown mode {other} (want: run | verify | reconcile | probe | workrun | cancel)");
+            eprintln!("dispatcher: unknown mode {other} (want: run | verify | reconcile | probe | workrun | cancel | provider-error)");
             ExitCode::from(1)
         }
+    }
+}
+
+/// Rows 290/291 production consumer: normalize one provider failure
+/// through the adapter tables into the typed ToolError contract and
+/// print the agent projection (developer fields absent by
+/// construction). Unknown provider / unplaceable failure is a
+/// governed denial (exit 2), never a guessed kind. With `--ledger`,
+/// the outcome is receipted like every other dispatcher outcome.
+fn provider_error_mode(args: &Args) -> ExitCode {
+    let (Some(provider), Some(status)) = (&args.provider, args.status) else {
+        eprintln!("dispatcher provider-error: needs --provider and --status");
+        return ExitCode::from(1);
+    };
+    let headers: Vec<(&str, &str)> = match &args.retry_after {
+        Some(v) => vec![("retry-after", v.as_str())],
+        None => Vec::new(),
+    };
+    let outcome = guardwire_graph::toolerr::map_provider_error(
+        provider,
+        None,
+        Some(status),
+        &headers,
+        now_secs(),
+    );
+    let (ok, body, word) = match outcome {
+        Some(o) => {
+            let mut e = ToolError::new(
+                o.kind,
+                format!("provider {provider} returned status {status}"),
+            );
+            e.can_retry = o.can_retry;
+            e.retry_after_ms = o.retry_after_ms;
+            e.status_code = Some(status);
+            (
+                true,
+                json!({"ok": true, "provider": provider, "status": status,
+                       "error": e.agent_projection()}),
+                "ProviderErrorMapped",
+            )
+        }
+        None => {
+            let detail =
+                format!("provider {provider:?} status {status} unplaced by adapter tables");
+            (
+                false,
+                json!({"ok": false, "provider": provider, "status": status,
+                       "error": ToolError::governed_denial(&detail).agent_projection()}),
+                "Denied",
+            )
+        }
+    };
+    if let Some(ledger) = &args.ledger {
+        let sink = ReceiptSink::new(ledger);
+        let principal = args
+            .principal
+            .clone()
+            .unwrap_or_else(|| "dispatcher".into());
+        let run_id = format!("provider-error-{provider}-{status}");
+        if let Err(e) = sink.record_pipeline_outcome(&run_id, &principal, word, &body.to_string()) {
+            eprintln!("dispatcher provider-error: recording outcome: {e}");
+            return ExitCode::from(1);
+        }
+    }
+    println!("{body}");
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(2)
     }
 }
 
@@ -3837,12 +4046,28 @@ fn run_mode(args: &Args) -> ExitCode {
         }
     }
 
-    // -- admission: the request file is a ScenarioWork and nothing else --
-    let request_bytes = match std::fs::read(request_path) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("dispatcher: reading {}: {e}", request_path.display());
-            return ExitCode::from(1);
+    // -- admission: the request is a ScenarioWork and nothing else --
+    // Two transports, one admission path (night lane K, rows 62/63/65):
+    // `--request PATH` reads the request file; `--request -` reads the
+    // same request JSON from stdin. Everything downstream (policy,
+    // hooks, admission, seams, receipts) is transport-blind.
+    let request_bytes = if request_path.as_os_str() == "-" {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        match std::io::stdin().lock().read_to_end(&mut buf) {
+            Ok(_) => buf,
+            Err(e) => {
+                eprintln!("dispatcher: reading request from stdin: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        match std::fs::read(request_path) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("dispatcher: reading {}: {e}", request_path.display());
+                return ExitCode::from(1);
+            }
         }
     };
     let mut raw: Value = match serde_json::from_slice(&request_bytes) {
@@ -4065,6 +4290,7 @@ fn run_mode(args: &Args) -> ExitCode {
             out_dir,
             &cfg.predicates,
             cfg.production,
+            cfg.graph.as_ref(),
             run_lease.as_ref(),
         ),
         "merge" => run_merge(
@@ -4079,6 +4305,7 @@ fn run_mode(args: &Args) -> ExitCode {
             &cfg.predicates,
             cfg.production,
             &cfg.governor,
+            cfg.graph.as_ref(),
             run_lease.as_ref(),
         ),
         other => {
@@ -4209,6 +4436,7 @@ fn run_injection(
     out_dir: &Path,
     policy: &[CompiledConstraint],
     production: bool,
+    configured_graph: Option<&ScGraph>,
     lease_cfg: Option<&RunLeaseCfg>,
 ) -> ExitCode {
     let spec = match run.work.constraint_log.get("injection") {
@@ -4245,7 +4473,14 @@ fn run_injection(
     rep.set("destination", json!(dst));
     rep.set("message", json!(format!("{msg:?}")));
 
-    let graph = dogfood_graph();
+    let (graph, graph_source) = match select_graph(configured_graph, args.fixture, production) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("dispatcher: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    rep.set("graph_source", json!(graph_source));
     let mut engine = settled_engine(&graph);
     let pre_values: Vec<i64> = engine.states().iter().map(|s| s.value).collect();
 
@@ -4858,6 +5093,7 @@ fn run_merge(
     policy: &[CompiledConstraint],
     production: bool,
     governor_cfg: &GovernorCfg,
+    configured_graph: Option<&ScGraph>,
     lease_cfg: Option<&RunLeaseCfg>,
 ) -> ExitCode {
     let spec = match run.work.constraint_log.get("merge") {
@@ -4963,7 +5199,14 @@ fn run_merge(
         }
     }
 
-    let graph = dogfood_graph();
+    let (graph, graph_source) = match select_graph(configured_graph, args.fixture, production) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("dispatcher: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    rep.set("graph_source", json!(graph_source));
     let snapshot = GraphSnapshot::from_sc_graph(&graph);
     // The Governor's policy is host policy data (Sun Eater P7
     // audit): the PERMISSION-01 gate enforces when the host config's
@@ -5662,7 +5905,10 @@ fn run_merge(
             let has_message = m.message.is_some();
             if let Some(msg) = m.message {
                 let mut engine = settled_engine(&graph);
-                let delivered = engine.inject(target, msg);
+                // Row 63 typed seam exception: materialization delivery
+                // injects directly (its gates ran in materialize());
+                // this is the only raw-injection exit, greppable by name.
+                let delivered = engine.inject(target, msg.into_raw_injection_exception());
                 run_until_quiet(&mut engine, 10_000);
                 let oracle = oracle_values(&graph, &[(target, new_value)]);
                 let finals: Vec<i64> = engine.states().iter().map(|s| s.value).collect();
@@ -5895,5 +6141,40 @@ fn run_merge(
             rep.set("engine_injected_total", json!(0));
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod row65_tests {
+    use super::*;
+
+    #[test]
+    fn absent_graph_refused_fixture_dev_only_config_wins() {
+        // Negative control: no config, no fixture -> named refusal.
+        assert!(select_graph(None, false, false).is_err());
+        // Fixture never in production, even when explicitly asked.
+        assert!(select_graph(None, true, true).is_err());
+        let (g, src) = select_graph(None, true, false).unwrap();
+        assert_eq!(g.n, 5);
+        assert_eq!(src, "fixture:dogfood");
+        // Config graph wins over fixture and names its digest.
+        let cfg = parse_graph_config(&json!({"graph": {
+            "n": 2, "is_evidence": [true, false], "evidence_value": [7, 0],
+            "layer": [0, 1], "deps": [[], [0]]}}))
+        .unwrap()
+        .unwrap();
+        let (g, src) = select_graph(Some(&cfg), true, true).unwrap();
+        assert_eq!(g.n, 2);
+        assert!(src.starts_with("host-config:"));
+        // Malformed config graphs refused at parse.
+        assert!(parse_graph_config(&json!({"graph": {
+            "n": 2, "is_evidence": [true], "evidence_value": [7, 0],
+            "layer": [0, 1], "deps": [[], [0]]}}))
+        .is_err());
+        assert!(parse_graph_config(&json!({"graph": {
+            "n": 1, "is_evidence": [true], "evidence_value": [7],
+            "layer": [0], "deps": [[0]]}}))
+        .is_err());
+        assert!(parse_graph_config(&json!({})).unwrap().is_none());
     }
 }

@@ -1,0 +1,86 @@
+{
+  "schema_version": "1",
+  "name": "liquid-time",
+  "codon": "lt",
+  "version": "1.0.0",
+  "description": "Reference liquid time-constant organelle (ALGOS liquid_time_constant.py port)",
+  "contracts": [
+    {
+      "op": "sigmoid",
+      "description": "Stable sigmoid",
+      "input_schema": {
+        "required": [
+          "x"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "f",
+      "description": "Gate f = sigmoid(W[x;I]+b)",
+      "input_schema": {
+        "required": [
+          "x",
+          "I",
+          "W",
+          "b"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "step",
+      "description": "One Euler LTC step",
+      "input_schema": {
+        "required": [
+          "x",
+          "I",
+          "W",
+          "b",
+          "tau",
+          "A"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "forward",
+      "description": "LTC over input sequence",
+      "input_schema": {
+        "required": [
+          "I_seq",
+          "W",
+          "b",
+          "tau",
+          "A"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "init",
+      "description": "numpy RNG init (rejected)",
+      "input_schema": {
+        "required": [],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

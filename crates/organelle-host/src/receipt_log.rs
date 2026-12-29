@@ -15,8 +15,8 @@
 //!   safety is modulo the OS/storage stack honoring fsync — see
 //!   docs/VERIFIER.md).
 //! - A torn trailing record (crash mid-append) is detected on recovery
-//!   and truncated: the log keeps its longest valid prefix. This is a
-//!   crash artifact, repaired openly, never silently.
+//!   quarantined to `<log>.quarantine`, and truncated: the log keeps
+//!   its longest valid prefix. This is a crash artifact, repaired openly, never silently.
 //! - A fully-written record that fails to parse or fails integrity
 //!   (id mismatch, broken prev link, non-monotonic seq) is CORRUPTION,
 //!   not a crash artifact: recovery fails closed and the host refuses to
@@ -25,42 +25,44 @@
 //! No hand-rolled crypto: record integrity rides on the receipt's own
 //! content-addressed id (sha256, computed in `Receipt::compute_id`).
 //!
-//! Group commit (opt-in, `ReceiptLog::append_batch` / `PendingBatch`):
-//! records stream unsynced and ONE sync commits the group; a record is
-//! acknowledged only when its covering sync completes, so the
-//! durability of an acked record is identical to per-record `append`.
-//! Submission is never acknowledgement: unacked submissions remain the
-//! caller's to retain/retry until a `BatchAck` covers them.
+//! Group commit (opt-in, `ReceiptLog::append_batch` / `PendingBatch`,
+//! wired into the host as `Host::emit_receipts_batch`): records stream
+//! unsynced and ONE sync commits the group; a record is acknowledged
+//! only when its covering sync completes, so the durability of an
+//! acked record is identical to per-record `append`. Submission is
+//! never acknowledgement: unacked submissions remain the caller's to
+//! retain/retry until a `BatchAck` covers them.
 
 use crate::Receipt;
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
-/// Patch 0009 (lane5 PROVEN #2): exclusive non-blocking flock on a
-/// log file, held for the log's lifetime via a cloned fd (so the
-/// cfg-gated `__test_break` file swap cannot release it). A second
-/// writer — another bin, or a second open in this process — is
-/// refused at open instead of interleaving appends / truncating a
-/// peer's torn tail. flock is per open-file-description and is
+/// Patch 0009 (lane5 PROVEN #2): exclusive non-blocking file lock on
+/// a log file, held for the log's lifetime via a cloned handle (so
+/// the cfg-gated `__test_break` file swap cannot release it). A
+/// second writer — another bin, or a second open in this process —
+/// is refused at open instead of interleaving appends / truncating a
+/// peer's torn tail. The lock is per open-file-description (unix
+/// `flock(LOCK_EX|LOCK_NB)`; Windows `LockFileEx` with
+/// `LOCKFILE_EXCLUSIVE_LOCK|LOCKFILE_FAIL_IMMEDIATELY` over the whole
+/// file, via fs2 — same crate the pl/fabric/canon locks use) and is
 /// released by the kernel on process death, so crash recovery is
 /// unaffected. Local filesystem assumed: flock over NFS is
 /// best-effort and deployment must not share logs over NFS.
 fn lock_exclusive(file: &File, path: &Path, kind: &str) -> Result<File, String> {
+    use fs2::FileExt;
     let lock = file
         .try_clone()
         .map_err(|e| format!("{kind} log lock clone {}: {e}", path.display()))?;
-    let rc = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc != 0 {
-        let e = std::io::Error::last_os_error();
-        return Err(format!(
+    lock.try_lock_exclusive().map_err(|e| {
+        format!(
             "{kind} log {} is already locked by another writer ({e}): \
              refusing second writer",
             path.display()
-        ));
-    }
+        )
+    })?;
     Ok(lock)
 }
 
@@ -204,10 +206,6 @@ impl ReceiptLog {
     /// like the unacked tail of a crashed batch; see [`PendingBatch`]).
     /// The failing record itself is never written: its validation and
     /// cap check run before its frame.
-    // Group-commit API: load-bearing design, no in-crate caller yet
-    // (host adoption assessed in ROUND-ORL1-GROUP-COMMIT.md). Kept
-    // deliberately; silence dead_code like the effect-state API below.
-    #[allow(dead_code)]
     pub fn append_batch(&mut self, records: &[Receipt]) -> Result<BatchAck, String> {
         let mut batch = self.begin_batch();
         for r in records {
@@ -218,7 +216,6 @@ impl ReceiptLog {
 
     /// Begin a streaming group-commit batch over this log. See
     /// [`PendingBatch`] for the submission/acknowledgement contract.
-    #[allow(dead_code)]
     pub fn begin_batch(&mut self) -> PendingBatch<'_> {
         PendingBatch {
             log: self,
@@ -266,8 +263,6 @@ impl ReceiptLog {
 /// [`ReceiptLog::append`] — no more, no less. If you do not hold a
 /// `BatchAck` covering a record, that record is NOT acknowledged,
 /// however it was submitted.
-// Group-commit API (see `append_batch`): no in-crate caller yet.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchAck {
     /// How many records the covering sync made durable.
@@ -283,8 +278,6 @@ pub struct BatchAck {
 /// not durable, and if the process dies before the batch commits it
 /// may or may not survive — the caller still owns it and must retain
 /// it for retry/reconciliation until a [`BatchAck`] covers it.
-// Group-commit API (see `append_batch`): no in-crate caller yet.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Submitted {
     /// 1-based position of the record within its batch.
@@ -305,8 +298,6 @@ pub struct Submitted {
 /// submissions and the commit itself refuse. The failing record
 /// itself is never framed: its validation and cap check run before
 /// its frame is written.
-// Group-commit API (see `append_batch`): no in-crate caller yet.
-#[allow(dead_code)]
 pub struct PendingBatch<'a> {
     log: &'a mut ReceiptLog,
     count: usize,
@@ -314,7 +305,6 @@ pub struct PendingBatch<'a> {
     failed: Option<String>,
 }
 
-#[allow(dead_code)]
 impl PendingBatch<'_> {
     /// Write one record's frame into the batch, unsynced. The returned
     /// [`Submitted`] proves nothing but a successful write — see its
@@ -344,6 +334,9 @@ impl PendingBatch<'_> {
     }
 
     /// How many records have been submitted (and not yet acked).
+    /// Streaming-batch surface for future host callers; the current
+    /// host caller uses `append_batch` whole-group.
+    #[allow(dead_code)]
     pub fn submitted_count(&self) -> usize {
         self.count
     }
@@ -382,13 +375,21 @@ impl PendingBatch<'_> {
 /// receipt chain (ORL1, above) is the sole receipt truth, but a receipt
 /// only exists AFTER an effect completes. The gap between "effect
 /// attempted" and "receipt durable" is exactly where duplicate external
-/// sends are born. This file is the sole EFFECT-STATE truth for a
-/// deployment: one file, written by the dispatcher and readable here,
-/// correlated to receipts by idempotency key. Both sides replay the
-/// SAME file with the SAME record schema (`op`/`key`/`reserved_ms`/
+/// sends are born. The effect-state FILE is the sole EFFECT-STATE
+/// truth for a deployment, correlated to receipts by idempotency key.
+/// CANONICAL vs MIRROR (row 4): the canonical store is that one file;
+/// `fabric-dispatch::idem::DurableEffectLog` is the dispatch-side
+/// view/writer and this type is the host-side view/writer — neither
+/// crate owns a private copy. Both sides replay the SAME file with
+/// the SAME record schema (`op`/`key`/`reserved_ms`/
 /// `receipt.result_digest`/`provider_id`); extra fields (effect kind,
 /// task id, attempt) are ignored on read. There are not two effect
-/// stores — there is one file with two crate-side views of it.
+/// stores to reconcile or deduplicate — deleting this mirror would
+/// delete the host's reserve-before-`handle()` path
+/// (`Host::enable_effect_log`), not a duplicate. This side holds an
+/// exclusive flock for its lifetime, so the two views are a handoff
+/// (one opener at a time), never concurrent writers interleaving
+/// appends.
 ///
 /// States mirror the dispatch side: UNKNOWN (reserved, outcome unknown —
 /// reconcile, never blindly re-execute) and PROVEN (confirmed with a
@@ -440,6 +441,12 @@ pub struct EffectStateLog {
     _lock: File,
     pub path: PathBuf,
     states: std::collections::HashMap<String, HostEffectState>,
+    /// Torn-tail bytes quarantined + truncated by `open` (row 227):
+    /// 0 = clean recovery. Surfaced, never silent — a torn reserve
+    /// was never acked (reserve fsyncs before `handle()` runs) and a
+    /// torn confirm leaves its key UNKNOWN, but the operator still
+    /// gets told a crash artifact was repaired.
+    recovered_torn_tail_bytes: u64,
 }
 
 impl EffectStateLog {
@@ -561,7 +568,11 @@ impl EffectStateLog {
             }
             good_end = offset;
         }
+        let recovered_torn_tail_bytes = (bytes.len() - good_end) as u64;
         if good_end < bytes.len() {
+            // Preserve torn bytes before truncating (row 3); if the
+            // quarantine write fails, refuse to open with tail intact.
+            quarantine_torn(path, good_end as u64, &bytes[good_end..])?;
             file.set_len(good_end as u64)
                 .map_err(|e| format!("effect log truncate {}: {e}", path.display()))?;
             file.sync_all()
@@ -574,6 +585,7 @@ impl EffectStateLog {
             _lock: lock,
             path: path.to_path_buf(),
             states,
+            recovered_torn_tail_bytes,
         })
     }
 
@@ -649,6 +661,14 @@ impl EffectStateLog {
         }
     }
 
+    /// Torn-tail bytes `open` quarantined + truncated (0 = clean).
+    /// See the field doc; composition's startup gate (row 227)
+    /// refuses to serve over a nonzero value unless the operator
+    /// explicitly allows unreconciled recovery.
+    pub fn recovered_torn_tail_bytes(&self) -> u64 {
+        self.recovered_torn_tail_bytes
+    }
+
     pub fn state(&self, key: &str) -> Option<&HostEffectState> {
         self.states.get(key)
     }
@@ -722,11 +742,9 @@ fn scan_and_repair(file: &File, path: &Path) -> Result<Recovery, String> {
             Ok(()) => {}
             Err(Tracked::Eof { partial }) => {
                 if partial > 0 {
-                    // Torn magic: crash mid-append. Truncate to the last
-                    // good record boundary.
-                    let before = file_len(file, path)?;
-                    truncate_to(file, path, record_start)?;
-                    let dropped = before - record_start;
+                    // Torn magic: crash mid-append. Quarantine the torn
+                    // bytes, then truncate to the last good boundary.
+                    let dropped = repair_torn_tail(file, path, record_start)?;
                     return Ok(Recovery {
                         outcome: RecoveryOutcome::Repaired {
                             count: receipts.len(),
@@ -751,9 +769,7 @@ fn scan_and_repair(file: &File, path: &Path) -> Result<Recovery, String> {
         match read_exact_tracked(&mut f, &mut lenb, &mut pos) {
             Ok(()) => {}
             Err(Tracked::Eof { .. }) => {
-                let before = file_len(file, path)?;
-                truncate_to(file, path, record_start)?;
-                let dropped = before - record_start;
+                let dropped = repair_torn_tail(file, path, record_start)?;
                 return Ok(Recovery {
                     outcome: RecoveryOutcome::Repaired {
                         count: receipts.len(),
@@ -777,10 +793,9 @@ fn scan_and_repair(file: &File, path: &Path) -> Result<Recovery, String> {
         match read_exact_tracked(&mut f, &mut body, &mut pos) {
             Ok(()) => {}
             Err(Tracked::Eof { .. }) => {
-                // Torn body: the classic crash-mid-append. Truncate.
-                let before = file_len(file, path)?;
-                truncate_to(file, path, record_start)?;
-                let dropped = before - record_start;
+                // Torn body: the classic crash-mid-append. Quarantine
+                // the torn bytes, then truncate.
+                let dropped = repair_torn_tail(file, path, record_start)?;
                 return Ok(Recovery {
                     outcome: RecoveryOutcome::Repaired {
                         count: receipts.len(),
@@ -865,6 +880,60 @@ fn read_exact_tracked(f: &mut &File, buf: &mut [u8], pos: &mut u64) -> Result<()
     Ok(())
 }
 
+/// Preserve torn-tail bytes before truncation (row 3): appends a framed
+/// record (`ORLQ1 offset=<n> len=<n>\n` + raw bytes + `\n`) to
+/// `<log>.quarantine`, fsync'd (file + parent dir). Forensic evidence
+/// is never destroyed by repair; if quarantine cannot be written the
+/// caller must NOT truncate — fail closed with the tail intact.
+/// Canonical quarantine sidecar path for a log: `<log>.quarantine`
+/// (extension-preserving: `receipts.log` -> `receipts.log.quarantine`).
+/// One naming rule for the writer (`quarantine_torn`), the host's
+/// protected-paths set, and composition's startup gate — a gate that
+/// computed a different name would check a file recovery never writes.
+pub fn quarantine_path(path: &Path) -> PathBuf {
+    path.with_extension(
+        path.extension()
+            .map(|e| format!("{}.quarantine", e.to_string_lossy()))
+            .unwrap_or_else(|| "quarantine".to_string()),
+    )
+}
+
+fn quarantine_torn(path: &Path, offset: u64, bytes: &[u8]) -> Result<(), String> {
+    let qpath = quarantine_path(path);
+    let mut q = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&qpath)
+        .map_err(|e| format!("quarantine open {}: {e}", qpath.display()))?;
+    q.write_all(format!("ORLQ1 offset={offset} len={}\n", bytes.len()).as_bytes())
+        .and_then(|()| q.write_all(bytes))
+        .and_then(|()| q.write_all(b"\n"))
+        .map_err(|e| format!("quarantine write {}: {e}", qpath.display()))?;
+    q.sync_all()
+        .map_err(|e| format!("quarantine fsync {}: {e}", qpath.display()))?;
+    if let Some(parent) = qpath.parent() {
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
+}
+
+/// Quarantine the torn suffix starting at `record_start`, then
+/// truncate to the last good boundary. Returns dropped byte count.
+fn repair_torn_tail(file: &File, path: &Path, record_start: u64) -> Result<u64, String> {
+    let before = file_len(file, path)?;
+    let mut suffix = Vec::new();
+    let mut f = file;
+    f.seek(SeekFrom::Start(record_start))
+        .map_err(|e| format!("receipt log seek {}: {e}", path.display()))?;
+    f.read_to_end(&mut suffix)
+        .map_err(|e| format!("receipt log read torn tail {}: {e}", path.display()))?;
+    quarantine_torn(path, record_start, &suffix)?;
+    truncate_to(file, path, record_start)?;
+    Ok(before - record_start)
+}
+
 fn truncate_to(file: &File, path: &Path, len: u64) -> Result<(), String> {
     file.set_len(len)
         .map_err(|e| format!("receipt log truncate {}: {e}", path.display()))?;
@@ -884,8 +953,18 @@ mod effect_state_tests {
     use super::*;
 
     fn tmp_path(tag: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("lucidota-host-effects-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "lucidota-host-effects-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+            {
+                static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            }
+        ));
         let _ = std::fs::create_dir_all(&dir);
         dir.join(format!("{tag}.jsonl"))
     }
@@ -941,9 +1020,17 @@ mod effect_state_tests {
         let path = tmp_path("lock");
         let _ = std::fs::remove_file(&path);
         let log = EffectStateLog::open(&path).unwrap();
-        assert!(EffectStateLog::open(&path).is_err());
+        let err = match EffectStateLog::open(&path) {
+            Ok(_) => panic!("second writer must be refused"),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains("already locked"),
+            "refusal must name the lock: {err}"
+        );
         drop(log);
-        let _log2 = EffectStateLog::open(&path).unwrap();
+        let log2 = EffectStateLog::open(&path).unwrap();
+        drop(log2);
         let _ = std::fs::remove_file(&path);
     }
 
@@ -994,6 +1081,43 @@ mod effect_state_tests {
             Some(&HostEffectState::Unknown { reserved_ms: 7 })
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn torn_tail_quarantined_before_truncate() {
+        // Row 3, effect-log twin: torn final line preserved framed in
+        // `<log>.quarantine` before truncation.
+        let path = tmp_path("tornq");
+        let qpath = path.with_extension("jsonl.quarantine");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&qpath);
+        {
+            let mut log = EffectStateLog::open(&path).unwrap();
+            log.reserve("tornq:1", 7).unwrap();
+        }
+        let good = std::fs::read(&path).unwrap();
+        let torn: &[u8] = b"{\"op\":\"reserve\",\"key\":\"tor";
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            f.write_all(torn).unwrap();
+            f.sync_all().unwrap();
+        }
+        let log = EffectStateLog::open(&path).unwrap();
+        assert_eq!(
+            log.state("tornq:1"),
+            Some(&HostEffectState::Unknown { reserved_ms: 7 })
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), good);
+        let q = std::fs::read(&qpath).unwrap();
+        let header = format!("ORLQ1 offset={} len={}\n", good.len(), torn.len());
+        assert!(q.starts_with(header.as_bytes()));
+        assert_eq!(&q[header.len()..header.len() + torn.len()], torn);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&qpath);
     }
 
     #[test]
@@ -1050,8 +1174,18 @@ mod receipt_log_tests {
     use super::*;
 
     fn tmp_path(tag: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("lucidota-host-receipts-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "lucidota-host-receipts-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+            {
+                static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            }
+        ));
         let _ = std::fs::create_dir_all(&dir);
         dir.join(format!("{tag}.orl1"))
     }
@@ -1075,6 +1209,7 @@ mod receipt_log_tests {
             output_hash: "sha256:output".to_string(),
             verdict: crate::CallVerdict::Ok,
             valence: organelle_manifest::Valence::Proven,
+            chat: None,
             typed_outcome: None,
             prev: prev.to_string(),
             note: Some(String::new()),
@@ -1106,9 +1241,17 @@ mod receipt_log_tests {
         let path = tmp_path("lock");
         let _ = std::fs::remove_file(&path);
         let (log, _) = ReceiptLog::open(&path).unwrap();
-        assert!(ReceiptLog::open(&path).is_err());
+        let err = match ReceiptLog::open(&path) {
+            Ok(_) => panic!("second writer must be refused"),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains("already locked"),
+            "refusal must name the lock: {err}"
+        );
         drop(log);
-        let (_log2, _) = ReceiptLog::open(&path).unwrap();
+        let (log2, _) = ReceiptLog::open(&path).unwrap();
+        drop(log2);
         let _ = std::fs::remove_file(&path);
     }
 
@@ -1147,6 +1290,52 @@ mod receipt_log_tests {
         let (_, recovery) = ReceiptLog::open(&path).unwrap();
         assert_eq!(recovery.outcome, RecoveryOutcome::Loaded { count: 1 });
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn torn_tail_quarantined_before_truncate() {
+        // Row 3: torn bytes are forensic evidence — preserved framed in
+        // `<log>.quarantine` before truncation, never destroyed.
+        let path = tmp_path("tornq");
+        let qpath = path.with_extension("orl1.quarantine");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&qpath);
+        let good_len;
+        {
+            let (mut log, _) = ReceiptLog::open(&path).unwrap();
+            log.append(&receipt_with_body_len(1, "GENESIS", 512))
+                .unwrap();
+            good_len = std::fs::metadata(&path).unwrap().len();
+        }
+        let torn: &[u8] = b"ORL1\x40\x00\x00\x00\x00\x00\x00\x00partial-body-never-finished";
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            f.write_all(torn).unwrap();
+            f.sync_all().unwrap();
+        }
+        let (_, recovery) = ReceiptLog::open(&path).unwrap();
+        assert_eq!(
+            recovery.outcome,
+            RecoveryOutcome::Repaired {
+                count: 1,
+                dropped_tail_bytes: torn.len() as u64
+            }
+        );
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), good_len);
+        let q = std::fs::read(&qpath).unwrap();
+        let header = format!("ORLQ1 offset={good_len} len={}\n", torn.len());
+        assert!(
+            q.starts_with(header.as_bytes()),
+            "quarantine header: {:?}",
+            String::from_utf8_lossy(&q)
+        );
+        assert_eq!(&q[header.len()..header.len() + torn.len()], torn);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&qpath);
     }
 
     #[test]

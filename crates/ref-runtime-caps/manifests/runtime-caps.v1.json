@@ -1,0 +1,77 @@
+{
+  "schema_version": "1",
+  "name": "runtime-caps",
+  "codon": "rc",
+  "version": "1.0.0",
+  "description": "Reference runtime caps organelle (ALGOS runtime_caps.py port)",
+  "contracts": [
+    {
+      "op": "constants",
+      "description": "Cap constants",
+      "input_schema": {
+        "required": [],
+        "type": "object"
+      }
+    },
+    {
+      "op": "clamp_int",
+      "description": "Validate int within [lo, hi]",
+      "input_schema": {
+        "required": [
+          "x",
+          "lo",
+          "hi",
+          "name"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "cap_text",
+      "description": "Cap text length (codepoints), report truncation",
+      "input_schema": {
+        "required": [
+          "s"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "bounded_payload",
+      "description": "Sorted-key JSON payload capped to max_chars",
+      "input_schema": {
+        "required": [
+          "payload"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "array_budget",
+      "description": "Reject array sizes over budget",
+      "input_schema": {
+        "required": [
+          "sizes"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

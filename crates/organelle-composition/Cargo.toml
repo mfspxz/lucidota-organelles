@@ -5,6 +5,10 @@ edition = "2021"
 description = "The one production host constructor: profile registration sets, write roots, egress policy, durable receipt log. Surfaces compose through here, never by hand."
 license.workspace = true
 repository.workspace = true
+# Explicit workspace root: inherits workspace package/dependency
+# fields; required while this crate was workspace-excluded, kept
+# so direct --manifest-path builds resolve identically (wave11).
+workspace = "../.."
 
 [features]
 # Test-harness only: exposes FixtureConfig / build_fixture_host so the
@@ -12,6 +16,23 @@ repository.workspace = true
 # evidence store. Production surfaces must NOT enable this feature; the
 # production config type cannot express a fixture store at all.
 fixture-store = []
+# Client/estate boundary (wave11): wg/wp/ts are Zone B proprietary
+# (wreck-govern, wreck-ports, ref-truth-store) and are NOT in the
+# client tree. Default OFF: Full36 registers 215 client codons and
+# reports wg/wp/ts unavailable/DENY (see lib.rs unavailable_codons).
+# The three crates are deliberately NOT declared as optional path
+# deps in this client manifest: cargo resolves optional path/version
+# deps even when the feature is off, so declaring them breaks
+# resolution in a tree where Zone B is absent (proven wave11,
+# cargo 1.99 probe). Private estate overlay ONLY: restore the
+# declaration below and enable the feature in the estate profile:
+#   proprietary-wreck = ["dep:wreck-govern", "dep:wreck-ports", "dep:ref-truth-store"]
+#   wreck-govern = { path = "../wreck-govern", optional = true }
+#   wreck-ports = { path = "../wreck-ports", optional = true }
+#   ref-truth-store = { path = "../ref-truth-store", optional = true }
+# Enabling this feature in the client tree without that overlay is
+# a compile error by design (extern crates absent), never a stub.
+proprietary-wreck = []
 
 [dependencies]
 organelle-host = { workspace = true }
@@ -50,6 +71,164 @@ ref-payout-split = { path = "../ref-payout-split" }
 ref-policy-gate = { path = "../ref-policy-gate" }
 ref-replay-registry = { path = "../ref-replay-registry" }
 ref-template-engine = { path = "../ref-template-engine" }
+# ref-truth-store (ts): Zone B proprietary, proprietary-wreck only
+# (estate overlay declaration in [features] note above).
+ref-pagerank = { path = "../ref-pagerank" }
+ref-string-sim = { path = "../ref-string-sim" }
+ref-rank-fusion = { path = "../ref-rank-fusion" }
+ref-union-find = { path = "../ref-union-find" }
+ref-cusum = { path = "../ref-cusum" }
+ref-kcore = { path = "../ref-kcore" }
+ref-leiden = { path = "../ref-leiden" }
+ref-betweenness = { path = "../ref-betweenness" }
+ref-bridges = { path = "../ref-bridges" }
+ref-vf2 = { path = "../ref-vf2" }
+ref-pelt = { path = "../ref-pelt" }
+ref-auc = { path = "../ref-auc" }
+ref-bocpd = { path = "../ref-bocpd" }
+ref-cpd-ensemble = { path = "../ref-cpd-ensemble" }
+ref-episodes = { path = "../ref-episodes" }
+ref-components = { path = "../ref-components" }
+ref-linkpred = { path = "../ref-linkpred" }
+ref-motifs = { path = "../ref-motifs" }
+ref-3hop = { path = "../ref-3hop" }
+ref-retrieval-eval = { path = "../ref-retrieval-eval" }
+ref-minhash = { path = "../ref-minhash" }
+ref-hdc = { path = "../ref-hdc" }
+ref-hoeffding = { path = "../ref-hoeffding" }
+ref-bandit = { path = "../ref-bandit" }
+ref-entropy = { path = "../ref-entropy" }
+ref-gini = { path = "../ref-gini" }
+ref-capability-gap = { path = "../ref-capability-gap" }
+ref-periodicity = { path = "../ref-periodicity" }
+ref-subsequence-mining = { path = "../ref-subsequence-mining" }
+ref-bounded-capture = { path = "../ref-bounded-capture" }
+ref-trigram-search = { path = "../ref-trigram-search" }
+ref-simhash = { path = "../ref-simhash" }
+ref-dempster-shafer = { path = "../ref-dempster-shafer" }
+ref-bm25 = { path = "../ref-bm25" }
+ref-benford = { path = "../ref-benford" }
+ref-allen-interval = { path = "../ref-allen-interval" }
+ref-hits = { path = "../ref-hits" }
+ref-lof = { path = "../ref-lof" }
+ref-subjective-logic = { path = "../ref-subjective-logic" }
+ref-isolation-forest = { path = "../ref-isolation-forest" }
+ref-fellegi-sunter = { path = "../ref-fellegi-sunter" }
+ref-log-odds = { path = "../ref-log-odds" }
+ref-beta-record-linkage = { path = "../ref-beta-record-linkage" }
+ref-collective-resolution = { path = "../ref-collective-resolution" }
+ref-temporal-network = { path = "../ref-temporal-network" }
+ref-simrank = { path = "../ref-simrank" }
+ref-label-propagation = { path = "../ref-label-propagation" }
+ref-katz = { path = "../ref-katz" }
+ref-bayes = { path = "../ref-bayes" }
+ref-fold-change = { path = "../ref-fold-change" }
+ref-doomsday = { path = "../ref-doomsday" }
+ref-nlms = { path = "../ref-nlms" }
+ref-sparse-wta = { path = "../ref-sparse-wta" }
+ref-pruning = { path = "../ref-pruning" }
+ref-mincost-tree = { path = "../ref-mincost-tree" }
+ref-voronoi = { path = "../ref-voronoi" }
+ref-regret = { path = "../ref-regret" }
+ref-ssim = { path = "../ref-ssim" }
+ref-perceptual-dedupe = { path = "../ref-perceptual-dedupe" }
+ref-semantic-neighbors = { path = "../ref-semantic-neighbors" }
+ref-bayes-claim = { path = "../ref-bayes-claim" }
+ref-capybara = { path = "../ref-capybara" }
+ref-chelydrid = { path = "../ref-chelydrid" }
+ref-cockpit = { path = "../ref-cockpit" }
+ref-counterfactual = { path = "../ref-counterfactual" }
+ref-leader-election = { path = "../ref-leader-election" }
+ref-fisher = { path = "../ref-fisher" }
+ref-honeybee = { path = "../ref-honeybee" }
+ref-infotaxis = { path = "../ref-infotaxis" }
+ref-physarum = { path = "../ref-physarum" }
+ref-possum = { path = "../ref-possum" }
+ref-rsa = { path = "../ref-rsa" }
+ref-runtime-caps = { path = "../ref-runtime-caps" }
+ref-serpentina = { path = "../ref-serpentina" }
+ref-temporal-motifs = { path = "../ref-temporal-motifs" }
+ref-thanatosis = { path = "../ref-thanatosis" }
+ref-label-foundry = { path = "../ref-label-foundry" }
+ref-model-pool = { path = "../ref-model-pool" }
+ref-poikilotherm = { path = "../ref-poikilotherm" }
+ref-rbf-surrogate = { path = "../ref-rbf-surrogate" }
+ref-workshare = { path = "../ref-workshare" }
+ref-decision-hygiene = { path = "../ref-decision-hygiene" }
+ref-epistemic = { path = "../ref-epistemic" }
+ref-shap = { path = "../ref-shap" }
+ref-xgboost = { path = "../ref-xgboost" }
+ref-endpoint-breaker = { path = "../ref-endpoint-breaker" }
+ref-indy-vector = { path = "../ref-indy-vector" }
+ref-pathsig-sheaf = { path = "../ref-pathsig-sheaf" }
+ref-lens-audit = { path = "../ref-lens-audit" }
+ref-tri-conduit = { path = "../ref-tri-conduit" }
+ref-lens-router = { path = "../ref-lens-router" }
+ref-hard-truth = { path = "../ref-hard-truth" }
+ref-path-signature = { path = "../ref-path-signature" }
+ref-ttt-linear = { path = "../ref-ttt-linear" }
+ref-caputo = { path = "../ref-caputo" }
+ref-dense-assoc = { path = "../ref-dense-assoc" }
+ref-diffusion = { path = "../ref-diffusion" }
+ref-fractional-hdc = { path = "../ref-fractional-hdc" }
+ref-jepa = { path = "../ref-jepa" }
+ref-kan = { path = "../ref-kan" }
+ref-liquid-time = { path = "../ref-liquid-time" }
+ref-ltc = { path = "../ref-ltc" }
+ref-mistletoe = { path = "../ref-mistletoe" }
+ref-perceptual-rbf = { path = "../ref-perceptual-rbf" }
+ref-rectified-flow = { path = "../ref-rectified-flow" }
+ref-rlct = { path = "../ref-rlct" }
+ref-sheaf-cohomology = { path = "../ref-sheaf-cohomology" }
+ref-state-space = { path = "../ref-state-space" }
+ref-tropical-belief = { path = "../ref-tropical-belief" }
+ref-tropical-maxplus = { path = "../ref-tropical-maxplus" }
+ref-vfe = { path = "../ref-vfe" }
+ref-korpus-text = { path = "../ref-korpus-text" }
+ref-pheromone = { path = "../ref-pheromone" }
+ref-krampus-brainmap = { path = "../ref-krampus-brainmap" }
+ref-ternary-router = { path = "../ref-ternary-router" }
+ref-omni-sprint = { path = "../ref-omni-sprint" }
+ref-krampus-chrono = { path = "../ref-krampus-chrono" }
+ref-percyphon = { path = "../ref-percyphon" }
+ref-clifford-voronoi = { path = "../ref-clifford-voronoi" }
+ref-percyphon-comms = { path = "../ref-percyphon-comms" }
+ref-koopman = { path = "../ref-koopman" }
+ref-ga-ttt = { path = "../ref-ga-ttt" }
+ref-ssim-vfe = { path = "../ref-ssim-vfe" }
+ref-entropic-damper = { path = "../ref-entropic-damper" }
+ref-rete-gate = { path = "../ref-rete-gate" }
+ref-evolved-caputo-tree = { path = "../ref-evolved-caputo-tree" }
+ref-evolved-hoeffding-gini = { path = "../ref-evolved-hoeffding-gini" }
+ref-dendritic = { path = "../ref-dendritic" }
+ref-groq-env = { path = "../ref-groq-env" }
+ref-groq-catalog = { path = "../ref-groq-catalog" }
+ref-groq-delegate = { path = "../ref-groq-delegate" }
+ref-patternalysis = { path = "../ref-patternalysis" }
+ref-workorder-compiler = { path = "../ref-workorder-compiler" }
+ref-seen-dedup = { path = "../ref-seen-dedup" }
+ref-domain-pack = { path = "../ref-domain-pack" }
+ref-hammer-audit = { path = "../ref-hammer-audit" }
+ref-gauntlet = { path = "../ref-gauntlet" }
+ref-batch-launcher = { path = "../ref-batch-launcher" }
+ref-quorum-vote = { path = "../ref-quorum-vote" }
+ref-groq-tool = { path = "../ref-groq-tool" }
+ref-ontology-414 = { path = "../ref-ontology-414" }
+ref-gliner-fallback = { path = "../ref-gliner-fallback" }
+ref-algebra = { path = "../ref-algebra" }
+ref-ai-router = { path = "../ref-ai-router" }
+ref-compute-router = { path = "../ref-compute-router" }
+ref-eventd-kernels = { path = "../ref-eventd-kernels" }
+ref-layer-view = { path = "../ref-layer-view" }
+ref-graph-diff = { path = "../ref-graph-diff" }
+ref-p6-dedup = { path = "../ref-p6-dedup" }
+ref-etl-flows = { path = "../ref-etl-flows" }
+ref-repo-scanner = { path = "../ref-repo-scanner" }
+ref-groq-chat = { path = "../ref-groq-chat" }
+ref-mass-extraction = { path = "../ref-mass-extraction" }
+ref-abba-discipline = { path = "../ref-abba-discipline" }
+ref-krampus-stickers = { path = "../ref-krampus-stickers" }
+ref-model-vram = { path = "../ref-model-vram" }
 ref-verified-context = { path = "../ref-verified-context" }
 ref-ontology-judge = { path = "../ref-ontology-judge" }
 claim-reconciler = { path = "../claim-reconciler" }
@@ -59,5 +238,48 @@ guardwire-graph = { path = "../guardwire-graph" }
 # build1b): cross-repo path dep collided on package pl (organelles
 # vs proof-ledger/rs via wreck-protocol). Vendored closure resolves
 # pl to crates/pl — single instance, self-contained clone.
-wreck-govern = { path = "../wreck-govern" }
-wreck-ports = { path = "../wreck-ports" }
+# wreck-govern (wg) / wreck-ports (wp): Zone B proprietary,
+# proprietary-wreck only (estate overlay declaration above).
+# Typed surface mode (Q5): dispatcher + the two typed organelles.
+organelle-typed = { workspace = true }
+ref-typed-hash = { path = "../ref-typed-hash" }
+ref-typed-commit = { path = "../ref-typed-commit" }
+# wf workflow organelle (Q4 fold-in of organelle-mcp island).
+organelle-manifest = { workspace = true }
+workflow-organelle = { path = "../workflow-organelle" }
+ref-slop-scan = { path = "../ref-slop-scan" }
+# Registry pn143 lane: vendored real implementations (not ports).
+lucidota-core = { path = "../lucidota-core" }
+canon = { path = "../canon" }
+cute-city-validator = { path = "../cute-city-validator" }
+recursive-repr = { path = "../recursive-repr" }
+twotier = { path = "../twotier" }
+# de: fabric-dispatch durable effect log + orphan recovery (rows 49/50).
+fabric-dispatch = { path = "../fabric-dispatch" }
+fabric-verify = { path = "../fabric-verify" }
+fabric-records = { path = "../fabric-records" }
+# gk: graphapp engine/classes/selfcorrect/governor (rows 56-60);
+# governed feature carries the kernel export + organelle surface.
+graphapp = { path = "../graphapp", features = ["governed"] }
+# dk: ref-guards decision-kernel pure primitives (rows 281/288).
+ref-guards = { path = "../ref-guards", features = ["membrane"] }
+# l1/l2/l3/l4/fg: vendored luci2ota adapters (wave6 registry residual).
+luci2ota-core = { path = "../luci2ota-core", features = ["membrane"] }
+luci2ota-layer2 = { path = "../luci2ota-layer2", features = ["membrane"] }
+luci2ota-layer3 = { path = "../luci2ota-layer3", features = ["membrane"] }
+luci2ota-layer4 = { path = "../luci2ota-layer4", features = ["membrane"] }
+luci2ota-forge = { path = "../luci2ota-forge" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+# bb/lw/ci: vendored babel/lowland/router-capindex (wave8 registry residual rows 184/188/182).
+babel = { path = "../babel", features = ["membrane"] }
+lowland = { path = "../lowland", features = ["membrane"] }
+router-capindex = { path = "../router-capindex", features = ["membrane"] }
+
+[dev-dependencies]
+organelle-host = { workspace = true }
+ref-verified-context = { path = "../ref-verified-context" }
+ref-keystore = { path = "../ref-keystore" }
+ref-evidence-gate = { path = "../ref-evidence-gate" }
+serde_json = { workspace = true }

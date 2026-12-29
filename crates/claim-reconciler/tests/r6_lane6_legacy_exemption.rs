@@ -19,7 +19,7 @@
 
 use claim_reconciler::organelle;
 use organelle_host::Host;
-use organelle_manifest::{canonical_json, sha256_hex, Transport};
+use organelle_manifest::{canonical_json_checked, sha256_hex, Transport};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::PathBuf;
@@ -95,11 +95,12 @@ fn forge_supersede_no_artifact(book_path: &str, claim_id: &str, claim_seq: u64) 
         "defeating_probe": {"evidence_ref": "fs-direct-write", "payload_hash": "aa"},
         "forged_via": "direct-filesystem-write",
     });
-    let preimage = format!("{prev}{seq}{}", canonical_json(&entry));
+    let preimage = format!("{prev}{seq}{}", canonical_json_checked(&entry).unwrap());
     let hash = sha256_hex(preimage.as_bytes());
-    let line = canonical_json(&json!({
+    let line = canonical_json_checked(&json!({
         "seq": seq, "prev_hash": prev, "entry": entry, "entry_hash": hash,
-    }));
+    }))
+    .unwrap();
     let mut f = std::fs::OpenOptions::new()
         .append(true)
         .open(book_path)

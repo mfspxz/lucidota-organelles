@@ -1,0 +1,122 @@
+{
+  "schema_version": "1",
+  "name": "fractional-hdc",
+  "codon": "fh",
+  "version": "1.0.0",
+  "description": "Reference fractional HDC organelle (ALGOS fractional_hdc.py port)",
+  "contracts": [
+    {
+      "op": "bind",
+      "description": "Circular convolution bind (complex pairs)",
+      "input_schema": {
+        "required": [
+          "X",
+          "Y"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "unbind",
+      "description": "Circular correlation unbind",
+      "input_schema": {
+        "required": [
+          "Z",
+          "Y"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "fractional_power",
+      "description": "Fractional power via FFT phase",
+      "input_schema": {
+        "required": [
+          "Y",
+          "alpha"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "bundle",
+      "description": "Weighted normalized bundle",
+      "input_schema": {
+        "required": [
+          "hvs"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "similarity",
+      "description": "Cosine similarity (real part)",
+      "input_schema": {
+        "required": [
+          "X",
+          "Y"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "cleanup",
+      "description": "Nearest codebook entry",
+      "input_schema": {
+        "required": [
+          "query",
+          "codebook"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "encode_sequence",
+      "description": "Positional encode, supplied pos",
+      "input_schema": {
+        "required": [
+          "items",
+          "pos"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "fractional_blend",
+      "description": "bind(X, Y^alpha)",
+      "input_schema": {
+        "required": [
+          "X",
+          "Y",
+          "alpha"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "random_hv",
+      "description": "numpy RNG hypervector (rejected)",
+      "input_schema": {
+        "required": [],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

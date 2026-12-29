@@ -1,0 +1,104 @@
+{
+ "authority": {
+  "declared_valence": "proven",
+  "granted_capabilities": [],
+  "mutation_class": "read_only",
+  "required_capability": null
+ },
+ "codon": "mo",
+ "contracts": [
+  {
+   "description": "A13 triangle motif count + samples (VF2 monotone)",
+   "input_schema": {
+    "required": [
+     "n",
+     "edges"
+    ],
+    "type": "object"
+   },
+   "op": "triangle"
+  },
+  {
+   "description": "A13 doc-folder-doc wedge, combinatorial exact + VF2 cross-check",
+   "input_schema": {
+    "required": [
+     "n",
+     "edges"
+    ],
+    "type": "object"
+   },
+   "op": "common_neighbor"
+  },
+  {
+   "description": "A13 star-3 exact count + VF2 samples",
+   "input_schema": {
+    "required": [
+     "n",
+     "edges"
+    ],
+    "type": "object"
+   },
+   "op": "star3"
+  },
+  {
+   "description": "A13 broker star-3 (non-adjacent leaves), VF2 count/lower bound",
+   "input_schema": {
+    "required": [
+     "n",
+     "edges"
+    ],
+    "type": "object"
+   },
+   "op": "broker_star3"
+  },
+  {
+   "description": "A13 A-H-B paths with deg(H)>=100, exact + VF2 samples",
+   "input_schema": {
+    "required": [
+     "n",
+     "edges"
+    ],
+    "type": "object"
+   },
+   "op": "path_through_hub"
+  },
+  {
+   "description": "A13 broker fraction for top hubs; top_n optional",
+   "input_schema": {
+    "required": [
+     "n",
+     "edges"
+    ],
+    "type": "object"
+   },
+   "op": "broker_stats"
+  },
+  {
+   "description": "A13 doc-folder-doc co-occurrence within 24h from supplied timestamps",
+   "input_schema": {
+    "required": [
+     "n",
+     "edges",
+     "timestamps"
+    ],
+    "type": "object"
+   },
+   "op": "time_window"
+  }
+ ],
+ "description": "Reference motif counting organelle (inventory A13)",
+ "name": "motifs",
+ "receipt_policy": {
+  "algorithm": "sha256",
+  "chain": true,
+  "content_addressed": true
+ },
+ "schema_version": "1",
+ "transports": [
+  "native",
+  "unix_socket",
+  "mcp",
+  "rest"
+ ],
+ "version": "1.0.0"
+}

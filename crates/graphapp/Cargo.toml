@@ -6,8 +6,9 @@ description = "CPU reference implementation of the RustGraph graph-as-app datafl
 license = "Apache-2.0"
 
 # Zero external dependencies by design in the DEFAULT build: the substrate is
-# a mechanism, not a framework. SHA-256 is implemented in-crate
-# (src/sha256.rs); parallelism is std::thread scoped threads. A CUDA backend
+# a mechanism, not a framework. SHA-256 is the canonical ontology-core
+# implementation (std-only workspace path dep, canon S1; src/sha256.rs is a
+# re-export shim); parallelism is std::thread scoped threads. A CUDA backend
 # slots in behind the Backend trait (src/backend.rs) without touching the
 # semantic core.
 #
@@ -18,11 +19,16 @@ license = "Apache-2.0"
 # classes — never imports the kernel under any configuration, and the
 # default build's dependency tree stays empty.
 [features]
-governed = ["dep:ref-guards", "dep:serde_json"]
+governed = ["dep:ref-guards", "dep:serde_json", "dep:organelle-host", "dep:organelle-manifest"]
 
 [dependencies]
+ontology-core = { path = "../ontology-core" }
 ref-guards = { path = "../ref-guards", optional = true }
 serde_json = { version = "1", optional = true }
+# gk organelle surface (rows 56-60), governed-only: host membrane +
+# manifest; default substrate build stays dependency-free.
+organelle-host = { workspace = true, optional = true }
+organelle-manifest = { workspace = true, optional = true }
 
 [[bin]]
 name = "graphapp-bench"

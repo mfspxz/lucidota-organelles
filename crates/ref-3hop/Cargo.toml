@@ -1,0 +1,13 @@
+[package]
+name = "ref-3hop"
+version = "1.0.0"
+edition = "2021"
+description = "Reference 3-hop link prediction organelle (inventory A24-A28)"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+organelle-manifest = { workspace = true }
+organelle-host = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

@@ -1,0 +1,94 @@
+{
+  "schema_version": "1",
+  "name": "rlct",
+  "codon": "rl",
+  "version": "1.0.0",
+  "description": "Reference RLCT grokking organelle (ALGOS rlct_grokking.py port)",
+  "contracts": [
+    {
+      "op": "bic",
+      "description": "Bayesian information criterion",
+      "input_schema": {
+        "required": [
+          "log_likelihood",
+          "n_params",
+          "n_samples"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "waic",
+      "description": "WAIC estimate",
+      "input_schema": {
+        "required": [
+          "log_likelihoods"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "estimate_rlct",
+      "description": "RLCT from losses vs n",
+      "input_schema": {
+        "required": [
+          "losses",
+          "n_values"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "free_energy",
+      "description": "Free energy asymptotic",
+      "input_schema": {
+        "required": [
+          "n",
+          "L0",
+          "lambda_rlct"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "grokking_threshold",
+      "description": "First n where generalize wins",
+      "input_schema": {
+        "required": [
+          "lambda_memorize",
+          "lambda_generalize",
+          "n_train"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "activation_patterns",
+      "description": "Distinct ReLU patterns",
+      "input_schema": {
+        "required": [
+          "W_layers",
+          "x_samples"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

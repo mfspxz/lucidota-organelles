@@ -1,0 +1,13 @@
+[package]
+name = "ref-pathsig-sheaf"
+version = "1.0.0"
+edition = "2021"
+description = "Reference pathsig sheaf organelle (ALGOS pathsig_sheaf_restriction.py port)"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+organelle-manifest = { workspace = true }
+organelle-host = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

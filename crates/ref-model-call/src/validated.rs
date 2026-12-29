@@ -33,7 +33,6 @@
 //! deadline-derived socket timeout (see `remaining_ms`). A future async
 //! transport should race the request future against `token.cancelled()`.
 
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -79,10 +78,9 @@ pub struct ValidatedLine {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Violation(pub &'static str);
 
+/// Shim to the canonical sha256_hex (canon S1, via organelle-manifest).
 fn sha256_hex(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    organelle_manifest::sha256_hex(bytes)
 }
 
 /// Cooperative cancellation + deadline. Cloneable handle.
@@ -388,9 +386,7 @@ pub fn fallback_line(npc_id: &str, topic: &str, context_hash: &str) -> &'static 
         .or_else(|| FALLBACK.iter().find(|(n, t, _)| *n == "*" && *t == topic))
         .map(|(_, _, l)| *l)
         .unwrap_or(FALLBACK[0].2);
-    let mut h = Sha256::new();
-    h.update(format!("{npc_id}\u{0}{topic}\u{0}{context_hash}").as_bytes());
-    let d = h.finalize();
+    let d = ontology_core::sha256(format!("{npc_id}\u{0}{topic}\u{0}{context_hash}").as_bytes());
     let idx = u64::from_be_bytes(d[..8].try_into().unwrap()) as usize % lines.len();
     lines[idx]
 }
@@ -721,9 +717,7 @@ mod tests {
     fn fallback_matches_prototype_selection() {
         // sha256("marta\0rumour\0ctx1") first-8-bytes BE % 2 — pinned so
         // the Rust and Python paths cannot drift silently.
-        let mut h = Sha256::new();
-        h.update(b"marta\0rumour\0ctx1");
-        let d = h.finalize();
+        let d = ontology_core::sha256(b"marta\0rumour\0ctx1");
         let idx = u64::from_be_bytes(d[..8].try_into().unwrap()) as usize % 2;
         assert_eq!(fallback_line("marta", "rumour", "ctx1"), FALLBACK[1].2[idx]);
         // unknown topic falls back to greeting lines, never panics

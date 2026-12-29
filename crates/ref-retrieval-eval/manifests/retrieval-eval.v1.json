@@ -1,0 +1,47 @@
+{
+ "authority": {
+  "declared_valence": "proven",
+  "granted_capabilities": [],
+  "mutation_class": "read_only",
+  "required_capability": null
+ },
+ "codon": "re",
+ "contracts": [
+  {
+   "description": "A18 brute-force cosine top-k + exact sim-1.0 tie stats for a self-query",
+   "input_schema": {
+    "required": [
+     "ids",
+     "vectors"
+    ],
+    "type": "object"
+   },
+   "op": "self_retrieval"
+  },
+  {
+   "description": "A19 known-item eval: FTS phrase/term + vector + RRF ranks, oracle + reranker gap",
+   "input_schema": {
+    "required": [
+     "queries"
+    ],
+    "type": "object"
+   },
+   "op": "eval"
+  }
+ ],
+ "description": "Reference retrieval eval organelle (inventory A18, A19)",
+ "name": "retrieval-eval",
+ "receipt_policy": {
+  "algorithm": "sha256",
+  "chain": true,
+  "content_addressed": true
+ },
+ "schema_version": "1",
+ "transports": [
+  "native",
+  "unix_socket",
+  "mcp",
+  "rest"
+ ],
+ "version": "1.0.0"
+}

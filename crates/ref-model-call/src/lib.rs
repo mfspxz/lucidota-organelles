@@ -30,6 +30,7 @@ fn manifest() -> OrganelleManifest {
             input_schema: serde_json::json!({
                 "type": "object", "required": ["messages"],
                 "properties": {
+                    "chat_parent_receipt_id": {"type":"string", "description":"Previous same-caller receipt. Replay its complete history plus new messages."},
                     "messages": {
                         "type": "array", "minItems": 1,
                         "items": {
@@ -237,14 +238,20 @@ impl Organelle for ModelCall {
                         if !(200..300).contains(&status) {
                             return Err(OrganelleError::failed(format!("provider http {status}")));
                         }
-                        let reply = v["choices"][0]["message"]["content"]
-                            .as_str()
-                            .unwrap_or("")
-                            .to_string();
-                        Ok(serde_json::json!({
+                        let reply =
+                            v["choices"][0]["message"]["content"]
+                                .as_str()
+                                .ok_or_else(|| {
+                                    OrganelleError::failed("provider response missing reply")
+                                })?;
+                        let mut output = serde_json::json!({
                             "reply": reply, "model": model,
                             "provider": base, "stub": false,
-                        }))
+                        });
+                        if let Some(served) = v["model"].as_str() {
+                            output["model_served"] = Value::String(served.to_owned());
+                        }
+                        Ok(output)
                     }
                     Err(e) => Err(OrganelleError::failed(e.to_string())),
                 }
@@ -263,6 +270,43 @@ impl Organelle for ModelCall {
 mod tests {
     use super::*;
     use organelle_host::Host;
+    use std::io::{BufRead, BufReader, Read, Write};
+
+    // ref-common writes headers and JSON separately. Closing with unread
+    // request bytes can reset the connection before the reply arrives.
+    fn read_request(stream: impl Read) -> std::io::Result<()> {
+        let mut reader = BufReader::new(stream.take(16_384));
+        let mut length = None;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line)? == 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.strip_prefix("Content-Length: ") {
+                length = Some(value.trim().parse::<u64>().unwrap());
+            }
+        }
+        let length = length.expect("fixture expects a JSON POST");
+        if std::io::copy(&mut reader.take(length), &mut std::io::sink())? != length {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fixture_reads_split_json_body() {
+        let headers = &b"POST / HTTP/1.1\r\nContent-Length: 2\r\n\r\n"[..];
+        let mut body = &b"{}"[..];
+        read_request(headers.chain(&mut body)).unwrap();
+        assert!(body.is_empty());
+        assert_eq!(
+            read_request(headers.chain(&b"{"[..])).unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+    }
 
     // MODEL_API_URL is process-global: tests that set/remove it must not run
     // concurrently or they flake (live test sees stub mode and vice versa).
@@ -303,20 +347,20 @@ mod tests {
     #[test]
     fn live_provider_path_against_local_stub_server() {
         let _guard = ENV_LOCK.lock().unwrap();
-        use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 8192];
-            let _ = s.read(&mut buf);
+            s.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            read_request(&s).unwrap();
             let body = br#"{"choices":[{"message":{"content":"live-reply"}}]}"#;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
             );
-            let _ = s.write_all(resp.as_bytes());
-            let _ = s.write_all(body);
+            s.write_all(resp.as_bytes()).unwrap();
+            s.write_all(body).unwrap();
         });
         std::env::set_var("MODEL_API_URL", format!("http://127.0.0.1:{port}"));
         let h = Host::new();
@@ -336,6 +380,10 @@ mod tests {
         std::env::remove_var("MODEL_API_URL");
         assert_eq!(out["stub"], serde_json::json!(false));
         assert_eq!(out["reply"], serde_json::json!("live-reply"));
+        let chat = h.last_receipt().unwrap().chat.unwrap();
+        assert_eq!(chat.model_sent.as_deref(), Some("t"));
+        assert!(chat.model_served.is_none());
+        assert!(chat.turns[1].speaker_id.starts_with("unverified:provider:"));
     }
 
     #[test]
@@ -381,7 +429,6 @@ mod tests {
     #[test]
     fn npc_line_live_valid_and_invalid_quarantined() {
         let _guard = ENV_LOCK.lock().unwrap();
-        use std::io::{Read, Write};
         // attempt 1: banned URL line; attempt 2: valid. Retry feedback generic.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -391,11 +438,11 @@ mod tests {
                 br#"{"choices":[{"message":{"content":"{\"line\":\"Ferry is late again.\",\"topic\":\"rumour\",\"confidence\":0.7}"}}]}"#.as_slice(),
             ] {
                 let (mut s, _) = listener.accept().unwrap();
-                let mut buf = [0u8; 16384];
-                let _ = s.read(&mut buf);
+                s.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+                read_request(&s).unwrap();
                 let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-                let _ = s.write_all(resp.as_bytes());
-                let _ = s.write_all(body);
+                s.write_all(resp.as_bytes()).unwrap();
+                s.write_all(body).unwrap();
             }
         });
         std::env::set_var("MODEL_API_URL", format!("http://127.0.0.1:{port}"));

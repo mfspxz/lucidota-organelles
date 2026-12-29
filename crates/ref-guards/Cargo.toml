@@ -6,7 +6,15 @@ description = "Six deterministic enforcement primitives against agent failure mo
 license.workspace = true
 repository.workspace = true
 
+[features]
+# dk organelle surface (rows 281/288), opt-in: host membrane only;
+# default kernel build carries no host dependency.
+membrane = ["dep:organelle-host"]
+
 [dependencies]
+organelle-host = { workspace = true, optional = true }
 serde_json = { workspace = true }
 hmac = "0.12"
-sha2 = "0.10"
+sha2 = { workspace = true }
+ontology-core = { path = "../ontology-core" }
+organelle-manifest = { workspace = true }

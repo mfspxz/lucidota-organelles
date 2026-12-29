@@ -1,0 +1,74 @@
+{
+  "schema_version": "1",
+  "name": "caputo",
+  "codon": "cp",
+  "version": "1.0.0",
+  "description": "Reference Caputo fractional organelle (ALGOS caputo_fractional.py port)",
+  "contracts": [
+    {
+      "op": "gamma",
+      "description": "Lanczos Gamma(z)",
+      "input_schema": {
+        "required": [
+          "z"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "derivative",
+      "description": "Caputo derivative at each t",
+      "input_schema": {
+        "required": [
+          "f",
+          "t",
+          "alpha"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "decay",
+      "description": "Power-law decay t^(alpha-1)/Gamma(alpha)",
+      "input_schema": {
+        "required": [
+          "t",
+          "alpha"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "ssm_step",
+      "description": "Fractional SSM step over history",
+      "input_schema": {
+        "required": [
+          "h_history",
+          "x",
+          "alpha",
+          "A",
+          "B",
+          "C"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

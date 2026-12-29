@@ -1,0 +1,48 @@
+{
+ "authority": {
+  "declared_valence": "proven",
+  "granted_capabilities": [],
+  "mutation_class": "read_only",
+  "required_capability": null
+ },
+ "codon": "sn",
+ "contracts": [
+  {
+   "description": "Top-k cosine neighbors of doc_id among documents",
+   "input_schema": {
+    "required": [
+     "documents",
+     "doc_id"
+    ],
+    "type": "object"
+   },
+   "op": "neighbors"
+  },
+  {
+   "description": "Cosine similarity (zip-truncated dot, full norms)",
+   "input_schema": {
+    "required": [
+     "a",
+     "b"
+    ],
+    "type": "object"
+   },
+   "op": "cosine"
+  }
+ ],
+ "description": "Reference semantic neighbors organelle (ALGOS semantic_neighbors.py port)",
+ "name": "semantic-neighbors",
+ "receipt_policy": {
+  "algorithm": "sha256",
+  "chain": true,
+  "content_addressed": true
+ },
+ "schema_version": "1",
+ "transports": [
+  "native",
+  "unix_socket",
+  "mcp",
+  "rest"
+ ],
+ "version": "1.0.0"
+}

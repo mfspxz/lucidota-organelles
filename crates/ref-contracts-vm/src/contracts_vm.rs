@@ -157,15 +157,12 @@ impl ContractState {
 
     /// Compute the state hash: sha256(owner ‖ prior_state_hash ‖ data).
     pub fn hash(&self) -> Hash256 {
-        use sha2::{Digest, Sha256};
-        let mut h = Sha256::new();
-        h.update(self.owner);
-        h.update(self.prior_state_hash);
-        h.update(&self.data);
-        let out = h.finalize();
-        let mut hash = [0u8; 32];
-        hash.copy_from_slice(&out);
-        hash
+        // Canonical SHA-256 (canon S1) over owner ‖ prior ‖ data.
+        let mut preimage = Vec::with_capacity(self.owner.len() + 32 + self.data.len());
+        preimage.extend_from_slice(&self.owner);
+        preimage.extend_from_slice(&self.prior_state_hash);
+        preimage.extend_from_slice(&self.data);
+        ontology_core::sha256(&preimage)
     }
 
     /// Transition to a new state, chaining the prior hash.

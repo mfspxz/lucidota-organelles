@@ -1,6 +1,6 @@
 //! Patch 0006 — shared env parser: fail-closed, profile default
 //! explicit, no surface drift.
-use organelle_composition::{production_config_from_map, Profile};
+use organelle_composition::{production_config_from_map, Profile, PROPRIETARY_WRECK_ENABLED};
 use std::collections::HashMap;
 
 fn base() -> HashMap<String, String> {
@@ -14,6 +14,7 @@ fn base() -> HashMap<String, String> {
             "ORGANELLE_EFFECT_LOG".into(),
             "/tmp/root/effects.log".into(),
         ),
+        ("ORGANELLE_REPLAY_LOG".into(), "/tmp/root/replay.log".into()),
         ("ORGANELLE_EGRESS_ALLOWLIST".into(), "none".into()),
         ("NOTIFY_OUTBOX".into(), "/tmp/root/outbox".into()),
         ("FILE_CAS_DIR".into(), "/tmp/root/cas".into()),
@@ -64,6 +65,7 @@ fn bad_profile_and_missing_required_refused() {
         "ORGANELLE_WRITE_ROOTS",
         "ORGANELLE_RECEIPT_LOG",
         "ORGANELLE_EFFECT_LOG",
+        "ORGANELLE_REPLAY_LOG",
         "ORGANELLE_EGRESS_ALLOWLIST",
         "NOTIFY_OUTBOX",
         "FILE_CAS_DIR",
@@ -137,9 +139,17 @@ fn pl_ledger_required_for_full36_including_defaulted() {
 
 #[test]
 fn wreck_seal_key_required_for_full36_and_malformed_refused() {
+    // Required for full36 only in estate builds (proprietary-wreck
+    // on); client builds compose Full36 without it (wg/wp/ts
+    // unavailable/DENY). Malformed is refused in every build.
     let mut m = base();
     m.remove("WRECK_SEAL_KEY");
-    assert!(parse(&m, Some(Profile::Full36)).is_err());
+    if PROPRIETARY_WRECK_ENABLED {
+        assert!(parse(&m, Some(Profile::Full36)).is_err());
+    } else {
+        let env = parse(&m, Some(Profile::Full36)).unwrap();
+        assert_eq!(env.config.wreck_seal_key, None);
+    }
     m.insert("ORGANELLE_PROFILE".into(), "mcp13".into());
     assert!(parse(&m, None).is_ok());
     m.insert("WRECK_SEAL_KEY".into(), "not-hex".into());

@@ -1,0 +1,71 @@
+{
+  "schema_version": "1",
+  "name": "capybara",
+  "codon": "ca",
+  "version": "1.0.0",
+  "description": "Reference capybara optimization organelle (ALGOS capybara_optimization.py port)",
+  "contracts": [
+    {
+      "op": "social",
+      "description": "Social interaction step toward g_best",
+      "input_schema": {
+        "required": [
+          "x",
+          "g_best"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "evasion_delta",
+      "description": "Exponential evasion schedule",
+      "input_schema": {
+        "required": [
+          "t",
+          "t_max"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "predator",
+      "description": "Predator evasion step",
+      "input_schema": {
+        "required": [
+          "x",
+          "delta"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "clamp",
+      "description": "Clamp vector to [lower, upper]",
+      "input_schema": {
+        "required": [
+          "x",
+          "lower",
+          "upper"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

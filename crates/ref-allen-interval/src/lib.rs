@@ -1,0 +1,301 @@
+//! ref-allen-interval (codon `al`) — Allen's interval algebra (1983):
+//! the 13 jointly-exhaustive relations between proper intervals, plus
+//! exact composition. Composition is computed, not table-copied: enumerate
+//! every endpoint order-type over ranks 0..6 with a1<a2, b1<b2, c1<c2
+//! satisfying A r1 B and B r2 C, collect the realizable A-C relations.
+//! Acquired wave4 cap306 from unmapped `algo:4a-allen-s-interval-algebra-1983`.
+//! Fail-closed on degenerate (start>=end) or non-finite intervals.
+use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
+use organelle_manifest::{
+    Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence,
+    MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
+};
+use serde_json::Value;
+use std::collections::BTreeSet;
+use std::sync::Arc;
+fn err(m: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", m)
+}
+
+pub const RELATIONS: [&str; 13] = [
+    "before",
+    "meets",
+    "overlaps",
+    "starts",
+    "during",
+    "finishes",
+    "equals",
+    "finished_by",
+    "contains",
+    "started_by",
+    "overlapped_by",
+    "met_by",
+    "after",
+];
+pub fn inverse(r: &str) -> Option<&'static str> {
+    Some(match r {
+        "before" => "after",
+        "after" => "before",
+        "meets" => "met_by",
+        "met_by" => "meets",
+        "overlaps" => "overlapped_by",
+        "overlapped_by" => "overlaps",
+        "starts" => "started_by",
+        "started_by" => "starts",
+        "during" => "contains",
+        "contains" => "during",
+        "finishes" => "finished_by",
+        "finished_by" => "finishes",
+        "equals" => "equals",
+        _ => return None,
+    })
+}
+/// Relation of A=[a1,a2] to B=[b1,b2]; proper intervals only.
+pub fn relate(a: (f64, f64), b: (f64, f64)) -> Result<&'static str, OrganelleError> {
+    for (s, e) in [a, b] {
+        if !s.is_finite() || !e.is_finite() || s >= e {
+            return Err(err("relate: proper intervals required (finite start<end)"));
+        }
+    }
+    let (a1, a2, b1, b2) = (a.0, a.1, b.0, b.1);
+    Ok(if a2 < b1 {
+        "before"
+    } else if a2 == b1 {
+        "meets"
+    } else if b2 < a1 {
+        "after"
+    } else if b2 == a1 {
+        "met_by"
+    } else if a1 == b1 && a2 == b2 {
+        "equals"
+    } else if a1 == b1 && a2 < b2 {
+        "starts"
+    } else if a1 == b1 {
+        "started_by"
+    } else if a2 == b2 && a1 > b1 {
+        "finishes"
+    } else if a2 == b2 {
+        "finished_by"
+    } else if a1 > b1 && a2 < b2 {
+        "during"
+    } else if a1 < b1 && a2 > b2 {
+        "contains"
+    } else if a1 < b1 && a2 > b1 && a2 < b2 {
+        "overlaps"
+    } else {
+        "overlapped_by"
+    })
+}
+pub fn compose(r1: &str, r2: &str) -> Result<Vec<&'static str>, OrganelleError> {
+    if !RELATIONS.contains(&r1) || !RELATIONS.contains(&r2) {
+        return Err(err(format!("compose: unknown relation {r1}/{r2}")));
+    }
+    let mut out = BTreeSet::new();
+    // Every Allen order-type is realizable with endpoint ranks in 0..6.
+    for a1 in 0..6 {
+        for a2 in 0..6 {
+            if a1 >= a2 {
+                continue;
+            }
+            for b1 in 0..6 {
+                for b2 in 0..6 {
+                    if b1 >= b2 {
+                        continue;
+                    }
+                    if relate((a1 as f64, a2 as f64), (b1 as f64, b2 as f64)).unwrap() != r1 {
+                        continue;
+                    }
+                    for c1 in 0..6 {
+                        for c2 in 0..6 {
+                            if c1 >= c2 {
+                                continue;
+                            }
+                            if relate((b1 as f64, b2 as f64), (c1 as f64, c2 as f64)).unwrap() == r2
+                            {
+                                out.insert(
+                                    relate((a1 as f64, a2 as f64), (c1 as f64, c2 as f64)).unwrap(),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Canonical Allen order, not alphabetical.
+    Ok(RELATIONS
+        .iter()
+        .filter(|r| out.contains(**r))
+        .copied()
+        .collect())
+}
+fn interval(v: &Value, key: &str) -> Result<(f64, f64), OrganelleError> {
+    let a = v[key]
+        .as_array()
+        .ok_or_else(|| err(format!("{key}: [start,end] required")))?;
+    if a.len() != 2 {
+        return Err(err(format!("{key}: [start,end] required")));
+    }
+    Ok((
+        a[0].as_f64()
+            .ok_or_else(|| err(format!("{key}[0] numeric")))?,
+        a[1].as_f64()
+            .ok_or_else(|| err(format!("{key}[1] numeric")))?,
+    ))
+}
+pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    match op {
+        "relate" => {
+            let r = relate(interval(input, "a")?, interval(input, "b")?)?;
+            Ok(serde_json::json!({"relation":r,"inverse":inverse(r).unwrap()}))
+        }
+        "compose" => {
+            let r1 = input["first"]
+                .as_str()
+                .ok_or_else(|| err("first required"))?;
+            let r2 = input["second"]
+                .as_str()
+                .ok_or_else(|| err("second required"))?;
+            Ok(serde_json::json!({"first":r1,"second":r2,"possible":compose(r1,r2)?}))
+        }
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+    }
+}
+pub fn manifest() -> OrganelleManifest {
+    OrganelleManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
+        name: "allen-interval".to_string(),
+        codon: "al".to_string(),
+        version: "1.0.0".to_string(),
+        description: "Allen interval algebra: 13 relations + exact composition".to_string(),
+        contracts: vec![
+            Contract {
+                op: "relate".to_string(),
+                description: "Relation of interval a to interval b".to_string(),
+                input_schema: serde_json::json!({"type":"object"}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "compose".to_string(),
+                description:
+                    "Possible relations for first then second (exact order-type enumeration)"
+                        .to_string(),
+                input_schema: serde_json::json!({"type":"object"}),
+                mutation_class: None,
+                required_capability: None,
+            },
+        ],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
+        transports: Transport::all().to_vec(),
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
+    }
+}
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
+impl Organelle for Wrapped {
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _c: &CallContext,
+        _h: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn manifest_validates() {
+        assert!(organelle_manifest::validate_manifest_json(
+            &serde_json::to_value(manifest()).unwrap()
+        )
+        .is_ok());
+    }
+    #[test]
+    fn all_thirteen() {
+        let b = (10.0, 20.0);
+        for (a, r) in [
+            ((0.0, 5.0), "before"),
+            ((0.0, 10.0), "meets"),
+            ((5.0, 15.0), "overlaps"),
+            ((10.0, 15.0), "starts"),
+            ((12.0, 18.0), "during"),
+            ((15.0, 20.0), "finishes"),
+            ((10.0, 20.0), "equals"),
+            ((5.0, 20.0), "finished_by"),
+            ((5.0, 25.0), "contains"),
+            ((10.0, 25.0), "started_by"),
+            ((15.0, 25.0), "overlapped_by"),
+            ((20.0, 30.0), "met_by"),
+            ((25.0, 30.0), "after"),
+        ] {
+            assert_eq!(relate(a, b).unwrap(), r);
+            assert_eq!(relate(b, a).unwrap(), inverse(r).unwrap());
+        }
+    }
+    #[test]
+    fn compose_known_table_entries() {
+        assert_eq!(compose("before", "before").unwrap(), vec!["before"]);
+        assert_eq!(compose("meets", "meets").unwrap(), vec!["before"]);
+        assert_eq!(
+            compose("overlaps", "overlaps").unwrap(),
+            vec!["before", "meets", "overlaps"]
+        );
+        assert_eq!(compose("during", "during").unwrap(), vec!["during"]);
+        assert_eq!(compose("before", "after").unwrap().len(), 13);
+    }
+    #[test]
+    fn compose_equals_is_identity() {
+        for r in RELATIONS {
+            assert_eq!(compose("equals", r).unwrap(), vec![r]);
+            assert_eq!(compose(r, "equals").unwrap(), vec![r]);
+        }
+    }
+    #[test]
+    fn compose_never_empty_and_inverse_symmetric() {
+        for r1 in RELATIONS {
+            for r2 in RELATIONS {
+                let c = compose(r1, r2).unwrap();
+                assert!(!c.is_empty(), "{r1} {r2}");
+                let inv: Vec<&str> = compose(inverse(r2).unwrap(), inverse(r1).unwrap())
+                    .unwrap()
+                    .iter()
+                    .map(|r| inverse(r).unwrap())
+                    .collect();
+                assert_eq!(c.len(), inv.len(), "{r1} {r2}");
+                for r in &c {
+                    assert!(inv.contains(r));
+                }
+            }
+        }
+    }
+    #[test]
+    fn fail_closed() {
+        assert!(relate((5.0, 5.0), (0.0, 1.0)).is_err());
+        assert!(relate((6.0, 5.0), (0.0, 1.0)).is_err());
+        assert!(relate((f64::NAN, 5.0), (0.0, 1.0)).is_err());
+        assert!(compose("bogus", "before").is_err());
+        assert!(handle_op("x", &serde_json::json!({})).is_err());
+    }
+}

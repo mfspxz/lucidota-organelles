@@ -1,0 +1,46 @@
+{
+ "authority": {
+  "declared_valence": "proven",
+  "granted_capabilities": [],
+  "mutation_class": "read_only",
+  "required_capability": null
+ },
+ "codon": "rg",
+ "contracts": [
+  {
+   "description": "Softmax weights over EV-cost-risk+counterfactual",
+   "input_schema": {
+    "required": [
+     "actions"
+    ],
+    "type": "object"
+   },
+   "op": "strategy"
+  },
+  {
+   "description": "Actions ranked by EV-cost-risk desc, id asc on ties",
+   "input_schema": {
+    "required": [
+     "actions"
+    ],
+    "type": "object"
+   },
+   "op": "rank"
+  }
+ ],
+ "description": "Reference regret-weighted strategy organelle (ALGOS regret_engine.py port)",
+ "name": "regret",
+ "receipt_policy": {
+  "algorithm": "sha256",
+  "chain": true,
+  "content_addressed": true
+ },
+ "schema_version": "1",
+ "transports": [
+  "native",
+  "unix_socket",
+  "mcp",
+  "rest"
+ ],
+ "version": "1.0.0"
+}

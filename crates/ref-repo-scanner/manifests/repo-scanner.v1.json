@@ -1,0 +1,67 @@
+{
+  "schema_version": "1",
+  "name": "repo-scanner",
+  "codon": "rw",
+  "version": "1.0.0",
+  "description": "Reference Groq repo scanner sliding window kernels (A66 port)",
+  "contracts": [
+    {
+      "op": "sliding_window",
+      "description": "Sliding window chunks with whitespace-normalized dedup",
+      "input_schema": {
+        "required": [
+          "text",
+          "window",
+          "step"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "char_to_file_line",
+      "description": "Binary-search geometry to file approx line",
+      "input_schema": {
+        "required": [
+          "char_pos",
+          "geometry"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "skip_filter",
+      "description": "Skip extension/dir filter",
+      "input_schema": {
+        "required": [
+          "paths"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "defaults",
+      "description": "Scanner defaults",
+      "input_schema": {
+        "required": [],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

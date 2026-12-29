@@ -101,10 +101,12 @@ impl Organelle for Notify {
             "body": input["body"],
             "queued_at": organelle_manifest::utc_now_iso(),
         });
-        let id = organelle_manifest::hash_value(&envelope);
+        let id = organelle_manifest::hash_value_checked(&envelope)
+            .map_err(|e| OrganelleError::failed(format!("send refused: {e}")))?;
         let path = outbox.join(format!("{id}.json"));
-        std::fs::write(&path, organelle_manifest::canonical_json(&envelope))
-            .map_err(|e| OrganelleError::failed(format!("write: {e}")))?;
+        let body = organelle_manifest::canonical_json_checked(&envelope)
+            .map_err(|e| OrganelleError::failed(format!("send refused: {e}")))?;
+        std::fs::write(&path, body).map_err(|e| OrganelleError::failed(format!("write: {e}")))?;
         Ok(serde_json::json!({
             "queued": true,
             "id": id,

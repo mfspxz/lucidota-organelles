@@ -1,0 +1,46 @@
+{
+  "schema_version": "1",
+  "name": "workshare",
+  "codon": "wa",
+  "version": "1.0.0",
+  "description": "Reference workshare allocator organelle (ALGOS workshare_allocator.py port)",
+  "contracts": [
+    {
+      "op": "allocate",
+      "description": "Deterministic/LLM workshare allocation",
+      "input_schema": {
+        "required": [
+          "total_units"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "savings",
+      "description": "Token savings summary",
+      "input_schema": {
+        "required": [
+          "total_units"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

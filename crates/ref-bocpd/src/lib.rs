@@ -1,0 +1,461 @@
+//! ref-bocpd (codon `bo`) — A31 Bayesian online CPD, verbatim w3 temporal bocpd.rs:1-269 + series helpers. ReadOnly, Proven.
+use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
+use organelle_manifest::{
+    Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence,
+    MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
+};
+use serde_json::Value;
+use std::sync::Arc;
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
+
+// ---- Graph shim: same fields/methods the ported code uses, built from
+// explicit (n, edges[, node_types, type_names, node_ids]) input. ----
+pub const GRAPH_CODE: u8 = 0;
+pub const GRAPH_KNOWLEDGE: u8 = 1;
+pub fn predicate_name(id: u8) -> &'static str {
+    match id {
+        0 => "defines",
+        1 => "listed_in",
+        2 => "parent",
+        3 => "contains_link",
+        4 => "imports",
+        5 => "contains",
+        _ => "?",
+    }
+}
+#[derive(Debug, Clone)]
+pub struct NodeMeta {
+    pub id: String,
+    pub graph: u8,
+    pub type_id: u8,
+    pub status: String,
+}
+pub struct Graph {
+    pub nodes: Vec<NodeMeta>,
+    pub type_names: Vec<String>,
+    pub edges: Vec<(u32, u32, u8)>,
+    pub und_simple: Vec<Vec<u32>>,
+    pub und_typed: Vec<Vec<(u32, u8)>>,
+}
+impl Graph {
+    pub fn n_nodes(&self) -> usize {
+        self.nodes.len()
+    }
+    pub fn und_degree(&self, v: usize) -> usize {
+        self.und_simple[v].len()
+    }
+    pub fn type_name(&self, v: usize) -> &str {
+        self.type_names
+            .get(self.nodes[v].type_id as usize)
+            .map(|s| s.as_str())
+            .unwrap_or("?")
+    }
+}
+fn series_from_input(input: &Value) -> Result<Vec<f64>, OrganelleError> {
+    let a = input["series"]
+        .as_array()
+        .ok_or_else(|| err("series required"))?;
+    if a.len() > 1_000_000 {
+        return Err(err("series too long"));
+    }
+    a.iter()
+        .map(|v| {
+            v.as_f64()
+                .filter(|x| x.is_finite())
+                .ok_or_else(|| err("series must be finite numbers"))
+        })
+        .collect()
+}
+/// Median of a slice (copies + sorts; n is small here).
+pub fn median(mut v: Vec<f64>) -> f64 {
+    if v.is_empty() {
+        return 0.0;
+    }
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let n = v.len();
+    if n % 2 == 1 {
+        v[n / 2]
+    } else {
+        (v[n / 2 - 1] + v[n / 2]) / 2.0
+    }
+}
+
+/// Robust sigma from first differences (MAD-based, the standard CPD scale
+/// estimator): sigma = 1.4826 * median(|diff - median(diff)|) / sqrt(2).
+/// Fallback chain (each step only when the previous is degenerate):
+/// diff MAD -> diff mean absolute deviation (x sqrt(pi/2), the MAD
+/// consistency factor's mean-deviation analogue) -> series MAD -> 1.0.
+/// The mean-deviation step matters for count data: daily counts are
+/// integers, so >50% of diffs can be identical and the diff MAD is 0 even
+/// though the series is noisy.
+pub fn robust_sigma(y: &[f64]) -> f64 {
+    if y.len() < 2 {
+        return 1.0;
+    }
+    let diffs: Vec<f64> = y.windows(2).map(|w| w[1] - w[0]).collect();
+    let med = median(diffs.clone());
+    let mad = median(diffs.iter().map(|d| (d - med).abs()).collect());
+    let s = 1.4826 * mad / std::f64::consts::SQRT_2;
+    if s > 1e-12 {
+        return s;
+    }
+    let mean_abs: f64 = diffs.iter().map(|d| (d - med).abs()).sum::<f64>() / diffs.len() as f64;
+    let s_mean = (std::f64::consts::PI / 2.0).sqrt() * mean_abs / std::f64::consts::SQRT_2;
+    if s_mean > 1e-12 {
+        return s_mean;
+    }
+    let med_y = median(y.to_vec());
+    let mad_y = median(y.iter().map(|v| (v - med_y).abs()).collect());
+    let s2 = 1.4826 * mad_y;
+    if s2 > 1e-12 {
+        s2
+    } else {
+        1.0
+    }
+}
+// Bayesian Online Change-Point Detection (Adams & MacKay 2007).
+//
+// Maintains a posterior over run length r_t (time since the last
+// changepoint) with a Gaussian unknown-mean/unknown-variance likelihood
+// under a Normal-Inverse-Gamma prior, and a constant hazard H(r) = 1/lambda.
+// The predictive distribution for each run-length hypothesis is Student-t.
+//
+// A changepoint candidate is emitted at t when the posterior mass on
+// r_t = 0 (a change *at* t) exceeds `cp_threshold` (default 0.5) and the
+// gap since the last emitted candidate is >= `min_gap` days. Candidates
+// are votes for the ensemble, never standalone output (§4C).
+//
+// Numerics: all run-length weights are kept in log space with log-sum-exp
+// normalisation each step. Run lengths are truncated at `max_run`
+// (default 500): the capped hypothesis absorbs all longer runs (growth
+// from r = max_run stays at max_run, mass added via logaddexp, stats
+// updated as the longest run) — a documented approximation. Dropping the
+// capped mass instead would force a spurious reset every max_run steps.
+//
+// Prior: mu0 = median(y), kappa0 = 1, alpha0 = 1, beta0 = sigma^2 with
+// sigma = robust MAD sigma. The prior is weak (one pseudo-observation);
+// BOCPD's known prior sensitivity (R2 §1.4) is why it is one vote of three.
+
+/// BOCPD configuration.
+#[derive(Debug, Clone, Copy)]
+pub struct BocpdConfig {
+    /// Expected run length (days) for the constant hazard 1/lambda.
+    pub lambda: f64,
+    /// Posterior P(r_t = 0) threshold for emitting a candidate.
+    pub cp_threshold: f64,
+    /// Minimum gap (samples) between emitted candidates.
+    pub min_gap: usize,
+    /// Run-length truncation cap.
+    pub max_run: usize,
+}
+
+impl Default for BocpdConfig {
+    fn default() -> Self {
+        BocpdConfig {
+            lambda: 50.0,
+            cp_threshold: 0.5,
+            min_gap: 7,
+            max_run: 500,
+        }
+    }
+}
+
+/// One BOCPD changepoint candidate.
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub struct BocpdCandidate {
+    /// Index in the series where the change is detected.
+    pub index: usize,
+    /// Posterior P(r_t = 0) at the candidate.
+    pub cp_prob: f64,
+    /// MAP run length at the candidate (usually 0 or small).
+    pub map_run_length: usize,
+}
+
+/// Sufficient statistics for one run-length hypothesis under the NIG prior.
+#[derive(Debug, Clone, Copy)]
+struct Nig {
+    /// Posterior mean.
+    mu: f64,
+    /// Posterior pseudo-count.
+    kappa: f64,
+    /// Posterior shape.
+    alpha: f64,
+    /// Posterior scale.
+    beta: f64,
+}
+
+impl Nig {
+    fn new(mu0: f64, sigma2: f64) -> Self {
+        Nig {
+            mu: mu0,
+            kappa: 1.0,
+            alpha: 1.0,
+            beta: sigma2,
+        }
+    }
+
+    /// Log predictive density of x under the Student-t predictive.
+    fn log_pred(&self, x: f64) -> f64 {
+        // Student-t: df = 2*alpha, loc = mu, scale^2 = beta*(kappa+1)/(alpha*kappa)
+        let df = 2.0 * self.alpha;
+        let var = self.beta * (self.kappa + 1.0) / (self.alpha * self.kappa);
+        let z = (x - self.mu) / var.sqrt();
+        // log Gamma((df+1)/2) - log Gamma(df/2) - 0.5*log(df*pi*var)
+        //   - ((df+1)/2) * log(1 + z^2/df)
+        let lgamma_half = |v: f64| ln_gamma(v);
+        lgamma_half((df + 1.0) / 2.0)
+            - lgamma_half(df / 2.0)
+            - 0.5 * (df * std::f64::consts::PI * var).ln()
+            - ((df + 1.0) / 2.0) * (1.0 + z * z / df).ln()
+    }
+
+    /// Posterior update after observing x.
+    fn update(&self, x: f64) -> Nig {
+        let kappa_n = self.kappa + 1.0;
+        let mu_n = (self.kappa * self.mu + x) / kappa_n;
+        let alpha_n = self.alpha + 0.5;
+        let beta_n = self.beta + self.kappa * (x - self.mu).powi(2) / (2.0 * kappa_n);
+        Nig {
+            mu: mu_n,
+            kappa: kappa_n,
+            alpha: alpha_n,
+            beta: beta_n,
+        }
+    }
+}
+
+/// Lanczos approximation of ln Gamma (g=7, 9 coefficients). Accurate to
+/// ~1e-15 for positive arguments — far tighter than BOCPD needs.
+#[allow(clippy::excessive_precision)] // standard published coefficients
+fn ln_gamma(x: f64) -> f64 {
+    const C: [f64; 9] = [
+        0.99999999999980993,
+        676.5203681218851,
+        -1259.1392167224028,
+        771.32342877765313,
+        -176.61502916214059,
+        12.507343278686905,
+        -0.13857109526572012,
+        9.9843695780195716e-6,
+        1.5056327351493116e-7,
+    ];
+    if x < 0.5 {
+        // Reflection: Gamma(1-x)*Gamma(x) = pi / sin(pi*x).
+        return (std::f64::consts::PI / (std::f64::consts::PI * x).sin()).ln() - ln_gamma(1.0 - x);
+    }
+    let x = x - 1.0;
+    let mut a = C[0];
+    for (i, &c) in C.iter().enumerate().skip(1) {
+        a += c / (x + i as f64);
+    }
+    let t = x + 7.5;
+    0.5 * (2.0 * std::f64::consts::PI).ln() + (x + 0.5) * t.ln() - t + a.ln()
+}
+
+/// Run BOCPD over the series. Returns (candidates, cp_prob_series) where
+/// cp_prob_series[t] = P(r_t = 0), the posterior changepoint probability.
+pub fn bocpd(y: &[f64], cfg: &BocpdConfig) -> (Vec<BocpdCandidate>, Vec<f64>) {
+    let n = y.len();
+    if n < 2 {
+        return (vec![], vec![]);
+    }
+    let mu0 = median(y.to_vec());
+    let sigma = robust_sigma(y);
+    let sigma2 = sigma * sigma;
+    let log_hazard = (1.0 / cfg.lambda).ln();
+    let log_survival = (1.0 - 1.0 / cfg.lambda).ln();
+
+    // log R[r] = log posterior of run length r at the current step.
+    // Start: r=0 with probability 1 before any observation.
+    let mut log_r = vec![f64::NEG_INFINITY; 1];
+    log_r[0] = 0.0;
+    // NIG stats per run-length hypothesis (aligned with log_r).
+    let mut stats = vec![Nig::new(mu0, sigma2)];
+
+    let mut cp_probs = Vec::with_capacity(n);
+    let mut candidates = Vec::new();
+    let mut last_candidate: Option<usize> = None;
+
+    for (t, &x) in y.iter().enumerate() {
+        let r_len = log_r.len();
+        // Predictive log-density per hypothesis.
+        let log_pred: Vec<f64> = stats.iter().map(|s| s.log_pred(x)).collect();
+        // Changepoint branch: if a change occurred at t, x_t comes from a
+        // NEW run, so it is predicted by the PRIOR predictive — not by the
+        // old runs. (Using the run predictives here was a bug: it made
+        // P(r_t = 0) collapse to the hazard rate, ~0.02, at every step,
+        // and the detector never fired on real steps. Caught by the W3
+        // real-data run + the step test after the normalisation fix.)
+        // log_r is normalised, so sum_r R(r) = 1 and no sum is needed.
+        let log_cp = Nig::new(mu0, sigma2).log_pred(x) + log_hazard;
+        // Growth branch: r -> r+1 with survival. The capped hypothesis
+        // (r = max_run) ABSORBS longer runs: growth from r = max_run stays
+        // at max_run (mass added via logaddexp). Dropping that mass was a
+        // second bug: it forced P(r_t = 0) -> 1 every max_run steps in
+        // quiet stretches (candidates at exactly 500-step intervals).
+        let mut log_r_new = vec![f64::NEG_INFINITY; (r_len + 1).min(cfg.max_run + 1)];
+        log_r_new[0] = log_cp;
+        for (r, &lr) in log_r.iter().enumerate() {
+            if !lr.is_finite() {
+                continue;
+            }
+            let new_r = (r + 1).min(cfg.max_run);
+            let v = lr + log_pred[r] + log_survival;
+            log_r_new[new_r] = log_add_exp(log_r_new[new_r], v);
+        }
+        // Normalise.
+        let lse = log_sum_exp(&log_r_new);
+        for v in log_r_new.iter_mut() {
+            *v -= lse;
+        }
+        // log_r_new[0] is ALREADY normalised here: P(r_t = 0) = exp of it.
+        // (Subtracting lse a second time was a bug: it inflated cp_prob
+        // past 1 on large-magnitude series. Caught by the W3 real-data run.)
+        let cp_prob = log_r_new[0].exp();
+        cp_probs.push(cp_prob);
+
+        // Update NIG stats: hypothesis r=0 resets to the prior; r+1 updates
+        // from r. The capped slot keeps the stats of the longest run
+        // (updated each step) — the documented truncation approximation.
+        let mut stats_new = Vec::with_capacity(log_r_new.len());
+        stats_new.push(Nig::new(mu0, sigma2));
+        for (r, stat) in stats.iter().enumerate() {
+            let new_r = (r + 1).min(cfg.max_run);
+            if new_r >= stats_new.len() {
+                stats_new.push(stat.update(x));
+            } else if new_r == cfg.max_run {
+                // Two hypotheses collapse into the cap (r = max_run - 1
+                // growing in, r = max_run staying): keep the longer run's
+                // stats, i.e. the update of the r = max_run hypothesis.
+                if r == cfg.max_run {
+                    stats_new[new_r] = stat.update(x);
+                }
+            }
+        }
+        log_r = log_r_new;
+        stats = stats_new;
+
+        // Candidate emission.
+        let gap_ok = last_candidate.is_none_or(|l| t - l >= cfg.min_gap);
+        if cp_prob > cfg.cp_threshold && gap_ok {
+            let map_r = log_r
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap())
+                .map(|(r, _)| r)
+                .unwrap_or(0);
+            candidates.push(BocpdCandidate {
+                index: t,
+                cp_prob,
+                map_run_length: map_r,
+            });
+            last_candidate = Some(t);
+        }
+    }
+    (candidates, cp_probs)
+}
+
+fn log_sum_exp(xs: &[f64]) -> f64 {
+    let m = xs.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    if m == f64::NEG_INFINITY {
+        return f64::NEG_INFINITY;
+    }
+    m + xs.iter().map(|x| (x - m).exp()).sum::<f64>().ln()
+}
+
+/// log(exp(a) + exp(b)), stable.
+fn log_add_exp(a: f64, b: f64) -> f64 {
+    if a == f64::NEG_INFINITY {
+        return b;
+    }
+    if b == f64::NEG_INFINITY {
+        return a;
+    }
+    let m = a.max(b);
+    m + ((a - m).exp() + (b - m).exp()).ln()
+}
+pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    match op {
+        "bocpd" => {
+            let y = series_from_input(input)?;
+            let d = BocpdConfig::default();
+            let cfg = BocpdConfig {
+                lambda: input["lambda"].as_f64().unwrap_or(d.lambda),
+                cp_threshold: input["cp_threshold"].as_f64().unwrap_or(d.cp_threshold),
+                min_gap: input["min_gap"].as_u64().unwrap_or(d.min_gap as u64) as usize,
+                max_run: input["max_run"].as_u64().unwrap_or(d.max_run as u64) as usize,
+            };
+            if cfg.lambda.partial_cmp(&1.0) != Some(std::cmp::Ordering::Greater) {
+                return Err(err("lambda must be > 1"));
+            }
+            let (cands, cp_probs) = bocpd(&y, &cfg);
+            Ok(
+                serde_json::json!({"candidates": serde_json::to_value(&cands).unwrap(),
+                "cp_probs": cp_probs, "n": y.len()}),
+            )
+        }
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+    }
+}
+
+pub fn manifest() -> OrganelleManifest {
+    OrganelleManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
+        name: "bocpd".to_string(),
+        codon: "bo".to_string(),
+        version: "1.0.0".to_string(),
+        description: "Reference BOCPD change-point organelle (inventory A31)".to_string(),
+        contracts: vec![Contract {
+            op: "bocpd".to_string(),
+            description: "Bayesian online changepoint candidates + P(r=0) series; config optional"
+                .to_string(),
+            input_schema: serde_json::json!({"type":"object","required":["series"]}),
+            mutation_class: None,
+            required_capability: None,
+        }],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
+        transports: Transport::all().to_vec(),
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
+    }
+}
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
+impl Organelle for Wrapped {
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn manifest_validates() {
+        let m = serde_json::to_value(super::manifest()).unwrap();
+        assert!(organelle_manifest::validate_manifest_json(&m).is_ok());
+    }
+}

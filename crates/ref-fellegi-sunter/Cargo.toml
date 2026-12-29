@@ -1,0 +1,13 @@
+[package]
+name = "ref-fellegi-sunter"
+version = "1.0.0"
+edition = "2021"
+description = "Fellegi-Sunter record linkage organelle (cap311)"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+organelle-manifest = { workspace = true }
+organelle-host = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

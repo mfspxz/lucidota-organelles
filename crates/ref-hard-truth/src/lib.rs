@@ -1,0 +1,653 @@
+//! ref-hard-truth (codon `hu`) — exact port of
+//! remote-migrations/diogenes/ALGOS/hard_truth_math.py
+//! (batch6 lane S). ReadOnly, Proven.
+use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
+use organelle_manifest::{
+    Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence,
+    MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
+};
+use serde_json::Value;
+use std::sync::Arc;
+
+#[allow(dead_code)]
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
+#[allow(dead_code)]
+fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
+    v.as_array()
+        .ok_or_else(|| err("number array required"))?
+        .iter()
+        .map(|x| {
+            x.as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| err("finite numbers required"))
+        })
+        .collect()
+}
+#[allow(dead_code)]
+fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
+    input[key]
+        .as_f64()
+        .filter(|f| f.is_finite())
+        .ok_or_else(|| err(format!("{key} required (finite number)")))
+}
+#[allow(dead_code)]
+fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
+    if input.get(key).is_none() {
+        Ok(default)
+    } else {
+        num(input, key)
+    }
+}
+#[allow(dead_code)]
+fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
+    let a = f64_list(v)?;
+    if a.len() != 2 {
+        return Err(err("point must be [x, y]"));
+    }
+    Ok((a[0], a[1]))
+}
+
+#[allow(dead_code)]
+fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
+    v.as_array()
+        .ok_or_else(|| err("matrix (array of number arrays) required"))?
+        .iter()
+        .map(f64_list)
+        .collect()
+}
+#[allow(dead_code)]
+fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
+    v.as_array()
+        .ok_or_else(|| err("string array required"))?
+        .iter()
+        .map(|x| {
+            x.as_str()
+                .map(String::from)
+                .ok_or_else(|| err("string array required"))
+        })
+        .collect()
+}
+#[allow(dead_code)]
+fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
+    input[key]
+        .as_str()
+        .map(String::from)
+        .ok_or_else(|| err(format!("{key} required (string)")))
+}
+
+use sha2::{Digest, Sha256};
+#[allow(dead_code)]
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+#[allow(dead_code)]
+fn py_json_str(s: &str) -> String {
+    // CPython json.dumps ensure_ascii=True string escaping.
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x7f => out.push(c),
+            c if (c as u32) <= 0xffff => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => {
+                let v = c as u32 - 0x10000;
+                out.push_str(&format!(
+                    "\\u{:04x}\\u{:04x}",
+                    0xd800 + (v >> 10),
+                    0xdc00 + (v & 0x3ff)
+                ));
+            }
+        }
+    }
+    out.push('"');
+    out
+}
+#[allow(dead_code)]
+fn py_json(v: &Value, compact: bool) -> String {
+    // CPython json.dumps(sort_keys=True): compact=separators=(",", ":"),
+    // else default separators (", ", ": "). Float repr: serde_json shortest
+    // (matches CPython for the finite values hashed here).
+    match v {
+        Value::Null => "null".into(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => py_json_str(s),
+        Value::Array(a) => format!(
+            "[{}]",
+            a.iter()
+                .map(|x| py_json(x, compact))
+                .collect::<Vec<_>>()
+                .join(if compact { "," } else { ", " })
+        ),
+        Value::Object(o) => {
+            let mut keys: Vec<&String> = o.keys().collect();
+            keys.sort();
+            format!(
+                "{{{}}}",
+                keys.iter()
+                    .map(|k| format!(
+                        "{}{}{}",
+                        py_json_str(k),
+                        if compact { ":" } else { ": " },
+                        py_json(&o[*k], compact)
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(if compact { "," } else { ", " })
+            )
+        }
+    }
+}
+
+fn py_round(x: f64, ndigits: i32) -> f64 {
+    // CPython round(): round-half-even on the exact binary value.
+    let p = 10f64.powi(ndigits);
+    (x * p).round_ties_even() / p
+}
+
+const CATS: [(&str, &str); 8] = [
+    ("pronoun", "i me my mine myself you your yours yourself he him his she her hers they them their theirs we us our ours"),
+    ("article", "a an the"),
+    ("preposition", "about above after against around as at before behind below between by during for from in into of off on onto over through to under with without"),
+    ("auxiliary", "am are be been being can could did do does had has have is may might must shall should was were will would"),
+    ("conjunction", "and but or nor so yet because although while if when where whereas unless until"),
+    ("negation", "no not never none neither cannot can't won't don't didn't isn't aren't wasn't weren't"),
+    ("quantifier", "all any both each few many more most much none several some such"),
+    ("adverb_common", "very really just still already also even only then there here now often always sometimes"),
+];
+fn words(text: &str) -> Vec<String> {
+    // [a-z]+(?:'[a-z]+)? on lowercased text
+    let chars: Vec<char> = text.to_lowercase().chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if !chars[i].is_ascii_lowercase() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < chars.len() && chars[i].is_ascii_lowercase() {
+            i += 1;
+        }
+        if i + 1 < chars.len() && chars[i] == '\'' && chars[i + 1].is_ascii_lowercase() {
+            i += 1;
+            while i < chars.len() && chars[i].is_ascii_lowercase() {
+                i += 1;
+            }
+        }
+        out.push(chars[start..i].iter().collect());
+    }
+    out
+}
+fn lsm_vector(text: &str) -> Vec<(String, f64)> {
+    let ws = words(text);
+    let total = ws.len().max(1) as f64;
+    CATS.iter()
+        .map(|(cat, vocab)| {
+            let n: usize = vocab
+                .split(' ')
+                .map(|w| ws.iter().filter(|x| x.as_str() == w).count())
+                .sum();
+            (cat.to_string(), n as f64 / total)
+        })
+        .collect()
+}
+fn stable_hash(text: &str) -> i64 {
+    i64::from_str_radix(&sha256_hex(text.as_bytes())[..12], 16).unwrap()
+}
+fn stylometry(text: &str, dim: usize) -> Result<Vec<f64>, OrganelleError> {
+    let ws = words(text);
+    let total_words = ws.len().max(1) as f64;
+    let total_chars = text.chars().count().max(1) as f64;
+    let count_sub = |needle: &str| text.matches(needle).count() as f64;
+    let mut vals = vec![
+        total_words / 500.0,
+        ws.iter().map(|w| w.len()).sum::<usize>() as f64 / total_words / 12.0,
+        (count_sub("\n") + 1.0) / 200.0,
+        (count_sub("!") + count_sub("?")) / total_chars,
+        (count_sub(";") + count_sub(":")) / total_chars,
+        (count_sub("-") + count_sub("\u{2014}")) / total_chars,
+        text.chars().filter(|c| c.is_uppercase()).count() as f64 / total_chars,
+        // \b[A-Z]{2,}\b
+        {
+            let chars: Vec<char> = text.chars().collect();
+            let is_word = |c: char| c.is_alphanumeric() || c == '_';
+            let (mut n, mut i) = (0usize, 0usize);
+            while i < chars.len() {
+                if chars[i].is_ascii_uppercase() && (i == 0 || !is_word(chars[i - 1])) {
+                    let start = i;
+                    while i < chars.len() && chars[i].is_ascii_uppercase() {
+                        i += 1;
+                    }
+                    if i - start >= 2 && (i == chars.len() || !is_word(chars[i])) {
+                        n += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            n as f64 / total_words
+        },
+    ];
+    let lv = lsm_vector(text);
+    let mut sorted_cats: Vec<&str> = CATS.iter().map(|(c, _)| *c).collect();
+    sorted_cats.sort();
+    for cat in sorted_cats {
+        vals.push(lv.iter().find(|(c, _)| c == cat).unwrap().1);
+    }
+    let mut vec = vec![0.0; dim];
+    for (i, v) in vals.iter().take(dim).enumerate() {
+        vec[i] = *v;
+    }
+    let cleaned: Vec<char> = ws.join(" ").chars().collect();
+    if dim <= 20 && cleaned.len() > 2 {
+        return Err(err(
+            "dim must exceed 20 when trigrams present (source index error)",
+        ));
+    }
+    for i in 0..cleaned.len().saturating_sub(2) {
+        let gram: String = cleaned[i..i + 3].iter().collect();
+        let idx = 20 + (stable_hash(&gram) as usize % (dim - 20).max(1));
+        vec[idx] += 1.0;
+    }
+    if dim > 20 {
+        let norm = vec[20..].iter().map(|x| x * x).sum::<f64>().sqrt();
+        if norm > 0.0 {
+            for v in vec[20..].iter_mut() {
+                *v /= norm;
+            }
+        }
+    }
+    Ok(vec)
+}
+fn persona_count(text: &str, alts: &[&str]) -> i64 {
+    // \b(?:alt|...)\b re.I; alt syntax: literal, x? optional, [..]? class
+    let t: Vec<char> = text.chars().collect();
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let match_alt = |pat: &[char], mut ti: usize| -> Option<usize> {
+        let mut pi = 0;
+        while pi < pat.len() {
+            if pat[pi] == '[' {
+                let close = pat.iter().position(|&c| c == ']')?;
+                if ti < t.len() && pat[pi + 1..close].contains(&t[ti]) {
+                    ti += 1;
+                }
+                pi = close + 2;
+                continue;
+            }
+            if pi + 1 < pat.len() && pat[pi + 1] == '?' {
+                if ti < t.len() && t[ti].eq_ignore_ascii_case(&pat[pi]) {
+                    ti += 1;
+                }
+                pi += 2;
+                continue;
+            }
+            if ti >= t.len() || !t[ti].eq_ignore_ascii_case(&pat[pi]) {
+                return None;
+            }
+            ti += 1;
+            pi += 1;
+        }
+        Some(ti)
+    };
+    let pats: Vec<Vec<char>> = alts.iter().map(|a| a.chars().collect()).collect();
+    let (mut i, mut n) = (0usize, 0i64);
+    while i < t.len() {
+        let mut matched = None;
+        if i == 0 || !is_word(t[i - 1]) {
+            for p in &pats {
+                if let Some(end) = match_alt(p, i) {
+                    if end == t.len() || !is_word(t[end]) {
+                        matched = Some(end);
+                        break;
+                    }
+                }
+            }
+        }
+        match matched {
+            Some(end) => {
+                n += 1;
+                i = end.max(i + 1);
+            }
+            None => i += 1,
+        }
+    }
+    n
+}
+pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    match op {
+        "words" => Ok(serde_json::json!({"words": words(&text_of(input, "text")?)})),
+        "lsm_vector" => {
+            let mut map = serde_json::Map::new();
+            for (c, v) in lsm_vector(&text_of(input, "text")?) {
+                map.insert(c, serde_json::json!(v));
+            }
+            Ok(serde_json::json!({"vector": Value::Object(map)}))
+        }
+        "lsm_score" => {
+            let mut detail = serde_json::Map::new();
+            let mut vals = Vec::new();
+            for (cat, _) in CATS {
+                let av = input["a"][cat].as_f64().unwrap_or(0.0);
+                let bv = input["b"][cat].as_f64().unwrap_or(0.0);
+                let s = (1.0 - (av - bv).abs() / (av + bv + 1e-6)).clamp(0.0, 1.0);
+                detail.insert(cat.into(), serde_json::json!(py_round(s, 6)));
+                vals.push(s);
+            }
+            Ok(
+                serde_json::json!({"score": vals.iter().sum::<f64>() / vals.len() as f64,
+                                  "detail": Value::Object(detail) }),
+            )
+        }
+        "stable_hash" => Ok(serde_json::json!({"hash":
+            stable_hash(&text_of(input, "text")?)})),
+        "stylometry" => Ok(serde_json::json!({"features": stylometry(
+            &text_of(input, "text")?,
+            input["dim"].as_i64().unwrap_or(96) as usize)?})),
+        "persona_label" => {
+            let text = text_of(input, "text")?;
+            let patterns: [(&str, &[&str]); 6] = [
+                ("ponyboy", &["ponyboy"]),
+                ("northern_strike", &["northern.?strike"]),
+                ("lucidota", &["lucidota", "luci"]),
+                ("indy_reads", &["indy[_ -]?reads", "indy"]),
+                ("zachary", &["zachary", "zach"]),
+                ("operator", &["operator"]),
+            ];
+            let mut hits: Vec<(&str, i64)> = patterns
+                .iter()
+                .map(|(l, alts)| (*l, persona_count(&text, alts)))
+                .filter(|(_, c)| *c > 0)
+                .collect();
+            hits.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+            Ok(
+                serde_json::json!({"label": hits.first().map(|h| h.0).unwrap_or(""),
+                "hits": hits.iter().map(|(l, c)|
+                    serde_json::json!({"label": l, "count": c}))
+                    .collect::<Vec<_>>() }),
+            )
+        }
+        "train_hinge" => {
+            let samples = input["samples"]
+                .as_array()
+                .ok_or_else(|| err("samples required"))?;
+            let epochs = input["epochs"].as_i64().unwrap_or(5);
+            let mut labels: Vec<String> = samples
+                .iter()
+                .filter_map(|s| s["label"].as_str().map(String::from))
+                .collect();
+            labels.sort();
+            labels.dedup();
+            if labels.is_empty() {
+                return Ok(serde_json::json!({"labels": [],
+                    "weights": [], "mu_sigma": vec![0.0; 96] }));
+            }
+            let x: Vec<Vec<f64>> = samples
+                .iter()
+                .map(|s| stylometry(s["text"].as_str().unwrap_or(""), 96))
+                .collect::<Result<_, _>>()?;
+            let dim = 96;
+            let mu: Vec<f64> = (0..dim)
+                .map(|j| x.iter().map(|r| r[j]).sum::<f64>() / x.len() as f64)
+                .collect();
+            let sigma: Vec<f64> = (0..dim)
+                .map(|j| {
+                    let var = x
+                        .iter()
+                        .map(|r| (r[j] - mu[j]) * (r[j] - mu[j]))
+                        .sum::<f64>()
+                        / x.len() as f64;
+                    var.sqrt() + 1e-6
+                })
+                .collect();
+            let xs: Vec<Vec<f64>> = x
+                .iter()
+                .map(|r| (0..dim).map(|j| (r[j] - mu[j]) / sigma[j]).collect())
+                .collect();
+            let mut w = vec![vec![0.0; dim]; labels.len()];
+            for _ in 0..epochs {
+                for (row, s) in xs.iter().zip(samples) {
+                    let Some(label) = s["label"].as_str() else {
+                        continue;
+                    };
+                    let yi = labels.iter().position(|l| l == label).unwrap();
+                    for (ci, weights) in w.iter_mut().enumerate() {
+                        let y = if ci == yi { 1.0 } else { -1.0 };
+                        let margin = y * weights.iter().zip(row).map(|(a, b)| a * b).sum::<f64>();
+                        if margin < 1.0 {
+                            for (weight, &value) in weights.iter_mut().zip(row) {
+                                *weight += 0.03 * y * value;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(serde_json::json!({"labels": labels, "weights": w,
+                "mu_sigma": ([mu, sigma].concat()) }))
+        }
+        "softmax" => {
+            let scores = f64_list(&input["scores"])?;
+            if scores.is_empty() {
+                return Ok(serde_json::json!({"probabilities": []}));
+            }
+            let mx = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            let exps: Vec<f64> = scores.iter().map(|s| (s - mx).exp()).collect();
+            let denom = exps.iter().sum::<f64>().max(1e-9);
+            Ok(serde_json::json!({"probabilities":
+                exps.iter().map(|e| e / denom).collect::<Vec<_>>()}))
+        }
+        "parse_vector" => {
+            let text = text_of(input, "text")?;
+            if text.is_empty() {
+                return Ok(serde_json::json!({"vector": Value::Null}));
+            }
+            let s = text.trim();
+            let s = if s.starts_with('[') && s.ends_with(']') {
+                &s[1..s.len() - 1]
+            } else {
+                s
+            };
+            let parsed: Result<Vec<f64>, _> =
+                s.split(',').map(|p| p.trim().parse::<f64>()).collect();
+            Ok(serde_json::json!({"vector": match parsed {
+                Ok(v) => serde_json::json!(v), Err(_) => Value::Null }}))
+        }
+        "parse_iso" => {
+            // datetime.fromisoformat subset -> epoch seconds (UTC default)
+            let raw = text_of(input, "text")?;
+            if raw.is_empty() {
+                return Ok(serde_json::json!({"epoch": Value::Null}));
+            }
+            let s = raw.replace('Z', "+00:00");
+            let parse = |s: &str| -> Option<f64> {
+                let (date, rest) = match s.find(['T', ' ']) {
+                    Some(i) => (&s[..i], &s[i + 1..]),
+                    None => (s, "00:00:00+00:00"),
+                };
+                let d: Vec<i64> = date
+                    .split('-')
+                    .map(|p| p.parse().ok())
+                    .collect::<Option<_>>()?;
+                if d.len() != 3 {
+                    return None;
+                }
+                let (time, offset) = match rest.rfind(['+', '-']) {
+                    Some(i) if i > 0 => (&rest[..i], &rest[i..]),
+                    _ => (rest, "+00:00"),
+                };
+                let t: Vec<f64> = time
+                    .split(':')
+                    .map(|p| p.parse().ok())
+                    .collect::<Option<_>>()?;
+                if t.len() < 2 || t.len() > 3 {
+                    return None;
+                }
+                let sign = if offset.starts_with('-') { -1.0 } else { 1.0 };
+                let off: Vec<f64> = offset[1..]
+                    .split(':')
+                    .map(|p| p.parse().ok())
+                    .collect::<Option<_>>()?;
+                let offset_secs = sign
+                    * (off[0] * 3600.0
+                        + off.get(1).copied().unwrap_or(0.0) * 60.0
+                        + off.get(2).copied().unwrap_or(0.0));
+                // days from civil (Howard Hinnant)
+                let (mut y, m, dd) = (d[0], d[1], d[2]);
+                if m <= 2 {
+                    y -= 1;
+                }
+                let era = if y >= 0 { y } else { y - 399 } / 400;
+                let yoe = y - era * 400;
+                let mp = (m + 9) % 12;
+                let doy = (153 * mp + 2) / 5 + dd - 1;
+                let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+                let days = era * 146097 + doe - 719468;
+                Some(
+                    days as f64 * 86400.0
+                        + t[0] * 3600.0
+                        + t[1] * 60.0
+                        + t.get(2).copied().unwrap_or(0.0)
+                        - offset_secs,
+                )
+            };
+            Ok(serde_json::json!({"epoch": parse(&s)}))
+        }
+        _ => Err(err(format!("unknown op {op}"))),
+    }
+}
+
+pub fn manifest() -> OrganelleManifest {
+    OrganelleManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
+        name: "hard-truth".to_string(),
+        codon: "hu".to_string(),
+        version: "1.0.0".to_string(),
+        description: "Reference hard-truth math organelle (ALGOS hard_truth_math.py port)"
+            .to_string(),
+        contracts: vec![
+            Contract {
+                op: "words".to_string(),
+                description: "Word tokens".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["text"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "lsm_vector".to_string(),
+                description: "LSM function-word vector".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["text"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "lsm_score".to_string(),
+                description: "LSM score between vectors".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["a", "b"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "stable_hash".to_string(),
+                description: "SHA256 prefix hash".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["text"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "stylometry".to_string(),
+                description: "Stylometry feature vector".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["text"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "persona_label".to_string(),
+                description: "Persona pattern label".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["text"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "train_hinge".to_string(),
+                description: "Hinge classifier training".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["samples"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "softmax".to_string(),
+                description: "Softmax".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["scores"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "parse_vector".to_string(),
+                description: "Parse vector text".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["text"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "parse_iso".to_string(),
+                description: "Parse ISO datetime to epoch".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["text"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+        ],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
+        transports: Transport::all().to_vec(),
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
+    }
+}
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
+impl Organelle for Wrapped {
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn manifest_validates() {
+        let m = serde_json::to_value(super::manifest()).unwrap();
+        assert!(organelle_manifest::validate_manifest_json(&m).is_ok());
+    }
+}

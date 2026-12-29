@@ -1,0 +1,80 @@
+{
+  "schema_version": "1",
+  "name": "koopman",
+  "codon": "ko",
+  "version": "1.0.0",
+  "description": "Reference Koopman/DMD organelle (ALGOS koopman_operator.py port)",
+  "contracts": [
+    {
+      "op": "lift",
+      "description": "Polynomial observable lift degree 1/2",
+      "input_schema": {
+        "required": [
+          "x"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "dmd",
+      "description": "DMD eigenvalues/modes/K approx (complex as [re,im])",
+      "input_schema": {
+        "required": [
+          "X",
+          "X_prime"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "fit",
+      "description": "Fit Koopman from trajectory",
+      "input_schema": {
+        "required": [
+          "trajectory"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "forecast",
+      "description": "Forecast with supplied real K",
+      "input_schema": {
+        "required": [
+          "x0",
+          "K",
+          "steps"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "reconstruction",
+      "description": "Reconstruction MSE with supplied real K",
+      "input_schema": {
+        "required": [
+          "trajectory",
+          "K"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

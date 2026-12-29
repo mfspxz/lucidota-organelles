@@ -1,0 +1,66 @@
+{
+  "schema_version": "1",
+  "name": "gauntlet",
+  "codon": "gu",
+  "version": "1.0.0",
+  "description": "Reference Groq gauntlet adversarial annealing kernel (scripts/groq_gauntlet.py port)",
+  "contracts": [
+    {
+      "op": "prompt",
+      "description": "Adversarial prompt, code truncated to 3000 chars",
+      "input_schema": {
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "parse_response",
+      "description": "Strip fences and parse score JSON",
+      "input_schema": {
+        "required": [
+          "content"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "decision",
+      "description": "Survivor decision for one result",
+      "input_schema": {
+        "required": [
+          "result"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "leaderboard",
+      "description": "Survivors, survival rate, top 10",
+      "input_schema": {
+        "required": [
+          "results"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

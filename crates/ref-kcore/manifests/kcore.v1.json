@@ -1,0 +1,37 @@
+{
+ "schema_version": "1",
+ "name": "kcore",
+ "codon": "kc",
+ "version": "1.0.0",
+ "description": "Reference k-core decomposition organelle (inventory A05)",
+ "contracts": [
+  {
+   "op": "k_core",
+   "description": "Batagelj-Zaversnik core numbers, undirected",
+   "input_schema": {
+    "required": [
+     "n",
+     "edges"
+    ],
+    "type": "object"
+   }
+  }
+ ],
+ "authority": {
+  "mutation_class": "read_only",
+  "declared_valence": "proven",
+  "required_capability": null,
+  "granted_capabilities": []
+ },
+ "transports": [
+  "native",
+  "unix_socket",
+  "mcp",
+  "rest"
+ ],
+ "receipt_policy": {
+  "content_addressed": true,
+  "algorithm": "sha256",
+  "chain": true
+ }
+}

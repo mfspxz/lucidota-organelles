@@ -1,0 +1,61 @@
+{
+  "schema_version": "1",
+  "name": "chelydrid",
+  "codon": "ch",
+  "version": "1.0.0",
+  "description": "Reference chelydrid ambush organelle (ALGOS chelydrid_ambush.py port)",
+  "contracts": [
+    {
+      "op": "integrate",
+      "description": "Strike integration under quadratic drag",
+      "input_schema": {
+        "required": [
+          "force_series",
+          "dt",
+          "m_head"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "pulse",
+      "description": "Triangular pulse force series",
+      "input_schema": {
+        "required": [
+          "peak_force",
+          "steps"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "burst",
+      "description": "Burst admission score (composition of pulse+integrate)",
+      "input_schema": {
+        "required": [
+          "work_value",
+          "cost_drag",
+          "urgency_force"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

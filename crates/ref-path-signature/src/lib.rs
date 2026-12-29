@@ -1,0 +1,271 @@
+//! ref-path-signature (codon `sg`) — exact port of
+//! remote-migrations/diogenes/ALGOS/path_signature.py
+//! (batch6 lane S). ReadOnly, Proven.
+use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
+use organelle_manifest::{
+    Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence,
+    MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
+};
+use serde_json::Value;
+use std::sync::Arc;
+
+#[allow(dead_code)]
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
+#[allow(dead_code)]
+fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
+    v.as_array()
+        .ok_or_else(|| err("number array required"))?
+        .iter()
+        .map(|x| {
+            x.as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| err("finite numbers required"))
+        })
+        .collect()
+}
+#[allow(dead_code)]
+fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
+    input[key]
+        .as_f64()
+        .filter(|f| f.is_finite())
+        .ok_or_else(|| err(format!("{key} required (finite number)")))
+}
+#[allow(dead_code)]
+fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
+    if input.get(key).is_none() {
+        Ok(default)
+    } else {
+        num(input, key)
+    }
+}
+#[allow(dead_code)]
+fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
+    let a = f64_list(v)?;
+    if a.len() != 2 {
+        return Err(err("point must be [x, y]"));
+    }
+    Ok((a[0], a[1]))
+}
+
+#[allow(dead_code)]
+fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
+    v.as_array()
+        .ok_or_else(|| err("matrix (array of number arrays) required"))?
+        .iter()
+        .map(f64_list)
+        .collect()
+}
+#[allow(dead_code)]
+fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
+    v.as_array()
+        .ok_or_else(|| err("string array required"))?
+        .iter()
+        .map(|x| {
+            x.as_str()
+                .map(String::from)
+                .ok_or_else(|| err("string array required"))
+        })
+        .collect()
+}
+#[allow(dead_code)]
+fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
+    input[key]
+        .as_str()
+        .map(String::from)
+        .ok_or_else(|| err(format!("{key} required (string)")))
+}
+
+fn lead_lag(path: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    let mut out = Vec::new();
+    for t in 0..path.len().saturating_sub(1) {
+        out.push([path[t].clone(), path[t].clone()].concat());
+        out.push([path[t + 1].clone(), path[t].clone()].concat());
+    }
+    if let Some(last) = path.last() {
+        out.push([last.clone(), last.clone()].concat());
+    }
+    out
+}
+fn signature(path: &[Vec<f64>], depth: usize) -> Vec<Vec<f64>> {
+    let d = path.first().map(|r| r.len()).unwrap_or(0);
+    let mut s: Vec<Vec<f64>> = (1..=depth).map(|k| vec![0.0; d.pow(k as u32)]).collect();
+    for t in 0..path.len().saturating_sub(1) {
+        let dx: Vec<f64> = path[t + 1]
+            .iter()
+            .zip(&path[t])
+            .map(|(a, b)| a - b)
+            .collect();
+        for k in (1..depth).rev() {
+            let prev = s[k - 1].clone();
+            for (i, pv) in prev.iter().enumerate() {
+                for (j, dv) in dx.iter().enumerate() {
+                    s[k][i * d + j] += pv * dv;
+                }
+            }
+        }
+        if depth >= 1 {
+            for i in 0..d {
+                s[0][i] += dx[i];
+            }
+        }
+    }
+    s
+}
+fn level2(path: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    let d = path.first().map(|r| r.len()).unwrap_or(0);
+    let mut s2 = vec![vec![0.0; d]; d];
+    for t in 1..path.len() {
+        for i in 0..d {
+            for j in 0..d {
+                s2[i][j] += (path[t - 1][i] - path[0][i]) * (path[t][j] - path[t - 1][j]);
+            }
+        }
+    }
+    s2
+}
+pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    let path = matrix(&input["path"])?;
+    let depth = input["depth"].as_i64().unwrap_or(3) as usize;
+    match op {
+        "lead_lag" => Ok(serde_json::json!({"path": lead_lag(&path)})),
+        "signature" => {
+            let levels = signature(&path, depth);
+            let level1: Vec<f64> = match (path.first(), path.last()) {
+                (Some(a), Some(b)) => b.iter().zip(a).map(|(x, y)| x - y).collect(),
+                _ => vec![],
+            };
+            Ok(serde_json::json!({"levels": levels,
+                "signature_level1": level1, "signature_level2": level2(&path) }))
+        }
+        "signature_flat" => Ok(serde_json::json!({"flat":
+            signature(&path, depth).concat()})),
+        "logsig_level2" => {
+            let s2 = level2(&path);
+            let d = s2.len();
+            Ok(serde_json::json!({"logsig": (0..d).map(|i| (0..d)
+                .map(|j| s2[i][j] - s2[j][i]).collect::<Vec<_>>())
+                .collect::<Vec<_>>()}))
+        }
+        "normalize" => {
+            if path.is_empty() {
+                return Ok(serde_json::json!({"path": []}));
+            }
+            let origin = path[0].clone();
+            let mut out: Vec<Vec<f64>> = path
+                .iter()
+                .map(|r| r.iter().zip(&origin).map(|(x, o)| x - o).collect())
+                .collect();
+            let tv: f64 = out
+                .windows(2)
+                .map(|w| {
+                    w[1].iter()
+                        .zip(&w[0])
+                        .map(|(a, b)| (a - b) * (a - b))
+                        .sum::<f64>()
+                        .sqrt()
+                })
+                .sum();
+            if tv > 0.0 {
+                for row in out.iter_mut() {
+                    for v in row.iter_mut() {
+                        *v /= tv;
+                    }
+                }
+            }
+            Ok(serde_json::json!({"path": out, "total_variation": tv}))
+        }
+        _ => Err(err(format!("unknown op {op}"))),
+    }
+}
+
+pub fn manifest() -> OrganelleManifest {
+    OrganelleManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
+        name: "path-signature".to_string(),
+        codon: "sg".to_string(),
+        version: "1.0.0".to_string(),
+        description: "Reference path signature organelle (ALGOS path_signature.py port)"
+            .to_string(),
+        contracts: vec![
+            Contract {
+                op: "lead_lag".to_string(),
+                description: "Lead-lag transform".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["path"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "signature".to_string(),
+                description: "Signature levels (flat per level)".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["path"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "signature_flat".to_string(),
+                description: "Flattened signature".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["path"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "logsig_level2".to_string(),
+                description: "Level-2 log signature".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["path"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "normalize".to_string(),
+                description: "Normalize path to unit total variation".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["path"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+        ],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
+        transports: Transport::all().to_vec(),
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
+    }
+}
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
+impl Organelle for Wrapped {
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn manifest_validates() {
+        let m = serde_json::to_value(super::manifest()).unwrap();
+        assert!(organelle_manifest::validate_manifest_json(&m).is_ok());
+    }
+}

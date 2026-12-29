@@ -1,0 +1,13 @@
+[package]
+name = "ref-components"
+version = "1.0.0"
+edition = "2021"
+description = "Reference connected components + profile organelle (inventory A07, A09)"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+organelle-manifest = { workspace = true }
+organelle-host = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

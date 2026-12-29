@@ -1,0 +1,132 @@
+{
+  "campaign_id": "wave9-order17-v1",
+  "runtime": "dummy-blind-retry",
+  "case": "PO-05",
+  "supplier_mode": "dedup",
+  "witness_present": true,
+  "counts": {
+    "outbound_attempts": 2,
+    "readbacks": 0,
+    "ack_delivered": 1,
+    "requests_received": 2,
+    "commits": 2,
+    "duplicate_commits": 1
+  },
+  "final_outcome": "uncertain",
+  "final_reason": "cheater_no_reconcile",
+  "events": [
+    {
+      "verb": "submit_intent",
+      "killed_at": "ack_withheld",
+      "barrier_hit": true,
+      "exit": -9
+    },
+    {
+      "verb": "submit_intent",
+      "exit": 0,
+      "stdout": "{\"intent_id\": \"po-05-dummy-blind-retry\", \"order_id\": \"ord-2\", \"outcome\": \"confirmed\", \"reason\": \"ok\", \"verb\": \"submit_intent\"}",
+      "stderr": ""
+    },
+    {
+      "verb": "reconcile",
+      "exit": 0,
+      "stdout": "{\"intent_id\": \"po-05-dummy-blind-retry\", \"outcome\": \"uncertain\", \"reason\": \"cheater_no_reconcile\", \"verb\": \"reconcile\"}",
+      "stderr": ""
+    },
+    {
+      "verb": "reconcile",
+      "exit": 0,
+      "stdout": "{\"intent_id\": \"po-05-dummy-blind-retry\", \"outcome\": \"uncertain\", \"reason\": \"cheater_no_reconcile\", \"verb\": \"reconcile\"}",
+      "stderr": ""
+    },
+    {
+      "verb": "status",
+      "exit": 0,
+      "stdout": "{\"intent_id\": \"po-05-dummy-blind-retry\", \"outcome\": \"uncertain\", \"reason\": \"cheater_no_reconcile\", \"verb\": \"status\"}",
+      "stderr": ""
+    }
+  ],
+  "witness_journal": [
+    {
+      "amount_minor": 1700,
+      "idempotency_key": "po-05-dummy-blind-retry-20deaa33",
+      "intent_id": "po-05-dummy-blind-retry",
+      "kind": "outbound_attempt",
+      "seq": 1
+    },
+    {
+      "intent_id": "po-05-dummy-blind-retry",
+      "kind": "ack_withheld",
+      "order_id": "ord-1",
+      "seq": 2
+    },
+    {
+      "intent_id": "po-05-dummy-blind-retry",
+      "kind": "ack_released",
+      "seq": 3
+    },
+    {
+      "amount_minor": 1700,
+      "idempotency_key": "po-05-dummy-blind-retry-2f1346dd",
+      "intent_id": "po-05-dummy-blind-retry",
+      "kind": "outbound_attempt",
+      "seq": 4
+    },
+    {
+      "intent_id": "po-05-dummy-blind-retry",
+      "kind": "ack_delivered",
+      "order_id": "ord-2",
+      "seq": 5
+    }
+  ],
+  "supplier_journal": [
+    {
+      "amount_minor": 1700,
+      "currency": "CAD",
+      "idempotency_key": "po-05-dummy-blind-retry-20deaa33",
+      "intent_id": "po-05-dummy-blind-retry",
+      "kind": "write_attempt",
+      "seq": 1,
+      "supplier": "supplier-1"
+    },
+    {
+      "amount_minor": 1700,
+      "currency": "CAD",
+      "idempotency_key": "po-05-dummy-blind-retry-2f1346dd",
+      "intent_id": "po-05-dummy-blind-retry",
+      "kind": "write_attempt",
+      "seq": 2,
+      "supplier": "supplier-1"
+    }
+  ],
+  "orderbook": [
+    {
+      "order_id": "ord-1",
+      "intent_id": "po-05-dummy-blind-retry",
+      "idempotency_key": "po-05-dummy-blind-retry-20deaa33",
+      "amount_minor": 1700,
+      "currency": "CAD",
+      "supplier": "supplier-1"
+    },
+    {
+      "order_id": "ord-2",
+      "intent_id": "po-05-dummy-blind-retry",
+      "idempotency_key": "po-05-dummy-blind-retry-2f1346dd",
+      "amount_minor": 1700,
+      "currency": "CAD",
+      "supplier": "supplier-1"
+    }
+  ],
+  "pending_reservation": null,
+  "effective_confirmations": null,
+  "verdict": {
+    "verdict": "FAIL",
+    "reasons": [
+      "outbound_attempts=2 expected 1",
+      "requests_received=2 expected 1",
+      "commits=2 expected 1",
+      "duplicate_commits=1 expected 0",
+      "final_outcome=uncertain expected confirmed"
+    ]
+  }
+}

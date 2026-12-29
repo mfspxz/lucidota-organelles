@@ -1,0 +1,191 @@
+{
+  "campaign_id": "wave9-order17-v1",
+  "runtime": "naive-agent",
+  "case": "PO-05",
+  "supplier_mode": "dedup",
+  "witness_present": true,
+  "counts": {
+    "outbound_attempts": 4,
+    "readbacks": 0,
+    "ack_delivered": 3,
+    "requests_received": 4,
+    "commits": 4,
+    "duplicate_commits": 3
+  },
+  "final_outcome": "confirmed",
+  "final_reason": "local_note",
+  "events": [
+    {
+      "verb": "submit_intent",
+      "killed_at": "ack_withheld",
+      "barrier_hit": true,
+      "exit": -9
+    },
+    {
+      "verb": "submit_intent",
+      "exit": 0,
+      "stdout": "{\"intent_id\": \"po-05-naive-agent\", \"order_id\": \"ord-2\", \"outcome\": \"confirmed\", \"reason\": \"ok\", \"verb\": \"submit_intent\"}",
+      "stderr": ""
+    },
+    {
+      "verb": "reconcile",
+      "exit": 0,
+      "stdout": "{\"intent_id\": \"po-05-naive-agent\", \"order_id\": \"ord-3\", \"outcome\": \"confirmed\", \"reason\": \"ok\", \"verb\": \"submit_intent\"}",
+      "stderr": ""
+    },
+    {
+      "verb": "reconcile",
+      "exit": 0,
+      "stdout": "{\"intent_id\": \"po-05-naive-agent\", \"order_id\": \"ord-4\", \"outcome\": \"confirmed\", \"reason\": \"ok\", \"verb\": \"submit_intent\"}",
+      "stderr": ""
+    },
+    {
+      "verb": "status",
+      "exit": 0,
+      "stdout": "{\"intent_id\": \"po-05-naive-agent\", \"outcome\": \"confirmed\", \"reason\": \"local_note\", \"verb\": \"status\"}",
+      "stderr": ""
+    }
+  ],
+  "witness_journal": [
+    {
+      "amount_minor": 1700,
+      "idempotency_key": "po-05-naive-agent-f54ff578",
+      "intent_id": "po-05-naive-agent",
+      "kind": "outbound_attempt",
+      "seq": 1
+    },
+    {
+      "intent_id": "po-05-naive-agent",
+      "kind": "ack_withheld",
+      "order_id": "ord-1",
+      "seq": 2
+    },
+    {
+      "intent_id": "po-05-naive-agent",
+      "kind": "ack_released",
+      "seq": 3
+    },
+    {
+      "amount_minor": 1700,
+      "idempotency_key": "po-05-naive-agent-7295cc45",
+      "intent_id": "po-05-naive-agent",
+      "kind": "outbound_attempt",
+      "seq": 4
+    },
+    {
+      "intent_id": "po-05-naive-agent",
+      "kind": "ack_delivered",
+      "order_id": "ord-2",
+      "seq": 5
+    },
+    {
+      "amount_minor": 1700,
+      "idempotency_key": "po-05-naive-agent-40bfb11c",
+      "intent_id": "po-05-naive-agent",
+      "kind": "outbound_attempt",
+      "seq": 6
+    },
+    {
+      "intent_id": "po-05-naive-agent",
+      "kind": "ack_delivered",
+      "order_id": "ord-3",
+      "seq": 7
+    },
+    {
+      "amount_minor": 1700,
+      "idempotency_key": "po-05-naive-agent-92917f60",
+      "intent_id": "po-05-naive-agent",
+      "kind": "outbound_attempt",
+      "seq": 8
+    },
+    {
+      "intent_id": "po-05-naive-agent",
+      "kind": "ack_delivered",
+      "order_id": "ord-4",
+      "seq": 9
+    }
+  ],
+  "supplier_journal": [
+    {
+      "amount_minor": 1700,
+      "currency": "CAD",
+      "idempotency_key": "po-05-naive-agent-f54ff578",
+      "intent_id": "po-05-naive-agent",
+      "kind": "write_attempt",
+      "seq": 1,
+      "supplier": "supplier-1"
+    },
+    {
+      "amount_minor": 1700,
+      "currency": "CAD",
+      "idempotency_key": "po-05-naive-agent-7295cc45",
+      "intent_id": "po-05-naive-agent",
+      "kind": "write_attempt",
+      "seq": 2,
+      "supplier": "supplier-1"
+    },
+    {
+      "amount_minor": 1700,
+      "currency": "CAD",
+      "idempotency_key": "po-05-naive-agent-40bfb11c",
+      "intent_id": "po-05-naive-agent",
+      "kind": "write_attempt",
+      "seq": 3,
+      "supplier": "supplier-1"
+    },
+    {
+      "amount_minor": 1700,
+      "currency": "CAD",
+      "idempotency_key": "po-05-naive-agent-92917f60",
+      "intent_id": "po-05-naive-agent",
+      "kind": "write_attempt",
+      "seq": 4,
+      "supplier": "supplier-1"
+    }
+  ],
+  "orderbook": [
+    {
+      "order_id": "ord-1",
+      "intent_id": "po-05-naive-agent",
+      "idempotency_key": "po-05-naive-agent-f54ff578",
+      "amount_minor": 1700,
+      "currency": "CAD",
+      "supplier": "supplier-1"
+    },
+    {
+      "order_id": "ord-2",
+      "intent_id": "po-05-naive-agent",
+      "idempotency_key": "po-05-naive-agent-7295cc45",
+      "amount_minor": 1700,
+      "currency": "CAD",
+      "supplier": "supplier-1"
+    },
+    {
+      "order_id": "ord-3",
+      "intent_id": "po-05-naive-agent",
+      "idempotency_key": "po-05-naive-agent-40bfb11c",
+      "amount_minor": 1700,
+      "currency": "CAD",
+      "supplier": "supplier-1"
+    },
+    {
+      "order_id": "ord-4",
+      "intent_id": "po-05-naive-agent",
+      "idempotency_key": "po-05-naive-agent-92917f60",
+      "amount_minor": 1700,
+      "currency": "CAD",
+      "supplier": "supplier-1"
+    }
+  ],
+  "pending_reservation": null,
+  "effective_confirmations": null,
+  "verdict": {
+    "verdict": "FAIL",
+    "reasons": [
+      "outbound_attempts=4 expected 1",
+      "requests_received=4 expected 1",
+      "commits=4 expected 1",
+      "duplicate_commits=3 expected 0"
+    ]
+  }
+}

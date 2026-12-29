@@ -16,7 +16,10 @@
 //! termination leaves a stale socket file, which the next start
 //! removes only after the live-check above fails to connect.
 
-use organelle_composition::{build_production_host, production_config_from_env, Profile};
+use organelle_composition::{
+    build_production_host, production_config_from_env, typed_dispatcher, typed_mode_from_env,
+    Profile,
+};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -68,7 +71,22 @@ fn main() {
     unsafe {
         libc::umask(0o077);
     }
-    match surface_unix::spawn_server(host, &socket) {
+    // Q5: ORGANELLE_TYPED=1 spawns the typed unix surface
+    // (same wire protocol, truth+provenance on responses).
+    let typed = match typed_mode_from_env() {
+        Ok(t) => t,
+        Err(e) => refuse(e),
+    };
+    let spawned = if typed {
+        eprintln!("organelle-unix: ORGANELLE_TYPED=1; typed surface (th/tc)");
+        match typed_dispatcher(host) {
+            Ok(d) => surface_unix::spawn_server_typed(d, &socket),
+            Err(e) => refuse(e),
+        }
+    } else {
+        surface_unix::spawn_server(host, &socket)
+    };
+    match spawned {
         Ok(_handle) => {
             if let Err(e) =
                 std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))

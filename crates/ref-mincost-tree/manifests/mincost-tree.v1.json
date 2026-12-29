@@ -1,0 +1,49 @@
+{
+ "authority": {
+  "declared_valence": "proven",
+  "granted_capabilities": [],
+  "mutation_class": "read_only",
+  "required_capability": null
+ },
+ "codon": "mt",
+ "contracts": [
+  {
+   "description": "Euclidean length between two points",
+   "input_schema": {
+    "required": [
+     "a",
+     "b"
+    ],
+    "type": "object"
+   },
+   "op": "length"
+  },
+  {
+   "description": "Material length + path_weight * root-path lengths (DFS)",
+   "input_schema": {
+    "required": [
+     "nodes",
+     "edges",
+     "root"
+    ],
+    "type": "object"
+   },
+   "op": "tree_cost"
+  }
+ ],
+ "description": "Reference minimum-cost tree scoring organelle (ALGOS minimum_cost_tree.py port)",
+ "name": "mincost-tree",
+ "receipt_policy": {
+  "algorithm": "sha256",
+  "chain": true,
+  "content_addressed": true
+ },
+ "schema_version": "1",
+ "transports": [
+  "native",
+  "unix_socket",
+  "mcp",
+  "rest"
+ ],
+ "version": "1.0.0"
+}

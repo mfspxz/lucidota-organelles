@@ -1,0 +1,245 @@
+//! Membrane adapter (codon `l2`) over the vendored luci2ota-layer2
+//! library: workflow v2 typed-port validation (row 171), workflow v1
+//! validation + v1->v2 conversion (row 172), ontology compilation
+//! GO-50/D-25/C-25 (row 173), provenance graph (row 174). Ops call
+//! the real library types directly; stateless per call.
+use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
+use organelle_manifest::{
+    Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence,
+    MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
+};
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+use crate::graph::{KnowledgeEdge, KnowledgeNode, ProvenanceGraph};
+use crate::ontology::{CompiledOntology, OntologyPreset};
+use crate::workflow::WorkflowSpec;
+use crate::workflow2::WorkflowSpecV2;
+
+fn err(m: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", m)
+}
+fn de<T: serde::de::DeserializeOwned>(v: &Value, k: &str) -> Result<T, OrganelleError> {
+    serde_json::from_value(
+        v.get(k)
+            .cloned()
+            .ok_or_else(|| err(format!("{k} required")))?,
+    )
+    .map_err(|e| err(format!("{k}: {e}")))
+}
+fn preset(input: &Value) -> Result<OntologyPreset, OrganelleError> {
+    match input.get("preset") {
+        Some(p) => serde_json::from_value(p.clone()).map_err(|e| err(format!("preset: {e}"))),
+        None => Ok(OntologyPreset::Basic10),
+    }
+}
+
+pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    match op {
+        // Row 171: v2 typed-port graph validation (doctrine cap).
+        "workflow2_validate" => {
+            let spec: WorkflowSpecV2 = de(input, "spec")?;
+            if spec.nodes.len() > 1024 {
+                return Err(err("spec nodes capped at 1024"));
+            }
+            let record = spec.validate().map_err(|e| err(e.to_string()))?;
+            Ok(serde_json::to_value(record).map_err(|e| err(e.to_string()))?)
+        }
+        // Row 172: v1 validation record under doctrine-default policy.
+        "workflow1_validate" => {
+            let spec: WorkflowSpec = de(input, "spec")?;
+            if spec.steps.len() > 1024 {
+                return Err(err("spec steps capped at 1024"));
+            }
+            let record = spec.validate_record().map_err(|e| err(e.to_string()))?;
+            Ok(serde_json::to_value(record).map_err(|e| err(e.to_string()))?)
+        }
+        // Row 172: v1 (+x-louisiana extension) -> v2 conversion.
+        "workflow_convert" => {
+            let spec = input.get("spec").ok_or_else(|| err("spec required"))?;
+            let budget = input["proposal_token_budget"].as_u64().unwrap_or(0);
+            let (v2, report) =
+                crate::convert::convert_v1(spec, budget).map_err(|e| err(e.to_string()))?;
+            Ok(json!({
+                "spec_v2": serde_json::to_value(&v2).map_err(|e| err(e.to_string()))?,
+                "report": {
+                    "inserted_verdict_nodes": report.inserted_verdict_nodes,
+                    "unconverted_gates": report.unconverted_gates,
+                    "nominal_schemas": report.nominal_schemas,
+                    "terminal_outputs": report.terminal_outputs,
+                },
+                "projected_v1_steps": crate::convert::project_v1_steps(&v2),
+            }))
+        }
+        // Row 173: ontology compile + exact membership checks.
+        "ontology_compile" => {
+            let compiled =
+                CompiledOntology::compile(&preset(input)?).map_err(|e| err(e.to_string()))?;
+            let checks: Vec<Value> = input["check_terms"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|t| t.as_str())
+                        .take(256)
+                        .map(|t| json!({"term": t, "member": compiled.contains_exact(t)}))
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(json!({
+                "label": compiled.label,
+                "public_warning": compiled.public_warning,
+                "total_terms": compiled.total_terms(),
+                "global_terms": compiled.global_terms,
+                "d25_terms": compiled.d25_terms,
+                "c25_terms": compiled.c25_terms,
+                "checks": checks,
+            }))
+        }
+        // Row 174: provenance graph build + contradiction scan.
+        "provenance_graph" => {
+            let ontology =
+                CompiledOntology::compile(&preset(input)?).map_err(|e| err(e.to_string()))?;
+            let nodes: Vec<KnowledgeNode> = de(input, "nodes")?;
+            let edges: Vec<KnowledgeEdge> = match input.get("edges") {
+                Some(_) => de(input, "edges")?,
+                None => vec![],
+            };
+            if nodes.len() > 1024 || edges.len() > 4096 {
+                return Err(err("nodes capped at 1024, edges at 4096"));
+            }
+            let mut graph = ProvenanceGraph::new();
+            for n in nodes {
+                graph
+                    .insert_node(&ontology, n)
+                    .map_err(|e| err(e.to_string()))?;
+            }
+            for e in edges {
+                graph.insert_edge(e).map_err(|e| err(e.to_string()))?;
+            }
+            let contradictions: Vec<Value> = graph
+                .find_contradictions()
+                .into_iter()
+                .map(|(a, b)| json!({"from": a.id, "to": b.id}))
+                .collect();
+            Ok(json!({
+                "node_count": graph.node_count(),
+                "edge_count": graph.edge_count(),
+                "contradictions": contradictions,
+            }))
+        }
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+    }
+}
+
+fn contract(op: &str, description: &str) -> Contract {
+    Contract {
+        op: op.to_string(),
+        description: description.to_string(),
+        input_schema: json!({"type": "object"}),
+        mutation_class: Some(MutationClass::ReadOnly),
+        required_capability: None,
+    }
+}
+
+pub fn manifest() -> OrganelleManifest {
+    OrganelleManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
+        name: "luci2ota-layer2".to_string(),
+        codon: "l2".to_string(),
+        version: "0.1.0".to_string(),
+        description: "luci2ota layer2: workflow v1/v2 validation + conversion, ontology compile, provenance graph (registry rows 171-174)".to_string(),
+        contracts: vec![
+            contract("workflow2_validate", "validate a v2 typed-port workflow spec, return validation record"),
+            contract("workflow1_validate", "validate a v1 workflow spec under doctrine-default 95/5 policy"),
+            contract("workflow_convert", "convert v1 spec + x-louisiana extension to v2 with report"),
+            contract("ontology_compile", "compile ontology preset (basic10/go50+d25+c25/custom) + exact term checks"),
+            contract("provenance_graph", "build provenance graph from nodes/edges, scan contradictions"),
+        ],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Candidate,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
+        transports: Transport::all().to_vec(),
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
+    }
+}
+
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
+impl Organelle for Wrapped {
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _c: &CallContext,
+        _h: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn manifest_validates() {
+        assert!(organelle_manifest::validate_manifest_json(
+            &serde_json::to_value(manifest()).unwrap()
+        )
+        .is_ok());
+    }
+    #[test]
+    fn ops_roundtrip_and_fail_closed() {
+        let o = handle_op(
+            "ontology_compile",
+            &json!({"check_terms": ["CLAIM", "claim"]}),
+        )
+        .unwrap();
+        assert_eq!(o["total_terms"], 10);
+        assert_eq!(o["checks"][0]["member"], true);
+        assert_eq!(o["checks"][1]["member"], false);
+        let w = handle_op(
+            "workflow1_validate",
+            &json!({"spec": {"id": "w1", "steps": [
+            {"id": "s1", "kind": "deterministic_op", "description": "d"}]}}),
+        )
+        .unwrap();
+        assert_eq!(w["workflow_id"], "w1");
+        let g = handle_op(
+            "provenance_graph",
+            &json!({"nodes": [
+            {"id": "a", "ontology_term": "CLAIM", "label": "A", "verdict": "proven",
+             "evidence_ids": [{"device_id": "vm", "local_seq": 1}]},
+            {"id": "b", "ontology_term": "CLAIM", "label": "B", "verdict": "disproven",
+             "evidence_ids": [{"device_id": "vm", "local_seq": 2}]}
+        ], "edges": [{"from": "a", "to": "b", "kind": "contradicts",
+                      "evidence_ids": [{"device_id": "vm", "local_seq": 3}]}]}),
+        )
+        .unwrap();
+        assert_eq!(g["contradictions"][0]["from"], "a");
+        // Ungrounded node fails closed.
+        assert!(handle_op(
+            "provenance_graph",
+            &json!({"nodes": [
+            {"id": "x", "ontology_term": "CLAIM", "label": "X", "verdict": "unknown",
+             "evidence_ids": []}]})
+        )
+        .is_err());
+        assert!(handle_op("nope", &json!({})).is_err());
+    }
+}

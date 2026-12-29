@@ -1,0 +1,92 @@
+{
+  "schema_version": "1",
+  "name": "rete-gate",
+  "codon": "rt",
+  "version": "1.0.0",
+  "description": "Reference RETE bandit gate organelle (ALGOS rete_bandit_gate.py port)",
+  "contracts": [
+    {
+      "op": "prune",
+      "description": "RETE prune packet to algorithm pool",
+      "input_schema": {
+        "required": [
+          "packet"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "plan",
+      "description": "Parallel dual-engine plan",
+      "input_schema": {
+        "required": [
+          "pool",
+          "selected_algorithm",
+          "packet"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "reward",
+      "description": "Reward/penalty calculation",
+      "input_schema": {
+        "required": [
+          "packet",
+          "result",
+          "runtime_ms",
+          "algorithm"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "stable_hash",
+      "description": "SHA256 of canonical JSON",
+      "input_schema": {
+        "required": [
+          "obj"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "execute",
+      "description": "Execute subset: minhash/semantic/possum/treelite",
+      "input_schema": {
+        "required": [
+          "algorithm",
+          "packet"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "bandit_update",
+      "description": "Bandit update from decision",
+      "input_schema": {
+        "required": [
+          "decision"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

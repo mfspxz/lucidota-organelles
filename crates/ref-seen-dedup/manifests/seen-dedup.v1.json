@@ -1,0 +1,82 @@
+{
+  "schema_version": "1",
+  "name": "seen-dedup",
+  "codon": "dx",
+  "version": "1.0.0",
+  "description": "Reference content-addressed seen-set dedup (krx-dedup A47 + TripleDedupStore A48)",
+  "contracts": [
+    {
+      "op": "item_id",
+      "description": "blake2b-512[:32] id over canonical item JSON",
+      "input_schema": {
+        "required": [
+          "title",
+          "url",
+          "summary"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "normalize_url",
+      "description": "Canonical URL form",
+      "input_schema": {
+        "required": [
+          "url"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "triple_id",
+      "description": "sha256 id over canonical DedupKey JSON",
+      "input_schema": {
+        "required": [
+          "subject",
+          "verb",
+          "object"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "load",
+      "description": "Parse persisted seen-set text (krx tolerate / triple fail-closed)",
+      "input_schema": {
+        "required": [
+          "text",
+          "mode"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "check",
+      "description": "Check ids against seen-set, in order",
+      "input_schema": {
+        "required": [
+          "seen",
+          "ids"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

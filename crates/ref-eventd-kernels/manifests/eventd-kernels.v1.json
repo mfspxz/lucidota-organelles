@@ -1,0 +1,80 @@
+{
+  "schema_version": "1",
+  "name": "eventd-kernels",
+  "codon": "ek",
+  "version": "1.0.0",
+  "description": "Reference eventd watch kernels: debounce, ledger tail, interval change (eventd/src/main.rs port)",
+  "contracts": [
+    {
+      "op": "debounce_sim",
+      "description": "Quiet-period debounce + cooldown simulation",
+      "input_schema": {
+        "required": [
+          "events_ms",
+          "debounce_secs"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "ledger_chunk",
+      "description": "Byte-offset ledger tail chunk processing",
+      "input_schema": {
+        "required": [
+          "data",
+          "offset",
+          "pattern",
+          "path"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "interval_decision",
+      "description": "Interval fire decision incl. change hash",
+      "input_schema": {
+        "required": [
+          "code",
+          "output"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "ignore_filter",
+      "description": "Ignore-dir path filter",
+      "input_schema": {
+        "required": [
+          "paths",
+          "ignore_dirs"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "effective",
+      "description": "Debounce/interval floors",
+      "input_schema": {
+        "required": [],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

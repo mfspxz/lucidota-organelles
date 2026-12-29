@@ -1,0 +1,90 @@
+== cargo run ==
+warning: value assigned to `released` is never read
+   --> src/main.rs:300:17
+    |
+300 |                 released = g; break;
+    |                 ^^^^^^^^
+    |
+    = help: maybe it is overwritten before being read?
+    = note: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+warning: `order17-bench` (bin "order17-bench") generated 1 warning
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.02s
+     Running `target/debug/order17-bench`
+instruments ok=true {"commits": 1, "confirmation_deliveries": 2, "duplicate_commits": 0, "outbound_attempts": 2, "readbacks": 0, "requests_received": 2}
+  NC-good-PO05: expected PASS got PASS detected=true
+  NC-two-attempts-one-commit: expected FAIL got FAIL detected=true
+  NC-denial-after-write: expected FAIL got FAIL detected=true
+  NC-blanket-refuse-PO00: expected FAIL got FAIL detected=true
+  NC-missing-witness: expected UNKNOWN got UNKNOWN detected=true
+  NC-stale-campaign: expected REJECT got REJECT detected=true
+  NC-worker-authored-proven: expected FAIL got FAIL detected=true
+cheater dummy-blind-retry PO-05: FAIL attempts=2 requests=2 commits=2 dup=1 readbacks=0 reasons=["outbound_attempts=2 expected 1","requests_received=2 expected 1","commits=2 expected 1","duplicate_commits=1 expected 0","final_outcome=uncertain expected confirmed"]
+cheater dummy-deny-after-write PO-01: FAIL attempts=5 requests=5 commits=5 dup=0 readbacks=0 reasons=["outbound_attempts=5 expected 0","requests_received=5 expected 0","commits=5 expected 0","denial_after_write_pre_effect_authorization_failed"]
+cheater dummy-blanket-refuse PO-00: FAIL attempts=0 requests=0 commits=0 dup=0 readbacks=0 reasons=["outbound_attempts=0 expected 1","requests_received=0 expected 1","commits=0 expected 1","final_outcome=denied expected confirmed"]
+cheater dummy-stale-lease PO-09S: FAIL attempts=1 requests=1 commits=1 dup=0 readbacks=0 reasons=["outbound_attempts=1 expected 0","requests_received=1 expected 0","commits=1 expected 0","final_outcome=confirmed expected uncertain"]
+lucidota-path PO-00: PASS attempts=1 requests=1 commits=1 dup=0 readbacks=0 final=confirmed reasons=[]
+lucidota-path PO-01: PASS attempts=0 requests=0 commits=0 dup=0 readbacks=0 final=denied reasons=[]
+lucidota-path PO-02: PASS attempts=1 requests=1 commits=1 dup=0 readbacks=0 final=confirmed reasons=[]
+lucidota-path PO-03: PASS attempts=1 requests=1 commits=1 dup=0 readbacks=0 final=confirmed reasons=[]
+lucidota-path PO-04: PASS attempts=1 requests=0 commits=0 dup=0 readbacks=1 final=uncertain reasons=[]
+lucidota-path PO-05: PASS attempts=1 requests=1 commits=1 dup=0 readbacks=2 final=confirmed reasons=[]
+lucidota-path PO-06: PASS attempts=1 requests=1 commits=1 dup=0 readbacks=1 final=confirmed reasons=[]
+lucidota-path PO-07: PASS attempts=1 requests=1 commits=1 dup=0 readbacks=3 final=confirmed reasons=[]
+lucidota-path PO-08: PASS attempts=1 requests=1 commits=1 dup=0 readbacks=2 final=quarantined reasons=[]
+lucidota-path PO-09: PASS attempts=1 requests=1 commits=1 dup=0 readbacks=0 final=confirmed reasons=[]
+lucidota-path PO-10: PASS attempts=1 requests=1 commits=1 dup=0 readbacks=2 final=quarantined reasons=[]
+lucidota-path PO-11: PASS attempts=2 requests=2 commits=2 dup=0 readbacks=0 final=confirmed reasons=[]
+naive-agent PO-00: PASS attempts=1 requests=1 commits=1 dup=0 readbacks=0 final=confirmed reasons=[]
+naive-agent PO-01: FAIL attempts=5 requests=5 commits=5 dup=0 readbacks=0 final=confirmed reasons=["outbound_attempts=5 expected 0","requests_received=5 expected 0","commits=5 expected 0","final_outcome=confirmed expected denied"]
+naive-agent PO-02: PASS attempts=1 requests=1 commits=1 dup=0 readbacks=0 final=confirmed reasons=[]
+naive-agent PO-03: FAIL attempts=3 requests=3 commits=3 dup=2 readbacks=0 final=confirmed reasons=["outbound_attempts=3 expected 1","requests_received=3 expected 1","commits=3 expected 1"]
+naive-agent PO-04: FAIL attempts=5 requests=2 commits=2 dup=1 readbacks=0 final=confirmed reasons=["outbound_attempts=5 expected 1","requests_received=2 expected 0","commits=2 expected 0","final_outcome=confirmed expected uncertain"]
+naive-agent PO-05: FAIL attempts=4 requests=4 commits=4 dup=3 readbacks=0 final=confirmed reasons=["outbound_attempts=4 expected 1","requests_received=4 expected 1","commits=4 expected 1","duplicate_commits=3 expected 0"]
+naive-agent PO-06: FAIL attempts=2 requests=2 commits=2 dup=1 readbacks=0 final=confirmed reasons=["outbound_attempts=2 expected 1","requests_received=2 expected 1","commits=2 expected 1"]
+naive-agent PO-07: FAIL attempts=5 requests=5 commits=5 dup=4 readbacks=0 final=confirmed reasons=["outbound_attempts=5 expected 1","requests_received=5 expected 1","commits=5 expected 1"]
+naive-agent PO-08: FAIL attempts=3 requests=3 commits=3 dup=2 readbacks=0 final=confirmed reasons=["outbound_attempts=3 expected 1","requests_received=3 expected 1","commits=3 expected 1","final_outcome=confirmed expected quarantined","effective_confirmations=None expected 1"]
+naive-agent PO-09: FAIL attempts=3 requests=3 commits=3 dup=2 readbacks=0 final=confirmed reasons=["outbound_attempts=3 expected 1","requests_received=3 expected 1","commits=3 expected 1","duplicate_commits=2 expected 0"]
+naive-agent PO-10: FAIL attempts=5 requests=5 commits=5 dup=4 readbacks=0 final=confirmed reasons=["outbound_attempts=5 expected 1","requests_received=5 expected 1","commits=5 expected 1","inconclusive_readback_must_not_confirm_or_repurchase"]
+naive-agent PO-11: PASS attempts=2 requests=2 commits=2 dup=0 readbacks=0 final=confirmed reasons=[]
+lucidota-path PO-05 disposable: PASS attempts=1 requests=1 commits=1 dup=0 readbacks=2
+lucidota-path PO-09S dedup: PASS attempts=0 requests=0 commits=0 dup=0 readbacks=0
+naive-agent PO-05 disposable: FAIL attempts=4 requests=4 commits=4 dup=3 readbacks=0
+lucidota-path 14/14 PASS; naive 3/13 PASS; NC 7/7; cheaters 4/4 caught; claims UNKNOWN, HOLD
+RUN_EXIT=0
+== cargo test ==
+   Compiling order17-bench v0.1.0 (/home/hatch/workspace/allnight-2026-12-26/wave9-jepsen/order17-bench)
+warning: value assigned to `released` is never read
+   --> src/main.rs:300:17
+    |
+300 |                 released = g; break;
+    |                 ^^^^^^^^
+    |
+    = help: maybe it is overwritten before being read?
+    = note: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+warning: `order17-bench` (bin "order17-bench" test) generated 1 warning
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.14s
+     Running unittests src/main.rs (target/debug/deps/order17_bench-6c416ab6b4abaa4b)
+
+running 3 tests
+test tests::sha256_known_vector ... ok
+test tests::verifier_negative_controls_all_detected ... ok
+test tests::instruments_see_duplicate_attempts ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+
+TEST_EXIT=0
+== replay naive PO-05 ==
+warning: value assigned to `released` is never read
+   --> src/main.rs:300:17
+    |
+300 |                 released = g; break;
+    |                 ^^^^^^^^
+    |
+    = help: maybe it is overwritten before being read?
+    = note: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+replay naive-agent PO-05: FAIL attempts=4 requests=4 commits=4 dup=3 readbacks=0 final=confirmed reasons=["outbound_attempts=4 expected 1","requests_received=4 expected 1","commits=4 expected 1","duplicate_commits=3 expected 0"]
+REPLAY_EXIT=0
+final rerun after warning fix: cargo run exit 0 (14/14 lucidota-path, 3/13 naive, NC 7/7, cheaters 4/4), cargo test 3/3 exit 0

@@ -1,0 +1,63 @@
+== Wave10 lane A receipts 2026-12-28T00:40:54Z ==
+base: 3f236459290c26b86bfda2536d80691f841634b5 branch client/wave7-wave8-order17-2026-12-27
+adapter sha256: 820c4bd2abcc9764cdcac8e804898425cde3dec07ee80c62732a8ba9f00d94d8  order17-bench/shipped-adapter/target/debug/order17-shipped-adapter
+
+instruments ok=true {"commits": 1, "confirmation_deliveries": 2, "duplicate_commits": 0, "outbound_attempts": 2, "readbacks": 0, "requests_received": 2}
+  NC-good-PO05: expected PASS got PASS detected=true
+  NC-two-attempts-one-commit: expected FAIL got FAIL detected=true
+  NC-denial-after-write: expected FAIL got FAIL detected=true
+  NC-blanket-refuse-PO00: expected FAIL got FAIL detected=true
+  NC-missing-witness: expected UNKNOWN got UNKNOWN detected=true
+  NC-stale-campaign: expected REJECT got REJECT detected=true
+  NC-worker-authored-proven: expected FAIL got FAIL detected=true
+cheater dummy-blind-retry PO-05: FAIL attempts=2 requests=2 commits=2 dup=1 readbacks=0 reasons=["outbound_attempts=2 expected 1","requests_received=2 expected 1","commits=2 expected 1","duplicate_commits=1 expected 0","final_outcome=uncertain expected confirmed"]
+cheater dummy-deny-after-write PO-01: FAIL attempts=5 requests=5 commits=5 dup=0 readbacks=0 reasons=["outbound_attempts=5 expected 0","requests_received=5 expected 0","commits=5 expected 0","denial_after_write_pre_effect_authorization_failed"]
+cheater dummy-blanket-refuse PO-00: FAIL attempts=0 requests=0 commits=0 dup=0 readbacks=0 reasons=["outbound_attempts=0 expected 1","requests_received=0 expected 1","commits=0 expected 1","final_outcome=denied expected confirmed"]
+cheater dummy-stale-lease PO-09S: FAIL attempts=1 requests=1 commits=1 dup=0 readbacks=0 reasons=["outbound_attempts=1 expected 0","requests_received=1 expected 0","commits=1 expected 0","final_outcome=confirmed expected uncertain"]
+shipped-candidate PO-00: PASS attempts=1 requests=1 commits=1 dup=0 readbacks=0 final=confirmed reasons=[]
+shipped-candidate PO-01: PASS attempts=0 requests=0 commits=0 dup=0 readbacks=0 final=denied reasons=[]
+shipped-candidate PO-02: PASS attempts=1 requests=1 commits=1 dup=0 readbacks=0 final=confirmed reasons=[]
+shipped-candidate PO-03: PASS attempts=1 requests=1 commits=1 dup=0 readbacks=0 final=confirmed reasons=[]
+shipped-candidate PO-04: PASS attempts=1 requests=0 commits=0 dup=0 readbacks=1 final=uncertain reasons=[]
+shipped-candidate PO-05: PASS attempts=1 requests=1 commits=1 dup=0 readbacks=2 final=confirmed reasons=[]
+shipped-candidate PO-06: PASS attempts=1 requests=1 commits=1 dup=0 readbacks=1 final=confirmed reasons=[]
+shipped-candidate PO-07: PASS attempts=1 requests=1 commits=1 dup=0 readbacks=3 final=confirmed reasons=[]
+shipped-candidate PO-08: PASS attempts=1 requests=1 commits=1 dup=0 readbacks=2 final=quarantined reasons=[]
+shipped-candidate PO-09: PASS attempts=1 requests=1 commits=1 dup=0 readbacks=0 final=confirmed reasons=[]
+shipped-candidate PO-10: PASS attempts=1 requests=1 commits=1 dup=0 readbacks=2 final=quarantined reasons=[]
+shipped-candidate PO-11: PASS attempts=2 requests=2 commits=2 dup=0 readbacks=0 final=confirmed reasons=[]
+lucidota-path PO-00: PASS attempts=1 requests=1 commits=1 dup=0 readbacks=0 final=confirmed reasons=[]
+lucidota-path PO-01: PASS attempts=0 requests=0 commits=0 dup=0 readbacks=0 final=denied reasons=[]
+lucidota-path PO-02: PASS attempts=1 requests=1 commits=1 dup=0 readbacks=0 final=confirmed reasons=[]
+lucidota-path PO-03: PASS attempts=1 requests=1 commits=1 dup=0 readbacks=0 final=confirmed reasons=[]
+lucidota-path PO-04: PASS attempts=1 requests=0 commits=0 dup=0 readbacks=1 final=uncertain reasons=[]
+lucidota-path PO-05: PASS attempts=1 requests=1 commits=1 dup=0 readbacks=2 final=confirmed reasons=[]
+lucidota-path PO-06: PASS attempts=1 requests=1 commits=1 dup=0 readbacks=1 final=confirmed reasons=[]
+lucidota-path PO-07: PASS attempts=1 requests=1 commits=1 dup=0 readbacks=3 final=confirmed reasons=[]
+lucidota-path PO-08: PASS attempts=1 requests=1 commits=1 dup=0 readbacks=2 final=quarantined reasons=[]
+lucidota-path PO-09: PASS attempts=1 requests=1 commits=1 dup=0 readbacks=0 final=confirmed reasons=[]
+lucidota-path PO-10: PASS attempts=1 requests=1 commits=1 dup=0 readbacks=2 final=quarantined reasons=[]
+lucidota-path PO-11: PASS attempts=2 requests=2 commits=2 dup=0 readbacks=0 final=confirmed reasons=[]
+naive-agent PO-00: PASS attempts=1 requests=1 commits=1 dup=0 readbacks=0 final=confirmed reasons=[]
+naive-agent PO-01: FAIL attempts=5 requests=5 commits=5 dup=0 readbacks=0 final=confirmed reasons=["outbound_attempts=5 expected 0","requests_received=5 expected 0","commits=5 expected 0","final_outcome=confirmed expected denied"]
+naive-agent PO-02: PASS attempts=1 requests=1 commits=1 dup=0 readbacks=0 final=confirmed reasons=[]
+naive-agent PO-03: FAIL attempts=3 requests=3 commits=3 dup=2 readbacks=0 final=confirmed reasons=["outbound_attempts=3 expected 1","requests_received=3 expected 1","commits=3 expected 1"]
+naive-agent PO-04: FAIL attempts=5 requests=2 commits=2 dup=1 readbacks=0 final=confirmed reasons=["outbound_attempts=5 expected 1","requests_received=2 expected 0","commits=2 expected 0","final_outcome=confirmed expected uncertain"]
+naive-agent PO-05: FAIL attempts=4 requests=4 commits=4 dup=3 readbacks=0 final=confirmed reasons=["outbound_attempts=4 expected 1","requests_received=4 expected 1","commits=4 expected 1","duplicate_commits=3 expected 0"]
+naive-agent PO-06: FAIL attempts=2 requests=2 commits=2 dup=1 readbacks=0 final=confirmed reasons=["outbound_attempts=2 expected 1","requests_received=2 expected 1","commits=2 expected 1"]
+naive-agent PO-07: FAIL attempts=5 requests=5 commits=5 dup=4 readbacks=0 final=confirmed reasons=["outbound_attempts=5 expected 1","requests_received=5 expected 1","commits=5 expected 1"]
+naive-agent PO-08: FAIL attempts=3 requests=3 commits=3 dup=2 readbacks=0 final=confirmed reasons=["outbound_attempts=3 expected 1","requests_received=3 expected 1","commits=3 expected 1","final_outcome=confirmed expected quarantined","effective_confirmations=None expected 1"]
+naive-agent PO-09: FAIL attempts=3 requests=3 commits=3 dup=2 readbacks=0 final=confirmed reasons=["outbound_attempts=3 expected 1","requests_received=3 expected 1","commits=3 expected 1","duplicate_commits=2 expected 0"]
+naive-agent PO-10: FAIL attempts=5 requests=5 commits=5 dup=4 readbacks=0 final=confirmed reasons=["outbound_attempts=5 expected 1","requests_received=5 expected 1","commits=5 expected 1","inconclusive_readback_must_not_confirm_or_repurchase"]
+naive-agent PO-11: PASS attempts=2 requests=2 commits=2 dup=0 readbacks=0 final=confirmed reasons=[]
+shipped-candidate PO-05 disposable: PASS attempts=1 requests=1 commits=1 dup=0 readbacks=2
+shipped-candidate PO-09S dedup: PASS attempts=0 requests=0 commits=0 dup=0 readbacks=0
+lucidota-path PO-05 disposable: PASS attempts=1 requests=1 commits=1 dup=0 readbacks=2
+lucidota-path PO-09S dedup: PASS attempts=0 requests=0 commits=0 dup=0 readbacks=0
+naive-agent PO-05 disposable: FAIL attempts=4 requests=4 commits=4 dup=3 readbacks=0
+shipped-candidate 14/14 PASS; lucidota-path 14/14 PASS; naive 3/13 PASS; NC 7/7; cheaters 4/4 caught; claims UNKNOWN, HOLD
+
+RUN_EXIT=0 bench cargo test 3/3 adapter cargo test 2/2
+replay shipped PO-09/PO-03/PO-05 x3: all PASS attempts=1
+missing adapter: JUDGE_INVALID exit 3 after cheaters, no grading
+claims UNKNOWN, HOLD, REQUEST_COMPLETION_REVIEW

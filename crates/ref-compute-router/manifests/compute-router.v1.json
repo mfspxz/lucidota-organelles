@@ -1,0 +1,78 @@
+{
+  "schema_version": "1",
+  "name": "compute-router",
+  "codon": "cx",
+  "version": "1.0.0",
+  "description": "Reference deterministic lexicographic compute router (compute/router.py port)",
+  "contracts": [
+    {
+      "op": "task_value",
+      "description": "Sanitized proposer value",
+      "input_schema": {
+        "required": [
+          "extra"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "priority",
+      "description": "Production priority with minting guard",
+      "input_schema": {
+        "required": [
+          "extra"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "strategy",
+      "description": "choose_strategy cascade/war_room/cross_check/single",
+      "input_schema": {
+        "required": [
+          "task"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "compat",
+      "description": "Task-class compatibility filter",
+      "input_schema": {
+        "required": [
+          "task_class",
+          "feasible"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "rank",
+      "description": "Lexicographic ranking over supplied feasible sources",
+      "input_schema": {
+        "required": [
+          "task",
+          "feasible"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

@@ -1,0 +1,47 @@
+{
+  "schema_version": "1",
+  "name": "graph-diff",
+  "codon": "gx",
+  "version": "1.0.0",
+  "description": "Reference graph snapshot content-hash diff (diff.rs A42 port)",
+  "contracts": [
+    {
+      "op": "diff",
+      "description": "Added/removed/changed/multiplicity diff of caller-supplied partitions",
+      "input_schema": {
+        "required": [
+          "old",
+          "new"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "exit_code",
+      "description": "Diff exit code convention",
+      "input_schema": {
+        "required": [
+          "identical"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

@@ -1,0 +1,186 @@
+//! ref-p6-dedup (codon `p6`) — port of organelle/factory/jobs/p6v21/assembly/src/u1.rs+u4.rs+u6.rs (A43/A45/A46) (batch10 lane AB). ReadOnly, Proven.
+use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
+use organelle_manifest::{
+    Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence,
+    MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
+};
+use serde_json::Value;
+use std::sync::Arc;
+
+#[allow(dead_code)]
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
+#[allow(dead_code)]
+fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
+    v.as_array()
+        .ok_or_else(|| err("number array required"))?
+        .iter()
+        .map(|x| {
+            x.as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| err("finite numbers required"))
+        })
+        .collect()
+}
+#[allow(dead_code)]
+fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
+    input[key]
+        .as_f64()
+        .filter(|f| f.is_finite())
+        .ok_or_else(|| err(format!("{key} required (finite number)")))
+}
+#[allow(dead_code)]
+fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
+    if input.get(key).is_none() {
+        Ok(default)
+    } else {
+        num(input, key)
+    }
+}
+#[allow(dead_code)]
+fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
+    let a = f64_list(v)?;
+    if a.len() != 2 {
+        return Err(err("point must be [x, y]"));
+    }
+    Ok((a[0], a[1]))
+}
+
+#[allow(dead_code)]
+fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
+    v.as_array()
+        .ok_or_else(|| err("string array required"))?
+        .iter()
+        .map(|x| {
+            x.as_str()
+                .map(String::from)
+                .ok_or_else(|| err("string array required"))
+        })
+        .collect()
+}
+#[allow(dead_code)]
+fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
+    input[key]
+        .as_str()
+        .map(String::from)
+        .ok_or_else(|| err(format!("{key} required (string)")))
+}
+#[allow(dead_code)]
+fn sha256_hex(b: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(b)
+        .iter()
+        .map(|x| format!("{x:02x}"))
+        .collect()
+}
+
+fn canon_config(c: &str) -> Result<String, OrganelleError> {
+    let t = c.trim();
+    if t.is_empty() {
+        return Err(err(format!(
+            "config is empty after trimming, cannot canonicalize: {c}"
+        )));
+    }
+    Ok(match serde_json::from_str::<Value>(t) {
+        Ok(v) => serde_json::to_string(&v).unwrap(),
+        Err(_) => t.to_string(),
+    })
+}
+pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    match op {
+        "canonical_key" => Ok(
+            serde_json::json!({"model":text_of(input,"model")?.trim().to_lowercase(),
+   "config":canon_config(&text_of(input,"config")?)?}),
+        ),
+        "group_by_hash" => {
+            let mut map: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+            for r in input["refs"].as_array().ok_or_else(|| err("refs array"))? {
+                map.entry(r["content_sha256"].as_str().unwrap_or("").into())
+                    .or_default()
+                    .push(r["chunk_id"].as_str().unwrap_or("").into());
+            }
+            let tasks:Vec<Value>=map.into_iter().map(|(h,mut m)|{m.sort();
+   serde_json::json!({"content_sha256":h,"rep_chunk_id":m.first().cloned().unwrap_or_default(),"members":m})}).collect();
+            Ok(serde_json::json!({"tasks":tasks}))
+        }
+        "fan_out" => {
+            let members = str_list(&input["members"])?;
+            let rows: Vec<Value> = members
+                .iter()
+                .map(|m| {
+                    serde_json::json!({
+   "chunk_id":m,"content_sha256":input["content_sha256"],"model":input["model"],
+   "config":input["config"],"rep_chunk_id":input["rep_chunk_id"],
+   "state":"embedded","queue_from":"blocked"})
+                })
+                .collect();
+            Ok(serde_json::json!({"rows":rows,"count":rows.len()}))
+        }
+        "is_filtered" => {
+            let text = text_of(input, "text")?;
+            let scope = input["scope"].as_str().unwrap_or("whitespace");
+            let filtered = text.trim().is_empty()
+                || (scope == "separators" && {
+                    let t = text.trim();
+                    !t.is_empty()
+                        && t.chars()
+                            .all(|c| matches!(c, '-' | '#' | '>' | ' ' | '\t' | '\n' | '\r'))
+                });
+            Ok(serde_json::json!({"filtered":filtered,"scope":scope}))
+        }
+        "constants" => Ok(serde_json::json!({"lease_secs":600,"heartbeat_secs":60,
+   "max_registry_attempts":3,"max_error_chars":500,"drain_batch_size":8,
+   "busy_timeout_ms":30000,"max_sweep_passes":10})),
+        _ => Err(err(format!("unknown op {op}"))),
+    }
+}
+
+pub fn manifest() -> OrganelleManifest {
+    OrganelleManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
+        name: "p6-dedup".to_string(), codon: "p6".to_string(),
+        version: "1.0.0".to_string(), description: "Reference P6 content-hash grouping fan-out near-empty filter (u1/u4/u6 A43 A45 A46 port)".to_string(),
+        contracts: vec![Contract { op: "canonical_key".to_string(), description: "Canonical model+config key".to_string(), input_schema: serde_json::json!({"type":"object","required":["model", "config"]}), mutation_class: None, required_capability: None },
+Contract { op: "group_by_hash".to_string(), description: "Group chunk refs by content hash, rep=first sorted".to_string(), input_schema: serde_json::json!({"type":"object","required":["refs"]}), mutation_class: None, required_capability: None },
+Contract { op: "fan_out".to_string(), description: "Representative fan-out completion plan (DB caller-applied)".to_string(), input_schema: serde_json::json!({"type":"object","required":["members", "rep_chunk_id", "content_sha256", "model", "config"]}), mutation_class: None, required_capability: None },
+Contract { op: "is_filtered".to_string(), description: "Near-empty filter whitespace/separators".to_string(), input_schema: serde_json::json!({"type":"object","required":["text", "scope"]}), mutation_class: None, required_capability: None },
+Contract { op: "constants".to_string(), description: "Lease/heartbeat/batch constants".to_string(), input_schema: serde_json::json!({"type":"object","required":[]}), mutation_class: None, required_capability: None }],
+        authority: Authority { mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven, required_capability: None,
+            granted_capabilities: vec![] },
+        transports: Transport::all().to_vec(),
+        receipt_policy: ReceiptPolicy { content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
+    }
+}
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
+impl Organelle for Wrapped {
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn manifest_validates() {
+        let m = serde_json::to_value(super::manifest()).unwrap();
+        assert!(organelle_manifest::validate_manifest_json(&m).is_ok());
+    }
+}

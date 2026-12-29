@@ -1,0 +1,38 @@
+{
+  "schema_version": "1",
+  "name": "vf2",
+  "codon": "vf",
+  "version": "1.0.0",
+  "description": "Reference VF2 subgraph matching organelle (inventory A12)",
+  "contracts": [
+    {
+      "op": "match",
+      "description": "VF2 typed subgraph match count+samples; cap/sample_cap optional",
+      "input_schema": {
+        "required": [
+          "n",
+          "edges",
+          "pattern"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

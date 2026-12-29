@@ -1,0 +1,37 @@
+{
+  "schema_version": "1",
+  "name": "leiden",
+  "codon": "ld",
+  "version": "1.0.0",
+  "description": "Reference Leiden community detection organelle (inventory A03)",
+  "contracts": [
+    {
+      "op": "leiden",
+      "description": "Leiden RB-configuration communities, undirected; gamma/seed optional",
+      "input_schema": {
+        "required": [
+          "n",
+          "edges"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

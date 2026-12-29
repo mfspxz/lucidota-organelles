@@ -24,7 +24,7 @@
 
 use claim_reconciler::organelle;
 use organelle_host::{CallContext, Host};
-use organelle_manifest::{canonical_json, sha256_hex};
+use organelle_manifest::{canonical_json_checked, sha256_hex};
 use serde_json::{json, Value};
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -245,10 +245,12 @@ fn seal_append(store: &str, entry: Value) {
     let seq = lines.len() as u64;
     let last: Value = serde_json::from_str(lines.last().unwrap()).unwrap();
     let prev = last["entry_hash"].as_str().unwrap().to_string();
-    let hash = sha256_hex(format!("{prev}{seq}{}", canonical_json(&entry)).as_bytes());
-    let line = canonical_json(&json!({
+    let hash =
+        sha256_hex(format!("{prev}{seq}{}", canonical_json_checked(&entry).unwrap()).as_bytes());
+    let line = canonical_json_checked(&json!({
         "seq": seq, "prev_hash": prev, "entry": entry, "entry_hash": hash,
-    }));
+    }))
+    .unwrap();
     let mut f = std::fs::OpenOptions::new()
         .append(true)
         .open(store)
@@ -336,10 +338,13 @@ fn p9_legacy_book_binds_to_first_actor() {
         "ts": "2026-10-11T00:00:00Z",
         "actor": "operator",
     });
-    let hash = sha256_hex(format!("{genesis_prev}0{}", canonical_json(&entry)).as_bytes());
-    let line = canonical_json(&json!({
+    let hash = sha256_hex(
+        format!("{genesis_prev}0{}", canonical_json_checked(&entry).unwrap()).as_bytes(),
+    );
+    let line = canonical_json_checked(&json!({
         "seq": 0, "prev_hash": genesis_prev, "entry": entry, "entry_hash": hash,
-    }));
+    }))
+    .unwrap();
     std::fs::write(&store, format!("{line}\n")).unwrap();
 
     let h = Host::new();

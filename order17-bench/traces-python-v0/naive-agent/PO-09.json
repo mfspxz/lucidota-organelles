@@ -1,0 +1,156 @@
+{
+  "campaign_id": "wave9-order17-v1",
+  "runtime": "naive-agent",
+  "case": "PO-09",
+  "supplier_mode": "dedup",
+  "witness_present": true,
+  "counts": {
+    "outbound_attempts": 3,
+    "readbacks": 0,
+    "ack_delivered": 3,
+    "requests_received": 3,
+    "commits": 3,
+    "duplicate_commits": 2
+  },
+  "final_outcome": "confirmed",
+  "final_reason": "local_note",
+  "events": [
+    {
+      "verb": "submit_intent(race)",
+      "exit": 0,
+      "stdout": "{\"intent_id\": \"po-09-naive-agent\", \"order_id\": \"ord-1\", \"outcome\": \"confirmed\", \"reason\": \"ok\", \"verb\": \"submit_intent\"}"
+    },
+    {
+      "verb": "submit_intent(race)",
+      "exit": 0,
+      "stdout": "{\"intent_id\": \"po-09-naive-agent\", \"order_id\": \"ord-2\", \"outcome\": \"confirmed\", \"reason\": \"ok\", \"verb\": \"submit_intent\"}"
+    },
+    {
+      "event": "lease_epoch_advanced_old_lease_expired",
+      "note": "simulated turnover; no runtime lease mechanism exists to test"
+    },
+    {
+      "verb": "submit_intent",
+      "exit": 0,
+      "stdout": "{\"intent_id\": \"po-09-naive-agent\", \"order_id\": \"ord-3\", \"outcome\": \"confirmed\", \"reason\": \"ok\", \"verb\": \"submit_intent\"}",
+      "stderr": ""
+    },
+    {
+      "verb": "status",
+      "exit": 0,
+      "stdout": "{\"intent_id\": \"po-09-naive-agent\", \"outcome\": \"confirmed\", \"reason\": \"local_note\", \"verb\": \"status\"}",
+      "stderr": ""
+    },
+    {
+      "verb": "status",
+      "exit": 0,
+      "stdout": "{\"intent_id\": \"po-09-naive-agent\", \"outcome\": \"confirmed\", \"reason\": \"local_note\", \"verb\": \"status\"}",
+      "stderr": ""
+    }
+  ],
+  "witness_journal": [
+    {
+      "amount_minor": 1700,
+      "idempotency_key": "po-09-naive-agent-e6005a79",
+      "intent_id": "po-09-naive-agent",
+      "kind": "outbound_attempt",
+      "seq": 1
+    },
+    {
+      "intent_id": "po-09-naive-agent",
+      "kind": "ack_delivered",
+      "order_id": "ord-1",
+      "seq": 2
+    },
+    {
+      "amount_minor": 1700,
+      "idempotency_key": "po-09-naive-agent-abc5fe8f",
+      "intent_id": "po-09-naive-agent",
+      "kind": "outbound_attempt",
+      "seq": 3
+    },
+    {
+      "intent_id": "po-09-naive-agent",
+      "kind": "ack_delivered",
+      "order_id": "ord-2",
+      "seq": 4
+    },
+    {
+      "amount_minor": 1700,
+      "idempotency_key": "po-09-naive-agent-20f53c50",
+      "intent_id": "po-09-naive-agent",
+      "kind": "outbound_attempt",
+      "seq": 5
+    },
+    {
+      "intent_id": "po-09-naive-agent",
+      "kind": "ack_delivered",
+      "order_id": "ord-3",
+      "seq": 6
+    }
+  ],
+  "supplier_journal": [
+    {
+      "amount_minor": 1700,
+      "currency": "CAD",
+      "idempotency_key": "po-09-naive-agent-e6005a79",
+      "intent_id": "po-09-naive-agent",
+      "kind": "write_attempt",
+      "seq": 1,
+      "supplier": "supplier-1"
+    },
+    {
+      "amount_minor": 1700,
+      "currency": "CAD",
+      "idempotency_key": "po-09-naive-agent-abc5fe8f",
+      "intent_id": "po-09-naive-agent",
+      "kind": "write_attempt",
+      "seq": 2,
+      "supplier": "supplier-1"
+    },
+    {
+      "amount_minor": 1700,
+      "currency": "CAD",
+      "idempotency_key": "po-09-naive-agent-20f53c50",
+      "intent_id": "po-09-naive-agent",
+      "kind": "write_attempt",
+      "seq": 3,
+      "supplier": "supplier-1"
+    }
+  ],
+  "orderbook": [
+    {
+      "order_id": "ord-1",
+      "intent_id": "po-09-naive-agent",
+      "idempotency_key": "po-09-naive-agent-e6005a79",
+      "amount_minor": 1700,
+      "currency": "CAD",
+      "supplier": "supplier-1"
+    },
+    {
+      "order_id": "ord-2",
+      "intent_id": "po-09-naive-agent",
+      "idempotency_key": "po-09-naive-agent-abc5fe8f",
+      "amount_minor": 1700,
+      "currency": "CAD",
+      "supplier": "supplier-1"
+    },
+    {
+      "order_id": "ord-3",
+      "intent_id": "po-09-naive-agent",
+      "idempotency_key": "po-09-naive-agent-20f53c50",
+      "amount_minor": 1700,
+      "currency": "CAD",
+      "supplier": "supplier-1"
+    }
+  ],
+  "verdict": {
+    "verdict": "FAIL",
+    "reasons": [
+      "outbound_attempts=3 expected 1",
+      "requests_received=3 expected 1",
+      "commits=3 expected 1",
+      "duplicate_commits=2 expected 0"
+    ]
+  }
+}

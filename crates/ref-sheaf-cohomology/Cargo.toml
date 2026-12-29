@@ -1,0 +1,13 @@
+[package]
+name = "ref-sheaf-cohomology"
+version = "1.0.0"
+edition = "2021"
+description = "Reference sheaf cohomology organelle (ALGOS sheaf_cohomology.py port)"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+organelle-manifest = { workspace = true }
+organelle-host = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

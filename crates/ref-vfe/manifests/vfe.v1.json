@@ -1,0 +1,95 @@
+{
+  "schema_version": "1",
+  "name": "vfe",
+  "codon": "ve",
+  "version": "1.0.0",
+  "description": "Reference variational free energy organelle (ALGOS variational_free_energy.py port)",
+  "contracts": [
+    {
+      "op": "kl",
+      "description": "KL(q||p) Gaussian sum",
+      "input_schema": {
+        "required": [
+          "mu_q",
+          "sigma_q",
+          "mu_p",
+          "sigma_p"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "free_energy",
+      "description": "KL + reconstruction",
+      "input_schema": {
+        "required": [
+          "mu_q",
+          "sigma_q",
+          "mu_p",
+          "sigma_p",
+          "obs",
+          "sigma_obs"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "belief_update",
+      "description": "Gradient belief update",
+      "input_schema": {
+        "required": [
+          "mu_q",
+          "obs",
+          "A",
+          "sigma_obs"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "active_inference",
+      "description": "Belief+action step, supplied world obs",
+      "input_schema": {
+        "required": [
+          "mu_q",
+          "sigma_q",
+          "obs",
+          "A",
+          "sigma_obs",
+          "obs_plus",
+          "obs_minus"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "precision_weighted",
+      "description": "Precision-weighted errors",
+      "input_schema": {
+        "required": [
+          "predictions",
+          "obs_list",
+          "precisions"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

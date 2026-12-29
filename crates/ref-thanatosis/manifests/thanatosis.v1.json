@@ -1,0 +1,59 @@
+{
+  "schema_version": "1",
+  "name": "thanatosis",
+  "codon": "tn",
+  "version": "1.0.0",
+  "description": "Reference thanatosis organelle (ALGOS thanatosis.py port)",
+  "contracts": [
+    {
+      "op": "acceptance",
+      "description": "Annealing acceptance probability",
+      "input_schema": {
+        "required": [
+          "delta_e",
+          "temperature"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "cooling",
+      "description": "Geometric cooling temperature",
+      "input_schema": {
+        "required": [
+          "k"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "decide",
+      "description": "Dormancy decision with seeded draw",
+      "input_schema": {
+        "required": [
+          "delta_e",
+          "k",
+          "seed"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

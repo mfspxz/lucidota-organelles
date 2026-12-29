@@ -5,6 +5,10 @@ edition = "2021"
 description = "Hostile-matrix probe: native transport only"
 license.workspace = true
 repository.workspace = true
+# Explicit workspace root: inherits workspace package/dependency
+# fields; required while this crate was workspace-excluded, kept
+# so direct --manifest-path builds resolve identically (wave11).
+workspace = "../.."
 
 [dependencies]
 organelle-manifest = { workspace = true }
@@ -63,3 +67,17 @@ hex = { workspace = true }
 [dev-dependencies]
 ref-keystore = { path = "../ref-keystore", default-features = false }
 ref-evidence-gate = { path = "../ref-evidence-gate", default-features = false }
+# Canon S0/S1 golden+differential corpus (tests/canon_golden.rs).
+pl = { path = "../pl" }
+ref-guards = { path = "../ref-guards" }
+receipt-choke = { path = "../receipt-choke" }
+ontology-core = { path = "../ontology-core" }
+graphapp = { path = "../graphapp" }
+# wreck-protocol was Zone B proprietary; its only use here was
+# sha256_hex in tests/canon_golden.rs, replaced by the audited
+# sha2 crate (same NIST golden vectors, wave11 client boundary).
+sha2 = { workspace = true }
+
+[[bin]]
+name = "equivalence-check"
+path = "src/main.rs"

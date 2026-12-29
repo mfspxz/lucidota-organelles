@@ -9,13 +9,22 @@
 //! default; 0 = ephemeral (actual port printed). Bind is
 //! 127.0.0.1 only (surface_rest::spawn hardcodes loopback):
 //! explicit per-deployment permission is loopback + Bearer grant;
-//! exposing beyond loopback requires a reverse proxy decision,
+//! `ORGANELLE_TYPED=1` serves typed /v1 (th/tc) plus /api.
+//! Exposing beyond loopback requires a reverse proxy decision,
 //! not a config typo. Durable receipt + effect logs are mandatory
 //! via build_production_host. Main thread parks; SIGTERM/SIGINT
 //! default-terminate — safe because every receipt/effect record
 //! is fsync'd before the call returns (no buffered state to flush).
 
-use organelle_composition::{build_production_host, production_config_from_env, Profile};
+use organelle_composition::{
+    build_production_host, production_config_from_env, typed_dispatcher, typed_mode_from_env,
+    Profile,
+};
+
+fn refuse(msg: String) -> ! {
+    eprintln!("organelle-rest: refusing to start: {msg}");
+    std::process::exit(1);
+}
 
 fn main() {
     let port: u16 = match std::env::var("ORGANELLE_REST_PORT")
@@ -54,7 +63,22 @@ fn main() {
             std::process::exit(1);
         }
     };
-    match surface_rest::spawn(host, port) {
+    // Q5: ORGANELLE_TYPED=1 spawns the typed surface (/v1 routes
+    // from the dispatcher, /api untyped routes retained).
+    let typed = match typed_mode_from_env() {
+        Ok(t) => t,
+        Err(e) => refuse(e),
+    };
+    let spawned = if typed {
+        eprintln!("organelle-rest: ORGANELLE_TYPED=1; typed /v1 surface (th/tc)");
+        match typed_dispatcher(host) {
+            Ok(d) => surface_rest::spawn_typed(d, port),
+            Err(e) => refuse(e),
+        }
+    } else {
+        surface_rest::spawn(host, port)
+    };
+    match spawned {
         Ok(handle) => {
             eprintln!("organelle-rest: listening on {}", handle.base_url());
             // Park forever; handle drop does not stop the server,

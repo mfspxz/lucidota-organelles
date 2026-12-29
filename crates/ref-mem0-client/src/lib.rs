@@ -760,6 +760,37 @@ pub struct Mem0Client<T, S: ReceiptSink<Mem0Receipt>> {
     seq: AtomicU64,
 }
 
+/// Canonical JSON: object keys sorted recursively, independent of
+/// serde_json's `preserve_order` feature. Feature unification means
+/// any crate in a composed build (e.g. ref-truth-store's adversarial
+/// dev-dependency) can switch serde_json's Map to insertion order;
+/// hashes/bytes derived from plain `to_vec` would then silently
+/// change with the build graph. Sorting here makes them stable.
+fn canonical_json(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let inner: Vec<String> = keys
+                .iter()
+                .map(|k| {
+                    format!(
+                        "{}:{}",
+                        serde_json::to_string(k).expect("string key serializes"),
+                        canonical_json(&map[*k])
+                    )
+                })
+                .collect();
+            format!("{{{}}}", inner.join(","))
+        }
+        serde_json::Value::Array(items) => {
+            let inner: Vec<String> = items.iter().map(canonical_json).collect();
+            format!("[{}]", inner.join(","))
+        }
+        other => other.to_string(),
+    }
+}
+
 impl<T, S: ReceiptSink<Mem0Receipt>> Mem0Client<T, S> {
     pub fn new(config: Mem0Config, key: Mem0ApiKey, transport: T, sink: S) -> Self {
         Mem0Client {
@@ -786,10 +817,19 @@ impl<T, S: ReceiptSink<Mem0Receipt>> Mem0Client<T, S> {
             .header("Authorization", format!("Token {}", self.key.expose()))
             .timeout_ms(self.config.timeout_ms)
             .max_bytes(self.config.max_response_bytes);
+        // Local fixtures speak plain http; the real API base is
+        // https and never takes this branch (the cf-storage seam).
+        if self.config.base_url.starts_with("http://") {
+            req = req.allow_http(true);
+        }
         if let Some(body) = body {
             req = req
                 .header("Content-Type", "application/json")
-                .body(serde_json::to_vec(&body).unwrap_or_default());
+                // Canonical (sorted-key) bytes: the proven driver
+                // payload shape must not depend on whether some
+                // crate in the build enabled serde_json
+                // `preserve_order` (feature unification).
+                .body(canonical_json(&body).into_bytes());
         }
         req
     }

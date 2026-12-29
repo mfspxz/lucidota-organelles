@@ -1,0 +1,387 @@
+//! ref-ssim-vfe (codon `sv`) — exact port of
+//! remote-migrations/diogenes/ALGOS/ssim_vfe.py
+//! (batch8 lane Z). ReadOnly, Proven.
+use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
+use organelle_manifest::{
+    Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence,
+    MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
+};
+use serde_json::Value;
+use std::sync::Arc;
+
+#[allow(dead_code)]
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
+#[allow(dead_code)]
+fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
+    v.as_array()
+        .ok_or_else(|| err("number array required"))?
+        .iter()
+        .map(|x| {
+            x.as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| err("finite numbers required"))
+        })
+        .collect()
+}
+#[allow(dead_code)]
+fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
+    input[key]
+        .as_f64()
+        .filter(|f| f.is_finite())
+        .ok_or_else(|| err(format!("{key} required (finite number)")))
+}
+#[allow(dead_code)]
+fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
+    if input.get(key).is_none() {
+        Ok(default)
+    } else {
+        num(input, key)
+    }
+}
+#[allow(dead_code)]
+fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
+    let a = f64_list(v)?;
+    if a.len() != 2 {
+        return Err(err("point must be [x, y]"));
+    }
+    Ok((a[0], a[1]))
+}
+
+#[allow(dead_code)]
+fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
+    v.as_array()
+        .ok_or_else(|| err("matrix (array of number arrays) required"))?
+        .iter()
+        .map(f64_list)
+        .collect()
+}
+#[allow(dead_code)]
+fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
+    v.as_array()
+        .ok_or_else(|| err("string array required"))?
+        .iter()
+        .map(|x| {
+            x.as_str()
+                .map(String::from)
+                .ok_or_else(|| err("string array required"))
+        })
+        .collect()
+}
+#[allow(dead_code)]
+fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
+    input[key]
+        .as_str()
+        .map(String::from)
+        .ok_or_else(|| err(format!("{key} required (string)")))
+}
+#[allow(dead_code)]
+fn matvec(w: &[Vec<f64>], x: &[f64]) -> Vec<f64> {
+    w.iter()
+        .map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum())
+        .collect()
+}
+#[allow(dead_code)]
+fn matmul(a: &[Vec<f64>], b: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    a.iter()
+        .map(|row| {
+            (0..b.first().map_or(0, |r| r.len()))
+                .map(|j| row.iter().zip(b).map(|(x, brow)| x * brow[j]).sum())
+                .collect()
+        })
+        .collect()
+}
+#[allow(dead_code)]
+fn transpose(a: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    (0..a.first().map_or(0, |r| r.len()))
+        .map(|j| a.iter().map(|row| row[j]).collect())
+        .collect()
+}
+#[allow(dead_code)]
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+fn ssim(x: &[f64], y: &[f64], dynamic_range: f64, k1: f64, k2: f64) -> Result<f64, OrganelleError> {
+    if x.len() != y.len() {
+        return Err(err("samples must have equal length"));
+    }
+    if x.is_empty() {
+        return Err(err("samples must not be empty"));
+    }
+    let n = x.len() as f64;
+    let (mx, my) = (x.iter().sum::<f64>() / n, y.iter().sum::<f64>() / n);
+    let vx = x.iter().map(|v| (v - mx).powi(2)).sum::<f64>() / n;
+    let vy = y.iter().map(|v| (v - my).powi(2)).sum::<f64>() / n;
+    let cov = x
+        .iter()
+        .zip(y)
+        .map(|(a, b)| (a - mx) * (b - my))
+        .sum::<f64>()
+        / n;
+    let c1 = (k1 * dynamic_range).powi(2);
+    let c2 = (k2 * dynamic_range).powi(2);
+    Ok(((2.0 * mx * my + c1) * (2.0 * cov + c2)) / ((mx * mx + my * my + c1) * (vx + vy + c2)))
+}
+fn kl(mu_q: &[f64], sigma_q: &[f64], mu_p: &[f64], sigma_p: &[f64]) -> Result<f64, OrganelleError> {
+    if sigma_q.iter().chain(sigma_p).any(|&s| s <= 0.0) {
+        return Err(err("Standard deviations must be strictly positive."));
+    }
+    Ok((0..mu_q.len())
+        .map(|i| {
+            (sigma_p[i] / sigma_q[i]).ln()
+                + (sigma_q[i].powi(2) + (mu_q[i] - mu_p[i]).powi(2)) / (2.0 * sigma_p[i].powi(2))
+                - 0.5
+        })
+        .sum())
+}
+fn free_energy(
+    mu_q: &[f64],
+    sigma_q: &[f64],
+    mu_p: &[f64],
+    sigma_p: &[f64],
+    obs: &[f64],
+    sigma_obs: &[f64],
+) -> Result<f64, OrganelleError> {
+    if sigma_obs.iter().any(|&s| s <= 0.0) {
+        return Err(err("sigma_obs must be strictly positive."));
+    }
+    let recon = 0.5
+        * (0..obs.len())
+            .map(|i| {
+                (obs[i] - mu_q[i]).powi(2) / sigma_obs[i].powi(2)
+                    + (2.0 * std::f64::consts::PI * sigma_obs[i].powi(2)).ln()
+            })
+            .sum::<f64>();
+    Ok(kl(mu_q, sigma_q, mu_p, sigma_p)? + recon)
+}
+fn belief_update(
+    mu_q: &[f64],
+    obs: &[f64],
+    a: &[Vec<f64>],
+    sigma_obs: &[f64],
+    eta: f64,
+) -> Result<Vec<f64>, OrganelleError> {
+    if sigma_obs.len() != obs.len() {
+        return Err(err("sigma_obs must match observation dimensionality."));
+    }
+    if a.len() != obs.len() || a.first().map_or(0, |r| r.len()) != mu_q.len() {
+        return Err(err("A shape incompatible with obs and mu_q."));
+    }
+    let pred = matvec(a, mu_q);
+    let weighted: Vec<f64> = obs
+        .iter()
+        .zip(&pred)
+        .zip(sigma_obs)
+        .map(|((o, p), s)| (o - p) / s.powi(2))
+        .collect();
+    let grad: Vec<f64> = (0..mu_q.len())
+        .map(|j| {
+            -a.iter()
+                .zip(&weighted)
+                .map(|(row, w)| row[j] * w)
+                .sum::<f64>()
+        })
+        .collect();
+    Ok(mu_q.iter().zip(&grad).map(|(m, g)| m - eta * g).collect())
+}
+fn hybrid(
+    packet: &Value,
+    route_in: &Value,
+) -> Result<(Value, Vec<f64>, Vec<f64>, f64), OrganelleError> {
+    let pick = |v: &Value| {
+        ["text_surface", "raw_command", "text"]
+            .iter()
+            .find_map(|k| v[*k].as_str().filter(|s| !s.is_empty()))
+            .unwrap_or("")
+            .to_string()
+    };
+    let text_in = pick(packet);
+    let mut route = route_in
+        .as_object()
+        .ok_or_else(|| err("route object required"))?
+        .clone();
+    route.insert(
+        "engine_channel".into(),
+        serde_json::json!("cpu_fairyfuse_ternary"),
+    );
+    route.insert("outbound_state".into(), serde_json::json!("draft_only"));
+    let route_val = Value::Object(route.clone());
+    let text_out = pick(&route_val);
+    let mut vec_in: Vec<f64> = text_in.chars().map(|c| c as u32 as f64).collect();
+    let mut vec_out: Vec<f64> = text_out.chars().map(|c| c as u32 as f64).collect();
+    let max_len = vec_in.len().max(vec_out.len());
+    vec_in.resize(max_len, 0.0);
+    vec_out.resize(max_len, 0.0);
+    let similarity = ssim(&vec_in, &vec_out, 255.0, 0.01, 0.03)?;
+    let sigma_obs = vec![1e-6 + (1.0 - similarity) * 255.0f64.powi(2); max_len];
+    let fe = free_energy(
+        &vec_out,
+        &vec![1.0; max_len],
+        &vec![0.0; max_len],
+        &vec![10.0; max_len],
+        &vec_in,
+        &sigma_obs,
+    )?;
+    route.insert("similarity".into(), serde_json::json!(similarity));
+    route.insert("free_energy".into(), serde_json::json!(fe));
+    route.insert("_vec_input".into(), serde_json::json!(vec_in));
+    route.insert("_vec_output".into(), serde_json::json!(vec_out));
+    Ok((Value::Object(route), vec_in, vec_out, similarity))
+}
+pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    match op {
+        "ssim" => Ok(serde_json::json!({"ssim": ssim(
+            &f64_list(&input["x"])?, &f64_list(&input["y"])?,
+            num_or(input, "dynamic_range", 255.0)?,
+            num_or(input, "k1", 0.01)?, num_or(input, "k2", 0.03)?)?})),
+        "kl" => Ok(serde_json::json!({"kl": kl(
+            &f64_list(&input["mu_q"])?, &f64_list(&input["sigma_q"])?,
+            &f64_list(&input["mu_p"])?, &f64_list(&input["sigma_p"])?)?})),
+        "free_energy" => Ok(serde_json::json!({"free_energy": free_energy(
+            &f64_list(&input["mu_q"])?, &f64_list(&input["sigma_q"])?,
+            &f64_list(&input["mu_p"])?, &f64_list(&input["sigma_p"])?,
+            &f64_list(&input["obs"])?, &f64_list(&input["sigma_obs"])?)?})),
+        "belief_update" => Ok(serde_json::json!({"mu_q_new": belief_update(
+            &f64_list(&input["mu_q"])?, &f64_list(&input["obs"])?,
+            &matrix(&input["A"])?, &f64_list(&input["sigma_obs"])?,
+            num_or(input, "eta", 0.1)?)?})),
+        "hybrid" => {
+            let (route, _, _, _) = hybrid(&input["packet"], &input["route"])?;
+            Ok(route)
+        }
+        "refine" | "evaluate" => {
+            let eta = num_or(input, "eta", 0.05)?;
+            let (route, vec_in, vec_out, similarity) = hybrid(&input["packet"], &input["route"])?;
+            let n = vec_in.len();
+            let sigma_obs = vec![1e-6 + (1.0 - similarity) * 255.0f64.powi(2); n];
+            let identity: Vec<Vec<f64>> = (0..n)
+                .map(|i| (0..n).map(|j| if i == j { 1.0 } else { 0.0 }).collect())
+                .collect();
+            let mu_new = belief_update(&vec_out, &vec_in, &identity, &sigma_obs, eta)?;
+            let fe_new = free_energy(
+                &mu_new,
+                &vec![1.0; n],
+                &vec![0.0; n],
+                &vec![10.0; n],
+                &vec_in,
+                &sigma_obs,
+            )?;
+            if op == "evaluate" {
+                return Ok(serde_json::json!({"similarity": similarity,
+                    "free_energy_initial": route["free_energy"],
+                    "free_energy_refined": fe_new}));
+            }
+            let mut route = route.as_object().unwrap().clone();
+            route.insert("refined_output_vector".into(), serde_json::json!(mu_new));
+            route.insert("free_energy_refined".into(), serde_json::json!(fe_new));
+            route.insert("belief_update_step".into(), serde_json::json!(eta));
+            Ok(Value::Object(route))
+        }
+        _ => Err(err(format!("unknown op {op}"))),
+    }
+}
+
+pub fn manifest() -> OrganelleManifest {
+    OrganelleManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
+        name: "ssim-vfe".to_string(),
+        codon: "sv".to_string(),
+        version: "1.0.0".to_string(),
+        description: "Reference SSIM-VFE hybrid organelle (ALGOS ssim_vfe.py port)".to_string(),
+        contracts: vec![
+            Contract {
+                op: "ssim".to_string(),
+                description: "1-D SSIM".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["x", "y"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "kl".to_string(),
+                description: "Gaussian KL summed".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["mu_q", "sigma_q", "mu_p", "sigma_p"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "free_energy".to_string(),
+                description: "Gaussian variational free energy".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["mu_q", "sigma_q", "mu_p", "sigma_p", "obs", "sigma_obs"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "belief_update".to_string(),
+                description: "One perception gradient step".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["mu_q", "obs", "A", "sigma_obs"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "hybrid".to_string(),
+                description: "Route packet + SSIM + free energy (route supplied)".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["packet", "route"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "refine".to_string(),
+                description: "Hybrid + belief refine (route supplied)".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["packet", "route"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "evaluate".to_string(),
+                description: "Similarity + FE + refined FE (route supplied)".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["packet", "route"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+        ],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
+        transports: Transport::all().to_vec(),
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
+    }
+}
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
+impl Organelle for Wrapped {
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn manifest_validates() {
+        let m = serde_json::to_value(super::manifest()).unwrap();
+        assert!(organelle_manifest::validate_manifest_json(&m).is_ok());
+    }
+}

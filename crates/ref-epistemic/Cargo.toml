@@ -1,0 +1,13 @@
+[package]
+name = "ref-epistemic"
+version = "1.0.0"
+edition = "2021"
+description = "Reference epistemic certainty organelle (ALGOS epistemic_certainty.py port)"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+organelle-manifest = { workspace = true }
+organelle-host = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

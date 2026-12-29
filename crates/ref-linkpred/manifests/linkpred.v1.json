@@ -1,0 +1,71 @@
+{
+ "authority": {
+  "declared_valence": "proven",
+  "granted_capabilities": [],
+  "mutation_class": "read_only",
+  "required_capability": null
+ },
+ "codon": "lp",
+ "contracts": [
+  {
+   "description": "A10 CN/Adamic-Adar/resource-allocation for explicit pairs",
+   "input_schema": {
+    "required": [
+     "n",
+     "edges",
+     "pairs"
+    ],
+    "type": "object"
+   },
+   "op": "scores"
+  },
+  {
+   "description": "A11 hub-capped 2-hop candidate generation; seed/sample_cap optional",
+   "input_schema": {
+    "required": [
+     "n",
+     "edges"
+    ],
+    "type": "object"
+   },
+   "op": "candidates"
+  },
+  {
+   "description": "Stratified 10% holdout eval: AUC + precision@k per model; seed optional",
+   "input_schema": {
+    "required": [
+     "n",
+     "edges"
+    ],
+    "type": "object"
+   },
+   "op": "evaluate"
+  },
+  {
+   "description": "Top-200 per model PREDICTED_LINK hypotheses; seed/date/run_id optional",
+   "input_schema": {
+    "required": [
+     "n",
+     "edges"
+    ],
+    "type": "object"
+   },
+   "op": "predict"
+  }
+ ],
+ "description": "Reference 2-hop link prediction organelle (inventory A10, A11)",
+ "name": "linkpred",
+ "receipt_policy": {
+  "algorithm": "sha256",
+  "chain": true,
+  "content_addressed": true
+ },
+ "schema_version": "1",
+ "transports": [
+  "native",
+  "unix_socket",
+  "mcp",
+  "rest"
+ ],
+ "version": "1.0.0"
+}

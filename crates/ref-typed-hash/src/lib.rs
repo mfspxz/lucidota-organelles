@@ -19,8 +19,8 @@
 
 use organelle_host::HostRef;
 use organelle_manifest::{
-    hash_value, sha256_hex, Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy,
-    Transport, Valence, MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
+    hash_value_checked, sha256_hex, Authority, Contract, MutationClass, OrganelleManifest,
+    ReceiptPolicy, Transport, Valence, MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
 };
 use organelle_typed::{
     ClaimTruth, EnvironmentCapsule, OntologyDeclarations, OrganelleManifestV1, PayloadProvenance,
@@ -235,8 +235,8 @@ impl TypedOrganelle for TypedHash {
 /// Cross-check helper used by tests: hash a JSON value the way
 /// `ref-hash-seal` does (sha256 over canonical JSON), proving the two
 /// organelles agree on the same digest function for JSON inputs.
-pub fn seal_value(v: &Value) -> String {
-    hash_value(v)
+pub fn seal_value(v: &Value) -> Result<String, String> {
+    hash_value_checked(v)
 }
 
 #[cfg(test)]
@@ -398,7 +398,7 @@ mod tests {
             .call(&ctx, "hs", "seal", serde_json::json!({"data": v}))
             .unwrap()
             .output;
-        assert_eq!(sealed["sha256"].as_str().unwrap(), seal_value(&v));
+        assert_eq!(sealed["sha256"].as_str().unwrap(), seal_value(&v).unwrap());
     }
 
     #[test]

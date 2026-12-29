@@ -1,0 +1,185 @@
+//! ref-bounded-capture (codon `bt`) — bounded stream capture: middle
+//! truncation with loss metadata. Acquired wave2 lane3 cap300 from unmapped
+//! `algo:straitjacket-bounded-stream-capture` ("bounded capture, middle
+//! truncation with loss metadata"). Output never exceeds max_chars (Unicode
+//! scalars); the marker states omitted count + sha256 of the full text, so
+//! loss is explicit and verifiable, never silent.
+use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
+use organelle_manifest::{
+    Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence,
+    MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
+};
+use serde_json::Value;
+use std::sync::Arc;
+fn err(m: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", m)
+}
+use sha2::{Digest, Sha256};
+pub fn sha(s: &str) -> String {
+    Sha256::digest(s.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+pub fn capture(text: &str, max_chars: usize) -> Result<Value, OrganelleError> {
+    let chars: Vec<char> = text.chars().collect();
+    if max_chars < 32 {
+        return Err(err("capture: max_chars >= 32 (marker must fit)"));
+    }
+    let digest = sha(text);
+    if chars.len() <= max_chars {
+        return Ok(
+            serde_json::json!({"captured":text,"truncated":false,"original_chars":chars.len(),
+          "captured_chars":chars.len(),"omitted_chars":0,"sha256":digest}),
+        );
+    }
+    // marker length depends on omitted digits; iterate to fixed point
+    let mut omitted = chars.len();
+    let (head, tail, marker) = loop {
+        let marker = if max_chars >= 128 {
+            format!("\n[... {omitted} chars omitted sha256:{digest} ...]\n")
+        } else {
+            format!("[{omitted} omitted {}]", &digest[..8])
+        };
+        if marker.chars().count() >= max_chars {
+            return Err(err("capture: max_chars too small for loss marker"));
+        }
+        let budget = max_chars - marker.chars().count();
+        let head = budget / 2;
+        let tail = budget - head;
+        let actual = chars.len() - head - tail;
+        if actual == omitted {
+            break (head, tail, marker);
+        }
+        omitted = actual;
+    };
+    let captured: String = chars[..head].iter().collect::<String>()
+        + &marker
+        + &chars[chars.len() - tail..].iter().collect::<String>();
+    Ok(
+        serde_json::json!({"captured":captured,"truncated":true,"original_chars":chars.len(),
+      "captured_chars":captured.chars().count(),"omitted_chars":omitted,
+      "head_chars":head,"tail_chars":tail,"sha256":digest}),
+    )
+}
+/// Verify a capture against its original: digest, bound, head/tail fidelity.
+pub fn verify(original: &str, captured: &str, max_chars: usize) -> Result<Value, OrganelleError> {
+    let expect = capture(original, max_chars)?;
+    Ok(
+        serde_json::json!({"valid":expect["captured"].as_str()==Some(captured),
+      "sha256":sha(original),"within_bound":captured.chars().count()<=max_chars}),
+    )
+}
+pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    let text = input["text"].as_str().ok_or_else(|| err("text required"))?;
+    let max = input["max_chars"]
+        .as_u64()
+        .ok_or_else(|| err("max_chars required"))? as usize;
+    match op {
+        "capture" => capture(text, max),
+        "verify" => verify(
+            text,
+            input["captured"]
+                .as_str()
+                .ok_or_else(|| err("captured required"))?,
+            max,
+        ),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+    }
+}
+
+pub fn manifest() -> OrganelleManifest {
+    OrganelleManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "bounded-capture".to_string(), codon: "bt".to_string(),
+        version: "1.0.0".to_string(), description: "Bounded capture: middle truncation with explicit loss metadata + sha256 (straitjacket.bounded-stream-capture)".to_string(),
+        contracts: vec![Contract { op: "capture".to_string(), description: "truncate middle to bound with loss marker".to_string(), input_schema: serde_json::json!({"type":"object"}), mutation_class: None, required_capability: None },
+            Contract { op: "verify".to_string(), description: "verify capture fidelity against original".to_string(), input_schema: serde_json::json!({"type":"object"}), mutation_class: None, required_capability: None }],
+        authority: Authority { mutation_class: MutationClass::ReadOnly, declared_valence: Valence::Proven, required_capability: None, granted_capabilities: vec![] },
+        transports: Transport::all().to_vec(),
+        receipt_policy: ReceiptPolicy { content_addressed: true, algorithm: RECEIPT_ALGORITHM.into(), chain: true },
+    }
+}
+
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
+impl Organelle for Wrapped {
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _c: &CallContext,
+        _h: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn manifest_validates() {
+        assert!(organelle_manifest::validate_manifest_json(
+            &serde_json::to_value(manifest()).unwrap()
+        )
+        .is_ok());
+    }
+    #[test]
+    fn fits_unchanged() {
+        let o = capture("hello", 32).unwrap();
+        assert_eq!(o["captured"], "hello");
+        assert_eq!(o["truncated"], false);
+        assert_eq!(o["omitted_chars"], 0);
+    }
+    #[test]
+    fn bound_never_exceeded_and_loss_explicit() {
+        let text = "a".repeat(500) + "MIDDLE" + &"z".repeat(500);
+        for max in [32usize, 64, 100, 257] {
+            let o = capture(&text, max).unwrap();
+            assert!(
+                o["captured_chars"].as_u64().unwrap() <= (max as u64),
+                "max {max}"
+            );
+            assert_eq!(
+                o["captured"].as_str().unwrap().chars().count() as u64,
+                o["captured_chars"].as_u64().unwrap()
+            );
+            assert!(o["omitted_chars"].as_u64().unwrap() > 0);
+            assert!(o["captured"]
+                .as_str()
+                .unwrap()
+                .contains(&o["sha256"].as_str().unwrap()[..8]));
+        }
+    }
+    #[test]
+    fn unicode_scalar_safe() {
+        let text = "\u{1f980}".repeat(200);
+        let o = capture(&text, 64).unwrap();
+        assert!(o["captured_chars"].as_u64().unwrap() <= 64);
+    }
+    #[test]
+    fn verify_catches_tamper() {
+        let text = "x".repeat(1000);
+        let o = capture(&text, 64).unwrap();
+        let cap = o["captured"].as_str().unwrap().to_string();
+        assert_eq!(verify(&text, &cap, 64).unwrap()["valid"], true);
+        assert_eq!(
+            verify(&text, &cap.replace('x', "y"), 64).unwrap()["valid"],
+            false
+        );
+    }
+    #[test]
+    fn fail_closed() {
+        assert!(capture("hi", 10).is_err());
+        assert!(handle_op("x", &serde_json::json!({"text":"a","max_chars":64})).is_err());
+    }
+}

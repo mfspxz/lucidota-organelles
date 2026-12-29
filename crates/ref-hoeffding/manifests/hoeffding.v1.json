@@ -1,0 +1,101 @@
+{
+ "authority": {
+  "declared_valence": "proven",
+  "granted_capabilities": [],
+  "mutation_class": "read_only",
+  "required_capability": null
+ },
+ "codon": "ho",
+ "contracts": [
+  {
+   "description": "Hoeffding epsilon for range r, delta, n",
+   "input_schema": {
+    "required": [
+     "r",
+     "n"
+    ],
+    "type": "object"
+   },
+   "op": "bound"
+  },
+  {
+   "description": "Split decision from best/second gain; r/delta/tie optional",
+   "input_schema": {
+    "required": [
+     "best_gain",
+     "n"
+    ],
+    "type": "object"
+   },
+   "op": "should_split"
+  },
+  {
+   "description": "Gini inequality coefficient of non-negative values",
+   "input_schema": {
+    "required": [
+     "values"
+    ],
+    "type": "object"
+   },
+   "op": "gini_coefficient"
+  },
+  {
+   "description": "Gini impurity of label distribution",
+   "input_schema": {
+    "required": [
+     "labels"
+    ],
+    "type": "object"
+   },
+   "op": "gini_impurity"
+  },
+  {
+   "description": "Gini impurity reduction of a split",
+   "input_schema": {
+    "required": [
+     "parent",
+     "left",
+     "right"
+    ],
+    "type": "object"
+   },
+   "op": "gini_gain"
+  },
+  {
+   "description": "Hoeffding-Gini hybrid split over candidate gains (r=0.5)",
+   "input_schema": {
+    "required": [
+     "gains",
+     "n"
+    ],
+    "type": "object"
+   },
+   "op": "hybrid"
+  },
+  {
+   "description": "StreamingNode: fold examples, evaluate binary-feature splits",
+   "input_schema": {
+    "required": [
+     "examples"
+    ],
+    "type": "object"
+   },
+   "op": "streaming"
+  }
+ ],
+ "description": "Reference Hoeffding bound / Gini split organelle (ALGOS hoeffding port)",
+ "name": "hoeffding",
+ "receipt_policy": {
+  "algorithm": "sha256",
+  "chain": true,
+  "content_addressed": true
+ },
+ "schema_version": "1",
+ "transports": [
+  "native",
+  "unix_socket",
+  "mcp",
+  "rest"
+ ],
+ "version": "1.0.0"
+}

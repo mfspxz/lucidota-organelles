@@ -1,0 +1,14 @@
+[package]
+name = "ref-etl-flows"
+version = "1.0.0"
+edition = "2021"
+description = "Reference ETL stage guard harness verdict kernels (A61 A62 A63 port)"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+organelle-manifest = { workspace = true }
+organelle-host = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }

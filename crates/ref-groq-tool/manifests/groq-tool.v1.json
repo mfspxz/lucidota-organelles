@@ -1,0 +1,67 @@
+{
+  "schema_version": "1",
+  "name": "groq-tool",
+  "codon": "gt",
+  "version": "1.0.0",
+  "description": "Reference Groq route-based model delegation kernel (scripts/groq_tool.py port)",
+  "contracts": [
+    {
+      "op": "select",
+      "description": "select_model route chain walk",
+      "input_schema": {
+        "required": [
+          "route",
+          "active"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "payload",
+      "description": "Chat payload construction",
+      "input_schema": {
+        "required": [
+          "model",
+          "prompt",
+          "system"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "routes",
+      "description": "Route chains and system prompts",
+      "input_schema": {
+        "required": [],
+        "type": "object"
+      }
+    },
+    {
+      "op": "retry_sleep",
+      "description": "Exponential retry sleep 2^attempt",
+      "input_schema": {
+        "required": [
+          "attempt"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

@@ -16,6 +16,7 @@ use organelle_typed::{InvocationEnvelope, TypedDispatcher};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
@@ -53,6 +54,8 @@ pub struct WireResponse {
     pub ok: bool,
     pub output: Option<Value>,
     pub error: Option<WireError>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<organelle_host::ChatRecord>,
     pub receipt: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub truth: Option<Value>,
@@ -90,6 +93,7 @@ fn handle_conn(host: Arc<Host>, stream: UnixStream) {
                     verdict: "rejected".to_string(),
                     reason: format!("malformed request: {e}"),
                 }),
+                chat: None,
                 receipt: String::new(),
                 truth: None,
                 provenance: None,
@@ -115,6 +119,7 @@ fn handle_conn(host: Arc<Host>, stream: UnixStream) {
                         ok: true,
                         output: Some(ok.output),
                         error: None,
+                        chat: host.chat_for_response(&req.op, &ok.receipt_id),
                         receipt: ok.receipt_id,
                         truth: None,
                         provenance: None,
@@ -127,6 +132,7 @@ fn handle_conn(host: Arc<Host>, stream: UnixStream) {
                             verdict: format!("{:?}", e.verdict),
                             reason: e.reason,
                         }),
+                        chat: host.chat_for_response(&req.op, &e.receipt_id),
                         receipt: e.receipt_id,
                         truth: None,
                         provenance: None,
@@ -172,6 +178,7 @@ fn handle_conn_typed(dispatcher: Arc<TypedDispatcher>, stream: UnixStream) {
                     verdict: "rejected".to_string(),
                     reason: format!("malformed request: {e}"),
                 }),
+                chat: None,
                 receipt: String::new(),
                 truth: None,
                 provenance: None,
@@ -193,6 +200,7 @@ fn handle_conn_typed(dispatcher: Arc<TypedDispatcher>, stream: UnixStream) {
                         ok: true,
                         output: Some(ok.output),
                         error: None,
+                        chat: None,
                         receipt: ok.receipt_id,
                         truth: Some(serde_json::to_value(&ok.truth).unwrap()),
                         provenance: Some(serde_json::to_value(&ok.provenance).unwrap()),
@@ -205,6 +213,7 @@ fn handle_conn_typed(dispatcher: Arc<TypedDispatcher>, stream: UnixStream) {
                             verdict: e.verdict().to_string(),
                             reason: e.to_string(),
                         }),
+                        chat: None,
                         receipt: e.receipt_id(),
                         truth: None,
                         provenance: None,
@@ -241,12 +250,63 @@ impl UnixServerHandle {
     }
 }
 
-/// Spawn the unix-socket surface on `path` (stale socket file removed).
+/// Spawn the unix-socket surface on `path` (stale socket removed;
+/// live socket / non-socket / symlink refused — see `bind_socket`).
 /// Returns a handle; dropping the handle does NOT stop the server —
 /// call `shutdown()` explicitly.
+///
+/// Bind `path`, refusing to hijack anything live or foreign (Q8).
+/// The old unconditional `remove_file`+bind let a second server
+/// unlink a running server's socket and steal its path (root
+/// mechanism of the row10 grant failure). Rules, same as the
+/// organelle-unix bin's pre-check, now enforced in the library so
+/// every caller inherits them:
+/// - no file: bind.
+/// - symlink: refuse (never unlink through a link we do not own).
+/// - non-socket file: refuse, file untouched.
+/// - socket that accepts a connection: live server, refuse.
+/// - socket that refuses connection: stale, unlink and bind.
+///   Residual race: between the stale check and bind another process
+///   could claim the path; bind then fails AddrInUse instead of
+///   hijacking, which is the safe direction.
+fn bind_socket(path: &Path) -> std::io::Result<UnixListener> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AddrInUse,
+                    format!("{} is a symlink; refusing to unlink it", path.display()),
+                ));
+            }
+            if !meta.file_type().is_socket() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AddrInUse,
+                    format!(
+                        "{} exists and is not a socket; refusing to unlink it",
+                        path.display()
+                    ),
+                ));
+            }
+            if UnixStream::connect(path).is_ok() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AddrInUse,
+                    format!(
+                        "{} is a live socket (another server); refusing to hijack it",
+                        path.display()
+                    ),
+                ));
+            }
+            // Stale socket from a dead process: safe to remove.
+            std::fs::remove_file(path)?;
+        }
+    }
+    UnixListener::bind(path)
+}
+
 pub fn spawn_server(host: Arc<Host>, path: &Path) -> std::io::Result<UnixServerHandle> {
-    let _ = std::fs::remove_file(path);
-    let listener = UnixListener::bind(path)?;
+    let listener = bind_socket(path)?;
     listener.set_nonblocking(true)?;
     let (tx, rx) = mpsc::channel::<()>();
     let path_buf = path.to_path_buf();
@@ -272,15 +332,14 @@ pub fn spawn_server(host: Arc<Host>, path: &Path) -> std::io::Result<UnixServerH
     })
 }
 
-/// Spawn the typed unix-socket surface on `path` (stale socket file
-/// removed). Same wire protocol as [`spawn_server`]; calls route
+/// Spawn the typed unix-socket surface on `path` (same bind guard
+/// as [`spawn_server`]). Same wire protocol as [`spawn_server`]; calls route
 /// through the dispatcher and responses carry truth + provenance.
 pub fn spawn_server_typed(
     dispatcher: Arc<TypedDispatcher>,
     path: &Path,
 ) -> std::io::Result<UnixServerHandle> {
-    let _ = std::fs::remove_file(path);
-    let listener = UnixListener::bind(path)?;
+    let listener = bind_socket(path)?;
     listener.set_nonblocking(true)?;
     let (tx, rx) = mpsc::channel::<()>();
     let path_buf = path.to_path_buf();
@@ -362,6 +421,60 @@ mod tests {
             op: op.into(),
             input,
         }
+    }
+
+    #[test]
+    fn chat_wire_preserves_receipted_speakers() {
+        use organelle_composition::{
+            build_production_host, EvidenceStore, ProductionConfig, Profile,
+        };
+        let dir = tmp_sock("chat-state");
+        std::fs::create_dir(&dir).unwrap();
+        let h = build_production_host(ProductionConfig {
+            grant_key: None,
+            profile: Profile::Mcp13,
+            outbox_dir: dir.join("outbox").display().to_string(),
+            cas_dir: dir.join("cas").display().to_string(),
+            write_roots: vec![dir.clone()],
+            egress_allowlist: vec![],
+            receipt_log_path: dir.join("receipts"),
+            effect_log_path: dir.join("effects"),
+            replay_log_path: dir.join("replay"),
+            allow_unreconciled_effects: false,
+            pl_ledger_path: None,
+            wreck_seal_key: None,
+            vc_trust: None,
+            provisioning: Default::default(),
+            evidence_store: EvidenceStore::Empty,
+        })
+        .unwrap();
+        let (server, mut client) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let host = h.clone();
+        let worker = thread::spawn(move || handle_conn(host, server));
+        let request = req(
+            1,
+            &h,
+            "casey",
+            &["model.call"],
+            "mc",
+            "chat",
+            serde_json::json!({"messages":[{"role":"user","content":"hello"}]}),
+        );
+        writeln!(client, "{}", serde_json::to_string(&request).unwrap()).unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let response: WireResponse = serde_json::from_reader(client).unwrap();
+        worker.join().unwrap();
+        assert!(response.ok);
+        let chat = response.chat.unwrap();
+        assert_eq!(chat.turns[0].speaker_id, "caller:casey");
+        assert_eq!(chat.turns[1].speaker_id, "stub:mc");
+        let recorded = h.receipt_by_id(&response.receipt).unwrap().chat.unwrap();
+        assert_eq!(chat.turns[1].turn_id, recorded.turns[1].turn_id);
+        drop(h);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -547,7 +660,7 @@ mod tests {
             assert_eq!(r.op, "transform", "receipt {rid} op");
             assert_eq!(
                 r.input_hash,
-                organelle_manifest::hash_value(input),
+                organelle_manifest::hash_value_total(input),
                 "receipt {rid} input_hash"
             );
         }
@@ -828,5 +941,88 @@ mod tests {
         assert!(parsed.truth.is_none());
         assert!(parsed.provenance.is_none());
         srv.shutdown();
+    }
+
+    // -- Q8: bind guard ------------------------------------------------
+
+    #[test]
+    fn second_spawn_refuses_live_socket_and_first_survives() {
+        let h = host();
+        let path = tmp_sock("q8-live");
+        let srv = spawn_server(h.clone(), &path).unwrap();
+        let err = spawn_server(h.clone(), &path)
+            .err()
+            .expect("hijack refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+        assert!(err.to_string().contains("live socket"), "{err}");
+        // Typed variant is guarded identically.
+        let d = typed_dispatcher();
+        assert!(spawn_server_typed(d, &path).is_err());
+        // First server still serves on the original path.
+        let resp = UnixClient::call(
+            &path,
+            &req(
+                1,
+                &h,
+                "test",
+                &[],
+                "tt",
+                "transform",
+                serde_json::json!({"text": "hi", "mode": "upper"}),
+            ),
+        )
+        .unwrap();
+        assert!(resp.ok, "{resp:?}");
+        srv.shutdown();
+    }
+
+    #[test]
+    fn spawn_refuses_non_socket_file_untouched() {
+        let path = tmp_sock("q8-file");
+        std::fs::write(&path, b"not a socket").unwrap();
+        let err = spawn_server(host(), &path).err().expect("refused");
+        assert!(err.to_string().contains("not a socket"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"not a socket");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn spawn_refuses_symlink_untouched() {
+        let target = tmp_sock("q8-link-target");
+        std::fs::write(&target, b"x").unwrap();
+        let path = tmp_sock("q8-link");
+        let _ = std::fs::remove_file(&path);
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let err = spawn_server(host(), &path).err().expect("refused");
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert!(path.symlink_metadata().unwrap().file_type().is_symlink());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(&target).unwrap();
+    }
+
+    #[test]
+    fn spawn_replaces_stale_socket() {
+        let path = tmp_sock("q8-stale");
+        // Bind then drop: socket file remains, nobody listening.
+        drop(bind_socket(&path).unwrap());
+        assert!(path.exists());
+        let h = host();
+        let srv = spawn_server(h.clone(), &path).unwrap();
+        let resp = UnixClient::call(
+            &path,
+            &req(
+                1,
+                &h,
+                "test",
+                &[],
+                "tt",
+                "transform",
+                serde_json::json!({"text": "hi", "mode": "upper"}),
+            ),
+        )
+        .unwrap();
+        assert!(resp.ok, "{resp:?}");
+        srv.shutdown();
+        assert!(!path.exists());
     }
 }

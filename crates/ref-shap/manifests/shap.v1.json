@@ -1,0 +1,68 @@
+{
+  "schema_version": "1",
+  "name": "shap",
+  "codon": "sh",
+  "version": "1.0.0",
+  "description": "Reference SHAP attribution organelle (ALGOS shap_attribution.py port)",
+  "contracts": [
+    {
+      "op": "kernel_weight",
+      "description": "Shapley kernel weight",
+      "input_schema": {
+        "required": [
+          "subset_size",
+          "feature_count"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "exact_shapley",
+      "description": "Exact Shapley value from value table",
+      "input_schema": {
+        "required": [
+          "values",
+          "feature_index",
+          "feature_count"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "mean_abs",
+      "description": "Mean |SHAP| by feature from tensor",
+      "input_schema": {
+        "required": [
+          "tensor",
+          "feature_names"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "tree_tensor",
+      "description": "XGBoost TreeSHAP tensor (optional dep, rejected)",
+      "input_schema": {
+        "required": [],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

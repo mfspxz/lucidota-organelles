@@ -1,0 +1,27 @@
+[package]
+name = "e2e-consumer"
+version = "1.0.0"
+edition = "2021"
+description = "Production E2E consumer: mint grants, append via REST, verify receipts offline"
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "e2e-consumer"
+path = "src/main.rs"
+
+[dependencies]
+organelle-host = { workspace = true }
+organelle-manifest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+hex = { workspace = true }
+hmac = "=0.12.1"
+sha2 = { workspace = true }
+
+[dev-dependencies]
+organelle-composition = { path = "../organelle-composition" }
+surface-rest = { path = "../surface-rest" }
+surface-mcp = { path = "../surface-mcp" }
+ref-model-call-live = { path = "../ref-model-call-live" }
+ref-https-transport = { path = "../ref-https-transport" }

@@ -1,0 +1,169 @@
+//! ref-fold-change (codon `fd`) — exact port of
+//! remote-migrations/diogenes/ALGOS/fold_change_detection.py
+//! (batch4 lane Q). ReadOnly, Proven.
+use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
+use organelle_manifest::{
+    Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence,
+    MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
+};
+use serde_json::Value;
+use std::sync::Arc;
+
+#[allow(dead_code)]
+fn err(msg: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", msg)
+}
+#[allow(dead_code)]
+fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
+    v.as_array()
+        .ok_or_else(|| err("number array required"))?
+        .iter()
+        .map(|x| {
+            x.as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| err("finite numbers required"))
+        })
+        .collect()
+}
+#[allow(dead_code)]
+fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
+    input[key]
+        .as_f64()
+        .filter(|f| f.is_finite())
+        .ok_or_else(|| err(format!("{key} required (finite number)")))
+}
+#[allow(dead_code)]
+fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
+    if input.get(key).is_none() {
+        Ok(default)
+    } else {
+        num(input, key)
+    }
+}
+#[allow(dead_code)]
+fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
+    let a = f64_list(v)?;
+    if a.len() != 2 {
+        return Err(err("point must be [x, y]"));
+    }
+    Ok((a[0], a[1]))
+}
+
+#[derive(Clone, Copy)]
+pub struct Params {
+    pub dt: f64,
+    pub gain: f64,
+    pub decay_x: f64,
+    pub decay_y: f64,
+    pub eps: f64,
+}
+fn params(input: &Value) -> Result<Params, OrganelleError> {
+    Ok(Params {
+        dt: num_or(input, "dt", 1.0)?,
+        gain: num_or(input, "gain", 1.0)?,
+        decay_x: num_or(input, "decay_x", 1.0)?,
+        decay_y: num_or(input, "decay_y", 1.0)?,
+        eps: num_or(input, "eps", 1e-12)?,
+    })
+}
+pub fn step(u: f64, x: f64, y: f64, p: Params) -> Result<(f64, f64), OrganelleError> {
+    if p.dt < 0.0 {
+        return Err(err("dt must be non-negative"));
+    }
+    let ratio = u / x.abs().max(p.eps);
+    let dy = p.gain * ratio - p.decay_y * y;
+    let dx = u - p.decay_x * x;
+    Ok((x + p.dt * dx, y + p.dt * dy))
+}
+pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    let p = params(input)?;
+    match op {
+        "step" => {
+            let (x, y) = step(num(input, "u")?, num(input, "x")?, num(input, "y")?, p)?;
+            Ok(serde_json::json!({"x": x, "y": y}))
+        }
+        "series" => {
+            let inputs = f64_list(&input["inputs"])?;
+            let (mut x, mut y) = (num_or(input, "x0", 1.0)?, num_or(input, "y0", 0.0)?);
+            let mut out = Vec::new();
+            for u in &inputs {
+                let r = step(*u, x, y, p)?;
+                x = r.0;
+                y = r.1;
+                out.push(serde_json::json!([x, y]));
+            }
+            Ok(serde_json::json!({"series": out, "n": inputs.len()}))
+        }
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+    }
+}
+
+pub fn manifest() -> OrganelleManifest {
+    OrganelleManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
+        name: "fold-change".to_string(),
+        codon: "fd".to_string(),
+        version: "1.0.0".to_string(),
+        description:
+            "Reference fold-change detection organelle (ALGOS fold_change_detection.py port)"
+                .to_string(),
+        contracts: vec![
+            Contract {
+                op: "step".to_string(),
+                description: "One Euler step of the feed-forward fold-change state".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["u", "x", "y"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+            Contract {
+                op: "series".to_string(),
+                description: "Response series over inputs from (x0, y0)".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["inputs"]}),
+                mutation_class: None,
+                required_capability: None,
+            },
+        ],
+        authority: Authority {
+            mutation_class: MutationClass::ReadOnly,
+            declared_valence: Valence::Proven,
+            required_capability: None,
+            granted_capabilities: vec![],
+        },
+        transports: Transport::all().to_vec(),
+        receipt_policy: ReceiptPolicy {
+            content_addressed: true,
+            algorithm: RECEIPT_ALGORITHM.to_string(),
+            chain: true,
+        },
+    }
+}
+pub struct Wrapped {
+    manifest: OrganelleManifest,
+}
+pub fn organelle() -> Arc<dyn Organelle> {
+    Arc::new(Wrapped {
+        manifest: manifest(),
+    })
+}
+impl Organelle for Wrapped {
+    fn manifest(&self) -> OrganelleManifest {
+        self.manifest.clone()
+    }
+    fn handle(
+        &self,
+        _ctx: &CallContext,
+        _host: &dyn HostRef,
+        op: &str,
+        input: Value,
+    ) -> Result<Value, OrganelleError> {
+        handle_op(op, &input)
+    }
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn manifest_validates() {
+        let m = serde_json::to_value(super::manifest()).unwrap();
+        assert!(organelle_manifest::validate_manifest_json(&m).is_ok());
+    }
+}

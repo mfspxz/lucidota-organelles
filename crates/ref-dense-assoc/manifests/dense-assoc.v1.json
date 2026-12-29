@@ -1,0 +1,92 @@
+{
+  "schema_version": "1",
+  "name": "dense-assoc",
+  "codon": "da",
+  "version": "1.0.0",
+  "description": "Reference dense associative memory organelle (ALGOS dense_associative_memory.py port)",
+  "contracts": [
+    {
+      "op": "energy",
+      "description": "Modern Hopfield energy",
+      "input_schema": {
+        "required": [
+          "xi",
+          "M"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "update",
+      "description": "One retrieval update",
+      "input_schema": {
+        "required": [
+          "xi",
+          "M"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "retrieve",
+      "description": "Iterate update to convergence",
+      "input_schema": {
+        "required": [
+          "xi",
+          "M"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "capacity",
+      "description": "Capacity estimate exp(d/2)",
+      "input_schema": {
+        "required": [
+          "d"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "attention",
+      "description": "Attention as Hopfield",
+      "input_schema": {
+        "required": [
+          "Q",
+          "K",
+          "V"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "store_patterns",
+      "description": "Patterns plus supplied noise",
+      "input_schema": {
+        "required": [
+          "patterns",
+          "noise"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

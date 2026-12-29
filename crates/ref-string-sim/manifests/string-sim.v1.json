@@ -1,0 +1,37 @@
+{
+ "schema_version": "1",
+ "name": "string-sim",
+ "codon": "ss",
+ "version": "1.0.0",
+ "description": "Reference string similarity organelle: Jaro-Winkler + normalized Levenshtein (inventory A20/A21)",
+ "contracts": [
+  {
+   "op": "similarity",
+   "description": "jaro_winkler, jaro, normalized_levenshtein in [0,1]",
+   "input_schema": {
+    "required": [
+     "a",
+     "b"
+    ],
+    "type": "object"
+   }
+  }
+ ],
+ "authority": {
+  "mutation_class": "read_only",
+  "declared_valence": "proven",
+  "required_capability": null,
+  "granted_capabilities": []
+ },
+ "transports": [
+  "native",
+  "unix_socket",
+  "mcp",
+  "rest"
+ ],
+ "receipt_policy": {
+  "content_addressed": true,
+  "algorithm": "sha256",
+  "chain": true
+ }
+}

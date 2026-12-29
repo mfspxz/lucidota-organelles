@@ -83,16 +83,8 @@ fn canonical_value(v: &Value) -> Result<Value, String> {
 
 /// sha256 hex of the canonical bytes.
 pub fn hash_record(v: &Value) -> Result<String, String> {
-    use sha2::{Digest, Sha256};
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let c = canonical(v)?;
-    let digest = Sha256::digest(c.as_bytes());
-    let mut out = String::with_capacity(digest.len() * 2);
-    for &byte in digest.iter() {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 0x0F) as usize] as char);
-    }
-    Ok(out)
+    // Canonical SHA-256+hex (canon S1); preimage unchanged.
+    Ok(ontology_core::sha256_hex(canonical(v)?.as_bytes()))
 }
 
 #[cfg(test)]
@@ -120,6 +112,47 @@ mod tests {
         assert!(canonical(&v).is_err());
         let v: Value = serde_json::from_str(r#"{"x":18446744073709551615}"#).unwrap();
         assert!(canonical(&v).is_err());
+    }
+    /// Row 44 differential corpus: PL canon and manifest
+    /// canonical_json_checked are two implementations of ONE rule —
+    /// byte-identical on every accepted value, both refuse floats and
+    /// u64>i64. If this fails, the estate has two canonicalizations
+    /// again and digests diverge silently.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn differential_corpus_vs_manifest_canon() {
+        use organelle_manifest::canonical_json_checked;
+        let corpus: Vec<Value> = vec![
+            json!({"z":1,"a":{"y":2,"b":3}}),
+            json!({"s":"héllo\n\t\"\\","n":-42,"b":true,"x":null}),
+            // D1 (canon S2): \b/\f serde escaping, unified.
+            json!({"s":"\u{8}\u{c}\u{1}\u{1f}"}),
+            json!({"deep":{"a":[{"k":1},{"k":2}],"empty":{},"arr":[]}}),
+            json!({"max":9223372036854775807i64,"min":-9223372036854775808i64,"zero":0}),
+            json!({"unicode_key_é":1,"a":2,"Z":3}),
+            serde_json::from_str(r#"{"dup":1,"dup":2}"#).unwrap(),
+            json!([3,{"b":1,"a":2},"x"]),
+            json!("plain"),
+            json!(42),
+        ];
+        for v in &corpus {
+            assert_eq!(
+                canonical_any(v).unwrap(),
+                canonical_json_checked(v).unwrap(),
+                "canon divergence on {v}"
+            );
+        }
+        for bad in [
+            json!({"x":1.5}),
+            json!({"x":[2.0]}),
+            serde_json::from_str::<Value>(r#"{"x":9223372036854775808}"#).unwrap(),
+        ] {
+            assert!(canonical_any(&bad).is_err(), "pl accepted {bad}");
+            assert!(
+                canonical_json_checked(&bad).is_err(),
+                "manifest accepted {bad}"
+            );
+        }
     }
     #[test]
     fn hash_stable() {

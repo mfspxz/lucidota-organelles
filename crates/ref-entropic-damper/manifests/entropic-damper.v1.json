@@ -1,0 +1,92 @@
+{
+  "schema_version": "1",
+  "name": "entropic-damper",
+  "codon": "ed",
+  "version": "1.0.0",
+  "description": "Reference entropic Bayes damper organelle (ALGOS entropic_bayes_damper.py port)",
+  "contracts": [
+    {
+      "op": "features",
+      "description": "Regex feature-family counts + entropies",
+      "input_schema": {
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "weights",
+      "description": "Classification weights",
+      "input_schema": {
+        "required": [
+          "classifications"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "pruning",
+      "description": "Decreasing pruning probability",
+      "input_schema": {
+        "required": [
+          "t"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "hybrid_likelihood",
+      "description": "Entropy-damped likelihood",
+      "input_schema": {
+        "required": [
+          "raw_likelihood",
+          "t"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "update",
+      "description": "Bayesian update with damped likelihood",
+      "input_schema": {
+        "required": [
+          "hypothesis",
+          "evidence",
+          "raw_likelihood",
+          "t",
+          "class_weights"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "sequence",
+      "description": "Process evidence sequence (int seed)",
+      "input_schema": {
+        "required": [
+          "evidences",
+          "hypothesis_id"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

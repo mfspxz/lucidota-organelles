@@ -5,8 +5,9 @@
 //! receipts.
 
 use organelle_composition::{
-    build_production_host, profile_codons, EvidenceStore, ProductionConfig, Profile,
-    FULL_ONLY_CODONS,
+    build_production_host, profile_codons, unavailable_codons, EvidenceStore, ProductionConfig,
+    Profile, FULL36_CLIENT_CODON_COUNT, FULL36_ESTATE_CODON_COUNT, FULL_ONLY_CODONS,
+    PROPRIETARY_WRECK_CODONS, PROPRIETARY_WRECK_ENABLED,
 };
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -39,10 +40,13 @@ fn config(dir: &Path, profile: Profile) -> ProductionConfig {
         write_roots: vec![dir.to_path_buf()],
         egress_allowlist: Vec::new(),
         receipt_log_path: dir.join("receipts.log"),
+        replay_log_path: dir.join("replay.log"),
         effect_log_path: dir.join("effects.jsonl"),
         allow_unreconciled_effects: false,
         pl_ledger_path: Some(dir.join("pl-ledger.jsonl")),
         wreck_seal_key: Some([0xab; 32]),
+        vc_trust: None,
+        provisioning: organelle_composition::Provisioning::default(),
         evidence_store: EvidenceStore::Empty,
     }
 }
@@ -65,7 +69,7 @@ fn mcp13_codon_set_matches_declared() {
 }
 
 #[test]
-fn full36_codon_set_matches_declared_and_delta_is_the_declared_28() {
+fn full36_codon_set_matches_declared_and_delta_is_the_declared_53() {
     let dir_full = tmpdir("full36");
     let dir_mcp = tmpdir("delta-mcp13");
     let full = build_production_host(config(&dir_full, Profile::Full36)).unwrap();
@@ -156,6 +160,65 @@ fn startup_refuses_unreconciled_unknown_effects_unless_explicitly_allowed() {
 }
 
 #[test]
+fn startup_refuses_torn_receipt_tail_and_unknown_effect_unless_explicitly_allowed() {
+    // Row 227: enable_receipt_log's RecoveryOutcome was discarded, so
+    // a torn receipt tail was quarantined + truncated and the host
+    // served over the crash artifact silently. Now torn/quarantine
+    // recovery gates startup exactly like UNKNOWN effects (the
+    // unknown-only case is pinned by the test above; this seeds
+    // both and asserts the torn gate fires and is durable).
+    use std::io::Write;
+    let dir = tmpdir("torn-unknown");
+    // Clean first start: durable logs + registration receipts.
+    let host = build_production_host(config(&dir, Profile::Mcp13)).unwrap();
+    assert!(host.verify_chain().is_ok());
+    drop(host);
+    // Crash artifacts: torn receipt frame tail + reserved-never-
+    // confirmed effect from the "previous process".
+    let torn: &[u8] = b"ORL1\x40\x00\x00\x00\x00\x00\x00\x00partial-body-never-finished";
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(dir.join("receipts.log"))
+        .unwrap();
+    f.write_all(torn).unwrap();
+    f.sync_all().unwrap();
+    drop(f);
+    std::fs::write(
+        dir.join("effects.jsonl"),
+        "{\"op\":\"reserve\",\"key\":\"host:kv:put:torn:1\",\"reserved_ms\":1}\n",
+    )
+    .unwrap();
+
+    let err = build_production_host(config(&dir, Profile::Mcp13))
+        .err()
+        .expect("torn receipt tail must refuse startup");
+    assert!(err.contains("torn"), "error names torn tail: {err}");
+    assert!(err.contains("quarantine"), "error names quarantine: {err}");
+    assert!(
+        std::fs::metadata(dir.join("receipts.log.quarantine"))
+            .unwrap()
+            .len()
+            > 0,
+        "torn bytes preserved in quarantine sidecar"
+    );
+    // Durable, not one-shot: the refused start already truncated the
+    // tail, so a second start must still refuse on the quarantine
+    // evidence rather than serving over it.
+    let err = build_production_host(config(&dir, Profile::Mcp13))
+        .err()
+        .expect("quarantine evidence must keep refusing startup");
+    assert!(err.contains("quarantine"), "second refusal: {err}");
+
+    // Explicit allow serves, with both artifacts visible.
+    let mut cfg = config(&dir, Profile::Mcp13);
+    cfg.allow_unreconciled_effects = true;
+    let host = build_production_host(cfg).unwrap();
+    assert_eq!(host.unknown_effect_keys().len(), 1);
+    assert!(host.verify_chain().is_ok());
+    cleanup(&dir);
+}
+
+#[test]
 fn full36_refuses_missing_pl_ledger_and_mcp13_does_not_need_one() {
     // Patch 0011: pl registers only gated on an explicit ledger;
     // Full36 without one refuses, Mcp13 (no pl) composes without.
@@ -199,9 +262,32 @@ fn full36_registers_pl_and_mcp13_does_not() {
     let mcp = build_production_host(config(&dir_mcp, Profile::Mcp13)).unwrap();
     assert!(full.registered_codons().iter().any(|c| c == "pl"));
     assert!(full.registered_codons().iter().any(|c| c == "pf"));
-    assert!(full.registered_codons().iter().any(|c| c == "wg"));
-    assert!(full.registered_codons().iter().any(|c| c == "wp"));
-    assert_eq!(full.registered_codons().len(), 41);
+    // Wave11 client boundary: wg/wp/ts register only in estate
+    // builds (proprietary-wreck on, 218); client builds report
+    // them unavailable/DENY and register 215. Labelled counts.
+    if PROPRIETARY_WRECK_ENABLED {
+        for codon in PROPRIETARY_WRECK_CODONS {
+            assert!(
+                full.registered_codons().iter().any(|c| c == codon),
+                "estate build must register {codon}"
+            );
+        }
+        assert_eq!(full.registered_codons().len(), FULL36_ESTATE_CODON_COUNT);
+        assert!(unavailable_codons(Profile::Full36).is_empty());
+    } else {
+        for codon in PROPRIETARY_WRECK_CODONS {
+            assert!(
+                !full.registered_codons().iter().any(|c| c == codon),
+                "client build must not register {codon}"
+            );
+        }
+        assert_eq!(full.registered_codons().len(), FULL36_CLIENT_CODON_COUNT);
+        assert_eq!(
+            unavailable_codons(Profile::Full36),
+            &PROPRIETARY_WRECK_CODONS
+        );
+    }
+    assert!(unavailable_codons(Profile::Mcp13).is_empty());
     assert!(!mcp.registered_codons().iter().any(|c| c == "pl"));
     assert_eq!(mcp.registered_codons().len(), 13);
     cleanup(&dir_full);
@@ -210,11 +296,22 @@ fn full36_registers_pl_and_mcp13_does_not() {
 
 #[test]
 fn full36_refuses_without_wreck_seal_key() {
+    // Estate build: seal key required, refusal names it. Client
+    // build: no wg/wp to seal, Full36 composes without a key and
+    // wg/wp/ts are unavailable/DENY (wave11 client boundary).
     let dir = tmpdir("wg-nokey");
     let mut cfg = config(&dir, Profile::Full36);
     cfg.wreck_seal_key = None;
-    let err = build_production_host(cfg).err().expect("must refuse");
-    assert!(err.contains("wreck_seal_key"), "{err}");
+    if PROPRIETARY_WRECK_ENABLED {
+        let err = build_production_host(cfg).err().expect("must refuse");
+        assert!(err.contains("wreck_seal_key"), "{err}");
+    } else {
+        let host = build_production_host(cfg).unwrap();
+        assert_eq!(host.registered_codons().len(), FULL36_CLIENT_CODON_COUNT);
+        for codon in PROPRIETARY_WRECK_CODONS {
+            assert!(!host.registered_codons().iter().any(|c| c == codon));
+        }
+    }
     let dir_mcp = tmpdir("wg-mcp13");
     let mut cfg = config(&dir_mcp, Profile::Mcp13);
     cfg.wreck_seal_key = None;

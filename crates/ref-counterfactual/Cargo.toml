@@ -1,0 +1,13 @@
+[package]
+name = "ref-counterfactual"
+version = "1.0.0"
+edition = "2021"
+description = "Reference counterfactual effects organelle (ALGOS counterfactual_effects.py port)"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+organelle-manifest = { workspace = true }
+organelle-host = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

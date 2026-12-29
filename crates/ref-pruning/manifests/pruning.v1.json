@@ -1,0 +1,47 @@
+{
+ "authority": {
+  "declared_valence": "proven",
+  "granted_capabilities": [],
+  "mutation_class": "read_only",
+  "required_capability": null
+ },
+ "codon": "dp",
+ "contracts": [
+  {
+   "description": "min(1, lam*exp(-alpha*t))",
+   "input_schema": {
+    "required": [
+     "t"
+    ],
+    "type": "object"
+   },
+   "op": "probability"
+  },
+  {
+   "description": "Keep edges where CPython Random(seed).random() >= p",
+   "input_schema": {
+    "required": [
+     "edges",
+     "t"
+    ],
+    "type": "object"
+   },
+   "op": "prune_edges"
+  }
+ ],
+ "description": "Reference decreasing-rate pruning organelle (ALGOS decreasing_pruning.py port)",
+ "name": "pruning",
+ "receipt_policy": {
+  "algorithm": "sha256",
+  "chain": true,
+  "content_addressed": true
+ },
+ "schema_version": "1",
+ "transports": [
+  "native",
+  "unix_socket",
+  "mcp",
+  "rest"
+ ],
+ "version": "1.0.0"
+}

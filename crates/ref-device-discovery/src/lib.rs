@@ -353,30 +353,14 @@ pub fn select_device(
 // only — no cryptography lives here.
 // ---------------------------------------------------------------------------
 
-/// Canonical JSON rendering of `v`: object keys sorted recursively.
-pub fn canonical_json(v: &Value) -> String {
-    match v {
-        Value::Object(m) => {
-            let mut keys: Vec<&String> = m.keys().collect();
-            keys.sort();
-            let parts: Vec<String> = keys
-                .iter()
-                .map(|k| {
-                    format!(
-                        "{}:{}",
-                        serde_json::to_string(k).unwrap(),
-                        canonical_json(&m[*k])
-                    )
-                })
-                .collect();
-            format!("{{{}}}", parts.join(","))
-        }
-        Value::Array(a) => {
-            let parts: Vec<String> = a.iter().map(canonical_json).collect();
-            format!("[{}]", parts.join(","))
-        }
-        other => serde_json::to_string(other).unwrap(),
-    }
+/// Canonical JSON rendering of `v` — shim to the ONE estate
+/// construction (`organelle_manifest::canonical_json_checked`,
+/// canon S2). Floats and u64>i64 are refused (pl rule, D2): an
+/// advertisement containing them can neither be signed nor verified.
+/// D1: bytes are the serde/pl form (`\b`/`\f`), which this crate
+/// already emitted, so no advertisement digest changes.
+pub fn canonical_json(v: &Value) -> Result<String, String> {
+    organelle_manifest::canonical_json_checked(v)
 }
 
 // ---------------------------------------------------------------------------
@@ -414,7 +398,7 @@ pub fn sign_advertisement(
     keystore: &Keystore,
     role: KeyRole,
 ) -> Result<Value, OrganelleError> {
-    let signing_input = canonical_json(body);
+    let signing_input = canonical_json(body).map_err(OrganelleError::failed)?;
     let sig: Signature = keystore
         .sign(role, signing_input.as_bytes())
         .map_err(|e| OrganelleError::failed(format!("keystore sign failed: {e}")))?;
@@ -489,7 +473,7 @@ pub fn verify_advertisement(v: &Value) -> Result<SignedAdvertisement, String> {
 
     let mut body = obj.clone();
     body.remove("signature");
-    let signing_input = canonical_json(&Value::Object(body));
+    let signing_input = canonical_json(&Value::Object(body))?;
     vk.verify(signing_input.as_bytes(), &signature)
         .map_err(|e| format!("signature verification failed: {e}"))?;
 

@@ -1,0 +1,65 @@
+{
+  "schema_version": "1",
+  "name": "gliner-fallback",
+  "codon": "gl",
+  "version": "1.0.0",
+  "description": "Reference GLiNER literal/code-entity fallback extractor (ALGOS gliner_zero_shot_extractor.py port; model backend supplied/rejected)",
+  "contracts": [
+    {
+      "op": "literal",
+      "description": "Literal label matching with offset spans",
+      "input_schema": {
+        "required": [
+          "text",
+          "labels"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "code_fallback",
+      "description": "Regex code-entity extraction",
+      "input_schema": {
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "parse_labels",
+      "description": "Parse comma labels or defaults",
+      "input_schema": {
+        "required": [],
+        "type": "object"
+      }
+    },
+    {
+      "op": "extract",
+      "description": "Fallback extract envelope (no model)",
+      "input_schema": {
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

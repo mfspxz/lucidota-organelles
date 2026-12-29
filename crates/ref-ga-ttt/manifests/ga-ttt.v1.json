@@ -1,0 +1,80 @@
+{
+  "schema_version": "1",
+  "name": "ga-ttt",
+  "codon": "gr",
+  "version": "1.0.0",
+  "description": "Reference GA-TTT rotor organelle (ALGOS ga_ttt_rotor.py port)",
+  "contracts": [
+    {
+      "op": "product",
+      "description": "Geometric/outer product + reverse",
+      "input_schema": {
+        "required": [
+          "a",
+          "b"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "apply_rotor",
+      "description": "Rotor sandwich on vector",
+      "input_schema": {
+        "required": [
+          "R",
+          "x"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "forward",
+      "description": "One hybrid TTT-GA step",
+      "input_schema": {
+        "required": [
+          "W",
+          "R",
+          "x"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "hybrid",
+      "description": "Sequence hybrid with supplied W0/R0",
+      "input_schema": {
+        "required": [
+          "x_seq",
+          "W0",
+          "R0"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "residency",
+      "description": "Dual-engine residency decision",
+      "input_schema": {
+        "required": [],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}

@@ -1,0 +1,18 @@
+[package]
+name = "router-capindex"
+version = "0.1.0"
+edition = "2021"
+license = "Unlicense"
+description = "Vendored router-capindex (registry row 182): typed capability index over the Louisiana capability registry — deterministic indexed retrieval + typed compatibility. No LLM anywhere in this crate."
+
+[features]
+membrane = ["dep:organelle-host", "dep:organelle-manifest"]
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+# 0.32 not upstream 0.37: workspace already links libsqlite3-sys 0.30
+# (rusqlite 0.32); two links="sqlite3" copies cannot co-resolve (wave8).
+rusqlite = { version = "0.32", features = ["bundled"] }
+organelle-host = { workspace = true, optional = true }
+organelle-manifest = { workspace = true, optional = true }

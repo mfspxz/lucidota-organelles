@@ -1,0 +1,76 @@
+{
+  "schema_version": "1",
+  "name": "percyphon",
+  "codon": "py",
+  "version": "1.0.0",
+  "description": "Reference Percyphon procedural entity organelle (ALGOS percyphon.py port)",
+  "contracts": [
+    {
+      "op": "scaffold",
+      "description": "128-slot procedural scaffold (coord_128 as string)",
+      "input_schema": {
+        "required": [
+          "villagers"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "curator",
+      "description": "Rank seeds by relevance bps descending",
+      "input_schema": {
+        "required": [
+          "seeds"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "expansion",
+      "description": "Concept expansion seed strings",
+      "input_schema": {
+        "required": [
+          "seed"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "relevance",
+      "description": "Relevance confidence bps of seed",
+      "input_schema": {
+        "required": [
+          "seed"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "op": "matrix_summary",
+      "description": "129x5000 matrix summary (uuid/counts/head cells)",
+      "input_schema": {
+        "required": [
+          "villagers"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "authority": {
+    "mutation_class": "read_only",
+    "declared_valence": "proven",
+    "required_capability": null,
+    "granted_capabilities": []
+  },
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "receipt_policy": {
+    "content_addressed": true,
+    "algorithm": "sha256",
+    "chain": true
+  }
+}
