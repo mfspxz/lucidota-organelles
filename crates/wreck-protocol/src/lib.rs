@@ -13,9 +13,21 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-/// A git SHA (full 40-hex). Validated on construction.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// A git SHA (full 40-hex). Validated on construction and on
+/// deserialization (wave63: derived Deserialize accepted any string
+/// and did not normalize case, so trailers carried garbage base/head).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Sha(String);
+
+impl<'de> Deserialize<'de> for Sha {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        Sha::new(&s).map_err(serde::de::Error::custom)
+    }
+}
 
 impl Sha {
     pub fn new(s: &str) -> Result<Self, String> {
@@ -42,6 +54,7 @@ pub enum ScopeItem {
 /// A semantic claim the agent makes about its change.
 /// Textual diffs say WHAT; claims say WHY it is safe/correct.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Claim {
     pub id: String,
     pub statement: String,
@@ -60,6 +73,7 @@ pub enum ClaimKind {
 
 /// Evidence backing a claim. The digest pins the artifact.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Evidence {
     pub id: String,
     pub kind: EvidenceKind,
@@ -133,6 +147,7 @@ impl ChangeStatus {
 
 /// "I propose this state transition." — the unit the governor reasons over.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ChangeClaim {
     pub change_id: String,
     pub agent_id: String,
@@ -145,6 +160,21 @@ pub struct ChangeClaim {
     pub evidence: Vec<Evidence>,
     pub dependencies: Vec<String>,
     pub status: ChangeStatus,
+}
+
+/// Bounded, non-blank, control-free text at a protocol boundary
+/// (wave63). `identity` also rejects leading/trailing whitespace, so
+/// padded spellings cannot become distinct identities.
+fn check_text(what: &str, s: &str, max: usize, identity: bool) -> Result<(), String> {
+    if s.trim().is_empty()
+        || s.len() > max
+        || s.chars()
+            .any(|c| c.is_control() && (identity || (c != '\n' && c != '\t')))
+        || (identity && s.trim() != s)
+    {
+        return Err(format!("wreck-protocol: invalid {what} {:?}", s));
+    }
+    Ok(())
 }
 
 impl ChangeClaim {
@@ -178,6 +208,9 @@ impl ChangeClaim {
         intent: &str,
     ) -> Result<Self, String> {
         Self::validate_change_id(change_id)?;
+        check_text("agent_id", agent_id, 256, true)?;
+        check_text("task_id", task_id, 256, true)?;
+        check_text("intent", intent, 4096, false)?;
         Ok(ChangeClaim {
             change_id: change_id.to_string(),
             agent_id: agent_id.to_string(),
@@ -203,15 +236,83 @@ impl ChangeClaim {
         )
     }
 
-    /// Parse the first `Wreck-Claim:` trailer from a commit message.
-    /// The change_id is re-validated here: the trailer is agent-influenced
-    /// input, so an invalid id rejects the whole claim (returns None).
+    /// Full boundary validation of a claim's fields (wave63): bounded
+    /// non-blank identities/text, unique claim/evidence ids, valid
+    /// unique non-self dependencies. Status is not checked here;
+    /// `from_trailer` additionally requires Proposed.
+    pub fn validate(&self) -> Result<(), String> {
+        Self::validate_change_id(&self.change_id)?;
+        check_text("agent_id", &self.agent_id, 256, true)?;
+        check_text("task_id", &self.task_id, 256, true)?;
+        check_text("intent", &self.intent, 4096, false)?;
+        if self.scope.len() > 10_000
+            || self.claims.len() > 10_000
+            || self.evidence.len() > 10_000
+            || self.dependencies.len() > 10_000
+        {
+            return Err("wreck-protocol: claim lists exceed 10000 entries".into());
+        }
+        for item in &self.scope {
+            let text = match item {
+                ScopeItem::File { path } => path,
+                ScopeItem::Symbol { name } => name,
+                ScopeItem::Contract { id } => id,
+            };
+            check_text("scope item", text, 1024, false)?;
+        }
+        let mut ids = std::collections::HashSet::new();
+        for c in &self.claims {
+            check_text("claim id", &c.id, 256, true)?;
+            check_text("claim statement", &c.statement, 4096, false)?;
+            match &c.kind {
+                ClaimKind::PassesInvariant { invariant } => {
+                    check_text("invariant", invariant, 256, false)?
+                }
+                ClaimKind::NoPolicyViolation { policy } => {
+                    check_text("policy", policy, 256, false)?
+                }
+                ClaimKind::Custom { label } => check_text("claim label", label, 256, false)?,
+                _ => {}
+            }
+            if !ids.insert(c.id.as_str()) {
+                return Err(format!("wreck-protocol: duplicate claim id {:?}", c.id));
+            }
+        }
+        let mut ids = std::collections::HashSet::new();
+        for e in &self.evidence {
+            check_text("evidence id", &e.id, 256, true)?;
+            check_text("evidence reference", &e.reference, 1024, false)?;
+            check_text("evidence digest", &e.digest, 256, true)?;
+            if !ids.insert(e.id.as_str()) {
+                return Err(format!("wreck-protocol: duplicate evidence id {:?}", e.id));
+            }
+        }
+        let mut deps = std::collections::HashSet::new();
+        for d in &self.dependencies {
+            Self::validate_change_id(d)?;
+            if d == &self.change_id || !deps.insert(d.as_str()) {
+                return Err(format!("wreck-protocol: invalid dependency {:?}", d));
+            }
+        }
+        Ok(())
+    }
+
+    /// Parse the `Wreck-Claim:` trailer from a commit message.
+    /// The trailer is agent-influenced input: exactly one trailer line
+    /// must be present (wave63: the first silently won), the claim
+    /// must pass `validate`, and its status must be Proposed — a
+    /// trailer cannot arrive already MERGED/ELIGIBLE.
     pub fn from_trailer(msg: &str) -> Option<Self> {
-        msg.lines()
-            .filter_map(|l| l.strip_prefix("Wreck-Claim:"))
-            .next()
-            .and_then(|j| serde_json::from_str(j.trim()).ok())
-            .and_then(|c: Self| Self::validate_change_id(&c.change_id).ok().map(|_| c))
+        let mut trailers = msg.lines().filter_map(|l| l.strip_prefix("Wreck-Claim:"));
+        let json = trailers.next()?;
+        if trailers.next().is_some() {
+            return None;
+        }
+        let claim: Self = serde_json::from_str(json.trim()).ok()?;
+        if claim.status != ChangeStatus::Proposed || claim.validate().is_err() {
+            return None;
+        }
+        Some(claim)
     }
 
     /// Forward-only transition. Errors on any backward or skipped step.
@@ -248,6 +349,7 @@ pub enum Verdict {
 /// never bolted onto the receipt afterwards (that would invalidate the
 /// payload_hash/seal; see the stale-hash guard in DecisionRecord::seal).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MergeRecord {
     pub merge_sha: Sha,
     pub port: String,
@@ -274,6 +376,7 @@ pub enum ProvenanceKind {
 /// never from agent declarations (the claim carries no provenance field,
 /// and nothing the agent writes is parsed for entries).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProvenanceEntry {
     pub kind: ProvenanceKind,
     pub id: String,
@@ -309,6 +412,7 @@ pub fn blob_provenance_entry(id: &str, bytes: &[u8]) -> ProvenanceEntry {
 
 /// A conflict discovered by the change graph.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConflictRef {
     pub with_change: String,
     pub kind: ConflictKind,
@@ -325,6 +429,7 @@ pub enum ConflictKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PolicyResult {
     pub pass: bool,
     pub rule: String,
@@ -332,6 +437,7 @@ pub struct PolicyResult {
 
 /// The machine-verifiable review record. Replaces "LGTM".
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DecisionRecord {
     pub change_id: String,
     pub verdict: Verdict,
@@ -379,6 +485,35 @@ impl DecisionRecord {
         policy: PolicyResult,
         parent_decision: &str,
     ) -> Result<Self, String> {
+        // Vacuous/blank verdicts and identities are not sealed (wave63).
+        ChangeClaim::validate_change_id(&change.change_id)?;
+        match &verdict {
+            Verdict::Accept => {}
+            Verdict::Reject { reason, rule } => {
+                check_text("reject reason", reason, 4096, false)?;
+                check_text("reject rule", rule, 256, false)?;
+            }
+            Verdict::NeedsRebase { onto } => {
+                Sha::new(onto)?;
+            }
+            Verdict::Blocked { by } => {
+                if by.is_empty() {
+                    return Err("wreck-protocol: Blocked verdict with empty by".into());
+                }
+                for b in by {
+                    check_text("blocked by", b, 256, true)?;
+                }
+            }
+        }
+        check_text("policy rule", &policy.rule, 256, false)?;
+        for entry in canon.iter().chain(contracts.iter()) {
+            check_text("canon/contract entry", entry, 256, true)?;
+        }
+        for c in &conflicts {
+            check_text("conflict with_change", &c.with_change, 256, true)?;
+            check_text("conflict detail", &c.detail, 4096, false)?;
+        }
+        check_text("parent_decision", parent_decision, 256, true)?;
         let mut rec = DecisionRecord {
             change_id: change.change_id.clone(),
             verdict,
@@ -405,6 +540,7 @@ impl DecisionRecord {
     /// merge is part of the decision: sealing a hash computed without it
     /// would leave the receipt lying about what was sealed.
     pub fn with_merge(mut self, merge_sha: Sha, port: &str) -> Result<Self, String> {
+        check_text("merge port", port, 256, true)?;
         self.merge = Some(MergeRecord {
             merge_sha,
             port: port.to_string(),
@@ -422,6 +558,10 @@ impl DecisionRecord {
     /// observations — deduping on (kind, id) alone would silently drop
     /// one side of every diff (cycle-19).
     pub fn with_provenance(mut self, entries: Vec<ProvenanceEntry>) -> Result<Self, String> {
+        for e in &entries {
+            check_text("provenance id", &e.id, 1024, false)?;
+            check_text("provenance hash", &e.hash, 256, true)?;
+        }
         for e in entries {
             if !self
                 .provenance
@@ -504,6 +644,8 @@ impl DecisionRecord {
     /// original complete_merge bug: seal-then-mutate the receipt payload)
     /// is refused here, before any envelope exists to invalidate.
     pub fn seal(&mut self, key: &[u8], actor: &str, ts: &str) -> Result<(), String> {
+        check_text("seal actor", actor, 256, true)?;
+        check_text("seal ts", ts, 256, true)?;
         let fresh = self.compute_hash()?;
         if self.decision_hash.is_empty() {
             self.decision_hash = fresh;
@@ -539,20 +681,38 @@ impl DecisionRecord {
         Ok(())
     }
 
-    /// Verify the attached envelope (signature, payload binding, seal).
-    pub fn verify_receipt(&self) -> Result<(), String> {
+    /// The record must still match what was sealed (wave63: verify
+    /// checked only the envelope, so a record mutated after sealing
+    /// still verified).
+    fn check_record_binding(&self) -> Result<(), String> {
         if self.receipt.is_empty() {
             return Err("wreck-protocol: decision is not sealed".into());
         }
+        if self.decision_hash.is_empty() || self.decision_hash != self.compute_hash()? {
+            return Err("wreck-protocol: decision_hash does not cover current record".into());
+        }
+        let sealed_hash = self
+            .receipt
+            .get("payload")
+            .and_then(|p| p.get("decision_hash"))
+            .and_then(|h| h.as_str());
+        if sealed_hash != Some(self.decision_hash.as_str()) {
+            return Err("wreck-protocol: receipt payload decision_hash mismatch".into());
+        }
+        Ok(())
+    }
+
+    /// Verify the attached envelope (signature, payload binding, seal)
+    /// and that this record is the one that was sealed.
+    pub fn verify_receipt(&self) -> Result<(), String> {
+        self.check_record_binding()?;
         pl::envelope::verify(&self.receipt)
     }
 
     /// Key-injectable receipt verification (hermetic tests; the governor
     /// passes its own key after every seal, accepted merges included).
     pub fn verify_receipt_with(&self, key: &[u8]) -> Result<(), String> {
-        if self.receipt.is_empty() {
-            return Err("wreck-protocol: decision is not sealed".into());
-        }
+        self.check_record_binding()?;
         pl::envelope::verify_with(key, &self.receipt)
     }
 }

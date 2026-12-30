@@ -10,6 +10,26 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+fn check_fields(input: &Value, allowed: &[&str], what: &str) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err(format!("{what}: object required")))?;
+    if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(err(format!("unknown field {k}")));
+    }
+    Ok(())
+}
+fn integral_u64(v: &Value) -> Option<u64> {
+    // Integral floats (2.0) from JSON producers were refused (wave63);
+    // non-integral/negative/beyond-exact-range still rejected.
+    if let Some(u) = v.as_u64() {
+        return Some(u);
+    }
+    match v.as_f64() {
+        Some(x) if x >= 0.0 && x.fract() == 0.0 && x <= 9_007_199_254_740_992.0 => Some(x as u64),
+        _ => None,
+    }
+}
 
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
     v.as_array()
@@ -103,7 +123,9 @@ pub fn bfs_distances(adj: &[Vec<u32>], src: usize, max_depth: usize) -> Vec<i64>
         }
         for &v in &adj[u] {
             let vi = v as usize;
-            if dist[vi] == -1 {
+            // Hand-built adjacency may name nodes outside the graph;
+            // skip instead of panicking (wave63).
+            if vi < n && dist[vi] == -1 {
                 dist[vi] = d + 1;
                 queue.push_back(vi);
             }
@@ -127,6 +149,11 @@ pub fn path_weight_l3_ra(deg_a: usize, deg_b: usize) -> f64 {
 
 pub fn auc_mann_whitney(pos: &[f64], neg: &[f64]) -> f64 {
     if pos.is_empty() || neg.is_empty() {
+        return f64::NAN;
+    }
+    // Non-finite scores produced a fake finite AUC; undefined -> NaN
+    // (wave63, as ref-auc wave32).
+    if pos.iter().chain(neg.iter()).any(|x| !x.is_finite()) {
         return f64::NAN;
     }
     let n_pos = pos.len();
@@ -164,11 +191,26 @@ pub fn auc_mann_whitney(pos: &[f64], neg: &[f64]) -> f64 {
     (rank_sum_pos - n_pos_f * (n_pos_f + 1.0) / 2.0) / (n_pos_f * n_neg_f)
 }
 
+/// Innermost path-iteration budget for op-level candidate generation
+/// (wave63): layered graphs reach 10^11 iterations within the n/edge
+/// caps. The direct `generate_candidates` API stays unbounded for
+/// callers who own their input size.
+pub const CANDIDATE_WORK_BUDGET: u64 = 16_000_000;
 pub fn generate_candidates(
     imp_adj: &[Vec<u32>],
     node_types: &[String],
     files: &[u32],
 ) -> Vec<ScoredCandidate> {
+    generate_candidates_budgeted(imp_adj, node_types, files, u64::MAX)
+        .expect("unbounded budget cannot trip")
+}
+fn generate_candidates_budgeted(
+    imp_adj: &[Vec<u32>],
+    node_types: &[String],
+    files: &[u32],
+    budget: u64,
+) -> Result<Vec<ScoredCandidate>, OrganelleError> {
+    let mut work: u64 = 0;
     let mut acc: HashMap<(u32, u32), (u32, f64, f64)> = HashMap::new();
     for &f in files {
         let fi = f as usize;
@@ -191,6 +233,12 @@ pub fn generate_candidates(
                     continue;
                 }
                 let nb = &imp_adj[bi];
+                work += nb.len() as u64;
+                if work > budget {
+                    return Err(err(format!(
+                        "candidates: work budget exceeded ({budget} path iterations)"
+                    )));
+                }
                 for &d in nb {
                     let di = d as usize;
                     if di >= node_types.len() || node_types[di] != "dependency" {
@@ -222,7 +270,7 @@ pub fn generate_candidates(
         })
         .collect();
     out.sort_by(|a, b| (a.file, a.dep).cmp(&(b.file, b.dep)));
-    out
+    Ok(out)
 }
 
 pub fn rank_precision_recall(
@@ -274,14 +322,21 @@ fn score_raw_l3(c: &ScoredCandidate) -> f64 {
 fn three_hop_input(
     input: &Value,
 ) -> Result<(usize, Vec<(u32, u32, u8)>, Vec<String>, Vec<u32>), OrganelleError> {
-    let n = input["n"].as_u64().ok_or_else(|| err("n required"))? as usize;
+    let n = integral_u64(&input["n"]).ok_or_else(|| err("n required"))? as usize;
     if n > 1_000_000 {
         return Err(err("n out of range"));
     }
-    let node_types = str_list(&input["node_types"])?;
-    if node_types.len() != n {
+    // Cap and length before cloning every string (wave63).
+    let nt_arr = input["node_types"]
+        .as_array()
+        .ok_or_else(|| err("string array required"))?;
+    if nt_arr.len() > 1_000_000 {
+        return Err(err("node_types: at most 1000000"));
+    }
+    if nt_arr.len() != n {
         return Err(err("node_types length must equal n"));
     }
+    let node_types = str_list(&input["node_types"])?;
     if node_types.iter().any(|t| t.len() > 64) {
         return Err(err("node_types[]: at most 64 bytes"));
     }
@@ -297,14 +352,14 @@ fn three_hop_input(
             .as_array()
             .filter(|a| a.len() == 2 || a.len() == 3)
             .ok_or_else(|| err("edge must be [a,b] or [a,b,pred]"))?;
-        match (a[0].as_u64(), a[1].as_u64()) {
+        match (integral_u64(&a[0]), integral_u64(&a[1])) {
             (Some(x), Some(y)) if (x as usize) < n && (y as usize) < n => {
                 if x != y {
                     // Absent pred defaults to 4 (imports); a present pred
                     // must be an in-range predicate id, never truncated
                     // or silently defaulted.
                     let pred = if a.len() == 3 {
-                        match a[2].as_u64() {
+                        match integral_u64(&a[2]) {
                             Some(p) if p <= 5 => p as u8,
                             _ => return Err(err("edge pred must be integer 0..=5")),
                         }
@@ -322,10 +377,13 @@ fn three_hop_input(
     let files: Vec<u32> = match input.get("files") {
         Some(v) => {
             let a = v.as_array().ok_or_else(|| err("files: array required"))?;
+            if a.len() > 1_000_000 {
+                return Err(err("files: at most 1000000"));
+            }
             let mut seen = HashSet::new();
             let mut out = Vec::new();
             for f in a {
-                match f.as_u64() {
+                match integral_u64(f) {
                     // Duplicates deduplicated: a repeated file must not
                     // double-count its 3-hop paths.
                     Some(x) if (x as usize) < n => {
@@ -358,48 +416,84 @@ fn top_by(cands: &[ScoredCandidate], score: fn(&ScoredCandidate) -> f64, k: usiz
         .collect()
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
-    if !matches!(op, "candidates" | "evaluate" | "distances") {
-        return Err(OrganelleError::not_found(format!("unknown op {op}")));
-    }
+    // Per-op allowlists (wave63): unknown/cross-op fields were ignored,
+    // so a typo'd top_k silently fell back to the default.
+    let allowed: &[&str] = match op {
+        "candidates" => &["n", "edges", "node_types", "files", "top_k"],
+        "evaluate" => &["n", "edges", "node_types", "files", "positives"],
+        "distances" => &["n", "edges", "node_types", "src", "max_depth"],
+        _ => return Err(OrganelleError::not_found(format!("unknown op {op}"))),
+    };
+    check_fields(input, allowed, op)?;
+    // Optionals validated before graph conversion/compute, so neither
+    // masks the other (wave63).
+    let top_k = match input.get("top_k") {
+        None => 10usize,
+        Some(v) => match integral_u64(v) {
+            Some(k) if (1..=10_000).contains(&k) => k as usize,
+            _ => return Err(err("top_k: integer 1..=10000 required")),
+        },
+    };
+    let src = match input.get("src") {
+        None if op == "distances" => return Err(err("src required")),
+        None => None,
+        Some(v) => Some(integral_u64(v).ok_or_else(|| err("src required"))? as usize),
+    };
+    let max_depth = match input.get("max_depth") {
+        None => 3usize,
+        Some(v) => match integral_u64(v) {
+            Some(d) if d <= 1_000_000 => d as usize,
+            _ => return Err(err("max_depth: integer 0..=1000000 required")),
+        },
+    };
+    let positives_raw: Vec<(u64, u64)> = if op == "evaluate" {
+        let arr = input["positives"]
+            .as_array()
+            .ok_or_else(|| err("positives required"))?;
+        if arr.len() > 1_000_000 {
+            return Err(err("positives: at most 1000000"));
+        }
+        let mut out = Vec::with_capacity(arr.len());
+        for p in arr {
+            let a = p
+                .as_array()
+                .filter(|a| a.len() == 2)
+                .ok_or_else(|| err("positive [file,dep]"))?;
+            match (integral_u64(&a[0]), integral_u64(&a[1])) {
+                (Some(x), Some(y)) => out.push((x, y)),
+                _ => return Err(err("positive must be node ids in range")),
+            }
+        }
+        out
+    } else {
+        Vec::new()
+    };
     let (n, edges, node_types, files) = three_hop_input(input)?;
     let pairs = undirected_pairs(&edges);
     let adj = build_adj(n, &pairs);
     match op {
         "candidates" => {
-            let cands = generate_candidates(&adj, &node_types, &files);
-            let k = match input.get("top_k") {
-                None => 10usize,
-                Some(v) => match v.as_u64() {
-                    Some(k) if (1..=10_000).contains(&k) => k as usize,
-                    _ => return Err(err("top_k: integer 1..=10000 required")),
-                },
-            };
+            let cands =
+                generate_candidates_budgeted(&adj, &node_types, &files, CANDIDATE_WORK_BUDGET)?;
             Ok(
                 serde_json::json!({"n_candidates": cands.len(), "n_files": files.len(),
-                "top_l3_norm": top_by(&cands, score_l3_norm, k),
-                "top_l3_ra": top_by(&cands, score_l3_ra, k),
-                "top_katz3": top_by(&cands, score_katz3, k),
-                "top_raw_l3": top_by(&cands, score_raw_l3, k)}),
+                "top_l3_norm": top_by(&cands, score_l3_norm, top_k),
+                "top_l3_ra": top_by(&cands, score_l3_ra, top_k),
+                "top_katz3": top_by(&cands, score_katz3, top_k),
+                "top_raw_l3": top_by(&cands, score_raw_l3, top_k)}),
             )
         }
         "evaluate" => {
-            let cands = generate_candidates(&adj, &node_types, &files);
             let mut positives: HashSet<(u32, u32)> = HashSet::new();
-            for p in input["positives"]
-                .as_array()
-                .ok_or_else(|| err("positives required"))?
-            {
-                let a = p
-                    .as_array()
-                    .filter(|a| a.len() == 2)
-                    .ok_or_else(|| err("positive [file,dep]"))?;
-                match (a[0].as_u64(), a[1].as_u64()) {
-                    (Some(x), Some(y)) if (x as usize) < n && (y as usize) < n => {
-                        positives.insert((x as u32, y as u32));
-                    }
-                    _ => return Err(err("positive must be node ids in range")),
+            for (x, y) in positives_raw {
+                if (x as usize) < n && (y as usize) < n {
+                    positives.insert((x as u32, y as u32));
+                } else {
+                    return Err(err("positive must be node ids in range"));
                 }
             }
+            let cands =
+                generate_candidates_budgeted(&adj, &node_types, &files, CANDIDATE_WORK_BUDGET)?;
             // AUC is undefined without both classes; reject rather than
             // emitting NaN (serialized as JSON null).
             let n_pos_in = cands
@@ -442,17 +536,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "n_positives": positives.len(), "models": evals}))
         }
         "distances" => {
-            let src = input["src"].as_u64().ok_or_else(|| err("src required"))? as usize;
+            let src = src.ok_or_else(|| err("src required"))?;
             if src >= n {
                 return Err(err("src out of range"));
             }
-            let max_depth = match input.get("max_depth") {
-                None => 3usize,
-                Some(v) => match v.as_u64() {
-                    Some(d) if d <= 1_000_000 => d as usize,
-                    _ => return Err(err("max_depth: integer 0..=1000000 required")),
-                },
-            };
             let dist = bfs_distances(&adj, src, max_depth);
             let mut hist = std::collections::BTreeMap::new();
             for &d in &dist {
@@ -478,7 +565,7 @@ pub fn manifest() -> OrganelleManifest {
                 description:
                     "A24-A28 3-hop candidates scored L3-norm/L3-RA/Katz-3/raw; top_k optional"
                         .to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["n","edges","node_types"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n","edges","node_types"],"properties":{"n":{"type":"integer"},"edges":{"type":"array","maxItems":1000000},"node_types":{"type":"array","maxItems":1000000},"files":{"type":"array","maxItems":1000000},"top_k":{"type":"integer"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
@@ -486,7 +573,7 @@ pub fn manifest() -> OrganelleManifest {
                 op: "evaluate".to_string(),
                 description: "Precision/recall@k + AUC per 3-hop model vs supplied positives"
                     .to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["n","edges","node_types","positives"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n","edges","node_types","positives"],"properties":{"n":{"type":"integer"},"edges":{"type":"array","maxItems":1000000},"node_types":{"type":"array","maxItems":1000000},"files":{"type":"array","maxItems":1000000},"positives":{"type":"array","maxItems":1000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
@@ -494,7 +581,7 @@ pub fn manifest() -> OrganelleManifest {
                 op: "distances".to_string(),
                 description: "A28 BFS distances from src, max_depth optional (default 3)"
                     .to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["n","edges","node_types","src"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n","edges","node_types","src"],"properties":{"n":{"type":"integer"},"edges":{"type":"array","maxItems":1000000},"node_types":{"type":"array","maxItems":1000000},"src":{"type":"integer"},"max_depth":{"type":"integer"}}}),
                 mutation_class: None,
                 required_capability: None,
             },

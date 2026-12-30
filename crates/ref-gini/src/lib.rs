@@ -9,9 +9,17 @@ use organelle_manifest::{
 use serde_json::Value;
 use std::sync::Arc;
 
-#[allow(dead_code)]
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
+}
+fn check_fields(input: &Value, allowed: &[&str], what: &str) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err(format!("{what}: object required")))?;
+    if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(err(format!("unknown field {k}")));
+    }
+    Ok(())
 }
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
@@ -21,6 +29,18 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     }
     a.iter()
         .map(|x| {
+            // Integers beyond 2^53 round through f64; reject rather
+            // than silently accept the rounded value (wave63, as auc).
+            if let Some(u) = x.as_u64() {
+                if u > (1u64 << 53) {
+                    return Err(err("integer beyond exact f64 range"));
+                }
+            }
+            if let Some(i) = x.as_i64() {
+                if i.unsigned_abs() > (1u64 << 53) {
+                    return Err(err("integer beyond exact f64 range"));
+                }
+            }
             x.as_f64()
                 .filter(|f| f.is_finite())
                 .ok_or_else(|| err("finite numbers required"))
@@ -92,9 +112,7 @@ pub fn gini_coefficient(values: &[f64]) -> Result<f64, OrganelleError> {
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "gini" => {
-            if !input.is_object() {
-                return Err(err("input object required"));
-            }
+            check_fields(input, &["values"], "gini")?;
             let xs = f64_list(&input["values"])?;
             Ok(serde_json::json!({"gini": gini_coefficient(&xs)?, "n": xs.len()}))
         }
@@ -113,7 +131,7 @@ pub fn manifest() -> OrganelleManifest {
         contracts: vec![Contract {
             op: "gini".to_string(),
             description: "Gini inequality coefficient of non-negative values".to_string(),
-            input_schema: serde_json::json!({"type":"object","required":["values"]}),
+            input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["values"],"properties":{"values":{"type":"array","maxItems":1000000}}}),
             mutation_class: None,
             required_capability: None,
         }],

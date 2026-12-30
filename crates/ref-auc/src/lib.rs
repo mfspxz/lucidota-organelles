@@ -9,11 +9,22 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+fn check_fields(input: &Value, allowed: &[&str], what: &str) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err(format!("{what}: object required")))?;
+    if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(err(format!("unknown field {k}")));
+    }
+    Ok(())
+}
 
 /// Mann–Whitney AUC with average ranks for ties. NaN when either side is empty.
 pub const MAX_SIDE: usize = 1_000_000;
 pub fn auc_mann_whitney(pos: &[f64], neg: &[f64]) -> f64 {
-    if pos.is_empty() || neg.is_empty() {
+    if pos.is_empty() || neg.is_empty() || pos.len() > MAX_SIDE || neg.len() > MAX_SIDE {
+        // Over-cap sides are undefined -> NaN, like empty (wave63: the
+        // direct API allocated pos+neg unbounded; the op already capped).
         return f64::NAN;
     }
     // Non-finite scores: NaN tie-grouping never advanced (infinite loop)
@@ -51,16 +62,19 @@ pub fn auc_mann_whitney(pos: &[f64], neg: &[f64]) -> f64 {
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "auc" => {
-            if !input.is_object() {
-                return Err(err("input object required"));
-            }
-            let get = |k: &str| -> Result<Vec<f64>, OrganelleError> {
+            check_fields(input, &["pos", "neg"], "auc")?;
+            // Both caps before any element conversion, so a mistyped
+            // element cannot mask an over-cap side (wave63).
+            for k in ["pos", "neg"] {
                 let a = input[k]
                     .as_array()
                     .ok_or_else(|| err(format!("{k} required")))?;
                 if a.len() > MAX_SIDE {
                     return Err(err(format!("{k} out of range")));
                 }
+            }
+            let get = |k: &str| -> Result<Vec<f64>, OrganelleError> {
+                let a = input[k].as_array().unwrap();
                 a.iter()
                     .map(|v| {
                         // Integers beyond 2^53 round through f64 and can
@@ -103,7 +117,7 @@ pub fn manifest() -> OrganelleManifest {
         contracts: vec![Contract {
             op: "auc".to_string(),
             description: "Mann-Whitney AUC, average ranks for ties".to_string(),
-            input_schema: serde_json::json!({"type":"object","required":["pos","neg"]}),
+            input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["pos","neg"],"properties":{"pos":{"type":"array","maxItems":1000000},"neg":{"type":"array","maxItems":1000000}}}),
             mutation_class: None,
             required_capability: None,
         }],

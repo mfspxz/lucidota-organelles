@@ -10,6 +10,26 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+fn check_fields(input: &Value, allowed: &[&str], what: &str) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err(format!("{what}: object required")))?;
+    if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(err(format!("unknown field {k}")));
+    }
+    Ok(())
+}
+fn integral_u64(v: &Value) -> Option<u64> {
+    // Integral floats (2.0) from JSON producers were refused (wave63);
+    // non-integral/negative/beyond-exact-range still rejected.
+    if let Some(u) = v.as_u64() {
+        return Some(u);
+    }
+    match v.as_f64() {
+        Some(x) if x >= 0.0 && x.fract() == 0.0 && x <= 9_007_199_254_740_992.0 => Some(x as u64),
+        _ => None,
+    }
+}
 
 // ---- Graph shim: same fields/methods the ported code uses, built from
 // explicit (n, edges[, node_types, type_names, node_ids]) input. ----
@@ -82,7 +102,7 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
     if !input.is_object() {
         return Err(err("input object required"));
     }
-    let n = input["n"].as_u64().ok_or_else(|| err("n required"))? as usize;
+    let n = integral_u64(&input["n"]).ok_or_else(|| err("n required"))? as usize;
     if n > 1_000_000 {
         return Err(err("n out of range"));
     }
@@ -98,11 +118,11 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
             .as_array()
             .filter(|a| a.len() == 2 || a.len() == 3)
             .ok_or_else(|| err("edge must be [a,b] or [a,b,pred]"))?;
-        let (x, y) = (a[0].as_u64(), a[1].as_u64());
+        let (x, y) = (integral_u64(&a[0]), integral_u64(&a[1]));
         // Present pred must be an exact u8: mistyped/truncated values were
         // silently defaulted to 0 / wrapped modulo 256 (wave32).
         let p = if a.len() == 3 {
-            a[2].as_u64()
+            integral_u64(&a[2])
                 .filter(|p| *p <= 255)
                 .ok_or_else(|| err("pred must be integer 0..=255"))? as u8
         } else {
@@ -132,7 +152,7 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
             }
             a.iter()
                 .map(|v| {
-                    v.as_u64()
+                    integral_u64(v)
                         .filter(|t| *t <= 255)
                         .map(|t| t as u8)
                         .ok_or_else(|| err("node_types must be integers 0..=255"))
@@ -147,24 +167,32 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
             if a.len() != n {
                 return Err(err("node_ids length must equal n"));
             }
-            a.iter()
+            let ids: Vec<String> = a
+                .iter()
                 .map(|v| {
                     v.as_str()
                         .filter(|s| s.len() <= 256)
                         .map(|s| s.to_string())
                         .ok_or_else(|| err("node_ids must be strings <=256 bytes"))
                 })
-                .collect::<Result<_, _>>()?
+                .collect::<Result<_, _>>()?;
+            // Duplicate/padded/blank/control ids made predict rows and
+            // their edge_stable_id indistinguishable (wave63). Internal
+            // spaces remain legitimate identities.
+            let mut seen = std::collections::HashSet::new();
+            for id in &ids {
+                if id.trim() != id.as_str()
+                    || id.is_empty()
+                    || id.chars().any(|c| c.is_control())
+                    || !seen.insert(id.as_str())
+                {
+                    return Err(err("node_ids must be unique canonical ids"));
+                }
+            }
+            ids
         }
     };
-    let nodes = (0..n)
-        .map(|i| NodeMeta {
-            id: ids.get(i).cloned().unwrap_or_else(|| i.to_string()),
-            graph: 0,
-            type_id: types.get(i).copied().unwrap_or(0),
-            status: String::new(),
-        })
-        .collect();
+    let type_names_supplied = input.get("type_names").is_some();
     let type_names: Vec<String> = match input.get("type_names") {
         None => vec!["?".to_string()],
         Some(v) => {
@@ -184,6 +212,20 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
                 .collect::<Result<_, _>>()?
         }
     };
+    // A type_id beyond the supplied type_names silently resolved to
+    // "?" downstream; reject when type_names was supplied (wave63).
+    // Absent type_names keeps the historical default.
+    if type_names_supplied && types.iter().any(|t| (*t as usize) >= type_names.len()) {
+        return Err(err("node_types: type_id beyond type_names"));
+    }
+    let nodes = (0..n)
+        .map(|i| NodeMeta {
+            id: ids.get(i).cloned().unwrap_or_else(|| i.to_string()),
+            graph: 0,
+            type_id: types.get(i).copied().unwrap_or(0),
+            status: String::new(),
+        })
+        .collect();
     let mut und_typed: Vec<Vec<(u32, u8)>> = vec![Vec::new(); n];
     for &(s, o, p) in &edges {
         und_typed[s as usize].push((o, p));
@@ -401,7 +443,12 @@ fn scores(adj: &[Vec<u32>], a: usize, b: usize) -> (f64, f64, f64, usize) {
 
 /// Generate 2-hop candidate pairs (non-adjacent) with degree + total caps.
 /// Returns (candidates, skipped_hub_pairs, truncated).
+/// Inner-iteration budget for candidate generation (wave63): the
+/// degree/total caps alone admitted sum-of-squared-degrees work in the
+/// billions at the edge cap. Over-budget stops and reports truncated.
+pub const CANDIDATE_WORK_BUDGET: u64 = 16_000_000;
 fn candidates(adj: &[Vec<u32>], rng: &mut Rng) -> (Vec<(u32, u32)>, u64, bool) {
+    let mut work: u64 = 0;
     let n = adj.len();
     let mut set: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
     let mut skipped: u64 = 0;
@@ -419,6 +466,10 @@ fn candidates(adj: &[Vec<u32>], rng: &mut Rng) -> (Vec<(u32, u32)>, u64, bool) {
             if adj[v].len() > CAND_DEGREE_CAP {
                 skipped += 1;
                 continue;
+            }
+            work += adj[v].len() as u64;
+            if work > CANDIDATE_WORK_BUDGET {
+                return (set.into_iter().collect(), skipped, true);
             }
             for &w in &adj[v] {
                 let w = w as usize;
@@ -678,14 +729,50 @@ pub fn predict(g: &Graph, seed: u64, date: &str, run_id: &str) -> Vec<PredictedL
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     // Unknown op answers not_found before parsing the payload (wave32).
-    if !matches!(op, "scores" | "candidates" | "evaluate" | "predict") {
-        return Err(OrganelleError::not_found(format!("unknown op {op}")));
-    }
-    let g = graph_from_input(input)?;
+    // Per-op allowlists (wave63): cross-op/unknown fields were ignored.
+    let graph_fields = ["n", "edges", "node_types", "type_names", "node_ids"];
+    let allowed: Vec<&str> = match op {
+        "scores" => graph_fields.iter().copied().chain(["pairs"]).collect(),
+        "candidates" => graph_fields
+            .iter()
+            .copied()
+            .chain(["seed", "sample_cap"])
+            .collect(),
+        "evaluate" => graph_fields.iter().copied().chain(["seed"]).collect(),
+        "predict" => graph_fields
+            .iter()
+            .copied()
+            .chain(["seed", "date", "run_id"])
+            .collect(),
+        _ => return Err(OrganelleError::not_found(format!("unknown op {op}"))),
+    };
+    check_fields(input, &allowed, op)?;
+    // Optionals validated before graph conversion/compute, so neither
+    // masks the other (wave63; sample_cap was checked after candidate
+    // generation).
     let seed = match input.get("seed") {
         None => 0x5EED,
-        Some(v) => v.as_u64().ok_or_else(|| err("seed must be u64"))?,
+        Some(v) => integral_u64(v).ok_or_else(|| err("seed must be u64"))?,
     };
+    let sample_cap = match input.get("sample_cap") {
+        None => 20usize,
+        Some(v) => integral_u64(v)
+            .filter(|c| *c <= 10_000)
+            .ok_or_else(|| err("sample_cap must be integer 0..=10000"))?
+            as usize,
+    };
+    let opt_str = |k: &str| -> Result<&str, OrganelleError> {
+        match input.get(k) {
+            None => Ok("unspecified"),
+            Some(v) => v
+                .as_str()
+                .filter(|s| s.len() <= 64)
+                .ok_or_else(|| err(format!("{k} must be string <=64 bytes"))),
+        }
+    };
+    let date = opt_str("date")?;
+    let run_id = opt_str("run_id")?;
+    let g = graph_from_input(input)?;
     match op {
         "scores" => {
             let pairs = undirected_pairs(&g);
@@ -697,16 +784,22 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if pair_arr.len() > 10_000 {
                 return Err(err("pairs out of range"));
             }
+            let mut seen_pairs = std::collections::HashSet::new();
             for p in pair_arr {
                 let a = p
                     .as_array()
                     .filter(|a| a.len() == 2)
                     .ok_or_else(|| err("pair [a,b]"))?;
-                let (x, y) = (a[0].as_u64(), a[1].as_u64());
+                let (x, y) = (integral_u64(&a[0]), integral_u64(&a[1]));
                 match (x, y) {
                     (Some(x), Some(y))
                         if x != y && (x as usize) < g.n_nodes() && (y as usize) < g.n_nodes() =>
                     {
+                        // Duplicate pairs (either order) duplicated rows.
+                        let key = if x < y { (x, y) } else { (y, x) };
+                        if !seen_pairs.insert(key) {
+                            return Err(err("pairs must not contain duplicates"));
+                        }
                         let (cn, aa, ra, ncn) = scores(&adj, x as usize, y as usize);
                         out.push(serde_json::json!({"a": x, "b": y, "cn": cn,
                             "adamic_adar": aa, "resource_allocation": ra, "common_neighbours": ncn,
@@ -723,14 +816,6 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let mut rng = Rng::new(seed);
             let (mut cands, skipped, truncated) = candidates(&adj, &mut rng);
             cands.sort_unstable();
-            let sample_cap = match input.get("sample_cap") {
-                None => 20usize,
-                Some(v) => v
-                    .as_u64()
-                    .filter(|c| *c <= 10_000)
-                    .ok_or_else(|| err("sample_cap must be integer 0..=10000"))?
-                    as usize,
-            };
             let sample: Vec<Value> = cands
                 .iter()
                 .take(sample_cap)
@@ -757,17 +842,6 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(v)
         }
         "predict" => {
-            let opt_str = |k: &str| -> Result<&str, OrganelleError> {
-                match input.get(k) {
-                    None => Ok("unspecified"),
-                    Some(v) => v
-                        .as_str()
-                        .filter(|s| s.len() <= 64)
-                        .ok_or_else(|| err(format!("{k} must be string <=64 bytes"))),
-                }
-            };
-            let date = opt_str("date")?;
-            let run_id = opt_str("run_id")?;
             let preds = predict(&g, seed, date, run_id);
             Ok(
                 serde_json::json!({"predictions": serde_json::to_value(&preds).unwrap(),
@@ -790,7 +864,7 @@ pub fn manifest() -> OrganelleManifest {
                 op: "scores".to_string(),
                 description: "A10 CN/Adamic-Adar/resource-allocation for explicit pairs"
                     .to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["n","edges","pairs"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n","edges","pairs"],"properties":{"n":{"type":"integer"},"edges":{"type":"array","maxItems":1000000},"node_types":{"type":"array"},"type_names":{"type":"array","maxItems":256},"node_ids":{"type":"array"},"pairs":{"type":"array","maxItems":10000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
@@ -798,7 +872,7 @@ pub fn manifest() -> OrganelleManifest {
                 op: "candidates".to_string(),
                 description: "A11 hub-capped 2-hop candidate generation; seed/sample_cap optional"
                     .to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["n","edges"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n","edges"],"properties":{"n":{"type":"integer"},"edges":{"type":"array","maxItems":1000000},"node_types":{"type":"array"},"type_names":{"type":"array","maxItems":256},"node_ids":{"type":"array"},"seed":{"type":"integer"},"sample_cap":{"type":"integer"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
@@ -807,7 +881,7 @@ pub fn manifest() -> OrganelleManifest {
                 description:
                     "Stratified 10% holdout eval: AUC + precision@k per model; seed optional"
                         .to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["n","edges"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n","edges"],"properties":{"n":{"type":"integer"},"edges":{"type":"array","maxItems":1000000},"node_types":{"type":"array"},"type_names":{"type":"array","maxItems":256},"node_ids":{"type":"array"},"seed":{"type":"integer"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
@@ -816,7 +890,7 @@ pub fn manifest() -> OrganelleManifest {
                 description:
                     "Top-200 per model PREDICTED_LINK hypotheses; seed/date/run_id optional"
                         .to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["n","edges"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n","edges"],"properties":{"n":{"type":"integer"},"edges":{"type":"array","maxItems":1000000},"node_types":{"type":"array"},"type_names":{"type":"array","maxItems":256},"node_ids":{"type":"array"},"seed":{"type":"integer"},"date":{"type":"string"},"run_id":{"type":"string"}}}),
                 mutation_class: None,
                 required_capability: None,
             },

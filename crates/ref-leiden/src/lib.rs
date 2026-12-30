@@ -10,6 +10,26 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+fn check_fields(input: &Value, allowed: &[&str], what: &str) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err(format!("{what}: object required")))?;
+    if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(err(format!("unknown field {k}")));
+    }
+    Ok(())
+}
+fn integral_u64(v: &Value) -> Option<u64> {
+    // Integral floats (2.0) from JSON producers were refused (wave63);
+    // non-integral/negative/beyond-exact-range still rejected.
+    if let Some(u) = v.as_u64() {
+        return Some(u);
+    }
+    match v.as_f64() {
+        Some(x) if x >= 0.0 && x.fract() == 0.0 && x <= 9_007_199_254_740_992.0 => Some(x as u64),
+        _ => None,
+    }
+}
 
 // ---- Graph shim: same fields/methods the ported code uses, built from
 // explicit (n, edges[, node_types, type_names, node_ids]) input. ----
@@ -59,7 +79,7 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
     if !input.is_object() {
         return Err(err("input object required"));
     }
-    let n = input["n"].as_u64().ok_or_else(|| err("n required"))? as usize;
+    let n = integral_u64(&input["n"]).ok_or_else(|| err("n required"))? as usize;
     if n > 1_000_000 {
         return Err(err("n out of range"));
     }
@@ -75,11 +95,11 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
             .as_array()
             .filter(|a| a.len() == 2 || a.len() == 3)
             .ok_or_else(|| err("edge must be [a,b] or [a,b,pred]"))?;
-        let (x, y) = (a[0].as_u64(), a[1].as_u64());
+        let (x, y) = (integral_u64(&a[0]), integral_u64(&a[1]));
         // Present pred must be an exact u8: mistyped/truncated values were
         // silently defaulted to 0 / wrapped modulo 256 (wave32).
         let p = if a.len() == 3 {
-            a[2].as_u64()
+            integral_u64(&a[2])
                 .filter(|p| *p <= 255)
                 .ok_or_else(|| err("pred must be integer 0..=255"))? as u8
         } else {
@@ -109,7 +129,7 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
             }
             a.iter()
                 .map(|v| {
-                    v.as_u64()
+                    integral_u64(v)
                         .filter(|t| *t <= 255)
                         .map(|t| t as u8)
                         .ok_or_else(|| err("node_types must be integers 0..=255"))
@@ -134,14 +154,7 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
                 .collect::<Result<_, _>>()?
         }
     };
-    let nodes = (0..n)
-        .map(|i| NodeMeta {
-            id: ids.get(i).cloned().unwrap_or_else(|| i.to_string()),
-            graph: 0,
-            type_id: types.get(i).copied().unwrap_or(0),
-            status: String::new(),
-        })
-        .collect();
+    let type_names_supplied = input.get("type_names").is_some();
     let type_names: Vec<String> = match input.get("type_names") {
         None => vec!["?".to_string()],
         Some(v) => {
@@ -161,6 +174,20 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
                 .collect::<Result<_, _>>()?
         }
     };
+    // A type_id beyond the supplied type_names silently resolved to
+    // "?" downstream; reject when type_names was supplied (wave63).
+    // Absent type_names keeps the historical default.
+    if type_names_supplied && types.iter().any(|t| (*t as usize) >= type_names.len()) {
+        return Err(err("node_types: type_id beyond type_names"));
+    }
+    let nodes = (0..n)
+        .map(|i| NodeMeta {
+            id: ids.get(i).cloned().unwrap_or_else(|| i.to_string()),
+            graph: 0,
+            type_id: types.get(i).copied().unwrap_or(0),
+            status: String::new(),
+        })
+        .collect();
     let mut und_typed: Vec<Vec<(u32, u8)>> = vec![Vec::new(); n];
     for &(s, o, p) in &edges {
         und_typed[s as usize].push((o, p));
@@ -555,6 +582,20 @@ pub fn leiden(g: &Graph, gamma: f64, seed: u64) -> LeidenResult {
     };
     let t0 = std::time::Instant::now();
     let n = g.n_nodes();
+    // Inconsistent public Graph (adjacency length mismatch or neighbour
+    // out of range) panicked in local_move; fall back to singletons
+    // (wave63, as quality() wave32).
+    if g.und_simple.len() != n || g.und_simple.iter().flatten().any(|&u| (u as usize) >= n) {
+        return LeidenResult {
+            membership: (0..n as u32).collect(),
+            sizes: vec![1; n],
+            modularity: 0.0,
+            rb_quality: 0.0,
+            gamma,
+            n_levels: 0,
+            seconds: t0.elapsed().as_secs_f64(),
+        };
+    }
     let mut rng = Rng::new(seed);
 
     let total_m = g.und_simple.iter().map(|v| v.len()).sum::<usize>() as f64 / 2.0;
@@ -673,19 +714,36 @@ pub fn quality(g: &Graph, membership: &[u32], gamma: f64) -> (f64, f64) {
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "leiden" => {
-            let g = graph_from_input(input)?;
-            // Present-but-mistyped gamma/seed were silently defaulted.
+            // Unknown fields were ignored (typo'd gama/sed fell back to
+            // defaults); optionals are validated before graph conversion
+            // so neither masks the other (wave63).
+            check_fields(
+                input,
+                &[
+                    "n",
+                    "edges",
+                    "node_types",
+                    "type_names",
+                    "node_ids",
+                    "gamma",
+                    "seed",
+                ],
+                "leiden",
+            )?;
             let gamma = match input.get("gamma") {
                 None => 1.0,
                 Some(v) => v
                     .as_f64()
                     .filter(|x| x.is_finite() && (0.0..=1000.0).contains(x))
+                    // Normalize -0.0 so it is not echoed back.
+                    .map(|x| x + 0.0)
                     .ok_or_else(|| err("gamma must be finite 0..=1000"))?,
             };
             let seed = match input.get("seed") {
                 None => 0x5EED,
-                Some(v) => v.as_u64().ok_or_else(|| err("seed must be u64"))?,
+                Some(v) => integral_u64(v).ok_or_else(|| err("seed must be u64"))?,
             };
+            let g = graph_from_input(input)?;
             let r = leiden(&g, gamma, seed);
             Ok(
                 serde_json::json!({"membership": r.membership, "sizes": r.sizes,
@@ -708,7 +766,7 @@ pub fn manifest() -> OrganelleManifest {
             op: "leiden".to_string(),
             description: "Leiden RB-configuration communities, undirected; gamma/seed optional"
                 .to_string(),
-            input_schema: serde_json::json!({"type":"object","required":["n","edges"]}),
+            input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n","edges"],"properties":{"n":{"type":"integer"},"edges":{"type":"array","maxItems":1000000},"node_types":{"type":"array"},"type_names":{"type":"array","maxItems":256},"node_ids":{"type":"array"},"gamma":{"type":"number"},"seed":{"type":"integer"}}}),
             mutation_class: None,
             required_capability: None,
         }],
