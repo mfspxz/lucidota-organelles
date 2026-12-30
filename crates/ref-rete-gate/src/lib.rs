@@ -54,7 +54,7 @@ fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
     v.as_array()
         .ok_or_else(|| err("matrix (array of number arrays) required"))?
         .iter()
-        .map(|r| f64_list(r))
+        .map(f64_list)
         .collect()
 }
 #[allow(dead_code)]
@@ -159,8 +159,7 @@ fn blake2b(outlen: usize, data: &[u8]) -> Vec<u8> {
             v[c] = v[c].wrapping_add(v[d]);
             v[b] = (v[b] ^ v[c]).rotate_right(63);
         }
-        for round in 0..12 {
-            let s = &B2_SIGMA[round];
+        for s in B2_SIGMA.iter().take(12) {
             g(&mut v, 0, 4, 8, 12, m[s[0]], m[s[1]]);
             g(&mut v, 1, 5, 9, 13, m[s[2]], m[s[3]]);
             g(&mut v, 2, 6, 10, 14, m[s[4]], m[s[5]]);
@@ -433,10 +432,138 @@ fn bounded_payload(payload: &Value) -> String {
     let raw = serde_json::to_string(payload).unwrap_or_default();
     raw.chars().take(8_000).collect()
 }
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn packet_obj<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    let v = input
+        .get(key)
+        .ok_or_else(|| err(format!("{key} required")))?;
+    if !v.is_object() {
+        return Err(err(format!("{key} must be an object")));
+    }
+    Ok(v)
+}
+fn opt_string(obj: &Value, key: &str) -> Result<(), OrganelleError> {
+    match obj.get(key) {
+        None => Ok(()),
+        Some(v) if v.is_string() => Ok(()),
+        Some(_) => Err(err(format!("{key} must be a string"))),
+    }
+}
+fn opt_bool(obj: &Value, key: &str) -> Result<(), OrganelleError> {
+    match obj.get(key) {
+        None => Ok(()),
+        Some(v) if v.is_boolean() => Ok(()),
+        Some(_) => Err(err(format!("{key} must be a boolean"))),
+    }
+}
+fn opt_nonneg(obj: &Value, key: &str) -> Result<(), OrganelleError> {
+    match obj.get(key) {
+        None => Ok(()),
+        Some(v) => match v.as_f64() {
+            Some(x) if x.is_finite() && x >= 0.0 => Ok(()),
+            _ => Err(err(format!("{key} must be a finite non-negative number"))),
+        },
+    }
+}
+/// Validate the packet fields this organelle reads, when present.
+/// Unknown packet fields are passthrough data and are not rejected.
+fn validate_packet(packet: &Value) -> Result<(), OrganelleError> {
+    for k in [
+        "source_path",
+        "source_ref",
+        "text_surface",
+        "epistemic_flag",
+    ] {
+        opt_string(packet, k)?;
+    }
+    opt_bool(packet, "injection_flag")?;
+    if let Some(terms) = packet.get("ontology_terms") {
+        let a = terms
+            .as_array()
+            .ok_or_else(|| err("ontology_terms must be an array"))?;
+        if a.len() > 100_000 {
+            return Err(err("ontology_terms too long"));
+        }
+        for t in a {
+            let s = t
+                .as_str()
+                .filter(|s| !s.trim().is_empty() && s.trim() == *s)
+                .ok_or_else(|| err("ontology_terms entries must be non-blank unpadded strings"))?;
+            let _ = s;
+        }
+    }
+    let activity = match packet.get("compressed_activity") {
+        None => None,
+        Some(v) if v.is_object() => Some(v),
+        Some(_) => return Err(err("compressed_activity must be an object")),
+    };
+    let payload = match packet.get("payload") {
+        None => None,
+        Some(v) if v.is_null() => None,
+        Some(v) if v.is_object() => Some(v),
+        Some(_) => return Err(err("payload must be an object")),
+    };
+    for obj in [Some(packet), activity, payload].into_iter().flatten() {
+        for k in [
+            "friction_score",
+            "error_count",
+            "dead_letter_count",
+            "keystroke_burst",
+            "mouse_delta_sum",
+            "mamba_graph_read_velocity",
+            "mamba_read_velocity",
+        ] {
+            opt_nonneg(obj, k)?;
+        }
+        for k in [
+            "mamba_graph_read_velocity_maxed",
+            "mamba_read_velocity_maxed",
+        ] {
+            opt_bool(obj, k)?;
+        }
+    }
+    if let Some(p) = payload {
+        for k in ["source_path", "mime_type", "file_type"] {
+            opt_string(p, k)?;
+        }
+        for k in ["telemetry_friction", "friction"] {
+            if let Some(v) = p.get(k) {
+                let s = v
+                    .as_str()
+                    .filter(|s| {
+                        s.trim() == *s
+                            && ["HIGH", "MEDIUM", "LOW"].contains(&s.to_uppercase().as_str())
+                    })
+                    .ok_or_else(|| err(format!("{k} must be HIGH, MEDIUM or LOW")))?;
+                let _ = s;
+            }
+        }
+    }
+    Ok(())
+}
+fn known_algorithm(name: &str) -> Result<(), OrganelleError> {
+    if registry(name).is_some() {
+        Ok(())
+    } else {
+        Err(err(format!("unknown algorithm {name}")))
+    }
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "prune" => {
-            let packet = &input["packet"];
+            check_fields(input, &["packet", "existing_paths"])?;
+            let packet = packet_obj(input, "packet")?;
+            validate_packet(packet)?;
             let ft = file_type(packet);
             let fr = friction(packet);
             let terms = ontology_set(packet);
@@ -449,7 +576,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let low = format!("{text} {}", bounded_payload(&payload)).to_lowercase();
             let mut pool: Vec<String> = Vec::new();
             let mut hits: Vec<String> = Vec::new();
-            let mut add =
+            let add =
                 |pool: &mut Vec<String>, hits: &mut Vec<String>, rule: &str, algos: &[&str]| {
                     hits.push(rule.to_string());
                     pool.extend(algos.iter().map(|s| s.to_string()));
@@ -531,8 +658,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             // valid_algorithms: existing_paths supplied (filesystem outside);
             // absent = all registry paths exist. Treelite path always valid.
-            let existing: Option<Vec<String>> =
-                input.get("existing_paths").and_then(|v| str_list(v).ok());
+            let existing: Option<Vec<String>> = match input.get("existing_paths") {
+                None => None,
+                Some(v) => Some(str_list(v)?),
+            };
             let mut valid: Vec<String> = Vec::new();
             for name in &pool {
                 if let Some((path, _, _, _)) = registry(name) {
@@ -563,9 +692,22 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "terms": terms.into_iter().collect::<Vec<_>>()}))
         }
         "plan" => {
+            check_fields(input, &["pool", "selected_algorithm", "packet"])?;
             let pool = str_list(&input["pool"])?;
+            if pool.is_empty() {
+                return Err(err("pool must be non-empty"));
+            }
+            let mut seen = std::collections::HashSet::new();
+            for a in &pool {
+                known_algorithm(a)?;
+                if !seen.insert(a.clone()) {
+                    return Err(err("pool must not contain duplicates"));
+                }
+            }
             let selected = text_of(input, "selected_algorithm")?;
-            let packet = &input["packet"];
+            known_algorithm(&selected)?;
+            let packet = packet_obj(input, "packet")?;
+            validate_packet(packet)?;
             let mut engines: Vec<String> = pool.iter().map(|a| engine_for(a).to_string()).collect();
             engines.sort();
             engines.dedup();
@@ -624,11 +766,24 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "outbound_state": "draft_only"}))
         }
         "reward" => {
-            let packet = &input["packet"];
-            let result = &input["result"];
+            check_fields(input, &["packet", "result", "runtime_ms", "algorithm"])?;
+            let packet = packet_obj(input, "packet")?;
+            validate_packet(packet)?;
+            let result = packet_obj(input, "result")?;
             let runtime_ms = num(input, "runtime_ms")?;
+            if runtime_ms < 0.0 {
+                return Err(err("runtime_ms must be non-negative"));
+            }
             let algorithm = text_of(input, "algorithm")?;
-            let mut base_facts = result["fact_markers"].as_i64().unwrap_or(0);
+            known_algorithm(&algorithm)?;
+            opt_nonneg(result, "vram_penalty")?;
+            let mut base_facts = match result.get("fact_markers") {
+                None => 0,
+                Some(v) => v
+                    .as_i64()
+                    .filter(|n| (0..=1_000_000).contains(n))
+                    .ok_or_else(|| err("fact_markers must be an integer in [0, 1000000]"))?,
+            };
             if packet["epistemic_flag"].as_str() == Some("FACT") {
                 base_facts += 1;
             }
@@ -657,15 +812,32 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "penalty_reason": reason}))
         }
         "stable_hash" => {
+            check_fields(input, &["obj"])?;
+            let obj = input.get("obj").ok_or_else(|| err("obj required"))?;
             // json.dumps(sort_keys=True, separators=(",", ":"), default=str);
             // serde_json Map is BTreeMap (sorted) in this workspace.
-            let canonical = serde_json::to_string(&input["obj"]).map_err(|e| err(e.to_string()))?;
+            let canonical = serde_json::to_string(obj).map_err(|e| err(e.to_string()))?;
+            if canonical.len() > 100_000 {
+                return Err(err("obj too large"));
+            }
             Ok(serde_json::json!({"hash": sha256_hex(&canonical),
                 "canonical": canonical}))
         }
         "execute" => {
+            check_fields(input, &["algorithm", "packet", "artifact_exists"])?;
+            opt_bool(input, "artifact_exists")?;
             let algorithm = text_of(input, "algorithm")?;
-            let packet = &input["packet"];
+            let packet = packet_obj(input, "packet")?;
+            validate_packet(packet)?;
+            if algorithm == "minhash"
+                && packet["text_surface"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim()
+                    .is_empty()
+            {
+                return Err(err("minhash requires non-empty text_surface"));
+            }
             let text = cap_text(packet["text_surface"].as_str().unwrap_or(""));
             match algorithm.as_str() {
                 "minhash" => {
@@ -736,15 +908,33 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
         }
         "bandit_update" => {
-            let d = &input["decision"];
-            let pool_len = d["algorithm_pool"].as_array().map_or(0, |a| a.len());
+            check_fields(input, &["decision"])?;
+            let d = packet_obj(input, "decision")?;
+            let context_id = text_of(d, "context_id")?;
+            if context_id.trim().is_empty() || context_id.trim() != context_id {
+                return Err(err("context_id must be non-blank and unpadded"));
+            }
+            let action_id = text_of(d, "selected_algorithm")?;
+            known_algorithm(&action_id)?;
+            let reward = num(d, "reward")?;
+            let pool = str_list(&d["algorithm_pool"])?;
+            if pool.is_empty() {
+                return Err(err("algorithm_pool must be non-empty"));
+            }
+            let mut seen = std::collections::HashSet::new();
+            for a in &pool {
+                known_algorithm(a)?;
+                if !seen.insert(a.clone()) {
+                    return Err(err("algorithm_pool must not contain duplicates"));
+                }
+            }
             Ok(serde_json::json!({
-                "context_id": d["context_id"].as_str().unwrap_or(""),
-                "action_id": d["selected_algorithm"].as_str().unwrap_or(""),
-                "reward": d["reward"].as_f64().unwrap_or(0.0),
-                "propensity": 1.0 / pool_len.max(1) as f64}))
+                "context_id": context_id,
+                "action_id": action_id,
+                "reward": if reward == 0.0 { 0.0 } else { reward },
+                "propensity": 1.0 / pool.len() as f64}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

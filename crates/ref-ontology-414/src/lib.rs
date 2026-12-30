@@ -524,12 +524,24 @@ const BLOCKS: [(&str, &[&str]); 6] = [
         ],
     ),
 ];
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "lookup" => {
+            check_fields(input, &["symbol"])?;
             let sym = text_of(input, "symbol")?;
-            if sym.trim().is_empty() {
-                return Err(err("symbol must be non-empty"));
+            if sym.trim().is_empty() || sym.trim() != sym || sym.len() > 4096 {
+                return Err(err("symbol must be non-empty, unpadded, <=4096 bytes"));
             }
             let mut idx = 0usize;
             for (name, syms) in BLOCKS {
@@ -545,9 +557,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "block": Value::Null}))
         }
         "block" => {
+            check_fields(input, &["name"])?;
             let name = text_of(input, "name")?;
-            if name.trim().is_empty() {
-                return Err(err("name must be non-empty"));
+            if name.trim().is_empty() || name.trim() != name || name.len() > 4096 {
+                return Err(err("name must be non-empty, unpadded, <=4096 bytes"));
             }
             match BLOCKS.iter().find(|(n, _)| *n == name) {
                 Some((_, syms)) => Ok(serde_json::json!({"name": name,
@@ -556,6 +569,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
         }
         "symbols" => {
+            check_fields(input, &["offset", "limit"])?;
             let all: Vec<&str> = BLOCKS.iter().flat_map(|(_, s)| s.iter().copied()).collect();
             let opt_u64 = |key: &str, default: u64| -> Result<usize, OrganelleError> {
                 match input.get(key) {
@@ -568,17 +582,21 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             };
             let offset = opt_u64("offset", 0)?;
             let limit = opt_u64("limit", 414)?;
+            if limit > all.len() {
+                return Err(err("limit exceeds total symbols"));
+            }
             let slice: Vec<&str> = all.iter().skip(offset).take(limit).copied().collect();
             Ok(serde_json::json!({"symbols": slice, "total": all.len()}))
         }
         "count" => {
+            check_fields(input, &[])?;
             let total: usize = BLOCKS.iter().map(|(_, s)| s.len()).sum();
             Ok(serde_json::json!({"symbols": total, "blocks": BLOCKS.len(),
                 "block_counts": BLOCKS.iter().map(|(n, s)|
                     serde_json::json!({"name": n, "count": s.len()}))
                     .collect::<Vec<_>>() }))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

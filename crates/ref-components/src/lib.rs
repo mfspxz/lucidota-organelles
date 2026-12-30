@@ -54,16 +54,30 @@ impl Graph {
             .unwrap_or("?")
     }
 }
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
 fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
     let n = input["n"].as_u64().ok_or_else(|| err("n required"))? as usize;
     if n > 1_000_000 {
         return Err(err("n out of range"));
     }
-    let mut edges: Vec<(u32, u32, u8)> = Vec::new();
-    for e in input["edges"]
+    let edge_arr = input["edges"]
         .as_array()
-        .ok_or_else(|| err("edges required"))?
-    {
+        .ok_or_else(|| err("edges required"))?;
+    if edge_arr.len() > 1_000_000 {
+        return Err(err("edges too long"));
+    }
+    let mut edges: Vec<(u32, u32, u8)> = Vec::new();
+    for e in edge_arr {
         let a = e
             .as_array()
             .filter(|a| a.len() == 2 || a.len() == 3)
@@ -117,8 +131,10 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
             for v in a {
                 let id = v
                     .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or_else(|| err("node_ids entries must be non-blank strings"))?;
+                    .filter(|s| !s.trim().is_empty() && s.trim() == *s && s.len() <= 4096)
+                    .ok_or_else(|| {
+                        err("node_ids entries must be non-blank unpadded strings <=4096 bytes")
+                    })?;
                 if !seen.insert(id.to_string()) {
                     return Err(err("node_ids must be unique"));
                 }
@@ -141,16 +157,28 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
             let a = v
                 .as_array()
                 .ok_or_else(|| err("type_names must be an array of strings"))?;
-            a.iter()
+            if a.is_empty() || a.len() > 256 {
+                return Err(err("type_names must have 1..=256 entries"));
+            }
+            let names = a
+                .iter()
                 .map(|v| {
                     v.as_str()
-                        .filter(|s| !s.trim().is_empty())
+                        .filter(|s| !s.trim().is_empty() && s.trim() == *s && s.len() <= 4096)
                         .map(String::from)
-                        .ok_or_else(|| err("type_names entries must be non-blank strings"))
+                        .ok_or_else(|| err("type_names entries must be non-blank unpadded strings"))
                 })
-                .collect::<Result<Vec<String>, OrganelleError>>()?
+                .collect::<Result<Vec<String>, OrganelleError>>()?;
+            let mut seen = std::collections::HashSet::new();
+            if names.iter().any(|n| !seen.insert(n.clone())) {
+                return Err(err("type_names must be unique"));
+            }
+            names
         }
     };
+    if input.get("type_names").is_some() && types.iter().any(|&t| t as usize >= type_names.len()) {
+        return Err(err("node_types entry beyond type_names"));
+    }
     let mut und_typed: Vec<Vec<(u32, u8)>> = vec![Vec::new(); n];
     for &(s, o, p) in &edges {
         und_typed[s as usize].push((o, p));
@@ -596,6 +624,18 @@ pub fn profile_components(
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "components" => {
+            check_fields(
+                input,
+                &[
+                    "n",
+                    "edges",
+                    "node_types",
+                    "node_ids",
+                    "type_names",
+                    "bridges",
+                    "top_k",
+                ],
+            )?;
             let g = graph_from_input(input)?;
             let r = connected_components_iterative(&g);
             let dist = size_distribution(&r.sizes);
@@ -605,6 +645,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     let a = v
                         .as_array()
                         .ok_or_else(|| err("bridges must be an array of [a,b] pairs"))?;
+                    if a.len() > 100_000 {
+                        return Err(err("bridges too long"));
+                    }
+                    let edge_pairs: HashSet<(u32, u32)> = g
+                        .edges
+                        .iter()
+                        .map(|&(s, o, _)| if s < o { (s, o) } else { (o, s) })
+                        .collect();
                     let mut set = HashSet::new();
                     for e in a {
                         let e = e
@@ -622,7 +670,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                             _ => return Err(err("bridge endpoint out of range")),
                         };
                         // Undirected pair: normalize endpoint order.
-                        set.insert(if x < y { (x, y) } else { (y, x) });
+                        let pair = if x < y { (x, y) } else { (y, x) };
+                        if !edge_pairs.contains(&pair) {
+                            return Err(err("bridge is not an edge in the graph"));
+                        }
+                        if !set.insert(pair) {
+                            return Err(err("duplicate bridge"));
+                        }
                     }
                     set
                 }
@@ -634,6 +688,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .ok_or_else(|| err("top_k must be a non-negative integer"))?
                     as usize,
             };
+            if top_k > 1000 || top_k.saturating_mul(g.n_nodes()) > 10_000_000 {
+                return Err(err("top_k out of range"));
+            }
             let profiles = profile_components(&g, &r.comp, &r.sizes, &bridges, top_k);
             Ok(serde_json::json!({"comp": r.comp, "sizes": r.sizes,
                 "n_singletons": r.n_singletons,

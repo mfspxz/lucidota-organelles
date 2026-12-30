@@ -77,49 +77,95 @@ impl Graph {
         hex_encode(&h.finalize())
     }
 }
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
 fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
     let n = input["n"].as_u64().ok_or_else(|| err("n required"))? as usize;
     if n > 1_000_000 {
         return Err(err("n out of range"));
     }
-    let mut edges: Vec<(u32, u32, u8)> = Vec::new();
-    for e in input["edges"]
+    let edge_arr = input["edges"]
         .as_array()
-        .ok_or_else(|| err("edges required"))?
-    {
+        .ok_or_else(|| err("edges required"))?;
+    if edge_arr.len() > 1_000_000 {
+        return Err(err("edges too long"));
+    }
+    let mut edges: Vec<(u32, u32, u8)> = Vec::new();
+    for e in edge_arr {
         let a = e
             .as_array()
             .filter(|a| a.len() == 2 || a.len() == 3)
             .ok_or_else(|| err("edge must be [a,b] or [a,b,pred]"))?;
         let (x, y) = (a[0].as_u64(), a[1].as_u64());
         let p = if a.len() == 3 {
-            a[2].as_u64().unwrap_or(0) as u8
+            a[2].as_u64()
+                .filter(|p| *p <= 255)
+                .ok_or_else(|| err("edge pred must be an integer in [0,255]"))? as u8
         } else {
             0
         };
         match (x, y) {
             (Some(x), Some(y)) if (x as usize) < n && (y as usize) < n => {
-                if x != y {
-                    edges.push((x as u32, y as u32, p));
+                if x == y {
+                    return Err(err("self-loop edge rejected"));
                 }
+                edges.push((x as u32, y as u32, p));
             }
             _ => return Err(err("edge out of range")),
         }
     }
     edges.sort_unstable();
     edges.dedup();
-    let types: Vec<u8> = input["node_types"]
-        .as_array()
-        .map(|a| a.iter().map(|v| v.as_u64().unwrap_or(0) as u8).collect())
-        .unwrap_or_default();
-    let ids: Vec<String> = input["node_ids"]
-        .as_array()
-        .map(|a| {
+    let types: Vec<u8> = match input.get("node_types") {
+        None => Vec::new(),
+        Some(v) => {
+            let a = v
+                .as_array()
+                .filter(|a| a.len() == n)
+                .ok_or_else(|| err("node_types must be an array of length n"))?;
             a.iter()
-                .map(|v| v.as_str().unwrap_or("").to_string())
-                .collect()
-        })
-        .unwrap_or_default();
+                .map(|v| {
+                    v.as_u64()
+                        .filter(|t| *t <= 255)
+                        .map(|t| t as u8)
+                        .ok_or_else(|| err("node_types entries must be integers in [0,255]"))
+                })
+                .collect::<Result<Vec<u8>, OrganelleError>>()?
+        }
+    };
+    let ids: Vec<String> = match input.get("node_ids") {
+        None => Vec::new(),
+        Some(v) => {
+            let a = v
+                .as_array()
+                .filter(|a| a.len() == n)
+                .ok_or_else(|| err("node_ids must be an array of length n"))?;
+            let mut seen = std::collections::HashSet::new();
+            let mut ids = Vec::with_capacity(n);
+            for v in a {
+                let id = v
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty() && s.trim() == *s && s.len() <= 4096)
+                    .ok_or_else(|| {
+                        err("node_ids entries must be non-blank unpadded strings <=4096 bytes")
+                    })?;
+                if !seen.insert(id.to_string()) {
+                    return Err(err("node_ids must be unique"));
+                }
+                ids.push(id.to_string());
+            }
+            ids
+        }
+    };
     let nodes = (0..n)
         .map(|i| NodeMeta {
             id: ids.get(i).cloned().unwrap_or_else(|| i.to_string()),
@@ -128,14 +174,34 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
             status: String::new(),
         })
         .collect();
-    let type_names: Vec<String> = input["type_names"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .map(|v| v.as_str().unwrap_or("?").to_string())
-                .collect()
-        })
-        .unwrap_or_else(|| vec!["?".to_string()]);
+    let type_names: Vec<String> = match input.get("type_names") {
+        None => vec!["?".to_string()],
+        Some(v) => {
+            let a = v
+                .as_array()
+                .ok_or_else(|| err("type_names must be an array of strings"))?;
+            if a.is_empty() || a.len() > 256 {
+                return Err(err("type_names must have 1..=256 entries"));
+            }
+            let names = a
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .filter(|s| !s.trim().is_empty() && s.trim() == *s && s.len() <= 4096)
+                        .map(String::from)
+                        .ok_or_else(|| err("type_names entries must be non-blank unpadded strings"))
+                })
+                .collect::<Result<Vec<String>, OrganelleError>>()?;
+            let mut seen = std::collections::HashSet::new();
+            if names.iter().any(|n| !seen.insert(n.clone())) {
+                return Err(err("type_names must be unique"));
+            }
+            names
+        }
+    };
+    if input.get("type_names").is_some() && types.iter().any(|&t| t as usize >= type_names.len()) {
+        return Err(err("node_types entry beyond type_names"));
+    }
     let mut und_typed: Vec<Vec<(u32, u8)>> = vec![Vec::new(); n];
     for &(s, o, p) in &edges {
         und_typed[s as usize].push((o, p));
@@ -157,6 +223,7 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
         und_typed,
     })
 }
+#[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
     v.as_array()
         .ok_or_else(|| err("string array required"))?
@@ -168,6 +235,7 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
         })
         .collect()
 }
+#[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
         .ok_or_else(|| err("number array required"))?
@@ -344,8 +412,7 @@ pub fn vf2_match(g: &Graph, pattern: &Pattern, cap: usize, sample_cap: usize) ->
                 }
             }
         }
-        for ci in next_ci..cands.len() {
-            let t = cands[ci];
+        for (ci, &t) in cands.iter().enumerate().skip(next_ci) {
             if t < lo || t >= hi {
                 continue;
             }
@@ -766,12 +833,21 @@ pub fn motif_time_window(g: &Graph, ts: &HashMap<u32, Vec<(String, i64)>>) -> Ti
         .iter()
         .enumerate()
         .filter(|(_, n)| docs.contains(&n.type_id))
-        .filter(|(v, _)| ts.contains_key(&(*v as u32)))
+        .filter(|(v, _)| {
+            ts.get(&(*v as u32))
+                .is_some_and(|es| es.iter().any(|(k, _)| k.starts_with("provider_")))
+        })
         .count();
 
     // Earliest provider timestamp per node (one representative time).
-    let rep_time =
-        |v: u32| -> Option<i64> { ts.get(&v).and_then(|v| v.iter().map(|(_, t)| *t).min()) };
+    let rep_time = |v: u32| -> Option<i64> {
+        ts.get(&v).and_then(|v| {
+            v.iter()
+                .filter(|(k, _)| k.starts_with("provider_"))
+                .map(|(_, t)| *t)
+                .min()
+        })
+    };
 
     let mut pairs_within = 0u64;
     let mut wedges_both = 0u64;
@@ -842,8 +918,33 @@ fn receipt_json(r: &MotifReceipt, sample_cap: usize) -> Value {
     v
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    let extra: &[&str] = match op {
+        "triangle" | "common_neighbor" | "star3" | "broker_star3" | "path_through_hub" => {
+            &["sample_cap"]
+        }
+        "broker_stats" => &["sample_cap", "top_n"],
+        "time_window" => &["sample_cap", "timestamps"],
+        _ => return Err(OrganelleError::not_found(format!("unknown op {op}"))),
+    };
+    let mut allowed: Vec<&str> = vec!["n", "edges", "node_types", "node_ids", "type_names"];
+    allowed.extend_from_slice(extra);
+    check_fields(input, &allowed)?;
+    let opt_cap = |key: &str, default: u64| -> Result<usize, OrganelleError> {
+        match input.get(key) {
+            None => Ok(default as usize),
+            Some(v) => {
+                let c = v
+                    .as_u64()
+                    .ok_or_else(|| err(format!("{key} must be a non-negative integer")))?;
+                if c > 10_000 {
+                    return Err(err(format!("{key} out of range")));
+                }
+                Ok(c as usize)
+            }
+        }
+    };
+    let sample_cap = opt_cap("sample_cap", 20)?;
     let g = graph_from_input(input)?;
-    let sample_cap = input["sample_cap"].as_u64().unwrap_or(20) as usize;
     match op {
         "triangle" => Ok(receipt_json(&motif_triangle(&g), sample_cap)),
         "common_neighbor" => Ok(receipt_json(&motif_common_neighbor(&g), sample_cap)),
@@ -851,17 +952,20 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "broker_star3" => Ok(receipt_json(&motif_broker_star3(&g), sample_cap)),
         "path_through_hub" => Ok(receipt_json(&motif_path_through_hub(&g), sample_cap)),
         "broker_stats" => {
-            let top_n = input["top_n"].as_u64().unwrap_or(10) as usize;
+            let top_n = opt_cap("top_n", 10)?;
             Ok(
                 serde_json::json!({"brokers": serde_json::to_value(broker_stats(&g, top_n)).unwrap()}),
             )
         }
         "time_window" => {
             let mut ts: HashMap<u32, Vec<(String, i64)>> = HashMap::new();
-            for t in input["timestamps"]
+            let ts_arr = input["timestamps"]
                 .as_array()
-                .ok_or_else(|| err("timestamps required"))?
-            {
+                .ok_or_else(|| err("timestamps required"))?;
+            if ts_arr.len() > 100_000 {
+                return Err(err("timestamps too long"));
+            }
+            for t in ts_arr {
                 let a = t
                     .as_array()
                     .filter(|a| a.len() == 3)
@@ -871,8 +975,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .filter(|&v| (v as usize) < g.n_nodes())
                     .ok_or_else(|| err("timestamp node out of range"))?
                     as u32;
-                let kind = a[1].as_str().unwrap_or("").to_string();
-                let epoch = a[2].as_i64().ok_or_else(|| err("epoch_secs int"))?;
+                let kind = a[1]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty() && s.trim() == *s && s.len() <= 4096)
+                    .ok_or_else(|| err("timestamp kind must be a non-blank unpadded string"))?
+                    .to_string();
+                let epoch = a[2]
+                    .as_i64()
+                    .filter(|t| t.unsigned_abs() <= 253_402_300_800)
+                    .ok_or_else(|| err("epoch_secs int in range"))?;
                 ts.entry(node).or_default().push((kind, epoch));
             }
             let r = motif_time_window(&g, &ts);

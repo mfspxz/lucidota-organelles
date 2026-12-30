@@ -258,6 +258,9 @@ fn parse_loose(raw: &str) -> Option<f64> {
             let digits: String = o[1..].chars().filter(|c| c.is_ascii_digit()).collect();
             let oh: f64 = digits[..2].parse().unwrap_or(0.0);
             let om: f64 = digits[2..].parse().unwrap_or(0.0);
+            if oh > 14.0 || om > 59.0 || (oh == 14.0 && om > 0.0) {
+                return None;
+            }
             epoch -= sign * (oh * 3600.0 + om * 60.0);
         }
     }
@@ -404,6 +407,12 @@ fn circadian(timestamps: &[f64], bins: usize, sigma: f64) -> Result<Vec<f64>, Or
     if bins == 0 {
         return Err(err("bins must be positive"));
     }
+    if !(sigma > 0.0 && sigma <= 100.0) {
+        return Err(err("sigma must be in (0, 100]"));
+    }
+    if bins > 100_000 || bins.saturating_mul((8.0 * sigma) as usize + 1) > 20_000_000 {
+        return Err(err("circadian work out of range"));
+    }
     if timestamps.is_empty() {
         return Ok(vec![0.0; bins]);
     }
@@ -448,23 +457,74 @@ fn circadian(timestamps: &[f64], bins: usize, sigma: f64) -> Result<Vec<f64>, Or
         .map(|v| (v - min) / if span != 0.0 { span } else { 1.0 })
         .collect())
 }
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn opt_bins(input: &Value) -> Result<usize, OrganelleError> {
+    match input.get("bins") {
+        None => Ok(48),
+        Some(v) => {
+            let b = v
+                .as_u64()
+                .ok_or_else(|| err("bins must be a non-negative integer"))?;
+            if b > 100_000 {
+                return Err(err("bins out of range"));
+            }
+            Ok(b as usize)
+        }
+    }
+}
+fn opt_os_time(input: &Value, key: &str) -> Result<Option<f64>, OrganelleError> {
+    match input.get(key) {
+        None => Ok(None),
+        Some(v) => {
+            let t = v
+                .as_f64()
+                .filter(|t| t.is_finite() && (0.0..=253_402_300_800.0).contains(t))
+                .ok_or_else(|| err(format!("{key} must be epoch seconds in [0, 253402300800]")))?;
+            Ok(Some(if t == 0.0 { 0.0 } else { t }))
+        }
+    }
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "parse" => {
+            check_fields(input, &["raw"])?;
             let raw = text_of(input, "raw")?;
+            if raw.len() > 4096 {
+                return Err(err("raw too long"));
+            }
             match parse_loose(&raw) {
                 Some(e) => Ok(serde_json::json!({"epoch": e, "iso": epoch_to_iso(e)})),
                 None => Ok(serde_json::json!({"epoch": Value::Null, "iso": Value::Null})),
             }
         }
         "candidates" | "file_date" => {
+            check_fields(input, &["path", "text", "mtime", "birthtime"])?;
             let path = text_of(input, "path")?;
-            let text = input["text"].as_str().unwrap_or("");
+            if path.len() > 4096 {
+                return Err(err("path too long"));
+            }
+            let text = match input.get("text") {
+                None => "",
+                Some(v) => v.as_str().ok_or_else(|| err("text must be a string"))?,
+            };
+            if text.chars().count() > 1_000_000 {
+                return Err(err("text too long"));
+            }
             let cands = candidates(
                 &path,
                 text,
-                input["mtime"].as_f64(),
-                input["birthtime"].as_f64(),
+                opt_os_time(input, "mtime")?,
+                opt_os_time(input, "birthtime")?,
             );
             if op == "candidates" {
                 return Ok(serde_json::json!({"candidates":
@@ -488,16 +548,32 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "candidate_count": cands.len()}))
         }
         "circadian" => {
+            check_fields(input, &["timestamps", "bins", "sigma"])?;
             let ts = f64_list(&input["timestamps"])?;
-            let bins = input["bins"].as_u64().unwrap_or(48) as usize;
+            if ts.len() > 100_000 {
+                return Err(err("timestamps too long"));
+            }
+            let bins = opt_bins(input)?;
             let sigma = num_or(input, "sigma", 1.35)?;
             Ok(serde_json::json!({"curve": circadian(&ts, bins, sigma)?}))
         }
         "circadian_match" => {
-            let bins = input["bins"].as_u64().unwrap_or(48) as usize;
+            check_fields(input, &["a_times", "b_times", "bins", "dead_quantile"])?;
+            let bins = opt_bins(input)?;
             let dq = num_or(input, "dead_quantile", 0.30)?;
-            let a = circadian(&f64_list(&input["a_times"])?, bins, 1.35)?;
-            let b = circadian(&f64_list(&input["b_times"])?, bins, 1.35)?;
+            if !(0.0..=1.0).contains(&dq) {
+                return Err(err("dead_quantile must be in [0, 1]"));
+            }
+            let a_times = f64_list(&input["a_times"])?;
+            let b_times = f64_list(&input["b_times"])?;
+            if a_times.is_empty() || b_times.is_empty() {
+                return Err(err("a_times and b_times must be non-empty"));
+            }
+            if a_times.len() > 100_000 || b_times.len() > 100_000 {
+                return Err(err("times too long"));
+            }
+            let a = circadian(&a_times, bins, 1.35)?;
+            let b = circadian(&b_times, bins, 1.35)?;
             let (ma, mb) = (
                 a.iter().sum::<f64>() / bins as f64,
                 b.iter().sum::<f64>() / bins as f64,
@@ -542,7 +618,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "dead_mask_a": dead_a, "dead_mask_b": dead_b,
                 "pearson_r": corr, "dead_zone_overlap": overlap, "score": score}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 
