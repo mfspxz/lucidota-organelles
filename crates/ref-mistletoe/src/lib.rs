@@ -27,8 +27,7 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
-        .as_f64()
+    exact(&input[key])
         .filter(|f| f.is_finite())
         .ok_or_else(|| err(format!("{key} required (finite number)")))
 }
@@ -107,13 +106,30 @@ fn norm(a: &[f64]) -> f64 {
     dot(a, a).sqrt()
 }
 
+fn exact(v: &Value) -> Option<f64> {
+    // Integer magnitude compared before f64 conversion: integers beyond
+    // 2^53 would silently round through as_f64.
+    if let Some(u) = v.as_u64() {
+        if u > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(u as f64);
+    }
+    if let Some(i) = v.as_i64() {
+        if i.unsigned_abs() > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(i as f64);
+    }
+    v.as_f64()
+}
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err("unknown field"));
         }
     }
     Ok(())
@@ -122,8 +138,8 @@ fn padded(s: &str) -> bool {
     s.trim() != s
 }
 fn cap_str(s: &str, what: &str) -> Result<(), OrganelleError> {
-    if s.chars().count() > 1_000_000 {
-        return Err(err(format!("{what} exceeds 1000000 chars")));
+    if s.chars().count() > 4096 || s.chars().any(|c| c.is_control()) {
+        return Err(err(format!("{what} exceeds 4096 chars or has controls")));
     }
     Ok(())
 }
@@ -138,15 +154,36 @@ fn nz(x: f64) -> f64 {
 use std::collections::BTreeMap;
 type Graph = (Vec<String>, BTreeMap<String, Vec<String>>);
 fn graph(input: &Value) -> Result<Graph, OrganelleError> {
-    let nodes = str_list(&input["nodes"])?;
-    if nodes.len() > 100_000 {
+    // Borrowed shape caps before cloning/converting any string: a
+    // mistyped entry masked the cap errors.
+    let nodes_arr = input["nodes"]
+        .as_array()
+        .ok_or_else(|| err("string array required"))?;
+    if nodes_arr.len() > 100_000 {
         return Err(err("nodes exceeds 100000 entries"));
     }
+    if let Some(obj) = input["adj"].as_object() {
+        let mut total: usize = 0;
+        for v in obj.values() {
+            if let Some(a) = v.as_array() {
+                total = total.saturating_add(a.len());
+            }
+        }
+        if total > 100_000 {
+            return Err(err("adj exceeds 100000 edges"));
+        }
+    }
+    let nodes = str_list(&input["nodes"])?;
+    let mut total_id_chars: usize = 0;
     for n in &nodes {
         if n.trim().is_empty() || padded(n) {
             return Err(err("nodes[]: non-blank unpadded id required"));
         }
         cap_str(n, "nodes[]")?;
+        total_id_chars = total_id_chars.saturating_add(n.chars().count());
+    }
+    if total_id_chars > 1_000_000 {
+        return Err(err("nodes identity exceeds 1000000 total chars"));
     }
     let node_set: std::collections::BTreeSet<&str> = nodes.iter().map(|s| s.as_str()).collect();
     if node_set.len() != nodes.len() {
@@ -201,10 +238,12 @@ fn pagerank(
         let mut new_rank = BTreeMap::new();
         for nid in nodes {
             let mut incoming = 0.0;
-            for nbr in adj.get(nid).cloned().unwrap_or_default() {
-                let out_deg = adj.get(&nbr).map_or(0, |a| a.len());
-                if out_deg > 0 {
-                    incoming += rank[&nbr] / out_deg as f64;
+            if let Some(nbrs) = adj.get(nid) {
+                for nbr in nbrs {
+                    let out_deg = adj.get(nbr).map_or(0, |a| a.len());
+                    if out_deg > 0 {
+                        incoming += rank[nbr] / out_deg as f64;
+                    }
                 }
             }
             new_rank.insert(
@@ -242,9 +281,11 @@ fn components(nodes: &[String], adj: &BTreeMap<String, Vec<String>>) -> Vec<Vec<
         visited.insert(start.clone());
         while let Some(v) = queue.pop_front() {
             comp.push(v.clone());
-            for nbr in adj.get(&v).cloned().unwrap_or_default() {
-                if visited.insert(nbr.clone()) {
-                    queue.push_back(nbr);
+            if let Some(nbrs) = adj.get(&v) {
+                for nbr in nbrs {
+                    if visited.insert(nbr.clone()) {
+                        queue.push_back(nbr.clone());
+                    }
                 }
             }
         }
@@ -275,6 +316,64 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 _ => &["nodes", "adj"],
             };
             check_fields(input, allowed)?;
+            // Optionals/passthrough first: mistyped values were masked
+            // by malformed graph errors (scores validated them only
+            // after the pagerank work).
+            let mut damping = 0.85;
+            let mut iterations: i64 = 100;
+            let mut tolerance = 1e-6;
+            let mut source = "supplied".to_string();
+            let mut edge_count: Option<i64> = None;
+            let mut generated_at = Value::Null;
+            if op == "pagerank" || op == "scores" {
+                damping = num_or(input, "damping", 0.85)?;
+                if !(0.0..=1.0).contains(&damping) {
+                    return Err(err("damping must be in [0,1]"));
+                }
+                iterations = match input.get("iterations") {
+                    None => 100,
+                    Some(v) => v
+                        .as_i64()
+                        .filter(|i| (0..=10000).contains(i))
+                        .ok_or_else(|| err("iterations must be int in [0,10000]"))?,
+                };
+                tolerance = num_or(input, "tolerance", 1e-6)?;
+                if tolerance < 0.0 {
+                    return Err(err("tolerance must be >= 0"));
+                }
+            }
+            if op == "scores" {
+                source = match input.get("source") {
+                    None => "supplied".to_string(),
+                    Some(v) => {
+                        let s = v
+                            .as_str()
+                            .filter(|s| !s.trim().is_empty() && !padded(s))
+                            .ok_or_else(|| err("source must be non-blank unpadded string"))?;
+                        cap_str(s, "source")?;
+                        s.to_string()
+                    }
+                };
+                edge_count = match input.get("edge_count") {
+                    None => None,
+                    Some(v) => Some(
+                        v.as_i64()
+                            .filter(|i| *i >= 0)
+                            .ok_or_else(|| err("edge_count must be non-negative integer"))?,
+                    ),
+                };
+                generated_at = match input.get("generated_at") {
+                    None => Value::Null,
+                    Some(v) => {
+                        let s = v
+                            .as_str()
+                            .filter(|s| !s.trim().is_empty() && !padded(s))
+                            .ok_or_else(|| err("generated_at must be non-blank unpadded string"))?;
+                        cap_str(s, "generated_at")?;
+                        Value::String(s.to_string())
+                    }
+                };
+            }
             let (nodes, adj) = graph(input)?;
             if op == "degree" {
                 let dc = degree(&nodes, &adj);
@@ -288,21 +387,6 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 return Ok(serde_json::json!(
                     {"connected_components": components(&nodes, &adj)}));
             }
-            let damping = num_or(input, "damping", 0.85)?;
-            if !(0.0..=1.0).contains(&damping) {
-                return Err(err("damping must be in [0,1]"));
-            }
-            let iterations = match input.get("iterations") {
-                None => 100,
-                Some(v) => v
-                    .as_i64()
-                    .filter(|i| (0..=10000).contains(i))
-                    .ok_or_else(|| err("iterations must be int in [0,10000]"))?,
-            };
-            let tolerance = num_or(input, "tolerance", 1e-6)?;
-            if tolerance < 0.0 {
-                return Err(err("tolerance must be >= 0"));
-            }
             let edge_total: usize = adj.values().map(|a| a.len()).sum();
             if (iterations as usize).saturating_mul(nodes.len() + edge_total) > 10_000_000 {
                 return Err(err("pagerank work exceeds 10000000"));
@@ -315,37 +399,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if op == "pagerank" {
                 return Ok(serde_json::json!({"pagerank": pr_obj}));
             }
-            // scores: validate passthrough fields instead of silently
-            // defaulting/recomputing mistyped values.
-            let source = match input.get("source") {
-                None => "supplied".to_string(),
-                Some(v) => {
-                    let s = v
-                        .as_str()
-                        .filter(|s| !s.trim().is_empty() && !padded(s))
-                        .ok_or_else(|| err("source must be non-blank unpadded string"))?;
-                    cap_str(s, "source")?;
-                    s.to_string()
-                }
-            };
-            let edge_count = match input.get("edge_count") {
-                None => edge_total as i64 / 2,
-                Some(v) => v
-                    .as_i64()
-                    .filter(|i| *i >= 0)
-                    .ok_or_else(|| err("edge_count must be non-negative integer"))?,
-            };
-            let generated_at = match input.get("generated_at") {
-                None => Value::Null,
-                Some(v) => {
-                    let s = v
-                        .as_str()
-                        .filter(|s| !s.trim().is_empty() && !padded(s))
-                        .ok_or_else(|| err("generated_at must be non-blank unpadded string"))?;
-                    cap_str(s, "generated_at")?;
-                    Value::String(s.to_string())
-                }
-            };
+            // Passthrough fields validated before the graph (above);
+            // absent edge_count recomputes from the supplied graph.
+            let edge_count = edge_count.unwrap_or(edge_total as i64 / 2);
             let dc = degree(&nodes, &adj);
             let cc = components(&nodes, &adj);
             let dc_obj: serde_json::Map<String, Value> = dc
@@ -373,7 +429,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "psql graph loaders not ported; supply nodes/adj explicitly",
             ))
         }
-        _ => Err(OrganelleError::new("not_found", format!("unknown op {op}"))),
+        _ => Err(OrganelleError::new("not_found", "unknown op")),
     }
 }
 
@@ -389,35 +445,35 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "pagerank".to_string(),
                 description: "Mistletoe PageRank variant".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["nodes", "adj"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["nodes","adj"],"properties":{"nodes":{"type":"array","maxItems":100000},"adj":{"type":"object"},"damping":{"type":"number","minimum":0,"maximum":1},"iterations":{"type":"integer","minimum":0,"maximum":10000},"tolerance":{"type":"number","minimum":0}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "degree".to_string(),
                 description: "Degree centrality".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["nodes", "adj"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["nodes","adj"],"properties":{"nodes":{"type":"array","maxItems":100000},"adj":{"type":"object"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "components".to_string(),
                 description: "Connected components".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["nodes", "adj"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["nodes","adj"],"properties":{"nodes":{"type":"array","maxItems":100000},"adj":{"type":"object"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "scores".to_string(),
                 description: "run_mistletoe_scores composition, graph supplied".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["nodes", "adj"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["nodes","adj"],"properties":{"nodes":{"type":"array","maxItems":100000},"adj":{"type":"object"},"damping":{"type":"number","minimum":0,"maximum":1},"iterations":{"type":"integer","minimum":0,"maximum":10000},"tolerance":{"type":"number","minimum":0},"generated_at":{"type":"string","maxLength":4096},"source":{"type":"string","maxLength":4096},"edge_count":{"type":"integer","minimum":0}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "load".to_string(),
                 description: "psql loaders (rejected)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":[]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{}}),
                 mutation_class: None,
                 required_capability: None,
             },

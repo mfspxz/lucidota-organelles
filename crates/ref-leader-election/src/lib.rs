@@ -19,7 +19,7 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err("unknown field"));
         }
     }
     Ok(())
@@ -267,12 +267,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "mis" => {
             check_fields(input, &["graph", "seed", "phases"])?;
-            let graph = input["graph"]
-                .as_object()
-                .ok_or_else(|| err("graph object required"))?;
-            let seed = input["seed"]
-                .as_i64()
-                .ok_or_else(|| err("seed required (integer; Python str/None seeds rejected)"))?;
+            // Optional first: mistyped phases was masked by malformed
+            // graph/seed errors.
             let phases = match input.get("phases") {
                 None => 8,
                 Some(v) => v.as_i64().ok_or_else(|| err("phases must be an integer"))?,
@@ -280,11 +276,29 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if !(0..=1024).contains(&phases) {
                 return Err(err("phases must be in 0..=1024"));
             }
+            let graph = input["graph"]
+                .as_object()
+                .ok_or_else(|| err("graph object required"))?;
+            let seed = input["seed"]
+                .as_i64()
+                .ok_or_else(|| err("seed required (integer; Python str/None seeds rejected)"))?;
             if graph.len() > 100_000 {
                 return Err(err("graph exceeds 100000 nodes"));
             }
-            if graph.len().saturating_mul(phases.max(0) as usize) > 10_000_000 {
-                return Err(err("mis work (nodes*phases) exceeds cap"));
+            // Borrowed shape cap before parsing any node id/entry, and
+            // the work budget includes adjacency: clash/union scans
+            // walk edges per phase, not just nodes.
+            let mut total_adj: usize = 0;
+            for v in graph.values() {
+                if let Some(arr) = v.as_array() {
+                    total_adj = total_adj.saturating_add(arr.len());
+                }
+            }
+            if total_adj > 100_000 {
+                return Err(err("adjacency exceeds 100000 entries"));
+            }
+            if (graph.len() + total_adj).saturating_mul(phases.max(0) as usize) > 10_000_000 {
+                return Err(err("mis work ((nodes+edges)*phases) exceeds cap"));
             }
             let mut nodes: Vec<i64> = Vec::new();
             let mut adj: std::collections::HashMap<i64, PyIntSet> = Default::default();
@@ -392,7 +406,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             out.sort();
             Ok(serde_json::json!({"leaders": out, "n_leaders": out.len()}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found("unknown op")),
     }
 }
 
@@ -401,8 +415,8 @@ pub fn manifest() -> OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "leader-election".to_string(), codon: "le".to_string(),
         version: "1.0.0".to_string(), description: "Reference distributed leader election organelle (ALGOS distributed_leader_election.py port)".to_string(),
-        contracts: vec![Contract { op: "broadcast".to_string(), description: "Broadcast probability 1/2^(phase-step)".to_string(), input_schema: serde_json::json!({"type":"object","required":["phase", "step"]}), mutation_class: None, required_capability: None },
-Contract { op: "mis".to_string(), description: "Randomized maximal independent set, integer nodes, CPython set order".to_string(), input_schema: serde_json::json!({"type":"object","required":["graph", "seed"]}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "broadcast".to_string(), description: "Broadcast probability 1/2^(phase-step)".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["phase","step"],"properties":{"phase":{"type":"integer"},"step":{"type":"integer"}}}), mutation_class: None, required_capability: None },
+Contract { op: "mis".to_string(), description: "Randomized maximal independent set, integer nodes, CPython set order".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["graph","seed"],"properties":{"graph":{"type":"object"},"seed":{"type":"integer"},"phases":{"type":"integer","minimum":0,"maximum":1024}}}), mutation_class: None, required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly,
             declared_valence: Valence::Proven, required_capability: None,
             granted_capabilities: vec![] },

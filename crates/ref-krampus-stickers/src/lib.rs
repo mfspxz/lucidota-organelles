@@ -17,10 +17,27 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err("unknown field"));
         }
     }
     Ok(())
+}
+fn exact(v: &Value) -> Option<f64> {
+    // Integer magnitude compared before f64 conversion: integers beyond
+    // 2^53 would silently round through as_f64.
+    if let Some(u) = v.as_u64() {
+        if u > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(u as f64);
+    }
+    if let Some(i) = v.as_i64() {
+        if i.unsigned_abs() > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(i as f64);
+    }
+    v.as_f64()
 }
 fn nz(x: f64) -> f64 {
     if x == 0.0 {
@@ -44,8 +61,7 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
-        .as_f64()
+    exact(&input[key])
         .filter(|f| f.is_finite())
         .ok_or_else(|| err(format!("{key} required (finite number)")))
 }
@@ -102,7 +118,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "normalize" | "entropy" | "links" => &["text"],
         "sticker_score" => &["value", "full_scale"],
         "river_label" => &["features", "component_kind"],
-        _ => return Err(OrganelleError::new("not_found", format!("unknown op {op}"))),
+        _ => return Err(OrganelleError::new("not_found", "unknown op")),
     };
     check_fields(input, allowed)?;
     match op {
@@ -255,6 +271,21 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"score":((v/fs)*10000.0).round().clamp(0.0,10000.0)as i64}))
         }
         "river_label" => {
+            // Optional first: mistyped/padded/oversized component_kind
+            // was masked by malformed features.
+            let kind = match input.get("component_kind") {
+                None => "".to_string(),
+                Some(v) => v
+                    .as_str()
+                    .map(String::from)
+                    .ok_or_else(|| err("component_kind must be a string"))?,
+            };
+            if kind.trim() != kind.as_str() {
+                return Err(err("component_kind must be unpadded"));
+            }
+            if kind.chars().count() > 4096 || kind.chars().any(|c| c.is_control()) {
+                return Err(err("component_kind exceeds 4096 chars or has controls"));
+            }
             let f = input["features"]
                 .as_object()
                 .ok_or_else(|| err("features object required"))?;
@@ -277,7 +308,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 ]
                 .contains(&k.as_str())
                 {
-                    return Err(err(format!("unknown feature {k}")));
+                    return Err(err("unknown feature"));
                 }
             }
             for k in [
@@ -297,22 +328,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "identity_signal",
             ] {
                 if let Some(v) = f.get(k) {
-                    if v.as_f64().filter(|x| x.is_finite()).is_none() {
+                    if exact(v).filter(|x| x.is_finite()).is_none() {
                         return Err(err(format!("feature {k} must be a finite number")));
                     }
                 }
             }
-            let g = |k: &str| f.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let kind = match input.get("component_kind") {
-                None => "".to_string(),
-                Some(v) => v
-                    .as_str()
-                    .map(String::from)
-                    .ok_or_else(|| err("component_kind must be a string"))?,
-            };
-            if kind.trim() != kind.as_str() {
-                return Err(err("component_kind must be unpadded"));
-            }
+            let g = |k: &str| f.get(k).and_then(exact).unwrap_or(0.0);
             let kind = kind.as_str();
             let label = if g("telemetry_manic_velocity") > 2.0 {
                 "rapidthink_velocity"
@@ -375,35 +396,35 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "normalize".to_string(),
                 description: "Whitespace normalize + token count".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["text"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":1000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "entropy".to_string(),
                 description: "Shannon entropy over chars (first 10000)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["text"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":1000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "links".to_string(),
                 description: "Markdown/wikilink/bare-url extraction".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["text"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":1000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "sticker_score".to_string(),
                 description: "Score value/full_scale to 0..10000".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["value", "full_scale"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["value","full_scale"],"properties":{"value":{"type":"number"},"full_scale":{"type":"number"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "river_label".to_string(),
                 description: "Heuristic river label from features".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["features"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["features"],"properties":{"features":{"type":"object"},"component_kind":{"type":"string","maxLength":4096}}}),
                 mutation_class: None,
                 required_capability: None,
             },

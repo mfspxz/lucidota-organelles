@@ -96,6 +96,107 @@ fn has_word_token(lower: &str, word: &str) -> bool {
         .split(|c: char| !c.is_ascii_alphanumeric())
         .any(|t| t == word)
 }
+fn contains_phrase(l: &str, phrase: &str) -> bool {
+    // Word-boundary phrase match: "trusted by" inside "distrusted by"
+    // is not a trusted-by strip.
+    let mut i = 0;
+    while let Some(pos) = l[i..].find(phrase) {
+        let start = i + pos;
+        let end = start + phrase.len();
+        let prev_ok = start == 0
+            || !l[..start]
+                .chars()
+                .next_back()
+                .unwrap()
+                .is_ascii_alphanumeric();
+        let next_ok = end >= l.len() || !l[end..].chars().next().unwrap().is_ascii_alphanumeric();
+        if prev_ok && next_ok {
+            return true;
+        }
+        i = start + 1;
+    }
+    false
+}
+fn directive_value<'a>(l: &'a str, name: &str) -> Option<&'a str> {
+    // `name = value` with optional spacing; value is the next token.
+    let mut i = 0;
+    while let Some(pos) = l[i..].find(name) {
+        let start = i + pos;
+        let prev_ok = start == 0
+            || !matches!(l[..start].chars().next_back().unwrap(), c if c.is_ascii_alphanumeric() || c == '-');
+        if prev_ok {
+            let rest = l[start + name.len()..].trim_start();
+            if let Some(rest) = rest.strip_prefix('=') {
+                let rest = rest.trim_start();
+                let end = rest
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '-')))
+                    .unwrap_or(rest.len());
+                return Some(&rest[..end]);
+            }
+        }
+        i = start + name.len();
+    }
+    None
+}
+fn zoom_disabled(l: &str) -> bool {
+    // Parsed values, not prefixes: maximum-scale=10 keeps zoom, and
+    // spaced directives (user-scalable = no) still disable it.
+    directive_value(l, "user-scalable") == Some("no")
+        || directive_value(l, "maximum-scale")
+            .and_then(|v| v.parse::<f64>().ok())
+            .is_some_and(|v| v <= 1.0)
+}
+fn outline_removed(l: &str) -> bool {
+    let mut i = 0;
+    while let Some(pos) = l[i..].find("outline") {
+        let start = i + pos;
+        let prev_ok = start == 0
+            || !matches!(l[..start].chars().next_back().unwrap(), c if c.is_ascii_alphanumeric() || c == '-');
+        if prev_ok {
+            let rest = &l[start + "outline".len()..];
+            if let Some(after) = rest.strip_prefix("-none") {
+                if !after
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '-')
+                {
+                    return true;
+                }
+            }
+            let rest = rest.trim_start();
+            if let Some(rest) = rest.strip_prefix(':') {
+                let rest = rest.trim_start();
+                if let Some(after) = rest.strip_prefix("none") {
+                    if !after
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '-')
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        i = start + "outline".len();
+    }
+    false
+}
+fn has_100vh(l: &str) -> bool {
+    // The 100vh unit itself: not 1100vh, and a 100dvh elsewhere on the
+    // line does not suppress it.
+    let mut i = 0;
+    while let Some(pos) = l[i..].find("100vh") {
+        let start = i + pos;
+        let end = start + 5;
+        let prev_ok = start == 0 || !l.as_bytes()[start - 1].is_ascii_digit();
+        let next_ok = end >= l.len() || !l[end..].chars().next().unwrap().is_ascii_alphanumeric();
+        if prev_ok && next_ok {
+            return true;
+        }
+        i = start + 1;
+    }
+    false
+}
 fn img_missing_alt(l: &str) -> bool {
     // `<img` must be a tag open (not `<image>`), and `alt` must be a
     // real attribute (not `data-alt=`); spaced `alt = "x"` counts.
@@ -138,7 +239,15 @@ fn img_missing_alt(l: &str) -> bool {
 fn positive_tabindex(l: &str) -> bool {
     let mut i = 0;
     while let Some(pos) = l[i..].find("tabindex") {
-        let start = i + pos + "tabindex".len();
+        let at = i + pos;
+        // data-tabindex is not tabindex.
+        if at > 0
+            && matches!(l[..at].chars().next_back().unwrap(), c if c.is_ascii_alphanumeric() || c == '-')
+        {
+            i = at + "tabindex".len();
+            continue;
+        }
+        let start = at + "tabindex".len();
         let rest = l[start..].trim_start();
         if let Some(rest) = rest.strip_prefix('=') {
             let rest = rest.trim_start();
@@ -149,7 +258,7 @@ fn positive_tabindex(l: &str) -> bool {
             let num: String = rest
                 .trim_start()
                 .chars()
-                .take_while(|c| c.is_ascii_digit() || *c == '-')
+                .take_while(|c| c.is_ascii_digit() || *c == '-' || *c == '+')
                 .collect();
             if num.parse::<i64>().is_ok_and(|v| v > 0) {
                 return true;
@@ -268,7 +377,7 @@ pub fn scan(text: &str) -> Report {
         if l.contains("lorem ipsum") {
             push(&mut f, "lorem-ipsum", Severity::Fail, n, line);
         }
-        if l.contains("trusted by") {
+        if contains_phrase(&l, "trusted by") {
             push(&mut f, "trusted-by-strip", Severity::Info, n, line);
         }
         if generic_button_label(&l) {
@@ -281,7 +390,7 @@ pub fn scan(text: &str) -> Report {
         if l.contains("<div") && l.contains("onclick") {
             push(&mut f, "div-onclick", Severity::Fail, n, line);
         }
-        if l.contains("outline: none") || l.contains("outline:none") || l.contains("outline-none") {
+        if outline_removed(&l) {
             push(&mut f, "focus-outline-removed", Severity::Fail, n, line);
         }
         if l.contains(":focus") || l.contains("focus-visible") || l.contains("focus:ring") {
@@ -291,10 +400,10 @@ pub fn scan(text: &str) -> Report {
             push(&mut f, "positive-tabindex", Severity::Warn, n, line);
         }
         em_dash += line.matches('—').count();
-        if l.contains("100vh") && !l.contains("100dvh") {
+        if has_100vh(&l) {
             push(&mut f, "vh-not-dvh", Severity::Info, n, line);
         }
-        if l.contains("user-scalable=no") || l.contains("maximum-scale=1") {
+        if zoom_disabled(&l) {
             push(&mut f, "zoom-disabled", Severity::Fail, n, line);
         }
     }
@@ -348,6 +457,7 @@ pub fn scan(text: &str) -> Report {
     if has_word_token(&lower, "pricing")
         && has_word_token(&lower, "enterprise")
         && has_word_token(&lower, "pro")
+        && has_word_token(&lower, "free")
     {
         push(
             &mut f,

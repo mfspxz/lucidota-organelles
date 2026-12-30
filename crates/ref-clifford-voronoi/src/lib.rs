@@ -19,10 +19,27 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err("unknown field"));
         }
     }
     Ok(())
+}
+fn exact(v: &Value) -> Option<f64> {
+    // Integer magnitude compared before f64 conversion: integers beyond
+    // 2^53 would silently round through as_f64.
+    if let Some(u) = v.as_u64() {
+        if u > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(u as f64);
+    }
+    if let Some(i) = v.as_i64() {
+        if i.unsigned_abs() > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(i as f64);
+    }
+    v.as_f64()
 }
 fn nz(x: f64) -> f64 {
     if x == 0.0 {
@@ -40,7 +57,7 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     }
     a.iter()
         .map(|x| {
-            x.as_f64()
+            exact(x)
                 .filter(|f| f.is_finite())
                 .ok_or_else(|| err("finite numbers required"))
         })
@@ -48,8 +65,7 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
-        .as_f64()
+    exact(&input[key])
         .filter(|f| f.is_finite())
         .ok_or_else(|| err(format!("{key} required (finite number)")))
 }
@@ -174,9 +190,11 @@ fn mv_parse(v: &Value) -> Result<(Mv, i64), OrganelleError> {
             .as_array()
             .filter(|p| p.len() == 2)
             .ok_or_else(|| err("component must be [blade, coef]"))?;
-        let blade: Vec<i64> = pair[0]
-            .as_array()
-            .ok_or_else(|| err("blade array"))?
+        let blade_arr = pair[0].as_array().ok_or_else(|| err("blade array"))?;
+        if blade_arr.len() as i64 > n {
+            return Err(err("blade length exceeds n"));
+        }
+        let blade: Vec<i64> = blade_arr
             .iter()
             .map(|x| x.as_i64().ok_or_else(|| err("blade int")))
             .collect::<Result<_, _>>()?;
@@ -185,8 +203,7 @@ fn mv_parse(v: &Value) -> Result<(Mv, i64), OrganelleError> {
         if blade.iter().any(|i| *i < 1 || *i > n) || blade.windows(2).any(|w| w[1] <= w[0]) {
             return Err(err("blade indices must be strictly increasing in 1..=n"));
         }
-        let coef = pair[1]
-            .as_f64()
+        let coef = exact(&pair[1])
             .filter(|c| c.is_finite())
             .ok_or_else(|| err("coef must be a finite number"))?;
         if m.contains_key(&blade) {
@@ -274,8 +291,11 @@ fn mv_point(m: &Mv) -> (f64, f64) {
     )
 }
 fn mv_distance(a: &Mv, b: &Mv) -> f64 {
-    let diff = mv_add(a, &mv_neg(b));
-    mv_scalar(&mv_inner(&diff, &diff)).max(0.0).sqrt()
+    // hypot is scaled: diff^2 overflowed to inf for a finite 1e308
+    // distance, and two overflowed distances tied to the first seed.
+    let (ax, ay) = mv_point(a);
+    let (bx, by) = mv_point(b);
+    (ax - bx).hypot(ay - by)
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     let allowed: &[&str] = match op {
@@ -283,14 +303,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "distance" => &["point", "seeds"],
         "partition" => &["points", "seeds"],
         "rotate" => &["v", "target", "angle"],
-        _ => return Err(OrganelleError::new("not_found", format!("unknown op {op}"))),
+        _ => return Err(OrganelleError::new("not_found", "unknown op")),
     };
     check_fields(input, allowed)?;
     match op {
         "product" => {
-            let (a, na) = mv_parse(&input["a"])?;
-            let (b, nb) = mv_parse(&input["b"])?;
-            let n = na.max(nb);
+            // Optional first: mistyped grade was masked by malformed a/b.
             let k = match input.get("grade") {
                 None => 1,
                 Some(g) => g
@@ -298,6 +316,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .ok_or_else(|| err("grade must be a non-negative integer"))?
                     as usize,
             };
+            let (a, na) = mv_parse(&input["a"])?;
+            let (b, nb) = mv_parse(&input["b"])?;
+            let n = na.max(nb);
             if a.len().saturating_mul(b.len()) > 10_000_000 {
                 return Err(err("product work exceeds cap"));
             }
@@ -317,15 +338,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "distance" => {
             let p = point_mv(point(&input["point"])?);
-            let seeds: Vec<Mv> = input["seeds"]
+            // Borrowed shape cap before converting any seed.
+            let seeds_arr = input["seeds"]
                 .as_array()
-                .ok_or_else(|| err("seeds required"))?
+                .ok_or_else(|| err("seeds required"))?;
+            if seeds_arr.is_empty() || seeds_arr.len() > 100_000 {
+                return Err(err("seeds required (<= 100000)"));
+            }
+            let seeds: Vec<Mv> = seeds_arr
                 .iter()
                 .map(|s| point(s).map(point_mv))
                 .collect::<Result<_, _>>()?;
-            if seeds.is_empty() || seeds.len() > 100_000 {
-                return Err(err("seeds required (<= 100000)"));
-            }
             let distances: Vec<f64> = seeds.iter().map(|s| nz(mv_distance(&p, s))).collect();
             if distances.iter().any(|d| !d.is_finite()) {
                 return Err(err("distance not finite"));
@@ -339,25 +362,25 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"distances": distances, "nearest": nearest}))
         }
         "partition" => {
-            let points: Vec<(f64, f64)> = input["points"]
+            // Borrowed shape/work caps before converting any point/seed.
+            let points_arr = input["points"]
                 .as_array()
-                .ok_or_else(|| err("points required"))?
-                .iter()
-                .map(point)
-                .collect::<Result<_, _>>()?;
-            let seeds: Vec<Mv> = input["seeds"]
+                .ok_or_else(|| err("points required"))?;
+            let seeds_arr = input["seeds"]
                 .as_array()
-                .ok_or_else(|| err("seeds required"))?
-                .iter()
-                .map(|s| point(s).map(point_mv))
-                .collect::<Result<_, _>>()?;
-            if seeds.is_empty()
-                || seeds.len() > 100_000
-                || points.len() > 100_000
-                || points.len().saturating_mul(seeds.len()) > 10_000_000
+                .ok_or_else(|| err("seeds required"))?;
+            if seeds_arr.is_empty()
+                || seeds_arr.len() > 100_000
+                || points_arr.len() > 100_000
+                || points_arr.len().saturating_mul(seeds_arr.len()) > 10_000_000
             {
                 return Err(err("points/seeds exceed caps"));
             }
+            let points: Vec<(f64, f64)> = points_arr.iter().map(point).collect::<Result<_, _>>()?;
+            let seeds: Vec<Mv> = seeds_arr
+                .iter()
+                .map(|s| point(s).map(point_mv))
+                .collect::<Result<_, _>>()?;
             let mut regions: Vec<Vec<Value>> = vec![Vec::new(); seeds.len()];
             for p in &points {
                 let mp = point_mv(*p);
@@ -416,10 +439,10 @@ pub fn manifest() -> OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "clifford-voronoi".to_string(), codon: "cl".to_string(),
         version: "1.0.0".to_string(), description: "Reference Clifford-algebra Voronoi organelle (ALGOS distilled/clifford_voronoi.py port)".to_string(),
-        contracts: vec![Contract { op: "product".to_string(), description: "Geometric/inner/outer product + reverse/grade".to_string(), input_schema: serde_json::json!({"type":"object","required":["a", "b"]}), mutation_class: None, required_capability: None },
-Contract { op: "distance".to_string(), description: "MV Euclidean distance + nearest seed".to_string(), input_schema: serde_json::json!({"type":"object","required":["point", "seeds"]}), mutation_class: None, required_capability: None },
-Contract { op: "partition".to_string(), description: "Voronoi partition by MV distance".to_string(), input_schema: serde_json::json!({"type":"object","required":["points", "seeds"]}), mutation_class: None, required_capability: None },
-Contract { op: "rotate".to_string(), description: "Rotor rotate point toward target".to_string(), input_schema: serde_json::json!({"type":"object","required":["v", "target", "angle"]}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "product".to_string(), description: "Geometric/inner/outer product + reverse/grade".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"object"},"b":{"type":"object"},"grade":{"type":"integer","minimum":0}}}), mutation_class: None, required_capability: None },
+Contract { op: "distance".to_string(), description: "MV Euclidean distance + nearest seed".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["point","seeds"],"properties":{"point":{"type":"array","maxItems":2},"seeds":{"type":"array","maxItems":100000}}}), mutation_class: None, required_capability: None },
+Contract { op: "partition".to_string(), description: "Voronoi partition by MV distance".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["points","seeds"],"properties":{"points":{"type":"array","maxItems":100000},"seeds":{"type":"array","maxItems":100000}}}), mutation_class: None, required_capability: None },
+Contract { op: "rotate".to_string(), description: "Rotor rotate point toward target".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["v","target","angle"],"properties":{"v":{"type":"array","maxItems":2},"target":{"type":"array","maxItems":2},"angle":{"type":"number"}}}), mutation_class: None, required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly,
             declared_valence: Valence::Proven, required_capability: None,
             granted_capabilities: vec![] },

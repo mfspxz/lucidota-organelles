@@ -19,10 +19,27 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err("unknown field"));
         }
     }
     Ok(())
+}
+fn exact(v: &Value) -> Option<f64> {
+    // Integer magnitude compared before f64 conversion: integers beyond
+    // 2^53 would silently round through as_f64.
+    if let Some(u) = v.as_u64() {
+        if u > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(u as f64);
+    }
+    if let Some(i) = v.as_i64() {
+        if i.unsigned_abs() > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(i as f64);
+    }
+    v.as_f64()
 }
 fn nz(x: f64) -> f64 {
     if x == 0.0 {
@@ -48,7 +65,7 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     }
     a.iter()
         .map(|x| {
-            x.as_f64()
+            exact(x)
                 .filter(|f| f.is_finite())
                 .ok_or_else(|| err("finite numbers required"))
         })
@@ -56,8 +73,7 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
-        .as_f64()
+    exact(&input[key])
         .filter(|f| f.is_finite())
         .ok_or_else(|| err(format!("{key} required (finite number)")))
 }
@@ -80,16 +96,21 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 
 #[allow(dead_code)]
 fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
-    let m: Vec<Vec<f64>> = v
+    // Borrowed shape cap before converting any element: a mistyped
+    // element masked the cap error and conversion allocated first.
+    let rows = v
         .as_array()
-        .ok_or_else(|| err("matrix (array of number arrays) required"))?
-        .iter()
-        .map(f64_list)
-        .collect::<Result<_, _>>()?;
-    if m.len() > 100_000 || m.iter().map(|r| r.len()).sum::<usize>() > 100_000 {
+        .ok_or_else(|| err("matrix (array of number arrays) required"))?;
+    let mut total: usize = 0;
+    for r in rows {
+        if let Some(a) = r.as_array() {
+            total = total.saturating_add(a.len());
+        }
+    }
+    if rows.len() > 100_000 || total > 100_000 {
         return Err(err("matrix exceeds 100000 elements"));
     }
-    Ok(m)
+    rows.iter().map(f64_list).collect()
 }
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
@@ -168,12 +189,26 @@ fn kl(mu_q: &[f64], sigma_q: &[f64], mu_p: &[f64], sigma_p: &[f64]) -> Result<f6
     if sigma_q.iter().chain(sigma_p).any(|s| *s <= 0.0) {
         return Err(err("Standard deviations must be strictly positive."));
     }
+    let direct: f64 = (0..mu_q.len())
+        .map(|i| {
+            (sigma_p[i] / sigma_q[i]).ln()
+                + (sigma_q[i] * sigma_q[i] + (mu_q[i] - mu_p[i]).powi(2))
+                    / (2.0 * sigma_p[i] * sigma_p[i])
+                - 0.5
+        })
+        .sum();
+    if direct.is_finite() {
+        return finite(direct, "kl");
+    }
+    // Scaled fallback: sigma^2 overflowed although KL is finite
+    // (equal 1e308 sigmas). Direct formula unchanged when finite.
     finite(
         (0..mu_q.len())
             .map(|i| {
-                (sigma_p[i] / sigma_q[i]).ln()
-                    + (sigma_q[i] * sigma_q[i] + (mu_q[i] - mu_p[i]).powi(2))
-                        / (2.0 * sigma_p[i] * sigma_p[i])
+                sigma_p[i].ln() - sigma_q[i].ln()
+                    + 0.5
+                        * ((sigma_q[i] / sigma_p[i]).powi(2)
+                            + (mu_q[i] / sigma_p[i] - mu_p[i] / sigma_p[i]).powi(2))
                     - 0.5
             })
             .sum(),
@@ -197,9 +232,25 @@ fn free_energy(
                 + 0.5 * (2.0 * std::f64::consts::PI * sigma_obs[i].powi(2)).ln()
         })
         .sum();
+    let recon = if recon.is_finite() {
+        recon
+    } else {
+        // Scaled fallback: sigma_obs^2 overflowed/underflowed inside
+        // ln(2*pi*sigma^2) although the term is finite at both
+        // extremes. Direct formula unchanged when finite.
+        (0..obs.len())
+            .map(|i| {
+                0.5 * (obs[i] / sigma_obs[i] - mu_q[i] / sigma_obs[i]).powi(2)
+                    + 0.5 * (2.0 * std::f64::consts::PI).ln()
+                    + sigma_obs[i].ln()
+            })
+            .sum()
+    };
     finite(kl(mu_q, sigma_q, mu_p, sigma_p)? + recon, "free_energy")
 }
 fn belief_update(input: &Value, mu_q: &[f64], obs: &[f64]) -> Result<Vec<f64>, OrganelleError> {
+    // Optional first: mistyped eta was masked by malformed A/shape.
+    let eta = num_or(input, "eta", 0.1)?;
     let a = matrix(&input["A"])?;
     let sigma_obs = if input["sigma_obs"].is_array() {
         f64_list(&input["sigma_obs"])?
@@ -218,7 +269,6 @@ fn belief_update(input: &Value, mu_q: &[f64], obs: &[f64]) -> Result<Vec<f64>, O
     if a.len() != obs.len() || a.iter().any(|r| r.len() != mu_q.len()) {
         return Err(err("A shape incompatible with obs and mu_q."));
     }
-    let eta = num_or(input, "eta", 0.1)?;
     let pred = matvec(&a, mu_q);
     let weighted: Vec<f64> = obs
         .iter()
@@ -262,6 +312,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "belief_update" => {
             check_fields(input, &["mu_q", "obs", "A", "sigma_obs", "eta"])?;
+            let _ = num_or(input, "eta", 0.1)?;
             let mu_q = if input["mu_q"].is_array() {
                 f64_list(&input["mu_q"])?
             } else {
@@ -294,13 +345,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     "eta_action",
                 ],
             )?;
+            // Optionals first: mistyped etas masked by required fields.
+            let eta_belief = num_or(input, "eta_belief", 0.1)?;
+            let eta_action = num_or(input, "eta_action", 0.05)?;
             // world_fn supplied as obs_plus=world_fn(+eps), obs_minus=world_fn(-eps)
             let c = broadcast(input, &["mu_q", "sigma_q", "obs", "sigma_obs"])?;
             let (mu_q, sigma_q, obs, sigma_obs) = (&c[0], &c[1], &c[2], &c[3]);
             let sigma_p: Vec<f64> = sigma_q.iter().map(|s| s * 10.0).collect();
             let f_current = free_energy(mu_q, sigma_q, mu_q, &sigma_p, obs, sigma_obs)?;
-            let eta_belief = num_or(input, "eta_belief", 0.1)?;
-            let eta_action = num_or(input, "eta_action", 0.05)?;
             let mut sub = input.clone();
             sub["eta"] = serde_json::json!(eta_belief);
             let mu_new = belief_update(&sub, mu_q, obs)?;
@@ -370,7 +422,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .collect::<Result<_, _>>()?;
             Ok(serde_json::json!({"errors": errors}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found("unknown op")),
     }
 }
 
@@ -387,35 +439,35 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "kl".to_string(),
                 description: "KL(q||p) Gaussian sum".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["mu_q", "sigma_q", "mu_p", "sigma_p"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["mu_q","sigma_q","mu_p","sigma_p"],"properties":{"mu_q":{},"sigma_q":{},"mu_p":{},"sigma_p":{}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "free_energy".to_string(),
                 description: "KL + reconstruction".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["mu_q", "sigma_q", "mu_p", "sigma_p", "obs", "sigma_obs"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["mu_q","sigma_q","mu_p","sigma_p","obs","sigma_obs"],"properties":{"mu_q":{},"sigma_q":{},"mu_p":{},"sigma_p":{},"obs":{},"sigma_obs":{}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "belief_update".to_string(),
                 description: "Gradient belief update".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["mu_q", "obs", "A", "sigma_obs"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["mu_q","obs","A","sigma_obs"],"properties":{"mu_q":{},"obs":{},"A":{"type":"array","maxItems":100000},"sigma_obs":{},"eta":{"type":"number"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "active_inference".to_string(),
                 description: "Belief+action step, supplied world obs".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["mu_q", "sigma_q", "obs", "A", "sigma_obs", "obs_plus", "obs_minus"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["mu_q","sigma_q","obs","A","sigma_obs","obs_plus","obs_minus"],"properties":{"mu_q":{},"sigma_q":{},"obs":{},"A":{"type":"array","maxItems":100000},"sigma_obs":{},"obs_plus":{},"obs_minus":{},"eta_belief":{"type":"number"},"eta_action":{"type":"number"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "precision_weighted".to_string(),
                 description: "Precision-weighted errors".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["predictions", "obs_list", "precisions"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["predictions","obs_list","precisions"],"properties":{"predictions":{"type":"array","maxItems":100000},"obs_list":{"type":"array","maxItems":100000},"precisions":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
