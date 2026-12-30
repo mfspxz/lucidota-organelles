@@ -82,10 +82,29 @@ const ALLOW: [&str; 4] = [
     "GROQ_MODEL",
     "GROQ_GOAL_MODEL",
 ];
+
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn cap_len(len: usize, what: &str) -> Result<(), OrganelleError> {
+    if len > 100_000 {
+        return Err(err(format!("{what} exceeds 100000 cap")));
+    }
+    Ok(())
+}
 fn existing_env(input: &Value) -> Result<serde_json::Map<String, Value>, OrganelleError> {
     let env = input["existing"]
         .as_object()
         .ok_or_else(|| err("existing object required"))?;
+    cap_len(env.len(), "existing")?;
     if env.values().any(|v| !v.is_string()) {
         return Err(err("existing env values must be strings"));
     }
@@ -94,7 +113,7 @@ fn existing_env(input: &Value) -> Result<serde_json::Map<String, Value>, Organel
 fn opt_nonempty_str(input: &Value, key: &str) -> Result<Option<String>, OrganelleError> {
     match input.get(key) {
         None => Ok(None),
-        Some(Value::String(s)) if !s.is_empty() => Ok(Some(s.clone())),
+        Some(Value::String(s)) if !s.trim().is_empty() => Ok(Some(s.clone())),
         Some(_) => Err(err(format!("{key} must be a non-empty string"))),
     }
 }
@@ -102,8 +121,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         // load_groq_env parse loop; file contents caller-supplied in order.
         "parse" => {
+            check_fields(input, &["existing", "texts"])?;
             let mut env = existing_env(input)?;
-            for text in str_list(&input["texts"])? {
+            let texts = str_list(&input["texts"])?;
+            cap_len(texts.len(), "texts")?;
+            for text in texts {
+                if text.len() > 1_000_000 {
+                    return Err(err("text exceeds 1000000 cap"));
+                }
                 for raw in text.lines() {
                     let line = raw.trim().trim_start_matches('\u{feff}').trim();
                     if line.is_empty() || line.starts_with('#') || !line.contains('=') {
@@ -129,6 +154,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"env": Value::Object(env)}))
         }
         "paths" => {
+            check_fields(input, &["home", "secret_env", "load_dotenv", "root"])?;
             let home = opt_nonempty_str(input, "home")?;
             let secret = match opt_nonempty_str(input, "secret_env")? {
                 Some(s) => s,
@@ -140,7 +166,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let mut paths = vec![secret];
             let flag = match input.get("load_dotenv") {
                 None => String::new(),
-                Some(Value::String(s)) => s.to_lowercase(),
+                Some(Value::String(s)) => s.trim().to_lowercase(),
                 Some(_) => return Err(err("load_dotenv must be a string")),
             };
             if ["1", "true", "yes", "on"].contains(&flag.as_str()) {
@@ -153,9 +179,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"env_paths": paths}))
         }
         "key_file" => {
+            check_fields(input, &["existing", "text"])?;
             let mut env = existing_env(input)?;
             if let Some(text) = input.get("text") {
                 let text = text.as_str().ok_or_else(|| err("text must be a string"))?;
+                if text.len() > 1_000_000 {
+                    return Err(err("text exceeds 1000000 cap"));
+                }
                 let text = text.trim();
                 if text.is_empty() {
                     return Err(err("text must be non-empty when present"));
@@ -165,7 +195,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             Ok(serde_json::json!({"env": Value::Object(env)}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

@@ -136,6 +136,23 @@ impl PyRandom {
     }
 }
 
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn cap_len(len: usize, what: &str) -> Result<(), OrganelleError> {
+    if len > 100_000 {
+        return Err(err(format!("{what} exceeds 100000 cap")));
+    }
+    Ok(())
+}
 pub fn prune_probability(t: f64, lam: f64, alpha: f64) -> Result<f64, OrganelleError> {
     // Wave14: NaN comparisons are false and f64::min(NaN, 1.0) == 1.0, so
     // NaN/inf inputs silently became probability 1.0.
@@ -148,13 +165,22 @@ pub fn prune_probability(t: f64, lam: f64, alpha: f64) -> Result<f64, OrganelleE
     {
         return Err(err("t, lam, and alpha must be finite and non-negative"));
     }
-    Ok((lam * (-alpha * t).exp()).min(1.0))
+    let p = (lam * (-alpha * t).exp()).min(1.0);
+    Ok(if p == 0.0 { 0.0 } else { p })
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     // Wave14: unknown ops are rejected as unknown, not as missing t.
     if !matches!(op, "probability" | "prune_edges") {
         return Err(OrganelleError::not_found(format!("unknown op {op}")));
     }
+    check_fields(
+        input,
+        if op == "probability" {
+            &["t", "lam", "alpha"][..]
+        } else {
+            &["t", "lam", "alpha", "edges", "seed"][..]
+        },
+    )?;
     let (t, lam, alpha) = (
         num(input, "t")?,
         num_or(input, "lam", 1.0)?,
@@ -167,6 +193,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let edges = input["edges"]
                 .as_array()
                 .ok_or_else(|| err("edges array required"))?;
+            cap_len(edges.len(), "edges")?;
             let seed = input["seed"]
                 .as_i64()
                 .ok_or_else(|| err("seed required (integer; Python str/None seeds rejected)"))?;

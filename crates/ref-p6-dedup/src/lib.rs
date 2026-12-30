@@ -75,6 +75,23 @@ fn sha256_hex(b: &[u8]) -> String {
         .collect()
 }
 
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn cap_len(len: usize, what: &str) -> Result<(), OrganelleError> {
+    if len > 100_000 {
+        return Err(err(format!("{what} exceeds 100000 cap")));
+    }
+    Ok(())
+}
 fn canon_config(c: &str) -> Result<String, OrganelleError> {
     let t = c.trim();
     if t.is_empty() {
@@ -119,22 +136,31 @@ fn nonblank(input: &Value, key: &str) -> Result<String, OrganelleError> {
     if v.trim().is_empty() {
         return Err(err(format!("{key} required (non-blank string)")));
     }
-    Ok(v)
+    Ok(v.trim().to_string())
 }
 
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
-        "canonical_key" => Ok(
-            serde_json::json!({"model":nonblank(input,"model")?.trim().to_lowercase(),
+        "canonical_key" => {
+            check_fields(input, &["model", "config"])?;
+            if text_of(input, "config")?.len() > 1_000_000 {
+                return Err(err("config exceeds 1000000 cap"));
+            }
+            Ok(
+                serde_json::json!({"model":nonblank(input,"model")?.trim().to_lowercase(),
    "config":canon_config(&text_of(input,"config")?)?}),
-        ),
+            )
+        }
         "group_by_hash" => {
+            check_fields(input, &["refs"])?;
+            cap_len(
+                input["refs"].as_array().map(|a| a.len()).unwrap_or(0),
+                "refs",
+            )?;
             let mut map: std::collections::BTreeMap<String, Vec<String>> = Default::default();
             let mut seen_chunks = std::collections::HashSet::new();
             for r in input["refs"].as_array().ok_or_else(|| err("refs array"))? {
-                if !r.is_object() {
-                    return Err(err("ref object required"));
-                }
+                check_fields(r, &["content_sha256", "chunk_id"])?;
                 let hash = nonblank(r, "content_sha256")?;
                 let chunk = nonblank(r, "chunk_id")?;
                 if !seen_chunks.insert(chunk.clone()) {
@@ -147,7 +173,21 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"tasks":tasks}))
         }
         "fan_out" => {
-            let members = str_list(&input["members"])?;
+            check_fields(
+                input,
+                &[
+                    "members",
+                    "rep_chunk_id",
+                    "content_sha256",
+                    "model",
+                    "config",
+                ],
+            )?;
+            let members: Vec<String> = str_list(&input["members"])?
+                .iter()
+                .map(|m| m.trim().to_string())
+                .collect();
+            cap_len(members.len(), "members")?;
             let mut seen = std::collections::HashSet::new();
             for m in &members {
                 if m.trim().is_empty() {
@@ -176,7 +216,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"rows":rows,"count":rows.len()}))
         }
         "is_filtered" => {
+            check_fields(input, &["text", "scope"])?;
             let text = text_of(input, "text")?;
+            if text.len() > 1_000_000 {
+                return Err(err("text exceeds 1000000 cap"));
+            }
             let scope = text_of(input, "scope")?;
             if scope != "whitespace" && scope != "separators" {
                 return Err(err("scope must be whitespace or separators"));
@@ -190,10 +234,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 });
             Ok(serde_json::json!({"filtered":filtered,"scope":scope}))
         }
-        "constants" => Ok(serde_json::json!({"lease_secs":600,"heartbeat_secs":60,
+        "constants" => {
+            check_fields(input, &[])?;
+            Ok(serde_json::json!({"lease_secs":600,"heartbeat_secs":60,
    "max_registry_attempts":3,"max_error_chars":500,"drain_batch_size":8,
-   "busy_timeout_ms":30000,"max_sweep_passes":10})),
-        _ => Err(err(format!("unknown op {op}"))),
+   "busy_timeout_ms":30000,"max_sweep_passes":10}))
+        }
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

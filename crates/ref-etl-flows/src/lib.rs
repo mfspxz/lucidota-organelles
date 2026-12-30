@@ -75,9 +75,27 @@ fn sha256_hex(b: &[u8]) -> String {
         .collect()
 }
 
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn cap_len(len: usize, what: &str) -> Result<(), OrganelleError> {
+    if len > 100_000 {
+        return Err(err(format!("{what} exceeds 100000 cap")));
+    }
+    Ok(())
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "accounting" => {
+            check_fields(input, &["items_in", "outcomes", "unchanged_skipped"])?;
             let req_u64 = |key: &str| -> Result<u64, OrganelleError> {
                 input[key]
                     .as_u64()
@@ -90,6 +108,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"holds":holds,"items_in":i,"published":o,"unchanged_skipped":u}))
         }
         "guard_verdict" => {
+            check_fields(input, &["checks"])?;
+            cap_len(
+                input["checks"].as_array().map(|a| a.len()).unwrap_or(0),
+                "checks",
+            )?;
             let checks = input["checks"]
                 .as_array()
                 .filter(|a| !a.is_empty())
@@ -130,6 +153,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"verdict":verdict,"failed":failed,"gaps":gaps}))
         }
         "harness_verdict" => {
+            check_fields(input, &["suites"])?;
+            cap_len(
+                input["suites"].as_array().map(|a| a.len()).unwrap_or(0),
+                "suites",
+            )?;
             let suites = input["suites"]
                 .as_array()
                 .filter(|a| !a.is_empty())
@@ -176,7 +204,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             };
             Ok(serde_json::json!({"verdict":verdict,"gating_failures":gating,"gaps":gaps}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

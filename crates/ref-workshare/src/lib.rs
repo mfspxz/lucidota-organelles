@@ -91,6 +91,24 @@ fn py_round(x: f64, ndigits: i32) -> f64 {
 fn pct(v: f64) -> f64 {
     py_round(v, 6)
 }
+
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn cap_len(len: usize, what: &str) -> Result<(), OrganelleError> {
+    if len > 100_000 {
+        return Err(err(format!("{what} exceeds 100000 cap")));
+    }
+    Ok(())
+}
 fn allocate(input: &Value) -> Result<Value, OrganelleError> {
     let total = num(input, "total_units")?;
     let target = num_or(input, "deterministic_target_pct", 90.0)?;
@@ -111,7 +129,8 @@ fn allocate(input: &Value) -> Result<Value, OrganelleError> {
     if groups.is_empty() {
         return Err(err("groups required"));
     }
-    if groups.iter().any(|g| g.is_empty()) {
+    cap_len(groups.len(), "groups")?;
+    if groups.iter().any(|g| g.trim().is_empty()) {
         return Err(err("group names must be non-empty"));
     }
     {
@@ -161,8 +180,18 @@ fn allocate(input: &Value) -> Result<Value, OrganelleError> {
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
-        "allocate" => allocate(input),
+        "allocate" => {
+            check_fields(
+                input,
+                &["total_units", "deterministic_target_pct", "groups"],
+            )?;
+            allocate(input)
+        }
         "savings" => {
+            check_fields(
+                input,
+                &["total_units", "deterministic_target_pct", "groups"],
+            )?;
             let total = num(input, "total_units")?;
             let target = num_or(input, "deterministic_target_pct", 90.0)?;
             // groups was silently ignored (malformed groups accepted,
@@ -189,7 +218,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "token_savings_pct": pct((total - planned) / total * 100.0),
                 "per_group_llm_units": Value::Object(per) }))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

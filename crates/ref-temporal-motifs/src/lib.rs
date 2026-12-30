@@ -49,10 +49,27 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     Ok((a[0], a[1]))
 }
 
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn cap_len(len: usize, what: &str) -> Result<(), OrganelleError> {
+    if len > 100_000 {
+        return Err(err(format!("{what} exceeds 100000 cap")));
+    }
+    Ok(())
+}
 fn key_name(input: &Value) -> Result<String, OrganelleError> {
     match input.get("key") {
         None => Ok("type".to_string()),
-        Some(Value::String(s)) if !s.is_empty() => Ok(s.clone()),
+        Some(Value::String(s)) if !s.trim().is_empty() => Ok(s.clone()),
         Some(_) => Err(err("key must be a non-empty string")),
     }
 }
@@ -62,21 +79,24 @@ fn key_of(e: &Value, key: &str) -> Result<String, OrganelleError> {
     }
     e[key]
         .as_str()
+        .filter(|s| !s.trim().is_empty())
         .map(String::from)
-        .ok_or_else(|| err(format!("event {key} required (string)")))
+        .ok_or_else(|| err(format!("event {key} required (non-blank string)")))
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "sessionize" => {
+            check_fields(input, &["events", "gap_seconds"])?;
             let gap = num_or(input, "gap_seconds", 1800.0)?;
             if gap < 0.0 {
                 return Err(err("gap_seconds must be non-negative"));
             }
             let mut events: Vec<(f64, Value)> = Vec::new();
-            for e in input["events"]
+            let raw_events = input["events"]
                 .as_array()
-                .ok_or_else(|| err("events array required"))?
-            {
+                .ok_or_else(|| err("events array required"))?;
+            cap_len(raw_events.len(), "events")?;
+            for e in raw_events {
                 if !e.is_object() {
                     return Err(err("event objects required"));
                 }
@@ -100,16 +120,20 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "sizes": sessions.iter().map(|s| s.len()).collect::<Vec<_>>()}))
         }
         "bursts" => {
+            check_fields(input, &["events", "key"])?;
             let key = key_name(input)?;
             let events = input["events"]
                 .as_array()
                 .ok_or_else(|| err("events array required"))?;
+            cap_len(events.len(), "events")?;
             let mut counts: Vec<(String, i64)> = Vec::new();
+            let mut index: std::collections::HashMap<String, usize> = Default::default();
             for e in events {
                 let k = key_of(e, &key)?;
-                if let Some(c) = counts.iter_mut().find(|(n, _)| *n == k) {
-                    c.1 += 1;
+                if let Some(&i) = index.get(&k) {
+                    counts[i].1 += 1;
                 } else {
+                    index.insert(k.clone(), counts.len());
                     counts.push((k, 1));
                 }
             }
@@ -131,6 +155,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .collect::<Vec<_>>()}))
         }
         "motifs" => {
+            check_fields(input, &["sessions", "key", "min_support"])?;
             let key = key_name(input)?;
             let min_support = match input.get("min_support") {
                 None => 2,
@@ -139,12 +164,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .filter(|m| *m >= 1)
                     .ok_or_else(|| err("min_support must be an integer >= 1"))?,
             };
-            let mut counts: Vec<(Vec<String>, i64)> = Vec::new();
-            for s in input["sessions"]
+            let raw_sessions = input["sessions"]
                 .as_array()
-                .ok_or_else(|| err("sessions array required"))?
-            {
+                .ok_or_else(|| err("sessions array required"))?;
+            cap_len(raw_sessions.len(), "sessions")?;
+            let mut counts: Vec<(Vec<String>, i64)> = Vec::new();
+            let mut index: std::collections::HashMap<Vec<String>, usize> = Default::default();
+            let mut total_events = 0usize;
+            for s in raw_sessions {
                 let session = s.as_array().ok_or_else(|| err("session arrays required"))?;
+                total_events += session.len();
+                cap_len(total_events, "session events")?;
                 if session.is_empty() {
                     return Err(err("sessions must be non-empty"));
                 }
@@ -152,9 +182,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .iter()
                     .map(|e| key_of(e, &key))
                     .collect::<Result<_, _>>()?;
-                if let Some(c) = counts.iter_mut().find(|(p, _)| *p == pattern) {
-                    c.1 += 1;
+                if let Some(&i) = index.get(&pattern) {
+                    counts[i].1 += 1;
                 } else {
+                    index.insert(pattern.clone(), counts.len());
                     counts.push((pattern, 1));
                 }
             }
@@ -163,7 +194,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .map(|c| serde_json::json!({"pattern": c.0, "support": c.1}))
                 .collect::<Vec<_>>()}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 
