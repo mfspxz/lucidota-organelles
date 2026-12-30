@@ -22,6 +22,8 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+pub const MAX_IDS: usize = 10_000;
+pub const MAX_ID_CHARS: usize = 256;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
@@ -31,6 +33,11 @@ pub fn normalize_id(raw: &str) -> Result<String, OrganelleError> {
     let mut out = String::with_capacity(raw.len());
     let mut last_dash = true; // suppress leading separator run
     for c in raw.trim().chars() {
+        if c.is_control() && c != '\t' {
+            // Control chars (incl. newline) would make the one-per-line
+            // set hash ambiguous: {"a\nb"} vs {"a", "b"}.
+            return Err(err("capability id: control characters rejected"));
+        }
         if matches!(c, '-' | '_' | ' ' | '\t') {
             if !last_dash {
                 out.push('-');
@@ -47,6 +54,9 @@ pub fn normalize_id(raw: &str) -> Result<String, OrganelleError> {
     if out.is_empty() {
         return Err(err(format!("capability id normalizes to empty: {raw:?}")));
     }
+    if out.chars().count() > MAX_ID_CHARS {
+        return Err(err("capability id: at most 256 chars"));
+    }
     Ok(out)
 }
 
@@ -54,6 +64,9 @@ fn id_list(v: &Value, key: &str) -> Result<Vec<String>, OrganelleError> {
     let arr = v
         .as_array()
         .ok_or_else(|| err(format!("{key}: array of id strings required")))?;
+    if arr.len() > MAX_IDS {
+        return Err(err(format!("{key}: at most {MAX_IDS} ids")));
+    }
     arr.iter()
         .map(|x| {
             x.as_str()
@@ -127,6 +140,9 @@ fn gap_json(g: &Gap) -> Value {
 }
 
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    if !input.is_object() {
+        return Err(err("input: object required"));
+    }
     match op {
         "gap" => {
             let required = id_list(&input["required"], "required")?;

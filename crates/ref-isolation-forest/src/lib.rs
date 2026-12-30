@@ -16,6 +16,8 @@ use organelle_manifest::{
 };
 use serde_json::Value;
 use std::sync::Arc;
+pub const MAX_DIM: usize = 1_024;
+pub const MAX_WORK: u64 = 2_000_000; // trees * n scoring budget
 fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
@@ -80,7 +82,9 @@ fn build(pts: &[Vec<f64>], idx: &[usize], depth: usize, limit: usize, rng: &mut 
         lo = lo.min(pts[i][feat]);
         hi = hi.max(pts[i][feat]);
     }
-    let val = lo + rng.unit() * (hi - lo);
+    // Convex combination: hi-lo overflows to inf for extreme ranges.
+    let u = rng.unit();
+    let val = lo * (1.0 - u) + hi * u;
     let (l, r): (Vec<usize>, Vec<usize>) = idx.iter().partition(|&&i| pts[i][feat] < val);
     if l.is_empty() || r.is_empty() {
         return Node::Leaf(idx.len());
@@ -119,8 +123,8 @@ pub fn parse_points(input: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
         let row = p
             .as_array()
             .ok_or_else(|| err("points[]: array required"))?;
-        if row.is_empty() {
-            return Err(err("points[]: non-empty required"));
+        if row.is_empty() || row.len() > MAX_DIM {
+            return Err(err("points[]: 1..=1024 dimensions required"));
         }
         if dim == 0 {
             dim = row.len();
@@ -147,17 +151,29 @@ pub fn parse_points(input: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
 pub fn score(input: &Value) -> Result<Value, OrganelleError> {
     let pts = parse_points(input)?;
     let n = pts.len();
-    let trees = input["trees"].as_u64().unwrap_or(100);
+    // Absent optionals keep defaults; present-mistyped are rejected,
+    // never silently defaulted.
+    let opt_u64 = |key: &str| -> Result<Option<u64>, OrganelleError> {
+        match input.get(key) {
+            None => Ok(None),
+            Some(v) => v
+                .as_u64()
+                .map(Some)
+                .ok_or_else(|| err(format!("{key}: integer required"))),
+        }
+    };
+    let trees = opt_u64("trees")?.unwrap_or(100);
     if trees == 0 || trees > 10_000 {
         return Err(err("trees: 1..=10000 required"));
     }
-    let psi = input["subsample"]
-        .as_u64()
-        .unwrap_or_else(|| n.min(256) as u64) as usize;
+    if trees > MAX_WORK / n as u64 {
+        return Err(err("trees*n: work budget 2000000 exceeded"));
+    }
+    let psi = opt_u64("subsample")?.unwrap_or_else(|| n.min(256) as u64) as usize;
     if psi < 2 || psi > n {
         return Err(err("subsample: 2..=n required"));
     }
-    let seed = input["seed"].as_u64().unwrap_or(42);
+    let seed = opt_u64("seed")?.unwrap_or(42);
     if seed == 0 {
         return Err(err("seed: non-zero required (xorshift fixed point)"));
     }

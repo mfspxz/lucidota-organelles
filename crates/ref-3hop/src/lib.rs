@@ -282,6 +282,12 @@ fn three_hop_input(
     if node_types.len() != n {
         return Err(err("node_types length must equal n"));
     }
+    if node_types.iter().any(|t| t.len() > 64) {
+        return Err(err("node_types[]: at most 64 bytes"));
+    }
+    if input["edges"].as_array().map(|a| a.len()).unwrap_or(0) > 1_000_000 {
+        return Err(err("edges: at most 1000000"));
+    }
     let mut edges = Vec::new();
     for e in input["edges"]
         .as_array()
@@ -294,15 +300,18 @@ fn three_hop_input(
         match (a[0].as_u64(), a[1].as_u64()) {
             (Some(x), Some(y)) if (x as usize) < n && (y as usize) < n => {
                 if x != y {
-                    edges.push((
-                        x as u32,
-                        y as u32,
-                        if a.len() == 3 {
-                            a[2].as_u64().unwrap_or(4) as u8
-                        } else {
-                            4
-                        },
-                    ));
+                    // Absent pred defaults to 4 (imports); a present pred
+                    // must be an in-range predicate id, never truncated
+                    // or silently defaulted.
+                    let pred = if a.len() == 3 {
+                        match a[2].as_u64() {
+                            Some(p) if p <= 5 => p as u8,
+                            _ => return Err(err("edge pred must be integer 0..=5")),
+                        }
+                    } else {
+                        4
+                    };
+                    edges.push((x as u32, y as u32, pred));
                 }
             }
             _ => return Err(err("edge out of range")),
@@ -310,11 +319,25 @@ fn three_hop_input(
     }
     edges.sort_unstable();
     edges.dedup();
-    let files: Vec<u32> = match input["files"].as_array() {
-        Some(a) => a
-            .iter()
-            .filter_map(|v| v.as_u64().map(|v| v as u32))
-            .collect(),
+    let files: Vec<u32> = match input.get("files") {
+        Some(v) => {
+            let a = v.as_array().ok_or_else(|| err("files: array required"))?;
+            let mut seen = HashSet::new();
+            let mut out = Vec::new();
+            for f in a {
+                match f.as_u64() {
+                    // Duplicates deduplicated: a repeated file must not
+                    // double-count its 3-hop paths.
+                    Some(x) if (x as usize) < n => {
+                        if seen.insert(x as u32) {
+                            out.push(x as u32);
+                        }
+                    }
+                    _ => return Err(err("files[]: integer node id in range required")),
+                }
+            }
+            out
+        }
         None => (0..n as u32)
             .filter(|&i| node_types[i as usize] == "file")
             .collect(),
@@ -335,13 +358,22 @@ fn top_by(cands: &[ScoredCandidate], score: fn(&ScoredCandidate) -> f64, k: usiz
         .collect()
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    if !matches!(op, "candidates" | "evaluate" | "distances") {
+        return Err(OrganelleError::not_found(format!("unknown op {op}")));
+    }
     let (n, edges, node_types, files) = three_hop_input(input)?;
     let pairs = undirected_pairs(&edges);
     let adj = build_adj(n, &pairs);
     match op {
         "candidates" => {
             let cands = generate_candidates(&adj, &node_types, &files);
-            let k = input["top_k"].as_u64().unwrap_or(10) as usize;
+            let k = match input.get("top_k") {
+                None => 10usize,
+                Some(v) => match v.as_u64() {
+                    Some(k) if (1..=10_000).contains(&k) => k as usize,
+                    _ => return Err(err("top_k: integer 1..=10000 required")),
+                },
+            };
             Ok(
                 serde_json::json!({"n_candidates": cands.len(), "n_files": files.len(),
                 "top_l3_norm": top_by(&cands, score_l3_norm, k),
@@ -362,11 +394,22 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .filter(|a| a.len() == 2)
                     .ok_or_else(|| err("positive [file,dep]"))?;
                 match (a[0].as_u64(), a[1].as_u64()) {
-                    (Some(x), Some(y)) => {
+                    (Some(x), Some(y)) if (x as usize) < n && (y as usize) < n => {
                         positives.insert((x as u32, y as u32));
                     }
-                    _ => return Err(err("positive must be ints")),
+                    _ => return Err(err("positive must be node ids in range")),
                 }
+            }
+            // AUC is undefined without both classes; reject rather than
+            // emitting NaN (serialized as JSON null).
+            let n_pos_in = cands
+                .iter()
+                .filter(|c| positives.contains(&(c.file, c.dep)))
+                .count();
+            if n_pos_in == 0 || n_pos_in == cands.len() {
+                return Err(err(
+                    "evaluate: AUC undefined (need positives and negatives among candidates)",
+                ));
             }
             let models: [(&str, fn(&ScoredCandidate) -> f64); 4] = [
                 ("l3-norm", score_l3_norm),
@@ -403,7 +446,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if src >= n {
                 return Err(err("src out of range"));
             }
-            let max_depth = input["max_depth"].as_u64().unwrap_or(3) as usize;
+            let max_depth = match input.get("max_depth") {
+                None => 3usize,
+                Some(v) => match v.as_u64() {
+                    Some(d) if d <= 1_000_000 => d as usize,
+                    _ => return Err(err("max_depth: integer 0..=1000000 required")),
+                },
+            };
             let dist = bfs_distances(&adj, src, max_depth);
             let mut hist = std::collections::BTreeMap::new();
             for &d in &dist {

@@ -87,6 +87,9 @@ pub fn relate(a: (f64, f64), b: (f64, f64)) -> Result<&'static str, OrganelleErr
     })
 }
 pub fn compose(r1: &str, r2: &str) -> Result<Vec<&'static str>, OrganelleError> {
+    if r1.len() > 64 || r2.len() > 64 {
+        return Err(err("compose: relation name too long"));
+    }
     if !RELATIONS.contains(&r1) || !RELATIONS.contains(&r2) {
         return Err(err(format!("compose: unknown relation {r1}/{r2}")));
     }
@@ -136,14 +139,27 @@ fn interval(v: &Value, key: &str) -> Result<(f64, f64), OrganelleError> {
     if a.len() != 2 {
         return Err(err(format!("{key}: [start,end] required")));
     }
-    Ok((
-        a[0].as_f64()
-            .ok_or_else(|| err(format!("{key}[0] numeric")))?,
-        a[1].as_f64()
-            .ok_or_else(|| err(format!("{key}[1] numeric")))?,
-    ))
+    let endpoint = |v: &Value, i: usize| -> Result<f64, OrganelleError> {
+        // Integers beyond 2^53 are not exactly representable as f64;
+        // rounding could silently change the relation. Fail closed.
+        const MAX_EXACT: u64 = 1 << 53;
+        if let Some(u) = v.as_u64() {
+            if u > MAX_EXACT {
+                return Err(err(format!("{key}[{i}]: integer beyond exact f64 range")));
+            }
+        } else if let Some(s) = v.as_i64() {
+            if s.unsigned_abs() > MAX_EXACT {
+                return Err(err(format!("{key}[{i}]: integer beyond exact f64 range")));
+            }
+        }
+        v.as_f64().ok_or_else(|| err(format!("{key}[{i}] numeric")))
+    };
+    Ok((endpoint(&a[0], 0)?, endpoint(&a[1], 1)?))
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    if !input.is_object() {
+        return Err(err("input: object required"));
+    }
     match op {
         "relate" => {
             let r = relate(interval(input, "a")?, interval(input, "b")?)?;

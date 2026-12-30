@@ -13,6 +13,8 @@ use organelle_manifest::{
 };
 use serde_json::Value;
 use std::sync::Arc;
+pub const MAX_POINTS: usize = 2_000;
+pub const MAX_DIM: usize = 1_024;
 fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
@@ -31,6 +33,9 @@ pub fn parse_points(input: &Value) -> Result<(Vec<Vec<f64>>, usize), OrganelleEr
     if arr.len() < 3 {
         return Err(err("points: at least 3 required"));
     }
+    if arr.len() > MAX_POINTS {
+        return Err(err("points: at most 2000 (exact O(n^2))"));
+    }
     let k = input["k"]
         .as_u64()
         .ok_or_else(|| err("k: integer required"))? as usize;
@@ -43,8 +48,8 @@ pub fn parse_points(input: &Value) -> Result<(Vec<Vec<f64>>, usize), OrganelleEr
         let coords = p
             .as_array()
             .ok_or_else(|| err("points[]: array required"))?;
-        if coords.is_empty() {
-            return Err(err("points[]: non-empty required"));
+        if coords.is_empty() || coords.len() > MAX_DIM {
+            return Err(err("points[]: 1..=1024 dimensions required"));
         }
         if dim == 0 {
             dim = coords.len();
@@ -74,17 +79,53 @@ pub fn parse_points(input: &Value) -> Result<(Vec<Vec<f64>>, usize), OrganelleEr
     }
     Ok((pts, k))
 }
+/// Euclidean distance with per-pair scaling: naive squared differences
+/// overflow to inf at |coord| ~1e200 and underflow at subnormal scale.
+fn scaled_dist(a: &[f64], b: &[f64]) -> f64 {
+    let m = a
+        .iter()
+        .zip(b)
+        .fold(0.0f64, |m, (x, y)| m.max(x.abs()).max(y.abs()));
+    if m == 0.0 {
+        return 0.0;
+    }
+    let s: f64 = a
+        .iter()
+        .zip(b)
+        .map(|(x, y)| {
+            let d = x / m - y / m;
+            d * d
+        })
+        .sum();
+    m * s.sqrt()
+}
 pub fn compute(pts: &[Vec<f64>], k: usize) -> Result<Lof, OrganelleError> {
     let n = pts.len();
+    if !(3..=MAX_POINTS).contains(&n) {
+        return Err(err("compute: 3..=2000 points required"));
+    }
+    if !(1..n).contains(&k) {
+        return Err(err("compute: 1 <= k < n required"));
+    }
+    let dim = pts[0].len();
+    if dim == 0 || dim > MAX_DIM {
+        return Err(err("compute: 1..=1024 dimensions required"));
+    }
+    for p in pts {
+        if p.len() != dim || p.iter().any(|x| !x.is_finite()) {
+            return Err(err("compute: uniform finite points required"));
+        }
+    }
     let mut dist = vec![vec![0.0; n]; n];
     for i in 0..n {
         for j in i + 1..n {
-            let d = pts[i]
-                .iter()
-                .zip(&pts[j])
-                .map(|(a, b)| (a - b).powi(2))
-                .sum::<f64>()
-                .sqrt();
+            let d = scaled_dist(&pts[i], &pts[j]);
+            if !d.is_finite() {
+                return Err(err("compute: distance exceeds f64 range"));
+            }
+            if d == 0.0 {
+                return Err(err("compute: exact duplicates (lrd undefined)"));
+            }
             dist[i][j] = d;
             dist[j][i] = d;
         }
@@ -104,16 +145,22 @@ pub fn compute(pts: &[Vec<f64>], k: usize) -> Result<Lof, OrganelleError> {
     let mut lrd = vec![0.0; n];
     for i in 0..n {
         let s: f64 = neighbors[i].iter().map(|&o| kdist[o].max(dist[i][o])).sum();
-        if s == 0.0 {
-            return Err(err("lrd undefined: zero reachability sum"));
+        if s == 0.0 || !s.is_finite() {
+            return Err(err("lrd undefined: zero/non-finite reachability sum"));
         }
         lrd[i] = neighbors[i].len() as f64 / s;
+        if !lrd[i].is_finite() || lrd[i] == 0.0 {
+            return Err(err("lrd outside f64 range"));
+        }
     }
     let lof: Vec<f64> = (0..n)
         .map(|i| {
             neighbors[i].iter().map(|&o| lrd[o]).sum::<f64>() / neighbors[i].len() as f64 / lrd[i]
         })
         .collect();
+    if lof.iter().any(|x| !x.is_finite()) {
+        return Err(err("lof outside f64 range"));
+    }
     Ok(Lof {
         lof,
         lrd,

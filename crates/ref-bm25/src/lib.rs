@@ -13,6 +13,12 @@ use organelle_manifest::{
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+pub const MAX_DOCS: usize = 5_000;
+pub const MAX_ID_CHARS: usize = 256;
+pub const MAX_TEXT_BYTES: usize = 100_000;
+pub const MAX_QUERY_TERMS: usize = 1_000;
+pub const MAX_K1: f64 = 1_000.0;
+pub const MAX_TOP_K: usize = 10_000;
 fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
@@ -44,14 +50,17 @@ pub fn rank(
     if docs.is_empty() {
         return Err(err("rank: documents required"));
     }
-    if !k1.is_finite() || k1 <= 0.0 {
-        return Err(err("rank: k1 must be finite > 0"));
+    if docs.len() > MAX_DOCS {
+        return Err(err("rank: at most 5000 documents"));
+    }
+    if !k1.is_finite() || k1 <= 0.0 || k1 > MAX_K1 {
+        return Err(err("rank: k1 must be finite in (0, 1000]"));
     }
     if !b.is_finite() || !(0.0..=1.0).contains(&b) {
         return Err(err("rank: b must be in [0,1]"));
     }
-    if top_k == 0 {
-        return Err(err("rank: top_k must be >= 1"));
+    if top_k == 0 || top_k > MAX_TOP_K {
+        return Err(err("rank: top_k must be in 1..=10000"));
     }
     let qterms: Vec<String> = {
         let mut seen = BTreeSet::new();
@@ -63,10 +72,16 @@ pub fn rank(
     if qterms.is_empty() {
         return Err(err("rank: query has no tokens"));
     }
+    if qterms.len() > MAX_QUERY_TERMS {
+        return Err(err("rank: at most 1000 query terms"));
+    }
     let mut ids = BTreeSet::new();
     let mut tf: Vec<BTreeMap<String, usize>> = Vec::new();
     let mut lens: Vec<usize> = Vec::new();
     for (id, text) in docs {
+        if id.chars().count() > MAX_ID_CHARS || text.len() > MAX_TEXT_BYTES {
+            return Err(err("rank: id at most 256 chars, text at most 100000 bytes"));
+        }
         if id.is_empty() || !ids.insert(id.clone()) {
             return Err(err(format!("rank: empty/duplicate id {id}")));
         }
@@ -82,12 +97,16 @@ pub fn rank(
     if avgdl == 0.0 {
         return Err(err("rank: corpus has no tokens"));
     }
+    let mut df_map: BTreeMap<&str, usize> = BTreeMap::new();
+    for t in &qterms {
+        df_map.insert(t.as_str(), tf.iter().filter(|m| m.contains_key(t)).count());
+    }
     let mut results = Vec::new();
     for (i, (id, _)) in docs.iter().enumerate() {
         let mut score = 0.0f64;
         let mut terms = Vec::new();
         for t in &qterms {
-            let df = tf.iter().filter(|m| m.contains_key(t)).count();
+            let df = df_map[t.as_str()];
             let f = *tf[i].get(t).unwrap_or(&0) as f64;
             let w = idf(docs.len(), df)?;
             let contrib = if f == 0.0 {
@@ -95,8 +114,14 @@ pub fn rank(
             } else {
                 w * f * (k1 + 1.0) / (f + k1 * (1.0 - b + b * lens[i] as f64 / avgdl))
             };
+            if !contrib.is_finite() {
+                return Err(err("rank: non-finite contribution"));
+            }
             score += contrib;
             terms.push(serde_json::json!({"term":t,"tf":f,"df":df,"idf":w,"contribution":contrib}));
+        }
+        if !score.is_finite() {
+            return Err(err("rank: non-finite score"));
         }
         results.push(serde_json::json!({"id":id,"score":score,"doc_len":lens[i],"terms":terms}));
     }
@@ -115,6 +140,9 @@ pub fn rank(
     )
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    if !input.is_object() {
+        return Err(err("input: object required"));
+    }
     match op {
         "rank" => {
             let arr = input["documents"]
@@ -133,14 +161,26 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         .to_string(),
                 ));
             }
+            let opt_f64 = |key: &str, default: f64| -> Result<f64, OrganelleError> {
+                match input.get(key) {
+                    None => Ok(default),
+                    Some(v) => v
+                        .as_f64()
+                        .ok_or_else(|| err(format!("{key}: numeric required"))),
+                }
+            };
+            let top_k = match input.get("top_k") {
+                None => 10usize,
+                Some(v) => v.as_u64().ok_or_else(|| err("top_k: integer required"))? as usize,
+            };
             rank(
                 &docs,
                 input["query"]
                     .as_str()
                     .ok_or_else(|| err("query required"))?,
-                input["k1"].as_f64().unwrap_or(1.2),
-                input["b"].as_f64().unwrap_or(0.75),
-                input["top_k"].as_u64().unwrap_or(10) as usize,
+                opt_f64("k1", 1.2)?,
+                opt_f64("b", 0.75)?,
+                top_k,
             )
         }
         "idf" => {
