@@ -19,10 +19,26 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            let _ = k;
+            return Err(err("unknown field"));
         }
     }
     Ok(())
+}
+fn exact(v: &Value) -> Option<f64> {
+    if let Some(u) = v.as_u64() {
+        if u > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(u as f64);
+    }
+    if let Some(i) = v.as_i64() {
+        if i.unsigned_abs() > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(i as f64);
+    }
+    v.as_f64()
 }
 fn nz(x: f64) -> f64 {
     if x == 0.0 {
@@ -40,9 +56,9 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     }
     a.iter()
         .map(|x| {
-            x.as_f64()
+            exact(x)
                 .filter(|f| f.is_finite())
-                .ok_or_else(|| err("finite numbers required"))
+                .ok_or_else(|| err("finite numbers required (integers <=2^53)"))
         })
         .collect()
 }
@@ -72,16 +88,24 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 
 #[allow(dead_code)]
 fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
-    let m: Vec<Vec<f64>> = v
+    let rows = v
         .as_array()
-        .ok_or_else(|| err("matrix (array of number arrays) required"))?
-        .iter()
-        .map(f64_list)
-        .collect::<Result<_, _>>()?;
-    if m.len() > 100_000 || m.iter().map(|r| r.len()).sum::<usize>() > 100_000 {
+        .ok_or_else(|| err("matrix (array of number arrays) required"))?;
+    // Shape/total cap from borrowed row lengths before converting.
+    if rows.len() > 100_000 {
         return Err(err("matrix exceeds 100000 elements"));
     }
-    Ok(m)
+    let mut total = 0usize;
+    for r in rows {
+        let r = r
+            .as_array()
+            .ok_or_else(|| err("matrix (array of number arrays) required"))?;
+        total = total.saturating_add(r.len());
+        if total > 100_000 {
+            return Err(err("matrix exceeds 100000 elements"));
+        }
+    }
+    rows.iter().map(f64_list).collect()
 }
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
@@ -164,9 +188,7 @@ fn schedule(t: i64, kind: &str) -> Result<Vec<f64>, OrganelleError> {
             }
             Ok(out)
         }
-        _ => Err(err(format!(
-            "Unknown schedule '{kind}'. Choose 'cosine' or 'linear'."
-        ))),
+        _ => Err(err("Unknown schedule. Choose 'cosine' or 'linear'.")),
     }
 }
 fn check_alpha_bars(ab: &[f64]) -> Result<(), OrganelleError> {
@@ -287,9 +309,27 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 return Err(err("t_seq length must match x0"));
             }
             let mut loss = 0.0;
+            let mut diffs: Vec<(f64, Vec<f64>)> = Vec::new();
             for i in 0..x0.len() {
                 let diff: Vec<f64> = eps[i].iter().zip(&pred[i]).map(|(a, b)| a - b).collect();
                 loss += weighting(ts[i], &ab)? * dot(&diff, &diff);
+                diffs.push((weighting(ts[i], &ab)?, diff));
+            }
+            if !loss.is_finite() {
+                // Scaled fallback: diff^2 overflowed although the
+                // lambda-weighted sum is finite (lambda can be 0.01).
+                let scale = diffs
+                    .iter()
+                    .flat_map(|(_, d)| d.iter())
+                    .map(|d| d.abs())
+                    .fold(0.0f64, f64::max);
+                if scale > 0.0 && scale.is_finite() {
+                    let scaled: f64 = diffs
+                        .iter()
+                        .map(|(lam, d)| lam * d.iter().map(|x| (x / scale).powi(2)).sum::<f64>())
+                        .sum();
+                    loss = (scale * scaled.sqrt()).powi(2);
+                }
             }
             if !loss.is_finite() {
                 return Err(err("loss not finite"));
@@ -298,6 +338,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "sample_t" => {
             check_fields(input, &["N", "T", "clean_prefix", "draws"])?;
+            // Optional first: mistyped clean_prefix not masked by N/T.
+            let clean_opt = match input.get("clean_prefix") {
+                None => None,
+                Some(v) => Some(
+                    v.as_i64()
+                        .ok_or_else(|| err("clean_prefix must be an integer"))?,
+                ),
+            };
             let n = input["N"].as_i64().ok_or_else(|| err("N required"))?;
             if !(0..=100_000).contains(&n) {
                 return Err(err("N must be an integer in [0, 100000]"));
@@ -306,12 +354,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if !(1..=100_000).contains(&t) {
                 return Err(err(format!("T={t} must be in [1, 100000]")));
             }
-            let clean = match input.get("clean_prefix") {
-                None => 0,
-                Some(v) => v
-                    .as_i64()
-                    .ok_or_else(|| err("clean_prefix must be an integer"))?,
-            };
+            let clean = clean_opt.unwrap_or(0);
             if clean < 0 || clean > n {
                 return Err(err(format!("clean_prefix={clean} must be in [0, {n}].")));
             }
@@ -331,7 +374,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             seq.extend(draws);
             Ok(serde_json::json!({"t_seq": seq}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found("unknown op")),
     }
 }
 
@@ -347,35 +390,35 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "schedule".to_string(),
                 description: "Cosine/linear alpha_bars".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["T"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["T"],"properties":{"T":{"type":"integer","minimum":1,"maximum":100000},"schedule":{"type":"string","maxLength":4096}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "add_noise".to_string(),
                 description: "Noise sequence with supplied epsilon".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["x0", "t_seq", "alpha_bars", "epsilon"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x0","t_seq","alpha_bars","epsilon"],"properties":{"x0":{"type":"array","maxItems":100000},"t_seq":{"type":"array","maxItems":100000},"alpha_bars":{"type":"array","maxItems":100000},"epsilon":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "weighting".to_string(),
                 description: "SNR weighting lambda".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["t", "T"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["t"],"properties":{"t":{"type":"integer"},"alpha_bars":{"type":"array","maxItems":100000},"T":{"type":"integer","minimum":1,"maximum":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "loss".to_string(),
                 description: "Diffusion forcing loss, supplied epsilon".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["x0", "eps_pred", "t_seq", "alpha_bars", "epsilon"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x0","eps_pred","t_seq","alpha_bars","epsilon"],"properties":{"x0":{"type":"array","maxItems":100000},"eps_pred":{"type":"array","maxItems":100000},"t_seq":{"type":"array","maxItems":100000},"alpha_bars":{"type":"array","maxItems":100000},"epsilon":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "sample_t".to_string(),
                 description: "Causal t_seq from supplied draws".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["N", "T", "draws"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["N","T","draws"],"properties":{"N":{"type":"integer","minimum":0,"maximum":100000},"T":{"type":"integer","minimum":1,"maximum":100000},"clean_prefix":{"type":"integer","minimum":0},"draws":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },

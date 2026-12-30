@@ -16,7 +16,8 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            let _ = k;
+            return Err(err("unknown field"));
         }
     }
     Ok(())
@@ -139,7 +140,16 @@ pub fn mine_episodes(
     type_names: &[String],
     cfg: &EpisodeConfig,
 ) -> (Vec<Episode>, usize) {
-    if events.is_empty() || cfg.max_len == 0 {
+    // Direct-API guard: invalid config / type indices must not panic
+    // (u32 presence-mask shift) or explode the candidate space.
+    if events.is_empty()
+        || !(1..=3660).contains(&cfg.window_days)
+        || cfg.min_support == 0
+        || !(1..=10).contains(&cfg.max_len)
+        || type_names.is_empty()
+        || type_names.len() > 32
+        || events.iter().any(|e| e.type_idx >= type_names.len())
+    {
         return (vec![], 0);
     }
     let mut sorted = events.to_vec();
@@ -261,50 +271,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     "max_len",
                 ],
             )?;
-            let type_names: Vec<String> = input["type_names"]
-                .as_array()
-                .ok_or_else(|| err("type_names required"))?
-                .iter()
-                .map(|v| {
-                    v.as_str()
-                        .filter(|t| {
-                            !t.trim().is_empty() && *t == t.trim() && t.chars().count() <= 1_000_000
-                        })
-                        .map(String::from)
-                        .ok_or_else(|| err("type_names must be non-blank strings"))
-                })
-                .collect::<Result<_, OrganelleError>>()?;
-            if type_names.is_empty() || type_names.len() > 32 {
-                return Err(err("type_names must have 1..32 entries (u32 mask)"));
-            }
-            {
-                let mut seen = std::collections::HashSet::new();
-                if type_names.iter().any(|t| !seen.insert(t.clone())) {
-                    return Err(err("type_names entries must be unique"));
-                }
-            }
-            let events: Vec<Event> = input["events"]
-                .as_array()
-                .ok_or_else(|| err("events required"))?
-                .iter()
-                .map(|e| {
-                    let a = e
-                        .as_array()
-                        .filter(|a| a.len() == 2)
-                        .ok_or_else(|| err("event must be [epoch_secs,type_idx]"))?;
-                    Ok(Event {
-                        epoch_secs: a[0].as_i64().ok_or_else(|| err("epoch_secs int"))?,
-                        type_idx: a[1].as_u64().ok_or_else(|| err("type_idx int"))? as usize,
-                        tz_unknown: false,
-                    })
-                })
-                .collect::<Result<_, OrganelleError>>()?;
-            if events.len() > 100_000 {
-                return Err(err("events exceeds 100000 entries"));
-            }
-            if events.iter().any(|e| e.type_idx >= type_names.len()) {
-                return Err(err("type_idx out of range"));
-            }
+            // Optionals first: mistyped config must not be masked by
+            // malformed required fields.
             let d = EpisodeConfig::default();
             let opt_i64 = |key: &str, default: i64| -> Result<i64, OrganelleError> {
                 match input.get(key) {
@@ -326,6 +294,56 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if !(1..=10).contains(&max_len) {
                 return Err(err("max_len must be 1..10"));
             }
+            // Shape cap on borrowed input before cloning/validating entries.
+            let type_names_raw = input["type_names"]
+                .as_array()
+                .ok_or_else(|| err("type_names required"))?;
+            if type_names_raw.is_empty() || type_names_raw.len() > 32 {
+                return Err(err("type_names must have 1..32 entries (u32 mask)"));
+            }
+            let type_names: Vec<String> = type_names_raw
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .filter(|t| {
+                            !t.trim().is_empty()
+                                && *t == t.trim()
+                                && t.chars().count() <= 4096
+                                && !t.chars().any(|c| (c as u32) < 32 || (c as u32) == 127)
+                        })
+                        .map(String::from)
+                        .ok_or_else(|| err("type_names must be non-blank strings <=4096 chars, no control characters"))
+                })
+                .collect::<Result<_, OrganelleError>>()?;
+            {
+                let mut seen = std::collections::HashSet::new();
+                if type_names.iter().any(|t| !seen.insert(t.clone())) {
+                    return Err(err("type_names entries must be unique"));
+                }
+            }
+            let events_raw = input["events"]
+                .as_array()
+                .ok_or_else(|| err("events required"))?;
+            if events_raw.len() > 100_000 {
+                return Err(err("events exceeds 100000 entries"));
+            }
+            let events: Vec<Event> = events_raw
+                .iter()
+                .map(|e| {
+                    let a = e
+                        .as_array()
+                        .filter(|a| a.len() == 2)
+                        .ok_or_else(|| err("event must be [epoch_secs,type_idx]"))?;
+                    Ok(Event {
+                        epoch_secs: a[0].as_i64().ok_or_else(|| err("epoch_secs int"))?,
+                        type_idx: a[1].as_u64().ok_or_else(|| err("type_idx int"))? as usize,
+                        tz_unknown: false,
+                    })
+                })
+                .collect::<Result<_, OrganelleError>>()?;
+            if events.iter().any(|e| e.type_idx >= type_names.len()) {
+                return Err(err("type_idx out of range"));
+            }
             let mut span_days = 0i64;
             if let (Some(first), Some(last)) = (
                 events.iter().map(|e| e.epoch_secs).min(),
@@ -336,19 +354,20 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     return Err(err("event day span too large"));
                 }
             }
-            // Window-membership work: each event joins up to
-            // min(window_days, span+1) windows.
             let per_event = window_days.min(span_days + 1).max(0) as usize;
             if events.len().saturating_mul(per_event) > 10_000_000 {
                 return Err(err("episode window work exceeds cap"));
             }
-            // Candidate-space bound: types^max_len.
-            let mut cand_space: usize = 1;
+            // Candidate/output budget: geometric count over all levels,
+            // not just types^max_len (emitted episodes are bounded by it).
+            let mut cand_space: usize = 0;
+            let mut level_space: usize = 1;
             for _ in 0..max_len {
-                cand_space = cand_space.saturating_mul(type_names.len());
-            }
-            if cand_space > 1_000_000 {
-                return Err(err("episode candidate space exceeds cap"));
+                level_space = level_space.saturating_mul(type_names.len());
+                cand_space = cand_space.saturating_add(level_space);
+                if cand_space > 100_000 {
+                    return Err(err("episode candidate space exceeds cap"));
+                }
             }
             let cfg = EpisodeConfig {
                 window_days,
@@ -361,7 +380,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "total_windows": total_windows, "n_events": events.len()}),
             )
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found("unknown op")),
     }
 }
 
@@ -375,7 +394,7 @@ pub fn manifest() -> OrganelleManifest {
         contracts: vec![Contract {
             op: "mine".to_string(),
             description: "WINEPI episode mining over day windows; config optional".to_string(),
-            input_schema: serde_json::json!({"type":"object","required":["events","type_names"]}),
+            input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["events","type_names"],"properties":{"events":{"type":"array","maxItems":100000},"type_names":{"type":"array","maxItems":32,"items":{"type":"string","maxLength":4096}},"window_days":{"type":"integer","minimum":1,"maximum":3660},"min_support":{"type":"integer","minimum":1},"max_len":{"type":"integer","minimum":1,"maximum":10}}}),
             mutation_class: None,
             required_capability: None,
         }],

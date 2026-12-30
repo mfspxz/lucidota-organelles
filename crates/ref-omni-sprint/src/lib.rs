@@ -109,7 +109,8 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            let _ = k;
+            return Err(err("unknown field"));
         }
     }
     Ok(())
@@ -123,13 +124,29 @@ fn cap_str(s: &str, what: &str) -> Result<(), OrganelleError> {
     }
     Ok(())
 }
+fn ident_ok(s: &str) -> bool {
+    !s.trim().is_empty()
+        && !padded(s)
+        && s.chars().count() <= 4096
+        && !s.chars().any(|c| (c as u32) < 32 || (c as u32) == 127)
+}
 fn ident(v: Option<&Value>, what: &str) -> Result<String, OrganelleError> {
     let s = v
         .and_then(|x| x.as_str())
-        .filter(|s| !s.trim().is_empty() && !padded(s))
-        .ok_or_else(|| err(format!("{what} required (non-blank unpadded string)")))?;
-    cap_str(s, what)?;
+        .filter(|s| ident_ok(s))
+        .ok_or_else(|| {
+            err(format!(
+                "{what} required (non-blank unpadded string <=4096 chars, no control characters)"
+            ))
+        })?;
     Ok(s.to_string())
+}
+fn budget(total: &mut usize, s: &str, what: &str) -> Result<(), OrganelleError> {
+    *total = total.saturating_add(s.chars().count());
+    if *total > 1_000_000 {
+        return Err(err(format!("{what} exceed 1000000 total chars")));
+    }
+    Ok(())
 }
 fn flag_of(v: Option<&Value>) -> Result<&str, OrganelleError> {
     match v {
@@ -137,9 +154,10 @@ fn flag_of(v: Option<&Value>) -> Result<&str, OrganelleError> {
         Some(f) => {
             let s = f
                 .as_str()
-                .filter(|s| !s.trim().is_empty() && !padded(s))
-                .ok_or_else(|| err("epistemic_flag must be non-blank unpadded string"))?;
-            cap_str(s, "epistemic_flag")?;
+                .filter(|s| ident_ok(s))
+                .ok_or_else(|| {
+                    err("epistemic_flag must be non-blank unpadded string <=4096 chars, no control characters")
+                })?;
             Ok(s)
         }
     }
@@ -162,7 +180,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "seismic" => &["rows", "root", "table_missing"],
         "triage" => &["events"],
         "triad" => &["claims", "compiled_at", "table_missing"],
-        _ => return Err(OrganelleError::new("not_found", format!("unknown op {op}"))),
+        _ => return Err(OrganelleError::new("not_found", "unknown op")),
     };
     check_fields(input, allowed)?;
     match op {
@@ -173,19 +191,19 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if rows.len() > 100_000 {
                 return Err(err("rows exceeds 100000 entries"));
             }
-            if table_missing(input)? {
-                return Ok(serde_json::json!({"status": "MISSING_TABLE",
-                    "links_evaluated": 0}));
-            }
-            if rows.is_empty() {
-                return Ok(serde_json::json!({"status": "EMPTY", "links_evaluated": 0}));
-            }
+            // Validate root/rows before MISSING_TABLE/EMPTY bypasses:
+            // malformed input must not be suppressed by those statuses.
+            let root = ident(input.get("root"), "root")?;
+            let missing = table_missing(input)?;
+            let mut total_chars = 0usize;
+            budget(&mut total_chars, &root, "row identities")?;
             let mut adj: std::collections::BTreeMap<String, Vec<(String, i64)>> =
                 Default::default();
             for r in rows {
                 check_fields(r, &["item_uuid", "parent_uuid", "detail"])
                     .map_err(|_| err("rows must be objects with known fields"))?;
                 let u = ident(r.get("item_uuid"), "item_uuid")?;
+                budget(&mut total_chars, &u, "row identities")?;
                 let flag = match r.get("detail") {
                     None => "SURE_MAYBE",
                     Some(d) => {
@@ -194,6 +212,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         flag_of(d.get("epistemic_flag"))?
                     }
                 };
+                budget(&mut total_chars, flag, "row identities")?;
                 let impedance = if flag == "FACT" {
                     1
                 } else if flag == "PROBABLE" {
@@ -206,6 +225,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     Some(Value::Null) | None => {}
                     Some(v) => {
                         let vs_owned = ident(Some(v), "parent_uuid")?;
+                        budget(&mut total_chars, &vs_owned, "row identities")?;
                         let vs = vs_owned.as_str();
                         adj.entry(u.clone())
                             .or_default()
@@ -214,7 +234,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     }
                 }
             }
-            let root = ident(input.get("root"), "root")?;
+            if missing {
+                return Ok(serde_json::json!({"status": "MISSING_TABLE",
+                    "links_evaluated": 0}));
+            }
+            if rows.is_empty() {
+                return Ok(serde_json::json!({"status": "EMPTY", "links_evaluated": 0}));
+            }
             if !adj.contains_key(&root) {
                 return Err(err("root must name a node in rows"));
             }
@@ -261,11 +287,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 return Err(err("events exceeds 100000 entries"));
             }
             let mut pressure: std::collections::BTreeMap<String, i64> = Default::default();
+            let mut total_chars = 0usize;
             for ev in events {
                 check_fields(ev, &["voronoi_cell_id", "epistemic_flag"])
                     .map_err(|_| err("events must be objects with known fields"))?;
                 let cell = ident(ev.get("voronoi_cell_id"), "voronoi_cell_id")?;
+                budget(&mut total_chars, &cell, "event identities")?;
                 let flag = flag_of(ev.get("epistemic_flag"))?;
+                budget(&mut total_chars, flag, "event identities")?;
                 let inc = if flag == "BULLSHIT" {
                     10
                 } else if flag == "POSSIBLE" {
@@ -294,21 +323,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if claims.len() > 100_000 {
                 return Err(err("claims exceeds 100000 entries"));
             }
-            if table_missing(input)? {
-                return Ok(serde_json::json!({"status": "MISSING_TABLE",
-                    "lines_compiled": 0}));
-            }
-            if claims.is_empty() {
-                return Ok(serde_json::json!({"status": "EMPTY", "lines_compiled": 0}));
-            }
+            // Validate compiled_at/claims before MISSING_TABLE/EMPTY.
+            let compiled = ident(input.get("compiled_at"), "compiled_at")?;
+            no_newline(&compiled, "compiled_at")?;
+            let missing = table_missing(input)?;
+            let mut total_chars = 0usize;
+            budget(&mut total_chars, &compiled, "claim identities")?;
+            let mut raw_chars = 0usize;
             let mut lines = vec![
                 "LUCIDOTA CANONICAL TIME NARRATIVE DEPLOYED".to_string(),
                 "=========================================".to_string(),
-                format!("compiled_at_utc: {}", {
-                    let c = ident(input.get("compiled_at"), "compiled_at")?;
-                    no_newline(&c, "compiled_at")?;
-                    c
-                }),
+                format!("compiled_at_utc: {compiled}"),
                 "outbound_application_state: draft_only".to_string(),
                 String::new(),
             ];
@@ -325,9 +350,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .map_err(|_| err("claims must be objects with known fields"))?;
                 let ts_owned = ident(c.get("candidate_timestamp"), "candidate_timestamp")?;
                 no_newline(&ts_owned, "candidate_timestamp")?;
+                budget(&mut total_chars, &ts_owned, "claim identities")?;
                 let ts = ts_owned.as_str();
                 let source_owned = ident(c.get("evidence_source"), "evidence_source")?;
                 no_newline(&source_owned, "evidence_source")?;
+                budget(&mut total_chars, &source_owned, "claim identities")?;
                 let source = source_owned.as_str();
                 let weight = c["trust_weight"]
                     .as_f64()
@@ -337,6 +364,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .as_str()
                     .ok_or_else(|| err("raw_evidence required (string)"))?;
                 no_newline(raw_str, "raw_evidence")?;
+                budget(&mut raw_chars, raw_str, "raw_evidence")?;
                 let raw_full = raw_str.trim();
                 let raw: String = raw_full.chars().take(400).collect();
                 let flag = if weight >= 0.99 {
@@ -349,6 +377,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 lines.push(format!(
                     "[{:04}] TIME_MARKER: {} // SOURCE: {} // EPISTEMIC_FLAG: {}\n       EVIDENCE_RAW: {}",
                     i + 1, ts, source, flag, raw));
+            }
+            if missing {
+                return Ok(serde_json::json!({"status": "MISSING_TABLE",
+                    "lines_compiled": 0}));
+            }
+            if claims.is_empty() {
+                return Ok(serde_json::json!({"status": "EMPTY", "lines_compiled": 0}));
             }
             Ok(serde_json::json!({"status": "FACT_SNAPSHOT_WRITTEN",
                 "lines_compiled": lines.len(), "lines": lines,
@@ -370,21 +405,21 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "seismic".to_string(),
                 description: "Seismic ray trace BFS over supplied graph rows".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["rows", "root"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["rows","root"],"properties":{"rows":{"type":"array","maxItems":100000},"root":{"type":"string","maxLength":4096},"table_missing":{"type":"boolean"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "triage".to_string(),
                 description: "Fluidic triage pressure cells over event stream".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["events"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["events"],"properties":{"events":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "triad".to_string(),
                 description: "Non-parametric triad narrative lines from claims".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["claims", "compiled_at"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["claims","compiled_at"],"properties":{"claims":{"type":"array","maxItems":100000},"compiled_at":{"type":"string","maxLength":4096},"table_missing":{"type":"boolean"}}}),
                 mutation_class: None,
                 required_capability: None,
             },

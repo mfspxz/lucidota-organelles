@@ -21,18 +21,17 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     }
     a.iter()
         .map(|x| {
-            x.as_f64()
+            exact(x)
                 .filter(|f| f.is_finite())
-                .ok_or_else(|| err("finite numbers required"))
+                .ok_or_else(|| err("finite numbers required (integers <=2^53)"))
         })
         .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
-        .as_f64()
+    exact(&input[key])
         .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+        .ok_or_else(|| err(format!("{key} required (finite number, integers <=2^53)")))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -59,11 +58,17 @@ fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
     if rows.len() > 100_000 {
         return Err(err("matrix exceeds 100000 rows"));
     }
-    let m: Vec<Vec<f64>> = rows.iter().map(f64_list).collect::<Result<_, _>>()?;
-    if m.iter().map(|r| r.len()).sum::<usize>() > 100_000 {
-        return Err(err("matrix exceeds 100000 elements"));
+    let mut total = 0usize;
+    for r in rows {
+        let r = r
+            .as_array()
+            .ok_or_else(|| err("matrix (array of number arrays) required"))?;
+        total = total.saturating_add(r.len());
+        if total > 100_000 {
+            return Err(err("matrix exceeds 100000 elements"));
+        }
     }
-    Ok(m)
+    rows.iter().map(f64_list).collect()
 }
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
@@ -121,10 +126,26 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            let _ = k;
+            return Err(err("unknown field"));
         }
     }
     Ok(())
+}
+fn exact(v: &Value) -> Option<f64> {
+    if let Some(u) = v.as_u64() {
+        if u > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(u as f64);
+    }
+    if let Some(i) = v.as_i64() {
+        if i.unsigned_abs() > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(i as f64);
+    }
+    v.as_f64()
 }
 fn nz(x: f64) -> f64 {
     if x == 0.0 {
@@ -146,7 +167,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if np < 0.0 || ns < 1.0 {
                 return Err(err("n_params >= 0 and n_samples >= 1 required"));
             }
-            let bic = -2.0 * ll + np * ns.ln();
+            let mut bic = -2.0 * ll + np * ns.ln();
+            if !bic.is_finite() {
+                // Scaled fallback: np*ln(ns) overflowed although the
+                // cancelling bic itself is finite.
+                let s = ll.abs().max(np).max(1.0);
+                bic = s * (-2.0 * (ll / s) + (np / s) * ns.ln());
+            }
             if !bic.is_finite() {
                 return Err(err("bic overflow: non-finite output"));
             }
@@ -164,17 +191,42 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 ));
             }
             let (mut lppd_sum, mut p_sum) = (0.0, 0.0);
+            let mut terms: Vec<f64> = Vec::new();
             for row in &ll {
                 let mx = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
                 let mean_exp = row.iter().map(|v| (v - mx).exp()).sum::<f64>() / row.len() as f64;
-                lppd_sum += mean_exp.ln() + mx;
+                let lppd = mean_exp.ln() + mx;
+                lppd_sum += lppd;
                 // shift by first element: raw sum overflows at 1e308 scale
                 let d: Vec<f64> = row.iter().map(|v| v - row[0]).collect();
                 let mean_d = d.iter().sum::<f64>() / d.len() as f64;
-                p_sum +=
+                let mut p =
                     d.iter().map(|v| (v - mean_d) * (v - mean_d)).sum::<f64>() / d.len() as f64;
+                if !p.is_finite() {
+                    // Scaled variance: sum of squares overflowed although
+                    // the mean variance itself is finite.
+                    let scale = row.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
+                    if scale > 0.0 && scale.is_finite() {
+                        let scaled: Vec<f64> = row.iter().map(|v| v / scale).collect();
+                        let mean_s = scaled.iter().sum::<f64>() / scaled.len() as f64;
+                        let var_s = scaled
+                            .iter()
+                            .map(|v| (v - mean_s) * (v - mean_s))
+                            .sum::<f64>()
+                            / scaled.len() as f64;
+                        p = (scale * var_s.sqrt()).powi(2);
+                    }
+                }
+                p_sum += p;
+                terms.push(lppd - p);
             }
-            let waic = -2.0 * (lppd_sum - p_sum);
+            let mut waic = -2.0 * (lppd_sum - p_sum);
+            if !waic.is_finite() && terms.iter().all(|x| x.is_finite()) {
+                let s = terms.iter().map(|x| x.abs()).fold(0.0f64, f64::max);
+                if s > 0.0 {
+                    waic = -2.0 * s * terms.iter().map(|x| x / s).sum::<f64>();
+                }
+            }
             if !waic.is_finite() {
                 return Err(err("waic overflow: non-finite output"));
             }
@@ -217,6 +269,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "free_energy" => {
             check_fields(input, &["n", "L0", "lambda_rlct", "m"])?;
+            // Optional first: mistyped m not masked by malformed n/L0.
+            let m_opt = match input.get("m") {
+                None => None,
+                Some(v) => Some(
+                    v.as_i64()
+                        .filter(|m| *m >= 1)
+                        .ok_or_else(|| err("m must be an integer >= 1"))?,
+                ),
+            };
             let n = num(input, "n")?;
             if n <= 1.0 {
                 return Err(err("n must be > 1"));
@@ -224,19 +285,23 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if num(input, "lambda_rlct")? < 0.0 {
                 return Err(err("lambda_rlct must be >= 0"));
             }
-            let m = match input.get("m") {
-                None => 1,
-                Some(v) => v
-                    .as_i64()
-                    .filter(|m| *m >= 1)
-                    .ok_or_else(|| err("m must be an integer >= 1"))?,
-            };
+            let m = m_opt.unwrap_or(1);
             let mut fe = n * num(input, "L0")? + num(input, "lambda_rlct")? * n.ln();
             if m > 1 {
                 if n <= std::f64::consts::E {
                     return Err(err("n must be > e when m > 1 (log(log(n)) undefined)"));
                 }
                 fe -= (m - 1) as f64 * n.ln().ln();
+            }
+            if !fe.is_finite() {
+                // Factored fallback: n*L0 / lambda*ln(n) overflowed
+                // although their cancelling sum is finite.
+                let corr = if m > 1 {
+                    ((m - 1) as f64 / n) * n.ln().ln()
+                } else {
+                    0.0
+                };
+                fe = n * (num(input, "L0")? + (num(input, "lambda_rlct")? / n) * n.ln() - corr);
             }
             if !fe.is_finite() {
                 return Err(err("free_energy overflow: non-finite output"));
@@ -272,12 +337,28 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "activation_patterns" => {
             check_fields(input, &["W_layers", "x_samples"])?;
-            let layers: Vec<Vec<Vec<f64>>> = input["W_layers"]
+            let layers_raw = input["W_layers"]
                 .as_array()
-                .ok_or_else(|| err("W_layers required"))?
-                .iter()
-                .map(matrix)
-                .collect::<Result<_, _>>()?;
+                .ok_or_else(|| err("W_layers required"))?;
+            // Aggregate element cap from borrowed shape before converting
+            // any layer (mistyped elements must not mask the cap).
+            let mut agg = 0usize;
+            for layer in layers_raw {
+                let rows = layer
+                    .as_array()
+                    .ok_or_else(|| err("matrix (array of number arrays) required"))?;
+                for r in rows {
+                    let r = r
+                        .as_array()
+                        .ok_or_else(|| err("matrix (array of number arrays) required"))?;
+                    agg = agg.saturating_add(r.len());
+                    if agg > 100_000 {
+                        return Err(err("W_layers exceeds 100000 elements"));
+                    }
+                }
+            }
+            let layers: Vec<Vec<Vec<f64>>> =
+                layers_raw.iter().map(matrix).collect::<Result<_, _>>()?;
             let samples = matrix(&input["x_samples"])?;
             if layers.is_empty()
                 || layers.iter().any(|w| {
@@ -331,7 +412,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             Ok(serde_json::json!({"count": patterns.len()}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found("unknown op")),
     }
 }
 
@@ -346,42 +427,42 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "bic".to_string(),
                 description: "Bayesian information criterion".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["log_likelihood", "n_params", "n_samples"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["log_likelihood","n_params","n_samples"],"properties":{"log_likelihood":{"type":"number"},"n_params":{"type":"number","minimum":0},"n_samples":{"type":"number","minimum":1}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "waic".to_string(),
                 description: "WAIC estimate".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["log_likelihoods"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["log_likelihoods"],"properties":{"log_likelihoods":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "estimate_rlct".to_string(),
                 description: "RLCT from losses vs n".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["losses", "n_values"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["losses","n_values"],"properties":{"losses":{"type":"array","maxItems":100000},"n_values":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "free_energy".to_string(),
                 description: "Free energy asymptotic".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["n", "L0", "lambda_rlct"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n","L0","lambda_rlct"],"properties":{"n":{"type":"number"},"L0":{"type":"number"},"lambda_rlct":{"type":"number","minimum":0},"m":{"type":"integer","minimum":1}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "grokking_threshold".to_string(),
                 description: "First n where generalize wins".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["lambda_memorize", "lambda_generalize", "n_train"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["lambda_memorize","lambda_generalize","n_train"],"properties":{"lambda_memorize":{"type":"number","minimum":0},"lambda_generalize":{"type":"number"},"n_train":{"type":"integer","minimum":2,"maximum":10000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "activation_patterns".to_string(),
                 description: "Distinct ReLU patterns".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["W_layers", "x_samples"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["W_layers","x_samples"],"properties":{"W_layers":{"type":"array"},"x_samples":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },

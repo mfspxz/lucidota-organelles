@@ -19,18 +19,17 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
         .ok_or_else(|| err("number array required"))?
         .iter()
         .map(|x| {
-            x.as_f64()
+            exact(x)
                 .filter(|f| f.is_finite())
-                .ok_or_else(|| err("finite numbers required"))
+                .ok_or_else(|| err("finite numbers required (integers <=2^53)"))
         })
         .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
-        .as_f64()
+    exact(&input[key])
         .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+        .ok_or_else(|| err(format!("{key} required (finite number, integers <=2^53)")))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -134,13 +133,35 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            let _ = k;
+            return Err(err("unknown field"));
         }
     }
     Ok(())
 }
 fn padded(s: &str) -> bool {
     s.trim() != s
+}
+fn exact(v: &Value) -> Option<f64> {
+    if let Some(u) = v.as_u64() {
+        if u > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(u as f64);
+    }
+    if let Some(i) = v.as_i64() {
+        if i.unsigned_abs() > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(i as f64);
+    }
+    v.as_f64()
+}
+fn ident_ok(s: &str) -> bool {
+    !s.trim().is_empty()
+        && !padded(s)
+        && s.chars().count() <= 4096
+        && !s.chars().any(|c| (c as u32) < 32 || (c as u32) == 127)
 }
 fn nz(x: f64) -> f64 {
     if x == 0.0 {
@@ -184,12 +205,21 @@ fn contributions(input: &Value) -> Result<(Vec<f64>, Vec<f64>), OrganelleError> 
     if nodes.len() > 10_000 {
         return Err(err("nodes capped at 10000"));
     }
-    if root.trim().is_empty() || padded(&root) {
-        return Err(err("root must be non-blank unpadded"));
+    if !ident_ok(&root) {
+        return Err(err(
+            "root must be non-blank unpadded <=4096 chars, no control characters",
+        ));
     }
+    let mut name_chars = 0usize;
     for (name, pt) in nodes {
-        if name.trim().is_empty() || padded(name) {
-            return Err(err("node names must be non-blank unpadded"));
+        if !ident_ok(name) {
+            return Err(err(
+                "node names must be non-blank unpadded <=4096 chars, no control characters",
+            ));
+        }
+        name_chars = name_chars.saturating_add(name.chars().count());
+        if name_chars > 1_000_000 {
+            return Err(err("node names exceed 1000000 total chars"));
         }
         point(pt)?;
     }
@@ -218,10 +248,8 @@ fn contributions(input: &Value) -> Result<(Vec<f64>, Vec<f64>), OrganelleError> 
             pair[0].as_str().unwrap_or("").to_string(),
             pair[1].as_str().unwrap_or("").to_string(),
         );
-        if a.trim().is_empty()
-            || b.trim().is_empty()
-            || padded(&a)
-            || padded(&b)
+        if !ident_ok(&a)
+            || !ident_ok(&b)
             || a == b
             || !nodes.contains_key(&a)
             || !nodes.contains_key(&b)
@@ -240,15 +268,29 @@ fn contributions(input: &Value) -> Result<(Vec<f64>, Vec<f64>), OrganelleError> 
             [(root.clone(), 0.0)].into_iter().collect();
         let mut queue: std::collections::VecDeque<String> = [root.clone()].into_iter().collect();
         while let Some(cur) = queue.pop_front() {
-            for nb in adj.get(&cur).cloned().unwrap_or_default() {
-                if !dist.contains_key(&nb) {
-                    let (pc, pn) = (node_pt(&cur)?, node_pt(&nb)?);
-                    dist.insert(nb.clone(), dist[&cur] + (pc.0 - pn.0).hypot(pc.1 - pn.1));
-                    queue.push_back(nb);
+            if let Some(nbs) = adj.get(&cur) {
+                for nb in nbs {
+                    if !dist.contains_key(nb) {
+                        let (pc, pn) = (node_pt(&cur)?, node_pt(nb)?);
+                        let nd = dist[&cur] + (pc.0 - pn.0).hypot(pc.1 - pn.1);
+                        dist.insert(nb.clone(), nd);
+                        queue.push_back(nb.clone());
+                    }
                 }
             }
         }
-        let pv = path_weight * dist.values().sum::<f64>();
+        let dist_sum: f64 = dist.values().sum();
+        let mut pv = path_weight * dist_sum;
+        if !pv.is_finite() {
+            // Scaled fallback: dist sum overflowed although
+            // path_weight * dist_sum is finite (incl. path_weight 0).
+            let scale = dist.values().cloned().fold(0.0f64, f64::max);
+            if scale > 0.0 && scale.is_finite() {
+                pv = path_weight * scale * dist.values().map(|d| d / scale).sum::<f64>();
+            } else if path_weight == 0.0 {
+                pv = 0.0;
+            }
+        }
         if !pv.is_finite() {
             return Err(err("path contribution not finite"));
         }
@@ -263,7 +305,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "contributions" => &["nodes", "edge_sequence", "root", "path_weight"],
         "cost" => &["nodes", "edge_sequence", "root", "path_weight", "alpha"],
         "derivative" => &["values", "alpha", "dt", "window_size"],
-        _ => return Err(OrganelleError::new("not_found", format!("unknown op {op}"))),
+        _ => return Err(OrganelleError::new("not_found", "unknown op")),
     };
     check_fields(input, allowed)?;
     match op {
@@ -301,29 +343,32 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 return Ok(serde_json::json!({"cost": 0.0}));
             }
             let w = caputo_weights(m.len(), alpha)?;
-            let total: f64 = w
+            let mut total: f64 = w
                 .iter()
                 .zip(&m)
                 .zip(&p)
                 .map(|((wi, mi), pi)| wi * (mi + pi))
                 .sum();
             if !total.is_finite() {
+                // mi+pi overflowed although wi*(mi+pi) is finite.
+                total = w
+                    .iter()
+                    .zip(&m)
+                    .zip(&p)
+                    .map(|((wi, mi), pi)| wi * mi + wi * pi)
+                    .sum();
+            }
+            if !total.is_finite() {
                 return Err(err("cost not finite"));
             }
             Ok(serde_json::json!({"cost": nz(total)}))
         }
         "derivative" => {
-            let values = f64_list(&input["values"])?;
-            if values.len() > 10_000 {
-                return Err(err("values capped at 10000"));
-            }
-            let alpha = num(input, "alpha")?;
+            // Optionals first: mistyped dt/window_size not masked by
+            // malformed values/alpha.
             let dt = num_or(input, "dt", 1.0)?;
             if dt <= 0.0 {
                 return Err(err("dt must be > 0"));
-            }
-            if !(alpha > 0.0 && alpha <= 1.0) {
-                return Err(err("alpha must be in (0, 1]."));
             }
             let window = match input.get("window_size") {
                 None => None,
@@ -333,6 +378,18 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         .ok_or_else(|| err("window_size must be a positive integer"))?,
                 ),
             };
+            // Shape cap on borrowed input before converting values.
+            let values_raw = input["values"]
+                .as_array()
+                .ok_or_else(|| err("number array required"))?;
+            if values_raw.len() > 10_000 {
+                return Err(err("values capped at 10000"));
+            }
+            let values = f64_list(&input["values"])?;
+            let alpha = num(input, "alpha")?;
+            if !(alpha > 0.0 && alpha <= 1.0) {
+                return Err(err("alpha must be in (0, 1]."));
+            }
             if alpha < 1.0 {
                 let span = window.map_or(values.len(), |w| (w as usize).min(values.len()));
                 if values.len().saturating_mul(span) > 10_000_000 {
@@ -385,11 +442,11 @@ pub fn manifest() -> OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "evolved-caputo-tree".to_string(), codon: "et".to_string(),
         version: "1.0.0".to_string(), description: "Reference evolved Caputo fractional tree organelle (ALGOS evolved gen1 hybrid caputo/min-cost-tree port)".to_string(),
-        contracts: vec![Contract { op: "gamma".to_string(), description: "Lanczos Gamma(z)".to_string(), input_schema: serde_json::json!({"type":"object","required":["z"]}), mutation_class: None, required_capability: None },
-Contract { op: "weights".to_string(), description: "Normalized Caputo kernel weights".to_string(), input_schema: serde_json::json!({"type":"object","required":["num_steps", "alpha"]}), mutation_class: None, required_capability: None },
-Contract { op: "contributions".to_string(), description: "Incremental material/path contributions".to_string(), input_schema: serde_json::json!({"type":"object","required":["nodes", "edge_sequence", "root"]}), mutation_class: None, required_capability: None },
-Contract { op: "cost".to_string(), description: "Fractional tree cost".to_string(), input_schema: serde_json::json!({"type":"object","required":["nodes", "edge_sequence", "root"]}), mutation_class: None, required_capability: None },
-Contract { op: "derivative".to_string(), description: "Discrete Caputo derivative".to_string(), input_schema: serde_json::json!({"type":"object","required":["values", "alpha"]}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "gamma".to_string(), description: "Lanczos Gamma(z)".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["z"],"properties":{"z":{"type":"number"}}}), mutation_class: None, required_capability: None },
+Contract { op: "weights".to_string(), description: "Normalized Caputo kernel weights".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["num_steps","alpha"],"properties":{"num_steps":{"type":"integer","minimum":0,"maximum":100000},"alpha":{"type":"number"}}}), mutation_class: None, required_capability: None },
+Contract { op: "contributions".to_string(), description: "Incremental material/path contributions".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["nodes","edge_sequence","root"],"properties":{"nodes":{"type":"object"},"edge_sequence":{"type":"array","maxItems":10000},"root":{"type":"string","maxLength":4096},"path_weight":{"type":"number","minimum":0}}}), mutation_class: None, required_capability: None },
+Contract { op: "cost".to_string(), description: "Fractional tree cost".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["nodes","edge_sequence","root"],"properties":{"nodes":{"type":"object"},"edge_sequence":{"type":"array","maxItems":10000},"root":{"type":"string","maxLength":4096},"path_weight":{"type":"number","minimum":0},"alpha":{"type":"number"}}}), mutation_class: None, required_capability: None },
+Contract { op: "derivative".to_string(), description: "Discrete Caputo derivative".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["values","alpha"],"properties":{"values":{"type":"array","maxItems":10000},"alpha":{"type":"number"},"dt":{"type":"number"},"window_size":{"type":"integer","minimum":1}}}), mutation_class: None, required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly,
             declared_valence: Valence::Proven, required_capability: None,
             granted_capabilities: vec![] },

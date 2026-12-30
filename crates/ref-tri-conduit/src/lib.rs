@@ -19,10 +19,26 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            let _ = k;
+            return Err(err("unknown field"));
         }
     }
     Ok(())
+}
+fn exact(v: &Value) -> Option<f64> {
+    if let Some(u) = v.as_u64() {
+        if u > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(u as f64);
+    }
+    if let Some(i) = v.as_i64() {
+        if i.unsigned_abs() > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(i as f64);
+    }
+    v.as_f64()
 }
 fn nz(x: f64) -> f64 {
     if x == 0.0 {
@@ -46,10 +62,9 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
-        .as_f64()
+    exact(&input[key])
         .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+        .ok_or_else(|| err(format!("{key} required (finite number, integers <=2^53)")))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -146,18 +161,32 @@ fn validate_signal_params(input: &Value) -> Result<(), OrganelleError> {
         }
     }
     if let Some(v) = input.get("mime") {
-        if !v.is_string() || v.as_str().map(|s| s.len() > 1_000_000).unwrap_or(false) {
-            return Err(err("mime must be a string <=1000000 chars"));
+        let ok = v
+            .as_str()
+            .map(|s| {
+                s.chars().count() <= 4096
+                    && !s.chars().any(|c| (c as u32) < 32 || (c as u32) == 127)
+            })
+            .unwrap_or(false);
+        if !ok {
+            return Err(err(
+                "mime must be a string <=4096 chars, no control characters",
+            ));
         }
     }
     if let Some(v) = input.get("standby_temperature") {
-        if v.as_f64().filter(|f| f.is_finite()).is_none() {
-            return Err(err("standby_temperature must be a finite number"));
+        if exact(v).filter(|f| f.is_finite()).is_none() {
+            return Err(err(
+                "standby_temperature must be a finite number (integers <=2^53)",
+            ));
         }
     }
     for key in ["keyword_hits", "structural_links"] {
         if let Some(v) = input.get(key) {
-            if v.as_i64().filter(|n| *n >= 0).is_none() {
+            if v.as_i64()
+                .filter(|n| *n >= 0 && *n <= 9_007_199_254_740_992)
+                .is_none()
+            {
                 return Err(err(format!("{key} must be an integer >= 0")));
             }
         }
@@ -168,7 +197,10 @@ fn validate_signal_params(input: &Value) -> Result<(), OrganelleError> {
         }
     }
     if let Some(v) = input.get("max_bytes") {
-        if v.as_i64().filter(|n| *n > 0).is_none() {
+        if v.as_i64()
+            .filter(|n| *n > 0 && *n <= 9_007_199_254_740_992)
+            .is_none()
+        {
             return Err(err("max_bytes must be an integer > 0"));
         }
     }
@@ -275,10 +307,19 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             "tie_threshold",
             "standby_temperature",
         ],
-        _ => return Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => return Err(OrganelleError::not_found("unknown op")),
     };
     check_fields(input, allowed)?;
     validate_signal_params(input)?;
+    if op == "decide" {
+        // Optionals first: mistyped range_r/delta/tie_threshold must not
+        // be masked by malformed data or missing observations.
+        for key in ["range_r", "delta", "tie_threshold"] {
+            if input.get(key).is_some() {
+                num(input, key)?;
+            }
+        }
+    }
     let data = data_of(input)?;
     match op {
         "signal_scores" => {
@@ -293,7 +334,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "decide" => {
             let n = input["observations"]
                 .as_i64()
-                .filter(|n| *n >= 1)
+                .filter(|n| *n >= 1 && *n <= 9_007_199_254_740_992)
                 .ok_or_else(|| err("observations must be an integer >= 1"))?;
             let (signal, noise) = signal_scores(input, &data);
             let range_r = num_or(input, "range_r", 1.0)?;
@@ -342,7 +383,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "recovery_priority": rec, "reason": reason }),
             )
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found("unknown op")),
     }
 }
 
@@ -358,21 +399,21 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "signal_scores".to_string(),
                 description: "Signal/noise scores for payload".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":[]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{"data_text":{"type":"string","maxLength":10000000},"data_bytes":{"type":"array","maxItems":10000000},"data_len":{"type":"integer","minimum":0,"maximum":10000000},"status_code":{"type":"integer"},"mime":{"type":"string","maxLength":4096},"keyword_hits":{"type":"integer","minimum":0},"structural_links":{"type":"integer","minimum":0}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "recovery".to_string(),
                 description: "Serpentina recovery priority from payload shape".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["max_bytes"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["max_bytes"],"properties":{"data_text":{"type":"string","maxLength":10000000},"data_bytes":{"type":"array","maxItems":10000000},"data_len":{"type":"integer","minimum":0,"maximum":10000000},"max_bytes":{"type":"integer","minimum":1},"parse_error":{"type":"boolean"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "decide".to_string(),
                 description: "Standby/burst/recover decision".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["observations"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["observations"],"properties":{"data_text":{"type":"string","maxLength":10000000},"data_bytes":{"type":"array","maxItems":10000000},"data_len":{"type":"integer","minimum":0,"maximum":10000000},"status_code":{"type":"integer"},"mime":{"type":"string","maxLength":4096},"keyword_hits":{"type":"integer","minimum":0},"structural_links":{"type":"integer","minimum":0},"max_bytes":{"type":"integer","minimum":1},"parse_error":{"type":"boolean"},"observations":{"type":"integer","minimum":1},"range_r":{"type":"number"},"delta":{"type":"number"},"tie_threshold":{"type":"number"},"standby_temperature":{"type":"number"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
