@@ -107,10 +107,47 @@ fn norm(a: &[f64]) -> f64 {
     dot(a, a).sqrt()
 }
 
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn padded(s: &str) -> bool {
+    s.trim() != s
+}
+fn cap_str(s: &str, what: &str) -> Result<(), OrganelleError> {
+    if s.chars().count() > 1_000_000 {
+        return Err(err(format!("{what} exceeds 1000000 chars")));
+    }
+    Ok(())
+}
+fn nz(x: f64) -> f64 {
+    if x == 0.0 {
+        0.0
+    } else {
+        x
+    }
+}
+
 use std::collections::BTreeMap;
 type Graph = (Vec<String>, BTreeMap<String, Vec<String>>);
 fn graph(input: &Value) -> Result<Graph, OrganelleError> {
     let nodes = str_list(&input["nodes"])?;
+    if nodes.len() > 100_000 {
+        return Err(err("nodes exceeds 100000 entries"));
+    }
+    for n in &nodes {
+        if n.trim().is_empty() || padded(n) {
+            return Err(err("nodes[]: non-blank unpadded id required"));
+        }
+        cap_str(n, "nodes[]")?;
+    }
     let node_set: std::collections::BTreeSet<&str> = nodes.iter().map(|s| s.as_str()).collect();
     if node_set.len() != nodes.len() {
         return Err(err("nodes must be unique"));
@@ -119,13 +156,22 @@ fn graph(input: &Value) -> Result<Graph, OrganelleError> {
         .as_object()
         .ok_or_else(|| err("adj object required"))?;
     let mut adj = BTreeMap::new();
+    let mut total_edges = 0usize;
     for (k, v) in obj {
         if !node_set.contains(k.as_str()) {
             return Err(err("adj key must be a node"));
         }
         let nbrs = str_list(v)?;
+        total_edges += nbrs.len();
+        if total_edges > 100_000 {
+            return Err(err("adj exceeds 100000 edges"));
+        }
         if nbrs.iter().any(|n| !node_set.contains(n.as_str())) {
             return Err(err("adj neighbour must be a node"));
+        }
+        let uniq: std::collections::BTreeSet<&str> = nbrs.iter().map(|s| s.as_str()).collect();
+        if uniq.len() != nbrs.len() {
+            return Err(err("adj neighbours must be unique"));
         }
         adj.insert(k.clone(), nbrs);
     }
@@ -185,22 +231,20 @@ fn degree(nodes: &[String], adj: &BTreeMap<String, Vec<String>>) -> Vec<(String,
     out
 }
 fn components(nodes: &[String], adj: &BTreeMap<String, Vec<String>>) -> Vec<Vec<String>> {
-    let mut visited: Vec<String> = Vec::new();
+    let mut visited: std::collections::BTreeSet<String> = Default::default();
     let mut comps = Vec::new();
     for start in nodes {
         if visited.contains(start) {
             continue;
         }
         let mut comp = Vec::new();
-        let mut queue = vec![start.clone()];
-        visited.push(start.clone());
-        while !queue.is_empty() {
-            let v = queue.remove(0);
+        let mut queue: std::collections::VecDeque<String> = [start.clone()].into_iter().collect();
+        visited.insert(start.clone());
+        while let Some(v) = queue.pop_front() {
             comp.push(v.clone());
             for nbr in adj.get(&v).cloned().unwrap_or_default() {
-                if !visited.contains(&nbr) {
-                    visited.push(nbr.clone());
-                    queue.push(nbr);
+                if visited.insert(nbr.clone()) {
+                    queue.push_back(nbr);
                 }
             }
         }
@@ -211,12 +255,39 @@ fn components(nodes: &[String], adj: &BTreeMap<String, Vec<String>>) -> Vec<Vec<
     comps
 }
 fn py_round8(x: f64) -> f64 {
-    (x * 1e8).round_ties_even() / 1e8
+    nz((x * 1e8).round_ties_even() / 1e8)
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "pagerank" | "degree" | "components" | "scores" => {
+            let allowed: &[&str] = match op {
+                "pagerank" => &["nodes", "adj", "damping", "iterations", "tolerance"],
+                "scores" => &[
+                    "nodes",
+                    "adj",
+                    "damping",
+                    "iterations",
+                    "tolerance",
+                    "generated_at",
+                    "source",
+                    "edge_count",
+                ],
+                _ => &["nodes", "adj"],
+            };
+            check_fields(input, allowed)?;
             let (nodes, adj) = graph(input)?;
+            if op == "degree" {
+                let dc = degree(&nodes, &adj);
+                let dc_obj: serde_json::Map<String, Value> = dc
+                    .iter()
+                    .map(|(k, v)| (k.clone(), serde_json::json!(v)))
+                    .collect();
+                return Ok(serde_json::json!({"degree_centrality": dc_obj}));
+            }
+            if op == "components" {
+                return Ok(serde_json::json!(
+                    {"connected_components": components(&nodes, &adj)}));
+            }
             let damping = num_or(input, "damping", 0.85)?;
             if !(0.0..=1.0).contains(&damping) {
                 return Err(err("damping must be in [0,1]"));
@@ -232,43 +303,77 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if tolerance < 0.0 {
                 return Err(err("tolerance must be >= 0"));
             }
+            let edge_total: usize = adj.values().map(|a| a.len()).sum();
+            if (iterations as usize).saturating_mul(nodes.len() + edge_total) > 10_000_000 {
+                return Err(err("pagerank work exceeds 10000000"));
+            }
             let pr = pagerank(&nodes, &adj, damping, iterations, tolerance);
-            let dc = degree(&nodes, &adj);
-            let cc = components(&nodes, &adj);
             let pr_obj: serde_json::Map<String, Value> = pr
                 .iter()
-                .map(|(k, v)| (k.clone(), serde_json::json!(v)))
+                .map(|(k, v)| (k.clone(), serde_json::json!(nz(*v))))
                 .collect();
+            if op == "pagerank" {
+                return Ok(serde_json::json!({"pagerank": pr_obj}));
+            }
+            // scores: validate passthrough fields instead of silently
+            // defaulting/recomputing mistyped values.
+            let source = match input.get("source") {
+                None => "supplied".to_string(),
+                Some(v) => {
+                    let s = v
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty() && !padded(s))
+                        .ok_or_else(|| err("source must be non-blank unpadded string"))?;
+                    cap_str(s, "source")?;
+                    s.to_string()
+                }
+            };
+            let edge_count = match input.get("edge_count") {
+                None => edge_total as i64 / 2,
+                Some(v) => v
+                    .as_i64()
+                    .filter(|i| *i >= 0)
+                    .ok_or_else(|| err("edge_count must be non-negative integer"))?,
+            };
+            let generated_at = match input.get("generated_at") {
+                None => Value::Null,
+                Some(v) => {
+                    let s = v
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty() && !padded(s))
+                        .ok_or_else(|| err("generated_at must be non-blank unpadded string"))?;
+                    cap_str(s, "generated_at")?;
+                    Value::String(s.to_string())
+                }
+            };
+            let dc = degree(&nodes, &adj);
+            let cc = components(&nodes, &adj);
             let dc_obj: serde_json::Map<String, Value> = dc
                 .iter()
                 .map(|(k, v)| (k.clone(), serde_json::json!(v)))
                 .collect();
-            match op {
-                "pagerank" => Ok(serde_json::json!({"pagerank": pr_obj})),
-                "degree" => Ok(serde_json::json!({"degree_centrality": dc_obj})),
-                "components" => Ok(serde_json::json!(
-                    {"connected_components": cc})),
-                _ => Ok(serde_json::json!({
-                    "generated_at": input["generated_at"],
-                    "source": input["source"].as_str().unwrap_or("supplied"),
-                    "node_count": nodes.len(),
-                    "edge_count": input["edge_count"].as_i64().unwrap_or(
-                        adj.values().map(|a| a.len() as i64).sum::<i64>() / 2),
-                    "component_count": cc.len(),
-                    "pagerank": pr_obj, "degree_centrality": dc_obj,
-                    "connected_components": cc,
-                    "top10_pagerank": pr.iter().take(10).map(|(n, s)|
-                        serde_json::json!({"node": n, "score": py_round8(*s)}))
-                        .collect::<Vec<_>>(),
-                    "top10_degree": dc.iter().take(10).map(|(n, d)|
-                        serde_json::json!({"node": n, "degree": d}))
-                        .collect::<Vec<_>>()})),
-            }
+            Ok(serde_json::json!({
+                "generated_at": generated_at,
+                "source": source,
+                "node_count": nodes.len(),
+                "edge_count": edge_count,
+                "component_count": cc.len(),
+                "pagerank": pr_obj, "degree_centrality": dc_obj,
+                "connected_components": cc,
+                "top10_pagerank": pr.iter().take(10).map(|(n, s)|
+                    serde_json::json!({"node": n, "score": py_round8(*s)}))
+                    .collect::<Vec<_>>(),
+                "top10_degree": dc.iter().take(10).map(|(n, d)|
+                    serde_json::json!({"node": n, "degree": d}))
+                    .collect::<Vec<_>>()}))
         }
-        "load" => Err(err(
-            "psql graph loaders not ported; supply nodes/adj explicitly",
-        )),
-        _ => Err(err(format!("unknown op {op}"))),
+        "load" => {
+            check_fields(input, &[])?;
+            Err(err(
+                "psql graph loaders not ported; supply nodes/adj explicitly",
+            ))
+        }
+        _ => Err(OrganelleError::new("not_found", format!("unknown op {op}"))),
     }
 }
 

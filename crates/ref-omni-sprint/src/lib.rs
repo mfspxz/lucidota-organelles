@@ -103,13 +103,77 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn padded(s: &str) -> bool {
+    s.trim() != s
+}
+fn cap_str(s: &str, what: &str) -> Result<(), OrganelleError> {
+    if s.chars().count() > 1_000_000 {
+        return Err(err(format!("{what} exceeds 1000000 chars")));
+    }
+    Ok(())
+}
+fn ident(v: Option<&Value>, what: &str) -> Result<String, OrganelleError> {
+    let s = v
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.trim().is_empty() && !padded(s))
+        .ok_or_else(|| err(format!("{what} required (non-blank unpadded string)")))?;
+    cap_str(s, what)?;
+    Ok(s.to_string())
+}
+fn flag_of(v: Option<&Value>) -> Result<&str, OrganelleError> {
+    match v {
+        None => Ok("SURE_MAYBE"),
+        Some(f) => {
+            let s = f
+                .as_str()
+                .filter(|s| !s.trim().is_empty() && !padded(s))
+                .ok_or_else(|| err("epistemic_flag must be non-blank unpadded string"))?;
+            cap_str(s, "epistemic_flag")?;
+            Ok(s)
+        }
+    }
+}
+fn table_missing(input: &Value) -> Result<bool, OrganelleError> {
+    match input.get("table_missing") {
+        None => Ok(false),
+        Some(v) => v.as_bool().ok_or_else(|| err("table_missing must be bool")),
+    }
+}
+fn no_newline(s: &str, what: &str) -> Result<(), OrganelleError> {
+    if s.contains('\n') || s.contains('\r') {
+        return Err(err(format!("{what} must not contain newline")));
+    }
+    cap_str(s, what)
+}
+
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    let allowed: &[&str] = match op {
+        "seismic" => &["rows", "root", "table_missing"],
+        "triage" => &["events"],
+        "triad" => &["claims", "compiled_at", "table_missing"],
+        _ => return Err(OrganelleError::new("not_found", format!("unknown op {op}"))),
+    };
+    check_fields(input, allowed)?;
     match op {
         "seismic" => {
             let rows = input["rows"]
                 .as_array()
                 .ok_or_else(|| err("rows required"))?;
-            if input["table_missing"].as_bool().unwrap_or(false) {
+            if rows.len() > 100_000 {
+                return Err(err("rows exceeds 100000 entries"));
+            }
+            if table_missing(input)? {
                 return Ok(serde_json::json!({"status": "MISSING_TABLE",
                     "links_evaluated": 0}));
             }
@@ -119,26 +183,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let mut adj: std::collections::BTreeMap<String, Vec<(String, i64)>> =
                 Default::default();
             for r in rows {
-                if !r.is_object() {
-                    return Err(err("rows must be objects"));
-                }
-                let u = r["item_uuid"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| err("item_uuid required (non-empty string)"))?
-                    .to_string();
+                check_fields(r, &["item_uuid", "parent_uuid", "detail"])
+                    .map_err(|_| err("rows must be objects with known fields"))?;
+                let u = ident(r.get("item_uuid"), "item_uuid")?;
                 let flag = match r.get("detail") {
                     None => "SURE_MAYBE",
                     Some(d) => {
-                        if !d.is_object() {
-                            return Err(err("detail must be object"));
-                        }
-                        match d.get("epistemic_flag") {
-                            None => "SURE_MAYBE",
-                            Some(f) => f
-                                .as_str()
-                                .ok_or_else(|| err("epistemic_flag must be string"))?,
-                        }
+                        check_fields(d, &["epistemic_flag"])
+                            .map_err(|_| err("detail must be object with known fields"))?;
+                        flag_of(d.get("epistemic_flag"))?
                     }
                 };
                 let impedance = if flag == "FACT" {
@@ -152,9 +205,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 match r.get("parent_uuid") {
                     Some(Value::Null) | None => {}
                     Some(v) => {
-                        let vs = v
-                            .as_str()
-                            .ok_or_else(|| err("parent_uuid must be string or null"))?;
+                        let vs_owned = ident(Some(v), "parent_uuid")?;
+                        let vs = vs_owned.as_str();
                         adj.entry(u.clone())
                             .or_default()
                             .push((vs.to_string(), impedance));
@@ -162,7 +214,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     }
                 }
             }
-            let root = text_of(input, "root")?;
+            let root = ident(input.get("root"), "root")?;
+            if !adj.contains_key(&root) {
+                return Err(err("root must name a node in rows"));
+            }
             // Dijkstra: velocity from minimum total stress, not first BFS visit
             let mut dist: std::collections::BTreeMap<String, i64> = Default::default();
             let mut heap: std::collections::BinaryHeap<std::cmp::Reverse<(i64, String)>> =
@@ -202,21 +257,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let events = input["events"]
                 .as_array()
                 .ok_or_else(|| err("events required"))?;
+            if events.len() > 100_000 {
+                return Err(err("events exceeds 100000 entries"));
+            }
             let mut pressure: std::collections::BTreeMap<String, i64> = Default::default();
             for ev in events {
-                if !ev.is_object() {
-                    return Err(err("events must be objects"));
-                }
-                let cell = ev["voronoi_cell_id"]
-                    .as_str()
-                    .ok_or_else(|| err("voronoi_cell_id required (string)"))?
-                    .to_string();
-                let flag = match ev.get("epistemic_flag") {
-                    None => "SURE_MAYBE",
-                    Some(f) => f
-                        .as_str()
-                        .ok_or_else(|| err("epistemic_flag must be string"))?,
-                };
+                check_fields(ev, &["voronoi_cell_id", "epistemic_flag"])
+                    .map_err(|_| err("events must be objects with known fields"))?;
+                let cell = ident(ev.get("voronoi_cell_id"), "voronoi_cell_id")?;
+                let flag = flag_of(ev.get("epistemic_flag"))?;
                 let inc = if flag == "BULLSHIT" {
                     10
                 } else if flag == "POSSIBLE" {
@@ -242,7 +291,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let claims = input["claims"]
                 .as_array()
                 .ok_or_else(|| err("claims required"))?;
-            if input["table_missing"].as_bool().unwrap_or(false) {
+            if claims.len() > 100_000 {
+                return Err(err("claims exceeds 100000 entries"));
+            }
+            if table_missing(input)? {
                 return Ok(serde_json::json!({"status": "MISSING_TABLE",
                     "lines_compiled": 0}));
             }
@@ -252,28 +304,40 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let mut lines = vec![
                 "LUCIDOTA CANONICAL TIME NARRATIVE DEPLOYED".to_string(),
                 "=========================================".to_string(),
-                format!("compiled_at_utc: {}", text_of(input, "compiled_at")?),
+                format!("compiled_at_utc: {}", {
+                    let c = ident(input.get("compiled_at"), "compiled_at")?;
+                    no_newline(&c, "compiled_at")?;
+                    c
+                }),
                 "outbound_application_state: draft_only".to_string(),
                 String::new(),
             ];
             for (i, c) in claims.iter().enumerate() {
-                if !c.is_object() {
-                    return Err(err("claims must be objects"));
-                }
-                let ts = c["candidate_timestamp"]
-                    .as_str()
-                    .ok_or_else(|| err("candidate_timestamp required (string)"))?;
-                let source = c["evidence_source"]
-                    .as_str()
-                    .ok_or_else(|| err("evidence_source required (string)"))?;
+                check_fields(
+                    c,
+                    &[
+                        "candidate_timestamp",
+                        "evidence_source",
+                        "trust_weight",
+                        "raw_evidence",
+                    ],
+                )
+                .map_err(|_| err("claims must be objects with known fields"))?;
+                let ts_owned = ident(c.get("candidate_timestamp"), "candidate_timestamp")?;
+                no_newline(&ts_owned, "candidate_timestamp")?;
+                let ts = ts_owned.as_str();
+                let source_owned = ident(c.get("evidence_source"), "evidence_source")?;
+                no_newline(&source_owned, "evidence_source")?;
+                let source = source_owned.as_str();
                 let weight = c["trust_weight"]
                     .as_f64()
                     .filter(|w| (0.0..=1.0).contains(w))
                     .ok_or_else(|| err("trust_weight must be number in [0,1]"))?;
-                let raw_full = c["raw_evidence"]
+                let raw_str = c["raw_evidence"]
                     .as_str()
-                    .ok_or_else(|| err("raw_evidence required (string)"))?
-                    .trim();
+                    .ok_or_else(|| err("raw_evidence required (string)"))?;
+                no_newline(raw_str, "raw_evidence")?;
+                let raw_full = raw_str.trim();
                 let raw: String = raw_full.chars().take(400).collect();
                 let flag = if weight >= 0.99 {
                     "FACT"
@@ -290,7 +354,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "lines_compiled": lines.len(), "lines": lines,
                 "output_path": "05_OUTPUTS/chaotic_sprint/CHRONO_TRIAD_NARRATIVE_OUTPUT.txt"}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => unreachable!("op checked above"),
     }
 }
 

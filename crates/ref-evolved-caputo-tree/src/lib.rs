@@ -127,6 +127,32 @@ fn gamma_lanczos(z0: f64) -> f64 {
     let t = z + 7.5;
     (2.0 * std::f64::consts::PI).sqrt() * t.powf(z + 0.5) * (-t).exp() * x
 }
+
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn padded(s: &str) -> bool {
+    s.trim() != s
+}
+fn nz(x: f64) -> f64 {
+    if x == 0.0 {
+        0.0
+    } else {
+        x
+    }
+}
+fn nz_vec(v: Vec<f64>) -> Vec<f64> {
+    v.into_iter().map(nz).collect()
+}
+
 fn caputo_weights(num_steps: usize, alpha: f64) -> Result<Vec<f64>, OrganelleError> {
     if !(alpha > 0.0 && alpha <= 1.0) {
         return Err(err("alpha must be in (0, 1]."));
@@ -135,12 +161,16 @@ fn caputo_weights(num_steps: usize, alpha: f64) -> Result<Vec<f64>, OrganelleErr
         return Ok(Vec::new());
     }
     let t = (num_steps - 1) as f64;
-    let g = gamma_lanczos(alpha);
+    // Gamma(alpha) factor cancels in normalization; omitting it keeps
+    // tiny alpha finite instead of phi/inf = 0 -> 0/0 = NaN weights.
     let phi: Vec<f64> = (0..num_steps)
-        .map(|k| (t - k as f64).max(1e-12).powf(alpha - 1.0) / g)
+        .map(|k| (t - k as f64).max(1e-12).powf(alpha - 1.0))
         .collect();
     let sum: f64 = phi.iter().sum();
-    Ok(phi.iter().map(|v| v / sum).collect())
+    if !sum.is_finite() || sum <= 0.0 || phi.iter().any(|v| !v.is_finite()) {
+        return Err(err("weights not finite"));
+    }
+    Ok(nz_vec(phi.iter().map(|v| v / sum).collect()))
 }
 fn contributions(input: &Value) -> Result<(Vec<f64>, Vec<f64>), OrganelleError> {
     let nodes = input["nodes"]
@@ -154,6 +184,15 @@ fn contributions(input: &Value) -> Result<(Vec<f64>, Vec<f64>), OrganelleError> 
     if nodes.len() > 10_000 {
         return Err(err("nodes capped at 10000"));
     }
+    if root.trim().is_empty() || padded(&root) {
+        return Err(err("root must be non-blank unpadded"));
+    }
+    for (name, pt) in nodes {
+        if name.trim().is_empty() || padded(name) {
+            return Err(err("node names must be non-blank unpadded"));
+        }
+        point(pt)?;
+    }
     let path_weight = num_or(input, "path_weight", 0.2)?;
     if path_weight < 0.0 {
         return Err(err("path_weight must be >= 0"));
@@ -163,6 +202,9 @@ fn contributions(input: &Value) -> Result<(Vec<f64>, Vec<f64>), OrganelleError> 
         .ok_or_else(|| err("edge_sequence required"))?;
     if edges.len() > 10_000 {
         return Err(err("edge_sequence capped at 10000"));
+    }
+    if edges.len().saturating_mul(nodes.len()) > 10_000_000 {
+        return Err(err("contributions work exceeds 10000000"));
     }
     let mut adj: std::collections::BTreeMap<String, Vec<String>> =
         nodes.keys().map(|k| (k.clone(), Vec::new())).collect();
@@ -178,6 +220,8 @@ fn contributions(input: &Value) -> Result<(Vec<f64>, Vec<f64>), OrganelleError> 
         );
         if a.trim().is_empty()
             || b.trim().is_empty()
+            || padded(&a)
+            || padded(&b)
             || a == b
             || !nodes.contains_key(&a)
             || !nodes.contains_key(&b)
@@ -210,9 +254,18 @@ fn contributions(input: &Value) -> Result<(Vec<f64>, Vec<f64>), OrganelleError> 
         }
         path.push(pv);
     }
-    Ok((material, path))
+    Ok((nz_vec(material), nz_vec(path)))
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    let allowed: &[&str] = match op {
+        "gamma" => &["z"],
+        "weights" => &["num_steps", "alpha"],
+        "contributions" => &["nodes", "edge_sequence", "root", "path_weight"],
+        "cost" => &["nodes", "edge_sequence", "root", "path_weight", "alpha"],
+        "derivative" => &["values", "alpha", "dt", "window_size"],
+        _ => return Err(OrganelleError::new("not_found", format!("unknown op {op}"))),
+    };
+    check_fields(input, allowed)?;
     match op {
         "gamma" => {
             let z = num(input, "z")?;
@@ -223,7 +276,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if !g.is_finite() {
                 return Err(err("gamma result not finite"));
             }
-            Ok(serde_json::json!({"gamma": g}))
+            Ok(serde_json::json!({"gamma": nz(g)}))
         }
         "weights" => {
             let n = input["num_steps"]
@@ -239,11 +292,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"material": m, "path": p}))
         }
         "cost" => {
+            let alpha = num_or(input, "alpha", 0.5)?;
+            if !(alpha > 0.0 && alpha <= 1.0) {
+                return Err(err("alpha must be in (0, 1]."));
+            }
             let (m, p) = contributions(input)?;
             if m.is_empty() {
                 return Ok(serde_json::json!({"cost": 0.0}));
             }
-            let w = caputo_weights(m.len(), num_or(input, "alpha", 0.5)?)?;
+            let w = caputo_weights(m.len(), alpha)?;
             let total: f64 = w
                 .iter()
                 .zip(&m)
@@ -253,7 +310,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if !total.is_finite() {
                 return Err(err("cost not finite"));
             }
-            Ok(serde_json::json!({"cost": total}))
+            Ok(serde_json::json!({"cost": nz(total)}))
         }
         "derivative" => {
             let values = f64_list(&input["values"])?;
@@ -264,9 +321,6 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let dt = num_or(input, "dt", 1.0)?;
             if dt <= 0.0 {
                 return Err(err("dt must be > 0"));
-            }
-            if values.is_empty() {
-                return Ok(serde_json::json!({"derivative": []}));
             }
             if !(alpha > 0.0 && alpha <= 1.0) {
                 return Err(err("alpha must be in (0, 1]."));
@@ -279,6 +333,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         .ok_or_else(|| err("window_size must be a positive integer"))?,
                 ),
             };
+            if alpha < 1.0 {
+                let span = window.map_or(values.len(), |w| (w as usize).min(values.len()));
+                if values.len().saturating_mul(span) > 10_000_000 {
+                    return Err(err("derivative work exceeds 10000000"));
+                }
+            }
+            if values.is_empty() {
+                return Ok(serde_json::json!({"derivative": []}));
+            }
             if alpha == 1.0 {
                 // Order-1 Caputo derivative is the ordinary first difference;
                 // the fractional formula degenerates (Gamma(0) pole) to zeros.
@@ -290,7 +353,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     }
                     deriv.push(d);
                 }
-                return Ok(serde_json::json!({"derivative": deriv}));
+                return Ok(serde_json::json!({"derivative": nz_vec(deriv)}));
             }
             let gamma_val = gamma_lanczos(1.0 - alpha);
             let mut deriv = vec![0.0];
@@ -311,9 +374,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 }
                 deriv.push(d);
             }
-            Ok(serde_json::json!({"derivative": deriv}))
+            Ok(serde_json::json!({"derivative": nz_vec(deriv)}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => unreachable!("op checked above"),
     }
 }
 

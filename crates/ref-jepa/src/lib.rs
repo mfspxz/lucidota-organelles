@@ -15,9 +15,11 @@ fn err(msg: impl Into<String>) -> OrganelleError {
 }
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("number array required"))?
-        .iter()
+    let a = v.as_array().ok_or_else(|| err("number array required"))?;
+    if a.len() > 100_000 {
+        return Err(err("number array exceeds 100000 entries"));
+    }
+    a.iter()
         .map(|x| {
             x.as_f64()
                 .filter(|f| f.is_finite())
@@ -107,13 +109,51 @@ fn norm(a: &[f64]) -> f64 {
     dot(a, a).sqrt()
 }
 
-fn normalize(v: Vec<f64>) -> Vec<f64> {
-    let n = norm(&v);
-    if n < 1e-12 {
-        v
-    } else {
-        v.iter().map(|x| x / n).collect()
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
     }
+    Ok(())
+}
+fn nz(x: f64) -> f64 {
+    if x == 0.0 {
+        0.0
+    } else {
+        x
+    }
+}
+fn finite_vec(v: &[f64], what: &str) -> Result<(), OrganelleError> {
+    if v.iter().any(|x| !x.is_finite()) {
+        return Err(err(format!("{what} not finite")));
+    }
+    Ok(())
+}
+fn capped_matrix(v: &Value, what: &str) -> Result<Vec<Vec<f64>>, OrganelleError> {
+    let m = matrix(v)?;
+    if m.len() > 100_000 || m.iter().map(|r| r.len()).sum::<usize>() > 100_000 {
+        return Err(err(format!("{what} exceeds 100000 elements")));
+    }
+    Ok(m)
+}
+
+fn normalize(v: Vec<f64>) -> Vec<f64> {
+    // Max-scaled norm: 1e308-scale vectors stay finite instead of
+    // norm=inf -> inf/inf=NaN serialized as null.
+    let mx = v.iter().map(|x| x.abs()).fold(0.0, f64::max);
+    if mx == 0.0 {
+        return v.into_iter().map(nz).collect();
+    }
+    let scaled: Vec<f64> = v.iter().map(|x| x / mx).collect();
+    let sn = norm(&scaled);
+    if mx * sn < 1e-12 {
+        return v.into_iter().map(nz).collect();
+    }
+    scaled.iter().map(|x| nz(x / sn)).collect()
 }
 fn check_linear(w: &[Vec<f64>], inp_len: usize, what: &str) -> Result<(), OrganelleError> {
     if w.iter().any(|r| r.len() != inp_len) {
@@ -122,9 +162,16 @@ fn check_linear(w: &[Vec<f64>], inp_len: usize, what: &str) -> Result<(), Organe
     Ok(())
 }
 fn encoder(input: &Value, x: &[f64]) -> Result<Vec<f64>, OrganelleError> {
-    let w = matrix(&input["W_enc"])?;
+    if x.is_empty() {
+        return Err(err("encoder input must be non-empty"));
+    }
+    let w = capped_matrix(&input["W_enc"], "W_enc")?;
+    if w.is_empty() {
+        return Err(err("W_enc must be non-empty"));
+    }
     check_linear(&w, x.len(), "W_enc")?;
     let mut s = matvec(&w, x);
+    finite_vec(&s, "encoder pre-activation")?;
     if input.get("b_enc").is_some() {
         let b = f64_list(&input["b_enc"])?;
         if b.len() != s.len() {
@@ -133,14 +180,22 @@ fn encoder(input: &Value, x: &[f64]) -> Result<Vec<f64>, OrganelleError> {
         for i in 0..s.len() {
             s[i] += b[i];
         }
+        finite_vec(&s, "encoder pre-activation")?;
     }
     Ok(normalize(s))
 }
 fn predictor(input: &Value, s_y: &[f64], z: &[f64]) -> Result<Vec<f64>, OrganelleError> {
-    let w = matrix(&input["W_pred"])?;
+    let w = capped_matrix(&input["W_pred"], "W_pred")?;
+    if w.is_empty() {
+        return Err(err("W_pred must be non-empty"));
+    }
     let inp: Vec<f64> = s_y.iter().chain(z).cloned().collect();
+    if inp.is_empty() {
+        return Err(err("predictor input must be non-empty"));
+    }
     check_linear(&w, inp.len(), "W_pred")?;
     let mut p = matvec(&w, &inp);
+    finite_vec(&p, "predictor pre-activation")?;
     if input.get("b_pred").is_some() {
         let b = f64_list(&input["b_pred"])?;
         if b.len() != p.len() {
@@ -149,6 +204,7 @@ fn predictor(input: &Value, s_y: &[f64], z: &[f64]) -> Result<Vec<f64>, Organell
         for i in 0..p.len() {
             p[i] += b[i];
         }
+        finite_vec(&p, "predictor pre-activation")?;
     }
     Ok(normalize(p))
 }
@@ -159,9 +215,24 @@ fn energy(input: &Value, x: &[f64], y: &[f64], z: &[f64]) -> Result<f64, Organel
     if s_x.len() != p.len() {
         return Err(err("encoder and predictor output lengths must match"));
     }
-    Ok(s_x.iter().zip(&p).map(|(a, b)| (a - b) * (a - b)).sum())
+    let e: f64 = s_x.iter().zip(&p).map(|(a, b)| (a - b) * (a - b)).sum();
+    if !e.is_finite() {
+        return Err(err("energy not finite"));
+    }
+    Ok(nz(e))
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    let allowed: &[&str] = match op {
+        "encoder" => &["x", "W_enc", "b_enc"],
+        "predictor" => &["s_y", "z", "W_pred", "b_pred"],
+        "energy" => &["x", "y", "z", "W_enc", "b_enc", "W_pred", "b_pred"],
+        "loss_batch" => &["X", "Y", "Z", "W_enc", "b_enc", "W_pred", "b_pred"],
+        "collapse_check" => &["X_samples", "W_enc", "b_enc"],
+        "vicreg" => &["Z1", "Z2", "lambda_var", "lambda_cov"],
+        "init" => &[],
+        _ => return Err(OrganelleError::new("not_found", format!("unknown op {op}"))),
+    };
+    check_fields(input, allowed)?;
     match op {
         "encoder" => Ok(serde_json::json!({"s":
             encoder(input, &f64_list(&input["x"])?)?})),
@@ -172,10 +243,21 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             &f64_list(&input["z"])?)?})),
         "loss_batch" => {
             let (x, y, z) = (
-                matrix(&input["X"])?,
-                matrix(&input["Y"])?,
-                matrix(&input["Z"])?,
+                capped_matrix(&input["X"], "X")?,
+                capped_matrix(&input["Y"], "Y")?,
+                capped_matrix(&input["Z"], "Z")?,
             );
+            let enc_elems: usize = capped_matrix(&input["W_enc"], "W_enc")?
+                .iter()
+                .map(|r| r.len())
+                .sum();
+            let pred_elems: usize = capped_matrix(&input["W_pred"], "W_pred")?
+                .iter()
+                .map(|r| r.len())
+                .sum();
+            if x.len().saturating_mul(enc_elems + pred_elems) > 10_000_000 {
+                return Err(err("loss_batch work exceeds 10000000"));
+            }
             if x.is_empty() || y.len() != x.len() || z.len() != x.len() {
                 return Err(err("X/Y/Z must be non-empty and equal length"));
             }
@@ -183,10 +265,21 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             for i in 0..x.len() {
                 total += energy(input, &x[i], &y[i], &z[i])?;
             }
-            Ok(serde_json::json!({"loss": total / x.len() as f64}))
+            let loss = total / x.len() as f64;
+            if !loss.is_finite() {
+                return Err(err("loss not finite"));
+            }
+            Ok(serde_json::json!({"loss": nz(loss)}))
         }
         "collapse_check" => {
-            let samples = matrix(&input["X_samples"])?;
+            let samples = capped_matrix(&input["X_samples"], "X_samples")?;
+            let enc_elems: usize = capped_matrix(&input["W_enc"], "W_enc")?
+                .iter()
+                .map(|r| r.len())
+                .sum();
+            if samples.len().saturating_mul(enc_elems) > 10_000_000 {
+                return Err(err("collapse_check work exceeds 10000000"));
+            }
             if samples.is_empty() {
                 return Err(err("X_samples must be non-empty"));
             }
@@ -208,12 +301,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 })
                 .sum::<f64>()
                 / d as f64;
-            Ok(serde_json::json!({"mean_var": mean_var,
+            if !mean_var.is_finite() {
+                return Err(err("mean_var not finite"));
+            }
+            Ok(serde_json::json!({"mean_var": nz(mean_var),
                 "collapsed": mean_var < 0.01}))
         }
         "vicreg" => {
-            let z1 = matrix(&input["Z1"])?;
-            let z2 = matrix(&input["Z2"])?;
+            let z1 = capped_matrix(&input["Z1"], "Z1")?;
+            let z2 = capped_matrix(&input["Z2"], "Z2")?;
             let (batch, d) = (z1.len() as f64, z1.first().map_or(0, |r| r.len()));
             if z1.len() < 2
                 || d == 0
@@ -222,8 +318,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             {
                 return Err(err("Z1/Z2 must share shape, batch >= 2, dim >= 1"));
             }
-            if num_or(input, "lambda_var", 25.0)? < 0.0 || num_or(input, "lambda_cov", 1.0)? < 0.0 {
-                return Err(err("lambda_var/lambda_cov must be >= 0"));
+            let lambda_var = num_or(input, "lambda_var", 25.0)?;
+            let lambda_cov = num_or(input, "lambda_cov", 1.0)?;
+            if !(0.0..=1e6).contains(&lambda_var) || !(0.0..=1e6).contains(&lambda_cov) {
+                return Err(err("lambda_var/lambda_cov must be in [0, 1e6]"));
+            }
+            if z1.len().saturating_mul(d).saturating_mul(d) > 10_000_000 {
+                return Err(err("vicreg work exceeds 10000000"));
             }
             let var_term = |z: &[Vec<f64>]| -> f64 {
                 (0..d)
@@ -231,7 +332,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         let mean = z.iter().map(|r| r[j]).sum::<f64>() / batch;
                         let var =
                             z.iter().map(|r| (r[j] - mean) * (r[j] - mean)).sum::<f64>() / batch;
-                        (1.0 - (var + 0.0001).sqrt()).max(0.0)
+                        if var.is_finite() {
+                            (1.0 - (var + 0.0001).sqrt()).max(0.0)
+                        } else {
+                            f64::INFINITY
+                        }
                     })
                     .sum::<f64>()
                     / d as f64
@@ -257,15 +362,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             };
             let var_loss = var_term(&z1) + var_term(&z2);
             let cov_loss = cov_term(&z1) + cov_term(&z2);
-            Ok(serde_json::json!({"loss":
-                num_or(input, "lambda_var", 25.0)? * var_loss
-                + num_or(input, "lambda_cov", 1.0)? * cov_loss,
-                "var_loss": var_loss, "cov_loss": cov_loss}))
+            let loss = lambda_var * var_loss + lambda_cov * cov_loss;
+            if !var_loss.is_finite() || !cov_loss.is_finite() || !loss.is_finite() {
+                return Err(err("vicreg loss not finite"));
+            }
+            Ok(serde_json::json!({"loss": nz(loss),
+                "var_loss": nz(var_loss), "cov_loss": nz(cov_loss)}))
         }
         "init" => Err(err(
             "numpy default_rng init not ported; supply explicit W_enc/W_pred",
         )),
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => unreachable!("op checked above"),
     }
 }
 

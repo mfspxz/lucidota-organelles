@@ -73,15 +73,106 @@ impl Report {
     }
 }
 fn esc(s: &str) -> String {
-    s.chars()
-        .flat_map(|c| match c {
-            '"' => vec!['\\', '"'],
-            '\\' => vec!['\\', '\\'],
-            '\n' => vec!['\\', 'n'],
-            c if (c as u32) < 0x20 => vec![' '],
-            c => vec![c],
-        })
-        .collect()
+    // Lossless JSON string escaping (control chars were replaced by
+    // spaces, corrupting evidence and hiding tabs/CRs).
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+fn has_word_token(lower: &str, word: &str) -> bool {
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|t| t == word)
+}
+fn img_missing_alt(l: &str) -> bool {
+    // `<img` must be a tag open (not `<image>`), and `alt` must be a
+    // real attribute (not `data-alt=`); spaced `alt = "x"` counts.
+    let bytes = l.as_bytes();
+    let mut i = 0;
+    while let Some(pos) = l[i..].find("<img") {
+        let start = i + pos;
+        let after = start + 4;
+        if after < bytes.len()
+            && (bytes[after].is_ascii_whitespace() || bytes[after] == b'/' || bytes[after] == b'>')
+        {
+            let tag_end = l[start..].find('>').map_or(l.len(), |e| start + e);
+            let tag = &l[start..tag_end];
+            let tb = tag.as_bytes();
+            let mut has_alt = false;
+            let mut j = 0;
+            while let Some(p) = tag[j..].find("alt") {
+                let a = j + p;
+                let prev_ok = a > 0 && tb[a - 1].is_ascii_whitespace();
+                let rest = &tag[a + 3..];
+                let rest_trim = rest.trim_start();
+                if prev_ok
+                    && (rest_trim.starts_with('=')
+                        || rest_trim.is_empty()
+                        || rest_trim.starts_with('/'))
+                {
+                    has_alt = true;
+                    break;
+                }
+                j = a + 3;
+            }
+            if !has_alt {
+                return true;
+            }
+        }
+        i = start + 4;
+    }
+    false
+}
+fn positive_tabindex(l: &str) -> bool {
+    let mut i = 0;
+    while let Some(pos) = l[i..].find("tabindex") {
+        let start = i + pos + "tabindex".len();
+        let rest = l[start..].trim_start();
+        if let Some(rest) = rest.strip_prefix('=') {
+            let rest = rest.trim_start();
+            let rest = rest
+                .strip_prefix('"')
+                .or_else(|| rest.strip_prefix('\''))
+                .unwrap_or(rest);
+            let num: String = rest
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '-')
+                .collect();
+            if num.parse::<i64>().is_ok_and(|v| v > 0) {
+                return true;
+            }
+        }
+        i = start;
+    }
+    false
+}
+fn generic_button_label(l: &str) -> bool {
+    for label in ["submit", "click here", "learn more"] {
+        let mut i = 0;
+        while let Some(pos) = l[i..].find('>') {
+            let rest = l[i + pos + 1..].trim_start();
+            if let Some(after) = rest.strip_prefix(label) {
+                if after.trim_start().starts_with('<') {
+                    return true;
+                }
+            }
+            i += pos + 1;
+        }
+    }
+    false
 }
 
 const BUZZ: &[&str] = &[
@@ -123,6 +214,9 @@ const GRADIENT: &[&str] = &[
 const EMOJI_ICONS: &[char] = &['🚀', '⚡', '🎯', '✨', '🔥', '💡', '🎨', '📈'];
 
 fn push(r: &mut Vec<Finding>, rule: &'static str, sev: Severity, line: usize, ev: &str) {
+    if r.len() >= 10_000 {
+        return;
+    }
     r.push(Finding {
         rule,
         severity: sev,
@@ -153,12 +247,8 @@ pub fn scan(text: &str) -> Report {
         if l.contains("backdrop-blur") || l.contains("backdrop-filter") {
             push(&mut f, "glassmorphism", Severity::Info, n, line);
         }
-        if l.contains("rounded-2xl") || l.contains("rounded-3xl") {
-            rounded += 1;
-        }
-        if l.contains("transition-all") {
-            transition_all += 1;
-        }
+        rounded += l.matches("rounded-2xl").count() + l.matches("rounded-3xl").count();
+        transition_all += l.matches("transition-all").count();
         if l.contains("font-inter")
             || l.contains("'inter'")
             || l.contains("\"inter\"")
@@ -181,10 +271,10 @@ pub fn scan(text: &str) -> Report {
         if l.contains("trusted by") {
             push(&mut f, "trusted-by-strip", Severity::Info, n, line);
         }
-        if l.contains(">submit<") || l.contains(">click here<") || l.contains(">learn more<") {
+        if generic_button_label(&l) {
             push(&mut f, "generic-button-label", Severity::Warn, n, line);
         }
-        if l.contains("<img") && !l.contains("alt=") {
+        if img_missing_alt(&l) {
             has_alt_missing = true;
             push(&mut f, "img-missing-alt", Severity::Fail, n, line);
         }
@@ -197,10 +287,7 @@ pub fn scan(text: &str) -> Report {
         if l.contains(":focus") || l.contains("focus-visible") || l.contains("focus:ring") {
             has_focus = true;
         }
-        if l.contains("tabindex=\"")
-            && !l.contains("tabindex=\"0\"")
-            && !l.contains("tabindex=\"-1\"")
-        {
+        if positive_tabindex(&l) {
             push(&mut f, "positive-tabindex", Severity::Warn, n, line);
         }
         em_dash += line.matches('—').count();
@@ -258,7 +345,10 @@ pub fn scan(text: &str) -> Report {
             "<html> without viewport meta",
         );
     }
-    if lower.contains("pricing") && lower.contains("enterprise") && lower.contains("pro") {
+    if has_word_token(&lower, "pricing")
+        && has_word_token(&lower, "enterprise")
+        && has_word_token(&lower, "pro")
+    {
         push(
             &mut f,
             "saas-pricing-tiers",
@@ -275,8 +365,11 @@ pub fn scan(text: &str) -> Report {
 /// WCAG contrast ratio, deterministic. Returns None on unparseable hex.
 pub fn contrast_ratio(fg: &str, bg: &str) -> Option<f64> {
     fn lum(hex: &str) -> Option<f64> {
-        let h = hex.trim().trim_start_matches('#');
-        if h.len() != 6 {
+        let h = hex.trim();
+        let h = h.strip_prefix('#').unwrap_or(h);
+        // Exactly 6 ASCII hex digits; byte-slicing arbitrary UTF-8 of
+        // length 6 used to panic on char boundaries.
+        if h.len() != 6 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
         let mut v = [0f64; 3];
