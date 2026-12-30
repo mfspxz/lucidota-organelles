@@ -23,14 +23,14 @@ fn manifest() -> OrganelleManifest {
             Contract {
                 op: "now".to_string(),
                 description: "current UTC time".to_string(),
-                input_schema: serde_json::json!({"type": "object"}),
+                input_schema: serde_json::json!({"type": "object", "additionalProperties": false}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "tick".to_string(),
                 description: "monotonic nanoseconds since organelle start".to_string(),
-                input_schema: serde_json::json!({"type": "object"}),
+                input_schema: serde_json::json!({"type": "object", "additionalProperties": false}),
                 mutation_class: None,
                 required_capability: None,
             },
@@ -72,8 +72,20 @@ impl Organelle for TimeOracle {
         _ctx: &CallContext,
         _host: &dyn HostRef,
         op: &str,
-        _input: Value,
+        input: Value,
     ) -> Result<Value, OrganelleError> {
+        // Wave56: input was ignored entirely — unknown/typo'd fields and
+        // non-object inputs were silently accepted on direct handle.
+        if matches!(op, "now" | "tick") {
+            let obj = input
+                .as_object()
+                .ok_or_else(|| OrganelleError::failed("input must be an empty object"))?;
+            if let Some(k) = obj.keys().next() {
+                return Err(OrganelleError::failed(format!(
+                    "unknown field \"{k}\" for op {op}"
+                )));
+            }
+        }
         match op {
             "now" => Ok(serde_json::json!({
                 "utc_iso": organelle_manifest::utc_now_iso(),

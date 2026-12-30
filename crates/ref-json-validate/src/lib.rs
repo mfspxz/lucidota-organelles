@@ -76,6 +76,12 @@ impl Organelle for JsonValidate {
                 serde_json::json!({"valid": false, "errors": ["input must be an object with value and schema"]}),
             );
         };
+        // Wave56: unknown top-level fields were silently ignored.
+        if let Some(k) = obj.keys().find(|k| *k != "value" && *k != "schema") {
+            return Ok(
+                serde_json::json!({"valid": false, "errors": [format!("unknown field \"{k}\"")]}),
+            );
+        }
         if !obj.contains_key("value") || !obj.contains_key("schema") {
             return Ok(
                 serde_json::json!({"valid": false, "errors": ["value and schema are required"]}),
@@ -89,6 +95,9 @@ impl Organelle for JsonValidate {
         // counted iteratively so the check itself cannot stack-overflow
         fn within_caps(v: &Value) -> bool {
             let mut nodes = 0usize;
+            // Wave56: node caps counted nodes, not bytes — a multi-MB
+            // string (or key) sailed through. Budget string bytes too.
+            let mut string_bytes = 0usize;
             let mut stack: Vec<(&Value, usize)> = vec![(v, 0)];
             while let Some((cur, depth)) = stack.pop() {
                 nodes += 1;
@@ -97,8 +106,17 @@ impl Organelle for JsonValidate {
                 }
                 match cur {
                     Value::Array(a) => stack.extend(a.iter().map(|x| (x, depth + 1))),
-                    Value::Object(m) => stack.extend(m.values().map(|x| (x, depth + 1))),
+                    Value::Object(m) => {
+                        for (k, x) in m {
+                            string_bytes += k.len();
+                            stack.push((x, depth + 1));
+                        }
+                    }
+                    Value::String(t) => string_bytes += t.len(),
                     _ => {}
+                }
+                if string_bytes > 1_000_000 {
+                    return false;
                 }
             }
             true
@@ -126,10 +144,100 @@ impl Organelle for JsonValidate {
                 .map(|e| e.to_string())
                 .collect::<Vec<_>>();
         }
+        // Wave56: schema sanity the manifest probe does not cover —
+        // mistyped length/item keywords were silently unenforced,
+        // duplicate required/enum entries and contradictory item
+        // bounds passed, and an unbounded pattern is recompiled per
+        // checked string.
+        fn schema_sanity(schema: &Value, errs: &mut Vec<String>) {
+            let Some(obj) = schema.as_object() else {
+                return;
+            };
+            for key in ["minLength", "maxLength", "minItems", "maxItems"] {
+                if let Some(v) = obj.get(key) {
+                    if v.as_u64().is_none() {
+                        errs.push(format!("{key} must be a non-negative integer"));
+                    }
+                }
+            }
+            if let (Some(lo), Some(hi)) = (
+                obj.get("minItems").and_then(|v| v.as_u64()),
+                obj.get("maxItems").and_then(|v| v.as_u64()),
+            ) {
+                if lo > hi {
+                    errs.push(format!("minItems {lo} exceeds maxItems {hi}"));
+                }
+            }
+            if let Some(req) = obj.get("required").and_then(|v| v.as_array()) {
+                let mut seen = std::collections::HashSet::new();
+                for r in req {
+                    if !seen.insert(r.to_string()) {
+                        errs.push(format!("duplicate required entry {r}"));
+                    }
+                }
+            }
+            if let Some(enm) = obj.get("enum").and_then(|v| v.as_array()) {
+                let norm: Vec<Value> = enm.iter().map(normalize_numbers).collect();
+                for i in 0..norm.len() {
+                    if norm[i + 1..].contains(&norm[i]) {
+                        errs.push("duplicate enum entry".to_string());
+                        break;
+                    }
+                }
+            }
+            if let Some(pat) = obj.get("pattern").and_then(|v| v.as_str()) {
+                if pat.len() > 4096 {
+                    errs.push("pattern exceeds 4096 bytes".to_string());
+                }
+            }
+            if let Some(props) = obj.get("properties").and_then(|v| v.as_object()) {
+                for sub in props.values() {
+                    schema_sanity(sub, errs);
+                }
+            }
+            if let Some(items) = obj.get("items") {
+                schema_sanity(items, errs);
+            }
+            if let Some(ap) = obj.get("additionalProperties") {
+                if ap.is_object() {
+                    schema_sanity(ap, errs);
+                }
+            }
+        }
+        // Wave56: JSON numbers compare by value (1 == 1.0, -0.0 == 0);
+        // serde Number equality is representation-sensitive, so
+        // integral floats are normalized to integers on both sides
+        // before validation (enum/const/integer-type semantics).
+        fn normalize_numbers(v: &Value) -> Value {
+            match v {
+                Value::Number(n) => match n.as_f64() {
+                    Some(f)
+                        if n.is_f64()
+                            && f.is_finite()
+                            && f.fract() == 0.0
+                            && f >= i64::MIN as f64
+                            && f < 9_223_372_036_854_775_808.0 =>
+                    {
+                        Value::from(f as i64)
+                    }
+                    _ => v.clone(),
+                },
+                Value::Array(a) => Value::Array(a.iter().map(normalize_numbers).collect()),
+                Value::Object(m) => Value::Object(
+                    m.iter()
+                        .map(|(k, x)| (k.clone(), normalize_numbers(x)))
+                        .collect(),
+                ),
+                _ => v.clone(),
+            }
+        }
+        schema_sanity(schema, &mut schema_errs);
         if !schema_errs.is_empty() {
             return Ok(serde_json::json!({"valid": false, "errors": schema_errs}));
         }
-        match organelle_manifest::validate_input_against_schema(schema, &input["value"]) {
+        let norm_schema = normalize_numbers(schema);
+        let norm_value = normalize_numbers(&input["value"]);
+        match organelle_manifest::validate_input_against_schema(&norm_schema, &norm_value) {
             Ok(()) => Ok(serde_json::json!({"valid": true, "errors": []})),
             Err(errs) => Ok(serde_json::json!({"valid": false, "errors": errs})),
         }

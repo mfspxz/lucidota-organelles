@@ -23,6 +23,7 @@ fn manifest() -> OrganelleManifest {
             description: "apply a named transform to text".to_string(),
             input_schema: serde_json::json!({
                 "type": "object", "required": ["text", "mode"],
+                "additionalProperties": false,
                 "properties": {
                     "text": {"type": "string"},
                     "mode": {"enum": ["upper","lower","reverse","slug","words","lines","trim"]}
@@ -56,6 +57,36 @@ pub fn organelle() -> Arc<dyn Organelle> {
     })
 }
 
+fn count_lines(s: &str) -> usize {
+    if s.is_empty() {
+        return 0;
+    }
+    let mut n = 0usize;
+    let mut chars = s.chars().peekable();
+    let mut last_was_terminator = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                n += 1;
+                last_was_terminator = true;
+            }
+            '\n' => {
+                n += 1;
+                last_was_terminator = true;
+            }
+            _ => last_was_terminator = false,
+        }
+    }
+    if last_was_terminator {
+        n
+    } else {
+        n + 1
+    }
+}
+
 fn slug(s: &str) -> String {
     s.to_lowercase()
         .chars()
@@ -82,6 +113,17 @@ impl Organelle for TextTransform {
         if op != "transform" {
             return Err(OrganelleError::not_found(format!("unknown op {op}")));
         }
+        // Wave56: unknown/typo'd fields (locale, grapheme, separator...)
+        // were silently ignored; the caller believed they applied.
+        if let Some(obj) = input.as_object() {
+            for k in obj.keys() {
+                if k != "text" && k != "mode" {
+                    return Err(OrganelleError::failed(format!(
+                        "unknown field \"{k}\" for op transform"
+                    )));
+                }
+            }
+        }
         // Wave27: direct handle must not silently default missing/mistyped
         // required fields to "" (host schema gate is bypassable direct).
         let text = input
@@ -100,9 +142,18 @@ impl Organelle for TextTransform {
             "lower" => Value::String(text.to_lowercase()),
             "reverse" => Value::String(text.chars().rev().collect()),
             "slug" => Value::String(slug(text)),
-            "trim" => Value::String(text.trim().to_string()),
+            // Wave56: BOM / zero-width space are invisible padding;
+            // char::is_whitespace does not cover them.
+            "trim" => Value::String(
+                text.trim_matches(|c: char| {
+                    c.is_whitespace() || c == '\u{feff}' || c == '\u{200b}'
+                })
+                .to_string(),
+            ),
             "words" => Value::from(text.split_whitespace().count() as u64),
-            "lines" => Value::from(text.lines().count() as u64),
+            // Wave56: CR and CRLF are line terminators too
+            // (str::lines splits on LF / CRLF only).
+            "lines" => Value::from(count_lines(text) as u64),
             _ => return Err(OrganelleError::failed(format!("unknown mode {mode}"))),
         };
         Ok(serde_json::json!({"mode": mode, "result": result}))

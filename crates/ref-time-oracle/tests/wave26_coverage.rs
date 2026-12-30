@@ -76,8 +76,10 @@ fn nonobject_input_rejected() {
         assert!(call("now", input.clone()).is_err(), "input={input}");
         assert!(call("tick", input).is_err());
     }
-    // empty object and extra fields remain accepted
-    assert!(call("now", json!({"extra": 1})).is_ok());
+    // Wave56: extra fields are refused (input was previously ignored
+    // entirely, so a typo'd field silently did nothing).
+    assert!(call("now", json!({"extra": 1})).is_err());
+    assert!(call("now", json!({})).is_ok());
 }
 #[test]
 fn manifest_candidate_readonly_ops() {

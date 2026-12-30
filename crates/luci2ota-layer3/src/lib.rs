@@ -55,6 +55,7 @@ pub enum PolicyError {
 /// (no operator private key access, no raw credentials, no raw shell, no Cold CAS
 /// mutation) fail closed in `validate()`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DefaultDenyPolicy {
     pub subject: String,
     pub principal: PrincipalKind,
@@ -93,6 +94,34 @@ impl DefaultDenyPolicy {
 
     /// Fail-closed policy invariant verification.
     pub fn validate(&self) -> Result<(), PolicyError> {
+        // Wave56: canonical identities — empty/padded/NUL subjects and
+        // partitions (incl. a "*" wildcard partition) validated fine.
+        let canonical =
+            |v: &str| !v.is_empty() && v.trim() == v && !v.contains('\0') && v.len() <= 256;
+        if !canonical(&self.subject) {
+            return Err(PolicyError::ForbiddenPrivilege {
+                subject: self.subject.clone(),
+                reason: "subject must be a non-empty canonical identity (<=256 bytes, unpadded)"
+                    .into(),
+            });
+        }
+        for partition in &self.readable_partitions {
+            if !canonical(partition) || partition == "*" {
+                return Err(PolicyError::ForbiddenPrivilege {
+                    subject: self.subject.clone(),
+                    reason: format!(
+                        "readable partition {partition:?} is not a canonical partition name"
+                    ),
+                });
+            }
+        }
+        // Wave56: unbounded fuel defeats fuel metering.
+        if self.wasmi_fuel_limit > 1_000_000_000_000 {
+            return Err(PolicyError::ForbiddenPrivilege {
+                subject: self.subject.clone(),
+                reason: "wasmi_fuel_limit exceeds the metering cap".into(),
+            });
+        }
         if self.allow_cas_mutation {
             return Err(PolicyError::ForbiddenPrivilege {
                 subject: self.subject.clone(),
@@ -112,31 +141,32 @@ impl DefaultDenyPolicy {
                 reason: "Direct shell access is denied; expose allowlisted MCP tools or fuel-metered WASMI plugins".into(),
             });
         }
-        if matches!(
-            self.principal,
-            PrincipalKind::DelegatedAgent | PrincipalKind::UntrustedOrigin
-        ) && self.allow_operator_key_access
-        {
+        // Wave56: operator key access is operator-only; a system
+        // service is not the operator either.
+        if self.principal != PrincipalKind::Operator && self.allow_operator_key_access {
             return Err(PolicyError::ForbiddenPrivilege {
                 subject: self.subject.clone(),
-                reason: "Delegated agents cannot hold Operator signing keys".into(),
+                reason: "Only the operator principal may hold Operator signing keys".into(),
             });
         }
         Ok(())
     }
 
     pub fn permits_tool(&self, tool: AllowlistedMcpTool) -> bool {
-        self.allowlisted_tools.contains(&tool)
+        // Wave56: fail closed — a policy carrying a forbidden
+        // privilege permits nothing even if validate() was skipped.
+        self.validate().is_ok() && self.allowlisted_tools.contains(&tool)
     }
 
     pub fn permits_partition(&self, partition: &str) -> bool {
-        self.readable_partitions.contains(partition)
+        self.validate().is_ok() && self.readable_partitions.contains(partition)
     }
 }
 
 /// Short-lived, domain-scoped capability lease issued by the Auth Broker.
 /// Callers present this lease instead of raw API keys or passwords.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CapabilityLease {
     pub lease_id: String,
     pub subject: String,
@@ -173,7 +203,9 @@ impl CapabilityLeaseBroker {
         let lease_id = format!("lease-{:08}", self.counter);
         let subject = subject.into();
         let scope = scope.into();
-        let expires_at_ms = now_ms.saturating_add(ttl_ms);
+        // Wave56: leases are short-lived; clamp TTL to 24h so an
+        // unbounded ttl_ms cannot mint a never-expiring lease.
+        let expires_at_ms = now_ms.saturating_add(ttl_ms.min(86_400_000));
         let mac = self.compute_mac(&lease_id, &subject, &scope, expires_at_ms);
         CapabilityLease {
             lease_id,
@@ -185,7 +217,9 @@ impl CapabilityLeaseBroker {
     }
 
     pub fn revoke(&mut self, lease_id: &str) {
-        self.revoked.insert(lease_id.to_string());
+        // Wave56: a padded id silently revoked nothing; trim so
+        // revocation fails closed.
+        self.revoked.insert(lease_id.trim().to_string());
     }
 
     pub fn verify(
@@ -194,8 +228,14 @@ impl CapabilityLeaseBroker {
         required_scope: &str,
         now_ms: u64,
     ) -> Result<(), PolicyError> {
-        if lease.subject.trim().is_empty()
-            || lease.scope.trim().is_empty()
+        // Wave56: padded identities are non-canonical and refused,
+        // even on a broker-minted lease.
+        let canonical =
+            |v: &str| !v.is_empty() && v.trim() == v && !v.contains('\0') && v.len() <= 256;
+        if !canonical(&lease.subject)
+            || !canonical(&lease.scope)
+            || !canonical(&lease.lease_id)
+            || !canonical(required_scope)
             || self.revoked.contains(&lease.lease_id)
             || now_ms >= lease.expires_at_ms
         {

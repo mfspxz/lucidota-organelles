@@ -29,7 +29,16 @@ impl std::fmt::Display for HttpError {
     }
 }
 
-fn parse_url(url: &str) -> Result<(String, u16, String), HttpError> {
+fn parse_url(url: &str) -> Result<(String, u16, String, String), HttpError> {
+    // Wave56: whitespace/control bytes (CRLF request smuggling), userinfo,
+    // empty hosts and port 0 were accepted; fragments were sent to the
+    // server. All refused/stripped here.
+    if url.chars().any(|c| c.is_control() || c == ' ' || c == '\\') {
+        return Err(HttpError(
+            "URL contains whitespace/control/backslash".into(),
+        ));
+    }
+    let url = url.split('#').next().unwrap_or("");
     let rest = url
         .strip_prefix("http://")
         .ok_or_else(|| HttpError("only http:// URLs supported in reference build".to_string()))?;
@@ -37,19 +46,54 @@ fn parse_url(url: &str) -> Result<(String, u16, String), HttpError> {
         Some(i) => (&rest[..i], rest[i..].to_string()),
         None => (rest, "/".to_string()),
     };
-    if authority.is_empty() {
-        return Err(HttpError("empty host".to_string()));
+    if authority.is_empty() || authority.contains('@') {
+        return Err(HttpError(
+            "empty host or userinfo not supported".to_string(),
+        ));
     }
-    let (host, port) = match authority.rfind(':') {
-        Some(i) => {
-            let port: u16 = authority[i + 1..]
-                .parse()
-                .map_err(|_| HttpError("bad port".to_string()))?;
-            (authority[..i].to_string(), port)
+    let parse_port = |s: &str| -> Result<u16, HttpError> {
+        let port: u16 = s.parse().map_err(|_| HttpError("bad port".to_string()))?;
+        if port == 0 {
+            return Err(HttpError("port 0 is not a destination".to_string()));
         }
-        None => (authority.to_string(), 80),
+        Ok(port)
     };
-    Ok((host, port, path))
+    let (host, port) = if let Some(rest6) = authority.strip_prefix('[') {
+        let close = rest6
+            .find(']')
+            .ok_or_else(|| HttpError("unterminated IPv6 host".to_string()))?;
+        let host = &rest6[..close];
+        if host.is_empty()
+            || !host
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
+        {
+            return Err(HttpError("bad IPv6 host".to_string()));
+        }
+        let tail = &rest6[close + 1..];
+        let port = if tail.is_empty() {
+            80
+        } else if let Some(p) = tail.strip_prefix(':') {
+            parse_port(p)?
+        } else {
+            return Err(HttpError("bad authority".to_string()));
+        };
+        (host.to_string(), port)
+    } else {
+        let (host, port) = match authority.rfind(':') {
+            Some(i) => (authority[..i].to_string(), parse_port(&authority[i + 1..])?),
+            None => (authority.to_string(), 80),
+        };
+        if host.is_empty()
+            || !host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.' || c == '_')
+        {
+            return Err(HttpError("bad host".to_string()));
+        }
+        (host, port)
+    };
+    Ok((host, port, path, authority.to_string()))
 }
 
 fn do_request(
@@ -59,7 +103,7 @@ fn do_request(
     timeout_ms: u64,
     max_bytes: usize,
 ) -> Result<HttpResponse, HttpError> {
-    let (host, port, path) = parse_url(url)?;
+    let (host, port, path, host_header) = parse_url(url)?;
     let timeout = Duration::from_millis(timeout_ms.clamp(1, 30_000));
     let addr = format!("{host}:{port}")
         .to_socket_addrs()
@@ -71,8 +115,12 @@ fn do_request(
     stream
         .set_read_timeout(Some(timeout))
         .map_err(|e| HttpError(format!("timeout: {e}")))?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|e| HttpError(format!("timeout: {e}")))?;
 
-    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
+    let mut req =
+        format!("{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n");
     if let Some(b) = body {
         req.push_str(&format!(
             "Content-Type: application/json\r\nContent-Length: {}\r\n",
@@ -89,7 +137,7 @@ fn do_request(
             .map_err(|e| HttpError(format!("write body: {e}")))?;
     }
 
-    // Read headers first (bounded), then body up to max_bytes+1.
+    // Read headers first (bounded), then body up to max_bytes.
     let mut head = Vec::with_capacity(8192);
     let mut one = [0u8; 1];
     loop {
@@ -107,48 +155,182 @@ fn do_request(
             Err(e) => return Err(HttpError(format!("read head: {e}"))),
         }
     }
+    if head.len() < 4 || &head[head.len() - 4..] != b"\r\n\r\n" {
+        return Err(HttpError("incomplete response head".to_string()));
+    }
     let head_str = String::from_utf8_lossy(&head);
     let mut lines = head_str.lines();
     let status_line = lines
         .next()
         .ok_or_else(|| HttpError("empty response".to_string()))?;
-    let status: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
+    // Wave56: any protocol token and any numeric status were accepted.
+    let mut parts = status_line.split_whitespace();
+    let proto = parts.next().unwrap_or("");
+    if proto != "HTTP/1.0" && proto != "HTTP/1.1" {
+        return Err(HttpError(format!("bad status line: {status_line}")));
+    }
+    let status_str = parts.next().unwrap_or("");
+    let status: u16 = status_str
+        .parse()
+        .ok()
+        .filter(|_| status_str.len() == 3)
+        .filter(|s| (100..=599).contains(s))
         .ok_or_else(|| HttpError(format!("bad status line: {status_line}")))?;
     let mut headers = Vec::new();
     let mut content_length: Option<usize> = None;
+    let mut chunked = false;
     for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            let k = k.trim().to_string();
-            let v = v.trim().to_string();
-            if k.eq_ignore_ascii_case("content-length") {
-                content_length = v.parse().ok();
-            }
-            headers.push((k, v));
+        if line.is_empty() {
+            continue;
         }
+        // Wave56: malformed header lines were silently dropped;
+        // conflicting/invalid Content-Length was last-wins/ignored.
+        let (k, v) = line
+            .split_once(':')
+            .ok_or_else(|| HttpError(format!("malformed header line: {line}")))?;
+        let k = k.trim().to_string();
+        let v = v.trim().to_string();
+        if k.is_empty()
+            || !k
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c))
+        {
+            return Err(HttpError(format!("malformed header name: {k}")));
+        }
+        if k.eq_ignore_ascii_case("content-length") {
+            let n: usize = v
+                .parse()
+                .map_err(|_| HttpError("bad content-length".to_string()))?;
+            match content_length {
+                Some(prev) if prev != n => {
+                    return Err(HttpError("conflicting content-length".to_string()))
+                }
+                _ => content_length = Some(n),
+            }
+        }
+        if k.eq_ignore_ascii_case("transfer-encoding") {
+            if v.eq_ignore_ascii_case("chunked") {
+                chunked = true;
+            } else {
+                return Err(HttpError(format!("unsupported transfer-encoding: {v}")));
+            }
+        }
+        headers.push((k, v));
+    }
+    if chunked && content_length.is_some() {
+        return Err(HttpError(
+            "both transfer-encoding and content-length".to_string(),
+        ));
     }
 
-    let want = content_length.unwrap_or(usize::MAX).min(max_bytes + 1);
-    let mut body_out = Vec::new();
-    let mut buf = [0u8; 8192];
-    loop {
-        if body_out.len() >= want {
-            break;
-        }
-        match stream.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => body_out.extend_from_slice(&buf[..n]),
-            Err(e) => {
-                // Timeouts mid-body: return what we have, marked truncated.
-                let _ = e;
+    // Wave56: body reads overshot Content-Length (one read could
+    // deliver more), short bodies were not flagged truncated,
+    // chunked bodies returned framing garbage, and max_bytes =
+    // usize::MAX overflowed max_bytes + 1.
+    let cap = max_bytes.saturating_add(1);
+    let mut body_out: Vec<u8> = Vec::new();
+    let mut truncated = false;
+    if chunked {
+        let read_line = |stream: &mut TcpStream| -> Option<Vec<u8>> {
+            let mut line = Vec::new();
+            let mut b = [0u8; 1];
+            loop {
+                if line.len() > 8192 {
+                    return None;
+                }
+                match stream.read(&mut b) {
+                    Ok(0) => return None,
+                    Ok(_) => {
+                        if b[0] == b'\n' {
+                            if line.last() == Some(&b'\r') {
+                                line.pop();
+                            }
+                            return Some(line);
+                        }
+                        line.push(b[0]);
+                    }
+                    Err(_) => return None,
+                }
+            }
+        };
+        loop {
+            let Some(size_line) = read_line(&mut stream) else {
+                truncated = true;
+                break;
+            };
+            let size_str = String::from_utf8_lossy(&size_line);
+            let size_hex = size_str.split(';').next().unwrap_or("").trim();
+            let Ok(size) = usize::from_str_radix(size_hex, 16) else {
+                return Err(HttpError("bad chunk size".to_string()));
+            };
+            if size == 0 {
+                // Trailers until an empty line.
+                while let Some(t) = read_line(&mut stream) {
+                    if t.is_empty() {
+                        break;
+                    }
+                }
+                break;
+            }
+            let mut remaining = size;
+            let mut buf = [0u8; 8192];
+            while remaining > 0 {
+                let want = remaining.min(buf.len());
+                match stream.read(&mut buf[..want]) {
+                    Ok(0) => {
+                        truncated = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        remaining -= n;
+                        if body_out.len() < cap {
+                            let take = n.min(cap - body_out.len());
+                            body_out.extend_from_slice(&buf[..take]);
+                        }
+                    }
+                    Err(_) => {
+                        truncated = true;
+                        break;
+                    }
+                }
+            }
+            if body_out.len() >= cap {
+                truncated = true;
+                break;
+            }
+            // Chunk-terminating CRLF.
+            let mut crlf = [0u8; 2];
+            let mut got = 0;
+            while got < 2 {
+                match stream.read(&mut crlf[got..]) {
+                    Ok(0) => break,
+                    Ok(n) => got += n,
+                    Err(_) => break,
+                }
+            }
+            if crlf != *b"\r\n" {
+                truncated = true;
                 break;
             }
         }
+    } else {
+        let want = content_length.map_or(cap, |cl| cl.min(cap));
+        let mut buf = [0u8; 8192];
+        while body_out.len() < want {
+            let slice = (want - body_out.len()).min(buf.len());
+            match stream.read(&mut buf[..slice]) {
+                Ok(0) => break,
+                Ok(n) => body_out.extend_from_slice(&buf[..n]),
+                Err(_) => break, // timeout mid-body: truncated below
+            }
+        }
+        truncated = match content_length {
+            Some(cl) => cl > max_bytes || body_out.len() < cl.min(cap),
+            None => body_out.len() > max_bytes,
+        };
     }
-    let truncated = body_out.len() > max_bytes;
-    if truncated {
+    if body_out.len() > max_bytes {
+        truncated = true;
         body_out.truncate(max_bytes);
     }
     Ok(HttpResponse {
@@ -189,79 +371,209 @@ pub struct Extracted {
     pub links: Vec<String>,
 }
 
+fn decode_entities(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find('&') {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i..];
+        let Some(semi) = tail[..tail.len().min(12)].find(';') else {
+            out.push('&');
+            rest = &tail[1..];
+            continue;
+        };
+        let entity = &tail[1..semi];
+        let decoded: Option<String> = match entity {
+            "amp" => Some("&".into()),
+            "lt" => Some("<".into()),
+            "gt" => Some(">".into()),
+            "quot" => Some("\"".into()),
+            "apos" => Some("'".into()),
+            "nbsp" => Some(" ".into()),
+            "copy" => Some("\u{a9}".into()),
+            "reg" => Some("\u{ae}".into()),
+            "hellip" => Some("\u{2026}".into()),
+            "mdash" => Some("\u{2014}".into()),
+            "ndash" => Some("\u{2013}".into()),
+            "eacute" => Some("\u{e9}".into()),
+            "Eacute" => Some("\u{c9}".into()),
+            "agrave" => Some("\u{e0}".into()),
+            "ccedil" => Some("\u{e7}".into()),
+            "uuml" => Some("\u{fc}".into()),
+            "ouml" => Some("\u{f6}".into()),
+            "auml" => Some("\u{e4}".into()),
+            "szlig" => Some("\u{df}".into()),
+            _ => {
+                let num = entity
+                    .strip_prefix("#x")
+                    .or_else(|| entity.strip_prefix("#X"))
+                    .and_then(|h| u32::from_str_radix(h, 16).ok())
+                    .or_else(|| entity.strip_prefix('#').and_then(|d| d.parse::<u32>().ok()));
+                num.and_then(char::from_u32).map(|c| c.to_string())
+            }
+        };
+        match decoded {
+            Some(d) => {
+                out.push_str(&d);
+                rest = &tail[semi + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 fn strip_tags(html: &str) -> (String, Option<String>, Vec<String>) {
+    // Wave56: bytes were cast to char (non-ASCII mojibake), the whole
+    // tag was lowercased (href values mangled), data-href and href=
+    // inside other attribute values counted as links, self-closing
+    // script/style swallowed the document, and comment content with
+    // '>' leaked into text.
     let mut text = String::new();
     let mut title: Option<String> = None;
     let mut links = Vec::new();
-    let bytes = html.as_bytes();
-    let mut i = 0;
     let mut skip_depth: i32 = 0; // inside script/style
     let mut in_title = false;
     let mut title_buf = String::new();
+    let bytes = html.as_bytes();
+    let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'<' {
-            if let Some(end) = html[i..].find('>') {
-                let tag = html[i + 1..i + end].trim().to_ascii_lowercase();
-                let tag_name: String = tag
-                    .split_whitespace()
+            if html[i..].starts_with("<!--") {
+                match html[i + 4..].find("-->") {
+                    Some(end) => {
+                        i += 4 + end + 3;
+                        if skip_depth == 0 && !in_title {
+                            text.push(' ');
+                        }
+                        continue;
+                    }
+                    None => break,
+                }
+            }
+            // Find '>' respecting quoted attribute values.
+            let mut j = i + 1;
+            let mut quote: Option<u8> = None;
+            while j < bytes.len() {
+                match quote {
+                    Some(q) if bytes[j] == q => quote = None,
+                    Some(_) => {}
+                    None if bytes[j] == b'"' || bytes[j] == b'\'' => quote = Some(bytes[j]),
+                    None if bytes[j] == b'>' => break,
+                    None => {}
+                }
+                j += 1;
+            }
+            if j < bytes.len() {
+                let raw_tag = &html[i + 1..j];
+                let tag = raw_tag.trim();
+                let closing = tag.starts_with('/');
+                let self_closing = tag.ends_with('/');
+                let name_src = tag.trim_start_matches('/');
+                let tag_name: String = name_src
+                    .split(|c: char| c.is_whitespace() || c == '/')
                     .next()
                     .unwrap_or("")
-                    .trim_start_matches('/')
-                    .to_string();
+                    .to_ascii_lowercase();
                 if tag_name == "script" || tag_name == "style" {
-                    if tag.starts_with('/') {
+                    if closing {
                         skip_depth = skip_depth.saturating_sub(1);
-                    } else {
+                    } else if !self_closing {
                         skip_depth += 1;
                     }
                 } else if tag_name == "title" {
-                    if tag.starts_with('/') {
+                    if closing {
                         in_title = false;
                         if title.is_none() {
-                            title = Some(title_buf.trim().to_string());
+                            title = Some(decode_entities(title_buf.trim()));
                         }
-                    } else {
+                    } else if !self_closing {
                         in_title = true;
                         title_buf.clear();
                     }
-                } else if tag_name == "a" && !tag.starts_with('/') {
-                    if let Some(href) = extract_attr(&tag, "href") {
-                        links.push(href);
+                } else if tag_name == "a" && !closing {
+                    if let Some(href) = extract_attr(tag, "href") {
+                        links.push(decode_entities(&href));
                     }
                 }
                 if skip_depth == 0 && !in_title {
                     text.push(' ');
                 }
-                i += end + 1;
+                i = j + 1;
                 continue;
             }
         }
-        let c = bytes[i] as char;
+        // Consume one full UTF-8 char.
+        let ch_len = html[i..].chars().next().map_or(1, |c| c.len_utf8());
         if skip_depth == 0 {
             if in_title {
-                title_buf.push(c);
+                title_buf.push_str(&html[i..i + ch_len]);
             } else {
-                text.push(c);
+                text.push_str(&html[i..i + ch_len]);
             }
         }
-        i += 1;
+        i += ch_len;
     }
-    // Collapse whitespace.
-    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if title.is_none() && in_title && !title_buf.trim().is_empty() {
+        title = Some(decode_entities(title_buf.trim()));
+    }
+    let collapsed = decode_entities(&text)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     (collapsed, title, links)
 }
 
 fn extract_attr(tag: &str, name: &str) -> Option<String> {
-    let needle = format!("{name}=");
-    let start = tag.find(&needle)? + needle.len();
-    let rest = tag[start..].trim_start();
-    let quote = rest.chars().next()?;
-    if quote == '"' || quote == '\'' {
-        let end = rest[1..].find(quote)?;
-        Some(rest[1..1 + end].to_string())
-    } else {
-        let end = rest.find(|c: char| c.is_whitespace()).unwrap_or(rest.len());
-        Some(rest[..end].to_string())
+    // Parse attributes properly: name matching is case-insensitive and
+    // exact (data-href is not href), values keep their original case,
+    // and href= inside a quoted value is not an attribute.
+    let mut rest = tag.trim_start_matches('/');
+    // Skip the tag name.
+    rest = rest
+        .split_once(|c: char| c.is_whitespace() || c == '/')
+        .map(|(_, r)| r)
+        .unwrap_or("");
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() || rest == "/" {
+            return None;
+        }
+        let name_end = rest
+            .find(|c: char| c.is_whitespace() || c == '=' || c == '/')
+            .unwrap_or(rest.len());
+        let attr_name = &rest[..name_end];
+        rest = rest[name_end..].trim_start();
+        let mut value: Option<String> = None;
+        if let Some(after_eq) = rest.strip_prefix('=') {
+            let after_eq = after_eq.trim_start();
+            if let Some(q) = after_eq.chars().next().filter(|c| *c == '"' || *c == '\'') {
+                let inner = &after_eq[q.len_utf8()..];
+                let end = inner.find(q)?;
+                value = Some(inner[..end].to_string());
+                rest = &inner[end + q.len_utf8()..];
+            } else {
+                let end = after_eq
+                    .find(|c: char| c.is_whitespace() || c == '/')
+                    .unwrap_or(after_eq.len());
+                value = Some(after_eq[..end].to_string());
+                rest = &after_eq[end..];
+            }
+        }
+        if attr_name.eq_ignore_ascii_case(name) {
+            return value;
+        }
+        if name_end == 0 && value.is_none() {
+            // Stray character (e.g. '/'): skip it to guarantee progress.
+            rest = &rest[rest.chars().next().map_or(0, |c| c.len_utf8())..];
+        }
     }
 }
 

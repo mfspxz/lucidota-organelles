@@ -54,7 +54,7 @@ fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
     v.as_array()
         .ok_or_else(|| err("matrix (array of number arrays) required"))?
         .iter()
-        .map(|r| f64_list(r))
+        .map(f64_list)
         .collect()
 }
 #[allow(dead_code)]
@@ -577,11 +577,76 @@ fn cx_inverse(a: &[Vec<Cx>]) -> Result<Vec<Vec<Cx>>, OrganelleError> {
     }
     Ok(m.iter().map(|r| r[n..].to_vec()).collect())
 }
+// Wave56 caps: quadratic lift, cubic DMD and forecast work were
+// unbounded; ragged matrices panicked in transpose/matmul indexing;
+// shape mismatches silently zip-truncated; mistyped degree/rank/steps
+// silently defaulted; overflow serialized as JSON null.
+const MAX_LIFT_DIM: usize = 512;
+const MAX_DIM: usize = 64;
+const MAX_ROWS: usize = 10_000;
+const MAX_ELEMENTS: usize = 100_000;
+const MAX_STEPS: usize = 10_000;
+const MAX_FORECAST_CELLS: usize = 200_000;
+
+fn check_fields(input: &Value, op: &str, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field \"{k}\" for op {op}")));
+        }
+    }
+    Ok(())
+}
+
+fn checked_matrix(v: &Value, name: &str) -> Result<Vec<Vec<f64>>, OrganelleError> {
+    let m = matrix(v)?;
+    if m.is_empty() || m.iter().any(|r| r.is_empty()) {
+        return Err(err(format!("{name} must be a non-empty matrix")));
+    }
+    let width = m[0].len();
+    if m.iter().any(|r| r.len() != width) {
+        return Err(err(format!("{name} rows must all have the same length")));
+    }
+    if m.len() > MAX_ROWS || m.len() * width > MAX_ELEMENTS {
+        return Err(err(format!("{name} exceeds size caps")));
+    }
+    Ok(m)
+}
+
+fn opt_usize(input: &Value, key: &str, default: Option<usize>) -> Result<usize, OrganelleError> {
+    match input.get(key) {
+        None => default.ok_or_else(|| err(format!("{key} required (non-negative integer)"))),
+        Some(v) => v
+            .as_u64()
+            .map(|n| n as usize)
+            .ok_or_else(|| err(format!("{key} must be a non-negative integer"))),
+    }
+}
+
+fn finite_vec(v: &[f64], what: &str) -> Result<(), OrganelleError> {
+    if v.iter().any(|x| !x.is_finite()) {
+        return Err(err(format!("{what} overflowed to a non-finite value")));
+    }
+    Ok(())
+}
+
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "lift" => {
+            check_fields(input, op, &["x", "degree"])?;
             let x = f64_list(&input["x"])?;
-            let degree = input["degree"].as_i64().unwrap_or(2);
+            if x.is_empty() || x.len() > MAX_LIFT_DIM {
+                return Err(err("x must have 1..=512 entries"));
+            }
+            let degree = match input.get("degree") {
+                None => 2,
+                Some(v) => v
+                    .as_i64()
+                    .filter(|d| *d >= 1)
+                    .ok_or_else(|| err("degree must be a positive integer"))?,
+            };
             if degree == 1 {
                 return Ok(serde_json::json!({"lifted": x}));
             }
@@ -592,6 +657,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     out.push(x[i] * x[j]);
                 }
             }
+            finite_vec(&out, "lifted")?;
             Ok(serde_json::json!({"lifted": out,
                 "warning": if degree > 2 {
                     Value::String(format!(
@@ -600,50 +666,97 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "dmd" | "fit" => {
             let (x, xp, rank) = if op == "dmd" {
-                (
-                    matrix(&input["X"])?,
-                    matrix(&input["X_prime"])?,
-                    input["rank"].as_u64().unwrap_or(10) as usize,
-                )
+                check_fields(input, op, &["X", "X_prime", "rank"])?;
+                let x = checked_matrix(&input["X"], "X")?;
+                let xp = checked_matrix(&input["X_prime"], "X_prime")?;
+                if x.len() != xp.len() || x[0].len() != xp[0].len() {
+                    return Err(err("X/X_prime shape mismatch"));
+                }
+                if x.len() > MAX_DIM {
+                    return Err(err("X dimension exceeds 64"));
+                }
+                (x, xp, opt_usize(input, "rank", Some(10))?)
             } else {
-                let traj = matrix(&input["trajectory"])?;
+                check_fields(input, op, &["trajectory", "rank"])?;
+                let traj = checked_matrix(&input["trajectory"], "trajectory")?;
                 if traj.len() < 2 {
                     return Err(err("trajectory must have at least 2 time steps"));
+                }
+                if traj[0].len() > MAX_DIM {
+                    return Err(err("trajectory dimension exceeds 64"));
                 }
                 (
                     transpose(&traj[..traj.len() - 1]),
                     transpose(&traj[1..]),
-                    input["rank"].as_u64().unwrap_or(10) as usize,
+                    opt_usize(input, "rank", Some(10))?,
                 )
             };
+            if rank == 0 {
+                return Err(err("rank must be positive"));
+            }
             let (evals, phi, k, r) = dmd(&x, &xp, rank)?;
-            Ok(serde_json::json!({
+            let out = serde_json::json!({
                 "eigenvalues": evals.iter()
                     .map(|c| serde_json::json!([c.0, c.1])).collect::<Vec<_>>(),
                 "eigenvectors": cx_mat_json(&phi),
-                "K": cx_mat_json(&k), "rank": r}))
+                "K": cx_mat_json(&k), "rank": r});
+            // Non-finite results would serialize as JSON null entries.
+            fn any_null_number(v: &Value) -> bool {
+                match v {
+                    Value::Null => true,
+                    Value::Array(a) => a.iter().any(any_null_number),
+                    Value::Object(m) => m.values().any(any_null_number),
+                    _ => false,
+                }
+            }
+            if any_null_number(&out) {
+                return Err(err("dmd result overflowed to a non-finite value"));
+            }
+            Ok(out)
         }
         "forecast" | "reconstruction" => {
-            let k = matrix(&input["K"])?;
-            let forecast = |x0: &[f64], steps: usize| -> Vec<Vec<f64>> {
+            if op == "forecast" {
+                check_fields(input, op, &["K", "x0", "steps"])?;
+            } else {
+                check_fields(input, op, &["K", "trajectory"])?;
+            }
+            let k = checked_matrix(&input["K"], "K")?;
+            let dim = k.len();
+            if dim > MAX_DIM || k.iter().any(|r| r.len() != dim) {
+                return Err(err("K must be a square matrix of dimension 1..=64"));
+            }
+            let forecast = |x0: &[f64], steps: usize| -> Result<Vec<Vec<f64>>, OrganelleError> {
                 let mut x = x0.to_vec();
                 let mut out = Vec::new();
                 for _ in 0..steps {
                     x = matvec(&k, &x);
+                    finite_vec(&x, "forecast")?;
                     out.push(x.clone());
                 }
-                out
+                Ok(out)
             };
             if op == "forecast" {
-                let steps = input["steps"].as_u64().unwrap_or(0) as usize;
-                Ok(serde_json::json!({"forecast":
-                    forecast(&f64_list(&input["x0"])?, steps)}))
+                let steps = opt_usize(input, "steps", None)?;
+                if steps > MAX_STEPS || steps * dim > MAX_FORECAST_CELLS {
+                    return Err(err("steps exceeds forecast work caps"));
+                }
+                let x0 = f64_list(&input["x0"])?;
+                if x0.len() != dim {
+                    return Err(err("x0 length must match K dimension"));
+                }
+                Ok(serde_json::json!({"forecast": forecast(&x0, steps)?}))
             } else {
-                let traj = matrix(&input["trajectory"])?;
+                let traj = checked_matrix(&input["trajectory"], "trajectory")?;
                 if traj.len() < 2 {
                     return Err(err("trajectory too short"));
                 }
-                let pred = forecast(&traj[0], traj.len() - 1);
+                if traj[0].len() != dim {
+                    return Err(err("trajectory width must match K dimension"));
+                }
+                if (traj.len() - 1) * dim > MAX_FORECAST_CELLS {
+                    return Err(err("trajectory exceeds reconstruction work caps"));
+                }
+                let pred = forecast(&traj[0], traj.len() - 1)?;
                 let mut acc = 0.0;
                 let mut count = 0usize;
                 for (p, a) in pred.iter().zip(&traj[1..]) {
@@ -652,10 +765,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         count += 1;
                     }
                 }
-                Ok(serde_json::json!({"mse": acc / count as f64}))
+                let mse = acc / count as f64;
+                if !mse.is_finite() {
+                    return Err(err("mse overflowed to a non-finite value"));
+                }
+                Ok(serde_json::json!({"mse": mse}))
             }
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 
