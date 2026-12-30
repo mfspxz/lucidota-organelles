@@ -19,7 +19,7 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err("unknown field"));
         }
     }
     Ok(())
@@ -32,6 +32,21 @@ fn nz(x: f64) -> f64 {
     }
 }
 
+fn exact(v: &Value) -> Option<f64> {
+    if let Some(u) = v.as_u64() {
+        if u > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(u as f64);
+    }
+    if let Some(i) = v.as_i64() {
+        if i.unsigned_abs() > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(i as f64);
+    }
+    v.as_f64()
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     let arr = v.as_array().ok_or_else(|| err("number array required"))?;
@@ -40,16 +55,15 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     }
     arr.iter()
         .map(|x| {
-            x.as_f64()
+            exact(x)
                 .filter(|f| f.is_finite())
-                .ok_or_else(|| err("finite numbers required"))
+                .ok_or_else(|| err("finite numbers (integers <=2^53) required"))
         })
         .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
-        .as_f64()
+    exact(&input[key])
         .filter(|f| f.is_finite())
         .ok_or_else(|| err(format!("{key} required (finite number)")))
 }
@@ -79,14 +93,18 @@ fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
         return Err(err("matrix exceeds 100000 rows"));
     }
     let mut total = 0usize;
-    let mut out = Vec::with_capacity(rows.len());
     for r in rows {
-        let row = f64_list(r)?;
-        total += row.len();
+        total += r
+            .as_array()
+            .ok_or_else(|| err("matrix (array of number arrays) required"))?
+            .len();
         if total > 100_000 {
             return Err(err("matrix exceeds 100000 elements"));
         }
-        out.push(row);
+    }
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        out.push(f64_list(r)?);
     }
     Ok(out)
 }
@@ -162,11 +180,29 @@ fn gamma_lanczos(z0: f64) -> f64 {
         x += c / (z + i as f64);
     }
     let t = z + 7.5;
-    (2.0 * std::f64::consts::PI).sqrt() * t.powf(z + 0.5) * (-t).exp() * x
+    // log-domain: t^(z+0.5) overflowed for z>~143 although Gamma(z) is finite to z~171
+    x.signum()
+        * (0.5 * (2.0 * std::f64::consts::PI).ln() + (z + 0.5) * t.ln() - t + x.abs().ln()).exp()
 }
 fn decay(t: &[f64], alpha: f64, scale: f64) -> Vec<f64> {
     let g = gamma_lanczos(alpha);
-    t.iter().map(|&x| scale * x.powf(alpha - 1.0) / g).collect()
+    t.iter()
+        .map(|&x| {
+            if scale == 0.0 {
+                0.0
+            } else if x == 0.0 {
+                if alpha == 1.0 {
+                    scale / g
+                } else {
+                    0.0
+                }
+            } else {
+                scale.signum()
+                    * (scale.abs().ln() + (alpha - 1.0) * x.ln() - g.abs().ln()).exp()
+                    * g.signum()
+            }
+        })
+        .collect()
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
@@ -184,9 +220,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "derivative" => {
             check_fields(input, &["f", "t", "alpha"])?;
+            let alpha = num(input, "alpha")?;
             let f = f64_list(&input["f"])?;
             let t = f64_list(&input["t"])?;
-            let alpha = num(input, "alpha")?;
             if f.len() as u128 * f.len() as u128 > 10_000_000 {
                 return Err(err("derivative work cap exceeded"));
             }
@@ -205,9 +241,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 let mut acc = 0.0;
                 for j in 0..k {
                     let dt = t[j + 1] - t[j];
-                    let f_prime = (f[j + 1] - f[j]) / dt;
-                    let t_mid = 0.5 * (t[j] + t[j + 1]);
-                    acc += f_prime * (t[k] - t_mid).powf(-alpha) * dt;
+                    let f_prime = f[j + 1] / dt - f[j] / dt;
+                    let t_mid = 0.5 * t[j] + 0.5 * t[j + 1];
+                    acc += f_prime * ((t[k] - t_mid).powf(-alpha) * dt);
                 }
                 result[k] = prefactor * acc;
             }
@@ -218,9 +254,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "decay" => {
             check_fields(input, &["t", "alpha", "scale"])?;
-            let t = f64_list(&input["t"])?;
-            let alpha = num(input, "alpha")?;
             let scale = num_or(input, "scale", 1.0)?;
+            let alpha = num(input, "alpha")?;
+            let t = f64_list(&input["t"])?;
             if t.is_empty() || alpha <= 0.0 || !gamma_lanczos(alpha).is_finite() {
                 return Err(err("decay requires non-empty t and finite-gamma alpha > 0"));
             }
@@ -235,13 +271,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "ssm_step" => {
             check_fields(input, &["h_history", "x", "alpha", "A", "B", "C", "dt"])?;
+            let dt = num_or(input, "dt", 0.1)?;
+            let alpha = num(input, "alpha")?;
             let hist = matrix(&input["h_history"])?;
             let x = f64_list(&input["x"])?;
-            let alpha = num(input, "alpha")?;
             let a = matrix(&input["A"])?;
             let b = matrix(&input["B"])?;
             let c = matrix(&input["C"])?;
-            let dt = num_or(input, "dt", 0.1)?;
             if alpha <= 0.0 || !gamma_lanczos(alpha).is_finite() || dt <= 0.0 {
                 return Err(err("ssm_step requires alpha > 0 (finite gamma) and dt > 0"));
             }
@@ -264,11 +300,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let h_new = if hist.is_empty() {
                 bx.clone()
             } else {
-                let offsets: Vec<f64> = (0..hist.len())
-                    .map(|k| (hist.len() - k) as f64 * dt)
+                let logw: Vec<f64> = (0..hist.len())
+                    .map(|k| {
+                        let offset = (hist.len() - k) as f64 * dt;
+                        (alpha - 1.0) * offset.ln()
+                    })
                     .collect();
-                let mut w = decay(&offsets, alpha, 1.0);
-                let s: f64 = w.iter().sum::<f64>() + 1e-30;
+                let mx = logw.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                let mut w: Vec<f64> = logw.iter().map(|v| (v - mx).exp()).collect();
+                let s: f64 = w.iter().sum();
                 for v in w.iter_mut() {
                     *v /= s;
                 }
@@ -290,7 +330,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 serde_json::json!({"h_new": h_new.iter().map(|v| nz(*v)).collect::<Vec<_>>(), "y_new": y_new.iter().map(|v| nz(*v)).collect::<Vec<_>>()}),
             )
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found("unknown op")),
     }
 }
 
@@ -306,28 +346,28 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "gamma".to_string(),
                 description: "Lanczos Gamma(z)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["z"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["z"],"properties":{"z":{"type":"number"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "derivative".to_string(),
                 description: "Caputo derivative at each t".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["f", "t", "alpha"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["f","t","alpha"],"properties":{"f":{"type":"array","maxItems":100000},"t":{"type":"array","maxItems":100000},"alpha":{"type":"number","minimum":0,"maximum":1}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "decay".to_string(),
                 description: "Power-law decay t^(alpha-1)/Gamma(alpha)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["t", "alpha"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["t","alpha"],"properties":{"t":{"type":"array","maxItems":100000},"alpha":{"type":"number","minimum":0},"scale":{"type":"number"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "ssm_step".to_string(),
                 description: "Fractional SSM step over history".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["h_history", "x", "alpha", "A", "B", "C"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["h_history","x","alpha","A","B","C"],"properties":{"h_history":{"type":"array"},"x":{"type":"array","maxItems":100000},"alpha":{"type":"number","minimum":0},"A":{"type":"array"},"B":{"type":"array"},"C":{"type":"array"},"dt":{"type":"number","minimum":0}}}),
                 mutation_class: None,
                 required_capability: None,
             },

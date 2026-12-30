@@ -26,7 +26,7 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err("unknown field"));
         }
     }
     Ok(())
@@ -44,6 +44,29 @@ struct Problem {
     records: Vec<String>,
     w: Vec<Vec<f64>>,
     given: Vec<(usize, usize, f64)>,
+    scale: f64,
+    total_abs_scaled: f64,
+}
+fn exact(v: &Value) -> Option<f64> {
+    if let Some(u) = v.as_u64() {
+        if u > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(u as f64);
+    }
+    if let Some(i) = v.as_i64() {
+        if i.unsigned_abs() > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(i as f64);
+    }
+    v.as_f64()
+}
+fn ident_ok(s: &str) -> bool {
+    !s.trim().is_empty()
+        && s.trim() == s
+        && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control())
 }
 fn parse(input: &Value) -> Result<Problem, OrganelleError> {
     parse_op(input, false)
@@ -68,9 +91,9 @@ fn parse_op(input: &Value, allow_clusters: bool) -> Result<Problem, OrganelleErr
         let s = r
             .as_str()
             .ok_or_else(|| err("records[]: string required"))?;
-        if s.trim().is_empty() || s.trim() != s || s.len() > 1_000_000 || idx.contains_key(s) {
+        if !ident_ok(s) || idx.contains_key(s) {
             return Err(err(
-                "records[]: non-blank unpadded unique <=1000000 chars required",
+                "records[]: non-blank unpadded unique <=4096 chars, no control characters required",
             ));
         }
         idx.insert(s.to_string(), records.len());
@@ -85,7 +108,7 @@ fn parse_op(input: &Value, allow_clusters: bool) -> Result<Problem, OrganelleErr
     if pairs.len() > 100_000 {
         return Err(err("pairs: exceeds 100000 entries"));
     }
-    let mut abs_sum = 0.0f64;
+    let mut raw: Vec<(usize, usize, f64)> = Vec::new();
     for p in pairs {
         check_fields(p, &["a", "b", "weight"])?;
         let a = p["a"]
@@ -99,26 +122,40 @@ fn parse_op(input: &Value, allow_clusters: bool) -> Result<Problem, OrganelleErr
         if a == b {
             return Err(err("pairs[]: a != b required"));
         }
-        let weight = p["weight"]
-            .as_f64()
-            .ok_or_else(|| err("pairs[].weight: numeric required"))?;
+        let weight = exact(&p["weight"])
+            .ok_or_else(|| err("pairs[].weight: numeric (integers <=2^53) required"))?;
         if !weight.is_finite() {
             return Err(err("pairs[].weight: finite required"));
         }
         let weight = nz(weight);
-        abs_sum += weight.abs();
-        if !abs_sum.is_finite() {
-            return Err(err("pairs[].weight: total magnitude overflow"));
-        }
         let (a, b) = if a < b { (*a, *b) } else { (*b, *a) };
         if given.iter().any(|&(x, y, _)| x == a && y == b) {
             return Err(err("pairs[]: duplicate pair"));
         }
-        w[a][b] = weight;
-        w[b][a] = weight;
         given.push((a, b, weight));
+        raw.push((a, b, weight));
     }
-    Ok(Problem { records, w, given })
+    // power-of-two scaling (exact) so objective sums cannot overflow
+    // intermediately when the true objective is finite
+    let max_abs = raw.iter().map(|&(_, _, x)| x.abs()).fold(0.0f64, f64::max);
+    let scale = if max_abs > 0.0 {
+        (max_abs.log2().floor()).exp2()
+    } else {
+        1.0
+    };
+    let mut total_abs_scaled = 0.0f64;
+    for &(a, b, weight) in &raw {
+        w[a][b] = weight / scale;
+        w[b][a] = weight / scale;
+        total_abs_scaled += (weight / scale).abs();
+    }
+    Ok(Problem {
+        records,
+        w,
+        given,
+        scale,
+        total_abs_scaled,
+    })
 }
 fn clusters_of(records: &[String], assign: &[usize]) -> Vec<Vec<String>> {
     let k = assign.iter().max().map(|m| m + 1).unwrap_or(0);
@@ -207,23 +244,49 @@ fn conflicts(p: &Problem, assign: &[usize]) -> Value {
 pub fn resolve(input: &Value) -> Result<Value, OrganelleError> {
     let p = parse(input)?;
     let best = solve(&p);
+    let (objective, runner, margin) = (
+        best.objective * p.scale,
+        best.runner_up * p.scale,
+        (best.objective - best.runner_up) * p.scale,
+    );
+    if !(objective.is_finite() && runner.is_finite() && margin.is_finite()) {
+        return Err(err("objective non-finite"));
+    }
     Ok(
         serde_json::json!({"records": p.records, "clusters": clusters_of(&p.records, &best.assign),
-        "assignment": best.assign, "objective": nz(best.objective),
-        "runner_up_objective": nz(best.runner_up), "margin": nz(best.objective - best.runner_up),
+        "assignment": best.assign, "objective": nz(objective),
+        "runner_up_objective": nz(runner), "margin": nz(margin),
         "partitions_evaluated": best.evaluated, "exact": true,
         "conflicts": conflicts(&p, &best.assign),
         "note": "missing pairs weigh 0; ties break to fewer merges; transitivity hard-enforced"}),
     )
 }
 pub fn score(input: &Value) -> Result<Value, OrganelleError> {
-    let p = parse_op(input, true)?;
+    // clusters shape validated before records/pairs (no masking)
+    check_fields(input, &["records", "pairs", "clusters"])?;
     let clusters = input["clusters"]
         .as_array()
         .ok_or_else(|| err("clusters: array required"))?;
     if clusters.len() > 100_000 {
         return Err(err("clusters: exceeds 100000 entries"));
     }
+    for c in clusters {
+        let members = c
+            .as_array()
+            .ok_or_else(|| err("clusters[]: array required"))?;
+        if members.is_empty() {
+            return Err(err("clusters[]: non-empty required"));
+        }
+        for m in members {
+            let s = m
+                .as_str()
+                .ok_or_else(|| err("clusters[][]: string required"))?;
+            if !ident_ok(s) {
+                return Err(err("clusters[][]: known record required"));
+            }
+        }
+    }
+    let p = parse_op(input, true)?;
     let mut assign = vec![usize::MAX; p.records.len()];
     for (ci, c) in clusters.iter().enumerate() {
         let members = c
@@ -259,11 +322,20 @@ pub fn score(input: &Value) -> Result<Value, OrganelleError> {
         }
     }
     let best = solve(&p);
+    let gap_scaled = best.objective - objective;
+    let (objective, optimal, gap) = (
+        objective * p.scale,
+        best.objective * p.scale,
+        gap_scaled * p.scale,
+    );
+    if !(objective.is_finite() && optimal.is_finite() && gap.is_finite()) {
+        return Err(err("objective non-finite"));
+    }
     Ok(
         serde_json::json!({"clusters": clusters_of(&p.records, &assign),
-        "objective": nz(objective), "optimal_objective": nz(best.objective),
-        "gap_to_optimal": nz(best.objective - objective),
-        "is_optimal": (best.objective - objective).abs() <= 1e-12,
+        "objective": nz(objective), "optimal_objective": nz(optimal),
+        "gap_to_optimal": nz(gap),
+        "is_optimal": gap_scaled.abs() <= 8.0 * f64::EPSILON * p.total_abs_scaled.max(1.0),
         "conflicts": conflicts(&p, &assign)}),
     )
 }
@@ -271,15 +343,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "resolve" => resolve(input),
         "score" => score(input),
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found("unknown op")),
     }
 }
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "collective-resolution".to_string(), codon: "co".to_string(),
         version: "1.0.0".to_string(), description: "Graph-based collective entity resolution: exact MAP partition (correlation clustering) over pairwise log-odds, n<=11".to_string(),
-        contracts: vec![Contract { op: "resolve".to_string(), description: "Exact optimal partition maximizing intra-cluster log-odds".to_string(), input_schema: serde_json::json!({"type":"object","required":["records","pairs"]}), mutation_class: None, required_capability: None },
-            Contract { op: "score".to_string(), description: "Score a proposed partition and its gap to the exact optimum".to_string(), input_schema: serde_json::json!({"type":"object","required":["records","pairs","clusters"]}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "resolve".to_string(), description: "Exact optimal partition maximizing intra-cluster log-odds".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["records","pairs"],"properties":{"records":{"type":"array","minItems":1,"maxItems":11,"items":{"type":"string","maxLength":4096}},"pairs":{"type":"array","maxItems":100000}}}), mutation_class: None, required_capability: None },
+            Contract { op: "score".to_string(), description: "Score a proposed partition and its gap to the exact optimum".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["records","pairs","clusters"],"properties":{"records":{"type":"array","minItems":1,"maxItems":11,"items":{"type":"string","maxLength":4096}},"pairs":{"type":"array","maxItems":100000},"clusters":{"type":"array","maxItems":100000}}}), mutation_class: None, required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly, declared_valence: Valence::Proven, required_capability: None, granted_capabilities: vec![] },
         transports: Transport::all().to_vec(),
         receipt_policy: ReceiptPolicy { content_addressed: true, algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },

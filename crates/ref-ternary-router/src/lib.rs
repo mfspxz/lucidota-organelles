@@ -20,7 +20,7 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("object input required"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err("unknown field"));
         }
     }
     Ok(())
@@ -155,9 +155,11 @@ fn packet_fields(packet: &Value) -> Result<(String, String, Value), OrganelleErr
             ]
             .contains(&k)
                 && !s.is_empty()
-                && s.trim() != s
+                && (s.trim() != s || s.chars().count() > 4096 || s.chars().any(|c| c.is_control()))
             {
-                return Err(err(format!("packet.{k} must be unpadded")));
+                return Err(err(format!(
+                    "packet.{k} must be unpadded, <=4096 chars, no control characters"
+                )));
             }
         }
     }
@@ -190,7 +192,12 @@ fn packet_fields(packet: &Value) -> Result<(String, String, Value), OrganelleErr
             for t in terms {
                 let t = t
                     .as_str()
-                    .filter(|t| !t.trim().is_empty() && t.trim() == *t)
+                    .filter(|t| {
+                        !t.trim().is_empty()
+                            && t.trim() == *t
+                            && t.chars().count() <= 4096
+                            && !t.chars().any(|c| c.is_control())
+                    })
                     .ok_or_else(|| err("ontology_terms must be non-blank unpadded strings"))?;
                 if !seen.insert(t) {
                     return Err(err("ontology_terms must be unique"));
@@ -229,6 +236,51 @@ fn packet_fields(packet: &Value) -> Result<(String, String, Value), OrganelleErr
     });
     Ok((text, intent, context))
 }
+fn validate_budget(v: &Value, what: &str) -> Result<(), OrganelleError> {
+    let mut stack: Vec<(&Value, usize)> = vec![(v, 0)];
+    let (mut seen, mut total_chars) = (1usize, 0usize);
+    while let Some((x, depth)) = stack.pop() {
+        if depth > 100 {
+            return Err(err(format!("{what} nesting exceeds 100")));
+        }
+        match x {
+            Value::String(s) => {
+                total_chars += s.chars().count();
+                if total_chars > 1_000_000 {
+                    return Err(err(format!(
+                        "{what} total string/key chars exceeds 1000000"
+                    )));
+                }
+            }
+            Value::Array(a) => {
+                for y in a {
+                    seen += 1;
+                    if seen > 100_000 {
+                        return Err(err(format!("{what} exceeds 100000 nodes")));
+                    }
+                    stack.push((y, depth + 1));
+                }
+            }
+            Value::Object(o) => {
+                for (k, y) in o {
+                    total_chars += k.chars().count();
+                    if total_chars > 1_000_000 {
+                        return Err(err(format!(
+                            "{what} total string/key chars exceeds 1000000"
+                        )));
+                    }
+                    seen += 1;
+                    if seen > 100_000 {
+                        return Err(err(format!("{what} exceeds 100000 nodes")));
+                    }
+                    stack.push((y, depth + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "parse_context" => {
@@ -256,11 +308,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // FairyFuse backend route_command supplied as `route` dict;
             // packet normalization + channel stamps exact. The backend
             // receives text[:4096], intent, context (echoed for parity).
+            if !input["route"].is_object() {
+                return Err(err("route object required"));
+            }
+            validate_budget(&input["route"], "route")?;
+            if let Some(p) = input["packet"].get("payload") {
+                if !p.is_null() {
+                    validate_budget(p, "packet.payload")?;
+                }
+            }
             let (text, intent, context) = packet_fields(&input["packet"])?;
-            let mut route = input["route"]
-                .as_object()
-                .ok_or_else(|| err("route object required"))?
-                .clone();
+            let mut route = input["route"].as_object().unwrap().clone();
             route.insert(
                 "engine_channel".into(),
                 serde_json::json!("cpu_fairyfuse_ternary"),
@@ -279,8 +337,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 || status.trim().is_empty()
                 || created_at.trim() != created_at
                 || status.trim() != status
+                || created_at.chars().count() > 4096
+                || status.chars().count() > 4096
+                || created_at.chars().any(|c| c.is_control())
+                || status.chars().any(|c| c.is_control())
             {
-                return Err(err("created_at and status must be non-empty"));
+                return Err(err(
+                    "created_at and status must be non-blank unpadded <=4096 chars, no control characters",
+                ));
             }
             let cycle = input["cycle"]
                 .as_u64()
@@ -296,7 +360,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "always_on": true, "engine_channel": "cpu_fairyfuse_ternary",
                 "status": status}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found("unknown op")),
     }
 }
 
@@ -312,21 +376,21 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "parse_context".to_string(),
                 description: "Parse context JSON object string".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":[]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{"text":{"type":"string","maxLength":1000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "route_packet".to_string(),
                 description: "Normalize packet + merge supplied backend route".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["packet", "route"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["packet","route"],"properties":{"packet":{"type":"object"},"route":{"type":"object"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "heartbeat".to_string(),
                 description: "Daemon heartbeat receipt shape".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["created_at", "cycle", "pid", "status"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["created_at","cycle","pid","status"],"properties":{"created_at":{"type":"string","maxLength":4096},"cycle":{"type":"integer","minimum":0},"pid":{"type":"integer","minimum":1},"status":{"type":"string","maxLength":4096}}}),
                 mutation_class: None,
                 required_capability: None,
             },

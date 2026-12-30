@@ -30,7 +30,7 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input object required"))?;
     for k in o.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err("unknown field"));
         }
     }
     Ok(())
@@ -39,9 +39,13 @@ fn node(v: &Value, what: &str) -> Result<String, OrganelleError> {
     let s = v
         .as_str()
         .ok_or_else(|| err(format!("{what}: string required")))?;
-    if s.is_empty() || s.trim() != s || s.len() > 1_000_000 {
+    if s.is_empty()
+        || s.trim() != s
+        || s.chars().count() > 4096
+        || s.chars().any(|c| c.is_control())
+    {
         return Err(err(format!(
-            "{what}: non-blank, unpadded, <=1000000 chars required"
+            "{what}: non-blank, unpadded, <=4096 chars, no control characters required"
         )));
     }
     Ok(s.to_string())
@@ -79,9 +83,8 @@ fn parse_graph(input: &Value) -> Result<Graph, OrganelleError> {
         }
         let w = match e.get("weight") {
             Some(v) => {
-                let w = v
-                    .as_f64()
-                    .ok_or_else(|| err("edges[].weight: numeric required"))?;
+                let w = exact(v)
+                    .ok_or_else(|| err("edges[].weight: numeric (integers <=2^53) required"))?;
                 if !w.is_finite() || w <= 0.0 {
                     return Err(err("edges[].weight: >0 finite required"));
                 }
@@ -112,11 +115,38 @@ fn parse_graph(input: &Value) -> Result<Graph, OrganelleError> {
         .collect();
     Ok(Graph { nodes, edges })
 }
+fn exact(v: &Value) -> Option<f64> {
+    if let Some(u) = v.as_u64() {
+        if u > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(u as f64);
+    }
+    if let Some(i) = v.as_i64() {
+        if i.unsigned_abs() > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(i as f64);
+    }
+    v.as_f64()
+}
+fn validate_nodes_shape(input: &Value) -> Result<(), OrganelleError> {
+    if let Some(ns) = input.get("nodes") {
+        let ns = ns.as_array().ok_or_else(|| err("nodes: array required"))?;
+        if ns.len() > 100_000 {
+            return Err(err("nodes: <=100000 required"));
+        }
+        for n in ns {
+            node(n, "nodes[]")?;
+        }
+    }
+    Ok(())
+}
 fn positive(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
     let x = match input.get(key) {
-        Some(v) => v
-            .as_f64()
-            .ok_or_else(|| err(format!("{key}: numeric required")))?,
+        Some(v) => {
+            exact(v).ok_or_else(|| err(format!("{key}: numeric (integers <=2^53) required")))?
+        }
         None => default,
     };
     if !x.is_finite() || x <= 0.0 {
@@ -179,9 +209,10 @@ fn sigma_max(g: &Graph) -> (f64, usize, bool) {
 }
 pub fn centrality(input: &Value) -> Result<Value, OrganelleError> {
     check_fields(input, &["edges", "nodes", "alpha", "beta"])?;
-    let g = parse_graph(input)?;
     let alpha = positive(input, "alpha", 0.1)?;
     let beta = positive(input, "beta", 1.0)?;
+    validate_nodes_shape(input)?;
+    let g = parse_graph(input)?;
     let (sigma, _, _) = sigma_max(&g);
     if !sigma.is_finite() {
         return Err(err("sigma_max non-finite"));
@@ -195,7 +226,7 @@ pub fn centrality(input: &Value) -> Result<Value, OrganelleError> {
     }
     let n = g.nodes.len();
     let mut x = vec![beta; n];
-    let (mut iter, mut residual) = (0usize, f64::INFINITY);
+    let (mut iter, mut residual, mut rel_residual) = (0usize, f64::INFINITY, f64::INFINITY);
     while iter < 100000 {
         iter += 1;
         let atx = apply_at(&g, &x);
@@ -205,8 +236,14 @@ pub fn centrality(input: &Value) -> Result<Value, OrganelleError> {
             .zip(&x)
             .map(|(a, b)| (a - b).abs())
             .fold(0.0, f64::max);
+        let scale = next.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
+        rel_residual = if scale > 0.0 {
+            residual / scale
+        } else {
+            residual
+        };
         x = next;
-        if residual < 1e-13 {
+        if rel_residual < 1e-13 {
             break;
         }
     }
@@ -229,7 +266,7 @@ pub fn centrality(input: &Value) -> Result<Value, OrganelleError> {
     Ok(
         serde_json::json!({"alpha": alpha, "beta": beta, "sigma_max": sigma,
         "alpha_sigma": alpha * sigma, "iterations": iter, "residual": residual,
-        "converged": residual < 1e-12, "centrality": rows,
+        "converged": rel_residual < 1e-12, "centrality": rows,
         "note": "full infinite series x=beta*sum alpha^l (A^T)^l 1, not truncated Katz-3"}),
     )
 }
@@ -239,6 +276,7 @@ pub fn spectral_radius(input: &Value) -> Result<Value, OrganelleError> {
     check_fields(input, &["edges", "nodes", "alpha", "beta"])?;
     let _ = positive(input, "alpha", 0.1)?;
     let _ = positive(input, "beta", 1.0)?;
+    validate_nodes_shape(input)?;
     let g = parse_graph(input)?;
     let n = g.nodes.len();
     let mut x = vec![1.0 / (n as f64).sqrt(); n];
@@ -275,15 +313,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "centrality" => centrality(input),
         "spectral_radius" => spectral_radius(input),
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found("unknown op")),
     }
 }
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "katz".to_string(), codon: "kz".to_string(),
         version: "1.0.0".to_string(), description: "Katz centrality full infinite series (fail-closed alpha*sigma_max bound) + spectral radius estimate".to_string(),
-        contracts: vec![Contract { op: "centrality".to_string(), description: "Katz x = alpha A^T x + beta, all walks attenuated, residual reported".to_string(), input_schema: serde_json::json!({"type":"object","required":["edges"]}), mutation_class: None, required_capability: None },
-            Contract { op: "spectral_radius".to_string(), description: "rho(A) by power iteration with converged flag, plus sigma_max sufficient alpha bound".to_string(), input_schema: serde_json::json!({"type":"object","required":["edges"]}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "centrality".to_string(), description: "Katz x = alpha A^T x + beta, all walks attenuated, residual reported".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["edges"],"properties":{"edges":{"type":"array","minItems":1,"maxItems":100000},"nodes":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}},"alpha":{"type":"number","minimum":0},"beta":{"type":"number","minimum":0}}}), mutation_class: None, required_capability: None },
+            Contract { op: "spectral_radius".to_string(), description: "rho(A) by power iteration with converged flag, plus sigma_max sufficient alpha bound".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["edges"],"properties":{"edges":{"type":"array","minItems":1,"maxItems":100000},"nodes":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}},"alpha":{"type":"number","minimum":0},"beta":{"type":"number","minimum":0}}}), mutation_class: None, required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly, declared_valence: Valence::Proven, required_capability: None, granted_capabilities: vec![] },
         transports: Transport::all().to_vec(),
         receipt_policy: ReceiptPolicy { content_addressed: true, algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },

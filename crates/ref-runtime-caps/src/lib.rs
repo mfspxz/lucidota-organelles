@@ -20,13 +20,16 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("object input required"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err("unknown field"));
         }
     }
     Ok(())
 }
 fn ident(s: &str) -> bool {
-    !s.trim().is_empty() && s.trim() == s
+    !s.trim().is_empty()
+        && s.trim() == s
+        && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control())
 }
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
@@ -162,26 +165,36 @@ fn int_or(input: &Value, key: &str, default: i64, lo: i64, hi: i64) -> Result<i6
 }
 fn validate_payload(payload: &Value) -> Result<(), OrganelleError> {
     let mut stack: Vec<(&Value, usize)> = vec![(payload, 0)];
-    let mut nodes = 0usize;
+    let (mut seen, mut total_chars) = (1usize, 0usize);
     while let Some((v, depth)) = stack.pop() {
-        nodes += 1;
-        if nodes > 100_000 {
-            return Err(err("payload exceeds 100000 nodes"));
-        }
         if depth > 100 {
             return Err(err("payload nesting exceeds 100"));
         }
         match v {
             Value::String(s) => {
-                if s.chars().count() > 1_000_000 {
-                    return Err(err("payload string exceeds 1000000 chars"));
+                total_chars += s.chars().count();
+                if total_chars > 1_000_000 {
+                    return Err(err("payload total string/key chars exceeds 1000000"));
                 }
             }
-            Value::Array(a) => stack.extend(a.iter().map(|x| (x, depth + 1))),
+            Value::Array(a) => {
+                for x in a {
+                    seen += 1;
+                    if seen > 100_000 {
+                        return Err(err("payload exceeds 100000 nodes"));
+                    }
+                    stack.push((x, depth + 1));
+                }
+            }
             Value::Object(o) => {
                 for (k, x) in o {
-                    if k.chars().count() > 1_000_000 {
-                        return Err(err("payload key exceeds 1000000 chars"));
+                    total_chars += k.chars().count();
+                    if total_chars > 1_000_000 {
+                        return Err(err("payload total string/key chars exceeds 1000000"));
+                    }
+                    seen += 1;
+                    if seen > 100_000 {
+                        return Err(err("payload exceeds 100000 nodes"));
                     }
                     stack.push((x, depth + 1));
                 }
@@ -220,16 +233,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "cap_text" => {
             check_fields(input, &["s", "limit"])?;
-            let text = match input.get("s") {
-                Some(Value::Null) => String::new(),
-                Some(Value::String(s)) => s.clone(),
+            let limit = int_or(input, "limit", MAX_TEXT_CHARS, 0, MAX_TEXT_CHARS)? as usize;
+            let text: &str = match input.get("s") {
+                Some(Value::Null) => "",
+                Some(Value::String(s)) => s,
                 _ => return Err(err("s required (string or null)")),
             };
-            if text.chars().count() > 1_000_000 {
+            let nchars = text.chars().count();
+            if nchars > 1_000_000 {
                 return Err(err("s exceeds 1000000 chars"));
             }
-            let limit = int_or(input, "limit", MAX_TEXT_CHARS, 0, MAX_TEXT_CHARS)? as usize;
-            let truncated = text.chars().count() > limit;
+            let truncated = nchars > limit;
             Ok(
                 serde_json::json!({"text": text.chars().take(limit).collect::<String>(),
                 "truncated": truncated}),
@@ -237,22 +251,21 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "bounded_payload" => {
             check_fields(input, &["payload", "max_chars"])?;
+            let mc = int_or(input, "max_chars", MAX_JSON_CHARS, 0, MAX_JSON_CHARS)? as usize;
             if input.get("payload").is_none() {
                 return Err(err("payload required"));
             }
             validate_payload(&input["payload"])?;
-            let mc = int_or(input, "max_chars", MAX_JSON_CHARS, 0, MAX_JSON_CHARS)? as usize;
-            let payload = if input["payload"].is_null()
+            let falsy = input["payload"].is_null()
                 || input["payload"] == serde_json::json!({})
                 || input["payload"] == serde_json::json!([])
                 || input["payload"] == Value::Bool(false)
-                || input["payload"] == Value::String(String::new())
-            {
-                serde_json::json!({})
+                || input["payload"] == Value::String(String::new());
+            let raw = if falsy {
+                "{}".to_string()
             } else {
-                input["payload"].clone()
+                py_json(&input["payload"])
             };
-            let raw = py_json(&payload);
             Ok(
                 serde_json::json!({"text": raw.chars().take(mc).collect::<String>(),
                 "truncated": raw.chars().count() > mc}),
@@ -280,7 +293,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             Ok(serde_json::json!({"total": total as i64, "max_elems": max_elems, "ok": true}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found("unknown op")),
     }
 }
 
@@ -295,35 +308,35 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "constants".to_string(),
                 description: "Cap constants".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":[]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "clamp_int".to_string(),
                 description: "Validate int within [lo, hi]".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["x", "lo", "hi", "name"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x","lo","hi","name"],"properties":{"name":{"type":"string","maxLength":4096},"x":{"type":"integer"},"lo":{"type":"integer"},"hi":{"type":"integer"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "cap_text".to_string(),
                 description: "Cap text length (codepoints), report truncation".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["s"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["s"],"properties":{"s":{"type":"string","maxLength":1000000},"limit":{"type":"integer","minimum":0,"maximum":20000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "bounded_payload".to_string(),
                 description: "Sorted-key JSON payload capped to max_chars".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["payload"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["payload"],"properties":{"payload":{},"max_chars":{"type":"integer","minimum":0,"maximum":8000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "array_budget".to_string(),
                 description: "Reject array sizes over budget".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["sizes"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["sizes"],"properties":{"sizes":{"type":"array","maxItems":100000,"items":{"type":"integer","minimum":0}},"max_elems":{"type":"integer","minimum":0,"maximum":2000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },

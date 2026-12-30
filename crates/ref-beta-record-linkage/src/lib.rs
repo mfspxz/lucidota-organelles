@@ -28,24 +28,35 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input object required"))?;
     for k in o.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err("unknown field"));
         }
     }
     Ok(())
 }
+fn exact(v: &Value) -> Option<f64> {
+    if let Some(u) = v.as_u64() {
+        if u > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(u as f64);
+    }
+    if let Some(i) = v.as_i64() {
+        if i.unsigned_abs() > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(i as f64);
+    }
+    v.as_f64()
+}
 fn pos(v: &Value, what: &str) -> Result<f64, OrganelleError> {
-    let x = v
-        .as_f64()
-        .ok_or_else(|| err(format!("{what}: numeric required")))?;
+    let x = exact(v).ok_or_else(|| err(format!("{what}: numeric required")))?;
     if !(x > 0.0 && x.is_finite()) {
         return Err(err(format!("{what}: finite >0 required")));
     }
     Ok(x)
 }
 fn prob(v: &Value, what: &str) -> Result<f64, OrganelleError> {
-    let x = v
-        .as_f64()
-        .ok_or_else(|| err(format!("{what}: numeric required")))?;
+    let x = exact(v).ok_or_else(|| err(format!("{what}: numeric required")))?;
     if !(x > 0.0 && x < 1.0) {
         return Err(err(format!("{what}: (0,1) exclusive required")));
     }
@@ -53,7 +64,8 @@ fn prob(v: &Value, what: &str) -> Result<f64, OrganelleError> {
 }
 fn count(v: &Value, what: &str) -> Result<u64, OrganelleError> {
     v.as_u64()
-        .ok_or_else(|| err(format!("{what}: non-negative integer required")))
+        .filter(|u| *u <= 9_007_199_254_740_992)
+        .ok_or_else(|| err(format!("{what}: non-negative integer <=2^53 required")))
 }
 /// Lanczos log-gamma (g=7, 9 coefficients), reflection below 0.5.
 pub fn lgamma(x: f64) -> f64 {
@@ -142,14 +154,14 @@ pub fn beta_quantile(p: f64, a: f64, b: f64) -> f64 {
 }
 pub fn posterior(input: &Value) -> Result<Value, OrganelleError> {
     check_fields(input, &["alpha", "beta", "matches", "nonmatches", "level"])?;
-    let a0 = pos(&input["alpha"], "alpha")?;
-    let b0 = pos(&input["beta"], "beta")?;
-    let m = count(&input["matches"], "matches")? as f64;
-    let n = count(&input["nonmatches"], "nonmatches")? as f64;
     let level = match input.get("level") {
         Some(v) => prob(v, "level")?,
         None => 0.95,
     };
+    let a0 = pos(&input["alpha"], "alpha")?;
+    let b0 = pos(&input["beta"], "beta")?;
+    let m = count(&input["matches"], "matches")? as f64;
+    let n = count(&input["nonmatches"], "nonmatches")? as f64;
     let (a, b) = (a0 + m, b0 + n);
     if !(a.is_finite() && b.is_finite() && (a + b).is_finite()) || a > 1e15 || b > 1e15 {
         return Err(err(
@@ -185,6 +197,19 @@ pub fn evidence(input: &Value) -> Result<Value, OrganelleError> {
         input,
         &["alpha", "beta", "fields", "trials", "batch_matches"],
     )?;
+    // present optionals validated before required fields (no masking)
+    let batch = match (input.get("trials"), input.get("batch_matches")) {
+        (Some(t), Some(k)) => Some((count(t, "trials")?, count(k, "batch_matches")?)),
+        (Some(t), None) => {
+            count(t, "trials")?;
+            return Err(err("trials and batch_matches must be given together"));
+        }
+        (None, Some(k)) => {
+            count(k, "batch_matches")?;
+            return Err(err("trials and batch_matches must be given together"));
+        }
+        (None, None) => None,
+    };
     let a = pos(&input["alpha"], "alpha")?;
     let b = pos(&input["beta"], "beta")?;
     let fields = input["fields"]
@@ -201,7 +226,12 @@ pub fn evidence(input: &Value) -> Result<Value, OrganelleError> {
         let name = f["name"]
             .as_str()
             .ok_or_else(|| err("fields[].name: string required"))?;
-        if name.is_empty() || name.trim() != name || !seen.insert(name.to_string()) {
+        if name.is_empty()
+            || name.trim() != name
+            || name.chars().count() > 4096
+            || name.chars().any(|c| c.is_control())
+            || !seen.insert(name.to_string())
+        {
             return Err(err("fields[].name: non-blank, unpadded, unique required"));
         }
         let m = prob(&f["m"], "fields[].m")?;
@@ -220,9 +250,8 @@ pub fn evidence(input: &Value) -> Result<Value, OrganelleError> {
         rows.push(serde_json::json!({"name": name, "agree": agree, "likelihood_ratio": lr}));
     }
     // Beta-binomial marginal for an optional labelled batch.
-    let marginal = match (input.get("trials"), input.get("batch_matches")) {
-        (Some(t), Some(k)) => {
-            let (t, k) = (count(t, "trials")?, count(k, "batch_matches")?);
+    let marginal = match batch {
+        Some((t, k)) => {
             if k > t {
                 return Err(err("batch_matches must be <= trials"));
             }
@@ -235,18 +264,25 @@ pub fn evidence(input: &Value) -> Result<Value, OrganelleError> {
             serde_json::json!({"trials": t, "batch_matches": k,
                 "log_marginal": lm, "marginal": lm.exp()})
         }
-        (None, None) => Value::Null,
-        _ => return Err(err("trials and batch_matches must be given together")),
+        None => Value::Null,
     };
-    let prior = a / (a + b);
-    let odds = prior / (1.0 - prior) * log_lr.exp();
-    if !(prior.is_finite() && odds.is_finite() && log_lr.exp().is_finite()) {
+    let mx = a.max(b);
+    let prior = (a / mx) / ((a / mx) + (b / mx));
+    let log_odds = a.ln() - b.ln() + log_lr;
+    let posterior = if log_odds >= 0.0 {
+        1.0 / (1.0 + (-log_odds).exp())
+    } else {
+        log_odds.exp() / (1.0 + log_odds.exp())
+    };
+    if !(prior.is_finite() && posterior.is_finite()) {
         return Err(err("evidence result non-finite"));
     }
+    let lr_exp = log_lr.exp();
     Ok(serde_json::json!({"alpha": a, "beta": b,
         "prior_predictive_match_prob": prior, "fields": rows,
-        "log_likelihood_ratio": log_lr, "likelihood_ratio": log_lr.exp(),
-        "posterior_match_prob": odds / (1.0 + odds),
+        "log_likelihood_ratio": log_lr,
+        "likelihood_ratio": if lr_exp.is_finite() { serde_json::json!(lr_exp) } else { Value::Null },
+        "posterior_match_prob": posterior,
         "beta_binomial": marginal,
         "assumption": "fields conditionally independent given match status; theta integrated only via prior predictive mean for the pair, exactly via beta-binomial for the batch"}))
 }
@@ -254,15 +290,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "posterior" => posterior(input),
         "evidence" => evidence(input),
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found("unknown op")),
     }
 }
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "beta-record-linkage".to_string(), codon: "sa".to_string(),
         version: "1.0.0".to_string(), description: "Sadinle beta record linkage conjugate core: Beta posterior/predictive/credible interval, beta-binomial marginal, m/u field evidence".to_string(),
-        contracts: vec![Contract { op: "posterior".to_string(), description: "Beta-Bernoulli conjugate posterior with credible interval and predictive".to_string(), input_schema: serde_json::json!({"type":"object","required":["alpha","beta","matches","nonmatches"]}), mutation_class: None, required_capability: None },
-            Contract { op: "evidence".to_string(), description: "Field m/u likelihood ratio against beta prior predictive + beta-binomial batch marginal".to_string(), input_schema: serde_json::json!({"type":"object","required":["alpha","beta","fields"]}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "posterior".to_string(), description: "Beta-Bernoulli conjugate posterior with credible interval and predictive".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["alpha","beta","matches","nonmatches"],"properties":{"alpha":{"type":"number","minimum":0},"beta":{"type":"number","minimum":0},"matches":{"type":"integer","minimum":0,"maximum":9007199254740992u64},"nonmatches":{"type":"integer","minimum":0,"maximum":9007199254740992u64},"level":{"type":"number","minimum":0,"maximum":1}}}), mutation_class: None, required_capability: None },
+            Contract { op: "evidence".to_string(), description: "Field m/u likelihood ratio against beta prior predictive + beta-binomial batch marginal".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["alpha","beta","fields"],"properties":{"alpha":{"type":"number","minimum":0},"beta":{"type":"number","minimum":0},"fields":{"type":"array","minItems":1,"maxItems":100000},"trials":{"type":"integer","minimum":0,"maximum":9007199254740992u64},"batch_matches":{"type":"integer","minimum":0,"maximum":9007199254740992u64}}}), mutation_class: None, required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly, declared_valence: Valence::Proven, required_capability: None, granted_capabilities: vec![] },
         transports: Transport::all().to_vec(),
         receipt_policy: ReceiptPolicy { content_addressed: true, algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
