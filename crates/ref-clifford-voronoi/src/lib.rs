@@ -13,11 +13,32 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn nz(x: f64) -> f64 {
+    if x == 0.0 {
+        0.0
+    } else {
+        x
+    }
+}
+
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("number array required"))?
-        .iter()
+    let a = v.as_array().ok_or_else(|| err("number array required"))?;
+    if a.len() > 100_000 {
+        return Err(err("number array exceeds 100000 entries"));
+    }
+    a.iter()
         .map(|x| {
             x.as_f64()
                 .filter(|f| f.is_finite())
@@ -136,28 +157,56 @@ fn mv_clean(m: Mv) -> Mv {
     m.into_iter().filter(|(_, v)| v.abs() > 1e-15).collect()
 }
 fn mv_parse(v: &Value) -> Result<(Mv, i64), OrganelleError> {
-    let n = v["n"].as_i64().ok_or_else(|| err("mv.n required"))?;
-    let mut m = Mv::new();
-    for pair in v["components"]
+    check_fields(v, &["n", "components"])?;
+    let n = v["n"]
+        .as_i64()
+        .filter(|n| (1..=1024).contains(n))
+        .ok_or_else(|| err("mv.n must be an integer 1..=1024"))?;
+    let comps = v["components"]
         .as_array()
-        .ok_or_else(|| err("mv.components required"))?
-    {
+        .ok_or_else(|| err("mv.components required"))?;
+    if comps.len() > 100_000 {
+        return Err(err("mv.components exceeds 100000 entries"));
+    }
+    let mut m = Mv::new();
+    for pair in comps {
+        let pair = pair
+            .as_array()
+            .filter(|p| p.len() == 2)
+            .ok_or_else(|| err("component must be [blade, coef]"))?;
         let blade: Vec<i64> = pair[0]
             .as_array()
             .ok_or_else(|| err("blade array"))?
             .iter()
             .map(|x| x.as_i64().ok_or_else(|| err("blade int")))
             .collect::<Result<_, _>>()?;
-        let coef = pair[1].as_f64().ok_or_else(|| err("coef number"))?;
+        // Blade identity: indices in 1..=n, strictly increasing
+        // (unsorted/duplicate/out-of-range blades were silently kept).
+        if blade.iter().any(|i| *i < 1 || *i > n) || blade.windows(2).any(|w| w[1] <= w[0]) {
+            return Err(err("blade indices must be strictly increasing in 1..=n"));
+        }
+        let coef = pair[1]
+            .as_f64()
+            .filter(|c| c.is_finite())
+            .ok_or_else(|| err("coef must be a finite number"))?;
+        if m.contains_key(&blade) {
+            return Err(err("duplicate blade in components"));
+        }
         if coef.abs() > 1e-15 {
             m.insert(blade, coef);
         }
     }
     Ok((m, n))
 }
+fn mv_finite(m: &Mv, what: &str) -> Result<(), OrganelleError> {
+    if m.values().any(|c| !c.is_finite()) {
+        return Err(err(format!("{what} not finite")));
+    }
+    Ok(())
+}
 fn mv_json(m: &Mv, n: i64) -> Value {
     serde_json::json!({"n": n, "components":
-        m.iter().map(|(b, c)| serde_json::json!([b, c])).collect::<Vec<_>>()})
+        m.iter().map(|(b, c)| serde_json::json!([b, nz(*c)])).collect::<Vec<_>>()})
 }
 fn mv_add(a: &Mv, b: &Mv) -> Mv {
     let mut r = a.clone();
@@ -229,19 +278,42 @@ fn mv_distance(a: &Mv, b: &Mv) -> f64 {
     mv_scalar(&mv_inner(&diff, &diff)).max(0.0).sqrt()
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    let allowed: &[&str] = match op {
+        "product" => &["a", "b", "grade"],
+        "distance" => &["point", "seeds"],
+        "partition" => &["points", "seeds"],
+        "rotate" => &["v", "target", "angle"],
+        _ => return Err(OrganelleError::new("not_found", format!("unknown op {op}"))),
+    };
+    check_fields(input, allowed)?;
     match op {
         "product" => {
             let (a, na) = mv_parse(&input["a"])?;
             let (b, nb) = mv_parse(&input["b"])?;
             let n = na.max(nb);
-            let k = input["grade"].as_u64().unwrap_or(1) as usize;
+            let k = match input.get("grade") {
+                None => 1,
+                Some(g) => g
+                    .as_u64()
+                    .ok_or_else(|| err("grade must be a non-negative integer"))?
+                    as usize,
+            };
+            if a.len().saturating_mul(b.len()) > 10_000_000 {
+                return Err(err("product work exceeds cap"));
+            }
+            let geometric = mv_mul(&a, &b);
+            let inner = mv_inner(&a, &b);
+            let outer = mv_outer(&a, &b);
+            mv_finite(&geometric, "geometric")?;
+            mv_finite(&inner, "inner")?;
+            mv_finite(&outer, "outer")?;
             Ok(serde_json::json!({
-                "geometric": mv_json(&mv_mul(&a, &b), n),
-                "inner": mv_json(&mv_inner(&a, &b), n),
-                "outer": mv_json(&mv_outer(&a, &b), n),
+                "geometric": mv_json(&geometric, n),
+                "inner": mv_json(&inner, n),
+                "outer": mv_json(&outer, n),
                 "reverse_a": mv_json(&mv_reverse(&a), na),
                 "grade_a": mv_json(&mv_grade(&a, k), na),
-                "scalar_a": mv_scalar(&a)}))
+                "scalar_a": nz(mv_scalar(&a))}))
         }
         "distance" => {
             let p = point_mv(point(&input["point"])?);
@@ -251,10 +323,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .iter()
                 .map(|s| point(s).map(point_mv))
                 .collect::<Result<_, _>>()?;
-            if seeds.is_empty() {
-                return Err(err("seeds required"));
+            if seeds.is_empty() || seeds.len() > 100_000 {
+                return Err(err("seeds required (<= 100000)"));
             }
-            let distances: Vec<f64> = seeds.iter().map(|s| mv_distance(&p, s)).collect();
+            let distances: Vec<f64> = seeds.iter().map(|s| nz(mv_distance(&p, s))).collect();
+            if distances.iter().any(|d| !d.is_finite()) {
+                return Err(err("distance not finite"));
+            }
             let nearest = distances
                 .iter()
                 .enumerate()
@@ -276,8 +351,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .iter()
                 .map(|s| point(s).map(point_mv))
                 .collect::<Result<_, _>>()?;
-            if seeds.is_empty() {
-                return Err(err("seeds required"));
+            if seeds.is_empty()
+                || seeds.len() > 100_000
+                || points.len() > 100_000
+                || points.len().saturating_mul(seeds.len()) > 10_000_000
+            {
+                return Err(err("points/seeds exceed caps"));
             }
             let mut regions: Vec<Vec<Value>> = vec![Vec::new(); seeds.len()];
             for p in &points {
@@ -289,7 +368,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap().then(a.0.cmp(&b.0)))
                     .unwrap()
                     .0;
-                regions[idx].push(serde_json::json!([p.0, p.1]));
+                regions[idx].push(serde_json::json!([nz(p.0), nz(p.1)]));
             }
             Ok(serde_json::json!({"regions": regions}))
         }
@@ -298,6 +377,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let target = point_mv(point(&input["target"])?);
             let angle = num(input, "angle")?;
             let plane = mv_grade(&mv_outer(&v, &target), 2);
+            mv_finite(&plane, "plane")?;
             if plane.is_empty() {
                 let (x, y) = mv_point(&v);
                 return Ok(serde_json::json!({"rotated": [x, y],
@@ -307,6 +387,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // -|plane|^2 (e12^2 = -1), so norm via reverse: |plane|^2.
             // Without this, norm_sq <= 0 always and rotate was identity.
             let norm_sq = mv_scalar(&mv_inner(&mv_reverse(&plane), &plane));
+            if !norm_sq.is_finite() {
+                return Err(err("plane norm not finite"));
+            }
             if norm_sq <= 0.0 {
                 let (x, y) = mv_point(&v);
                 return Ok(serde_json::json!({"rotated": [x, y],
@@ -320,10 +403,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 &mv_neg(&mv_scale(&plane_norm, (angle / 2.0).sin())),
             );
             let rotated = mv_mul(&mv_mul(&rotor, &v), &mv_reverse(&rotor));
+            mv_finite(&rotated, "rotated")?;
             let (x, y) = mv_point(&rotated);
-            Ok(serde_json::json!({"rotated": [x, y], "mv": mv_json(&rotated, 2)}))
+            Ok(serde_json::json!({"rotated": [nz(x), nz(y)], "mv": mv_json(&rotated, 2)}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => unreachable!(),
     }
 }
 

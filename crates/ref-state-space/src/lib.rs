@@ -13,11 +13,51 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn nz(x: f64) -> f64 {
+    if x == 0.0 {
+        0.0
+    } else {
+        x
+    }
+}
+
+fn finite_vec(v: &[f64], what: &str) -> Result<(), OrganelleError> {
+    if v.iter().any(|x| !x.is_finite()) {
+        return Err(err(format!("{what} not finite")));
+    }
+    Ok(())
+}
+fn finite_mat(m: &[Vec<f64>], what: &str) -> Result<(), OrganelleError> {
+    for r in m {
+        finite_vec(r, what)?;
+    }
+    Ok(())
+}
+fn nz_vec(v: &[f64]) -> Vec<f64> {
+    v.iter().map(|x| nz(*x)).collect()
+}
+fn nz_mat(m: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    m.iter().map(|r| nz_vec(r)).collect()
+}
+
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("number array required"))?
-        .iter()
+    let a = v.as_array().ok_or_else(|| err("number array required"))?;
+    if a.len() > 100_000 {
+        return Err(err("number array exceeds 100000 entries"));
+    }
+    a.iter()
         .map(|x| {
             x.as_f64()
                 .filter(|f| f.is_finite())
@@ -51,11 +91,16 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 
 #[allow(dead_code)]
 fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
-    v.as_array()
+    let m: Vec<Vec<f64>> = v
+        .as_array()
         .ok_or_else(|| err("matrix (array of number arrays) required"))?
         .iter()
         .map(f64_list)
-        .collect()
+        .collect::<Result<_, _>>()?;
+    if m.len() > 100_000 || m.iter().map(|r| r.len()).sum::<usize>() > 100_000 {
+        return Err(err("matrix exceeds 100000 elements"));
+    }
+    Ok(m)
 }
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
@@ -108,11 +153,13 @@ fn norm(a: &[f64]) -> f64 {
 }
 
 fn seq3(v: &Value) -> Result<Vec<Vec<Vec<f64>>>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("array of matrices required"))?
-        .iter()
-        .map(matrix)
-        .collect()
+    let a = v
+        .as_array()
+        .ok_or_else(|| err("array of matrices required"))?;
+    if a.len() > 100_000 {
+        return Err(err("sequence exceeds 100000 entries"));
+    }
+    a.iter().map(matrix).collect()
 }
 fn dims(m: &[Vec<f64>], what: &str) -> Result<(usize, usize), OrganelleError> {
     if m.is_empty() || m[0].is_empty() || m.iter().any(|r| r.len() != m[0].len()) {
@@ -163,6 +210,11 @@ fn semiseparable(
         }
     }
     let state_dim = state_dim.unwrap();
+    // Work is ~t^3 matmuls of state_dim^3.
+    let work = (t as u128).pow(3) * (state_dim as u128).pow(3);
+    if work > 10_000_000 {
+        return Err(err("semiseparable work exceeds cap"));
+    }
     let mut m = vec![vec![0.0; t]; t];
     for i in 0..t {
         for j in 0..=i {
@@ -203,6 +255,13 @@ fn sequential(input: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
     } else {
         vec![0.0; state]
     };
+    let (out_dim, _) = dims(&c, "C")?;
+    let work = (x_seq.len() as u128)
+        * (state as u128)
+        * (state as u128 + input_dim as u128 + out_dim as u128);
+    if work > 10_000_000 {
+        return Err(err("sequential work exceeds cap"));
+    }
     let mut out = Vec::new();
     for x in &x_seq {
         let ah = matvec(&a, &h);
@@ -213,6 +272,15 @@ fn sequential(input: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
     Ok(out)
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    let allowed: &[&str] = match op {
+        "step" => &["h", "x", "A", "B", "C"],
+        "sequential" => &["x_seq", "A", "B", "C", "h0"],
+        "semiseparable" => &["A_seq", "B_seq", "C_seq"],
+        "parallel" => &["x_seq", "A_seq", "B_seq", "C_seq"],
+        "verify_duality" => &["x_seq", "A", "B", "C", "tol", "h0"],
+        _ => return Err(OrganelleError::new("not_found", format!("unknown op {op}"))),
+    };
+    check_fields(input, allowed)?;
     match op {
         "step" => {
             let h = f64_list(&input["h"])?;
@@ -227,13 +295,26 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let ah = matvec(&a, &h);
             let bx = matvec(&b, &x);
             let h_new: Vec<f64> = ah.iter().zip(&bx).map(|(u, v)| u + v).collect();
-            Ok(serde_json::json!({"h_new": h_new,
-                "y": matvec(&c, &h_new)}))
+            finite_vec(&h_new, "h_new")?;
+            let y = matvec(&c, &h_new);
+            finite_vec(&y, "y")?;
+            Ok(serde_json::json!({"h_new": nz_vec(&h_new),
+                "y": nz_vec(&y)}))
         }
-        "sequential" => Ok(serde_json::json!({"Y": sequential(input)?})),
-        "semiseparable" => Ok(serde_json::json!({"M": semiseparable(
-            &seq3(&input["A_seq"])?, &seq3(&input["B_seq"])?,
-            &seq3(&input["C_seq"])?)?})),
+        "sequential" => {
+            let y = sequential(input)?;
+            finite_mat(&y, "Y")?;
+            Ok(serde_json::json!({"Y": nz_mat(&y)}))
+        }
+        "semiseparable" => {
+            let m = semiseparable(
+                &seq3(&input["A_seq"])?,
+                &seq3(&input["B_seq"])?,
+                &seq3(&input["C_seq"])?,
+            )?;
+            finite_mat(&m, "M")?;
+            Ok(serde_json::json!({"M": nz_mat(&m)}))
+        }
         "parallel" => {
             let m = semiseparable(
                 &seq3(&input["A_seq"])?,
@@ -244,7 +325,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if x_seq.len() != m.len() || x_seq.iter().any(|x| x.len() != 1) {
                 return Err(err("x_seq must have one scalar row per sequence step"));
             }
-            Ok(serde_json::json!({"Y": matmul(&m, &x_seq)}))
+            finite_mat(&m, "M")?;
+            let y = matmul(&m, &x_seq);
+            finite_mat(&y, "Y")?;
+            Ok(serde_json::json!({"Y": nz_mat(&y)}))
         }
         "verify_duality" => {
             let tol = num_or(input, "tol", 1e-9)?;
@@ -273,16 +357,25 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let b_seq = vec![b; t];
             let c_seq = vec![c; t];
             let y_par = matmul(&semiseparable(&a_seq, &b_seq, &c_seq)?, &x_seq);
+            // Overflow in either form made inf-inf=NaN, which f64::max
+            // dropped, reporting max_err=0/passed on garbage.
+            finite_mat(&y_seq, "Y_seq")?;
+            finite_mat(&y_par, "Y_par")?;
             let max_err = y_seq
                 .iter()
                 .zip(&y_par)
                 .flat_map(|(a, b)| a.iter().zip(b).map(|(u, v)| (u - v).abs()))
                 .fold(0.0, f64::max);
-            Ok(serde_json::json!({"Y_seq": y_seq, "Y_par": y_par,
-                "max_err": max_err,
-                "passed": max_err < tol}))
+            if !max_err.is_finite() {
+                return Err(err("max_err not finite"));
+            }
+            Ok(
+                serde_json::json!({"Y_seq": nz_mat(&y_seq), "Y_par": nz_mat(&y_par),
+                "max_err": nz(max_err),
+                "passed": max_err < tol}),
+            )
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => unreachable!(),
     }
 }
 

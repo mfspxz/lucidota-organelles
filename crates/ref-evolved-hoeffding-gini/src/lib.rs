@@ -13,11 +13,32 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn nz(x: f64) -> f64 {
+    if x == 0.0 {
+        0.0
+    } else {
+        x
+    }
+}
+
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("number array required"))?
-        .iter()
+    let a = v.as_array().ok_or_else(|| err("number array required"))?;
+    if a.len() > 100_000 {
+        return Err(err("number array exceeds 100000 entries"));
+    }
+    a.iter()
         .map(|x| {
             x.as_f64()
                 .filter(|f| f.is_finite())
@@ -139,8 +160,10 @@ fn should_split(
     } else {
         "wait"
     };
-    Ok(serde_json::json!({"should_split": split, "epsilon": eps,
-        "gain_gap": gap, "reason": reason}))
+    Ok(
+        serde_json::json!({"should_split": split, "epsilon": nz(eps),
+        "gain_gap": nz(gap), "reason": reason}),
+    )
 }
 fn check_counts(counts: &[f64], require_positive: bool) -> Result<(), OrganelleError> {
     if counts.is_empty() || counts.iter().any(|c| *c < 0.0) {
@@ -182,7 +205,7 @@ fn gain(parent: &[f64], left: &[f64], right: &[f64]) -> Result<f64, OrganelleErr
         - (wsum(left) / n_parent) * impurity(left)
         - (wsum(right) / n_parent) * impurity(right);
     if g.is_finite() {
-        Ok(g)
+        Ok(nz(g))
     } else {
         Err(err("gain not finite"))
     }
@@ -193,11 +216,14 @@ fn gains(input: &Value) -> Result<Vec<(String, f64)>, OrganelleError> {
     let splits = input["splits"]
         .as_object()
         .ok_or_else(|| err("splits required"))?;
+    if splits.len() > 100_000 || splits.len().saturating_mul(parent.len()) > 10_000_000 {
+        return Err(err("splits work exceeds cap"));
+    }
     // JSON object iteration sorted-key (Python insertion order adaptation).
     let mut out = Vec::new();
     for (attr, pair) in splits {
-        if attr.trim().is_empty() {
-            return Err(err("split attribute must be non-blank"));
+        if attr.trim().is_empty() || attr.trim() != attr.as_str() {
+            return Err(err("split attribute must be non-blank and unpadded"));
         }
         let pair = pair
             .as_array()
@@ -227,10 +253,29 @@ fn max_gain(parent: &[f64]) -> Result<f64, OrganelleError> {
     Ok(1.0 - 1.0 / parent.len() as f64)
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    let allowed: &[&str] = match op {
+        "bound" => &["r", "delta", "n"],
+        "should_split" => &[
+            "best_gain",
+            "second_best_gain",
+            "r",
+            "delta",
+            "n",
+            "tie_threshold",
+        ],
+        "gini_coefficient" => &["values"],
+        "impurity" => &["counts"],
+        "gain" => &["parent", "left", "right"],
+        "gains" => &["parent", "splits"],
+        "hybrid" => &["parent", "splits", "delta", "n_samples", "tie_threshold"],
+        "score" => &["parent", "left", "right", "delta", "n_samples"],
+        _ => return Err(OrganelleError::new("not_found", format!("unknown op {op}"))),
+    };
+    check_fields(input, allowed)?;
     match op {
-        "bound" => Ok(serde_json::json!({"epsilon": hoeffding_bound(
+        "bound" => Ok(serde_json::json!({"epsilon": nz(hoeffding_bound(
             num(input, "r")?, num(input, "delta")?,
-            input["n"].as_i64().ok_or_else(|| err("n required"))?)?})),
+            input["n"].as_i64().ok_or_else(|| err("n required"))?)?)})),
         "should_split" => should_split(
             num(input, "best_gain")?,
             num(input, "second_best_gain")?,
@@ -265,12 +310,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if !g.is_finite() {
                 return Err(err("gini not finite"));
             }
-            Ok(serde_json::json!({"gini": g}))
+            Ok(serde_json::json!({"gini": nz(g)}))
         }
         "impurity" => {
             let counts = f64_list(&input["counts"])?;
             check_counts(&counts, true)?;
-            Ok(serde_json::json!({"impurity": impurity(&counts)}))
+            Ok(serde_json::json!({"impurity": nz(impurity(&counts))}))
         }
         "gain" => Ok(serde_json::json!({"gain": gain(
             &f64_list(&input["parent"])?, &f64_list(&input["left"])?,
@@ -283,6 +328,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"gains": Value::Object(obj)}))
         }
         "hybrid" => {
+            // Validate optionals before the no-candidates early return:
+            // mistyped delta/tie/n_samples were silently ignored there.
+            let delta = num_or(input, "delta", 1e-7)?;
+            let n = n_samples(input)?;
+            let tie = num_or(input, "tie_threshold", 0.05)?;
+            if !(delta > 0.0 && delta < 1.0) || !(0.0..=1.0).contains(&tie) {
+                return Err(err("0 < delta < 1 and tie in [0, 1] required"));
+            }
             let parent = f64_list(&input["parent"])?;
             let g = gains(input)?;
             if g.is_empty() {
@@ -294,14 +347,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             sorted.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
             let (best_attr, best_gain) = sorted[0].clone();
             let second = if sorted.len() > 1 { sorted[1].1 } else { 0.0 };
-            let mut decision = should_split(
-                best_gain,
-                second,
-                max_gain(&parent)?,
-                num_or(input, "delta", 1e-7)?,
-                n_samples(input)?,
-                num_or(input, "tie_threshold", 0.05)?,
-            )?;
+            let mut decision = should_split(best_gain, second, max_gain(&parent)?, delta, n, tie)?;
             decision["chosen_attr"] =
                 serde_json::json!(if decision["should_split"].as_bool().unwrap_or(false) {
                     best_attr
@@ -315,11 +361,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({
                 "gain": gain(&parent, &f64_list(&input["left"])?,
                              &f64_list(&input["right"])?)?,
-                "epsilon": hoeffding_bound(max_gain(&parent)?,
+                "epsilon": nz(hoeffding_bound(max_gain(&parent)?,
                     num_or(input, "delta", 1e-7)?,
-                    n_samples(input)?)?}))
+                    n_samples(input)?)?)}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => unreachable!(),
     }
 }
 

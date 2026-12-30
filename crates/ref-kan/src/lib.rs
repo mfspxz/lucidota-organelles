@@ -13,11 +13,51 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn nz(x: f64) -> f64 {
+    if x == 0.0 {
+        0.0
+    } else {
+        x
+    }
+}
+
+fn finite_vec(v: &[f64], what: &str) -> Result<(), OrganelleError> {
+    if v.iter().any(|x| !x.is_finite()) {
+        return Err(err(format!("{what} not finite")));
+    }
+    Ok(())
+}
+fn finite_mat(m: &[Vec<f64>], what: &str) -> Result<(), OrganelleError> {
+    for r in m {
+        finite_vec(r, what)?;
+    }
+    Ok(())
+}
+fn nz_vec(v: &[f64]) -> Vec<f64> {
+    v.iter().map(|x| nz(*x)).collect()
+}
+fn nz_mat(m: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    m.iter().map(|r| nz_vec(r)).collect()
+}
+
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("number array required"))?
-        .iter()
+    let a = v.as_array().ok_or_else(|| err("number array required"))?;
+    if a.len() > 100_000 {
+        return Err(err("number array exceeds 100000 entries"));
+    }
+    a.iter()
         .map(|x| {
             x.as_f64()
                 .filter(|f| f.is_finite())
@@ -51,11 +91,16 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 
 #[allow(dead_code)]
 fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
-    v.as_array()
+    let m: Vec<Vec<f64>> = v
+        .as_array()
         .ok_or_else(|| err("matrix (array of number arrays) required"))?
         .iter()
         .map(f64_list)
-        .collect()
+        .collect::<Result<_, _>>()?;
+    if m.len() > 100_000 || m.iter().map(|r| r.len()).sum::<usize>() > 100_000 {
+        return Err(err("matrix exceeds 100000 elements"));
+    }
+    Ok(m)
 }
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
@@ -113,6 +158,9 @@ fn check_grid_k(grid: &[f64], k: usize) -> Result<(), OrganelleError> {
     }
     if grid.len() < 2 || grid.windows(2).any(|w| w[1] <= w[0]) {
         return Err(err("grid must be strictly increasing with >= 2 points"));
+    }
+    if !(grid[grid.len() - 1] - grid[0]).is_finite() {
+        return Err(err("grid span not finite"));
     }
     Ok(())
 }
@@ -210,6 +258,18 @@ fn layer(
     check_grid_k(grid, k)?;
     let n_out = w.len();
     let n_in = x.first().map_or(0, |r| r.len());
+    if x.is_empty() || n_in == 0 || n_out == 0 {
+        return Err(err("x and spline_weights must be non-empty"));
+    }
+    let w_elems: usize = w.iter().flat_map(|o| o.iter().map(|r| r.len())).sum();
+    if w_elems > 100_000 {
+        return Err(err("spline_weights exceeds 100000 elements"));
+    }
+    let n_basis_pre = grid.len() + k - 2;
+    let work = (x.len() as u128) * (n_in as u128) * (n_out as u128) * (n_basis_pre as u128);
+    if work > 10_000_000 {
+        return Err(err("layer work exceeds cap"));
+    }
     if x.iter().any(|r| r.len() != n_in) {
         return Err(err("x rows must have equal length"));
     }
@@ -234,34 +294,62 @@ fn layer(
     Ok(out)
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    let allowed: &[&str] = match op {
+        "basis" => &["x", "grid", "k"],
+        "layer" => &["x", "spline_weights", "grid", "k"],
+        // Top-level k is unused by forward (layers carry their own);
+        // it was silently ignored/validated. Now unknown-field.
+        "forward" => &["x", "layers"],
+        "init_layer" => &["n_in", "n_out", "grid_size", "grid_range", "k"],
+        _ => return Err(OrganelleError::new("not_found", format!("unknown op {op}"))),
+    };
+    check_fields(input, allowed)?;
     let k = parse_k(input.get("k"))?;
     match op {
         "basis" => {
             let grid = f64_list(&input["grid"])?;
             check_grid_k(&grid, k)?;
-            Ok(serde_json::json!({"basis":
-                basis(&f64_list(&input["x"])?, &grid, k)}))
+            let x = f64_list(&input["x"])?;
+            if x.is_empty() {
+                return Err(err("x must be non-empty"));
+            }
+            let work = (x.len() as u128) * (grid.len() as u128 + k as u128) * (k as u128);
+            if work > 10_000_000 {
+                return Err(err("basis work exceeds cap"));
+            }
+            let b = basis(&x, &grid, k);
+            finite_mat(&b, "basis")?;
+            Ok(serde_json::json!({"basis": nz_mat(&b)}))
         }
-        "layer" => Ok(serde_json::json!({"output": layer(
-            &matrix(&input["x"])?, &input["spline_weights"],
-            &f64_list(&input["grid"])?, k)?})),
+        "layer" => {
+            let out = layer(
+                &matrix(&input["x"])?,
+                &input["spline_weights"],
+                &f64_list(&input["grid"])?,
+                k,
+            )?;
+            finite_mat(&out, "output")?;
+            Ok(serde_json::json!({"output": nz_mat(&out)}))
+        }
         "forward" => {
             let mut h = matrix(&input["x"])?;
             let layers = input["layers"]
                 .as_array()
                 .ok_or_else(|| err("layers required"))?;
-            if layers.is_empty() {
-                return Err(err("layers must be non-empty"));
+            if layers.is_empty() || layers.len() > 100_000 {
+                return Err(err("layers must be non-empty (<= 100000)"));
             }
             for l in layers {
+                check_fields(l, &["spline_weights", "grid", "k"])?;
                 h = layer(
                     &h,
                     &l["spline_weights"],
                     &f64_list(&l["grid"])?,
                     parse_k(l.get("k"))?,
                 )?;
+                finite_mat(&h, "output")?;
             }
-            Ok(serde_json::json!({"output": h}))
+            Ok(serde_json::json!({"output": nz_mat(&h)}))
         }
         "init_layer" => {
             let dim = |key: &str| -> Result<i64, OrganelleError> {
@@ -287,16 +375,25 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if range.len() != 2 || range[1] <= range[0] {
                 return Err(err("grid_range must be [lo, hi] with lo < hi"));
             }
+            if !(range[1] - range[0]).is_finite() {
+                return Err(err("grid_range span not finite"));
+            }
+            // Per-dim caps alone allowed 4096x4096x4097 allocation.
+            let elems = (n_out as u128) * (n_in as u128) * ((grid_size as u128) + (k as u128) - 2);
+            if elems > 100_000 {
+                return Err(err("init_layer weights exceed 100000 elements"));
+            }
             let (lo, hi) = (range[0], range[1]);
             let grid: Vec<f64> = (0..grid_size)
                 .map(|i| lo + (hi - lo) * i as f64 / (grid_size - 1) as f64)
                 .collect();
             let n_basis = (grid_size as usize) + k - 2;
             let weights = vec![vec![vec![0.0; n_basis]; n_in as usize]; n_out as usize];
+            finite_vec(&grid, "grid")?;
             Ok(serde_json::json!({"spline_weights": weights,
-                "grid": grid, "k": k}))
+                "grid": nz_vec(&grid), "k": k}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => unreachable!(),
     }
 }
 

@@ -13,11 +13,51 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn nz(x: f64) -> f64 {
+    if x == 0.0 {
+        0.0
+    } else {
+        x
+    }
+}
+
+fn finite_vec(v: &[f64], what: &str) -> Result<(), OrganelleError> {
+    if v.iter().any(|x| !x.is_finite()) {
+        return Err(err(format!("{what} not finite")));
+    }
+    Ok(())
+}
+fn finite_mat(m: &[Vec<f64>], what: &str) -> Result<(), OrganelleError> {
+    for r in m {
+        finite_vec(r, what)?;
+    }
+    Ok(())
+}
+fn nz_vec(v: &[f64]) -> Vec<f64> {
+    v.iter().map(|x| nz(*x)).collect()
+}
+fn nz_mat(m: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    m.iter().map(|r| nz_vec(r)).collect()
+}
+
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("number array required"))?
-        .iter()
+    let a = v.as_array().ok_or_else(|| err("number array required"))?;
+    if a.len() > 100_000 {
+        return Err(err("number array exceeds 100000 entries"));
+    }
+    a.iter()
         .map(|x| {
             x.as_f64()
                 .filter(|f| f.is_finite())
@@ -51,11 +91,16 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 
 #[allow(dead_code)]
 fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
-    v.as_array()
+    let m: Vec<Vec<f64>> = v
+        .as_array()
         .ok_or_else(|| err("matrix (array of number arrays) required"))?
         .iter()
         .map(f64_list)
-        .collect()
+        .collect::<Result<_, _>>()?;
+    if m.len() > 100_000 || m.iter().map(|r| r.len()).sum::<usize>() > 100_000 {
+        return Err(err("matrix exceeds 100000 elements"));
+    }
+    Ok(m)
 }
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
@@ -131,10 +176,35 @@ fn energy(xi: &[f64], m: &[Vec<f64>], beta: f64) -> f64 {
     let lse = mx + scores.iter().map(|s| (s - mx).exp()).sum::<f64>().ln();
     -lse / beta + 0.5 * xi.iter().map(|x| x * x).sum::<f64>()
 }
+fn check_path(path: &[Vec<f64>]) -> Result<usize, OrganelleError> {
+    // Empty path is preserved semantics (wave9 lead_lag_exact);
+    // zero-dimension rows are vacuous and rejected.
+    let d = path.first().map(|r| r.len()).unwrap_or(0);
+    if !path.is_empty() && d == 0 {
+        return Err(err("path rows must be non-empty"));
+    }
+    if path.len().saturating_mul(d).saturating_mul(d) > 10_000_000 {
+        return Err(err("path signature work exceeds cap"));
+    }
+    Ok(d)
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    let allowed: &[&str] = match op {
+        "energy" => &["xi", "M", "beta"],
+        "lead_lag" => &["path"],
+        "signature" => &["path"],
+        "hybrid_update" => &["section", "M", "path", "beta"],
+        "update_restriction" => &["src_map", "dst_map", "section", "path"],
+        "validate_restriction" => &["node_dims", "edge", "src_map", "dst_map"],
+        _ => return Err(OrganelleError::new("not_found", format!("unknown op {op}"))),
+    };
+    check_fields(input, allowed)?;
     match op {
         "energy" => {
             let xi = f64_list(&input["xi"])?;
+            if xi.is_empty() {
+                return Err(err("xi must be non-empty"));
+            }
             let m = matrix(&input["M"])?;
             rectangular(&m, "M")?;
             if m.is_empty() || m.iter().any(|r| r.len() != xi.len()) {
@@ -148,21 +218,31 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .iter()
                 .map(|row| beta * row.iter().zip(&xi).map(|(a, b)| a * b).sum::<f64>())
                 .collect();
+            finite_vec(&scores, "scores")?;
             let mx = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
             let exps: Vec<f64> = scores.iter().map(|s| (s - mx).exp()).collect();
             let sum: f64 = exps.iter().sum();
-            Ok(serde_json::json!({"energy": energy(&xi, &m, beta),
-                "softmax": exps.iter().map(|e| e / sum).collect::<Vec<_>>(),
-                "lse": mx + sum.ln() }))
+            let e = energy(&xi, &m, beta);
+            let lse = mx + sum.ln();
+            let softmax: Vec<f64> = exps.iter().map(|e| nz(e / sum)).collect();
+            if !e.is_finite() || !lse.is_finite() {
+                return Err(err("energy/lse not finite"));
+            }
+            finite_vec(&softmax, "softmax")?;
+            Ok(serde_json::json!({"energy": nz(e),
+                "softmax": softmax,
+                "lse": nz(lse) }))
         }
         "lead_lag" => {
             let path = matrix(&input["path"])?;
             rectangular(&path, "path")?;
-            Ok(serde_json::json!({"path": lead_lag(&path)}))
+            check_path(&path)?;
+            Ok(serde_json::json!({"path": nz_mat(&lead_lag(&path))}))
         }
         "signature" => {
             let path = matrix(&input["path"])?;
             rectangular(&path, "path")?;
+            check_path(&path)?;
             let (l1, l2) = signature(&path);
             let level1_direct: Vec<f64> = match (path.first(), path.last()) {
                 (Some(a), Some(b)) => b.iter().zip(a).map(|(x, y)| x - y).collect(),
@@ -178,11 +258,21 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     }
                 }
             }
-            Ok(serde_json::json!({"level1": l1, "level2": l2,
-                "signature_level1": level1_direct, "signature_level2": s2 }))
+            finite_vec(&l1, "level1")?;
+            finite_mat(&l2, "level2")?;
+            finite_vec(&level1_direct, "signature_level1")?;
+            finite_mat(&s2, "signature_level2")?;
+            Ok(
+                serde_json::json!({"level1": nz_vec(&l1), "level2": nz_mat(&l2),
+                "signature_level1": nz_vec(&level1_direct),
+                "signature_level2": nz_mat(&s2) }),
+            )
         }
         "hybrid_update" => {
             let section = f64_list(&input["section"])?;
+            if section.is_empty() {
+                return Err(err("section must be non-empty"));
+            }
             let m = matrix(&input["M"])?;
             rectangular(&m, "M")?;
             if m.is_empty() || m.iter().any(|r| r.len() != section.len()) {
@@ -193,14 +283,25 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 return Err(err("beta must be > 0"));
             }
             let e = energy(&section, &m, beta);
+            if !e.is_finite() {
+                return Err(err("energy not finite"));
+            }
             let path = matrix(&input["path"])?;
             rectangular(&path, "path")?;
+            check_path(&path)?;
             let transformed = lead_lag(&path);
             let (sig0, _sig1) = signature(&transformed);
+            // sig0 length is 2*path_dim; a mismatch silently truncated
+            // the dot product via zip.
+            if sig0.len() != section.len() {
+                return Err(err("section length must equal 2 * path dimension"));
+            }
+            finite_vec(&sig0, "signature")?;
             let dot: f64 = sig0.iter().zip(&section).map(|(a, b)| a * b).sum();
-            Ok(serde_json::json!({"energy": e,
-                "section": section.iter().map(|x| x + dot * e)
-                    .collect::<Vec<_>>() }))
+            let updated: Vec<f64> = section.iter().map(|x| nz(x + dot * e)).collect();
+            finite_vec(&updated, "section")?;
+            Ok(serde_json::json!({"energy": nz(e),
+                "section": updated }))
         }
         "update_restriction" => {
             let src = matrix(&input["src_map"])?;
@@ -210,8 +311,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             rectangular(&dst, "dst_map")?;
             let path = matrix(&input["path"])?;
             rectangular(&path, "path")?;
+            check_path(&path)?;
             let transformed = lead_lag(&path);
             let (sig0, sig1) = signature(&transformed);
+            finite_vec(&sig0, "signature")?;
+            finite_mat(&sig1, "signature")?;
             let flat1: Vec<f64> = sig1.iter().flatten().cloned().collect();
             // np.outer(sig, section): rows = sig entries, cols = section;
             // addition broadcasts against map shape in source only when
@@ -228,10 +332,21 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .map(|(row, vi)| row.iter().zip(&section).map(|(x, q)| x + vi * q).collect())
                     .collect())
             };
-            Ok(serde_json::json!({"src_map": add_outer(&src, &sig0)?,
-                                  "dst_map": add_outer(&dst, &flat1)?}))
+            let new_src = add_outer(&src, &sig0)?;
+            let new_dst = add_outer(&dst, &flat1)?;
+            finite_mat(&new_src, "src_map")?;
+            finite_mat(&new_dst, "dst_map")?;
+            Ok(serde_json::json!({"src_map": nz_mat(&new_src),
+                                  "dst_map": nz_mat(&new_dst)}))
         }
         "validate_restriction" => {
+            if input["node_dims"]
+                .as_array()
+                .map(|a| a.len() > 100_000)
+                .unwrap_or(false)
+            {
+                return Err(err("node_dims exceeds 100000 entries"));
+            }
             let dims: Vec<i64> = input["node_dims"]
                 .as_array()
                 .ok_or_else(|| err("node_dims required"))?
@@ -275,7 +390,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             Ok(serde_json::json!({"valid": true}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => unreachable!(),
     }
 }
 

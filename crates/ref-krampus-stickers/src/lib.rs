@@ -11,6 +11,25 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn nz(x: f64) -> f64 {
+    if x == 0.0 {
+        0.0
+    } else {
+        x
+    }
+}
+
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -61,10 +80,13 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key]
+    let s = input[key]
         .as_str()
-        .map(String::from)
-        .ok_or_else(|| err(format!("{key} required (string)")))
+        .ok_or_else(|| err(format!("{key} required (string)")))?;
+    if s.chars().count() > 1_000_000 {
+        return Err(err(format!("{key} exceeds 1000000 chars")));
+    }
+    Ok(String::from(s))
 }
 #[allow(dead_code)]
 fn sha256_hex(b: &[u8]) -> String {
@@ -76,6 +98,13 @@ fn sha256_hex(b: &[u8]) -> String {
 }
 
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    let allowed: &[&str] = match op {
+        "normalize" | "entropy" | "links" => &["text"],
+        "sticker_score" => &["value", "full_scale"],
+        "river_label" => &["features", "component_kind"],
+        _ => return Err(OrganelleError::new("not_found", format!("unknown op {op}"))),
+    };
+    check_fields(input, allowed)?;
     match op {
         "normalize" => {
             let text = text_of(input, "text")?;
@@ -103,20 +132,35 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     })
                     .sum::<f64>()
             };
-            Ok(serde_json::json!({"entropy":h}))
+            Ok(serde_json::json!({"entropy":nz(h)}))
         }
         "links" => {
             let text = text_of(input, "text")?;
             let mut links = Vec::new();
             let mut seen = std::collections::HashSet::new();
-            // markdown [anchor](target)
+            let mut seen_targets = std::collections::HashSet::new();
+            // markdown [anchor](target). Next-']'/next-')' tables keep
+            // the scan linear: per-'[' find was O(n^2) on bracket floods.
             let bytes: Vec<char> = text.chars().collect();
+            let next_of = |want: char| -> Vec<Option<usize>> {
+                let mut table = vec![None; bytes.len() + 1];
+                let mut next = None;
+                for j in (0..bytes.len()).rev() {
+                    table[j] = next;
+                    if bytes[j] == want {
+                        next = Some(j);
+                    }
+                }
+                table
+            };
+            let next_close = next_of(']');
+            let next_paren = next_of(')');
             let mut i = 0;
-            while i < bytes.len() {
+            while i < bytes.len() && links.len() < 10_000 {
                 if bytes[i] == '[' {
-                    if let Some(close) = (i + 1..bytes.len()).find(|&j| bytes[j] == ']') {
+                    if let Some(close) = next_close[i] {
                         if close + 1 < bytes.len() && bytes[close + 1] == '(' {
-                            if let Some(end) = (close + 2..bytes.len()).find(|&j| bytes[j] == ')') {
+                            if let Some(end) = next_paren[close + 1] {
                                 let anchor: String = bytes[i + 1..close].iter().collect();
                                 let target: String = bytes[close + 2..end]
                                     .iter()
@@ -136,6 +180,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                                         target.clone(),
                                         anchor.clone(),
                                     )) {
+                                        seen_targets.insert(target.clone());
                                         links.push(serde_json::json!({"link_kind":kind,"raw_target":target,"anchor_text":anchor,"source":"markdown_link"}));
                                     }
                                 }
@@ -148,7 +193,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             // wikilinks [[target|anchor]]
             let mut rest = text.as_str();
-            while let Some(s) = rest.find("[[") {
+            while links.len() < 10_000 {
+                let Some(s) = rest.find("[[") else { break };
                 let after = &rest[s + 2..];
                 if let Some(e) = after.find("]]") {
                     let inner = &after[..e];
@@ -165,6 +211,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     if !target.is_empty()
                         && seen.insert(("wikilink".into(), target.clone(), anchor.clone()))
                     {
+                        seen_targets.insert(target.clone());
                         links.push(serde_json::json!({"link_kind":"wikilink","raw_target":target,"anchor_text":anchor,"source":"wikilink"}));
                     }
                     rest = &after[e + 2..];
@@ -175,6 +222,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             for tok in
                 text.split(|c: char| c.is_whitespace() || matches!(c, '(' | '<' | '"' | '\''))
             {
+                if links.len() >= 10_000 {
+                    break;
+                }
                 if tok.to_lowercase().starts_with("http://")
                     || tok.to_lowercase().starts_with("https://")
                 {
@@ -182,12 +232,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         .trim_end_matches(['.', ',', ';', ')', '"', '\'', '>'])
                         .to_string();
                     let host = target.split("://").nth(1).unwrap_or("");
-                    let already = links.iter().any(|l| l["raw_target"] == target.as_str());
+                    let already = seen_targets.contains(&target);
                     if !host.is_empty()
                         && !host.starts_with(['/', '.', '?', '#'])
                         && !already
                         && seen.insert(("url".into(), target.clone(), target.clone()))
                     {
+                        seen_targets.insert(target.clone());
                         links.push(serde_json::json!({"link_kind":"url","raw_target":target,
       "anchor_text":target.chars().take(240).collect::<String>(),"source":"bare_url"}));
                     }
@@ -207,6 +258,28 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let f = input["features"]
                 .as_object()
                 .ok_or_else(|| err("features object required"))?;
+            for k in f.keys() {
+                if ![
+                    "telemetry_manic_velocity",
+                    "telemetry_protocol_discipline",
+                    "telemetry_agent_symmetry_ratio",
+                    "telemetry_collaborative_terms",
+                    "telemetry_command_terms",
+                    "rainmaker_corporate_grit_tension",
+                    "rainmaker_countdown_density",
+                    "rainmaker_asset_structuring_weight",
+                    "resilience_resource_exhaustion_metric",
+                    "resilience_bureaucratic_weaponization_index",
+                    "resilience_swarm_orchestration_density",
+                    "goal_signal",
+                    "friction_signal",
+                    "identity_signal",
+                ]
+                .contains(&k.as_str())
+                {
+                    return Err(err(format!("unknown feature {k}")));
+                }
+            }
             for k in [
                 "telemetry_manic_velocity",
                 "telemetry_protocol_discipline",
@@ -237,6 +310,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .map(String::from)
                     .ok_or_else(|| err("component_kind must be a string"))?,
             };
+            if kind.trim() != kind.as_str() {
+                return Err(err("component_kind must be unpadded"));
+            }
             let kind = kind.as_str();
             let label = if g("telemetry_manic_velocity") > 2.0 {
                 "rapidthink_velocity"
@@ -283,7 +359,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             };
             Ok(serde_json::json!({"label":label}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => unreachable!(),
     }
 }
 
