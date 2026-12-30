@@ -334,6 +334,28 @@ const SIGNALS: [SignalClass; 5] = [
         ],
     ),
 ];
+
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input object required"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn clean_str(s: &str) -> bool {
+    !s.trim().is_empty() && s.trim() == s
+}
+
+fn check_text(text: &str) -> Result<(), OrganelleError> {
+    if text.chars().count() > 1_000_000 {
+        return Err(err("text exceeds 1000000 chars"));
+    }
+    Ok(())
+}
 fn match_signals(text_lower: &str, defs: &[(&str, &[&str])]) -> Vec<String> {
     let mut matched = Vec::new();
     for (label, keywords) in defs {
@@ -368,11 +390,26 @@ fn classify(text: &str) -> Value {
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
-        "classify" => Ok(classify(&text_of(input, "text")?)),
-        "batch" => Ok(serde_json::json!({"results":
-            str_list(&input["texts"])?.iter().map(|t| classify(t))
-                .collect::<Vec<_>>()})),
+        "classify" => {
+            check_fields(input, &["text"])?;
+            let text = text_of(input, "text")?;
+            check_text(&text)?;
+            Ok(classify(&text))
+        }
+        "batch" => {
+            check_fields(input, &["texts"])?;
+            let texts = str_list(&input["texts"])?;
+            if texts.len() > 100_000 {
+                return Err(err("texts exceeds 100000"));
+            }
+            if texts.iter().map(|t| t.chars().count()).sum::<usize>() > 1_000_000 {
+                return Err(err("batch text exceeds 1000000 chars total"));
+            }
+            Ok(serde_json::json!({"results":
+                texts.iter().map(|t| classify(t)).collect::<Vec<_>>()}))
+        }
         "enrich" => {
+            check_fields(input, &["row", "text"])?;
             let row = &input["row"];
             // Wave14: a missing/non-object row used to enrich to all-null
             // fields with slot_count 0. Require the copied fields present
@@ -382,30 +419,45 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 if obj
                     .get(k)
                     .and_then(|v| v.as_str())
-                    .is_none_or(|s| s.is_empty())
+                    .is_none_or(|s| !clean_str(s))
                 {
-                    return Err(err(format!("row.{k} required (non-empty string)")));
+                    return Err(err(format!("row.{k} required (non-blank unpadded string)")));
                 }
             }
             for k in ["persona", "alias"] {
                 match obj.get(k) {
                     Some(Value::Null) => {}
-                    Some(v) if v.as_str().is_some() => {}
-                    _ => return Err(err(format!("row.{k} required (string or null)"))),
+                    Some(v) if v.as_str().is_some_and(clean_str) => {}
+                    _ => {
+                        return Err(err(format!(
+                            "row.{k} required (non-blank unpadded string or null)"
+                        )))
+                    }
                 }
             }
             match obj.get("relevance_confidence_bps") {
-                Some(v) if v.as_i64().is_some_and(|n| n >= 0) => {}
-                _ => return Err(err("row.relevance_confidence_bps required (integer >= 0)")),
+                Some(v) if v.as_i64().is_some_and(|n| (0..=10_000).contains(&n)) => {}
+                _ => {
+                    return Err(err(
+                        "row.relevance_confidence_bps required (integer 0..=10000)",
+                    ))
+                }
             }
             match obj.get("seed") {
-                Some(v) if v.as_i64().is_some() || v.as_str().is_some() => {}
-                _ => return Err(err("row.seed required (integer or string)")),
+                Some(v) if v.as_i64().is_some() || v.as_str().is_some_and(clean_str) => {}
+                _ => {
+                    return Err(err(
+                        "row.seed required (integer or non-blank unpadded string)",
+                    ))
+                }
             }
-            if obj.get("slots").and_then(|v| v.as_array()).is_none() {
-                return Err(err("row.slots required (array)"));
+            match obj.get("slots").and_then(|v| v.as_array()) {
+                Some(a) if a.len() <= 100_000 => {}
+                Some(_) => return Err(err("row.slots exceeds 100000")),
+                None => return Err(err("row.slots required (array)")),
             }
             let text = text_of(input, "text")?;
+            check_text(&text)?;
             let snippet: String = text.chars().take(200).collect();
             Ok(serde_json::json!({
                 "vuuid": row["vuuid"], "name": row["name"],
@@ -419,7 +471,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "mutation_class": "read_only",
                 "schema": "lucidota.percyphon.comms_filter.v1"}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

@@ -75,6 +75,51 @@ fn sha256_hex(b: &[u8]) -> String {
         .collect()
 }
 
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input object required"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn clean_str(s: &str) -> bool {
+    !s.trim().is_empty() && s.trim() == s
+}
+
+fn depth_ok(v: &Value) -> bool {
+    let mut stack = vec![(v, 0usize)];
+    while let Some((x, d)) = stack.pop() {
+        if d > 100 {
+            return false;
+        }
+        match x {
+            Value::Array(a) => stack.extend(a.iter().map(|y| (y, d + 1))),
+            Value::Object(o) => stack.extend(o.values().map(|y| (y, d + 1))),
+            _ => {}
+        }
+    }
+    true
+}
+fn check_str_array(v: &Value, key: &str) -> Result<(), OrganelleError> {
+    let a = v
+        .as_array()
+        .ok_or_else(|| err(format!("{key} must be a string array")))?;
+    let mut seen = std::collections::HashSet::new();
+    for x in a {
+        let s = x
+            .as_str()
+            .filter(|s| clean_str(s))
+            .ok_or_else(|| err(format!("{key} must contain non-blank unpadded strings")))?;
+        if !seen.insert(s) {
+            return Err(err(format!("{key} must be unique")));
+        }
+    }
+    Ok(())
+}
 fn extract_json(text: &str) -> Option<Value> {
     let mut cleaned = text.trim().to_string();
     if cleaned.starts_with("```") {
@@ -202,16 +247,27 @@ fn req_array<'a>(input: &'a Value, key: &str) -> Result<&'a Vec<Value>, Organell
 }
 fn req_nonempty(input: &Value, key: &str) -> Result<String, OrganelleError> {
     let s = text_of(input, key)?;
-    if s.is_empty() {
+    if !clean_str(&s) {
         return Err(err(format!("{key} must be non-empty")));
     }
     Ok(s)
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
-        "extract_json" => Ok(serde_json::json!({"object":extract_json(&text_of(input,"text")?)})),
-        "extract_jsonl" => {
+        "extract_json" => {
+            check_fields(input, &["text"])?;
             let text = text_of(input, "text")?;
+            if text.chars().count() > 1_000_000 {
+                return Err(err("text exceeds 1000000 chars"));
+            }
+            Ok(serde_json::json!({"object":extract_json(&text)}))
+        }
+        "extract_jsonl" => {
+            check_fields(input, &["text"])?;
+            let text = text_of(input, "text")?;
+            if text.chars().count() > 1_000_000 {
+                return Err(err("text exceeds 1000000 chars"));
+            }
             let mut results = Vec::new();
             for line in text.trim().lines() {
                 let l = line.trim();
@@ -249,7 +305,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"records":results}))
         }
         "chunk_records" => {
+            check_fields(input, &["records", "chunk_size"])?;
             let recs = req_array(input, "records")?.clone();
+            if recs.len() > 100_000 {
+                return Err(err("records exceeds 100000"));
+            }
             let size = input["chunk_size"]
                 .as_u64()
                 .filter(|n| *n >= 1)
@@ -262,16 +322,24 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"chunks":chunks}))
         }
         "merge_labels" => {
+            check_fields(
+                input,
+                &["records", "labels", "source_file", "source_sha", "now"],
+            )?;
             let records = req_array(input, "records")?.clone();
             let labels = req_array(input, "labels")?.clone();
+            if records.len() > 100_000 || labels.len() > 100_000 {
+                return Err(err("records/labels exceeds 100000"));
+            }
             req_nonempty(input, "source_file")?;
             req_nonempty(input, "source_sha")?;
             let now = match input.get("now") {
                 None => "".to_string(),
                 Some(v) => v
                     .as_str()
+                    .filter(|s| s.is_empty() || clean_str(s))
                     .map(String::from)
-                    .ok_or_else(|| err("now must be a string"))?,
+                    .ok_or_else(|| err("now must be a non-blank unpadded string"))?,
             };
             let mut map = std::collections::HashMap::new();
             for lb in &labels {
@@ -283,17 +351,23 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| err("label id must be a non-empty string"))?;
+                if !depth_ok(lb) {
+                    return Err(err("label nesting exceeds 100"));
+                }
                 if let Some(v) = lb.get("content_type") {
-                    if !v.is_string() {
-                        return Err(err("content_type must be a string"));
+                    if v.as_str().is_none_or(|s| !clean_str(s)) {
+                        return Err(err("content_type must be a non-blank unpadded string"));
                     }
                 }
                 if let Some(v) = lb.get("reasoning_patterns") {
-                    let a = v
-                        .as_array()
-                        .ok_or_else(|| err("reasoning_patterns must be a string array"))?;
-                    if a.iter().any(|x| !x.is_string()) {
-                        return Err(err("reasoning_patterns must be a string array"));
+                    check_str_array(v, "reasoning_patterns")?;
+                }
+                if let Some(v) = lb.get("claim_codes") {
+                    check_str_array(v, "claim_codes")?;
+                }
+                if let Some(v) = lb.get("outcome") {
+                    if v.as_str().is_none_or(|s| !clean_str(s)) {
+                        return Err(err("outcome must be a non-blank unpadded string"));
                     }
                 }
                 if let Some(v) = lb.get("quality_score") {
@@ -304,8 +378,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     let _ = q;
                 }
                 if let Some(v) = lb.get("created_at") {
-                    if !v.is_string() {
-                        return Err(err("created_at must be a string"));
+                    if v.as_str().is_none_or(|s| !clean_str(s)) {
+                        return Err(err("created_at must be a non-blank unpadded string"));
                     }
                 }
                 if map.insert(rid.clone(), lb.clone()).is_some() {
@@ -313,15 +387,53 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 }
             }
             let mut pairs = Vec::new();
+            let mut seen_rids = std::collections::HashSet::new();
             for (idx, rec) in records.iter().enumerate() {
                 if !rec.is_object() {
                     return Err(err("record must be an object"));
                 }
+                if !depth_ok(rec) {
+                    return Err(err("record nesting exceeds 100"));
+                }
+                if let Some(v) = rec.get("claim_codes") {
+                    check_str_array(v, "claim_codes")?;
+                }
+                if let Some(v) = rec.get("outcome") {
+                    if v.as_str().is_none_or(|s| !clean_str(s)) {
+                        return Err(err("outcome must be a non-blank unpadded string"));
+                    }
+                }
+                for k in ["full_text", "text", "full"] {
+                    if let Some(v) = rec.get(k) {
+                        if !v.is_string() {
+                            return Err(err(format!("{k} must be a string")));
+                        }
+                    }
+                }
+                if let Some(v) = rec.get("sections") {
+                    let so = v
+                        .as_object()
+                        .ok_or_else(|| err("sections must be an object"))?;
+                    for k in ["issues", "conclusion"] {
+                        if let Some(x) = so.get(k) {
+                            if !x.is_string() {
+                                return Err(err(format!("sections.{k} must be a string")));
+                            }
+                        }
+                    }
+                }
                 let rid = match &rec["id"] {
-                    Value::String(s) if !s.trim().is_empty() => s.trim().to_string(),
+                    Value::String(s) if clean_str(s) => s.clone(),
                     Value::Number(n) => n.to_string(),
-                    _ => return Err(err("record id must be a non-empty string or number")),
+                    _ => {
+                        return Err(err(
+                            "record id must be a non-blank unpadded string or number",
+                        ))
+                    }
                 };
+                if !seen_rids.insert(rid.clone()) {
+                    return Err(err(format!("duplicate record id {rid}")));
+                }
                 let lb = map
                     .get(&rid)
                     .cloned()
@@ -335,8 +447,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         let a = v
                             .as_array()
                             .ok_or_else(|| err("messages must be an array of objects"))?;
-                        if a.iter().any(|m| !m.is_object()) {
-                            return Err(err("messages must be an array of objects"));
+                        if a.iter().any(|m| {
+                            !m.is_object()
+                                || m["role"].as_str().is_none_or(|s| !clean_str(s))
+                                || !m["content"].is_string()
+                        }) {
+                            return Err(err(
+                                "messages must be objects with role and content strings",
+                            ));
                         }
                         a.clone()
                     }
@@ -345,10 +463,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     let mut text = "";
                     for k in ["full_text", "text", "full"] {
                         if let Some(v) = rec.get(k) {
-                            text = v
+                            let t = v
                                 .as_str()
                                 .ok_or_else(|| err(format!("{k} must be a string")))?;
-                            break;
+                            if !t.is_empty() {
+                                text = t;
+                                break;
+                            }
                         }
                     }
                     if !text.is_empty() {
@@ -386,7 +507,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     "reasoning_patterns":lb.get("reasoning_patterns").cloned().unwrap_or(serde_json::json!([])),
     "claim_codes":rec.get("claim_codes").cloned().unwrap_or_else(||lb.get("claim_codes").cloned().unwrap_or(serde_json::json!([]))),
     "outcome":rec.get("outcome").cloned().unwrap_or_else(||lb.get("outcome").cloned().unwrap_or(serde_json::json!("UNKNOWN"))),
-    "quality_score":lb.get("quality_score").cloned().unwrap_or(serde_json::json!(0.5)),
+    "quality_score":match lb.get("quality_score") {
+        Some(v) if v.as_f64() == Some(0.0) && v.as_f64().is_some_and(|q| q.is_sign_negative()) =>
+            serde_json::json!(0.0),
+        Some(v) => v.clone(), None => serde_json::json!(0.5) },
     "training_pair":{"messages":messages.into_iter().take(4).collect::<Vec<_>>()},
     "_source_sha256":input["source_sha"],"_hash_label":hash_label,
     "created_at":lb["created_at"].as_str().unwrap_or(&now),
@@ -394,7 +518,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             Ok(serde_json::json!({"pairs":pairs}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 pub fn manifest() -> OrganelleManifest {

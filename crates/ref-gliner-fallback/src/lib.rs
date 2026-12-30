@@ -154,12 +154,24 @@ const PATTERNS: [(&str, &str, bool); 32] = [
     ("CONFIG_KEY", "(?:get_config|get_setting)\\s*\\(\\s*[\"\\']([^\"\\']+)[\"\\']", false),
     ("SQL_QUERY", "(?i)(?:SELECT|INSERT|UPDATE|DELETE|CREATE|DROP|ALTER|TRUNCATE)\\s+[\\s\\S]*?(?:;|\\z)", false)
 ];
+
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input object required"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn clean_str(s: &str) -> bool {
+    !s.trim().is_empty() && s.trim() == s
+}
 const MAX_TEXT_CHARS: usize = 20000;
 const MAX_LABELS: usize = 64;
 const MAX_SPANS: usize = 256;
-fn char_offset(text: &str, byte_idx: usize) -> usize {
-    text[..byte_idx].chars().count()
-}
 fn span_json(start: usize, end: usize, text: &str, label: &str, backend: &str) -> Value {
     serde_json::json!({"start": start, "end": end, "text": text,
         "label": label, "score": 1.0, "backend": backend})
@@ -167,7 +179,7 @@ fn span_json(start: usize, end: usize, text: &str, label: &str, backend: &str) -
 fn literal_fallback(text: &str, labels: &[String], case_sensitive: bool) -> Vec<Value> {
     let chars: Vec<char> = text.chars().collect();
     let mut spans: Vec<(usize, usize, String, Value)> = Vec::new();
-    let mut seen: Vec<(usize, usize, String)> = Vec::new();
+    let mut seen: std::collections::HashSet<(usize, usize, String)> = Default::default();
     for label in labels {
         let mut candidates = vec![
             label.clone(),
@@ -205,10 +217,9 @@ fn literal_fallback(text: &str, labels: &[String], case_sensitive: bool) -> Vec<
                     continue;
                 }
                 let key = (i, after, label.clone());
-                if seen.contains(&key) {
+                if !seen.insert(key) {
                     continue;
                 }
-                seen.push(key);
                 let matched_text: String = chars[i..after].iter().collect();
                 spans.push((
                     i,
@@ -223,8 +234,16 @@ fn literal_fallback(text: &str, labels: &[String], case_sensitive: bool) -> Vec<
     spans.into_iter().map(|s| s.3).collect()
 }
 fn code_fallback(text: &str) -> Vec<Value> {
+    // Precompute byte->char offsets once (was O(text) per span).
+    let mut offsets = vec![0usize; text.len() + 1];
+    let mut ci = 0usize;
+    for (bi, _) in text.char_indices() {
+        offsets[bi] = ci;
+        ci += 1;
+    }
+    offsets[text.len()] = ci;
     let mut spans: Vec<(usize, usize, String, Value)> = Vec::new();
-    let mut seen: Vec<(usize, usize, String)> = Vec::new();
+    let mut seen: std::collections::HashSet<(usize, usize, String)> = Default::default();
     for (label, pat, boundary) in PATTERNS {
         let re = regex::Regex::new(pat).expect("extracted pattern compiles");
         for caps in re.captures_iter(text) {
@@ -280,12 +299,11 @@ fn code_fallback(text: &str) -> Vec<Value> {
                     break;
                 }
             }
-            let (cs, ce) = (char_offset(text, start), char_offset(text, end));
+            let (cs, ce) = (offsets[start], offsets[end]);
             let key = (cs, ce, label.to_string());
-            if seen.contains(&key) {
+            if !seen.insert(key) {
                 continue;
             }
-            seen.push(key);
             spans.push((
                 cs,
                 ce,
@@ -310,6 +328,21 @@ fn strict_bool(input: &Value, key: &str, default: bool) -> Result<bool, Organell
             .ok_or_else(|| err(format!("{key} must be a boolean"))),
     }
 }
+fn check_label_items(labels: &[String]) -> Result<(), OrganelleError> {
+    let mut seen = std::collections::HashSet::new();
+    for l in labels {
+        if !clean_str(l) {
+            return Err(err("labels must be non-blank and unpadded"));
+        }
+        if l.chars().count() > 256 {
+            return Err(err("label exceeds 256 chars"));
+        }
+        if !seen.insert(l.to_lowercase()) {
+            return Err(err("labels must be unique case-insensitively"));
+        }
+    }
+    Ok(())
+}
 fn check_labels(labels: &[String], allow_empty: bool) -> Result<(), OrganelleError> {
     if labels.is_empty() && !allow_empty {
         return Err(err("labels must be non-empty"));
@@ -317,15 +350,7 @@ fn check_labels(labels: &[String], allow_empty: bool) -> Result<(), OrganelleErr
     if labels.len() > MAX_LABELS {
         return Err(err("labels exceeds 64"));
     }
-    for (i, l) in labels.iter().enumerate() {
-        if l.trim().is_empty() {
-            return Err(err("labels must be non-blank"));
-        }
-        if labels[..i].contains(l) {
-            return Err(err("labels must be unique"));
-        }
-    }
-    Ok(())
+    check_label_items(labels)
 }
 fn check_text_cap(text: &str) -> Result<(), OrganelleError> {
     if text.chars().count() > MAX_TEXT_CHARS {
@@ -336,31 +361,43 @@ fn check_text_cap(text: &str) -> Result<(), OrganelleError> {
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "literal" => {
+            check_fields(input, &["text", "labels", "case_sensitive"])?;
             let labels = str_list(&input["labels"])?;
             check_labels(&labels, false)?;
             let text = text_of(input, "text")?;
             check_text_cap(&text)?;
-            Ok(serde_json::json!({"spans": literal_fallback(
-                &text, &labels,
-                strict_bool(input, "case_sensitive", false)?)}))
+            let spans =
+                literal_fallback(&text, &labels, strict_bool(input, "case_sensitive", false)?);
+            if spans.len() > 4096 {
+                return Err(err("spans exceeds 4096"));
+            }
+            Ok(serde_json::json!({"spans": spans}))
         }
         "code_fallback" => {
+            check_fields(input, &["text", "labels"])?;
             let text = text_of(input, "text")?;
             check_text_cap(&text)?;
             let mut spans = code_fallback(&text);
             if input.get("labels").is_some() {
                 let keep = str_list(&input["labels"])?;
                 check_labels(&keep, true)?;
+                if keep.iter().any(|k| !CODE_LABELS.contains(&k.as_str())) {
+                    return Err(err("labels must be known code labels"));
+                }
                 spans.retain(|s| keep.iter().any(|k| k == s["label"].as_str().unwrap_or("")));
             }
             Ok(serde_json::json!({"spans": spans}))
         }
         "parse_labels" => {
+            check_fields(input, &["raw"])?;
             let labels: Vec<String> = match input.get("raw") {
                 None => DEFAULT_LABELS.iter().map(|s| s.to_string()).collect(),
                 Some(v) => match v.as_str() {
                     Some("") => DEFAULT_LABELS.iter().map(|s| s.to_string()).collect(),
                     Some(raw) => {
+                        if raw.chars().count() > 100_000 {
+                            return Err(err("raw exceeds 100000 chars"));
+                        }
                         let parts: Vec<String> = raw
                             .split(',')
                             .map(|p| p.trim().to_string())
@@ -374,12 +411,24 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     None => return Err(err("raw must be a string")),
                 },
             };
+            check_label_items(&labels)?;
             Ok(
                 serde_json::json!({"labels": labels.into_iter().take(MAX_LABELS)
                 .collect::<Vec<_>>()}),
             )
         }
         "extract" => {
+            check_fields(
+                input,
+                &[
+                    "text",
+                    "labels",
+                    "model",
+                    "no_fallback",
+                    "availability",
+                    "generated_at",
+                ],
+            )?;
             if input.get("model").is_some_and(|m| !m.is_null()) {
                 return Err(err("GLiNER model backend is not in this organelle; \
                     fallback only (labelled)"));
@@ -393,14 +442,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 labels = DEFAULT_LABELS.iter().map(|s| s.to_string()).collect();
             } else {
                 // Validate before the documented 64-label truncation.
-                for (i, l) in labels.iter().enumerate() {
-                    if l.trim().is_empty() {
-                        return Err(err("labels must be non-blank"));
-                    }
-                    if labels[..i].contains(l) {
-                        return Err(err("labels must be unique"));
-                    }
-                }
+                check_label_items(&labels)?;
             }
             labels.truncate(MAX_LABELS);
             let no_fallback = strict_bool(input, "no_fallback", false)?;
@@ -408,13 +450,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 None => "ModuleNotFoundError: No module named 'gliner'".to_string(),
                 Some(v) => v
                     .as_str()
-                    .filter(|a| !a.trim().is_empty())
+                    .filter(|a| clean_str(a))
                     .map(String::from)
-                    .ok_or_else(|| err("availability must be a non-blank string"))?,
+                    .ok_or_else(|| err("availability must be a non-blank unpadded string"))?,
             };
             if let Some(g) = input.get("generated_at") {
-                if !g.is_null() && g.as_str().is_none_or(|t| t.trim().is_empty()) {
-                    return Err(err("generated_at must be a non-blank string"));
+                if !g.is_null() && g.as_str().is_none_or(|t| !clean_str(t)) {
+                    return Err(err("generated_at must be a non-blank unpadded string"));
                 }
             }
             let (spans, backend) = if no_fallback {
@@ -439,7 +481,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "text_truncated": truncated,
                 "span_count": spans.len(), "spans": spans}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

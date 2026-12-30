@@ -111,6 +111,39 @@ fn norm(a: &[f64]) -> f64 {
     dot(a, a).sqrt()
 }
 
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input object required"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn param(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
+    let v = num_or(input, key, default)?;
+    if v < 0.0 {
+        return Err(err(format!("{key} must be >= 0")));
+    }
+    Ok(v)
+}
+fn opt_int(
+    input: &Value,
+    key: &str,
+    default: i64,
+    lo: i64,
+    hi: i64,
+) -> Result<i64, OrganelleError> {
+    match input.get(key) {
+        None => Ok(default),
+        Some(v) => v
+            .as_i64()
+            .filter(|n| (lo..=hi).contains(n))
+            .ok_or_else(|| err(format!("{key} must be an integer in [{lo}, {hi}]"))),
+    }
+}
 fn signal_scores(
     size: i64,
     status: Option<i64>,
@@ -144,22 +177,45 @@ fn phash(values: &[f64]) -> u128 {
     if values.is_empty() {
         return 0;
     }
-    let avg = values.iter().sum::<f64>() / values.len() as f64;
+    let scale = values.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    let avg = if scale == 0.0 {
+        0.0
+    } else {
+        scale * (values.iter().map(|v| v / scale).sum::<f64>() / values.len() as f64)
+    };
     let mut bits: u128 = 0;
     for v in values.iter().take(64) {
         bits = (bits << 1) | u128::from(*v >= avg);
     }
     bits
 }
-fn euclidean(a: &[f64], b: &[f64]) -> Result<f64, OrganelleError> {
-    if a.len() != b.len() {
-        return Err(err("vectors must have same dimension"));
+fn euclidean_raw(a: &[f64], b: &[f64]) -> Result<f64, OrganelleError> {
+    if a.len() != b.len() || a.is_empty() {
+        return Err(err("vectors must have same non-zero dimension"));
     }
-    Ok(a.iter()
-        .zip(b)
-        .map(|(x, y)| (x - y) * (x - y))
-        .sum::<f64>()
-        .sqrt())
+    if a.len() > 100_000 {
+        return Err(err("vector dimension exceeds 100000"));
+    }
+    let scale = a.iter().chain(b).fold(0.0f64, |m, v| m.max(v.abs()));
+    if scale == 0.0 {
+        return Ok(0.0);
+    }
+    Ok(scale
+        * a.iter()
+            .zip(b)
+            .map(|(x, y)| {
+                let d = x / scale - y / scale;
+                d * d
+            })
+            .sum::<f64>()
+            .sqrt())
+}
+fn euclidean(a: &[f64], b: &[f64]) -> Result<f64, OrganelleError> {
+    let d = euclidean_raw(a, b)?;
+    if !d.is_finite() {
+        return Err(err("distance overflow"));
+    }
+    Ok(d)
 }
 fn kernel(
     xs: &[Vec<f64>],
@@ -168,15 +224,25 @@ fn kernel(
     eh: f64,
     bits: f64,
 ) -> Result<Vec<Vec<f64>>, OrganelleError> {
+    if xs.is_empty() || xs.len() != hs.len() {
+        return Err(err("xs and hs must be non-empty and of equal length"));
+    }
+    if xs.len() > 512 {
+        return Err(err("kernel size exceeds 512"));
+    }
+    if xs.iter().any(|r| r.is_empty() || r.len() != xs[0].len()) {
+        return Err(err("xs rows must have uniform non-zero dimension"));
+    }
     xs.iter()
         .enumerate()
         .map(|(i, xi)| {
             xs.iter()
                 .enumerate()
                 .map(|(j, xj)| {
-                    let eu = euclidean(xi, xj)?;
+                    let eu = euclidean_raw(xi, xj)?;
                     let ham = (hs[i] ^ hs[j]).count_ones() as f64 / bits;
-                    Ok((-ee * eu * eu - eh * ham * ham).exp())
+                    let te = if ee == 0.0 { 0.0 } else { ee * eu * eu };
+                    Ok((-te - eh * ham * ham).exp())
                 })
                 .collect()
         })
@@ -184,6 +250,12 @@ fn kernel(
 }
 fn solve_linear(a: &[Vec<f64>], b: &[f64]) -> Result<Vec<f64>, OrganelleError> {
     let n = b.len();
+    if n == 0 || a.len() != n || a.iter().any(|r| r.len() != n) {
+        return Err(err("A must be square and match b length"));
+    }
+    if n > 512 {
+        return Err(err("system size exceeds 512"));
+    }
     let mut m: Vec<Vec<f64>> = a
         .iter()
         .zip(b)
@@ -195,7 +267,12 @@ fn solve_linear(a: &[Vec<f64>], b: &[f64]) -> Result<Vec<f64>, OrganelleError> {
         .collect();
     for col in 0..n {
         let pivot = (col..n)
-            .max_by(|&r1, &r2| m[r1][col].abs().partial_cmp(&m[r2][col].abs()).unwrap())
+            .max_by(|&r1, &r2| {
+                m[r1][col]
+                    .abs()
+                    .partial_cmp(&m[r2][col].abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
             .unwrap();
         if m[pivot][col].abs() < 1e-12 {
             return Err(err("singular matrix in hybrid surrogate"));
@@ -216,7 +293,11 @@ fn solve_linear(a: &[Vec<f64>], b: &[f64]) -> Result<Vec<f64>, OrganelleError> {
             }
         }
     }
-    Ok(m.iter().map(|r| r[n]).collect())
+    let x: Vec<f64> = m.iter().map(|r| r[n]).collect();
+    if x.iter().any(|v| !v.is_finite()) {
+        return Err(err("solution overflow"));
+    }
+    Ok(x)
 }
 fn fit(
     points: &[Vec<f64>],
@@ -225,6 +306,15 @@ fn fit(
     eh: f64,
     ridge: f64,
 ) -> Result<(Vec<u128>, Vec<f64>), OrganelleError> {
+    if points.len() > 512 {
+        return Err(err("points exceeds 512"));
+    }
+    if points
+        .iter()
+        .any(|p| p.is_empty() || p.len() > 64 || p.len() != points[0].len())
+    {
+        return Err(err("points must have uniform dimension in 1..=64"));
+    }
     if points.is_empty() || points.len() != values.len() {
         return Err(err(
             "points and values must be non-empty and of equal length",
@@ -248,14 +338,21 @@ fn predict(
 ) -> Result<f64, OrganelleError> {
     let mut s = 0.0;
     for i in 0..w.len() {
-        let eu = euclidean(x, &centers[i])?;
+        let eu = euclidean_raw(x, &centers[i])?;
         let ham = (h ^ hs[i]).count_ones() as f64 / 64.0;
-        s += w[i] * (-ee * eu * eu - eh * ham * ham).exp();
+        let te = if ee == 0.0 { 0.0 } else { ee * eu * eu };
+        s += w[i] * (-te - eh * ham * ham).exp();
     }
     Ok(s)
 }
 fn u128_of(v: &Value) -> Result<u128, OrganelleError> {
     if let Some(s) = v.as_str() {
+        if s.is_empty()
+            || !s.bytes().all(|b| b.is_ascii_digit())
+            || (s.len() > 1 && s.starts_with('0'))
+        {
+            return Err(err("canonical integer string required"));
+        }
         return s
             .parse::<u128>()
             .map_err(|_| err("integer string required"));
@@ -265,22 +362,77 @@ fn u128_of(v: &Value) -> Result<u128, OrganelleError> {
         .ok_or_else(|| err("non-negative integer required"))
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
-    let ee = num_or(input, "epsilon_e", 1.0)?;
-    let eh = num_or(input, "epsilon_h", 1.0)?;
-    let ridge = num_or(input, "ridge", 1e-9)?;
+    let allowed: &[&str] = match op {
+        "signal_scores" => &[
+            "size",
+            "data",
+            "status_code",
+            "mime",
+            "keyword_hits",
+            "structural_links",
+        ],
+        "decide" => &[
+            "size",
+            "data",
+            "status_code",
+            "mime",
+            "keyword_hits",
+            "structural_links",
+            "epsilon_e",
+            "epsilon_h",
+            "ridge",
+        ],
+        "phash" => &["values"],
+        "hamming" | "euclidean" => &["a", "b"],
+        "kernel" => &["xs", "hs", "epsilon_e", "epsilon_h", "bits"],
+        "solve_linear" => &["A", "b"],
+        "fit_predict" => &[
+            "points",
+            "values",
+            "x",
+            "h",
+            "epsilon_e",
+            "epsilon_h",
+            "ridge",
+        ],
+        "cluster_hashes" => &["items", "max_distance"],
+        _ => return Err(OrganelleError::not_found(format!("unknown op {op}"))),
+    };
+    check_fields(input, allowed)?;
+    let ee = param(input, "epsilon_e", 1.0)?;
+    let eh = param(input, "epsilon_h", 1.0)?;
+    let ridge = param(input, "ridge", 1e-9)?;
     match op {
         "signal_scores" | "decide" => {
+            let size_field = opt_int(input, "size", -1, 0, 1_000_000_000_000_000)?;
             let size = if input.get("data").is_some() {
-                text_of(input, "data")?.len() as i64
+                let data = text_of(input, "data")?;
+                if data.chars().count() > 1_000_000 {
+                    return Err(err("data exceeds 1000000 chars"));
+                }
+                data.len() as i64
+            } else if size_field >= 0 {
+                size_field
             } else {
-                input["size"].as_i64().ok_or_else(|| err("size required"))?
+                return Err(err("size required"));
+            };
+            let status = match input.get("status_code") {
+                None => None,
+                Some(_) => Some(opt_int(input, "status_code", 0, 0, 999)?),
+            };
+            let mime = match input.get("mime") {
+                None => String::new(),
+                Some(v) => v
+                    .as_str()
+                    .map(String::from)
+                    .ok_or_else(|| err("mime must be a string"))?,
             };
             let (signal, noise) = signal_scores(
                 size,
-                input["status_code"].as_i64(),
-                input["mime"].as_str().unwrap_or(""),
-                input["keyword_hits"].as_i64().unwrap_or(0),
-                input["structural_links"].as_i64().unwrap_or(0),
+                status,
+                &mime,
+                opt_int(input, "keyword_hits", 0, 0, 1_000_000)?,
+                opt_int(input, "structural_links", 0, 0, 1_000_000)?,
             );
             if op == "signal_scores" {
                 return Ok(serde_json::json!({"signal": signal, "noise": noise}));
@@ -306,8 +458,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"decision": decision, "prediction": pred,
                 "signal": signal, "noise": noise}))
         }
-        "phash" => Ok(serde_json::json!({"phash":
-            phash(&f64_list(&input["values"])?).to_string()})),
+        "phash" => {
+            let values = f64_list(&input["values"])?;
+            if values.len() > 64 {
+                return Err(err("values exceeds 64"));
+            }
+            Ok(serde_json::json!({"phash": phash(&values).to_string()}))
+        }
         "hamming" => Ok(serde_json::json!({"distance":
             (u128_of(&input["a"])? ^ u128_of(&input["b"])?).count_ones()})),
         "euclidean" => Ok(serde_json::json!({"distance": euclidean(
@@ -319,8 +476,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .iter()
                 .map(u128_of)
                 .collect::<Result<_, _>>()?;
+            let bits = opt_int(input, "bits", 64, 1, 128)? as f64;
             Ok(serde_json::json!({"kernel": kernel(&matrix(&input["xs"])?,
-                &hs, ee, eh, num_or(input, "bits", 64.0)?)?}))
+                &hs, ee, eh, bits)?}))
         }
         "solve_linear" => Ok(serde_json::json!({"x": solve_linear(
             &matrix(&input["A"])?, &f64_list(&input["b"])?)?})),
@@ -340,20 +498,31 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "prediction": predict(&points, &hs, &w, ee, eh, &x, h)?}))
         }
         "cluster_hashes" => {
-            let items: Vec<Vec<f64>> = input["items"]
+            let raw_items = input["items"]
                 .as_array()
-                .ok_or_else(|| err("items required"))?
+                .ok_or_else(|| err("items required"))?;
+            if raw_items.len() > 100_000 {
+                return Err(err("items exceeds 100000"));
+            }
+            let items: Vec<Vec<f64>> = raw_items
                 .iter()
                 .map(|it| {
                     if let Some(s) = it.as_str() {
+                        if s.chars().count() > 1_000_000 {
+                            return Err(err("item exceeds 1000000 chars"));
+                        }
                         Ok(s.bytes().take(64).map(|b| b as f64).collect())
                     } else {
-                        f64_list(it)
+                        let v = f64_list(it)?;
+                        if v.len() > 64 {
+                            return Err(err("item values exceeds 64"));
+                        }
+                        Ok(v)
                     }
                 })
                 .collect::<Result<_, _>>()?;
             let hashes: Vec<u128> = items.iter().map(|v| phash(v)).collect();
-            let max_d = input["max_distance"].as_i64().unwrap_or(4) as u32;
+            let max_d = opt_int(input, "max_distance", 4, 0, 128)? as u32;
             let mut clusters: Vec<Vec<usize>> = Vec::new();
             for (idx, h) in hashes.iter().enumerate() {
                 let mut placed = false;
@@ -372,7 +541,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "hashes": hashes.iter().map(|v| v.to_string())
                     .collect::<Vec<_>>()}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

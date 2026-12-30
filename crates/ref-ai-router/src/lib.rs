@@ -96,6 +96,56 @@ const TIMEOUTS: [(&str, u64); 8] = [
     ("nvidia/nemotron-3-nano-omni-30b-a3b-reasoning", 30000),
     ("meta/muse-glimmer-30b", 30000),
 ];
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input object required"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn clean_str(s: &str) -> bool {
+    !s.trim().is_empty() && s.trim() == s
+}
+fn clean_field(input: &Value, key: &str) -> Result<Option<String>, OrganelleError> {
+    match input.get(key) {
+        None => Ok(None),
+        Some(v) => v
+            .as_str()
+            .filter(|s| clean_str(s))
+            .map(|s| Some(s.to_string()))
+            .ok_or_else(|| err(format!("{key} must be a non-blank unpadded string"))),
+    }
+}
+fn clean_list(v: &Value, key: &str) -> Result<Vec<String>, OrganelleError> {
+    let a = v
+        .as_array()
+        .ok_or_else(|| err(format!("{key} array required")))?;
+    if a.len() > 100_000 {
+        return Err(err(format!("{key} exceeds 100000")));
+    }
+    a.iter()
+        .map(|x| {
+            x.as_str()
+                .filter(|s| clean_str(s))
+                .map(String::from)
+                .ok_or_else(|| err(format!("{key} must contain non-blank unpadded strings")))
+        })
+        .collect()
+}
+fn opt_int(input: &Value, key: &str, lo: i64, hi: i64) -> Result<Option<i64>, OrganelleError> {
+    match input.get(key) {
+        None => Ok(None),
+        Some(v) => v
+            .as_i64()
+            .filter(|n| (lo..=hi).contains(n))
+            .map(Some)
+            .ok_or_else(|| err(format!("{key} must be an integer in [{lo}, {hi}]"))),
+    }
+}
 fn msg_text(content: &Value) -> String {
     match content {
         Value::String(s) => s.clone(),
@@ -104,47 +154,133 @@ fn msg_text(content: &Value) -> String {
             .filter(|p| p["type"].as_str() == Some("text") || p["text"].is_string())
             .map(|p| p["text"].as_str().unwrap_or(""))
             .collect(),
-        Value::Null => String::new(),
-        other => other.to_string(),
+        _ => String::new(),
     }
 }
-fn eff_score(stats: &Value) -> Option<f64> {
-    // effScore: null when unexplored (no state or latN == 0).
-    if stats.is_null() || stats["latN"].as_f64().unwrap_or(0.0) == 0.0 {
-        return None;
+fn eff_score(stats: &Value) -> Result<Option<f64>, OrganelleError> {
+    if stats.is_null() {
+        return Ok(None);
     }
-    let ok = stats["ok"].as_f64().unwrap_or(0.0);
-    let fail = stats["fail"].as_f64().unwrap_or(0.0);
+    let obj = stats
+        .as_object()
+        .ok_or_else(|| err("stats must be an object"))?;
+    for k in obj.keys() {
+        if !["latN", "ok", "fail", "tokTotal", "latTotalMs"].contains(&k.as_str()) {
+            return Err(err(format!("unknown stats field {k}")));
+        }
+    }
+    let get = |k: &str| -> Result<f64, OrganelleError> {
+        match obj.get(k) {
+            None => Ok(0.0),
+            Some(v) => v
+                .as_f64()
+                .filter(|x| x.is_finite() && *x >= 0.0)
+                .ok_or_else(|| err(format!("stats.{k} must be a finite number >= 0"))),
+        }
+    };
+    let (lat_n, ok, fail, tok, lat) = (
+        get("latN")?,
+        get("ok")?,
+        get("fail")?,
+        get("tokTotal")?,
+        get("latTotalMs")?,
+    );
+    if lat_n == 0.0 {
+        return Ok(None);
+    }
     let sr = ok / (ok + fail).max(1.0);
-    Some(
-        sr * (stats["tokTotal"].as_f64().unwrap_or(0.0)
-            / (stats["latTotalMs"].as_f64().unwrap_or(0.0) / 1000.0).max(1.0)),
-    )
+    let score = sr * (tok / (lat / 1000.0).max(1.0));
+    if !score.is_finite() {
+        return Err(err("efficiency score overflow"));
+    }
+    Ok(Some(if score == 0.0 { 0.0 } else { score }))
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    let allowed: &[&str] = match op {
+        "select_nvidia" => &["messages", "max_tokens", "dense_override"],
+        "timeout" => &["model", "model_timeouts", "lane_timeout_ms"],
+        "efficiency" => &["lanes"],
+        "order_models" => &["lane", "models", "cooldown", "quota_down", "stats", "pick"],
+        "free_catalog" => &["payload"],
+        "pace" => &["name", "now_ms", "state"],
+        "classify_sig" => &["msg"],
+        "pin" => &["model", "lanes"],
+        "validate_kv_lane" => &["kv"],
+        "tokens_of" => &["data"],
+        "week_start" => &["ts_ms"],
+        _ => return Err(OrganelleError::not_found(format!("unknown op {op}"))),
+    };
+    check_fields(input, allowed)?;
     match op {
         "select_nvidia" => {
-            let messages = input["messages"].as_array().cloned().unwrap_or_default();
-            let vision = messages.iter().any(|m| {
-                m["content"].as_array().map_or(false, |parts| {
-                    parts
-                        .iter()
-                        .any(|p| p["type"].as_str() == Some("image_url"))
-                })
-            });
-            let chars: usize = messages
-                .iter()
-                .map(|m| msg_text(&m["content"]).encode_utf16().count())
-                .sum();
+            let messages = input["messages"]
+                .as_array()
+                .ok_or_else(|| err("messages array required"))?;
+            if messages.len() > 100_000 {
+                return Err(err("messages exceeds 100000"));
+            }
+            let mut vision = false;
+            let mut chars: usize = 0;
+            for m in messages {
+                let mo = m
+                    .as_object()
+                    .ok_or_else(|| err("message must be an object"))?;
+                if let Some(r) = mo.get("role") {
+                    if r.as_str().is_none_or(|s| !clean_str(s)) {
+                        return Err(err("role must be a non-blank unpadded string"));
+                    }
+                }
+                match mo.get("content") {
+                    Some(Value::String(s)) => chars += s.encode_utf16().count(),
+                    Some(Value::Array(parts)) => {
+                        if parts.len() > 100_000 {
+                            return Err(err("content parts exceeds 100000"));
+                        }
+                        for p in parts {
+                            let po = p
+                                .as_object()
+                                .ok_or_else(|| err("content part must be an object"))?;
+                            let ty = po
+                                .get("type")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| clean_str(s))
+                                .ok_or_else(|| err("content part type required"))?;
+                            if ty == "text" && !po.get("text").is_some_and(|v| v.is_string()) {
+                                return Err(err("text part requires text string"));
+                            }
+                            if ty == "image_url" {
+                                vision = true;
+                                let url = po
+                                    .get("image_url")
+                                    .and_then(|v| v.get("url"))
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| clean_str(s));
+                                if url.is_none() {
+                                    return Err(err("image_url part requires url"));
+                                }
+                            }
+                            if let Some(t) = po.get("text") {
+                                if !t.is_string() {
+                                    return Err(err("part text must be a string"));
+                                }
+                            }
+                        }
+                        chars += msg_text(&m["content"]).encode_utf16().count();
+                    }
+                    _ => return Err(err("message content must be a string or part array")),
+                }
+                if chars > 4_000_000 {
+                    return Err(err("messages exceed 4000000 chars"));
+                }
+            }
             let prompt_tokens = (chars as f64 / 4.0).ceil() as u64;
-            let max_out = input["max_tokens"].as_f64().unwrap_or(1024.0);
-            let dense = input["dense_override"]
-                .as_str()
-                .unwrap_or("nvidia/nemotron-3-ultra-550b-a55b");
+            let max_out = opt_int(input, "max_tokens", 1, 1_000_000)?.unwrap_or(1024) as f64;
+            let dense = clean_field(input, "dense_override")?
+                .unwrap_or_else(|| "nvidia/nemotron-3-ultra-550b-a55b".to_string());
             let model = if vision {
                 "nvidia/nemotron-3.5-super-vl-120b-a12b"
             } else if prompt_tokens >= 4000 || max_out >= 4096.0 {
-                dense
+                &dense
             } else if prompt_tokens < 1000 && max_out <= 512.0 {
                 "nvidia/nemotron-3.5-bolt-e4b"
             } else {
@@ -154,20 +290,68 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "prompt_tokens": prompt_tokens, "vision": vision, "pool": POOL}))
         }
         "timeout" => {
-            let model = text_of(input, "model")?;
-            let ms = input["model_timeouts"][&model]
-                .as_u64()
+            let model = clean_field(input, "model")?.ok_or_else(|| err("model required"))?;
+            let lane_timeout = opt_int(input, "lane_timeout_ms", 1, 3_600_000)?;
+            let mut override_ms: Option<u64> = None;
+            if let Some(mt) = input.get("model_timeouts") {
+                let obj = mt
+                    .as_object()
+                    .ok_or_else(|| err("model_timeouts must be an object"))?;
+                if obj.len() > 100_000 {
+                    return Err(err("model_timeouts exceeds 100000"));
+                }
+                for (k, v) in obj {
+                    if !clean_str(k) {
+                        return Err(err("model_timeouts keys must be clean"));
+                    }
+                    let ms = v
+                        .as_i64()
+                        .filter(|n| (1..=3_600_000).contains(n))
+                        .ok_or_else(|| {
+                            err("model_timeouts values must be integers in [1, 3600000]")
+                        })?;
+                    if *k == model {
+                        override_ms = Some(ms as u64);
+                    }
+                }
+            }
+            let ms = override_ms
                 .or_else(|| TIMEOUTS.iter().find(|(m, _)| *m == model).map(|(_, t)| *t))
-                .or_else(|| input["lane_timeout_ms"].as_u64())
+                .or_else(|| lane_timeout.map(|n| n as u64))
                 .unwrap_or(20000);
             Ok(serde_json::json!({"model": model, "timeout_ms": ms}))
         }
         "efficiency" => {
-            // orderEfficiency: tier groups (keyed<keyless<other), within
-            // tier effScore desc, unexplored = mean, priority tiebreak.
             let lanes = input["lanes"]
                 .as_array()
                 .ok_or_else(|| err("lanes array required"))?;
+            if lanes.is_empty() {
+                return Err(err("lanes must be non-empty"));
+            }
+            if lanes.len() > 100_000 {
+                return Err(err("lanes exceeds 100000"));
+            }
+            let mut names = std::collections::HashSet::new();
+            for l in lanes {
+                check_fields(l, &["name", "tier", "priority", "stats"])?;
+                let name = clean_field(l, "name")?.ok_or_else(|| err("lane name required"))?;
+                if !names.insert(name) {
+                    return Err(err("lane names must be unique"));
+                }
+                if let Some(t) = l.get("tier") {
+                    if !matches!(t.as_str(), Some("keyed" | "keyless" | "other")) {
+                        return Err(err("tier must be keyed, keyless, or other"));
+                    }
+                }
+                if let Some(p) = l.get("priority") {
+                    if p.as_f64().is_none_or(|x| !x.is_finite() || x < 0.0) {
+                        return Err(err("priority must be a finite number >= 0"));
+                    }
+                }
+                if let Some(s) = l.get("stats") {
+                    eff_score(s)?;
+                }
+            }
             let tier_rank = |t: &str| match t {
                 "keyed" => 0,
                 "keyless" => 1,
@@ -187,98 +371,183 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .iter()
                     .filter(|l| l["tier"].as_str().unwrap_or("keyed") == t)
                     .collect();
-                let known: Vec<f64> = group
+                let scores: Vec<Option<f64>> = group
                     .iter()
-                    .filter_map(|l| eff_score(&l["stats"]))
-                    .collect();
+                    .map(|l| eff_score(&l["stats"]))
+                    .collect::<Result<_, _>>()?;
+                let known: Vec<f64> = scores.iter().flatten().copied().collect();
                 if known.is_empty() {
-                    ordered.extend(group.iter().map(|l| {
-                        serde_json::json!({
-                        "name": l["name"], "eff_score": eff_score(&l["stats"])})
-                    }));
+                    for (l, s) in group.iter().zip(&scores) {
+                        ordered.push(serde_json::json!({"name": l["name"], "eff_score": s}));
+                    }
                     continue;
                 }
                 let mean = known.iter().sum::<f64>() / known.len() as f64;
+                if !mean.is_finite() {
+                    return Err(err("efficiency mean overflow"));
+                }
                 let mut idx: Vec<usize> = (0..group.len()).collect();
                 idx.sort_by(|&a, &b| {
-                    let sa = eff_score(&group[a]["stats"]).unwrap_or(mean);
-                    let sb = eff_score(&group[b]["stats"]).unwrap_or(mean);
-                    sb.partial_cmp(&sa).unwrap().then_with(|| {
-                        group[a]["priority"]
-                            .as_f64()
-                            .unwrap_or(99.0)
-                            .partial_cmp(&group[b]["priority"].as_f64().unwrap_or(99.0))
-                            .unwrap()
-                    })
+                    let sa = scores[a].unwrap_or(mean);
+                    let sb = scores[b].unwrap_or(mean);
+                    sb.partial_cmp(&sa)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| {
+                            group[a]["priority"]
+                                .as_f64()
+                                .unwrap_or(99.0)
+                                .partial_cmp(&group[b]["priority"].as_f64().unwrap_or(99.0))
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        })
                 });
                 for i in idx {
                     ordered.push(serde_json::json!({"name": group[i]["name"],
-                        "eff_score": eff_score(&group[i]["stats"])}));
+                        "eff_score": scores[i]}));
                 }
             }
             Ok(serde_json::json!({"ordered": ordered}))
         }
         "order_models" => {
-            let lane = input["lane"].as_str().unwrap_or("");
-            let models = str_list(&input["models"])?;
-            let cooldown = str_list(&input["cooldown"]).unwrap_or_default();
-            let quota = str_list(&input["quota_down"]).unwrap_or_default();
+            let lane = clean_field(input, "lane")?.ok_or_else(|| err("lane required"))?;
+            let models = clean_list(&input["models"], "models")?;
+            let mut seen = std::collections::HashSet::new();
+            if models.iter().any(|m| !seen.insert(m.clone())) {
+                return Err(err("models must be unique"));
+            }
+            let cooldown = match input.get("cooldown") {
+                None => Vec::new(),
+                Some(v) => clean_list(v, "cooldown")?,
+            };
+            let quota = match input.get("quota_down") {
+                None => Vec::new(),
+                Some(v) => clean_list(v, "quota_down")?,
+            };
+            let pick = clean_field(input, "pick")?;
+            if let Some(p) = &pick {
+                if !models.contains(p) {
+                    return Err(err("pick must be one of models"));
+                }
+            }
+            let empty = Value::Object(Default::default());
+            let stats = match input.get("stats") {
+                None => &empty,
+                Some(v) if v.is_object() => v,
+                Some(_) => return Err(err("stats must be an object")),
+            };
+            for (k, v) in stats.as_object().unwrap() {
+                if !clean_str(k) {
+                    return Err(err("stats keys must be clean"));
+                }
+                eff_score(v)?;
+            }
             let key = |m: &str| format!("{lane}::{m}");
             let alive: Vec<String> = models
                 .into_iter()
                 .filter(|m| !cooldown.contains(&key(m)) && !quota.contains(&key(m)))
                 .collect();
-            let stats = &input["stats"];
-            let known: Vec<f64> = alive
+            let score_of = |m: &str| -> Result<Option<f64>, OrganelleError> {
+                match stats.get(key(m)) {
+                    None => Ok(None),
+                    Some(v) => eff_score(v),
+                }
+            };
+            let scores: std::collections::HashMap<String, Option<f64>> = alive
                 .iter()
-                .filter_map(|m| eff_score(&stats[key(m)]))
-                .collect();
-            let mut ordered = alive.clone();
+                .map(|m| Ok((m.clone(), score_of(m)?)))
+                .collect::<Result<_, OrganelleError>>()?;
+            let known: Vec<f64> = scores.values().flatten().copied().collect();
+            let mut ordered = alive;
             if !known.is_empty() {
                 let mean = known.iter().sum::<f64>() / known.len() as f64;
+                if !mean.is_finite() {
+                    return Err(err("efficiency mean overflow"));
+                }
                 ordered.sort_by(|a, b| {
-                    let sa = eff_score(&stats[key(a)]).unwrap_or(mean);
-                    let sb = eff_score(&stats[key(b)]).unwrap_or(mean);
-                    sb.partial_cmp(&sa).unwrap()
+                    scores[b]
+                        .unwrap_or(mean)
+                        .partial_cmp(&scores[a].unwrap_or(mean))
+                        .unwrap_or(std::cmp::Ordering::Equal)
                 });
             }
-            if let Some(pick) = input["pick"].as_str() {
-                if !cooldown.contains(&key(pick)) && !quota.contains(&key(pick)) {
-                    ordered.retain(|m| m != pick);
-                    ordered.insert(0, pick.to_string());
+            if let Some(pick) = pick {
+                if !cooldown.contains(&key(&pick)) && !quota.contains(&key(&pick)) {
+                    ordered.retain(|m| m != &pick);
+                    ordered.insert(0, pick);
                 }
             }
             Ok(serde_json::json!({"ordered": ordered}))
         }
         "free_catalog" => {
-            let data = match input["payload"]["data"].as_array() {
-                Some(d) => d.clone(),
-                None => return Ok(serde_json::json!({"models": Value::Null})),
-            };
+            let payload = input
+                .get("payload")
+                .filter(|v| v.is_object())
+                .ok_or_else(|| err("payload object required"))?;
+            let data = payload
+                .get("data")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| err("payload.data array required"))?;
+            if data.len() > 100_000 {
+                return Err(err("payload.data exceeds 100000"));
+            }
             let mut ids: Vec<String> = Vec::new();
-            for m in &data {
-                let id = m["id"].as_str().unwrap_or("");
+            for m in data {
+                if !m.is_object() {
+                    return Err(err("catalog entry must be an object"));
+                }
+                let id = match m.get("id") {
+                    None => continue,
+                    Some(v) => v
+                        .as_str()
+                        .ok_or_else(|| err("catalog id must be a string"))?,
+                };
                 if !id.ends_with(":free") || id == "openrouter/free" {
                     continue;
                 }
-                let price = |k: &str| -> f64 {
-                    match &m["pricing"][k] {
-                        Value::String(s) => s.parse().unwrap_or(f64::NAN),
-                        Value::Number(n) => n.as_f64().unwrap_or(f64::NAN),
-                        _ => f64::NAN,
+                if !clean_str(id) {
+                    return Err(err("catalog id must be unpadded"));
+                }
+                let pricing = m
+                    .get("pricing")
+                    .filter(|v| v.is_object())
+                    .ok_or_else(|| err("free catalog entry requires pricing object"))?;
+                let price = |k: &str| -> Result<f64, OrganelleError> {
+                    match pricing.get(k) {
+                        Some(Value::String(s)) => {
+                            if s.starts_with('-') {
+                                return Err(err("price must be >= 0"));
+                            }
+                            s.parse::<f64>()
+                                .ok()
+                                .filter(|x| x.is_finite() && *x >= 0.0)
+                                .ok_or_else(|| err("price must be a finite number >= 0"))
+                        }
+                        Some(Value::Number(n)) => n
+                            .as_f64()
+                            .filter(|x| x.is_finite() && *x >= 0.0)
+                            .ok_or_else(|| err("price must be a finite number >= 0")),
+                        _ => Err(err("pricing prompt/completion required")),
                     }
                 };
-                if price("prompt") != 0.0 || price("completion") != 0.0 {
+                if price("prompt")? != 0.0 || price("completion")? != 0.0 {
                     continue;
                 }
-                let arch = &m["architecture"];
-                let has_text = |k: &str| {
-                    arch[k]
-                        .as_array()
-                        .map_or(true, |a| a.iter().any(|x| x.as_str() == Some("text")))
-                };
-                if !has_text("input_modalities") || !has_text("output_modalities") {
-                    continue;
+                if let Some(arch) = m.get("architecture") {
+                    let arch = arch
+                        .as_object()
+                        .ok_or_else(|| err("architecture must be an object"))?;
+                    let mut has_text = [true, true];
+                    for (i, k) in ["input_modalities", "output_modalities"].iter().enumerate() {
+                        if let Some(v) = arch.get(*k) {
+                            let mods = clean_list(v, k)?;
+                            has_text[i] = mods.iter().any(|x| x == "text");
+                        }
+                    }
+                    if !has_text[0] || !has_text[1] {
+                        continue;
+                    }
+                }
+                if ids.iter().any(|x| x == id) {
+                    return Err(err("duplicate free catalog id"));
                 }
                 ids.push(id.to_string());
             }
@@ -288,22 +557,45 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 Value::Null } else { serde_json::json!(ids) }}))
         }
         "pace" => {
-            let name = text_of(input, "name")?;
+            let name = clean_field(input, "name")?.ok_or_else(|| err("name required"))?;
+            let now = opt_int(input, "now_ms", 0, i64::MAX / 2)?
+                .ok_or_else(|| err("now_ms required"))? as f64;
             let ceil = match name.as_str() {
                 "kilo" => 200.0,
                 "ovh" => 120.0,
-                _ => {
+                other => {
+                    if ["kilo", "ovh"].contains(&other.to_lowercase().as_str()) {
+                        return Err(err("pace name case mismatch"));
+                    }
+                    if let Some(s) = input.get("state") {
+                        if !s.is_object() {
+                            return Err(err("state must be an object"));
+                        }
+                    }
                     return Ok(serde_json::json!({"take": true, "left": Value::Null,
-                    "tokens": Value::Null}))
+                        "tokens": Value::Null}));
                 }
             };
-            let now = input["now_ms"].as_f64().unwrap_or(0.0);
             let (mut tokens, updated) = match input.get("state") {
-                Some(s) if s.is_object() => (
-                    s["tokens"].as_f64().unwrap_or(ceil),
-                    s["updated"].as_f64().unwrap_or(now),
-                ),
-                _ => (ceil, now),
+                None => (ceil, now),
+                Some(s) => {
+                    check_fields(s, &["tokens", "updated"])?;
+                    let tokens = match s.get("tokens") {
+                        None => ceil,
+                        Some(v) => v
+                            .as_f64()
+                            .filter(|x| x.is_finite() && *x >= 0.0 && *x <= ceil)
+                            .ok_or_else(|| err("state.tokens out of range"))?,
+                    };
+                    let updated = match s.get("updated") {
+                        None => now,
+                        Some(v) => v
+                            .as_f64()
+                            .filter(|n| n.is_finite() && *n >= 0.0 && *n <= now && n.fract() == 0.0)
+                            .ok_or_else(|| err("state.updated must be an integer <= now_ms"))?,
+                    };
+                    (tokens, updated)
+                }
             };
             tokens = ceil.min(tokens + ((now - updated) / 1000.0) * (ceil / 3600.0));
             let left = tokens.floor() as i64;
@@ -311,11 +603,18 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if take {
                 tokens -= 1.0;
             }
+            if tokens == 0.0 {
+                tokens = 0.0;
+            }
             Ok(serde_json::json!({"take": take, "left": left,
                 "state": {"tokens": tokens, "updated": now}}))
         }
         "classify_sig" => {
-            let m = text_of(input, "msg")?.to_lowercase();
+            let raw = text_of(input, "msg")?;
+            if raw.chars().count() > 1_000_000 {
+                return Err(err("msg exceeds 1000000 chars"));
+            }
+            let m = raw.to_lowercase();
             let sig = if m.contains("timeout")
                 || m.contains("timed out")
                 || m.contains("timedout")
@@ -353,8 +652,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"sig": sig}))
         }
         "pin" => {
-            let model = text_of(input, "model")?;
-            let lanes = str_list(&input["lanes"])?;
+            let model = clean_field(input, "model")?.ok_or_else(|| err("model required"))?;
+            if model.chars().any(|c| c.is_whitespace()) {
+                return Err(err("model must not contain whitespace"));
+            }
+            let lanes = clean_list(&input["lanes"], "lanes")?;
+            let mut seen = std::collections::HashSet::new();
+            if lanes.iter().any(|l| !seen.insert(l.clone())) {
+                return Err(err("lanes must be unique"));
+            }
             let parsed = model.split_once('/').and_then(|(prefix, rest)| {
                 if prefix.is_empty() || rest.is_empty() {
                     return None;
@@ -376,7 +682,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 Some("name must match [a-z0-9_-]{2,41}")
             } else if !valid_https(kv["baseUrl"].as_str().unwrap_or("")) {
                 Some("baseUrl must be an https URL")
-            } else if kv.get("weight").map_or(false, |w| {
+            } else if kv.get("weight").is_some_and(|w| {
                 let x = w.as_f64().unwrap_or(0.0);
                 !(x > 0.0 && x <= 100.0)
             }) {
@@ -387,31 +693,46 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"ok": problem.is_none(), "problem": problem}))
         }
         "tokens_of" => {
-            let u = &input["data"]["usage"];
-            let t = if !u["total_tokens"].is_null() {
-                u["total_tokens"].as_f64()
-            } else {
-                Some(
-                    u["prompt_tokens"].as_f64().unwrap_or(0.0)
-                        + u["completion_tokens"].as_f64().unwrap_or(0.0),
-                )
+            let data = input
+                .get("data")
+                .filter(|v| v.is_object())
+                .ok_or_else(|| err("data object required"))?;
+            let u = data
+                .get("usage")
+                .filter(|v| v.is_object())
+                .ok_or_else(|| err("data.usage object required"))?;
+            let get = |k: &str| -> Result<Option<f64>, OrganelleError> {
+                match u.get(k) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(v) => v
+                        .as_f64()
+                        .filter(|x| x.is_finite() && *x >= 0.0 && *x <= 1e12)
+                        .map(Some)
+                        .ok_or_else(|| err(format!("usage.{k} out of range"))),
+                }
             };
-            let tokens = match t {
-                Some(x) if x.is_finite() && x > 0.0 => x.floor() as i64,
-                _ => 0,
+            let total = get("total_tokens")?;
+            let prompt = get("prompt_tokens")?;
+            let completion = get("completion_tokens")?;
+            let t = match total {
+                Some(x) => x,
+                None => prompt.unwrap_or(0.0) + completion.unwrap_or(0.0),
             };
-            Ok(serde_json::json!({"tokens": tokens}))
+            if t > 1e12 {
+                return Err(err("usage tokens overflow"));
+            }
+            Ok(serde_json::json!({"tokens": t.floor() as i64}))
         }
         "week_start" => {
-            let ts = input["ts_ms"].as_i64().unwrap_or(0);
-            let day = 86_400_000i64;
+            let ts = opt_int(input, "ts_ms", -62_167_219_200_000, 253_402_300_799_999)?
+                .ok_or_else(|| err("ts_ms required"))? as i128;
+            let day = 86_400_000i128;
             let days = ts.div_euclid(day);
-            // 1970-01-01 was Thursday; JS getUTCDay Sun=0..Sat=6.
             let dow = (days + 4).rem_euclid(7);
             let start = (days - (dow + 6) % 7) * day;
-            Ok(serde_json::json!({"week_start_ms": start}))
+            Ok(serde_json::json!({"week_start_ms": start as i64}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 fn has_word(m: &str, word: &str) -> bool {
@@ -451,14 +772,35 @@ fn valid_lane_name(s: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_' || *c == b'-')
 }
 fn valid_https(s: &str) -> bool {
-    s.strip_prefix("https://").map_or(false, |rest| {
-        !rest.is_empty()
-            && !rest.starts_with('/')
-            && !rest.chars().next().map_or(true, |c| c.is_whitespace())
-            && rest.split('/').next().map_or(false, |h| {
-                !h.is_empty() && !h.chars().any(|c| c.is_whitespace())
-            })
-    })
+    if s.chars().any(|c| c.is_whitespace()) {
+        return false;
+    }
+    let Some(rest) = s.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if let Some(p) = port {
+        if p.is_empty()
+            || !p.bytes().all(|b| b.is_ascii_digit())
+            || p.parse::<u32>().map_or(true, |n| n == 0 || n > 65535)
+        {
+            return false;
+        }
+    }
+    !host.is_empty()
+        && !host.starts_with(['.', '-'])
+        && !host.ends_with(['.', '-'])
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        && !host.contains("..")
 }
 
 pub fn manifest() -> OrganelleManifest {
