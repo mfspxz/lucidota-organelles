@@ -49,6 +49,16 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     Ok((a[0], a[1]))
 }
 
+fn check_fields(v: &Value, allowed: &[&str], what: &str) -> Result<(), OrganelleError> {
+    let obj = v
+        .as_object()
+        .ok_or_else(|| err(format!("{what} object required")))?;
+    if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(err(format!("unknown field {k} in {what}")));
+    }
+    Ok(())
+}
+
 pub fn haversine_m(a: (f64, f64), b: (f64, f64)) -> f64 {
     let (lat1, lon1) = (a.0.to_radians(), a.1.to_radians());
     let (lat2, lon2) = (b.0.to_radians(), b.1.to_radians());
@@ -64,6 +74,8 @@ struct Entity {
     category: String,
     score: f64,
     address_signature: String,
+    sig: String,
+    cat_norm: String,
 }
 fn signature(e: &Entity) -> String {
     let s = if e.address_signature.is_empty() {
@@ -89,41 +101,54 @@ fn opt_str(e: &Value, key: &str) -> Result<String, OrganelleError> {
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "haversine" => {
+            check_fields(input, &["a", "b"], "input")?;
             let a = point(&input["a"])?;
             let b = point(&input["b"])?;
             Ok(serde_json::json!({"distance_m":
                 haversine_m(lat_lon(a.0, a.1)?, lat_lon(b.0, b.1)?)}))
         }
         "filter" => {
+            check_fields(input, &["entities", "delta_m", "sort_by_score"], "input")?;
             let delta = num_or(input, "delta_m", 75.0)?;
             if delta < 0.0 {
                 return Err(err("delta_m must be non-negative"));
             }
-            let mut entities: Vec<Entity> = Vec::new();
-            for e in input["entities"]
+            let raw_entities = input["entities"]
                 .as_array()
-                .ok_or_else(|| err("entities array required"))?
-            {
-                if !e.is_object() {
-                    return Err(err("entity objects required"));
-                }
+                .ok_or_else(|| err("entities array required"))?;
+            if raw_entities.len() > 100_000 {
+                return Err(err("entities exceeds 100000"));
+            }
+            let mut entities: Vec<Entity> = Vec::new();
+            let mut seen_ids = std::collections::HashSet::new();
+            for e in raw_entities {
+                check_fields(
+                    e,
+                    &["id", "lat", "lon", "category", "score", "address_signature"],
+                    "entity",
+                )?;
                 let id = e["id"]
                     .as_str()
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| !s.trim().is_empty())
                     .ok_or_else(|| err("entity id required (non-empty string)"))?
                     .to_string();
-                if entities.iter().any(|x: &Entity| x.id == id) {
+                if !seen_ids.insert(id.clone()) {
                     return Err(err("duplicate entity id"));
                 }
                 let (lat, lon) = lat_lon(num(e, "lat")?, num(e, "lon")?)?;
-                entities.push(Entity {
+                let mut ent = Entity {
                     id,
                     lat,
                     lon,
                     category: opt_str(e, "category")?,
                     score: num_or(e, "score", 0.0)?,
                     address_signature: opt_str(e, "address_signature")?,
-                });
+                    sig: String::new(),
+                    cat_norm: String::new(),
+                };
+                ent.sig = signature(&ent);
+                ent.cat_norm = ent.category.trim().to_lowercase();
+                entities.push(ent);
             }
             let n_in = entities.len();
             let sort_by_score = match input.get("sort_by_score") {
@@ -140,10 +165,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 let keep = !selected.iter().any(|ex| {
                     // Empty signature/category never matches: two
                     // uncategorised entities are not duplicates.
-                    let sig = signature(&cand);
-                    let cat = cand.category.trim().to_lowercase();
-                    ((!sig.is_empty() && sig == signature(ex))
-                        || (!cat.is_empty() && cat == ex.category.trim().to_lowercase()))
+                    ((!cand.sig.is_empty() && cand.sig == ex.sig)
+                        || (!cand.cat_norm.is_empty() && cand.cat_norm == ex.cat_norm))
                         && haversine_m((cand.lat, cand.lon), (ex.lat, ex.lon)) <= delta
                 });
                 if keep {
@@ -155,7 +178,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "n_in": n_in, "n_kept": selected.len()}),
             )
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

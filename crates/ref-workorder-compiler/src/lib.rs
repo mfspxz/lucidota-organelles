@@ -76,13 +76,31 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+fn check_fields(v: &Value, allowed: &[&str], what: &str) -> Result<(), OrganelleError> {
+    let obj = v
+        .as_object()
+        .ok_or_else(|| err(format!("{what} object required")))?;
+    if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(err(format!("unknown field {k} in {what}")));
+    }
+    Ok(())
+}
+
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "compile" => {
+            check_fields(
+                input,
+                &["workflows", "batch_size", "generated_at", "source_path"],
+                "input",
+            )?;
             let workflows = input["workflows"]
                 .as_array()
                 .cloned()
                 .ok_or_else(|| err("workflows array required"))?;
+            if workflows.len() > 100_000 {
+                return Err(err("workflows exceeds 100000"));
+            }
             let batch_size = match input.get("batch_size") {
                 None => 8usize,
                 Some(v) => v
@@ -95,6 +113,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 if let Some(v) = input.get(key) {
                     if !v.is_null() && v.as_str().is_none() {
                         return Err(err(format!("{key} must be a string")));
+                    }
+                    if v.as_str().is_some_and(|s| s.chars().count() > 1_000_000) {
+                        return Err(err(format!("{key} exceeds 1000000 chars")));
                     }
                 }
             }
@@ -112,6 +133,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "workflows": workflows, "batches": batches}))
         }
         "latest" => {
+            check_fields(input, &["candidates", "source_dir"], "input")?;
             // sorted(candidates, key=mtime)[-1]; stable for equal mtimes.
             let cands = input["candidates"]
                 .as_array()
@@ -122,6 +144,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .as_str()
                     .ok_or_else(|| err("source_dir must be a string"))?,
             };
+            if cands.len() > 100_000 {
+                return Err(err("candidates exceeds 100000"));
+            }
+            if source_dir.chars().count() > 1_000_000 {
+                return Err(err("source_dir exceeds 1000000 chars"));
+            }
             if cands.is_empty() {
                 return Err(err(format!("no gap workflow receipts in {source_dir}")));
             }
@@ -130,6 +158,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // epoch or surface as a null path.
             let mut parsed: Vec<(&Value, f64)> = Vec::with_capacity(cands.len());
             for c in cands {
+                check_fields(c, &["path", "mtime"], "candidate")?;
                 let path = c["path"]
                     .as_str()
                     .filter(|s| !s.trim().is_empty())
@@ -150,7 +179,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let best = best.0;
             Ok(serde_json::json!({"path": best["path"]}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

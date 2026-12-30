@@ -49,6 +49,16 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     Ok((a[0], a[1]))
 }
 
+fn check_fields(v: &Value, allowed: &[&str], what: &str) -> Result<(), OrganelleError> {
+    let obj = v
+        .as_object()
+        .ok_or_else(|| err(format!("{what} object required")))?;
+    if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(err(format!("unknown field {k} in {what}")));
+    }
+    Ok(())
+}
+
 pub fn length(a: (f64, f64), b: (f64, f64)) -> f64 {
     (a.0 - b.0).hypot(a.1 - b.1)
 }
@@ -61,15 +71,22 @@ fn finite(v: f64, what: &str) -> Result<f64, OrganelleError> {
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
-        "length" => Ok(serde_json::json!({"length": finite(
+        "length" => {
+            check_fields(input, &["a", "b"], "input")?;
+            Ok(serde_json::json!({"length": finite(
             length(point(&input["a"])?, point(&input["b"])?),
             "length",
-        )?})),
+        )?}))
+        }
         "tree_cost" => {
+            check_fields(input, &["nodes", "edges", "root", "path_weight"], "input")?;
             let nodes_obj = input["nodes"]
                 .as_object()
                 .ok_or_else(|| err("nodes object required"))?;
-            if nodes_obj.is_empty() || nodes_obj.keys().any(|k| k.is_empty()) {
+            if nodes_obj.len() > 100_000 {
+                return Err(err("nodes exceeds 100000"));
+            }
+            if nodes_obj.is_empty() || nodes_obj.keys().any(|k| k.trim().is_empty()) {
                 return Err(err("nodes must be non-empty with non-empty names"));
             }
             let mut nodes: std::collections::HashMap<String, (f64, f64)> =
@@ -99,7 +116,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             let mut adj: std::collections::HashMap<String, Vec<String>> =
                 nodes.keys().map(|k| (k.clone(), Vec::new())).collect();
-            let mut seen: Vec<(String, String)> = Vec::new();
+            let mut seen: std::collections::HashSet<(String, String)> =
+                std::collections::HashSet::new();
             let mut material = 0.0f64;
             for e in edges {
                 let pair = e
@@ -120,10 +138,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 } else {
                     (b.to_string(), a.to_string())
                 };
-                if seen.contains(&key) {
+                if !seen.insert(key) {
                     return Err(err("duplicate edge"));
                 }
-                seen.push(key);
                 let (pa, pb) = (
                     nodes
                         .get(a)
@@ -138,12 +155,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             // Python DFS: stack pop, dist insertion order = discovery order.
             let mut dist: Vec<(String, f64)> = vec![(root.clone(), 0.0)];
+            let mut dist_idx: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::from([(root.clone(), 0usize)]);
             let mut stack = vec![root.clone()];
             while let Some(a) = stack.pop() {
-                let da = dist.iter().find(|(k, _)| *k == a).unwrap().1;
+                let da = dist[dist_idx[&a]].1;
                 for b in adj[&a].clone() {
-                    if !dist.iter().any(|(k, _)| *k == b) {
+                    if !dist_idx.contains_key(&b) {
                         let d = finite(da + length(nodes[&a], nodes[&b]), "distance")?;
+                        dist_idx.insert(b.clone(), dist.len());
                         dist.push((b.clone(), d));
                         stack.push(b);
                     }

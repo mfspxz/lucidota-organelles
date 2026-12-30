@@ -16,6 +16,15 @@ use std::sync::Arc;
 fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
+fn check_fields(v: &Value, allowed: &[&str], what: &str) -> Result<(), OrganelleError> {
+    let obj = v
+        .as_object()
+        .ok_or_else(|| err(format!("{what} object required")))?;
+    if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(err(format!("unknown field {k} in {what}")));
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Opinion {
@@ -26,7 +35,7 @@ pub struct Opinion {
 }
 impl Opinion {
     pub fn expectation(&self) -> f64 {
-        self.b + self.a * self.u
+        (self.b + self.a * self.u).clamp(0.0, 1.0)
     }
     pub fn to_json(&self) -> Value {
         serde_json::json!(
@@ -35,6 +44,11 @@ impl Opinion {
     }
 }
 pub fn parse_opinion(v: &Value, what: &str) -> Result<Opinion, OrganelleError> {
+    check_fields(
+        v,
+        &["belief", "disbelief", "uncertainty", "base_rate"],
+        what,
+    )?;
     let get = |k: &str| {
         v[k].as_f64()
             .ok_or_else(|| err(format!("{what}.{k}: numeric required")))
@@ -55,6 +69,12 @@ pub fn parse_opinion(v: &Value, what: &str) -> Result<Opinion, OrganelleError> {
             return Err(err(format!("{what}.{k}: [0,1] required")));
         }
     }
+    let o = Opinion {
+        b: if o.b == 0.0 { 0.0 } else { o.b },
+        d: if o.d == 0.0 { 0.0 } else { o.d },
+        u: if o.u == 0.0 { 0.0 } else { o.u },
+        a: if o.a == 0.0 { 0.0 } else { o.a },
+    };
     if (o.b + o.d + o.u - 1.0).abs() > 1e-9 {
         return Err(err(format!(
             "{what}: belief+disbelief+uncertainty must = 1"
@@ -81,24 +101,25 @@ pub fn fuse(x: Opinion, y: Opinion) -> Result<Opinion, OrganelleError> {
         (x.a * y.u + y.a * x.u - (x.a + y.a) * x.u * y.u) / a_denom
     };
     Ok(Opinion {
-        b: (x.b * y.u + y.b * x.u) / denom,
-        d: (x.d * y.u + y.d * x.u) / denom,
-        u: x.u * y.u / denom,
+        b: ((x.b * y.u + y.b * x.u) / denom).clamp(0.0, 1.0),
+        d: ((x.d * y.u + y.d * x.u) / denom).clamp(0.0, 1.0),
+        u: (x.u * y.u / denom).clamp(0.0, 1.0),
         a: a.clamp(0.0, 1.0),
     })
 }
 /// Trust discounting: trust opinion about source applied to source's opinion.
 pub fn discount(trust: Opinion, o: Opinion) -> Opinion {
     Opinion {
-        b: trust.b * o.b,
-        d: trust.b * o.d,
-        u: trust.d + trust.u + trust.b * o.u,
+        b: (trust.b * o.b).clamp(0.0, 1.0),
+        d: (trust.b * o.d).clamp(0.0, 1.0),
+        u: (trust.d + trust.u + trust.b * o.u).clamp(0.0, 1.0),
         a: o.a,
     }
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "fuse" => {
+            check_fields(input, &["a", "b"], "input")?;
             let x = parse_opinion(&input["a"], "a")?;
             let y = parse_opinion(&input["b"], "b")?;
             let f = fuse(x, y)?;
@@ -106,6 +127,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "conflict": (x.b * y.d + x.d * y.b)}))
         }
         "discount" => {
+            check_fields(input, &["trust", "opinion"], "input")?;
             let t = parse_opinion(&input["trust"], "trust")?;
             let o = parse_opinion(&input["opinion"], "opinion")?;
             Ok(serde_json::json!({"discounted": discount(t, o).to_json()}))

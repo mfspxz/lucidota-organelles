@@ -49,6 +49,16 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     Ok((a[0], a[1]))
 }
 
+fn check_fields(v: &Value, allowed: &[&str], what: &str) -> Result<(), OrganelleError> {
+    let obj = v
+        .as_object()
+        .ok_or_else(|| err(format!("{what} object required")))?;
+    if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(err(format!("unknown field {k} in {what}")));
+    }
+    Ok(())
+}
+
 pub struct Action {
     pub id: String,
     pub value: f64,
@@ -57,9 +67,13 @@ fn actions(input: &Value) -> Result<Vec<Action>, OrganelleError> {
     let raw = input["actions"]
         .as_array()
         .ok_or_else(|| err("actions array required"))?;
+    if raw.len() > 100_000 {
+        return Err(err("actions exceeds 100000"));
+    }
     let mut seen = std::collections::HashSet::new();
     raw.iter()
         .map(|a| {
+            check_fields(a, &["id", "expected_value", "cost", "risk"], "action")?;
             let id = a["id"]
                 .as_str()
                 .filter(|s| !s.trim().is_empty())
@@ -73,42 +87,60 @@ fn actions(input: &Value) -> Result<Vec<Action>, OrganelleError> {
             if !value.is_finite() {
                 return Err(err("action value is not finite"));
             }
+            let value = if value == 0.0 { 0.0 } else { value };
             Ok(Action { id, value })
         })
         .collect()
 }
+fn counterfactuals(
+    input: &Value,
+    acts: &[Action],
+) -> Result<std::collections::HashMap<String, f64>, OrganelleError> {
+    // Counterfactuals are validated even with no actions: a
+    // malformed field must not be skipped by the empty path.
+    let mut cf: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
+    if let Some(raw_cf) = input.get("counterfactuals") {
+        let list = raw_cf
+            .as_array()
+            .ok_or_else(|| err("counterfactuals array required"))?;
+        if list.len() > 100_000 {
+            return Err(err("counterfactuals exceeds 100000"));
+        }
+        let act_ids: std::collections::HashSet<&str> = acts.iter().map(|a| a.id.as_str()).collect();
+        for c in list {
+            check_fields(
+                c,
+                &["action_id", "outcome_value", "probability"],
+                "counterfactual",
+            )?;
+            let id = c["action_id"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| err("counterfactual action_id required"))?;
+            if !act_ids.contains(id) {
+                return Err(err(format!("counterfactual for unknown action {id}")));
+            }
+            let probability = num_or(c, "probability", 1.0)?;
+            if !(0.0..=1.0).contains(&probability) {
+                return Err(err("counterfactual probability must be in [0, 1]"));
+            }
+            let contribution = num(c, "outcome_value")? * probability;
+            if !contribution.is_finite() {
+                return Err(err("counterfactual contribution is not finite"));
+            }
+            if cf.insert(id.to_string(), contribution).is_some() {
+                return Err(err(format!("duplicate counterfactual for action {id}")));
+            }
+        }
+    }
+    Ok(cf)
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
-    let acts = actions(input)?;
     match op {
         "strategy" => {
-            // Counterfactuals are validated even with no actions: a
-            // malformed field must not be skipped by the empty path.
-            let mut cf: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
-            if let Some(raw_cf) = input.get("counterfactuals") {
-                let list = raw_cf
-                    .as_array()
-                    .ok_or_else(|| err("counterfactuals array required"))?;
-                for c in list {
-                    let id = c["action_id"]
-                        .as_str()
-                        .filter(|s| !s.trim().is_empty())
-                        .ok_or_else(|| err("counterfactual action_id required"))?;
-                    if !acts.iter().any(|a| a.id == id) {
-                        return Err(err(format!("counterfactual for unknown action {id}")));
-                    }
-                    let probability = num_or(c, "probability", 1.0)?;
-                    if !(0.0..=1.0).contains(&probability) {
-                        return Err(err("counterfactual probability must be in [0, 1]"));
-                    }
-                    let contribution = num(c, "outcome_value")? * probability;
-                    if !contribution.is_finite() {
-                        return Err(err("counterfactual contribution is not finite"));
-                    }
-                    if cf.insert(id.to_string(), contribution).is_some() {
-                        return Err(err(format!("duplicate counterfactual for action {id}")));
-                    }
-                }
-            }
+            check_fields(input, &["actions", "counterfactuals"], "input")?;
+            let acts = actions(input)?;
+            let cf = counterfactuals(input, &acts)?;
             if acts.is_empty() {
                 return Ok(serde_json::json!({"weights": {}, "n_actions": 0}));
             }
@@ -141,6 +173,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"weights": weights, "n_actions": acts.len()}))
         }
         "rank" => {
+            check_fields(input, &["actions", "counterfactuals"], "input")?;
+            let acts = actions(input)?;
+            // Accepted for parity with strategy inputs; validated, unused.
+            let _ = counterfactuals(input, &acts)?;
             let mut ranked: Vec<&Action> = acts.iter().collect();
             ranked.sort_by(|a, b| b.value.partial_cmp(&a.value).unwrap().then(a.id.cmp(&b.id)));
             Ok(serde_json::json!({"ranking": ranked.iter()
