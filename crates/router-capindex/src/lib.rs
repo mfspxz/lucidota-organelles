@@ -41,13 +41,23 @@ pub enum TypeExpr {
 impl TypeExpr {
     /// Parse the canonical string form: `Digest`, `Proposal<Text>`, ...
     pub fn parse(s: &str) -> Result<TypeExpr, String> {
+        if s.len() > 1024 {
+            return Err("type expression too long".to_string());
+        }
+        Self::parse_depth(s, 0)
+    }
+    fn parse_depth(s: &str, depth: usize) -> Result<TypeExpr, String> {
+        // Unbounded nesting recursed to stack overflow (wave32).
+        if depth > 32 {
+            return Err("type expression nested too deeply".to_string());
+        }
         let s = s.trim();
         for (prefix, ctor) in [("Proposal<", 0u8), ("Verified<", 1u8)] {
             if let Some(rest) = s.strip_prefix(prefix) {
                 let inner = rest
                     .strip_suffix('>')
                     .ok_or_else(|| format!("unbalanced type: {s}"))?;
-                let inner = TypeExpr::parse(inner)?;
+                let inner = TypeExpr::parse_depth(inner, depth + 1)?;
                 return Ok(if ctor == 0 {
                     TypeExpr::Proposal(Box::new(inner))
                 } else {
@@ -119,24 +129,46 @@ pub enum Compat {
     Exact,
 }
 
+fn contains_unknown(t: &TypeExpr) -> bool {
+    // Iterative: programmatic deep nesting must not overflow the stack.
+    let mut stack = vec![t];
+    while let Some(x) = stack.pop() {
+        match x {
+            TypeExpr::Unknown => return true,
+            TypeExpr::Proposal(inner) | TypeExpr::Verified(inner) => stack.push(inner),
+            _ => {}
+        }
+    }
+    false
+}
+
 pub fn can_feed(producer: &TypeExpr, consumer: &TypeExpr) -> Compat {
+    // Unknown anywhere yields Unknown, never Exact/NeedsCheck (wave32:
+    // Unknown==Unknown was Exact, Proposal<Unknown>->Verified<Unknown>
+    // was NeedsCheck, contradicting the stated rule).
+    if contains_unknown(producer) || contains_unknown(consumer) {
+        return Compat::Unknown;
+    }
     if producer == consumer {
         return Compat::Exact;
     }
-    if matches!(producer, TypeExpr::Unknown) || matches!(consumer, TypeExpr::Unknown) {
-        return Compat::Unknown;
+    // Iterative Verified-stripping (was recursion).
+    let mut producer = producer;
+    loop {
+        match (producer, consumer) {
+            // Verified<T> source may feed a plain T target.
+            (TypeExpr::Verified(t), c)
+                if !matches!(c, TypeExpr::Verified(_) | TypeExpr::Proposal(_)) =>
+            {
+                if t.as_ref() == c {
+                    return Compat::Compatible;
+                }
+                producer = t;
+            }
+            _ => break,
+        }
     }
     match (producer, consumer) {
-        // Verified<T> source may feed a plain T target.
-        (TypeExpr::Verified(t), c)
-            if !matches!(c, TypeExpr::Verified(_) | TypeExpr::Proposal(_)) =>
-        {
-            if t.as_ref() == c {
-                Compat::Compatible
-            } else {
-                can_feed(t, c)
-            }
-        }
         // Proposal<T> -> Verified<T>: only via a check capability.
         (TypeExpr::Proposal(p), TypeExpr::Verified(v)) => {
             if p == v {
@@ -500,10 +532,25 @@ pub fn build_index(
 ) -> Result<Index, String> {
     let reg_rows: Vec<RegistryRow> = read_jsonl(registry_path)?;
     let draft_rows: Vec<DraftRow> = read_jsonl(drafts_path)?;
-    let drafts: BTreeMap<String, String> = draft_rows
-        .into_iter()
-        .filter_map(|d| d.contract.map(|c| (d.id, c)))
-        .collect();
+    // Blank ids are not identities; an empty draft contract is no
+    // contract (was: Typed with unknown I/O); duplicate drafts keep the
+    // last NON-EMPTY contract, mirroring the registry chain (wave32).
+    for row in &reg_rows {
+        if row.id.trim().is_empty() || row.id.len() > 512 {
+            return Err(format!("invalid registry id: {:?}", row.id));
+        }
+    }
+    let mut drafts: BTreeMap<String, String> = BTreeMap::new();
+    for d in draft_rows {
+        if d.id.trim().is_empty() || d.id.len() > 512 {
+            return Err(format!("invalid draft id: {:?}", d.id));
+        }
+        if let Some(c) = d.contract {
+            if !c.trim().is_empty() {
+                drafts.insert(d.id, c);
+            }
+        }
+    }
 
     // Fold the chain: last row wins; last non-empty contract kept.
     let raw_rows = reg_rows.len();
@@ -666,9 +713,35 @@ pub fn count_registry_rows(registry_path: &std::path::Path) -> Result<usize, Str
 // ---------------------------------------------------------------------------
 
 pub fn write_sqlite(index: &Index, path: &std::path::Path) -> Result<(), String> {
-    if path.exists() {
-        std::fs::remove_file(path).map_err(|e| format!("remove {}: {e}", path.display()))?;
+    // Validate BEFORE touching the destination: the old code deleted the
+    // existing file first, so a failing write destroyed it (wave32).
+    {
+        let mut seen = std::collections::BTreeSet::new();
+        for cap in &index.capabilities {
+            if !seen.insert(cap.id.as_str()) {
+                return Err(format!("duplicate capability id: {}", cap.id));
+            }
+        }
     }
+    let tmp_path = path.with_file_name(format!(
+        ".{}.tmp{}",
+        path.file_name().and_then(|s| s.to_str()).unwrap_or("index"),
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&tmp_path);
+    let result = write_sqlite_inner(index, &tmp_path);
+    match result {
+        Ok(()) => {
+            std::fs::rename(&tmp_path, path).map_err(|e| format!("rename {}: {e}", path.display()))
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            Err(e)
+        }
+    }
+}
+
+fn write_sqlite_inner(index: &Index, path: &std::path::Path) -> Result<(), String> {
     let mut conn =
         rusqlite::Connection::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     let tx = conn.transaction().map_err(|e| e.to_string())?;
@@ -712,7 +785,8 @@ pub fn write_sqlite(index: &Index, path: &std::path::Path) -> Result<(), String>
         )
         .map_err(|e| e.to_string())?;
         for (dir, ports) in [("in", &cap.inputs), ("out", &cap.outputs)] {
-            for p in ports {
+            let mut seen_ty = std::collections::BTreeSet::new();
+            for p in ports.iter().filter(|p| seen_ty.insert(p.ty.to_string())) {
                 tx.execute(
                     "INSERT INTO cap_ports VALUES(?1,?2,?3,?4)",
                     rusqlite::params![cap.id, dir, p.ty.to_string(), p.provenance],
@@ -720,7 +794,8 @@ pub fn write_sqlite(index: &Index, path: &std::path::Path) -> Result<(), String>
                 .map_err(|e| e.to_string())?;
             }
         }
-        for tag in &cap.problem_classes {
+        let mut seen_tag = std::collections::BTreeSet::new();
+        for tag in cap.problem_classes.iter().filter(|t| seen_tag.insert(*t)) {
             tx.execute(
                 "INSERT INTO cap_tags VALUES(?1,?2)",
                 rusqlite::params![cap.id, tag],
@@ -734,7 +809,8 @@ pub fn write_sqlite(index: &Index, path: &std::path::Path) -> Result<(), String>
             )
             .map_err(|e| e.to_string())?;
         }
-        for caution in &cap.cautions {
+        let mut seen_caution = std::collections::BTreeSet::new();
+        for caution in cap.cautions.iter().filter(|c| seen_caution.insert(*c)) {
             tx.execute(
                 "INSERT INTO cap_cautions VALUES(?1,?2,'')",
                 rusqlite::params![cap.id, caution],
@@ -857,14 +933,23 @@ pub fn load_sqlite(path: &std::path::Path) -> Result<Index, String> {
             contract_kind: match kind.as_str() {
                 "typed" => ContractKind::Typed,
                 "prose_only" => ContractKind::ProseOnly,
-                _ => ContractKind::Uncontracted,
+                "uncontracted" => ContractKind::Uncontracted,
+                other => return Err(format!("unknown contract_kind in db: {other}")),
             },
-            io_known: io_known != 0,
+            io_known: match io_known {
+                0 => false,
+                1 => true,
+                other => return Err(format!("invalid io_known in db: {other}")),
+            },
             inputs,
             outputs,
             problem_classes: tags,
             failure_conditions: failures,
-            failure_conditions_known: fail_known != 0,
+            failure_conditions_known: match fail_known {
+                0 => false,
+                1 => true,
+                other => return Err(format!("invalid failure_known in db: {other}")),
+            },
             cautions,
             registry_contract: reg_contract,
             limitations,
@@ -1018,6 +1103,33 @@ pub fn retrieve(index: &Index, q: &Query) -> Vec<Hit> {
         if in_grade == Compat::Incompatible {
             continue;
         }
+        // Input-side NeedsCheck (available Proposal<T> feeding a
+        // Verified<T> input) was returned bare with no check capability
+        // required or annotated, unlike the output side (wave32).
+        let mut via_check = via_check;
+        if in_grade == Compat::NeedsCheck {
+            let mut found: Option<String> = None;
+            for p in &cap.inputs {
+                if let TypeExpr::Verified(t) = &p.ty {
+                    if q.available_inputs
+                        .iter()
+                        .any(|a| can_feed(a, &p.ty) == Compat::NeedsCheck)
+                    {
+                        if let Some(chk) = index.checks_for(t).first() {
+                            found = Some(chk.id.clone());
+                        }
+                    }
+                }
+            }
+            match found {
+                Some(id) => {
+                    if via_check.is_none() {
+                        via_check = Some(id);
+                    }
+                }
+                None => continue,
+            }
+        }
         hits.push(Hit {
             id: cap.id.clone(),
             output_grade: out_grade,
@@ -1044,6 +1156,15 @@ pub fn retrieve(index: &Index, q: &Query) -> Vec<Hit> {
 // bytes may legitimately differ; the logical content may not).
 // ---------------------------------------------------------------------------
 
+fn dump_escape(s: &str) -> String {
+    // Field-boundary ambiguity: unescaped |, newline, comma let distinct
+    // indexes produce identical dumps (wave32).
+    s.replace('\\', "\\\\")
+        .replace('|', "\\|")
+        .replace('\n', "\\n")
+        .replace(',', "\\,")
+}
+
 pub fn canonical_dump(index: &Index) -> String {
     let mut out = String::new();
     let cov = &index.coverage;
@@ -1062,18 +1183,26 @@ pub fn canonical_dump(index: &Index) -> String {
         };
         // Canonical form: port and tag lists are sorted here so the dump
         // does not depend on extraction order vs storage order.
-        let mut ins: Vec<String> = cap.inputs.iter().map(|p| p.ty.to_string()).collect();
-        let mut outs: Vec<String> = cap.outputs.iter().map(|p| p.ty.to_string()).collect();
-        let mut tags: Vec<String> = cap.problem_classes.clone();
+        let mut ins: Vec<String> = cap
+            .inputs
+            .iter()
+            .map(|p| dump_escape(&p.ty.to_string()))
+            .collect();
+        let mut outs: Vec<String> = cap
+            .outputs
+            .iter()
+            .map(|p| dump_escape(&p.ty.to_string()))
+            .collect();
+        let mut tags: Vec<String> = cap.problem_classes.iter().map(|t| dump_escape(t)).collect();
         ins.sort();
         outs.sort();
         tags.sort();
         out.push_str(&format!(
             "{}|{}|{}|{}|io={}|in={}|out={}|tags={}|failures={}|cautions={}\n",
-            cap.id,
+            dump_escape(&cap.id),
             kind,
-            cap.state,
-            cap.name,
+            dump_escape(&cap.state),
+            dump_escape(&cap.name),
             cap.io_known as u8,
             ins.join(","),
             outs.join(","),

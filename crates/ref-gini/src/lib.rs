@@ -15,9 +15,11 @@ fn err(msg: impl Into<String>) -> OrganelleError {
 }
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("number array required"))?
-        .iter()
+    let a = v.as_array().ok_or_else(|| err("number array required"))?;
+    if a.len() > 1_000_000 {
+        return Err(err("values out of range"));
+    }
+    a.iter()
         .map(|x| {
             x.as_f64()
                 .filter(|f| f.is_finite())
@@ -61,10 +63,10 @@ pub fn gini_coefficient(values: &[f64]) -> Result<f64, OrganelleError> {
     }
     let mut xs: Vec<f64> = values.to_vec();
     xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    // Scale huge inputs so total/numerator cannot overflow to inf/NaN (JSON null);
+    // Scale extreme inputs so total/numerator cannot overflow/underflow;
     // gini is scale-invariant, ordinary magnitudes keep the exact original path.
     if let Some(max) = xs.last() {
-        if *max > 1e100 {
+        if *max > 1e100 || (*max > 0.0 && *max < 1e-100) {
             let m = *max;
             xs.iter_mut().for_each(|x| *x /= m);
         }
@@ -83,11 +85,16 @@ pub fn gini_coefficient(values: &[f64]) -> Result<f64, OrganelleError> {
     if !g.is_finite() {
         return Err(err("gini out of range"));
     }
-    Ok(g)
+    // Rounding can push equal-value inputs a hair below 0 (or past the
+    // (n-1)/n maximum); the coefficient's range is exact (wave32).
+    Ok(g.clamp(0.0, (n - 1.0) / n))
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "gini" => {
+            if !input.is_object() {
+                return Err(err("input object required"));
+            }
             let xs = f64_list(&input["values"])?;
             Ok(serde_json::json!({"gini": gini_coefficient(&xs)?, "n": xs.len()}))
         }

@@ -130,6 +130,35 @@ pub fn convert_v1(
         .get("steps")
         .and_then(Value::as_array)
         .ok_or_else(|| ConvertError::NotConvertible("spec has no steps array".into()))?;
+    // Mistyped extension shapes were silently ignored/defaulted (wave32).
+    if id.trim().is_empty() {
+        return Err(ConvertError::NotConvertible("spec id is blank".into()));
+    }
+    if steps.len() > 1024 {
+        return fail("steps", "steps capped at 1024");
+    }
+    if !ext.is_object() {
+        return Err(ConvertError::NotConvertible(
+            "x-louisiana extension is not an object".into(),
+        ));
+    }
+    for key in ["inputs", "outputs", "steps", "composition"] {
+        if let Some(v) = ext.get(key) {
+            if !v.is_object() {
+                return fail("x-louisiana", format!("`{key}` must be an object"));
+            }
+        }
+    }
+    if let Some(v) = ext.get("verification_obligations") {
+        if !v.is_array() {
+            return fail("x-louisiana", "`verification_obligations` must be an array");
+        }
+    }
+    if let Some(v) = ext.get("gates") {
+        if !v.is_array() {
+            return fail("x-louisiana", "`gates` must be an array");
+        }
+    }
 
     let mut report = ConversionReport::default();
 
@@ -177,17 +206,29 @@ pub fn convert_v1(
 
     // Composition (subworkflow) map: run-<stage> -> spec id.
     let mut subworkflows: BTreeMap<String, String> = BTreeMap::new();
-    if let Some(stages) = ext
-        .get("composition")
-        .and_then(|c| c.get("stages"))
-        .and_then(Value::as_array)
-    {
-        for st in stages {
-            if let (Some(stage), Some(spec_id)) = (
-                st.get("stage").and_then(Value::as_str),
-                st.get("spec_id").and_then(Value::as_str),
-            ) {
-                subworkflows.insert(format!("run-{stage}"), spec_id.to_string());
+    if let Some(comp) = ext.get("composition") {
+        if let Some(stages_v) = comp.get("stages") {
+            let stages = stages_v.as_array().ok_or_else(|| ConvertError::Failure {
+                where_: "composition".into(),
+                detail: "`stages` must be an array".into(),
+            })?;
+            for st in stages {
+                match (
+                    st.get("stage").and_then(Value::as_str),
+                    st.get("spec_id").and_then(Value::as_str),
+                ) {
+                    (Some(stage), Some(spec_id))
+                        if !stage.trim().is_empty() && !spec_id.trim().is_empty() =>
+                    {
+                        subworkflows.insert(format!("run-{stage}"), spec_id.to_string());
+                    }
+                    _ => {
+                        return fail(
+                            "composition",
+                            "stage entries need non-blank stage + spec_id",
+                        )
+                    }
+                }
             }
         }
     }
@@ -201,17 +242,34 @@ pub fn convert_v1(
     let mut step_kind: BTreeMap<String, String> = BTreeMap::new();
     let mut step_verifies: BTreeMap<String, String> = BTreeMap::new();
     for s in steps {
+        // Missing id/kind defaulted to "" and duplicate ids overwrote
+        // each other in these maps (wave32).
         let sid = s
             .get("id")
             .and_then(Value::as_str)
-            .unwrap_or_default()
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| ConvertError::Failure {
+                where_: "steps".into(),
+                detail: "every step needs a non-blank id".into(),
+            })?
             .to_string();
         let kind = s
             .get("kind")
             .and_then(Value::as_str)
-            .unwrap_or_default()
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| ConvertError::Failure {
+                where_: sid.clone(),
+                detail: "every step needs a non-blank kind".into(),
+            })?
             .to_string();
-        if let Some(v) = s.get("verifies").and_then(Value::as_str) {
+        if step_kind.contains_key(&sid) {
+            return fail(&sid, "duplicate step id");
+        }
+        if let Some(v) = s.get("verifies") {
+            let v = v.as_str().ok_or_else(|| ConvertError::Failure {
+                where_: sid.clone(),
+                detail: "`verifies` must be a string".into(),
+            })?;
             step_verifies.insert(sid.clone(), v.to_string());
         }
         step_kind.insert(sid.clone(), kind);

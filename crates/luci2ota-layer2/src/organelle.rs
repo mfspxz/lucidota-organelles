@@ -57,7 +57,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         // Row 172: v1 (+x-louisiana extension) -> v2 conversion.
         "workflow_convert" => {
             let spec = input.get("spec").ok_or_else(|| err("spec required"))?;
-            let budget = input["proposal_token_budget"].as_u64().unwrap_or(0);
+            let budget = match input.get("proposal_token_budget") {
+                None => 0,
+                Some(v) => v
+                    .as_u64()
+                    .ok_or_else(|| err("proposal_token_budget must be u64"))?,
+            };
             let (v2, report) =
                 crate::convert::convert_v1(spec, budget).map_err(|e| err(e.to_string()))?;
             Ok(json!({
@@ -75,16 +80,26 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "ontology_compile" => {
             let compiled =
                 CompiledOntology::compile(&preset(input)?).map_err(|e| err(e.to_string()))?;
-            let checks: Vec<Value> = input["check_terms"]
-                .as_array()
-                .map(|a| {
+            // Non-string check_terms were silently dropped and >256
+            // silently truncated (wave32).
+            let checks: Vec<Value> = match input.get("check_terms") {
+                None => Vec::new(),
+                Some(v) => {
+                    let a = v
+                        .as_array()
+                        .ok_or_else(|| err("check_terms array required"))?;
+                    if a.len() > 256 {
+                        return Err(err("check_terms capped at 256"));
+                    }
                     a.iter()
-                        .filter_map(|t| t.as_str())
-                        .take(256)
-                        .map(|t| json!({"term": t, "member": compiled.contains_exact(t)}))
-                        .collect()
-                })
-                .unwrap_or_default();
+                        .map(|t| {
+                            t.as_str()
+                                .map(|t| json!({"term": t, "member": compiled.contains_exact(t)}))
+                                .ok_or_else(|| err("check_terms must be strings"))
+                        })
+                        .collect::<Result<_, _>>()?
+                }
+            };
             Ok(json!({
                 "label": compiled.label,
                 "public_warning": compiled.public_warning,

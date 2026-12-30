@@ -51,6 +51,12 @@ pub enum GraphError {
     UnknownNode(String),
     #[error("duplicate node `{0}` rejected: provenance/verdict must not be silently overwritten")]
     DuplicateNode(String),
+    #[error(
+        "invalid node/edge `{0}`: blank/oversized id or label, or duplicate/oversized evidence"
+    )]
+    Invalid(String),
+    #[error("duplicate edge `{0}` rejected: contradictions must not double-count")]
+    DuplicateEdge(String),
 }
 
 /// Deterministic, zero-syscall provenance memory graph.
@@ -71,6 +77,20 @@ impl ProvenanceGraph {
         node: KnowledgeNode,
     ) -> Result<(), GraphError> {
         ontology.require_term(&node.ontology_term)?;
+        if node.id.trim().is_empty()
+            || node.id.len() > 256
+            || node.label.trim().is_empty()
+            || node.label.len() > 4096
+            || node.evidence_ids.len() > 1024
+            || node
+                .evidence_ids
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                != node.evidence_ids.len()
+        {
+            return Err(GraphError::Invalid(node.id));
+        }
         if node.evidence_ids.is_empty() {
             return Err(GraphError::MissingProvenance(node.id));
         }
@@ -82,6 +102,26 @@ impl ProvenanceGraph {
     }
 
     pub fn insert_edge(&mut self, edge: KnowledgeEdge) -> Result<(), GraphError> {
+        if edge.evidence_ids.len() > 1024
+            || edge
+                .evidence_ids
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                != edge.evidence_ids.len()
+        {
+            return Err(GraphError::Invalid(format!("{}->{}", edge.from, edge.to)));
+        }
+        if self
+            .edges
+            .iter()
+            .any(|e| e.from == edge.from && e.to == edge.to && e.kind == edge.kind)
+        {
+            return Err(GraphError::DuplicateEdge(format!(
+                "{}->{}",
+                edge.from, edge.to
+            )));
+        }
         if edge.evidence_ids.is_empty() {
             return Err(GraphError::MissingProvenance(format!(
                 "{}->{}",

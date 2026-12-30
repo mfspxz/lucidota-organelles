@@ -178,9 +178,16 @@ impl WorkflowSpec {
                 StepKind::ModelProposal => 2,
             };
             push_digest_field(&mut buf, &kind_tag.to_le_bytes());
+            // Presence byte: None and Some("") encoded identically, so
+            // distinct specs shared a digest (wave32). NOTE: this changes
+            // every spec digest vs the pre-wave32 encoding.
             match &step.verifies {
-                Some(target) => push_digest_field(&mut buf, target.as_bytes()),
-                None => push_digest_field(&mut buf, &[]),
+                Some(target) => {
+                    let mut field = vec![1u8];
+                    field.extend_from_slice(target.as_bytes());
+                    push_digest_field(&mut buf, &field);
+                }
+                None => push_digest_field(&mut buf, &[0u8]),
             }
         }
         ContentDigest::hash_domain(b"luci2ota.workflow-spec.v1", &buf)
@@ -253,8 +260,14 @@ impl WorkflowSpec {
         &self,
         policy: &WorkflowPolicy,
     ) -> Result<WorkflowValidationRecord, WorkflowError> {
-        if self.steps.is_empty() {
+        if self.steps.is_empty() || self.id.trim().is_empty() {
             return Err(WorkflowError::EmptyWorkflow(self.id.clone()));
+        }
+        if self.steps.iter().any(|s| s.id.trim().is_empty()) {
+            return Err(WorkflowError::DuplicateStepId {
+                workflow: self.id.clone(),
+                step_id: String::new(),
+            });
         }
 
         // Step ids must be unique.

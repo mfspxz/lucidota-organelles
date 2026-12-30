@@ -11,8 +11,14 @@ fn err(msg: impl Into<String>) -> OrganelleError {
 }
 
 /// Mann–Whitney AUC with average ranks for ties. NaN when either side is empty.
+pub const MAX_SIDE: usize = 1_000_000;
 pub fn auc_mann_whitney(pos: &[f64], neg: &[f64]) -> f64 {
     if pos.is_empty() || neg.is_empty() {
+        return f64::NAN;
+    }
+    // Non-finite scores: NaN tie-grouping never advanced (infinite loop)
+    // and inf produced a fake finite AUC. Undefined -> NaN (wave32).
+    if pos.iter().chain(neg.iter()).any(|x| !x.is_finite()) {
         return f64::NAN;
     }
     let mut all: Vec<(f64, bool)> = Vec::with_capacity(pos.len() + neg.len());
@@ -26,7 +32,7 @@ pub fn auc_mann_whitney(pos: &[f64], neg: &[f64]) -> f64 {
     let mut rank_sum_pos = 0f64;
     let mut i = 0usize;
     while i < all.len() {
-        let mut j = i;
+        let mut j = i + 1;
         while j < all.len() && all[j].0 == all[i].0 {
             j += 1;
         }
@@ -45,12 +51,31 @@ pub fn auc_mann_whitney(pos: &[f64], neg: &[f64]) -> f64 {
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "auc" => {
+            if !input.is_object() {
+                return Err(err("input object required"));
+            }
             let get = |k: &str| -> Result<Vec<f64>, OrganelleError> {
-                input[k]
+                let a = input[k]
                     .as_array()
-                    .ok_or_else(|| err(format!("{k} required")))?
-                    .iter()
+                    .ok_or_else(|| err(format!("{k} required")))?;
+                if a.len() > MAX_SIDE {
+                    return Err(err(format!("{k} out of range")));
+                }
+                a.iter()
                     .map(|v| {
+                        // Integers beyond 2^53 round through f64 and can
+                        // silently become ties; reject (float form of a
+                        // representable value stays accepted).
+                        if let Some(u) = v.as_u64() {
+                            if u > (1u64 << 53) {
+                                return Err(err("integer beyond exact f64 range"));
+                            }
+                        }
+                        if let Some(i) = v.as_i64() {
+                            if i.unsigned_abs() > (1u64 << 53) {
+                                return Err(err("integer beyond exact f64 range"));
+                            }
+                        }
                         v.as_f64()
                             .filter(|x| x.is_finite())
                             .ok_or_else(|| err("finite numbers required"))

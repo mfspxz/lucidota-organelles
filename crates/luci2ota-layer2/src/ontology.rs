@@ -201,6 +201,9 @@ impl CompiledOntology {
                 })
             }
             OntologyPreset::Custom { name, terms } => {
+                if name.trim().is_empty() || name.len() > 128 {
+                    return Err(OntologyError::InvalidTermSyntax);
+                }
                 let set = validate_term_list(terms)?;
                 if set.is_empty() {
                     return Err(OntologyError::EmptyOntology);
@@ -279,12 +282,23 @@ fn extract_ring(
 }
 
 fn validate_term_list(terms: &[String]) -> Result<BTreeSet<String>, OntologyError> {
+    if terms.len() > 10_000 {
+        return Err(OntologyError::InvalidTermSyntax);
+    }
     let mut set = BTreeSet::new();
     for t in terms {
-        if t.trim().is_empty() || t != t.trim() {
+        if t.trim().is_empty()
+            || t != t.trim()
+            || t.len() > 128
+            || t.chars().any(|c| c.is_control())
+        {
             return Err(OntologyError::InvalidTermSyntax);
         }
-        set.insert(t.clone());
+        // Duplicates were silently deduped, evading the 25-term ring
+        // budget (26 entries -> 25 unique passed) (wave32).
+        if !set.insert(t.clone()) {
+            return Err(OntologyError::InvalidTermSyntax);
+        }
     }
     Ok(set)
 }

@@ -77,23 +77,34 @@ impl Graph {
         hex_encode(&h.finalize())
     }
 }
+pub const MAX_EDGES: usize = 1_000_000;
 fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
+    if !input.is_object() {
+        return Err(err("input object required"));
+    }
     let n = input["n"].as_u64().ok_or_else(|| err("n required"))? as usize;
     if n > 1_000_000 {
         return Err(err("n out of range"));
     }
-    let mut edges: Vec<(u32, u32, u8)> = Vec::new();
-    for e in input["edges"]
+    let edge_arr = input["edges"]
         .as_array()
-        .ok_or_else(|| err("edges required"))?
-    {
+        .ok_or_else(|| err("edges required"))?;
+    if edge_arr.len() > MAX_EDGES {
+        return Err(err("edges out of range"));
+    }
+    let mut edges: Vec<(u32, u32, u8)> = Vec::new();
+    for e in edge_arr {
         let a = e
             .as_array()
             .filter(|a| a.len() == 2 || a.len() == 3)
             .ok_or_else(|| err("edge must be [a,b] or [a,b,pred]"))?;
         let (x, y) = (a[0].as_u64(), a[1].as_u64());
+        // Present pred must be an exact u8: mistyped/truncated values were
+        // silently defaulted to 0 / wrapped modulo 256 (wave32).
         let p = if a.len() == 3 {
-            a[2].as_u64().unwrap_or(0) as u8
+            a[2].as_u64()
+                .filter(|p| *p <= 255)
+                .ok_or_else(|| err("pred must be integer 0..=255"))? as u8
         } else {
             0
         };
@@ -108,18 +119,44 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
     }
     edges.sort_unstable();
     edges.dedup();
-    let types: Vec<u8> = input["node_types"]
-        .as_array()
-        .map(|a| a.iter().map(|v| v.as_u64().unwrap_or(0) as u8).collect())
-        .unwrap_or_default();
-    let ids: Vec<String> = input["node_ids"]
-        .as_array()
-        .map(|a| {
+    // Present node_types/node_ids must be exact-length typed arrays;
+    // absent keeps the historical defaults (type 0, id = index).
+    let types: Vec<u8> = match input.get("node_types") {
+        None => Vec::new(),
+        Some(v) => {
+            let a = v
+                .as_array()
+                .ok_or_else(|| err("node_types array required"))?;
+            if a.len() != n {
+                return Err(err("node_types length must equal n"));
+            }
             a.iter()
-                .map(|v| v.as_str().unwrap_or("").to_string())
-                .collect()
-        })
-        .unwrap_or_default();
+                .map(|v| {
+                    v.as_u64()
+                        .filter(|t| *t <= 255)
+                        .map(|t| t as u8)
+                        .ok_or_else(|| err("node_types must be integers 0..=255"))
+                })
+                .collect::<Result<_, _>>()?
+        }
+    };
+    let ids: Vec<String> = match input.get("node_ids") {
+        None => Vec::new(),
+        Some(v) => {
+            let a = v.as_array().ok_or_else(|| err("node_ids array required"))?;
+            if a.len() != n {
+                return Err(err("node_ids length must equal n"));
+            }
+            a.iter()
+                .map(|v| {
+                    v.as_str()
+                        .filter(|s| s.len() <= 256)
+                        .map(|s| s.to_string())
+                        .ok_or_else(|| err("node_ids must be strings <=256 bytes"))
+                })
+                .collect::<Result<_, _>>()?
+        }
+    };
     let nodes = (0..n)
         .map(|i| NodeMeta {
             id: ids.get(i).cloned().unwrap_or_else(|| i.to_string()),
@@ -128,14 +165,25 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
             status: String::new(),
         })
         .collect();
-    let type_names: Vec<String> = input["type_names"]
-        .as_array()
-        .map(|a| {
+    let type_names: Vec<String> = match input.get("type_names") {
+        None => vec!["?".to_string()],
+        Some(v) => {
+            let a = v
+                .as_array()
+                .ok_or_else(|| err("type_names array required"))?;
+            if a.len() > 256 {
+                return Err(err("type_names out of range"));
+            }
             a.iter()
-                .map(|v| v.as_str().unwrap_or("?").to_string())
-                .collect()
-        })
-        .unwrap_or_else(|| vec!["?".to_string()]);
+                .map(|v| {
+                    v.as_str()
+                        .filter(|s| s.len() <= 256)
+                        .map(|s| s.to_string())
+                        .ok_or_else(|| err("type_names must be strings <=256 bytes"))
+                })
+                .collect::<Result<_, _>>()?
+        }
+    };
     let mut und_typed: Vec<Vec<(u32, u8)>> = vec![Vec::new(); n];
     for &(s, o, p) in &edges {
         und_typed[s as usize].push((o, p));
@@ -296,6 +344,9 @@ fn undirected_pairs(g: &Graph) -> Vec<(u32, u32, u8)> {
     let mut seen = std::collections::HashSet::new();
     let mut pairs = Vec::new();
     for &(s, o, p) in &g.edges {
+        if s == o || (s as usize) >= g.n_nodes() || (o as usize) >= g.n_nodes() {
+            continue; // inconsistent public Graph: never index out of range
+        }
         let (a, b) = if s < o { (s, o) } else { (o, s) };
         if seen.insert((a, b)) {
             pairs.push((a, b, p));
@@ -626,17 +677,27 @@ pub fn predict(g: &Graph, seed: u64, date: &str, run_id: &str) -> Vec<PredictedL
     out
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    // Unknown op answers not_found before parsing the payload (wave32).
+    if !matches!(op, "scores" | "candidates" | "evaluate" | "predict") {
+        return Err(OrganelleError::not_found(format!("unknown op {op}")));
+    }
     let g = graph_from_input(input)?;
-    let seed = input["seed"].as_u64().unwrap_or(0x5EED);
+    let seed = match input.get("seed") {
+        None => 0x5EED,
+        Some(v) => v.as_u64().ok_or_else(|| err("seed must be u64"))?,
+    };
     match op {
         "scores" => {
             let pairs = undirected_pairs(&g);
             let adj = build_adj(g.n_nodes(), &pairs);
             let mut out = Vec::new();
-            for p in input["pairs"]
+            let pair_arr = input["pairs"]
                 .as_array()
-                .ok_or_else(|| err("pairs required"))?
-            {
+                .ok_or_else(|| err("pairs required"))?;
+            if pair_arr.len() > 10_000 {
+                return Err(err("pairs out of range"));
+            }
+            for p in pair_arr {
                 let a = p
                     .as_array()
                     .filter(|a| a.len() == 2)
@@ -644,7 +705,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 let (x, y) = (a[0].as_u64(), a[1].as_u64());
                 match (x, y) {
                     (Some(x), Some(y))
-                        if (x as usize) < g.n_nodes() && (y as usize) < g.n_nodes() =>
+                        if x != y && (x as usize) < g.n_nodes() && (y as usize) < g.n_nodes() =>
                     {
                         let (cn, aa, ra, ncn) = scores(&adj, x as usize, y as usize);
                         out.push(serde_json::json!({"a": x, "b": y, "cn": cn,
@@ -662,7 +723,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let mut rng = Rng::new(seed);
             let (mut cands, skipped, truncated) = candidates(&adj, &mut rng);
             cands.sort_unstable();
-            let sample_cap = input["sample_cap"].as_u64().unwrap_or(20) as usize;
+            let sample_cap = match input.get("sample_cap") {
+                None => 20usize,
+                Some(v) => v
+                    .as_u64()
+                    .filter(|c| *c <= 10_000)
+                    .ok_or_else(|| err("sample_cap must be integer 0..=10000"))?
+                    as usize,
+            };
             let sample: Vec<Value> = cands
                 .iter()
                 .take(sample_cap)
@@ -673,13 +741,33 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "evaluate" => {
             let ev = evaluate(&g, seed);
+            // No held-out positives at all: evaluation is meaningless and
+            // AUC serialized as JSON null; reject (wave32). Held-out
+            // positives that never reach candidates keep the historical
+            // result, with auc_defined=false labelling the null AUC.
+            if ev.n_held_out == 0 {
+                return Err(err("evaluate undefined: no held-out positives"));
+            }
+            let auc_defined = ev.models.iter().all(|m| m.auc.is_finite());
             let mut v = serde_json::to_value(&ev).unwrap();
+            if let Some(o) = v.as_object_mut() {
+                o.insert("auc_defined".to_string(), serde_json::json!(auc_defined));
+            }
             v.as_object_mut().map(|o| o.remove("seconds"));
             Ok(v)
         }
         "predict" => {
-            let date = input["date"].as_str().unwrap_or("unspecified");
-            let run_id = input["run_id"].as_str().unwrap_or("unspecified");
+            let opt_str = |k: &str| -> Result<&str, OrganelleError> {
+                match input.get(k) {
+                    None => Ok("unspecified"),
+                    Some(v) => v
+                        .as_str()
+                        .filter(|s| s.len() <= 64)
+                        .ok_or_else(|| err(format!("{k} must be string <=64 bytes"))),
+                }
+            };
+            let date = opt_str("date")?;
+            let run_id = opt_str("run_id")?;
             let preds = predict(&g, seed, date, run_id);
             Ok(
                 serde_json::json!({"predictions": serde_json::to_value(&preds).unwrap(),

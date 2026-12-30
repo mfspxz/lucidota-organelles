@@ -45,7 +45,21 @@ fn with_index<T>(
     let registry = input["registry_rows"]
         .as_array()
         .ok_or_else(|| err("registry_rows array required"))?;
-    let drafts = input["draft_rows"].as_array().cloned().unwrap_or_default();
+    // Present-but-mistyped draft_rows silently became empty (wave32).
+    let drafts = match input.get("draft_rows") {
+        None => Vec::new(),
+        Some(v) => v
+            .as_array()
+            .cloned()
+            .ok_or_else(|| err("draft_rows array required"))?,
+    };
+    if registry
+        .iter()
+        .chain(drafts.iter())
+        .any(|r| r.to_string().len() > 65_536)
+    {
+        return Err(err("row capped at 64KiB"));
+    }
     if registry.len() > 4096 || drafts.len() > 4096 {
         return Err(err("rows capped at 4096 each"));
     }
@@ -74,11 +88,17 @@ fn with_index<T>(
 fn query_of(input: &Value) -> Result<Query, OrganelleError> {
     let required_output = parse_type(input, "required_output")?;
     let mut available_inputs = Vec::new();
-    for t in input["available_inputs"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-    {
+    let avail = match input.get("available_inputs") {
+        None => Vec::new(),
+        Some(v) => v
+            .as_array()
+            .cloned()
+            .ok_or_else(|| err("available_inputs array required"))?,
+    };
+    if avail.len() > 64 {
+        return Err(err("available_inputs capped at 64"));
+    }
+    for t in avail {
         available_inputs.push(
             TypeExpr::parse(
                 t.as_str()
@@ -87,8 +107,18 @@ fn query_of(input: &Value) -> Result<Query, OrganelleError> {
             .map_err(err)?,
         );
     }
+    // Mistyped problem_class silently widened the query to all classes.
+    let problem_class = match input.get("problem_class") {
+        None => None,
+        Some(v) => Some(
+            v.as_str()
+                .filter(|s| s.len() <= 128)
+                .ok_or_else(|| err("problem_class must be string <=128 bytes"))?
+                .to_string(),
+        ),
+    };
     Ok(Query {
-        problem_class: input["problem_class"].as_str().map(|s| s.to_string()),
+        problem_class,
         required_output,
         available_inputs,
     })
@@ -132,7 +162,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             })
         }
         "sqlite_roundtrip" => {
-            let tag = input["tag"].as_str().unwrap_or("").to_string();
+            let tag = match input.get("tag") {
+                None => String::new(),
+                Some(v) => v
+                    .as_str()
+                    .filter(|s| s.len() <= 128)
+                    .ok_or_else(|| err("tag must be string <=128 bytes"))?
+                    .to_string(),
+            };
             with_index(input, |index, dir| {
                 let db = dir.join("index.sqlite");
                 write_sqlite(index, &db).map_err(err)?;
