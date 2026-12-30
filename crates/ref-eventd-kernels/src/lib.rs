@@ -62,9 +62,11 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("string array required"))?
-        .iter()
+    let a = v.as_array().ok_or_else(|| err("string array required"))?;
+    if a.len() > 100_000 {
+        return Err(err("string array capped at 100000"));
+    }
+    a.iter()
         .map(|x| {
             x.as_str()
                 .map(String::from)
@@ -72,6 +74,10 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
         })
         .collect()
 }
+fn ident_ok(s: &str) -> bool {
+    s.chars().count() <= 4096 && !s.chars().any(|c| c.is_control())
+}
+
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
     input[key]
@@ -161,14 +167,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // ledger_task chunk: complete lines only, pattern substring,
             // source_key ledger:{path}:{line_off}. Faithful quirk: empty
             // and pattern-mismatch lines do NOT advance line_off.
-            let data = text_of(input, "data")?;
-            if data.chars().count() > 1_000_000 {
-                return Err(err("data too large"));
-            }
             let mut off = usize::try_from(opt_u64(input, "offset", 0)?)
                 .map_err(|_| err("offset too large"))?;
             let pattern = opt_str(input, "pattern", "")?;
             let path = opt_str(input, "path", "")?;
+            if !ident_ok(pattern) || !ident_ok(path) {
+                return Err(err("pattern/path must be <=4096 chars, no control"));
+            }
+            let data = text_of(input, "data")?;
+            if data.chars().count() > 1_000_000 {
+                return Err(err("data too large"));
+            }
             let len = data.len();
             let mut rotated = false;
             if len < off {
@@ -245,9 +254,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 return Err(err("fire_on_exit must be unique"));
             }
             if input.get("prev_hash").is_some() {
-                opt_str(input, "prev_hash", "")?;
+                let prev = opt_str(input, "prev_hash", "")?;
+                if !ident_ok(prev) {
+                    return Err(err("prev_hash must be <=4096 chars, no control"));
+                }
             }
             let on_change = opt_bool(input, "on_change_only", false)?;
+            let emit_kind = opt_str(input, "emit_kind", "watch.fired")?;
+            if emit_kind.trim().is_empty() || emit_kind.trim() != emit_kind || !ident_ok(emit_kind)
+            {
+                return Err(err("emit_kind must be non-blank"));
+            }
             let output = text_of(input, "output")?;
             if output.chars().count() > 1_000_000 {
                 return Err(err("output too large"));
@@ -267,10 +284,6 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if code != 0 && !fire_on_exit.contains(&code) && !on_change {
                 fire = true;
             }
-            let emit_kind = opt_str(input, "emit_kind", "watch.fired")?;
-            if emit_kind.trim().is_empty() || emit_kind.trim() != emit_kind {
-                return Err(err("emit_kind must be non-blank"));
-            }
             let kind = if code != 0 && !fire_on_exit.contains(&code) {
                 "watch.error"
             } else {
@@ -283,7 +296,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             check_fields(input, &["paths", "ignore_dirs"])?;
             let ignore = str_list(&input["ignore_dirs"])?;
             if ignore.len() > 100_000
-                || ignore.iter().any(|d| d.trim().is_empty() || d.trim() != d)
+                || ignore
+                    .iter()
+                    .any(|d| d.trim().is_empty() || d.trim() != d || !ident_ok(d))
                 || ignore
                     .iter()
                     .collect::<std::collections::HashSet<_>>()
@@ -293,12 +308,18 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 return Err(err("ignore_dirs entries must be non-blank unpadded unique"));
             }
             let paths = str_list(&input["paths"])?;
-            if paths.len() > 100_000 || paths.iter().any(|p| p.trim().is_empty() || p.trim() != p) {
+            if paths.len() > 100_000
+                || paths
+                    .iter()
+                    .any(|p| p.trim().is_empty() || p.trim() != p || !ident_ok(p))
+            {
                 return Err(err("paths entries must be non-blank unpadded"));
             }
+            let ignore_set: std::collections::HashSet<&str> =
+                ignore.iter().map(String::as_str).collect();
             let skip = paths
                 .iter()
-                .any(|p| p.split('/').any(|c| ignore.iter().any(|d| d == c)));
+                .any(|p| p.split('/').any(|c| ignore_set.contains(c)));
             Ok(serde_json::json!({"skip": skip}))
         }
         "effective" => {
@@ -317,11 +338,11 @@ pub fn manifest() -> OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "eventd-kernels".to_string(), codon: "ek".to_string(),
         version: "1.0.0".to_string(), description: "Reference eventd watch kernels: debounce, ledger tail, interval change (eventd/src/main.rs port)".to_string(),
-        contracts: vec![Contract { op: "debounce_sim".to_string(), description: "Quiet-period debounce + cooldown simulation".to_string(), input_schema: serde_json::json!({"type":"object","required":["events_ms", "debounce_secs"]}), mutation_class: None, required_capability: None },
-Contract { op: "ledger_chunk".to_string(), description: "Byte-offset ledger tail chunk processing".to_string(), input_schema: serde_json::json!({"type":"object","required":["data", "offset", "pattern", "path"]}), mutation_class: None, required_capability: None },
-Contract { op: "interval_decision".to_string(), description: "Interval fire decision incl. change hash".to_string(), input_schema: serde_json::json!({"type":"object","required":["code", "output"]}), mutation_class: None, required_capability: None },
-Contract { op: "ignore_filter".to_string(), description: "Ignore-dir path filter".to_string(), input_schema: serde_json::json!({"type":"object","required":["paths", "ignore_dirs"]}), mutation_class: None, required_capability: None },
-Contract { op: "effective".to_string(), description: "Debounce/interval floors".to_string(), input_schema: serde_json::json!({"type":"object","required":[]}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "debounce_sim".to_string(), description: "Quiet-period debounce + cooldown simulation".to_string(), input_schema: serde_json::json!({"type":"object","required":["events_ms"],"additionalProperties":false,"properties":{"events_ms":{"type":"array","maxItems":100000},"debounce_secs":{"type":"integer","minimum":0}}}), mutation_class: None, required_capability: None },
+Contract { op: "ledger_chunk".to_string(), description: "Byte-offset ledger tail chunk processing".to_string(), input_schema: serde_json::json!({"type":"object","required":["data"],"additionalProperties":false,"properties":{"data":{"type":"string","maxLength":1000000},"offset":{"type":"integer","minimum":0},"pattern":{"type":"string","maxLength":4096},"path":{"type":"string","maxLength":4096}}}), mutation_class: None, required_capability: None },
+Contract { op: "interval_decision".to_string(), description: "Interval fire decision incl. change hash".to_string(), input_schema: serde_json::json!({"type":"object","required":["output"],"additionalProperties":false,"properties":{"code":{"type":"integer"},"fire_on_exit":{"type":"array","maxItems":100000},"on_change_only":{"type":"boolean"},"output":{"type":"string","maxLength":1000000},"prev_hash":{"type":"string","maxLength":4096},"emit_kind":{"type":"string","maxLength":4096}}}), mutation_class: None, required_capability: None },
+Contract { op: "ignore_filter".to_string(), description: "Ignore-dir path filter".to_string(), input_schema: serde_json::json!({"type":"object","required":["paths","ignore_dirs"],"additionalProperties":false,"properties":{"paths":{"type":"array","maxItems":100000},"ignore_dirs":{"type":"array","maxItems":100000}}}), mutation_class: None, required_capability: None },
+Contract { op: "effective".to_string(), description: "Debounce/interval floors".to_string(), input_schema: serde_json::json!({"type":"object","required":[],"additionalProperties":false,"properties":{"debounce_secs":{"type":"integer","minimum":0},"every_secs":{"type":"integer","minimum":0}}}), mutation_class: None, required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly,
             declared_valence: Valence::Proven, required_capability: None,
             granted_capabilities: vec![] },

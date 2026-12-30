@@ -15,22 +15,33 @@ fn err(msg: impl Into<String>) -> OrganelleError {
 }
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("number array required"))?
-        .iter()
-        .map(|x| {
-            x.as_f64()
-                .filter(|f| f.is_finite())
-                .ok_or_else(|| err("finite numbers required"))
-        })
+    let a = v.as_array().ok_or_else(|| err("number array required"))?;
+    if a.len() > 1_000_000 {
+        return Err(err("dimension capped at 1000000"));
+    }
+    a.iter()
+        .map(|x| exact_f64(x).ok_or_else(|| err("finite numbers required")))
         .collect()
 }
+fn exact_f64(x: &Value) -> Option<f64> {
+    // Integers beyond 2^53 in magnitude round through as_f64; reject
+    // rather than silently change the caller's value. Compare the
+    // integer magnitude before conversion (wave72 lesson).
+    if let Some(u) = x.as_u64() {
+        if u > 9_007_199_254_740_992 {
+            return None;
+        }
+    } else if let Some(i) = x.as_i64() {
+        if i.unsigned_abs() > 9_007_199_254_740_992 {
+            return None;
+        }
+    }
+    x.as_f64().filter(|f| f.is_finite())
+}
+
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
-        .as_f64()
-        .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+    exact_f64(&input[key]).ok_or_else(|| err(format!("{key} required (finite number)")))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -243,21 +254,18 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "update" => {
             check_keys(input, &["weights", "x", "target", "mu", "eps"])?;
+            let mu = num_or(input, "mu", 0.5)?;
+            let eps = num_or(input, "eps", 1e-9)?;
+            let target = num(input, "target")?;
             let weights = f64_list(&input["weights"])?;
-            let (w, e) = update(
-                &weights,
-                &f64_list(&input["x"])?,
-                num(input, "target")?,
-                num_or(input, "mu", 0.5)?,
-                num_or(input, "eps", 1e-9)?,
-            )?;
+            let (w, e) = update(&weights, &f64_list(&input["x"])?, target, mu, eps)?;
             Ok(serde_json::json!({"weights": w, "error": e}))
         }
         "train" => {
             check_keys(input, &["weights", "samples", "mu", "eps"])?;
-            let weights = f64_list(&input["weights"])?;
             let mu = num_or(input, "mu", 0.5)?;
             let eps = num_or(input, "eps", 1e-9)?;
+            let weights = f64_list(&input["weights"])?;
             let samples = input["samples"]
                 .as_array()
                 .ok_or_else(|| err("samples array required"))?;
@@ -271,9 +279,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .as_array()
                     .filter(|a| a.len() == 2)
                     .ok_or_else(|| err("sample must be [x, target]"))?;
-                let target = pair[1]
-                    .as_f64()
-                    .filter(|f| f.is_finite())
+                let target = exact_f64(&pair[1])
                     .ok_or_else(|| err("sample target must be a finite number"))?;
                 let (nw, e) = update(&w, &f64_list(&pair[0])?, target, mu, eps)?;
                 w = nw;
@@ -298,21 +304,21 @@ pub fn manifest() -> OrganelleManifest {
                 op: "predict".to_string(),
                 description: "Dot product weights . x (equal non-zero lengths required)"
                     .to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["weights", "x"]}),
+                input_schema: serde_json::json!({"type":"object","required":["weights","x"],"additionalProperties":false,"properties":{"weights":{"type":"array","maxItems":1000000},"x":{"type":"array","maxItems":1000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "update".to_string(),
                 description: "One NLMS update; returns next weights and error".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["weights", "x", "target"]}),
+                input_schema: serde_json::json!({"type":"object","required":["weights","x","target"],"additionalProperties":false,"properties":{"weights":{"type":"array","maxItems":1000000},"x":{"type":"array","maxItems":1000000},"target":{"type":"number"},"mu":{"type":"number"},"eps":{"type":"number"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "train".to_string(),
                 description: "Iterated update over samples [[x, target], ...]".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["weights", "samples"]}),
+                input_schema: serde_json::json!({"type":"object","required":["weights","samples"],"additionalProperties":false,"properties":{"weights":{"type":"array","maxItems":1000000},"samples":{"type":"array","maxItems":100000},"mu":{"type":"number"},"eps":{"type":"number"}}}),
                 mutation_class: None,
                 required_capability: None,
             },

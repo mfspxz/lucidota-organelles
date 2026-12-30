@@ -25,7 +25,10 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     Ok(())
 }
 fn ident(s: &str) -> bool {
-    !s.trim().is_empty() && s.trim() == s
+    !s.trim().is_empty()
+        && s.trim() == s
+        && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control())
 }
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
@@ -65,9 +68,11 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("string array required"))?
-        .iter()
+    let a = v.as_array().ok_or_else(|| err("string array required"))?;
+    if a.len() > 100_000 {
+        return Err(err("string array capped at 100000"));
+    }
+    a.iter()
         .map(|x| {
             x.as_str()
                 .map(String::from)
@@ -117,7 +122,7 @@ fn validate_finding(f: &Value) -> Result<(usize, &str), String> {
     let obj = f.as_object().ok_or("finding must be an object")?;
     for k in obj.keys() {
         if !["violations", "verdict"].contains(&k.as_str()) {
-            return Err(format!("unknown finding field {k}"));
+            return Err("unknown finding field".to_string());
         }
     }
     let violations = obj
@@ -129,7 +134,7 @@ fn validate_finding(f: &Value) -> Result<(usize, &str), String> {
         .and_then(Value::as_str)
         .ok_or("verdict string required")?;
     if !matches!(verdict, "CLEAN" | "VIOLATIONS_FOUND" | "PARSE_ERROR") {
-        return Err(format!("unknown verdict {verdict}"));
+        return Err("unknown verdict".to_string());
     }
     if verdict == "CLEAN" && !violations.is_empty() {
         return Err("CLEAN verdict with violations".to_string());
@@ -144,7 +149,7 @@ fn validate_finding(f: &Value) -> Result<(usize, &str), String> {
         let v = v.as_object().ok_or("violation must be an object")?;
         for k in v.keys() {
             if !["law", "line", "detail"].contains(&k.as_str()) {
-                return Err(format!("unknown violation field {k}"));
+                return Err("unknown violation field".to_string());
             }
         }
         let law = v
@@ -152,7 +157,7 @@ fn validate_finding(f: &Value) -> Result<(usize, &str), String> {
             .and_then(Value::as_str)
             .ok_or("law string required")?;
         if !LAWS.contains(&law) {
-            return Err(format!("unknown law {law}"));
+            return Err("unknown law".to_string());
         }
         match v.get("line") {
             Some(Value::Null) => {}
@@ -160,7 +165,7 @@ fn validate_finding(f: &Value) -> Result<(usize, &str), String> {
             _ => return Err("line must be a non-negative integer or null".to_string()),
         }
         match v.get("detail").and_then(Value::as_str) {
-            Some(d) if !d.trim().is_empty() => {}
+            Some(d) if !d.trim().is_empty() && d.chars().count() <= 4096 => {}
             _ => return Err("detail must be a non-blank string".to_string()),
         }
     }
@@ -214,16 +219,6 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "receipt" => {
             check_fields(input, &["findings", "ts", "model"])?;
-            let findings = input["findings"]
-                .as_array()
-                .ok_or_else(|| err("findings array required"))?;
-            if findings.len() > 100_000 {
-                return Err(err("findings exceeds 100000"));
-            }
-            match input.get("ts") {
-                Some(Value::String(t)) if ident(t) => {}
-                _ => return Err(err("ts must be a non-blank unpadded string")),
-            }
             let model = match input.get("model") {
                 None => "llama-3.3-70b-versatile".to_string(),
                 Some(v) => v
@@ -232,6 +227,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .map(String::from)
                     .ok_or_else(|| err("model must be a non-blank unpadded string"))?,
             };
+            match input.get("ts") {
+                Some(Value::String(t)) if ident(t) => {}
+                _ => return Err(err("ts must be a non-blank unpadded string")),
+            }
+            let findings = input["findings"]
+                .as_array()
+                .ok_or_else(|| err("findings array required"))?;
+            if findings.len() > 100_000 {
+                return Err(err("findings exceeds 100000"));
+            }
             let mut total = 0usize;
             let mut clean = 0usize;
             for f in findings {
@@ -240,6 +245,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     return Err(err("PARSE_ERROR finding cannot aggregate into a receipt"));
                 }
                 total += n;
+                if total > 100_000 {
+                    return Err(err("violations total exceeds 100000"));
+                }
                 if verdict == "CLEAN" {
                     clean += 1;
                 }
@@ -256,6 +264,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "recent_filter" => {
             check_fields(input, &["changed", "existing", "max_files"])?;
+            let max_files = opt_u64(input, "max_files", 20, 100_000)?;
             let existing = str_list(&input["existing"])?;
             let changed = str_list(&input["changed"])?;
             if existing.len() > 100_000 || changed.len() > 100_000 {
@@ -266,15 +275,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     return Err(err("paths must be non-blank unpadded"));
                 }
             }
+            let existing_set: std::collections::HashSet<&str> =
+                existing.iter().map(String::as_str).collect();
             let mut targets: Vec<String> = changed
                 .into_iter()
                 .filter(|p| p.starts_with("scripts/") && p.ends_with(".py"))
-                .filter(|p| existing.contains(p))
+                .filter(|p| existing_set.contains(p.as_str()))
                 .collect();
             // Python set() then list: order unspecified; sorted here (labelled).
             targets.sort();
             targets.dedup();
-            targets.truncate(opt_u64(input, "max_files", 20, 100_000)?);
+            targets.truncate(max_files);
             Ok(serde_json::json!({"targets": targets}))
         }
         _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
@@ -293,28 +304,28 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "prompt".to_string(),
                 description: "Law auditor prompt for one script".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["path", "content"]}),
+                input_schema: serde_json::json!({"type":"object","required":["path","content"],"additionalProperties":false,"properties":{"path":{"type":"string","maxLength":4096},"content":{"type":"string","maxLength":1000000},"max_chars":{"type":"integer","minimum":0,"maximum":1000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "parse_response".to_string(),
                 description: "Parse auditor JSON response (fence strip)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["text"]}),
+                input_schema: serde_json::json!({"type":"object","required":["text"],"additionalProperties":false,"properties":{"text":{"type":"string","maxLength":1000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "receipt".to_string(),
                 description: "Aggregate findings into audit receipt".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["findings", "ts"]}),
+                input_schema: serde_json::json!({"type":"object","required":["findings","ts"],"additionalProperties":false,"properties":{"findings":{"type":"array","maxItems":100000},"ts":{"type":"string","maxLength":4096},"model":{"type":"string","maxLength":4096}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "recent_filter".to_string(),
                 description: "Filter changed paths to scripts/*.py existing".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["changed", "existing"]}),
+                input_schema: serde_json::json!({"type":"object","required":["changed","existing"],"additionalProperties":false,"properties":{"changed":{"type":"array","maxItems":100000},"existing":{"type":"array","maxItems":100000},"max_files":{"type":"integer","minimum":0,"maximum":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },

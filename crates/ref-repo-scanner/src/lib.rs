@@ -49,9 +49,11 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("string array required"))?
-        .iter()
+    let a = v.as_array().ok_or_else(|| err("string array required"))?;
+    if a.len() > 100_000 {
+        return Err(err("string array capped at 100000"));
+    }
+    a.iter()
         .map(|x| {
             x.as_str()
                 .map(String::from)
@@ -59,6 +61,10 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
         })
         .collect()
 }
+fn ident_ok(s: &str) -> bool {
+    s.chars().count() <= 4096 && !s.chars().any(|c| c.is_control())
+}
+
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
     input[key]
@@ -102,9 +108,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "sliding_window" => {
             check_fields(input, &["text", "window", "step"])?;
-            let text = text_of(input, "text")?;
             let window = pos_int(input, "window")? as usize;
             let step = pos_int(input, "step")? as usize;
+            let text = text_of(input, "text")?;
             let chars: Vec<char> = text.chars().collect();
             let total = chars.len();
             if total > 1_000_000 {
@@ -159,14 +165,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // binary search assumes; malformed geometry used to silently
             // resolve to the wrong file or "unknown".
             if geo.len() > 100_000 {
-                return Err(err("geometry: <=100000 entries required"));
+                return Err(err("geometry: capped at 100000 entries"));
             }
             let mut spans: Vec<(u64, u64, String, u64)> = Vec::new();
             for g in geo {
                 check_fields(g, &["file", "char_start", "char_end", "line_count"])?;
                 let file = g["file"]
                     .as_str()
-                    .filter(|s| !s.trim().is_empty() && s.trim() == *s)
+                    .filter(|s| !s.trim().is_empty() && s.trim() == *s && ident_ok(s))
                     .ok_or_else(|| err("geometry file required (string)"))?;
                 let start = nonneg_int(&g["char_start"], "char_start")?;
                 let end = nonneg_int(&g["char_end"], "char_end")?;
@@ -252,6 +258,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 || paths.iter().any(|p| {
                     p.trim().is_empty()
                         || p.trim() != p
+                        || !ident_ok(p)
                         || p.split(['/', '\\']).any(|c| c.trim() != c)
                 })
             {
@@ -260,9 +267,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let kept: Vec<String> = paths
                 .iter()
                 .filter(|p| {
-                    !p.split(['/', '\\'])
-                        .any(|c| DIRS.contains(&c.to_lowercase().as_str()))
-                        && !EXT.iter().any(|e| p.to_lowercase().ends_with(e))
+                    let lower = p.to_lowercase();
+                    !lower.split(['/', '\\']).any(|c| DIRS.contains(&c))
+                        && !EXT.iter().any(|e| lower.ends_with(e))
                 })
                 .cloned()
                 .collect();
@@ -291,28 +298,28 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "sliding_window".to_string(),
                 description: "Sliding window chunks with whitespace-normalized dedup".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["text", "window", "step"]}),
+                input_schema: serde_json::json!({"type":"object","required":["text","window","step"],"additionalProperties":false,"properties":{"text":{"type":"string","maxLength":1000000},"window":{"type":"integer","minimum":1},"step":{"type":"integer","minimum":1}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "char_to_file_line".to_string(),
                 description: "Binary-search geometry to file approx line".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["char_pos", "geometry"]}),
+                input_schema: serde_json::json!({"type":"object","required":["char_pos","geometry"],"additionalProperties":false,"properties":{"char_pos":{"type":"integer","minimum":0},"geometry":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "skip_filter".to_string(),
                 description: "Skip extension/dir filter".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["paths"]}),
+                input_schema: serde_json::json!({"type":"object","required":["paths"],"additionalProperties":false,"properties":{"paths":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "defaults".to_string(),
                 description: "Scanner defaults".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":[]}),
+                input_schema: serde_json::json!({"type":"object","required":[],"additionalProperties":false,"properties":{}}),
                 mutation_class: None,
                 required_capability: None,
             },

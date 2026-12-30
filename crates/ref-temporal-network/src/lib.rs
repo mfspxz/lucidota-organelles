@@ -46,10 +46,23 @@ fn norm0(x: f64) -> f64 {
         x
     }
 }
+fn exact_f64(x: &Value) -> Option<f64> {
+    // Integers beyond 2^53 in magnitude round through as_f64; reject
+    // rather than silently change the caller's value. Compare the
+    // integer magnitude before conversion (wave72 lesson).
+    if let Some(u) = x.as_u64() {
+        if u > 9_007_199_254_740_992 {
+            return None;
+        }
+    } else if let Some(i) = x.as_i64() {
+        if i.unsigned_abs() > 9_007_199_254_740_992 {
+            return None;
+        }
+    }
+    x.as_f64().filter(|f| f.is_finite())
+}
 fn finite(v: &Value, what: &str) -> Result<f64, OrganelleError> {
-    let x = v
-        .as_f64()
-        .ok_or_else(|| err(format!("{what}: numeric required")))?;
+    let x = exact_f64(v).ok_or_else(|| err(format!("{what}: numeric required")))?;
     if !x.is_finite() {
         return Err(err(format!("{what}: finite required")));
     }
@@ -59,9 +72,13 @@ fn node(v: &Value, what: &str) -> Result<String, OrganelleError> {
     let s = v
         .as_str()
         .ok_or_else(|| err(format!("{what}: string required")))?;
-    if s.is_empty() || s.trim() != s || s.len() > 1_000_000 {
+    if s.is_empty()
+        || s.trim() != s
+        || s.chars().count() > 4096
+        || s.chars().any(|c| c.is_control())
+    {
         return Err(err(format!(
-            "{what}: non-blank, unpadded, <=1000000 chars required"
+            "{what}: non-blank, unpadded, <=4096 chars, no control required"
         )));
     }
     Ok(s.to_string())
@@ -154,10 +171,10 @@ fn earliest(events: &[Event], source: &str, start: f64) -> HashMap<String, (f64,
 }
 pub fn earliest_arrival(input: &Value) -> Result<Value, OrganelleError> {
     check_fields(input, &["events", "source", "target", "start_time"])?;
-    let events = parse_events(input)?;
+    let start = finite(&input["start_time"], "start_time")?;
     let source = node(&input["source"], "source")?;
     let target = node(&input["target"], "target")?;
-    let start = finite(&input["start_time"], "start_time")?;
+    let events = parse_events(input)?;
     if source == target {
         return Ok(serde_json::json!({"source": source, "target": target,
             "reachable": true, "arrival_time": start, "travel_time": 0.0, "path": []}));
@@ -188,19 +205,16 @@ pub fn earliest_arrival(input: &Value) -> Result<Value, OrganelleError> {
 }
 pub fn reachable(input: &Value) -> Result<Value, OrganelleError> {
     check_fields(input, &["events", "source", "start_time", "end_time"])?;
-    let events = parse_events(input)?;
-    let source = node(&input["source"], "source")?;
-    let start = finite(&input["start_time"], "start_time")?;
     let end = match input.get("end_time") {
-        Some(v) => {
-            let e = finite(v, "end_time")?;
-            if e < start {
-                return Err(err("end_time must be >= start_time"));
-            }
-            e
-        }
+        Some(v) => finite(v, "end_time")?,
         None => f64::INFINITY,
     };
+    let start = finite(&input["start_time"], "start_time")?;
+    if end < start {
+        return Err(err("end_time must be >= start_time"));
+    }
+    let source = node(&input["source"], "source")?;
+    let events = parse_events(input)?;
     let best = earliest(&events, &source, start);
     let mut rows: Vec<Value> = best
         .iter()
@@ -254,8 +268,8 @@ pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "temporal-network".to_string(), codon: "te".to_string(),
         version: "1.0.0".to_string(), description: "Temporal network analysis: earliest-arrival time-respecting paths and temporal reachability vs static".to_string(),
-        contracts: vec![Contract { op: "earliest_arrival".to_string(), description: "Earliest arrival via time-respecting path (waiting allowed, FIFO)".to_string(), input_schema: serde_json::json!({"type":"object","required":["events","source","target","start_time"]}), mutation_class: None, required_capability: None },
-            Contract { op: "reachable".to_string(), description: "Temporally reachable set in window plus static-only gap".to_string(), input_schema: serde_json::json!({"type":"object","required":["events","source","start_time"]}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "earliest_arrival".to_string(), description: "Earliest arrival via time-respecting path (waiting allowed, FIFO)".to_string(), input_schema: serde_json::json!({"type":"object","required":["events","source","target","start_time"],"additionalProperties":false,"properties":{"events":{"type":"array","maxItems":100000},"source":{"type":"string","maxLength":4096},"target":{"type":"string","maxLength":4096},"start_time":{"type":"number"}}}), mutation_class: None, required_capability: None },
+            Contract { op: "reachable".to_string(), description: "Temporally reachable set in window plus static-only gap".to_string(), input_schema: serde_json::json!({"type":"object","required":["events","source","start_time"],"additionalProperties":false,"properties":{"events":{"type":"array","maxItems":100000},"source":{"type":"string","maxLength":4096},"start_time":{"type":"number"},"end_time":{"type":"number"}}}), mutation_class: None, required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly, declared_valence: Valence::Proven, required_capability: None, granted_capabilities: vec![] },
         transports: Transport::all().to_vec(),
         receipt_policy: ReceiptPolicy { content_addressed: true, algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },

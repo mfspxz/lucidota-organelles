@@ -34,8 +34,27 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     Ok(())
 }
 fn ident(s: &str) -> bool {
-    !s.trim().is_empty() && s.trim() == s
+    !s.trim().is_empty()
+        && s.trim() == s
+        && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control())
 }
+fn exact_f64(x: &Value) -> Option<f64> {
+    // Integers beyond 2^53 in magnitude round through as_f64; reject
+    // rather than silently change the caller's value. Compare the
+    // integer magnitude before conversion (wave72 lesson).
+    if let Some(u) = x.as_u64() {
+        if u > 9_007_199_254_740_992 {
+            return None;
+        }
+    } else if let Some(i) = x.as_i64() {
+        if i.unsigned_abs() > 9_007_199_254_740_992 {
+            return None;
+        }
+    }
+    x.as_f64().filter(|f| f.is_finite())
+}
+
 fn node(v: &Value, what: &str) -> Result<String, OrganelleError> {
     let s = v
         .as_str()
@@ -85,9 +104,7 @@ fn parse_graph(input: &Value) -> Result<Graph, OrganelleError> {
         }
         let w = match e.get("weight") {
             Some(v) => {
-                let w = v
-                    .as_f64()
-                    .ok_or_else(|| err("edges[].weight: numeric required"))?;
+                let w = exact_f64(v).ok_or_else(|| err("edges[].weight: numeric required"))?;
                 if !w.is_finite() || w <= 0.0 {
                     return Err(err("edges[].weight: >0 finite required"));
                 }
@@ -130,7 +147,6 @@ fn parse_graph(input: &Value) -> Result<Graph, OrganelleError> {
 }
 pub fn communities(input: &Value) -> Result<Value, OrganelleError> {
     check_fields(input, &["edges", "nodes", "max_iter"])?;
-    let g = parse_graph(input)?;
     let max_iter = match input.get("max_iter") {
         Some(v) => {
             let m = v
@@ -143,6 +159,7 @@ pub fn communities(input: &Value) -> Result<Value, OrganelleError> {
         }
         None => 100,
     };
+    let g = parse_graph(input)?;
     let work = max_iter.saturating_mul(g.nodes.len() + 2 * g.edges.len());
     if work > 10_000_000 {
         return Err(err("communities: work cap 10000000 exceeded"));
@@ -195,13 +212,13 @@ pub fn communities(input: &Value) -> Result<Value, OrganelleError> {
 }
 pub fn score(input: &Value) -> Result<Value, OrganelleError> {
     check_fields(input, &["edges", "nodes", "communities"])?;
-    let g = parse_graph(input)?;
     let comms = input["communities"]
         .as_array()
         .ok_or_else(|| err("communities: array required"))?;
     if comms.len() > 100_000 {
         return Err(err("communities: exceeds 100000"));
     }
+    let g = parse_graph(input)?;
     let mut assign: BTreeMap<String, usize> = BTreeMap::new();
     for (ci, c) in comms.iter().enumerate() {
         let members = c
@@ -216,10 +233,10 @@ pub fn score(input: &Value) -> Result<Value, OrganelleError> {
         for m in members {
             let n = node(m, "communities[][]")?;
             if !g.idx.contains_key(&n) {
-                return Err(err(format!("communities: unknown node {n}")));
+                return Err(err("communities: unknown node"));
             }
             if assign.insert(n.clone(), ci).is_some() {
-                return Err(err(format!("communities: node {n} twice")));
+                return Err(err("communities: node twice"));
             }
         }
     }
@@ -270,8 +287,8 @@ pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "label-propagation".to_string(), codon: "lb".to_string(),
         version: "1.0.0".to_string(), description: "Deterministic synchronous label-propagation communities (weighted, smallest-label tie-break, oscillation reported) + exact modularity score".to_string(),
-        contracts: vec![Contract { op: "communities".to_string(), description: "Label-propagation community partition of an undirected weighted graph".to_string(), input_schema: serde_json::json!({"type":"object","required":["edges"]}), mutation_class: None, required_capability: None },
-            Contract { op: "score".to_string(), description: "Weighted modularity Q and intra-community weight fraction of a partition".to_string(), input_schema: serde_json::json!({"type":"object","required":["edges","communities"]}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "communities".to_string(), description: "Label-propagation community partition of an undirected weighted graph".to_string(), input_schema: serde_json::json!({"type":"object","required":["edges"],"additionalProperties":false,"properties":{"edges":{"type":"array","maxItems":100000},"nodes":{"type":"array","maxItems":100000},"max_iter":{"type":"integer","minimum":1,"maximum":10000}}}), mutation_class: None, required_capability: None },
+            Contract { op: "score".to_string(), description: "Weighted modularity Q and intra-community weight fraction of a partition".to_string(), input_schema: serde_json::json!({"type":"object","required":["edges","communities"],"additionalProperties":false,"properties":{"edges":{"type":"array","maxItems":100000},"nodes":{"type":"array","maxItems":100000},"communities":{"type":"array","maxItems":100000}}}), mutation_class: None, required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly, declared_valence: Valence::Proven, required_capability: None, granted_capabilities: vec![] },
         transports: Transport::all().to_vec(),
         receipt_policy: ReceiptPolicy { content_addressed: true, algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },
