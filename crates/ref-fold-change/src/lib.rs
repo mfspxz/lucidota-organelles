@@ -19,6 +19,13 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
         .ok_or_else(|| err("number array required"))?
         .iter()
         .map(|x| {
+            // Integers beyond 2^53 round through f64; reject rather
+            // than silently accept the rounded value (wave67).
+            if x.as_u64().is_some_and(|u| u > (1u64 << 53))
+                || x.as_i64().is_some_and(|i| i.unsigned_abs() > (1u64 << 53))
+            {
+                return Err(err("integer beyond exact f64 range"));
+            }
             x.as_f64()
                 .filter(|f| f.is_finite())
                 .ok_or_else(|| err("finite numbers required"))
@@ -27,6 +34,13 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
+    if input[key].as_u64().is_some_and(|u| u > (1u64 << 53))
+        || input[key]
+            .as_i64()
+            .is_some_and(|i| i.unsigned_abs() > (1u64 << 53))
+    {
+        return Err(err("integer beyond exact f64 range"));
+    }
     input[key]
         .as_f64()
         .filter(|f| f.is_finite())
@@ -158,11 +172,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 ],
             )?;
             let p = params(input)?;
+            // x0/y0 before inputs: a mistyped optional must not be
+            // masked by inputs shape/cap errors (wave67).
+            let (mut x, mut y) = (num_or(input, "x0", 1.0)?, num_or(input, "y0", 0.0)?);
             let inputs = f64_list(&input["inputs"])?;
             if inputs.len() > 100_000 {
                 return Err(err("inputs out of range"));
             }
-            let (mut x, mut y) = (num_or(input, "x0", 1.0)?, num_or(input, "y0", 0.0)?);
             let mut out = Vec::new();
             for u in &inputs {
                 let r = step(*u, x, y, p)?;
@@ -189,14 +205,14 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "step".to_string(),
                 description: "One Euler step of the feed-forward fold-change state".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["u", "x", "y"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["u","x","y"],"properties":{"u":{"type":"number"},"x":{"type":"number"},"y":{"type":"number"},"dt":{"type":"number","minimum":0},"gain":{"type":"number"},"decay_x":{"type":"number"},"decay_y":{"type":"number"},"eps":{"type":"number","minimum":0}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "series".to_string(),
                 description: "Response series over inputs from (x0, y0)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["inputs"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["inputs"],"properties":{"inputs":{"type":"array","items":{"type":"number"},"maxItems":100000},"x0":{"type":"number"},"y0":{"type":"number"},"dt":{"type":"number","minimum":0},"gain":{"type":"number"},"decay_x":{"type":"number"},"decay_y":{"type":"number"},"eps":{"type":"number","minimum":0}}}),
                 mutation_class: None,
                 required_capability: None,
             },

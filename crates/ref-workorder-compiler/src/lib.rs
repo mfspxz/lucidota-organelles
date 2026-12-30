@@ -94,13 +94,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 &["workflows", "batch_size", "generated_at", "source_path"],
                 "input",
             )?;
-            let workflows = input["workflows"]
-                .as_array()
-                .cloned()
-                .ok_or_else(|| err("workflows array required"))?;
-            if workflows.len() > 100_000 {
-                return Err(err("workflows exceeds 100000"));
-            }
+            // Optionals before workflows: mistyped batch_size /
+            // generated_at / source_path must not be masked by
+            // workflows shape/cap errors (wave67).
             let batch_size = match input.get("batch_size") {
                 None => 8usize,
                 Some(v) => v
@@ -118,6 +114,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         return Err(err(format!("{key} exceeds 1000000 chars")));
                     }
                 }
+            }
+            let workflows = input["workflows"]
+                .as_array()
+                .cloned()
+                .ok_or_else(|| err("workflows array required"))?;
+            if workflows.len() > 100_000 {
+                return Err(err("workflows exceeds 100000"));
             }
             let batches: Vec<Value> = workflows
                 .chunks(batch_size)
@@ -161,9 +164,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 check_fields(c, &["path", "mtime"], "candidate")?;
                 let path = c["path"]
                     .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or_else(|| err("candidate path required (non-empty string)"))?;
+                    .filter(|s| !s.trim().is_empty() && s.trim() == *s)
+                    .ok_or_else(|| err("candidate path required (non-empty, unpadded string)"))?;
                 let _ = path;
+                if c["mtime"].as_u64().is_some_and(|u| u > (1u64 << 53))
+                    || c["mtime"]
+                        .as_i64()
+                        .is_some_and(|i| i.unsigned_abs() > (1u64 << 53))
+                {
+                    return Err(err("integer beyond exact f64 range"));
+                }
                 let mtime = c["mtime"]
                     .as_f64()
                     .filter(|f| f.is_finite())
@@ -196,14 +206,14 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "compile".to_string(),
                 description: "Batch workflows into Groq-safe batches".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["workflows"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["workflows"],"properties":{"workflows":{"type":"array","maxItems":100000},"batch_size":{"type":"integer","minimum":1},"generated_at":{"maxLength":1000000},"source_path":{"maxLength":1000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "latest".to_string(),
                 description: "Latest gap workflow by mtime".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["candidates"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["candidates"],"properties":{"candidates":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["path","mtime"],"properties":{"path":{"type":"string"},"mtime":{"type":"number"}}}},"source_dir":{"type":"string","maxLength":1000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },

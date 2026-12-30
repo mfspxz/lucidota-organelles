@@ -27,6 +27,13 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
+    if input[key].as_u64().is_some_and(|u| u > (1u64 << 53))
+        || input[key]
+            .as_i64()
+            .is_some_and(|i| i.unsigned_abs() > (1u64 << 53))
+    {
+        return Err(err("integer beyond exact f64 range"));
+    }
     input[key]
         .as_f64()
         .filter(|f| f.is_finite())
@@ -76,8 +83,8 @@ fn actions(input: &Value) -> Result<Vec<Action>, OrganelleError> {
             check_fields(a, &["id", "expected_value", "cost", "risk"], "action")?;
             let id = a["id"]
                 .as_str()
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| err("action id required (non-empty string)"))?
+                .filter(|s| !s.trim().is_empty() && s.trim() == *s)
+                .ok_or_else(|| err("action id required (non-empty, unpadded string)"))?
                 .to_string();
             if !seen.insert(id.clone()) {
                 return Err(err(format!("duplicate action id {id}")));
@@ -115,7 +122,7 @@ fn counterfactuals(
             )?;
             let id = c["action_id"]
                 .as_str()
-                .filter(|s| !s.trim().is_empty())
+                .filter(|s| !s.trim().is_empty() && s.trim() == *s)
                 .ok_or_else(|| err("counterfactual action_id required"))?;
             if !act_ids.contains(id) {
                 return Err(err(format!("counterfactual for unknown action {id}")));
@@ -135,10 +142,25 @@ fn counterfactuals(
     }
     Ok(cf)
 }
+fn check_counterfactuals_shape(input: &Value) -> Result<(), OrganelleError> {
+    // Shape/cap before actions: a mistyped counterfactuals field
+    // must not be masked by action errors (wave67). Full validation
+    // still happens in counterfactuals() once action ids are known.
+    if let Some(raw_cf) = input.get("counterfactuals") {
+        let list = raw_cf
+            .as_array()
+            .ok_or_else(|| err("counterfactuals array required"))?;
+        if list.len() > 100_000 {
+            return Err(err("counterfactuals exceeds 100000"));
+        }
+    }
+    Ok(())
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "strategy" => {
             check_fields(input, &["actions", "counterfactuals"], "input")?;
+            check_counterfactuals_shape(input)?;
             let acts = actions(input)?;
             let cf = counterfactuals(input, &acts)?;
             if acts.is_empty() {
@@ -174,6 +196,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "rank" => {
             check_fields(input, &["actions", "counterfactuals"], "input")?;
+            check_counterfactuals_shape(input)?;
             let acts = actions(input)?;
             // Accepted for parity with strategy inputs; validated, unused.
             let _ = counterfactuals(input, &acts)?;
@@ -199,14 +222,14 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "strategy".to_string(),
                 description: "Softmax weights over EV-cost-risk+counterfactual".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["actions"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["actions"],"properties":{"actions":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["id","expected_value"],"properties":{"id":{"type":"string"},"expected_value":{"type":"number"},"cost":{"type":"number"},"risk":{"type":"number"}}}},"counterfactuals":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["action_id","outcome_value"],"properties":{"action_id":{"type":"string"},"outcome_value":{"type":"number"},"probability":{"type":"number","minimum":0,"maximum":1}}}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "rank".to_string(),
                 description: "Actions ranked by EV-cost-risk desc, id asc on ties".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["actions"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["actions"],"properties":{"actions":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["id","expected_value"],"properties":{"id":{"type":"string"},"expected_value":{"type":"number"},"cost":{"type":"number"},"risk":{"type":"number"}}}},"counterfactuals":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["action_id","outcome_value"],"properties":{"action_id":{"type":"string"},"outcome_value":{"type":"number"},"probability":{"type":"number","minimum":0,"maximum":1}}}}}}),
                 mutation_class: None,
                 required_capability: None,
             },

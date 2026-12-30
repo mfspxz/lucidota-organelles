@@ -82,8 +82,30 @@ pub fn parse_opinion(v: &Value, what: &str) -> Result<Opinion, OrganelleError> {
     }
     Ok(o)
 }
+fn validate_opinion(o: Opinion, what: &str) -> Result<Opinion, OrganelleError> {
+    for (k, v) in [
+        ("belief", o.b),
+        ("disbelief", o.d),
+        ("uncertainty", o.u),
+        ("base_rate", o.a),
+    ] {
+        if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+            return Err(err(format!("{what}.{k}: [0,1] required")));
+        }
+    }
+    if (o.b + o.d + o.u - 1.0).abs() > 1e-9 {
+        return Err(err(format!(
+            "{what}: belief+disbelief+uncertainty must = 1"
+        )));
+    }
+    Ok(o)
+}
 /// Cumulative fusion (Jøsang): independent evidence adds, uncertainty shrinks.
 pub fn fuse(x: Opinion, y: Opinion) -> Result<Opinion, OrganelleError> {
+    // Direct-API callers bypass parse_opinion; validate here too so
+    // invalid/NaN opinions cannot clamp or serialise as null.
+    let x = validate_opinion(x, "a")?;
+    let y = validate_opinion(y, "b")?;
     let denom = x.u + y.u - x.u * y.u;
     if denom == 0.0 {
         // both dogmatic
@@ -146,14 +168,14 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "fuse".to_string(),
                 description: "Cumulative fusion of two binomial opinions".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["a","b"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"object","additionalProperties":false,"required":["belief","disbelief","uncertainty","base_rate"],"properties":{"belief":{"type":"number","minimum":0,"maximum":1},"disbelief":{"type":"number","minimum":0,"maximum":1},"uncertainty":{"type":"number","minimum":0,"maximum":1},"base_rate":{"type":"number","minimum":0,"maximum":1}}},"b":{"type":"object","additionalProperties":false,"required":["belief","disbelief","uncertainty","base_rate"],"properties":{"belief":{"type":"number","minimum":0,"maximum":1},"disbelief":{"type":"number","minimum":0,"maximum":1},"uncertainty":{"type":"number","minimum":0,"maximum":1},"base_rate":{"type":"number","minimum":0,"maximum":1}}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "discount".to_string(),
                 description: "Trust-discount an opinion".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["trust","opinion"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["trust","opinion"],"properties":{"trust":{"type":"object","additionalProperties":false,"required":["belief","disbelief","uncertainty","base_rate"],"properties":{"belief":{"type":"number","minimum":0,"maximum":1},"disbelief":{"type":"number","minimum":0,"maximum":1},"uncertainty":{"type":"number","minimum":0,"maximum":1},"base_rate":{"type":"number","minimum":0,"maximum":1}}},"opinion":{"type":"object","additionalProperties":false,"required":["belief","disbelief","uncertainty","base_rate"],"properties":{"belief":{"type":"number","minimum":0,"maximum":1},"disbelief":{"type":"number","minimum":0,"maximum":1},"uncertainty":{"type":"number","minimum":0,"maximum":1},"base_rate":{"type":"number","minimum":0,"maximum":1}}}}}),
                 mutation_class: None,
                 required_capability: None,
             },

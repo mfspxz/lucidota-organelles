@@ -27,6 +27,13 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
+    if input[key].as_u64().is_some_and(|u| u > (1u64 << 53))
+        || input[key]
+            .as_i64()
+            .is_some_and(|i| i.unsigned_abs() > (1u64 << 53))
+    {
+        return Err(err("integer beyond exact f64 range"));
+    }
     input[key]
         .as_f64()
         .filter(|f| f.is_finite())
@@ -113,6 +120,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if delta < 0.0 {
                 return Err(err("delta_m must be non-negative"));
             }
+            // Optionals before entities: a mistyped sort_by_score
+            // must not be masked by entity errors (wave67).
+            let sort_by_score = match input.get("sort_by_score") {
+                None => true,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return Err(err("sort_by_score must be a bool")),
+            };
             let raw_entities = input["entities"]
                 .as_array()
                 .ok_or_else(|| err("entities array required"))?;
@@ -129,8 +143,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 )?;
                 let id = e["id"]
                     .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or_else(|| err("entity id required (non-empty string)"))?
+                    .filter(|s| !s.trim().is_empty() && s.trim() == *s)
+                    .ok_or_else(|| err("entity id required (non-empty, unpadded string)"))?
                     .to_string();
                 if !seen_ids.insert(id.clone()) {
                     return Err(err("duplicate entity id"));
@@ -151,17 +165,19 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 entities.push(ent);
             }
             let n_in = entities.len();
-            let sort_by_score = match input.get("sort_by_score") {
-                None => true,
-                Some(Value::Bool(b)) => *b,
-                Some(_) => return Err(err("sort_by_score must be a bool")),
-            };
             if sort_by_score {
                 entities
                     .sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap().then(a.id.cmp(&b.id)));
             }
             let mut selected: Vec<Entity> = Vec::new();
+            // Pairwise suppression is quadratic; cap the pair work
+            // so the 100000 entity cap cannot demand ~5e9 checks.
+            let mut pairs: u64 = 0;
             for cand in entities {
+                pairs += selected.len() as u64;
+                if pairs > 10_000_000 {
+                    return Err(err("filter pair work budget exceeded"));
+                }
                 let keep = !selected.iter().any(|ex| {
                     // Empty signature/category never matches: two
                     // uncategorised entities are not duplicates.
@@ -194,14 +210,14 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "haversine".to_string(),
                 description: "Haversine distance in metres".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["a", "b"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},"b":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "filter".to_string(),
                 description: "Suppress near-duplicate entities within delta_m".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["entities"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["entities"],"properties":{"entities":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["id","lat","lon"],"properties":{"id":{"type":"string"},"lat":{"type":"number","minimum":-90,"maximum":90},"lon":{"type":"number","minimum":-180,"maximum":180},"category":{"type":"string"},"score":{"type":"number"},"address_signature":{"type":"string"}}}},"delta_m":{"type":"number","minimum":0},"sort_by_score":{"type":"boolean"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
