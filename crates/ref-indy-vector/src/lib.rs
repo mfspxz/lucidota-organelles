@@ -174,12 +174,99 @@ const DEFAULT_TERMS: [&str; 19] = [
 fn sha256_json(v: &Value) -> String {
     sha256_hex(py_json(v, true).as_bytes())
 }
-fn terms_of(input: &Value) -> Vec<String> {
-    if input.get("terms").is_some() {
-        str_list(&input["terms"]).unwrap_or_default()
-    } else {
-        DEFAULT_TERMS.iter().map(|s| s.to_string()).collect()
+fn terms_of(input: &Value) -> Result<Vec<String>, OrganelleError> {
+    if input.get("terms").is_none() {
+        return Ok(DEFAULT_TERMS.iter().map(|s| s.to_string()).collect());
     }
+    let terms = str_list(&input["terms"])?;
+    if terms.len() > 10_000 {
+        return Err(err("terms capped at 10000"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for t in &terms {
+        if t.trim().is_empty() || t.trim() != t {
+            return Err(err("terms must be non-blank unpadded strings"));
+        }
+        if !seen.insert(t.to_uppercase()) {
+            return Err(err("terms must be unique (case-insensitive)"));
+        }
+    }
+    Ok(terms)
+}
+fn text_capped(input: &Value) -> Result<String, OrganelleError> {
+    let t = text_of(input, "text")?;
+    if t.chars().count() > 1_000_000 {
+        return Err(err("text capped at 1000000 chars"));
+    }
+    Ok(t)
+}
+fn int_or(input: &Value, key: &str, default: i64, lo: i64, hi: i64) -> Result<i64, OrganelleError> {
+    match input.get(key) {
+        None => Ok(default),
+        Some(v) => v
+            .as_i64()
+            .filter(|n| (lo..=hi).contains(n))
+            .ok_or_else(|| err(format!("{key} must be an integer in [{lo},{hi}]"))),
+    }
+}
+fn source_ref_of(input: &Value) -> Result<Value, OrganelleError> {
+    match input.get("source_ref") {
+        None | Some(Value::Null) => Ok(Value::Null),
+        Some(v) if v.is_object() => Ok(v.clone()),
+        Some(_) => Err(err("source_ref must be an object")),
+    }
+}
+struct ChunkIn {
+    id: String,
+    text: String,
+    index: i64,
+}
+fn chunks_of(input: &Value) -> Result<Vec<ChunkIn>, OrganelleError> {
+    let arr = input["chunks"]
+        .as_array()
+        .ok_or_else(|| err("chunks required"))?;
+    if arr.len() > 100_000 {
+        return Err(err("chunks capped at 100000"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(arr.len());
+    for c in arr {
+        if !c.is_object() {
+            return Err(err("chunks entries must be objects"));
+        }
+        let id = c["chunk_id"]
+            .as_str()
+            .filter(|x| !x.trim().is_empty() && x.trim() == *x)
+            .ok_or_else(|| err("chunk_id required (non-blank unpadded string)"))?;
+        if !seen.insert(id.to_string()) {
+            return Err(err("chunk_id values must be unique"));
+        }
+        let text = c["text"]
+            .as_str()
+            .ok_or_else(|| err("chunk text required (string)"))?;
+        if text.chars().count() > 1_000_000 {
+            return Err(err("chunk text capped at 1000000 chars"));
+        }
+        let index = match c.get("chunk_index") {
+            None => 0,
+            Some(v) => v
+                .as_i64()
+                .filter(|n| *n >= 0)
+                .ok_or_else(|| err("chunk_index must be a non-negative integer"))?,
+        };
+        out.push(ChunkIn {
+            id: id.to_string(),
+            text: text.to_string(),
+            index,
+        });
+    }
+    Ok(out)
+}
+fn ontology_work(terms: &[String], chars: usize) -> Result<(), OrganelleError> {
+    if terms.len().saturating_mul(chars) > 10_000_000 {
+        return Err(err("ontology scan work capped"));
+    }
+    Ok(())
 }
 fn tokenize(text: &str) -> Vec<(String, usize, usize)> {
     // \S+ with Python char indices
@@ -226,28 +313,50 @@ fn ontology_hits(text: &str, terms: &[String]) -> Vec<Value> {
     }
     hits
 }
+
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
-        "tokenize" => Ok(serde_json::json!({"tokens":
-            tokenize(&text_of(input, "text")?).iter()
+        "tokenize" => {
+            check_fields(input, &["text"])?;
+            Ok(serde_json::json!({"tokens":
+            tokenize(&text_capped(input)?).iter()
             .map(|(t, s, e)| serde_json::json!({"token": t, "start": s, "end": e}))
-            .collect::<Vec<_>>()})),
+            .collect::<Vec<_>>()}))
+        }
         "chunk" => {
-            let text = text_of(input, "text")?;
-            let max_tokens = input["max_tokens"].as_i64().unwrap_or(500);
-            let overlap = input["overlap_tokens"].as_i64().unwrap_or(0);
-            if max_tokens <= 0 {
-                return Err(err("max_tokens must be positive"));
-            }
-            if overlap < 0 || overlap >= max_tokens {
+            check_fields(
+                input,
+                &["text", "max_tokens", "overlap_tokens", "source_ref"],
+            )?;
+            let text = text_capped(input)?;
+            let max_tokens = int_or(input, "max_tokens", 500, 1, 1_000_000)?;
+            let overlap = int_or(input, "overlap_tokens", 0, 0, 1_000_000)?;
+            if overlap >= max_tokens {
                 return Err(err("overlap_tokens must be >=0 and < max_tokens"));
             }
-            let source_ref = if input["source_ref"].is_null() {
-                serde_json::json!({})
-            } else {
-                input["source_ref"].clone()
+            let source_ref = match source_ref_of(input)? {
+                Value::Null => serde_json::json!({}),
+                v => v,
             };
             let toks = tokenize(&text);
+            if toks.len() > max_tokens as usize {
+                let step = (max_tokens - overlap) as usize;
+                let n_chunks = 1 + (toks.len() - max_tokens as usize).div_ceil(step);
+                if n_chunks > 100_000 {
+                    return Err(err("chunk output capped at 100000 chunks"));
+                }
+            }
             let chars: Vec<char> = text.chars().collect();
             if toks.is_empty() {
                 let cid = format!(
@@ -284,17 +393,23 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             Ok(serde_json::json!({"chunks": chunks}))
         }
-        "ontology_hits" => Ok(serde_json::json!({"hits":
-            ontology_hits(&text_of(input, "text")?, &terms_of(input))})),
+        "ontology_hits" => {
+            check_fields(input, &["text", "terms"])?;
+            let text = text_capped(input)?;
+            let terms = terms_of(input)?;
+            ontology_work(&terms, text.chars().count())?;
+            Ok(serde_json::json!({"hits": ontology_hits(&text, &terms)}))
+        }
         "learning_vector" => {
-            let chunks = input["chunks"]
-                .as_array()
-                .ok_or_else(|| err("chunks required"))?;
-            let source_ref = &input["source_ref"];
-            let terms = terms_of(input);
+            check_fields(input, &["chunks", "source_ref", "terms"])?;
+            let chunks = chunks_of(input)?;
+            let source_ref_owned = source_ref_of(input)?;
+            let source_ref = &source_ref_owned;
+            let terms = terms_of(input)?;
+            ontology_work(&terms, chunks.iter().map(|c| c.text.chars().count()).sum())?;
             let mut counter: std::collections::BTreeMap<String, i64> = Default::default();
-            for c in chunks {
-                for hit in ontology_hits(c["text"].as_str().unwrap_or(""), &terms) {
+            for c in &chunks {
+                for hit in ontology_hits(&c.text, &terms) {
                     *counter
                         .entry(hit["term"].as_str().unwrap().into())
                         .or_insert(0) += hit["count"].as_i64().unwrap();
@@ -308,7 +423,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let event_id = format!(
                 "book_event:{}",
                 &sha256_json(&serde_json::json!({"source_ref": source_ref, "chunks":
-                    chunks.iter().map(|c| c["chunk_id"].clone())
+                    chunks.iter().map(|c| Value::String(c.id.clone()))
                         .collect::<Vec<_>>()}))[..24]
             );
             let mut jz = vec![
@@ -327,8 +442,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             for c in chunks.iter().take(64) {
                 jz.push(serde_json::json!({"kind": "EDGE", "from": source_id,
-                    "to": c["chunk_id"], "type": "HAS_CHUNK",
-                    "chunk_index": c["chunk_index"].as_i64().unwrap_or(0)}));
+                    "to": c.id, "type": "HAS_CHUNK",
+                    "chunk_index": c.index}));
             }
             Ok(serde_json::json!({
                 "schema": "lucidota.indy_reads.learning_vector.v1",
@@ -339,34 +454,42 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "model_calls_performed": false }))
         }
         "lora_rows" => {
-            let chunks = input["chunks"]
-                .as_array()
-                .ok_or_else(|| err("chunks required"))?;
-            let source_ref = &input["source_ref"];
-            let limit = input["limit"].as_i64().unwrap_or(256) as usize;
+            check_fields(input, &["chunks", "source_ref", "limit", "terms"])?;
+            let chunks = chunks_of(input)?;
+            let source_ref_owned = source_ref_of(input)?;
+            let source_ref = &source_ref_owned;
+            let limit = int_or(input, "limit", 256, 0, 100_000)? as usize;
             let title = source_ref["title"]
                 .as_str()
                 .or_else(|| source_ref["custody_id"].as_str())
                 .unwrap_or("book");
             // source build_lora_rows uses load_go_terms(); caller may
             // supply its output as terms, else DEFAULT_TERMS fallback
-            let terms = terms_of(input);
+            let terms = terms_of(input)?;
+            ontology_work(
+                &terms,
+                chunks
+                    .iter()
+                    .take(limit)
+                    .map(|c| c.text.chars().count())
+                    .sum(),
+            )?;
             let rows: Vec<Value> = chunks.iter().take(limit).map(|c| {
-                let hits = ontology_hits(c["text"].as_str().unwrap_or(""), &terms);
+                let hits = ontology_hits(&c.text, &terms);
                 let names: Vec<&str> = hits.iter().take(12)
                     .map(|h| h["term"].as_str().unwrap()).collect();
-                let cid = c["chunk_id"].as_str().unwrap_or("");
+                let cid = &c.id;
                 serde_json::json!({
                     "instruction": "Extract GO ontology signals from this INDY_READs chunk and cite the chunk id.",
                     "input": format!("title={title}\nchunk_id={cid}\ntext={}",
-                        c["text"].as_str().unwrap_or("")),
+                        c.text),
                     "output": format!("chunk_id={cid} ontology_terms={}",
                         if names.is_empty() { "NONE".into() }
                         else { names.join(", ") }) })
             }).collect();
             Ok(serde_json::json!({"rows": rows}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

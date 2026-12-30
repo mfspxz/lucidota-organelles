@@ -326,10 +326,18 @@ pub fn segments(y: &[f64], cps: &[usize]) -> Vec<Segment> {
         }
         let slice = &y[start..cp];
         let total: f64 = slice.iter().sum();
+        let total = if total == 0.0 { 0.0 } else { total };
         segs.push(Segment {
             start,
             end: cp,
-            mean: total / slice.len() as f64,
+            mean: {
+                let m = total / slice.len() as f64;
+                if m == 0.0 {
+                    0.0
+                } else {
+                    m
+                }
+            },
             total,
             length: slice.len(),
         });
@@ -337,22 +345,37 @@ pub fn segments(y: &[f64], cps: &[usize]) -> Vec<Segment> {
     }
     segs
 }
+
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "vote" => {
+            check_fields(input, &["detectors", "tolerance", "min_votes", "series"])?;
             let dets = input["detectors"]
                 .as_array()
                 .ok_or_else(|| err("detectors required"))?;
+            if dets.is_empty() || dets.len() > 100_000 {
+                return Err(err("detectors must be 1..=100000"));
+            }
+            let mut total_points = 0usize;
             let mut seen = std::collections::HashSet::new();
             let mut detectors: Vec<DetectorVotes> = Vec::with_capacity(dets.len());
             for d in dets {
-                if !d.is_object() {
-                    return Err(err("detectors entries must be objects"));
-                }
+                check_fields(d, &["detector", "points"])?;
                 let name = d["detector"]
                     .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or_else(|| err("detector name required (non-blank string)"))?;
+                    .filter(|s| !s.trim().is_empty() && s.trim() == *s)
+                    .ok_or_else(|| err("detector name required (non-blank unpadded string)"))?;
                 if !seen.insert(name.to_string()) {
                     return Err(err(
                         "detector names must be unique (one detector, one vote)",
@@ -364,10 +387,19 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .iter()
                     .map(|v| {
                         v.as_u64()
+                            .filter(|p| *p <= 1_000_000)
                             .map(|v| v as usize)
-                            .ok_or_else(|| err("detector points must be non-negative integers"))
+                            .ok_or_else(|| err("detector points must be integers in [0,1000000]"))
                     })
                     .collect::<Result<Vec<usize>, OrganelleError>>()?;
+                total_points += points.len();
+                if total_points > 100_000 {
+                    return Err(err("detector points capped at 100000 total"));
+                }
+                let mut seen_pts = std::collections::HashSet::new();
+                if points.iter().any(|p| !seen_pts.insert(*p)) {
+                    return Err(err("detector points must be unique per detector"));
+                }
                 detectors.push(DetectorVotes {
                     detector: name.to_string(),
                     points,
@@ -379,7 +411,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     None => d.tolerance,
                     Some(v) => v
                         .as_u64()
-                        .ok_or_else(|| err("tolerance must be a non-negative integer"))?
+                        .filter(|t| *t <= 1_000_000)
+                        .ok_or_else(|| err("tolerance must be an integer in [0,1000000]"))?
                         as usize,
                 },
                 min_votes: match input.get("min_votes") {
@@ -401,6 +434,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "confirmed": confirmed});
             if input.get("series").is_some() {
                 let y = series_from_input(input)?;
+                if y.is_empty() {
+                    return Err(err("series must not be empty"));
+                }
                 if confirmed.iter().any(|&cp| cp > y.len()) {
                     return Err(err("confirmed changepoint beyond series length"));
                 }

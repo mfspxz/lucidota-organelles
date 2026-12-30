@@ -172,28 +172,61 @@ fn step(
         ],
     )
 }
+
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn nz(v: f64) -> f64 {
+    if v == 0.0 {
+        0.0
+    } else {
+        v
+    }
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "currents" => {
+            check_fields(
+                input,
+                &[
+                    "V", "m", "h", "n", "g_Na", "g_K", "g_L", "E_Na", "E_K", "E_L",
+                ],
+            )?;
             let v = num(input, "V")?;
             Ok(serde_json::json!({
-                "I_Na": finite(nonneg_or(input, "g_Na", 120.0)? * unit(input, "m")?.powi(3)
-                    * unit(input, "h")? * (v - num_or(input, "E_Na", 50.0)?), "I_Na")?,
-                "I_K": finite(nonneg_or(input, "g_K", 36.0)? * unit(input, "n")?.powi(4)
-                    * (v - num_or(input, "E_K", -77.0)?), "I_K")?,
-                "I_L": finite(nonneg_or(input, "g_L", 0.3)?
-                    * (v - num_or(input, "E_L", -54.4)?), "I_L")?}))
+                "I_Na": nz(finite(nonneg_or(input, "g_Na", 120.0)? * unit(input, "m")?.powi(3)
+                    * unit(input, "h")? * (v - num_or(input, "E_Na", 50.0)?), "I_Na")?),
+                "I_K": nz(finite(nonneg_or(input, "g_K", 36.0)? * unit(input, "n")?.powi(4)
+                    * (v - num_or(input, "E_K", -77.0)?), "I_K")?),
+                "I_L": nz(finite(nonneg_or(input, "g_L", 0.3)?
+                    * (v - num_or(input, "E_L", -54.4)?), "I_L")?)}))
         }
         "gates" => {
+            check_fields(input, &["V"])?;
             let g = gates(num(input, "V")?);
             for rate in g {
                 finite(rate, "gate rate")?;
             }
-            Ok(serde_json::json!({"alpha_m": g[0], "beta_m": g[1],
-                "alpha_h": g[2], "beta_h": g[3],
-                "alpha_n": g[4], "beta_n": g[5]}))
+            Ok(serde_json::json!({"alpha_m": nz(g[0]), "beta_m": nz(g[1]),
+                "alpha_h": nz(g[2]), "beta_h": nz(g[3]),
+                "alpha_n": nz(g[4]), "beta_n": nz(g[5])}))
         }
         "step" => {
+            check_fields(
+                input,
+                &["V", "gating", "adj_V", "I_syn", "C_m", "dt", "g_L", "E_L"],
+            )?;
+            if input["adj_V"].as_array().is_some_and(|a| a.len() > 100_000) {
+                return Err(err("adj_V capped at 100000"));
+            }
             let adj: Vec<(f64, f64)> = input["adj_V"]
                 .as_array()
                 .ok_or_else(|| err("adj_V required"))?
@@ -215,9 +248,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 })
                 .collect::<Result<_, OrganelleError>>()?;
             let gating = &input["gating"];
-            if !gating.is_object() {
-                return Err(err("gating object required"));
-            }
+            check_fields(gating, &["m", "h", "n"])?;
             let c_m = num_or(input, "C_m", 1.0)?;
             if c_m <= 0.0 {
                 return Err(err("C_m must be > 0"));
@@ -238,13 +269,19 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 num_or(input, "E_L", -65.0)?,
                 dt,
             );
-            Ok(serde_json::json!({"V_new": finite(v_new, "V_new")?,
-                "gating": {"m": g[0], "h": g[1], "n": g[2]}}))
+            Ok(serde_json::json!({"V_new": nz(finite(v_new, "V_new")?),
+                "gating": {"m": nz(g[0]), "h": nz(g[1]), "n": nz(g[2])}}))
         }
         "simulate" => {
+            check_fields(input, &["node_order", "adj", "V0", "I_syn", "dt", "T"])?;
             let nodes = str_list(&input["node_order"])?;
-            if nodes.is_empty() || nodes.iter().any(|n| n.trim().is_empty()) {
-                return Err(err("node_order must be non-empty non-blank names"));
+            if nodes.is_empty()
+                || nodes.len() > 100_000
+                || nodes.iter().any(|n| n.trim().is_empty() || n.trim() != n)
+            {
+                return Err(err(
+                    "node_order must be 1..=100000 non-blank unpadded names",
+                ));
             }
             let mut seen = std::collections::BTreeSet::new();
             if nodes.iter().any(|n| !seen.insert(n.clone())) {
@@ -263,12 +300,78 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 return Err(err("simulation step count too large"));
             }
             let n_steps = steps_f as usize;
+            if nodes.len().saturating_mul(n_steps + 1) > 1_000_000 {
+                return Err(err("simulation trace elements capped at 1000000"));
+            }
             for key in ["adj", "V0", "I_syn"] {
                 if let Some(v) = input.get(key) {
-                    if !v.is_object() {
-                        return Err(err(format!("{key} must be an object")));
+                    let o = v
+                        .as_object()
+                        .ok_or_else(|| err(format!("{key} must be an object")))?;
+                    // Typo'd node keys were silently ignored (defaults used).
+                    for k in o.keys() {
+                        if !nodes.iter().any(|n| n == k) {
+                            return Err(err(format!("{key} key {k} is not a node")));
+                        }
                     }
                 }
+            }
+            // Validate adjacency and synaptic series upfront: entries past
+            // the horizon (or all of them at T=0) were never read.
+            let mut adj_map: std::collections::BTreeMap<String, Vec<(String, f64)>> =
+                Default::default();
+            for node in &nodes {
+                let mut list = Vec::new();
+                if let Some(a) = input["adj"].get(node) {
+                    let a = a
+                        .as_array()
+                        .ok_or_else(|| err("adj entries must be arrays"))?;
+                    let mut seen_nb = std::collections::HashSet::new();
+                    for pair_v in a {
+                        let pair = pair_v
+                            .as_array()
+                            .filter(|x| x.len() == 2)
+                            .ok_or_else(|| err("adj entries must be [node, g]"))?;
+                        let nb = pair[0]
+                            .as_str()
+                            .ok_or_else(|| err("adj neighbour must be a string"))?;
+                        if nb == node {
+                            return Err(err("adj self-loop rejected"));
+                        }
+                        if !nodes.iter().any(|n| n == nb) {
+                            return Err(err(format!("unknown adj neighbour {nb}")));
+                        }
+                        if !seen_nb.insert(nb.to_string()) {
+                            return Err(err("adj neighbours must be unique per node"));
+                        }
+                        let gj = pair[1]
+                            .as_f64()
+                            .filter(|f| f.is_finite() && *f >= 0.0)
+                            .ok_or_else(|| err("adj g must be finite >= 0"))?;
+                        list.push((nb.to_string(), gj));
+                    }
+                }
+                adj_map.insert(node.clone(), list);
+            }
+            let mut isyn_map: std::collections::BTreeMap<String, Vec<f64>> = Default::default();
+            for node in &nodes {
+                let mut series = Vec::new();
+                if let Some(a) = input["I_syn"].get(node) {
+                    let a = a
+                        .as_array()
+                        .ok_or_else(|| err("I_syn entries must be arrays"))?;
+                    if a.len() > 1_000_000 {
+                        return Err(err("I_syn series capped at 1000000"));
+                    }
+                    for x in a {
+                        series.push(
+                            x.as_f64()
+                                .filter(|f| f.is_finite())
+                                .ok_or_else(|| err("I_syn values must be finite"))?,
+                        );
+                    }
+                }
+                isyn_map.insert(node.clone(), series);
             }
             let mut v: std::collections::BTreeMap<String, f64> = std::collections::BTreeMap::new();
             for n in &nodes {
@@ -296,49 +399,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 })
                 .collect();
             let mut traces: std::collections::BTreeMap<String, Vec<f64>> =
-                nodes.iter().map(|n| (n.clone(), vec![v[n]])).collect();
+                nodes.iter().map(|n| (n.clone(), vec![nz(v[n])])).collect();
             for s in 0..n_steps {
                 let v_prev = v.clone();
                 for node in &nodes {
-                    let mut adj: Vec<(f64, f64)> = Vec::new();
-                    if let Some(a) = input["adj"].get(node) {
-                        let a = a
-                            .as_array()
-                            .ok_or_else(|| err("adj entries must be arrays"))?;
-                        for p in a {
-                            let pair = p
-                                .as_array()
-                                .filter(|x| x.len() == 2)
-                                .ok_or_else(|| err("adj entries must be [node, g]"))?;
-                            let nb = pair[0]
-                                .as_str()
-                                .ok_or_else(|| err("adj neighbour must be a string"))?;
-                            let vj = v_prev
-                                .get(nb)
-                                .copied()
-                                .ok_or_else(|| err(format!("unknown adj neighbour {nb}")))?;
-                            let gj = pair[1]
-                                .as_f64()
-                                .filter(|f| f.is_finite() && *f >= 0.0)
-                                .ok_or_else(|| err("adj g must be finite >= 0"))?;
-                            adj.push((vj, gj));
-                        }
-                    }
-                    let i_syn = match input["I_syn"].get(node) {
-                        None => 0.0,
-                        Some(a) => {
-                            let a = a
-                                .as_array()
-                                .ok_or_else(|| err("I_syn entries must be arrays"))?;
-                            match a.get(s) {
-                                None => 0.0,
-                                Some(x) => x
-                                    .as_f64()
-                                    .filter(|f| f.is_finite())
-                                    .ok_or_else(|| err("I_syn values must be finite"))?,
-                            }
-                        }
-                    };
+                    let adj: Vec<(f64, f64)> = adj_map[node]
+                        .iter()
+                        .map(|(nb, gj)| (v_prev[nb], *gj))
+                        .collect();
+                    let i_syn = isyn_map[node].get(s).copied().unwrap_or(0.0);
                     let g = gating[node];
                     let (v_new, g_new) = step(
                         v_prev[node],
@@ -355,19 +424,20 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     finite(v_new, "V trace")?;
                     v.insert(node.clone(), v_new);
                     gating.insert(node.clone(), g_new);
-                    traces.get_mut(node).unwrap().push(v_new);
+                    traces.get_mut(node).unwrap().push(nz(v_new));
                 }
             }
             Ok(serde_json::json!({"V_traces": traces, "n_steps": n_steps}))
         }
         "build_linear" => {
+            check_fields(input, &["n_compartments", "g_axial"])?;
             let n = input["n_compartments"]
                 .as_i64()
                 .ok_or_else(|| err("n_compartments required"))?;
             if !(0..=100_000).contains(&n) {
                 return Err(err("n_compartments must be 0..100000"));
             }
-            let g = nonneg_or(input, "g_axial", 0.1)?;
+            let g = nz(nonneg_or(input, "g_axial", 0.1)?);
             let mut adj = serde_json::Map::new();
             for i in 0..n {
                 let mut nbs = Vec::new();
@@ -381,7 +451,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             Ok(serde_json::json!({"adj": Value::Object(adj)}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

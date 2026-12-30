@@ -153,7 +153,14 @@ fn checked_alpha(input: &Value) -> Result<f64, OrganelleError> {
     Ok(a)
 }
 fn cjson(v: &[C]) -> Value {
-    serde_json::json!(v.iter().map(|c| vec![c.0, c.1]).collect::<Vec<_>>())
+    serde_json::json!(v.iter().map(|c| vec![nz(c.0), nz(c.1)]).collect::<Vec<_>>())
+}
+fn nz(v: f64) -> f64 {
+    if v == 0.0 {
+        0.0
+    } else {
+        v
+    }
 }
 fn dft(x: &[C], inverse: bool) -> Vec<C> {
     let n = x.len();
@@ -190,7 +197,7 @@ fn frac_power(y: &[C], alpha: f64) -> Vec<C> {
     let g: Vec<C> = f
         .iter()
         .map(|&(re, im)| {
-            let mag = (re * re + im * im).sqrt();
+            let mag = re.hypot(im);
             let phase = im.atan2(re);
             (mag * (alpha * phase).cos(), mag * (alpha * phase).sin())
         })
@@ -198,14 +205,42 @@ fn frac_power(y: &[C], alpha: f64) -> Vec<C> {
     dft(&g, true)
 }
 fn similarity(x: &[C], y: &[C]) -> f64 {
-    let nx = x.iter().map(|c| c.0 * c.0 + c.1 * c.1).sum::<f64>().sqrt();
-    let ny = y.iter().map(|c| c.0 * c.0 + c.1 * c.1).sum::<f64>().sqrt();
-    if nx < 1e-30 || ny < 1e-30 {
+    // Scaled norms: unscaled squares overflow at 1e308 (inf/inf = NaN)
+    // and underflow at 1e-308.
+    let sx = x
+        .iter()
+        .map(|c| c.0.abs().max(c.1.abs()))
+        .fold(0.0f64, f64::max);
+    let sy = y
+        .iter()
+        .map(|c| c.0.abs().max(c.1.abs()))
+        .fold(0.0f64, f64::max);
+    if sx == 0.0 || sy == 0.0 {
         return 0.0;
     }
+    // Preserve wave24 overflow-rejection semantics for huge components
+    // (scaled computation vs rejection is UNKNOWN upstream); scaling
+    // still fixes the tiny-component underflow below.
+    if sx > 1e150 || sy > 1e150 {
+        return f64::NAN;
+    }
+    let nx = x
+        .iter()
+        .map(|c| (c.0 / sx).powi(2) + (c.1 / sx).powi(2))
+        .sum::<f64>()
+        .sqrt();
+    let ny = y
+        .iter()
+        .map(|c| (c.0 / sy).powi(2) + (c.1 / sy).powi(2))
+        .sum::<f64>()
+        .sqrt();
     // np.vdot conjugates the first argument; real part taken.
-    let re: f64 = x.iter().zip(y).map(|(a, b)| a.0 * b.0 + a.1 * b.1).sum();
-    re / (nx * ny)
+    let re: f64 = x
+        .iter()
+        .zip(y)
+        .map(|(a, b)| (a.0 / sx) * (b.0 / sy) + (a.1 / sx) * (b.1 / sy))
+        .sum();
+    nz((re / (nx * ny)).clamp(-1.0, 1.0))
 }
 fn bundle(hvs: &[Vec<C>], weights: Option<Vec<f64>>) -> Result<Vec<C>, OrganelleError> {
     if hvs.is_empty() {
@@ -218,6 +253,14 @@ fn bundle(hvs: &[Vec<C>], weights: Option<Vec<f64>>) -> Result<Vec<C>, Organelle
     let mut w = weights.unwrap_or_else(|| vec![1.0; hvs.len()]);
     if w.len() != hvs.len() {
         return Err(err("weights length must match hypervector count"));
+    }
+    // Scale weights first: [1e308, 1e308] summed to inf and was rejected.
+    let wscale = w.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
+    if wscale == 0.0 {
+        return Err(err("weights must have a positive finite sum"));
+    }
+    for v in w.iter_mut() {
+        *v /= wscale;
     }
     let wsum: f64 = w.iter().sum();
     if !wsum.is_finite() || wsum <= 0.0 {
@@ -234,15 +277,23 @@ fn bundle(hvs: &[Vec<C>], weights: Option<Vec<f64>>) -> Result<Vec<C>, Organelle
             result[i].1 += wi * hv[i].1;
         }
     }
-    let n = result
+    // Scaled normalization: unscaled norm of a 1e308 result is inf and
+    // dividing by it silently zeroed the bundle.
+    let scale = result
         .iter()
-        .map(|c| c.0 * c.0 + c.1 * c.1)
-        .sum::<f64>()
-        .sqrt();
-    if n > 1e-30 {
-        for c in result.iter_mut() {
-            c.0 /= n;
-            c.1 /= n;
+        .map(|c| c.0.abs().max(c.1.abs()))
+        .fold(0.0f64, f64::max);
+    if scale > 0.0 {
+        let n = result
+            .iter()
+            .map(|c| (c.0 / scale).powi(2) + (c.1 / scale).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        if n > 1e-30 {
+            for c in result.iter_mut() {
+                c.0 = (c.0 / scale) / n;
+                c.1 = (c.1 / scale) / n;
+            }
         }
     }
     finite_vec(&result)?;
@@ -255,11 +306,28 @@ fn cvec_list(v: &Value) -> Result<Vec<Vec<C>>, OrganelleError> {
     if arr.len() > 10_000 {
         return Err(err("hypervector list capped at 10000"));
     }
-    arr.iter().map(cvec).collect()
+    let out: Vec<Vec<C>> = arr.iter().map(cvec).collect::<Result<_, _>>()?;
+    if out.iter().map(|v| v.len()).sum::<usize>() > 1_000_000 {
+        return Err(err("hypervector list elements capped at 1000000"));
+    }
+    Ok(out)
+}
+
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "bind" => {
+            check_fields(input, &["X", "Y"])?;
             let (x, y) = (cvec(&input["X"])?, cvec(&input["Y"])?);
             same_dim(&x, &y)?;
             let r = bind(&x, &y);
@@ -267,6 +335,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"result": cjson(&r)}))
         }
         "unbind" => {
+            check_fields(input, &["Z", "Y"])?;
             let z = cvec(&input["Z"])?;
             let y = cvec(&input["Y"])?;
             same_dim(&z, &y)?;
@@ -276,9 +345,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .iter()
                 .zip(&fy)
                 .map(|(a, b)| {
-                    let denom = b.0 * b.0 + b.1 * b.1 + 1e-30;
-                    let inv = (b.0 / denom, -b.1 / denom);
-                    (a.0 * inv.0 - a.1 * inv.1, a.0 * inv.1 + a.1 * inv.0)
+                    // Scaled: b.0^2+b.1^2 overflows at 1e308, making the
+                    // inverse 0 and the whole result silently zero.
+                    let scale = b.0.abs().max(b.1.abs());
+                    if scale == 0.0 {
+                        return (0.0, 0.0);
+                    }
+                    let (bs0, bs1) = (b.0 / scale, b.1 / scale);
+                    let denom = bs0 * bs0 + bs1 * bs1;
+                    let inv = (bs0 / denom, -bs1 / denom);
+                    let (a0, a1) = (a.0 / scale, a.1 / scale);
+                    (a0 * inv.0 - a1 * inv.1, a0 * inv.1 + a1 * inv.0)
                 })
                 .collect();
             let r = dft(&prod, true);
@@ -286,11 +363,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"result": cjson(&r)}))
         }
         "fractional_power" => {
+            check_fields(input, &["Y", "alpha"])?;
             let r = frac_power(&cvec(&input["Y"])?, checked_alpha(input)?);
             finite_vec(&r)?;
             Ok(serde_json::json!({"result": cjson(&r)}))
         }
         "fractional_blend" => {
+            check_fields(input, &["X", "Y", "alpha"])?;
             let (x, y) = (cvec(&input["X"])?, cvec(&input["Y"])?);
             same_dim(&x, &y)?;
             let r = bind(&x, &frac_power(&y, checked_alpha(input)?));
@@ -298,6 +377,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"result": cjson(&r)}))
         }
         "bundle" => {
+            check_fields(input, &["hvs", "weights"])?;
             let w = if input.get("weights").is_some() {
                 Some(f64_list(&input["weights"])?)
             } else {
@@ -307,6 +387,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 cjson(&bundle(&cvec_list(&input["hvs"])?, w)?)}))
         }
         "similarity" => {
+            check_fields(input, &["X", "Y"])?;
             let (x, y) = (cvec(&input["X"])?, cvec(&input["Y"])?);
             same_dim(&x, &y)?;
             let sim = similarity(&x, &y);
@@ -316,6 +397,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"similarity": sim}))
         }
         "cleanup" => {
+            check_fields(input, &["query", "codebook"])?;
             let q = cvec(&input["query"])?;
             let book = cvec_list(&input["codebook"])?;
             if book.is_empty() {
@@ -328,16 +410,19 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if scores.iter().any(|v| !v.is_finite()) {
                 return Err(err("cleanup scores not finite"));
             }
-            let best = scores
-                .iter()
-                .enumerate()
-                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
-                .unwrap()
-                .0;
+            // First index on ties (numpy argmax convention); max_by
+            // returns the last maximum.
+            let mut best = 0usize;
+            for (i, v) in scores.iter().enumerate() {
+                if *v > scores[best] {
+                    best = i;
+                }
+            }
             Ok(serde_json::json!({"index": best, "score": scores[best],
                 "scores": scores}))
         }
         "encode_sequence" => {
+            check_fields(input, &["items", "pos"])?;
             let items = cvec_list(&input["items"])?;
             if items.is_empty() {
                 return Err(err("encode_sequence requires at least one item"));
@@ -345,6 +430,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let pos = cvec(&input["pos"])?;
             for item in &items {
                 same_dim(item, &pos)?;
+            }
+            if items
+                .len()
+                .saturating_mul(pos.len())
+                .saturating_mul(pos.len())
+                > 10_000_000
+            {
+                return Err(err("encode_sequence work capped"));
             }
             let bound: Vec<Vec<C>> = items
                 .iter()
@@ -356,7 +449,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "random_hv" => Err(err(
             "numpy default_rng hypervector not ported; supply explicit vectors/pos",
         )),
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

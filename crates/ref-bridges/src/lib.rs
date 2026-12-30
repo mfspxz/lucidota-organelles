@@ -53,23 +53,51 @@ impl Graph {
             .unwrap_or("?")
     }
 }
-fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
+
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn graph_from_input(input: &Value, allow_seed: bool) -> Result<Graph, OrganelleError> {
+    if allow_seed {
+        check_fields(
+            input,
+            &["n", "edges", "node_types", "node_ids", "type_names", "seed"],
+        )?;
+    } else {
+        check_fields(
+            input,
+            &["n", "edges", "node_types", "node_ids", "type_names"],
+        )?;
+    }
     let n = input["n"].as_u64().ok_or_else(|| err("n required"))? as usize;
     if n > 1_000_000 {
         return Err(err("n out of range"));
     }
-    let mut edges: Vec<(u32, u32, u8)> = Vec::new();
-    for e in input["edges"]
+    let edge_arr = input["edges"]
         .as_array()
-        .ok_or_else(|| err("edges required"))?
-    {
+        .ok_or_else(|| err("edges required"))?;
+    if edge_arr.len() > 1_000_000 {
+        return Err(err("edges capped at 1000000"));
+    }
+    let mut edges: Vec<(u32, u32, u8)> = Vec::new();
+    for e in edge_arr {
         let a = e
             .as_array()
             .filter(|a| a.len() == 2 || a.len() == 3)
             .ok_or_else(|| err("edge must be [a,b] or [a,b,pred]"))?;
         let (x, y) = (a[0].as_u64(), a[1].as_u64());
         let p = if a.len() == 3 {
-            a[2].as_u64().unwrap_or(0) as u8
+            a[2].as_u64()
+                .filter(|p| *p <= 255)
+                .ok_or_else(|| err("edge pred must be an integer in [0,255]"))? as u8
         } else {
             0
         };
@@ -84,18 +112,45 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
     }
     edges.sort_unstable();
     edges.dedup();
-    let types: Vec<u8> = input["node_types"]
-        .as_array()
-        .map(|a| a.iter().map(|v| v.as_u64().unwrap_or(0) as u8).collect())
-        .unwrap_or_default();
-    let ids: Vec<String> = input["node_ids"]
-        .as_array()
-        .map(|a| {
+    let types: Vec<u8> = match input.get("node_types") {
+        None => Vec::new(),
+        Some(v) => {
+            let a = v
+                .as_array()
+                .filter(|a| a.len() == n)
+                .ok_or_else(|| err("node_types must be an array of length n"))?;
             a.iter()
-                .map(|v| v.as_str().unwrap_or("").to_string())
-                .collect()
-        })
-        .unwrap_or_default();
+                .map(|v| {
+                    v.as_u64()
+                        .filter(|t| *t <= 255)
+                        .map(|t| t as u8)
+                        .ok_or_else(|| err("node_types entries must be integers in [0,255]"))
+                })
+                .collect::<Result<Vec<u8>, OrganelleError>>()?
+        }
+    };
+    let ids: Vec<String> = match input.get("node_ids") {
+        None => Vec::new(),
+        Some(v) => {
+            let a = v
+                .as_array()
+                .filter(|a| a.len() == n)
+                .ok_or_else(|| err("node_ids must be an array of length n"))?;
+            let mut seen = std::collections::HashSet::new();
+            let mut ids = Vec::with_capacity(n);
+            for v in a {
+                let id = v
+                    .as_str()
+                    .filter(|t| !t.trim().is_empty() && t.trim() == *t)
+                    .ok_or_else(|| err("node_ids entries must be non-blank unpadded strings"))?;
+                if !seen.insert(id.to_string()) {
+                    return Err(err("node_ids must be unique"));
+                }
+                ids.push(id.to_string());
+            }
+            ids
+        }
+    };
     let nodes = (0..n)
         .map(|i| NodeMeta {
             id: ids.get(i).cloned().unwrap_or_else(|| i.to_string()),
@@ -104,14 +159,30 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
             status: String::new(),
         })
         .collect();
-    let type_names: Vec<String> = input["type_names"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .map(|v| v.as_str().unwrap_or("?").to_string())
-                .collect()
-        })
-        .unwrap_or_else(|| vec!["?".to_string()]);
+    let type_names: Vec<String> = match input.get("type_names") {
+        None => vec!["?".to_string()],
+        Some(v) => {
+            let a = v
+                .as_array()
+                .ok_or_else(|| err("type_names must be an array of strings"))?;
+            if a.is_empty() || a.len() > 100_000 {
+                return Err(err("type_names must be 1..=100000 entries"));
+            }
+            let names = a
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .filter(|t| !t.trim().is_empty() && t.trim() == *t)
+                        .map(String::from)
+                        .ok_or_else(|| err("type_names entries must be non-blank unpadded strings"))
+                })
+                .collect::<Result<Vec<String>, OrganelleError>>()?;
+            if types.iter().any(|t| (*t as usize) >= names.len()) {
+                return Err(err("node_types exceed type_names"));
+            }
+            names
+        }
+    };
     let mut und_typed: Vec<Vec<(u32, u8)>> = vec![Vec::new(); n];
     for &(s, o, p) in &edges {
         und_typed[s as usize].push((o, p));
@@ -387,14 +458,19 @@ pub fn components_from_adj(adj: &[Vec<u32>]) -> (Vec<u32>, Vec<usize>) {
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "bridges" => {
-            let g = graph_from_input(input)?;
+            let g = graph_from_input(input, false)?;
             let b = find_bridges(&g);
             Ok(serde_json::json!({"bridges": b, "n_bridges": b.len(),
                 "n_pairs": undirected_pairs(&g).len()}))
         }
         "holdout" => {
-            let g = graph_from_input(input)?;
-            let seed = input["seed"].as_u64().unwrap_or(HOLDOUT_SEED);
+            let g = graph_from_input(input, true)?;
+            let seed = match input.get("seed") {
+                None => HOLDOUT_SEED,
+                Some(v) => v
+                    .as_u64()
+                    .ok_or_else(|| err("seed must be a non-negative integer"))?,
+            };
             let (train, held) = stratified_holdout(&g, seed);
             let fmt = |ps: &[(u32, u32, u8)]| {
                 ps.iter()

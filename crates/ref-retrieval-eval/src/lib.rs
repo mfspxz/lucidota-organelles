@@ -11,17 +11,6 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
-fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("string array required"))?
-        .iter()
-        .map(|x| {
-            x.as_str()
-                .map(|s| s.to_string())
-                .ok_or_else(|| err("string array required"))
-        })
-        .collect()
-}
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
         .ok_or_else(|| err("number array required"))?
@@ -290,19 +279,61 @@ fn median_usize(mut v: Vec<usize>) -> f64 {
     }
 }
 
-fn id_list(v: &Value) -> Vec<String> {
-    v.as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                .collect()
-        })
-        .unwrap_or_default()
+fn id_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
+    let a = v.as_array().ok_or_else(|| err("id array required"))?;
+    if a.len() > 100_000 {
+        return Err(err("id list capped at 100000"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(a.len());
+    for x in a {
+        let id = x
+            .as_str()
+            .filter(|t| !t.trim().is_empty() && t.trim() == *t)
+            .ok_or_else(|| err("ids must be non-blank unpadded strings"))?;
+        if !seen.insert(id.to_string()) {
+            return Err(err("ids must be unique within a list"));
+        }
+        out.push(id.to_string());
+    }
+    Ok(out)
+}
+fn opt_id_list(q: &Value, key: &str) -> Result<Vec<String>, OrganelleError> {
+    match q.get(key) {
+        None => Ok(Vec::new()),
+        Some(v) => id_list(v),
+    }
+}
+fn opt_name(input: &Value, key: &str, default: &str) -> Result<String, OrganelleError> {
+    match input.get(key) {
+        None => Ok(default.to_string()),
+        Some(v) => v
+            .as_str()
+            .filter(|t| !t.trim().is_empty() && t.trim() == *t)
+            .map(String::from)
+            .ok_or_else(|| err(format!("{key} must be a non-blank unpadded string"))),
+    }
+}
+
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "self_retrieval" => {
-            let ids = str_list(&input["ids"])?;
+            check_fields(
+                input,
+                &["ids", "vectors", "query_index", "query_id", "keep", "model"],
+            )?;
+            let ids = id_list(&input["ids"])?;
             let rows = input["vectors"]
                 .as_array()
                 .ok_or_else(|| err("vectors required"))?;
@@ -313,31 +344,66 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if dim == 0 {
                 return Err(err("vectors must be non-empty"));
             }
+            if ids.len().saturating_mul(dim) > 10_000_000 {
+                return Err(err("vector elements capped at 10000000"));
+            }
             let mut data: Vec<f32> = Vec::with_capacity(ids.len() * dim);
             for r in rows {
                 let v = f64_list(r)?;
                 if v.len() != dim {
                     return Err(err("ragged vectors"));
                 }
-                let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
-                if norm == 0.0 {
+                // Scaled norm: unscaled squares overflow at 1e308 and
+                // underflow at 1e-308, silently zeroing the row.
+                let scale = v.iter().map(|x| x.abs()).fold(0.0f64, f64::max);
+                if scale == 0.0 {
                     return Err(err("zero vector"));
                 }
-                data.extend(v.iter().map(|x| (x / norm) as f32));
+                let norm = v
+                    .iter()
+                    .map(|x| (x / scale) * (x / scale))
+                    .sum::<f64>()
+                    .sqrt();
+                data.extend(v.iter().map(|x| ((x / scale) / norm) as f32));
             }
-            let qi = match input["query_index"].as_u64() {
-                Some(i) if (i as usize) < ids.len() => i as usize,
-                _ => match input["query_id"]
-                    .as_str()
-                    .and_then(|q| ids.iter().position(|id| id == q))
-                {
-                    Some(i) => i,
-                    None => return Err(err("query_index or query_id required")),
-                },
+            let qi_by_index = match input.get("query_index") {
+                None => None,
+                Some(v) => Some(
+                    v.as_u64()
+                        .filter(|i| (*i as usize) < ids.len())
+                        .ok_or_else(|| err("query_index must be an in-range integer"))?
+                        as usize,
+                ),
             };
-            let keep = input["keep"].as_u64().unwrap_or(TOP_N as u64) as usize;
+            let qi_by_id = match input.get("query_id") {
+                None => None,
+                Some(v) => {
+                    let q = v.as_str().ok_or_else(|| err("query_id must be a string"))?;
+                    Some(
+                        ids.iter()
+                            .position(|id| id == q)
+                            .ok_or_else(|| err("query_id not in ids"))?,
+                    )
+                }
+            };
+            let qi = match (qi_by_index, qi_by_id) {
+                (Some(a), Some(b)) if a != b => {
+                    return Err(err("query_index and query_id disagree"))
+                }
+                (Some(a), _) => a,
+                (None, Some(b)) => b,
+                (None, None) => return Err(err("query_index or query_id required")),
+            };
+            let keep = match input.get("keep") {
+                None => TOP_N,
+                Some(v) => v
+                    .as_u64()
+                    .filter(|k| (1..=100_000).contains(k))
+                    .ok_or_else(|| err("keep must be an integer in [1,100000]"))?
+                    as usize,
+            };
             let index = ModelIndex {
-                model: input["model"].as_str().unwrap_or("supplied").to_string(),
+                model: opt_name(input, "model", "supplied")?,
                 dim,
                 ids: ids.clone(),
                 sha: vec![String::new(); ids.len()],
@@ -348,33 +414,64 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(
                 serde_json::json!({"query_id": ids[qi], "dim": dim, "n_rows": ids.len(),
                 "tie_size": tie_size, "self_rank_id_asc": self_rank,
-                "top": top.iter().map(|(i, s)| serde_json::json!({"id": ids[*i], "cosine": s}))
+                "top": top.iter().map(|(i, s)| serde_json::json!({"id": ids[*i], "cosine": if *s == 0.0 { 0.0f32 } else { *s }}))
                     .collect::<Vec<_>>()}),
             )
         }
         "eval" => {
+            check_fields(input, &["queries", "groups", "name", "seed"])?;
             let queries = input["queries"]
                 .as_array()
                 .ok_or_else(|| err("queries required"))?;
-            let groups: HashMap<String, String> = input["groups"]
-                .as_object()
-                .map(|o| {
-                    o.iter()
-                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                        .collect()
-                })
-                .unwrap_or_default();
+            if queries.is_empty() || queries.len() > 100_000 {
+                return Err(err("queries must be 1..=100000"));
+            }
+            let mut groups: HashMap<String, String> = HashMap::new();
+            if let Some(g) = input.get("groups") {
+                let o = g
+                    .as_object()
+                    .ok_or_else(|| err("groups must be an object"))?;
+                if o.len() > 100_000 {
+                    return Err(err("groups capped at 100000"));
+                }
+                for (k, v) in o {
+                    if k.trim().is_empty() || k.trim() != k {
+                        return Err(err("group keys must be non-blank unpadded"));
+                    }
+                    let val = v
+                        .as_str()
+                        .filter(|t| !t.trim().is_empty() && t.trim() == *t)
+                        .ok_or_else(|| err("group values must be non-blank unpadded strings"))?;
+                    groups.insert(k.clone(), val.to_string());
+                }
+            }
             let group_of = |id: &str| groups.get(id).cloned().unwrap_or_else(|| id.to_string());
             let mut per_query: Vec<QueryResult> = Vec::with_capacity(queries.len());
             for q in queries {
-                let chunk_id = q["chunk_id"].as_str().unwrap_or("").to_string();
-                let answers: HashSet<String> = id_list(&q["answer_ids"]).into_iter().collect();
+                check_fields(
+                    q,
+                    &[
+                        "chunk_id",
+                        "answer_ids",
+                        "fts_phrase",
+                        "fts_term",
+                        "vector_raw",
+                        "query_id",
+                        "model",
+                    ],
+                )?;
+                let chunk_id = q["chunk_id"]
+                    .as_str()
+                    .filter(|t| !t.trim().is_empty() && t.trim() == *t)
+                    .ok_or_else(|| err("chunk_id required (non-blank unpadded string)"))?
+                    .to_string();
+                let answers: HashSet<String> = id_list(&q["answer_ids"])?.into_iter().collect();
                 if answers.is_empty() {
                     return Err(err("answer_ids required per query"));
                 }
-                let fts_p = id_list(&q["fts_phrase"]);
-                let fts_t = id_list(&q["fts_term"]);
-                let vraw_ids = id_list(&q["vector_raw"]);
+                let fts_p = opt_id_list(q, "fts_phrase")?;
+                let fts_t = opt_id_list(q, "fts_term")?;
+                let vraw_ids = opt_id_list(q, "vector_raw")?;
                 let vdedup = ref_rank_fusion::dedup_ranking(&vraw_ids, group_of);
                 let vraw50: Vec<String> = vraw_ids.iter().take(TOP_N).cloned().collect();
                 let vdedup50: Vec<String> = vdedup.iter().take(TOP_N).cloned().collect();
@@ -393,9 +490,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 pool.extend(fts_t.iter().cloned());
                 pool.extend(vraw_ids.iter().take(TOP_N).cloned());
                 per_query.push(QueryResult {
-                    query_id: q["query_id"].as_str().unwrap_or(&chunk_id).to_string(),
+                    query_id: opt_name(q, "query_id", &chunk_id)?,
                     chunk_id,
-                    model: q["model"].as_str().unwrap_or("supplied").to_string(),
+                    model: opt_name(q, "model", "supplied")?,
                     rank_fts_phrase: rank_of_answer(&fts_p, &answers),
                     rank_fts_term: rank_of_answer(&fts_t, &answers),
                     rank_vector_raw: rank_of_answer(&vraw_ids, &answers),
@@ -408,8 +505,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 });
             }
             let block = summarize(
-                input["name"].as_str().unwrap_or("supplied"),
-                input["seed"].as_str().unwrap_or("supplied"),
+                &opt_name(input, "name", "supplied")?,
+                &opt_name(input, "seed", "supplied")?,
                 per_query,
             );
             Ok(serde_json::to_value(&block).unwrap())
