@@ -19,7 +19,7 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err("unknown field"));
         }
     }
     Ok(())
@@ -28,6 +28,7 @@ fn validate_value(v: &Value) -> Result<(), OrganelleError> {
     // Iterative: py_json recursion and cloning need bounded depth/nodes.
     let mut stack: Vec<(&Value, usize)> = vec![(v, 1)];
     let mut nodes = 0usize;
+    let mut total_chars = 0usize;
     while let Some((cur, depth)) = stack.pop() {
         if depth > 100 {
             return Err(err("value nesting exceeds depth 100"));
@@ -37,14 +38,18 @@ fn validate_value(v: &Value) -> Result<(), OrganelleError> {
             return Err(err("value exceeds 100000 nodes"));
         }
         match cur {
-            Value::String(s) if s.len() > 1_000_000 => {
-                return Err(err("string exceeds 1000000 chars"));
+            Value::String(s) => {
+                total_chars = total_chars.saturating_add(s.len());
+                if s.len() > 1_000_000 || total_chars > 1_000_000 {
+                    return Err(err("value exceeds 1000000 total chars"));
+                }
             }
             Value::Array(a) => stack.extend(a.iter().map(|x| (x, depth + 1))),
             Value::Object(o) => {
                 for (k, x) in o {
-                    if k.len() > 1_000_000 {
-                        return Err(err("key exceeds 1000000 chars"));
+                    total_chars = total_chars.saturating_add(k.len());
+                    if k.len() > 1_000_000 || total_chars > 1_000_000 {
+                        return Err(err("value exceeds 1000000 total chars"));
                     }
                     stack.push((x, depth + 1));
                 }
@@ -205,6 +210,29 @@ fn primitive_id(input: &Value) -> i64 {
     i64::from_str_radix(&digest[..8], 16).unwrap() % 25
 }
 fn validate_input(input: &Value) -> Result<(), OrganelleError> {
+    // Optionals first: mistyped dims/dry_run/created_at were masked by
+    // missing/malformed required fields.
+    if let Some(v) = input.get("dims") {
+        if v.as_i64().filter(|d| (1..=32).contains(d)).is_none() {
+            return Err(err("dims must be an integer 1..=32"));
+        }
+    }
+    if let Some(v) = input.get("dry_run") {
+        if !v.is_boolean() {
+            return Err(err("dry_run must be a boolean"));
+        }
+    }
+    if let Some(v) = input.get("created_at") {
+        let ok = v
+            .as_str()
+            .map(|s| s.chars().count() <= 4096 && !s.chars().any(|c| c.is_control()))
+            .unwrap_or(false);
+        if !ok {
+            return Err(err(
+                "created_at must be a string <=4096 chars without control characters",
+            ));
+        }
+    }
     for key in ["raw_command", "normalized_intent"] {
         match input.get(key).and_then(|v| v.as_str()) {
             Some(s) if s.len() <= 1_000_000 => {}
@@ -219,21 +247,6 @@ fn validate_input(input: &Value) -> Result<(), OrganelleError> {
     }
     if input.get("context").filter(|v| v.is_object()).is_none() {
         return Err(err("context required (object)"));
-    }
-    if let Some(v) = input.get("dims") {
-        if v.as_i64().filter(|d| (1..=32).contains(d)).is_none() {
-            return Err(err("dims must be an integer 1..=32"));
-        }
-    }
-    if let Some(v) = input.get("dry_run") {
-        if !v.is_boolean() {
-            return Err(err("dry_run must be a boolean"));
-        }
-    }
-    if let Some(v) = input.get("created_at") {
-        if !v.is_string() || v.as_str().map(|s| s.len() > 1_000_000).unwrap_or(false) {
-            return Err(err("created_at must be a string <=1000000 chars"));
-        }
     }
     Ok(())
 }
@@ -290,7 +303,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             "created_at",
             "db_check",
         ],
-        _ => return Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => return Err(OrganelleError::not_found("unknown op")),
     };
     check_fields(input, allowed)?;
     validate_input(input)?;
@@ -315,7 +328,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     "reason": "dry-run: DB schema check skipped"})
             } else { input["db_check"].clone() },
             "created_at": input["created_at"].as_str().unwrap_or("") })),
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found("unknown op")),
     }
 }
 
@@ -331,35 +344,35 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "payload_hash".to_string(),
                 description: "SHA256 of canonical payload".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["raw_command", "normalized_intent", "context"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["raw_command","normalized_intent","context"],"properties":{"raw_command":{"type":"string","maxLength":1000000},"normalized_intent":{"type":"string","maxLength":1000000},"context":{"type":"object"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "primitive_id".to_string(),
                 description: "Stable primitive id 0..24".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["raw_command", "normalized_intent", "context"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["raw_command","normalized_intent","context"],"properties":{"raw_command":{"type":"string","maxLength":1000000},"normalized_intent":{"type":"string","maxLength":1000000},"context":{"type":"object"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "ternary_vector".to_string(),
                 description: "Ternary vector from digest".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["raw_command", "normalized_intent", "context"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["raw_command","normalized_intent","context"],"properties":{"raw_command":{"type":"string","maxLength":1000000},"normalized_intent":{"type":"string","maxLength":1000000},"context":{"type":"object"},"dims":{"type":"integer","minimum":1,"maximum":32}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "confidence".to_string(),
                 description: "Confidence bps".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["raw_command", "normalized_intent", "context"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["raw_command","normalized_intent","context"],"properties":{"raw_command":{"type":"string","maxLength":1000000},"normalized_intent":{"type":"string","maxLength":1000000},"context":{"type":"object"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "route_stub".to_string(),
                 description: "Stub route output (composition)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["raw_command", "normalized_intent", "context"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["raw_command","normalized_intent","context"],"properties":{"raw_command":{"type":"string","maxLength":1000000},"normalized_intent":{"type":"string","maxLength":1000000},"context":{"type":"object"},"dims":{"type":"integer","minimum":1,"maximum":32},"dry_run":{"type":"boolean"},"created_at":{"type":"string","maxLength":4096},"db_check":{}}}),
                 mutation_class: None,
                 required_capability: None,
             },

@@ -41,8 +41,12 @@ fn bound_and_split_exact() {
 
 #[test]
 fn bound_split_strict() {
-    // r overflow: epsilon inf must reject, not emit JSON null.
-    assert!(handle_op("bound", &json!({"r": 1e308, "delta": 0.05, "n": 100})).is_err());
+    // wave76: r*r overflowed here although epsilon = 1e308*sqrt(ln20/200)
+    // is finite (~1.22e307); the old assertion encoded that overflow.
+    // A genuinely overflowing epsilon must still reject, not emit null.
+    let o = handle_op("bound", &json!({"r": 1e308, "delta": 0.05, "n": 100})).unwrap();
+    assert!(o["epsilon"].as_f64().unwrap().is_finite());
+    assert!(handle_op("bound", &json!({"r": 1e308, "delta": 5e-324, "n": 1})).is_err());
     assert!(handle_op("bound", &json!({"r": 1, "delta": 1, "n": 100})).is_err());
     assert!(handle_op("bound", &json!({"r": 1, "delta": 0.05, "n": 2.5})).is_err());
     // Gains are Gini gains: in [0,1], best >= second.

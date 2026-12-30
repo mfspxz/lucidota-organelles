@@ -167,26 +167,37 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input object required"))?;
     for k in o.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err("unknown field"));
         }
     }
     Ok(())
 }
 fn check_batch(v: &Value) -> Result<(), OrganelleError> {
+    // Iterative budget for passthrough values: depth/nodes/total chars
+    // (keys counted), decided on borrowed input before any clone/serialize.
     let mut stack = vec![(v, 0usize)];
     let mut nodes = 0usize;
+    let mut total_chars = 0usize;
     while let Some((cur, depth)) = stack.pop() {
         nodes += 1;
         if depth > 100 || nodes > 100_000 {
-            return Err(err("batch: nesting/node cap exceeded"));
+            return Err(err("value: nesting/node cap exceeded"));
         }
         match cur {
             Value::Array(a) => stack.extend(a.iter().map(|x| (x, depth + 1))),
-            Value::Object(o) => stack.extend(o.values().map(|x| (x, depth + 1))),
-            Value::String(s) if s.len() > 1_000_000 => {
-                return Err(err("batch: string cap exceeded"));
+            Value::Object(o) => {
+                for (k, x) in o {
+                    total_chars = total_chars.saturating_add(k.len());
+                    stack.push((x, depth + 1));
+                }
+            }
+            Value::String(s) => {
+                total_chars = total_chars.saturating_add(s.len());
             }
             _ => {}
+        }
+        if total_chars > 1_000_000 {
+            return Err(err("value: total-char cap exceeded"));
         }
     }
     Ok(())
@@ -196,8 +207,17 @@ fn opt_str<'a>(input: &'a Value, key: &str, default: &'a str) -> Result<&'a str,
         None => Ok(default),
         Some(v) => v
             .as_str()
-            .filter(|t| !t.is_empty() && t.trim() == *t)
-            .ok_or_else(|| err(format!("{key} must be a non-empty string"))),
+            .filter(|t| {
+                !t.is_empty()
+                    && t.trim() == *t
+                    && t.chars().count() <= 4096
+                    && !t.chars().any(|c| c.is_control())
+            })
+            .ok_or_else(|| {
+                err(format!(
+                    "{key} must be a non-empty string <=4096 chars without control characters"
+                ))
+            }),
     }
 }
 fn opt_int(
@@ -219,6 +239,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "plan" => {
             check_fields(input, &["batches", "max_cloud_workers"])?;
+            let maxw = opt_int(input, "max_cloud_workers", 24, 1, 100_000)?;
             let batches = input["batches"]
                 .as_array()
                 .ok_or_else(|| err("batches array required"))?;
@@ -228,7 +249,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if batches.iter().any(|b| !b.is_object()) {
                 return Err(err("each batch must be an object"));
             }
-            let maxw = opt_int(input, "max_cloud_workers", 24, 1, 100_000)?;
+            check_batch(&input["batches"])?;
             let selected = (batches.len() as i64).min(maxw);
             Ok(serde_json::json!({"launch_count": batches.len(),
                 "selected_workers": selected, "batches": batches}))
@@ -238,30 +259,33 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 input,
                 &["batch", "python", "model", "max_tokens", "execute"],
             )?;
-            check_batch(&input["batch"])?;
-            if !input["batch"].is_object() {
-                return Err(err("batch object required"));
-            }
-            let task = py_json_sorted_compact(&input["batch"]);
-            let mut cmd = vec![
-                opt_str(input, "python", "python3")?.to_string(),
-                "scripts/groq_goal_delegate.py".into(),
-                "--kind".into(),
-                "code-slice".into(),
-                "--task".into(),
-                task,
-                "--model".into(),
-                opt_str(input, "model", "llama-3.1-8b-instant")?.into(),
-                "--max-tokens".into(),
-                opt_int(input, "max_tokens", 256, 1, 1_000_000)?.to_string(),
-                "--json".into(),
-            ];
+            let python = opt_str(input, "python", "python3")?.to_string();
+            let model = opt_str(input, "model", "llama-3.1-8b-instant")?.to_string();
+            let max_tokens = opt_int(input, "max_tokens", 256, 1, 1_000_000)?;
             let execute = match input.get("execute") {
                 None => false,
                 Some(v) => v
                     .as_bool()
                     .ok_or_else(|| err("execute must be a boolean"))?,
             };
+            check_batch(&input["batch"])?;
+            if !input["batch"].is_object() {
+                return Err(err("batch object required"));
+            }
+            let task = py_json_sorted_compact(&input["batch"]);
+            let mut cmd = vec![
+                python,
+                "scripts/groq_goal_delegate.py".into(),
+                "--kind".into(),
+                "code-slice".into(),
+                "--task".into(),
+                task,
+                "--model".into(),
+                model,
+                "--max-tokens".into(),
+                max_tokens.to_string(),
+                "--json".into(),
+            ];
             if execute {
                 cmd.push("--execute".into());
             }
@@ -280,10 +304,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     "subreceipt",
                 ],
             )?;
-            let stdout = text_of(input, "stdout")?;
-            if stdout.len() > 1_000_000 {
-                return Err(err("stdout: <=1000000 chars required"));
-            }
+            // Optionals first: mistyped stderr/returncode/elapsed_ms/
+            // batch_size/subreceipt were masked by missing/malformed stdout.
             let stderr = match input.get("stderr") {
                 None => "",
                 Some(v) => v.as_str().ok_or_else(|| err("stderr must be a string"))?,
@@ -302,19 +324,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     return Err(err("batch_size must be a non-negative integer"));
                 }
             }
-            let report_path = stdout
-                .lines()
-                .find(|l| l.starts_with("REPORT_PATH="))
-                .map(|l| l.split_once('=').unwrap().1.trim().to_string())
-                .unwrap_or_default();
             // Validate a present subreceipt even without REPORT_PATH;
-            // mistyped values used to be silently dropped there.
+            // mistyped values used to be silently dropped there. Budget
+            // is decided on the borrowed value before cloning it out.
             let validated = match input.get("subreceipt") {
                 None => None,
                 Some(sr) => {
                     if !sr.is_object() {
                         return Err(err("subreceipt must be an object"));
                     }
+                    check_batch(sr)?;
                     let mut bl: Vec<Value> = Vec::new();
                     if let Some(b) = sr.get("blockers") {
                         let arr = b
@@ -323,12 +342,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         if arr.len() > 100_000
                             || arr.iter().any(|x| {
                                 x.as_str()
-                                    .map(|s| s.is_empty() || s.trim() != s)
+                                    .map(|s| {
+                                        s.is_empty()
+                                            || s.trim() != s
+                                            || s.chars().count() > 4096
+                                            || s.chars().any(|c| c.is_control())
+                                    })
                                     .unwrap_or(true)
                             })
                         {
                             return Err(err(
-                                "blockers must be <=100000 non-blank unpadded strings",
+                                "blockers must be <=100000 non-blank unpadded strings <=4096 chars without control characters",
                             ));
                         }
                         bl.extend(arr.iter().cloned());
@@ -336,6 +360,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     Some((sr.clone(), bl))
                 }
             };
+            let stdout = text_of(input, "stdout")?;
+            if stdout.len() > 1_000_000 {
+                return Err(err("stdout: <=1000000 chars required"));
+            }
+            let report_path = stdout
+                .lines()
+                .find(|l| l.starts_with("REPORT_PATH="))
+                .map(|l| l.split_once('=').unwrap().1.trim().to_string())
+                .unwrap_or_default();
             let mut blockers: Vec<Value> = Vec::new();
             let mut subreceipt = serde_json::json!({});
             if !report_path.is_empty() {
@@ -353,13 +386,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             };
             Ok(serde_json::json!({
                 "returncode": returncode,
-                "elapsed_ms": input["elapsed_ms"],
+                "elapsed_ms": if input["elapsed_ms"].as_f64().map(|f| f == 0.0 && f.is_sign_negative()).unwrap_or(false) { serde_json::json!(0.0) } else { input["elapsed_ms"].clone() },
                 "report_path": report_path, "subreceipt": subreceipt,
                 "blockers": blockers,
                 "stdout_tail": tail(&stdout), "stderr_tail": tail(stderr),
                 "batch_size": input["batch_size"]}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found("unknown op")),
     }
 }
 
@@ -368,9 +401,9 @@ pub fn manifest() -> OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "batch-launcher".to_string(), codon: "bl".to_string(),
         version: "1.0.0".to_string(), description: "Reference Groq batch launcher plan/command kernel (scripts/groq_batch_launcher.py port)".to_string(),
-        contracts: vec![Contract { op: "plan".to_string(), description: "plan_launches worker selection".to_string(), input_schema: serde_json::json!({"type":"object","required":["batches"]}), mutation_class: None, required_capability: None },
-Contract { op: "command".to_string(), description: "Delegate subprocess command for one batch".to_string(), input_schema: serde_json::json!({"type":"object","required":["batch"]}), mutation_class: None, required_capability: None },
-Contract { op: "parse_launch".to_string(), description: "Parse delegate stdout into launch record".to_string(), input_schema: serde_json::json!({"type":"object","required":["stdout"]}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "plan".to_string(), description: "plan_launches worker selection".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["batches"],"properties":{"batches":{"type":"array","maxItems":100000},"max_cloud_workers":{"type":"integer","minimum":1,"maximum":100000}}}), mutation_class: None, required_capability: None },
+Contract { op: "command".to_string(), description: "Delegate subprocess command for one batch".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["batch"],"properties":{"batch":{"type":"object"},"python":{"type":"string","maxLength":4096},"model":{"type":"string","maxLength":4096},"max_tokens":{"type":"integer","minimum":1,"maximum":1000000},"execute":{"type":"boolean"}}}), mutation_class: None, required_capability: None },
+Contract { op: "parse_launch".to_string(), description: "Parse delegate stdout into launch record".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["stdout"],"properties":{"stdout":{"type":"string","maxLength":1000000},"stderr":{"type":"string","maxLength":1000000},"returncode":{"type":"integer","minimum":-1000000,"maximum":1000000},"elapsed_ms":{"type":"number","minimum":0},"batch_size":{"type":"integer","minimum":0},"subreceipt":{"type":"object"}}}), mutation_class: None, required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly,
             declared_valence: Valence::Proven, required_capability: None,
             granted_capabilities: vec![] },

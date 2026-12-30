@@ -13,6 +13,22 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+fn exact(v: &Value) -> Option<f64> {
+    // Integer magnitude compared before conversion: >2^53 would round.
+    if let Some(u) = v.as_u64() {
+        if u > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(u as f64);
+    }
+    if let Some(i) = v.as_i64() {
+        if i.unsigned_abs() > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(i as f64);
+    }
+    v.as_f64()
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     let a = v.as_array().ok_or_else(|| err("number array required"))?;
@@ -21,18 +37,17 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     }
     a.iter()
         .map(|x| {
-            x.as_f64()
+            exact(x)
                 .filter(|f| f.is_finite())
-                .ok_or_else(|| err("finite numbers required"))
+                .ok_or_else(|| err("finite numbers required (integers <=2^53)"))
         })
         .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
-        .as_f64()
+    exact(&input[key])
         .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+        .ok_or_else(|| err(format!("{key} required (finite number, integers <=2^53)")))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -115,7 +130,7 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err("unknown field"));
         }
     }
     Ok(())
@@ -140,28 +155,77 @@ fn softmax(z: &[f64]) -> Vec<f64> {
     let s: f64 = e.iter().sum();
     e.iter().map(|v| v / s).collect()
 }
+fn weights(beta: f64, a: &[f64], rows: &[Vec<f64>]) -> Vec<f64> {
+    let scores: Vec<f64> = matvec(rows, a).iter().map(|s| beta * s).collect();
+    if scores.iter().all(|s| s.is_finite()) {
+        return softmax(&scores);
+    }
+    // Scaled softmax: beta*dot overflowed to inf and inf-inf gave NaN
+    // weights although the limiting weights are well defined.
+    let sa = a.iter().map(|x| x.abs()).fold(0.0f64, f64::max);
+    let sr = rows
+        .iter()
+        .flatten()
+        .map(|x| x.abs())
+        .fold(0.0f64, f64::max);
+    if sa == 0.0 || sr == 0.0 {
+        return vec![1.0 / rows.len() as f64; rows.len()];
+    }
+    let d: Vec<f64> = rows
+        .iter()
+        .map(|row| row.iter().zip(a).map(|(r, x)| (r / sr) * (x / sa)).sum())
+        .collect();
+    let dmax = d.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    let f = beta * sa * sr;
+    let e: Vec<f64> = d
+        .iter()
+        .map(|di| {
+            if *di == dmax {
+                1.0
+            } else {
+                (f * (di - dmax)).exp()
+            }
+        })
+        .collect();
+    let s: f64 = e.iter().sum();
+    e.iter().map(|v| v / s).collect()
+}
 fn update(xi: &[f64], m: &[Vec<f64>], beta: f64) -> Vec<f64> {
-    let scores: Vec<f64> = matvec(m, xi).iter().map(|s| beta * s).collect();
-    let w = softmax(&scores);
+    let w = weights(beta, xi, m);
     (0..xi.len())
         .map(|j| m.iter().zip(&w).map(|(row, wi)| row[j] * wi).sum())
         .collect()
 }
 fn checked_matrix(v: &Value, what: &str) -> Result<Vec<Vec<f64>>, OrganelleError> {
-    let m = matrix(v)?;
-    if m.is_empty() || m.len() > 4096 {
+    // Shape/caps decided on borrowed input before converting elements.
+    let rows = v
+        .as_array()
+        .ok_or_else(|| err("matrix (array of number arrays) required"))?;
+    if rows.is_empty() || rows.len() > 4096 {
         return Err(err(format!("{what} rows must be in 1..=4096")));
     }
-    let d = m[0].len();
-    if m.len().saturating_mul(d) > 100_000 {
-        return Err(err(format!("{what} exceeds 100000 elements")));
+    let mut total = 0usize;
+    for r in rows {
+        let r = r
+            .as_array()
+            .ok_or_else(|| err("matrix (array of number arrays) required"))?;
+        total = total.saturating_add(r.len());
+        if total > 100_000 {
+            return Err(err(format!("{what} exceeds 100000 elements")));
+        }
     }
-    if d == 0 || d > 4096 || m.iter().any(|r| r.len() != d) {
+    let d = rows[0].as_array().unwrap().len();
+    if d == 0
+        || d > 4096
+        || rows
+            .iter()
+            .any(|r| r.as_array().map(|a| a.len()) != Some(d))
+    {
         return Err(err(format!(
             "{what} must be rectangular, row length 1..=4096"
         )));
     }
-    Ok(m)
+    matrix(v)
 }
 fn finite(x: f64, what: &str) -> Result<f64, OrganelleError> {
     if x.is_finite() {
@@ -177,7 +241,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "capacity" => &["d"],
         "attention" => &["Q", "K", "V", "beta"],
         "store_patterns" => &["patterns", "noise"],
-        _ => return Err(OrganelleError::new("not_found", format!("unknown op {op}"))),
+        _ => return Err(OrganelleError::new("not_found", "unknown op")),
     };
     check_fields(input, allowed)?;
     let beta = num_or(input, "beta", 1.0)?;
@@ -193,14 +257,61 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 return Err(err("xi length must match M row length"));
             }
             let scores: Vec<f64> = matvec(&m, &xi).iter().map(|s| beta * s).collect();
-            if scores.iter().any(|v| !v.is_finite()) {
-                return Err(err("scores not finite"));
-            }
-            let mx = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-            let lse = mx + scores.iter().map(|s| (s - mx).exp()).sum::<f64>().ln();
-            Ok(
-                serde_json::json!({"energy": nz(finite(-lse / beta + 0.5 * dot(&xi, &xi), "energy")?)}),
-            )
+            let direct = if scores.iter().all(|v| v.is_finite()) {
+                let mx = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                let lse = mx + scores.iter().map(|s| (s - mx).exp()).sum::<f64>().ln();
+                let e = -lse / beta + 0.5 * dot(&xi, &xi);
+                if e.is_finite() {
+                    Some(e)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let energy = match direct {
+                Some(e) => e,
+                None => {
+                    // Scaled energy: -lse/beta and 0.5|xi|^2 can each
+                    // overflow while their difference is finite.
+                    let a = xi.iter().map(|x| x.abs()).fold(0.0f64, f64::max);
+                    if a == 0.0 {
+                        finite(-(m.len() as f64).ln() / beta, "energy")?
+                    } else {
+                        let b = m.iter().flatten().map(|x| x.abs()).fold(0.0f64, f64::max);
+                        let d: Vec<f64> = if b == 0.0 {
+                            vec![0.0; m.len()]
+                        } else {
+                            m.iter()
+                                .map(|row| {
+                                    row.iter().zip(&xi).map(|(r, x)| (r / b) * (x / a)).sum()
+                                })
+                                .collect()
+                        };
+                        let dmax = d.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                        let f = beta * a * b;
+                        let l = d
+                            .iter()
+                            .map(|di| {
+                                if *di == dmax {
+                                    1.0
+                                } else {
+                                    (f * (di - dmax)).exp()
+                                }
+                            })
+                            .sum::<f64>()
+                            .ln();
+                        let u2: f64 = xi.iter().map(|x| (x / a).powi(2)).sum();
+                        let scaled = -(b / a) * dmax - ((l / a) / a) / beta + 0.5 * u2;
+                        if scaled == 0.0 {
+                            0.0
+                        } else {
+                            finite((scaled * a) * a, "energy")?
+                        }
+                    }
+                }
+            };
+            Ok(serde_json::json!({"energy": nz(energy)}))
         }
         "update" => {
             let xi = f64_list(&input["xi"])?;
@@ -215,11 +326,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"xi": nz_vec(out)}))
         }
         "retrieve" => {
-            let mut xi = f64_list(&input["xi"])?;
-            let m = checked_matrix(&input["M"], "M")?;
-            if xi.is_empty() || m[0].len() != xi.len() {
-                return Err(err("xi length must match M row length"));
-            }
+            // Optionals first: mistyped steps/tol masked by malformed xi/M.
             let steps = match input.get("steps") {
                 None => 10,
                 Some(v) => v
@@ -227,16 +334,21 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .filter(|n| (1..=100_000).contains(n))
                     .ok_or_else(|| err("steps must be an integer in 1..=100000"))?,
             };
+            let tol = num_or(input, "tol", 1e-6)?;
+            if !(tol > 0.0 && tol <= 1e6) {
+                return Err(err("tol must be in (0, 1e6]"));
+            }
+            let mut xi = f64_list(&input["xi"])?;
+            let m = checked_matrix(&input["M"], "M")?;
+            if xi.is_empty() || m[0].len() != xi.len() {
+                return Err(err("xi length must match M row length"));
+            }
             if (steps as usize)
                 .saturating_mul(m.len())
                 .saturating_mul(xi.len())
                 > 10_000_000
             {
                 return Err(err("retrieve work exceeds 10000000"));
-            }
-            let tol = num_or(input, "tol", 1e-6)?;
-            if !(tol > 0.0 && tol <= 1e6) {
-                return Err(err("tol must be in (0, 1e6]"));
             }
             let (mut done, mut converged) = (steps, false);
             for step in 1..=steps {
@@ -289,8 +401,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let out: Vec<Vec<f64>> = q
                 .iter()
                 .map(|row| {
-                    let scores: Vec<f64> = k.iter().map(|kr| b * dot(row, kr)).collect();
-                    let w = softmax(&scores);
+                    let w = weights(b, row, &k);
                     (0..v.first().map_or(0, |r| r.len()))
                         .map(|j| v.iter().zip(&w).map(|(vr, wi)| vr[j] * wi).sum())
                         .collect()
@@ -334,42 +445,42 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "energy".to_string(),
                 description: "Modern Hopfield energy".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["xi", "M"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["xi","M"],"properties":{"xi":{"type":"array","maxItems":100000},"M":{"type":"array","maxItems":4096},"beta":{"type":"number","minimum":0,"maximum":1000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "update".to_string(),
                 description: "One retrieval update".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["xi", "M"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["xi","M"],"properties":{"xi":{"type":"array","maxItems":100000},"M":{"type":"array","maxItems":4096},"beta":{"type":"number","minimum":0,"maximum":1000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "retrieve".to_string(),
                 description: "Iterate update to convergence".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["xi", "M"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["xi","M"],"properties":{"xi":{"type":"array","maxItems":100000},"M":{"type":"array","maxItems":4096},"beta":{"type":"number","minimum":0,"maximum":1000000},"steps":{"type":"integer","minimum":1,"maximum":100000},"tol":{"type":"number","minimum":0,"maximum":1000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "capacity".to_string(),
                 description: "Capacity estimate exp(d/2)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["d"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["d"],"properties":{"d":{"type":"number","minimum":1,"maximum":1000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "attention".to_string(),
                 description: "Attention as Hopfield".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["Q", "K", "V"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["Q","K","V"],"properties":{"Q":{"type":"array","maxItems":4096},"K":{"type":"array","maxItems":4096},"V":{"type":"array","maxItems":4096},"beta":{"type":"number","minimum":0,"maximum":1000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "store_patterns".to_string(),
                 description: "Patterns plus supplied noise".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["patterns", "noise"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["patterns","noise"],"properties":{"patterns":{"type":"array","maxItems":4096},"noise":{"type":"array","maxItems":4096}}}),
                 mutation_class: None,
                 required_capability: None,
             },

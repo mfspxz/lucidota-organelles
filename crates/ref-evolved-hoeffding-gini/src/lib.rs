@@ -19,7 +19,7 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err("unknown field"));
         }
     }
     Ok(())
@@ -32,6 +32,21 @@ fn nz(x: f64) -> f64 {
     }
 }
 
+fn exact(v: &Value) -> Option<f64> {
+    if let Some(u) = v.as_u64() {
+        if u > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(u as f64);
+    }
+    if let Some(i) = v.as_i64() {
+        if i.unsigned_abs() > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(i as f64);
+    }
+    v.as_f64()
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     let a = v.as_array().ok_or_else(|| err("number array required"))?;
@@ -40,18 +55,17 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     }
     a.iter()
         .map(|x| {
-            x.as_f64()
+            exact(x)
                 .filter(|f| f.is_finite())
-                .ok_or_else(|| err("finite numbers required"))
+                .ok_or_else(|| err("finite numbers required (integers <=2^53)"))
         })
         .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
-        .as_f64()
+    exact(&input[key])
         .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+        .ok_or_else(|| err(format!("{key} required (finite number, integers <=2^53)")))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -128,7 +142,9 @@ fn hoeffding_bound(r: f64, delta: f64, n: i64) -> Result<f64, OrganelleError> {
     if r <= 0.0 || !(delta > 0.0 && delta < 1.0) || n <= 0 {
         return Err(err("r > 0, 0 < delta < 1, n > 0 required"));
     }
-    let eps = ((r * r * (1.0 / delta).ln()) / (2.0 * n as f64)).sqrt();
+    // r*sqrt(-ln(delta)/(2n)): r*r and 1/delta each overflowed
+    // although epsilon itself can be finite.
+    let eps = r * (-delta.ln() / (2.0 * n as f64)).sqrt();
     if eps.is_finite() {
         Ok(eps)
     } else {
@@ -225,6 +241,11 @@ fn gains(input: &Value) -> Result<Vec<(String, f64)>, OrganelleError> {
         if attr.trim().is_empty() || attr.trim() != attr.as_str() {
             return Err(err("split attribute must be non-blank and unpadded"));
         }
+        if attr.chars().count() > 4096 || attr.chars().any(|c| c.is_control()) {
+            return Err(err(
+                "split attribute exceeds 4096 chars or contains control characters",
+            ));
+        }
         let pair = pair
             .as_array()
             .filter(|a| a.len() == 2)
@@ -269,21 +290,24 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "gains" => &["parent", "splits"],
         "hybrid" => &["parent", "splits", "delta", "n_samples", "tie_threshold"],
         "score" => &["parent", "left", "right", "delta", "n_samples"],
-        _ => return Err(OrganelleError::new("not_found", format!("unknown op {op}"))),
+        _ => return Err(OrganelleError::new("not_found", "unknown op")),
     };
     check_fields(input, allowed)?;
     match op {
         "bound" => Ok(serde_json::json!({"epsilon": nz(hoeffding_bound(
             num(input, "r")?, num(input, "delta")?,
             input["n"].as_i64().ok_or_else(|| err("n required"))?)?)})),
-        "should_split" => should_split(
-            num(input, "best_gain")?,
-            num(input, "second_best_gain")?,
-            num(input, "r")?,
-            num(input, "delta")?,
-            input["n"].as_i64().ok_or_else(|| err("n required"))?,
-            num_or(input, "tie_threshold", 0.05)?,
-        ),
+        "should_split" => {
+            let tie = num_or(input, "tie_threshold", 0.05)?;
+            should_split(
+                num(input, "best_gain")?,
+                num(input, "second_best_gain")?,
+                num(input, "r")?,
+                num(input, "delta")?,
+                input["n"].as_i64().ok_or_else(|| err("n required"))?,
+                tie,
+            )
+        }
         "gini_coefficient" => {
             let mut xs = f64_list(&input["values"])?;
             if xs.is_empty() {
@@ -357,13 +381,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(decision)
         }
         "score" => {
+            // Optionals first: mistyped delta/n_samples masked by parent.
+            let delta = num_or(input, "delta", 1e-7)?;
+            if !(delta > 0.0 && delta < 1.0) {
+                return Err(err("delta must satisfy 0 < delta < 1"));
+            }
+            let n = n_samples(input)?;
             let parent = f64_list(&input["parent"])?;
             Ok(serde_json::json!({
                 "gain": gain(&parent, &f64_list(&input["left"])?,
                              &f64_list(&input["right"])?)?,
-                "epsilon": nz(hoeffding_bound(max_gain(&parent)?,
-                    num_or(input, "delta", 1e-7)?,
-                    n_samples(input)?)?)}))
+                "epsilon": nz(hoeffding_bound(max_gain(&parent)?, delta, n)?)}))
         }
         _ => unreachable!(),
     }
@@ -374,14 +402,14 @@ pub fn manifest() -> OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "evolved-hoeffding-gini".to_string(), codon: "eh".to_string(),
         version: "1.0.0".to_string(), description: "Reference evolved Hoeffding-Gini organelle (ALGOS evolved gen1 hybrid hoeffding-tree/gini port)".to_string(),
-        contracts: vec![Contract { op: "bound".to_string(), description: "Hoeffding bound".to_string(), input_schema: serde_json::json!({"type":"object","required":["r", "delta", "n"]}), mutation_class: None, required_capability: None },
-Contract { op: "should_split".to_string(), description: "Hoeffding split test".to_string(), input_schema: serde_json::json!({"type":"object","required":["best_gain", "second_best_gain", "r", "delta", "n"]}), mutation_class: None, required_capability: None },
-Contract { op: "gini_coefficient".to_string(), description: "Gini inequality coefficient".to_string(), input_schema: serde_json::json!({"type":"object","required":["values"]}), mutation_class: None, required_capability: None },
-Contract { op: "impurity".to_string(), description: "Gini impurity".to_string(), input_schema: serde_json::json!({"type":"object","required":["counts"]}), mutation_class: None, required_capability: None },
-Contract { op: "gain".to_string(), description: "Gini gain of split".to_string(), input_schema: serde_json::json!({"type":"object","required":["parent", "left", "right"]}), mutation_class: None, required_capability: None },
-Contract { op: "gains".to_string(), description: "Per-attribute Gini gains".to_string(), input_schema: serde_json::json!({"type":"object","required":["parent", "splits"]}), mutation_class: None, required_capability: None },
-Contract { op: "hybrid".to_string(), description: "Hybrid split decision".to_string(), input_schema: serde_json::json!({"type":"object","required":["parent", "splits"]}), mutation_class: None, required_capability: None },
-Contract { op: "score".to_string(), description: "Gain + epsilon score".to_string(), input_schema: serde_json::json!({"type":"object","required":["parent", "left", "right"]}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "bound".to_string(), description: "Hoeffding bound".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["r","delta","n"],"properties":{"r":{"type":"number","minimum":0},"delta":{"type":"number","minimum":0,"maximum":1},"n":{"type":"integer","minimum":1}}}), mutation_class: None, required_capability: None },
+Contract { op: "should_split".to_string(), description: "Hoeffding split test".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["best_gain","second_best_gain","r","delta","n"],"properties":{"best_gain":{"type":"number","minimum":0,"maximum":1},"second_best_gain":{"type":"number","minimum":0,"maximum":1},"r":{"type":"number","minimum":0},"delta":{"type":"number","minimum":0,"maximum":1},"n":{"type":"integer","minimum":1},"tie_threshold":{"type":"number","minimum":0,"maximum":1}}}), mutation_class: None, required_capability: None },
+Contract { op: "gini_coefficient".to_string(), description: "Gini inequality coefficient".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["values"],"properties":{"values":{"type":"array","maxItems":100000}}}), mutation_class: None, required_capability: None },
+Contract { op: "impurity".to_string(), description: "Gini impurity".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["counts"],"properties":{"counts":{"type":"array","maxItems":100000}}}), mutation_class: None, required_capability: None },
+Contract { op: "gain".to_string(), description: "Gini gain of split".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["parent","left","right"],"properties":{"parent":{"type":"array","maxItems":100000},"left":{"type":"array","maxItems":100000},"right":{"type":"array","maxItems":100000}}}), mutation_class: None, required_capability: None },
+Contract { op: "gains".to_string(), description: "Per-attribute Gini gains".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["parent","splits"],"properties":{"parent":{"type":"array","maxItems":100000},"splits":{"type":"object"}}}), mutation_class: None, required_capability: None },
+Contract { op: "hybrid".to_string(), description: "Hybrid split decision".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["parent","splits"],"properties":{"parent":{"type":"array","maxItems":100000},"splits":{"type":"object"},"delta":{"type":"number","minimum":0,"maximum":1},"n_samples":{"type":"integer","minimum":1},"tie_threshold":{"type":"number","minimum":0,"maximum":1}}}), mutation_class: None, required_capability: None },
+Contract { op: "score".to_string(), description: "Gain + epsilon score".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["parent","left","right"],"properties":{"parent":{"type":"array","maxItems":100000},"left":{"type":"array","maxItems":100000},"right":{"type":"array","maxItems":100000},"delta":{"type":"number","minimum":0,"maximum":1},"n_samples":{"type":"integer","minimum":1}}}), mutation_class: None, required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly,
             declared_valence: Valence::Proven, required_capability: None,
             granted_capabilities: vec![] },

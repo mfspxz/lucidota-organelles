@@ -13,6 +13,21 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+fn exact(v: &Value) -> Option<f64> {
+    if let Some(u) = v.as_u64() {
+        if u > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(u as f64);
+    }
+    if let Some(i) = v.as_i64() {
+        if i.unsigned_abs() > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(i as f64);
+    }
+    v.as_f64()
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     let a = v.as_array().ok_or_else(|| err("number array required"))?;
@@ -21,9 +36,9 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     }
     a.iter()
         .map(|x| {
-            x.as_f64()
+            exact(x)
                 .filter(|f| f.is_finite())
-                .ok_or_else(|| err("finite numbers required"))
+                .ok_or_else(|| err("finite numbers required (integers <=2^53)"))
         })
         .collect()
 }
@@ -59,11 +74,18 @@ fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
     if rows.len() > 100_000 {
         return Err(err("matrix exceeds 100000 rows"));
     }
-    let m: Vec<Vec<f64>> = rows.iter().map(f64_list).collect::<Result<_, _>>()?;
-    if m.iter().map(|r| r.len()).sum::<usize>() > 100_000 {
-        return Err(err("matrix exceeds 100000 elements"));
+    // Total-element cap from borrowed row lengths, before converting.
+    let mut total = 0usize;
+    for r in rows {
+        let r = r
+            .as_array()
+            .ok_or_else(|| err("matrix (array of number arrays) required"))?;
+        total = total.saturating_add(r.len());
+        if total > 100_000 {
+            return Err(err("matrix exceeds 100000 elements"));
+        }
     }
-    Ok(m)
+    rows.iter().map(f64_list).collect()
 }
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
@@ -121,7 +143,7 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err("unknown field"));
         }
     }
     Ok(())
@@ -192,7 +214,21 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .map(|((a, b), ti)| {
                     a.iter()
                         .zip(b)
-                        .map(|(u, v)| nz(ti * v + (1.0 - ti) * u))
+                        .map(|(u, v)| {
+                            let direct = ti * v + (1.0 - ti) * u;
+                            if direct.is_finite() {
+                                nz(direct)
+                            } else {
+                                // Scaled fallback: direct overflowed
+                                // although x_t itself is finite (x0==x1).
+                                let s = u.abs().max(v.abs());
+                                if s == 0.0 {
+                                    0.0
+                                } else {
+                                    nz(s * ((u / s) + ti * ((v / s) - (u / s))))
+                                }
+                            }
+                        })
                         .collect()
                 })
                 .collect();
@@ -221,15 +257,29 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if shape(&vp, "v_pred")? != shape(&x0, "x0")? {
                 return Err(err("v_pred shape must match x0/x1"));
             }
-            let (mut s, mut n) = (0.0, 0usize);
+            let mut diffs: Vec<f64> = Vec::new();
             for i in 0..vp.len() {
                 for j in 0..vp[i].len() {
-                    let diff = vp[i][j] - (x1[i][j] - x0[i][j]);
-                    s += diff * diff;
-                    n += 1;
+                    diffs.push(vp[i][j] - (x1[i][j] - x0[i][j]));
                 }
             }
-            let loss = s / n as f64;
+            let n = diffs.len();
+            let s: f64 = diffs.iter().map(|d| d * d).sum();
+            let direct = s / n as f64;
+            let loss = if direct.is_finite() {
+                direct
+            } else {
+                // Scaled mean square: raw squares overflowed although
+                // the mean over many elements is finite.
+                let scale = diffs.iter().map(|d| d.abs()).fold(0.0f64, f64::max);
+                if scale == 0.0 || !scale.is_finite() {
+                    direct
+                } else {
+                    let mean_scaled: f64 =
+                        diffs.iter().map(|d| (d / scale).powi(2)).sum::<f64>() / n as f64;
+                    (scale * mean_scaled.sqrt()).powi(2)
+                }
+            };
             if !loss.is_finite() {
                 return Err(err("loss overflow: non-finite output"));
             }
@@ -244,6 +294,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .filter(|n| (1..=100_000).contains(n))
                     .ok_or_else(|| err("steps must be an integer in 1..=100000"))?,
             };
+            // Optionals c/d validated before x0/A so mistyped c/d are
+            // not masked by malformed required fields.
+            for key in ["c", "d"] {
+                if let Some(v) = input.get(key) {
+                    f64_list(v).map_err(|_| {
+                        err(format!(
+                            "{key} must be a number array (finite, integers <=2^53)"
+                        ))
+                    })?;
+                }
+            }
             let dt = 1.0 / steps as f64;
             let mut z = f64_list(&input["x0"])?;
             if z.is_empty() {
@@ -267,7 +328,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         .iter()
                         .zip(&k1)
                         .zip(&k2)
-                        .map(|((zi, a), b)| zi + 0.5 * dt * (a + b))
+                        .map(|((zi, a), b)| {
+                            let direct = zi + 0.5 * dt * (a + b);
+                            if direct.is_finite() {
+                                direct
+                            } else {
+                                // k1+k2 overflowed although dt*(k1+k2)/2
+                                // is finite.
+                                zi + (0.5 * dt * a + 0.5 * dt * b)
+                            }
+                        })
                         .collect();
                 }
                 if z.iter().any(|x| !x.is_finite()) {
@@ -314,7 +384,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "numpy RNG sample_t not ported; supply explicit t values",
             ))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found("unknown op")),
     }
 }
 
@@ -330,49 +400,49 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "interpolant".to_string(),
                 description: "t*x1+(1-t)*x0 rows".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["x0", "x1", "t"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x0","x1","t"],"properties":{"x0":{"type":"array","maxItems":100000},"x1":{"type":"array","maxItems":100000},"t":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "target".to_string(),
                 description: "x1-x0".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["x0", "x1"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x0","x1"],"properties":{"x0":{"type":"array","maxItems":100000},"x1":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "loss".to_string(),
                 description: "Mean squared velocity error".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["v_pred", "x0", "x1"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["v_pred","x0","x1"],"properties":{"v_pred":{"type":"array","maxItems":100000},"x0":{"type":"array","maxItems":100000},"x1":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "euler".to_string(),
                 description: "Euler solve, affine v(z,t)=A z + c t + d".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["x0", "A"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x0","A"],"properties":{"x0":{"type":"array","maxItems":100000},"A":{"type":"array","maxItems":100000},"c":{"type":"array","maxItems":100000},"d":{"type":"array","maxItems":100000},"steps":{"type":"integer","minimum":1,"maximum":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "midpoint".to_string(),
                 description: "Midpoint solve, affine v".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["x0", "A"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x0","A"],"properties":{"x0":{"type":"array","maxItems":100000},"A":{"type":"array","maxItems":100000},"c":{"type":"array","maxItems":100000},"d":{"type":"array","maxItems":100000},"steps":{"type":"integer","minimum":1,"maximum":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "straightness".to_string(),
                 description: "Chord/arc straightness".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["trajectory"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["trajectory"],"properties":{"trajectory":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "sample_t".to_string(),
                 description: "numpy RNG sample (rejected)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":[]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{}}),
                 mutation_class: None,
                 required_capability: None,
             },
