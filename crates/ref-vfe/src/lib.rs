@@ -13,11 +13,40 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn nz(x: f64) -> f64 {
+    if x == 0.0 {
+        0.0
+    } else {
+        x
+    }
+}
+
+fn finite(x: f64, what: &str) -> Result<f64, OrganelleError> {
+    if x.is_finite() {
+        Ok(nz(x))
+    } else {
+        Err(err(format!("{what} not finite")))
+    }
+}
+
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("number array required"))?
-        .iter()
+    let a = v.as_array().ok_or_else(|| err("number array required"))?;
+    if a.len() > 100_000 {
+        return Err(err("number array exceeds 100000 entries"));
+    }
+    a.iter()
         .map(|x| {
             x.as_f64()
                 .filter(|f| f.is_finite())
@@ -51,11 +80,16 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 
 #[allow(dead_code)]
 fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
-    v.as_array()
+    let m: Vec<Vec<f64>> = v
+        .as_array()
         .ok_or_else(|| err("matrix (array of number arrays) required"))?
         .iter()
         .map(f64_list)
-        .collect()
+        .collect::<Result<_, _>>()?;
+    if m.len() > 100_000 || m.iter().map(|r| r.len()).sum::<usize>() > 100_000 {
+        return Err(err("matrix exceeds 100000 elements"));
+    }
+    Ok(m)
 }
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
@@ -122,6 +156,9 @@ fn broadcast(input: &Value, keys: &[&str]) -> Result<Vec<Vec<f64>>, OrganelleErr
         n = n.max(v.len());
         cols.push(v);
     }
+    if cols.iter().any(|c| c.len() != 1 && c.len() != n) {
+        return Err(err("broadcast lengths must be 1 or the maximum length"));
+    }
     Ok(cols
         .iter()
         .map(|c| (0..n).map(|i| c[i.min(c.len() - 1)]).collect())
@@ -131,14 +168,17 @@ fn kl(mu_q: &[f64], sigma_q: &[f64], mu_p: &[f64], sigma_p: &[f64]) -> Result<f6
     if sigma_q.iter().chain(sigma_p).any(|s| *s <= 0.0) {
         return Err(err("Standard deviations must be strictly positive."));
     }
-    Ok((0..mu_q.len())
-        .map(|i| {
-            (sigma_p[i] / sigma_q[i]).ln()
-                + (sigma_q[i] * sigma_q[i] + (mu_q[i] - mu_p[i]).powi(2))
-                    / (2.0 * sigma_p[i] * sigma_p[i])
-                - 0.5
-        })
-        .sum())
+    finite(
+        (0..mu_q.len())
+            .map(|i| {
+                (sigma_p[i] / sigma_q[i]).ln()
+                    + (sigma_q[i] * sigma_q[i] + (mu_q[i] - mu_p[i]).powi(2))
+                        / (2.0 * sigma_p[i] * sigma_p[i])
+                    - 0.5
+            })
+            .sum(),
+        "kl",
+    )
 }
 fn free_energy(
     mu_q: &[f64],
@@ -157,7 +197,7 @@ fn free_energy(
                 + 0.5 * (2.0 * std::f64::consts::PI * sigma_obs[i].powi(2)).ln()
         })
         .sum();
-    Ok(kl(mu_q, sigma_q, mu_p, sigma_p)? + recon)
+    finite(kl(mu_q, sigma_q, mu_p, sigma_p)? + recon, "free_energy")
 }
 fn belief_update(input: &Value, mu_q: &[f64], obs: &[f64]) -> Result<Vec<f64>, OrganelleError> {
     let a = matrix(&input["A"])?;
@@ -168,6 +208,12 @@ fn belief_update(input: &Value, mu_q: &[f64], obs: &[f64]) -> Result<Vec<f64>, O
     };
     if sigma_obs.is_empty() || sigma_obs.iter().any(|s| *s <= 0.0) {
         return Err(err("sigma_obs must be strictly positive."));
+    }
+    if sigma_obs.len() != 1 && sigma_obs.len() != obs.len() {
+        return Err(err("sigma_obs length must be 1 or match obs"));
+    }
+    if mu_q.is_empty() || obs.is_empty() {
+        return Err(err("mu_q and obs must be non-empty"));
     }
     if a.len() != obs.len() || a.iter().any(|r| r.len() != mu_q.len()) {
         return Err(err("A shape incompatible with obs and mu_q."));
@@ -181,7 +227,7 @@ fn belief_update(input: &Value, mu_q: &[f64], obs: &[f64]) -> Result<Vec<f64>, O
         .map(|(i, (o, p))| (o - p) / sigma_obs[i.min(sigma_obs.len() - 1)].powi(2))
         .collect();
     // grad = -A^T (precision * pred_error); mu_new = mu - eta*grad
-    Ok(mu_q
+    let out: Vec<f64> = mu_q
         .iter()
         .enumerate()
         .map(|(j, mu)| {
@@ -192,15 +238,21 @@ fn belief_update(input: &Value, mu_q: &[f64], obs: &[f64]) -> Result<Vec<f64>, O
                 .sum::<f64>();
             mu - eta * grad
         })
-        .collect())
+        .collect();
+    out.iter().map(|x| finite(*x, "mu_q_new")).collect()
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "kl" => {
+            check_fields(input, &["mu_q", "sigma_q", "mu_p", "sigma_p"])?;
             let c = broadcast(input, &["mu_q", "sigma_q", "mu_p", "sigma_p"])?;
             Ok(serde_json::json!({"kl": kl(&c[0], &c[1], &c[2], &c[3])?}))
         }
         "free_energy" => {
+            check_fields(
+                input,
+                &["mu_q", "sigma_q", "mu_p", "sigma_p", "obs", "sigma_obs"],
+            )?;
             let c = broadcast(
                 input,
                 &["mu_q", "sigma_q", "mu_p", "sigma_p", "obs", "sigma_obs"],
@@ -209,6 +261,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 free_energy(&c[0], &c[1], &c[2], &c[3], &c[4], &c[5])?}))
         }
         "belief_update" => {
+            check_fields(input, &["mu_q", "obs", "A", "sigma_obs", "eta"])?;
             let mu_q = if input["mu_q"].is_array() {
                 f64_list(&input["mu_q"])?
             } else {
@@ -227,6 +280,20 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
         }
         "active_inference" => {
+            check_fields(
+                input,
+                &[
+                    "mu_q",
+                    "sigma_q",
+                    "obs",
+                    "A",
+                    "sigma_obs",
+                    "obs_plus",
+                    "obs_minus",
+                    "eta_belief",
+                    "eta_action",
+                ],
+            )?;
             // world_fn supplied as obs_plus=world_fn(+eps), obs_minus=world_fn(-eps)
             let c = broadcast(input, &["mu_q", "sigma_q", "obs", "sigma_obs"])?;
             let (mu_q, sigma_q, obs, sigma_obs) = (&c[0], &c[1], &c[2], &c[3]);
@@ -239,6 +306,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let mu_new = belief_update(&sub, mu_q, obs)?;
             let obs_plus = broadcast(input, &["obs_plus"])?[0].clone();
             let obs_minus = broadcast(input, &["obs_minus"])?[0].clone();
+            if (obs_plus.len() != 1 && obs_plus.len() != obs.len())
+                || (obs_minus.len() != 1 && obs_minus.len() != obs.len())
+            {
+                return Err(err("obs_plus/obs_minus length must be 1 or match obs"));
+            }
             let expand = |v: &[f64]| {
                 (0..obs.len())
                     .map(|i| v[i.min(v.len() - 1)])
@@ -262,9 +334,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             )?;
             let df_da = (f_plus - f_minus) / (2.0 * 0.001);
             Ok(serde_json::json!({"mu_q_new": mu_new,
-                "action": -eta_action * df_da, "free_energy": f_current}))
+                "action": finite(-eta_action * df_da, "action")?,
+                "free_energy": f_current}))
         }
         "precision_weighted" => {
+            check_fields(input, &["predictions", "obs_list", "precisions"])?;
             let preds = matrix(&input["predictions"])?;
             let obs = matrix(&input["obs_list"])?;
             let precs = f64_list(&input["precisions"])?;
@@ -277,6 +351,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     "prediction and observation rows must have equal length.",
                 ));
             }
+            if preds.is_empty() || preds.iter().any(|p| p.is_empty()) {
+                return Err(err("predictions must be non-empty with non-empty rows"));
+            }
             if precs.iter().any(|p| *p < 0.0) {
                 return Err(err("Precision (inverse variance) must be non-negative."));
             }
@@ -284,11 +361,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .iter()
                 .zip(&obs)
                 .zip(&precs)
-                .map(|((p, o), prec)| p.iter().zip(o).map(|(pi, oi)| prec * (oi - pi)).collect())
-                .collect();
+                .map(|((p, o), prec)| {
+                    p.iter()
+                        .zip(o)
+                        .map(|(pi, oi)| finite(prec * (oi - pi), "errors"))
+                        .collect::<Result<_, _>>()
+                })
+                .collect::<Result<_, _>>()?;
             Ok(serde_json::json!({"errors": errors}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

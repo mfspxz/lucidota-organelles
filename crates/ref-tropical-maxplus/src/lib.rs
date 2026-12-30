@@ -13,11 +13,40 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn nz(x: f64) -> f64 {
+    if x == 0.0 {
+        0.0
+    } else {
+        x
+    }
+}
+
+fn no_pos_inf(v: &[f64], what: &str) -> Result<(), OrganelleError> {
+    // +inf/NaN would serialize as null, indistinguishable from -inf.
+    if v.iter().any(|x| *x == f64::INFINITY || x.is_nan()) {
+        return Err(err(format!("{what} overflowed")));
+    }
+    Ok(())
+}
+
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("number array required"))?
-        .iter()
+    let a = v.as_array().ok_or_else(|| err("number array required"))?;
+    if a.len() > 100_000 {
+        return Err(err("number array exceeds 100000 entries"));
+    }
+    a.iter()
         .map(|x| {
             x.as_f64()
                 .filter(|f| f.is_finite())
@@ -51,11 +80,16 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 
 #[allow(dead_code)]
 fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
-    v.as_array()
+    let m: Vec<Vec<f64>> = v
+        .as_array()
         .ok_or_else(|| err("matrix (array of number arrays) required"))?
         .iter()
         .map(f64_list)
-        .collect()
+        .collect::<Result<_, _>>()?;
+    if m.len() > 100_000 || m.iter().map(|r| r.len()).sum::<usize>() > 100_000 {
+        return Err(err("matrix exceeds 100000 elements"));
+    }
+    Ok(m)
 }
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
@@ -108,9 +142,13 @@ fn norm(a: &[f64]) -> f64 {
 }
 
 fn f64_list_inf(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("number/null array required"))?
-        .iter()
+    let a = v
+        .as_array()
+        .ok_or_else(|| err("number/null array required"))?;
+    if a.len() > 100_000 {
+        return Err(err("number/null array exceeds 100000 entries"));
+    }
+    a.iter()
         .map(|x| {
             if x.is_null() {
                 Ok(f64::NEG_INFINITY)
@@ -121,17 +159,22 @@ fn f64_list_inf(v: &Value) -> Result<Vec<f64>, OrganelleError> {
         .collect()
 }
 fn matrix_inf(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
-    v.as_array()
+    let m: Vec<Vec<f64>> = v
+        .as_array()
         .ok_or_else(|| err("matrix required"))?
         .iter()
         .map(f64_list_inf)
-        .collect()
+        .collect::<Result<_, _>>()?;
+    if m.len() > 100_000 || m.iter().map(|r| r.len()).sum::<usize>() > 100_000 {
+        return Err(err("matrix exceeds 100000 elements"));
+    }
+    Ok(m)
 }
 fn json_inf(v: &[f64]) -> Value {
     serde_json::json!(v
         .iter()
         .map(|x| if x.is_finite() {
-            serde_json::json!(x)
+            serde_json::json!(nz(*x))
         } else {
             Value::Null
         })
@@ -153,11 +196,18 @@ fn t_matmul(a: &[Vec<f64>], b: &[Vec<f64>]) -> Vec<Vec<f64>> {
 }
 type Layers = Vec<(Vec<Vec<f64>>, Vec<f64>)>;
 fn layers_of(input: &Value) -> Result<Layers, OrganelleError> {
-    input["layers"]
+    let layers = input["layers"]
         .as_array()
-        .ok_or_else(|| err("layers required"))?
+        .ok_or_else(|| err("layers required"))?;
+    if layers.len() > 100_000 {
+        return Err(err("layers exceeds 100000 entries"));
+    }
+    layers
         .iter()
-        .map(|l| Ok((matrix(&l["W"])?, f64_list(&l["b"])?)))
+        .map(|l| {
+            check_fields(l, &["W", "b"])?;
+            Ok((matrix(&l["W"])?, f64_list(&l["b"])?))
+        })
         .collect()
 }
 fn rectangular(m: &[Vec<f64>], what: &str) -> Result<(), OrganelleError> {
@@ -173,7 +223,12 @@ fn network_eval(
     layers: &[(Vec<Vec<f64>>, Vec<f64>)],
 ) -> Result<Vec<f64>, OrganelleError> {
     let mut h = x.to_vec();
+    let mut work: usize = 0;
     for (w, b) in layers {
+        work = work.saturating_add(w.iter().map(|r| r.len()).sum::<usize>());
+        if work > 10_000_000 {
+            return Err(err("network work exceeds cap"));
+        }
         rectangular(w, "layer W")?;
         if b.len() != w.len() {
             return Err(err("layer b length must match W rows"));
@@ -222,11 +277,13 @@ fn linear_regions(w: &[f64], b: &[f64], x_min: f64, x_max: f64) -> Vec<f64> {
     pts.dedup();
     pts.into_iter()
         .filter(|p| *p >= x_min && *p <= x_max)
+        .map(nz)
         .collect()
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "t_ops" => {
+            check_fields(input, &["A", "B", "coeffs", "x"])?;
             let a = matrix_inf(&input["A"])?;
             let b = matrix_inf(&input["B"])?;
             rectangular(&a, "A")?;
@@ -241,6 +298,20 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             let coeffs = f64_list_inf(&input["coeffs"])?;
             let xs = f64_list_inf(&input["x"])?;
+            if a.is_empty() || a.iter().any(|r| r.is_empty()) || coeffs.is_empty() || xs.is_empty()
+            {
+                return Err(err("A, coeffs and x must be non-empty"));
+            }
+            if coeffs.len().saturating_mul(xs.len()) > 10_000_000 {
+                return Err(err("t_polyval work exceeds cap"));
+            }
+            let matmul_work = a
+                .len()
+                .saturating_mul(a.first().map_or(0, |r| r.len()))
+                .saturating_mul(b.first().map_or(0, |r| r.len()));
+            if matmul_work > 10_000_000 {
+                return Err(err("t_matmul work exceeds cap"));
+            }
             let poly: Vec<f64> = xs
                 .iter()
                 .map(|x| {
@@ -253,18 +324,38 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .collect();
             let flat_a: Vec<f64> = a.iter().flatten().cloned().collect();
             let flat_b: Vec<f64> = b.iter().flatten().cloned().collect();
+            let t_add: Vec<f64> = flat_a.iter().zip(&flat_b).map(|(x, y)| x.max(*y)).collect();
+            let t_mul: Vec<f64> = flat_a.iter().zip(&flat_b).map(|(x, y)| x + y).collect();
+            let t_mm = t_matmul(&a, &b);
+            no_pos_inf(&t_add, "t_add")?;
+            no_pos_inf(&t_mul, "t_mul")?;
+            for row in &t_mm {
+                no_pos_inf(row, "t_matmul")?;
+            }
+            no_pos_inf(&poly, "t_polyval")?;
             Ok(serde_json::json!({
-                "t_add": json_inf(&flat_a.iter().zip(&flat_b)
-                    .map(|(x, y)| x.max(*y)).collect::<Vec<_>>()),
-                "t_mul": json_inf(&flat_a.iter().zip(&flat_b)
-                    .map(|(x, y)| x + y).collect::<Vec<_>>()),
-                "t_matmul": t_matmul(&a, &b).iter().map(|r| json_inf(r))
+                "t_add": json_inf(&t_add),
+                "t_mul": json_inf(&t_mul),
+                "t_matmul": t_mm.iter().map(|r| json_inf(r))
                     .collect::<Vec<_>>(),
                 "t_polyval": json_inf(&poly)}))
         }
-        "network_eval" => Ok(serde_json::json!({"output":
-            network_eval(&f64_list(&input["x"])?, &layers_of(input)?)?})),
+        "network_eval" => {
+            check_fields(input, &["x", "layers"])?;
+            let x = f64_list(&input["x"])?;
+            let layers = layers_of(input)?;
+            if x.is_empty() || layers.is_empty() {
+                return Err(err("x and layers must be non-empty"));
+            }
+            let out = network_eval(&x, &layers)?;
+            if out.is_empty() || out.iter().any(|v| !v.is_finite()) {
+                return Err(err("network output must be non-empty and finite"));
+            }
+            let out: Vec<f64> = out.iter().map(|v| nz(*v)).collect();
+            Ok(serde_json::json!({"output": out}))
+        }
         "linear_regions" => {
+            check_fields(input, &["W", "b", "x_range"])?;
             let range = f64_list(&input["x_range"])?;
             if range.len() != 2 || range[0] > range[1] {
                 return Err(err("x_range must be [lo, hi] with lo <= hi"));
@@ -273,10 +364,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if w.len() != b.len() {
                 return Err(err("W and b must have the same length"));
             }
+            if w.is_empty() {
+                return Err(err("W and b must be non-empty"));
+            }
+            if w.len().saturating_mul(w.len()) > 10_000_000 {
+                return Err(err("linear_regions pairwise work exceeds cap"));
+            }
             Ok(serde_json::json!({"breakpoints":
                 linear_regions(&w, &b, range[0], range[1])}))
         }
         "verify_bound" => {
+            check_fields(input, &["layers", "x_min", "x_max", "y_bound"])?;
             let layers = layers_of(input)?;
             if layers.is_empty() {
                 return Err(err("layers must be non-empty"));
@@ -300,10 +398,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     ok = false;
                 }
             }
+            let candidates: Vec<f64> = candidates.iter().map(|c| nz(*c)).collect();
             Ok(serde_json::json!({"within_bound": ok,
                 "candidates": candidates}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

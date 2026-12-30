@@ -10,6 +10,18 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Event {
     pub epoch_secs: i64,
@@ -239,13 +251,25 @@ pub fn vocabulary(kinds: &[String]) -> (Vec<String>, HashMap<String, usize>) {
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "mine" => {
+            check_fields(
+                input,
+                &[
+                    "events",
+                    "type_names",
+                    "window_days",
+                    "min_support",
+                    "max_len",
+                ],
+            )?;
             let type_names: Vec<String> = input["type_names"]
                 .as_array()
                 .ok_or_else(|| err("type_names required"))?
                 .iter()
                 .map(|v| {
                     v.as_str()
-                        .filter(|t| !t.trim().is_empty())
+                        .filter(|t| {
+                            !t.trim().is_empty() && *t == t.trim() && t.chars().count() <= 1_000_000
+                        })
                         .map(String::from)
                         .ok_or_else(|| err("type_names must be non-blank strings"))
                 })
@@ -275,6 +299,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     })
                 })
                 .collect::<Result<_, OrganelleError>>()?;
+            if events.len() > 100_000 {
+                return Err(err("events exceeds 100000 entries"));
+            }
             if events.iter().any(|e| e.type_idx >= type_names.len()) {
                 return Err(err("type_idx out of range"));
             }
@@ -299,14 +326,29 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if !(1..=10).contains(&max_len) {
                 return Err(err("max_len must be 1..10"));
             }
+            let mut span_days = 0i64;
             if let (Some(first), Some(last)) = (
                 events.iter().map(|e| e.epoch_secs).min(),
                 events.iter().map(|e| e.epoch_secs).max(),
             ) {
-                let span_days = last.div_euclid(86_400) - first.div_euclid(86_400);
+                span_days = last.div_euclid(86_400) - first.div_euclid(86_400);
                 if span_days > 36_600 {
                     return Err(err("event day span too large"));
                 }
+            }
+            // Window-membership work: each event joins up to
+            // min(window_days, span+1) windows.
+            let per_event = window_days.min(span_days + 1).max(0) as usize;
+            if events.len().saturating_mul(per_event) > 10_000_000 {
+                return Err(err("episode window work exceeds cap"));
+            }
+            // Candidate-space bound: types^max_len.
+            let mut cand_space: usize = 1;
+            for _ in 0..max_len {
+                cand_space = cand_space.saturating_mul(type_names.len());
+            }
+            if cand_space > 1_000_000 {
+                return Err(err("episode candidate space exceeds cap"));
             }
             let cfg = EpisodeConfig {
                 window_days,

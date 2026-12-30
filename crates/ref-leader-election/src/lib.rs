@@ -13,6 +13,18 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -247,33 +259,68 @@ pub fn broadcast_probability(phase: i64, step: i64) -> Result<f64, OrganelleErro
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
-        "broadcast" => Ok(serde_json::json!({"p": broadcast_probability(
-            input["phase"].as_i64().ok_or_else(|| err("phase required"))?,
-            input["step"].as_i64().ok_or_else(|| err("step required"))?)?})),
+        "broadcast" => {
+            check_fields(input, &["phase", "step"])?;
+            Ok(serde_json::json!({"p": broadcast_probability(
+                input["phase"].as_i64().ok_or_else(|| err("phase required"))?,
+                input["step"].as_i64().ok_or_else(|| err("step required"))?)?}))
+        }
         "mis" => {
+            check_fields(input, &["graph", "seed", "phases"])?;
             let graph = input["graph"]
                 .as_object()
                 .ok_or_else(|| err("graph object required"))?;
             let seed = input["seed"]
                 .as_i64()
                 .ok_or_else(|| err("seed required (integer; Python str/None seeds rejected)"))?;
-            let phases = input["phases"].as_i64().unwrap_or(8);
+            let phases = match input.get("phases") {
+                None => 8,
+                Some(v) => v.as_i64().ok_or_else(|| err("phases must be an integer"))?,
+            };
             if !(0..=1024).contains(&phases) {
                 return Err(err("phases must be in 0..=1024"));
             }
+            if graph.len() > 100_000 {
+                return Err(err("graph exceeds 100000 nodes"));
+            }
+            if graph.len().saturating_mul(phases.max(0) as usize) > 10_000_000 {
+                return Err(err("mis work (nodes*phases) exceeds cap"));
+            }
             let mut nodes: Vec<i64> = Vec::new();
             let mut adj: std::collections::HashMap<i64, PyIntSet> = Default::default();
+            let mut total_edges: usize = 0;
             for (k, v) in graph {
                 let n: i64 = k.parse().map_err(|_| err("integer node ids required"))?;
+                if k != &n.to_string() {
+                    return Err(err("node ids must be canonical integers"));
+                }
                 nodes.push(n);
-                let mut s = PyIntSet::new();
-                for x in v
+                let arr = v
                     .as_array()
-                    .ok_or_else(|| err("adjacency arrays required"))?
-                {
+                    .ok_or_else(|| err("adjacency arrays required"))?;
+                total_edges = total_edges.saturating_add(arr.len());
+                if total_edges > 100_000 {
+                    return Err(err("adjacency exceeds 100000 entries"));
+                }
+                let mut s = PyIntSet::new();
+                for x in arr {
                     s.insert(x.as_i64().ok_or_else(|| err("integer node ids required"))?);
                 }
                 adj.insert(n, s);
+            }
+            for (n, s) in &adj {
+                for x in s.iter() {
+                    if x == *n {
+                        return Err(err("self-loops are not allowed"));
+                    }
+                    match adj.get(&x) {
+                        None => return Err(err("adjacency references a non-node")),
+                        Some(other) if !other.contains(*n) => {
+                            return Err(err("adjacency must be symmetric"));
+                        }
+                        _ => {}
+                    }
+                }
             }
             // Insertion order pinned ascending (JSON object order is not
             // guaranteed); Python parity dict built in same ascending order.
@@ -345,7 +392,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             out.sort();
             Ok(serde_json::json!({"leaders": out, "n_leaders": out.len()}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

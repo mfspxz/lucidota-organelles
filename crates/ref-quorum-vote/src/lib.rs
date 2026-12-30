@@ -12,6 +12,31 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+
+fn ballot_type(input: &Value) -> Result<&str, OrganelleError> {
+    match input["type"].as_str() {
+        Some(t @ ("verdict" | "answer")) => Ok(t),
+        _ => Err(err("type must be \"verdict\" or \"answer\"")),
+    }
+}
+fn unpadded_nonblank(s: &str, what: &str) -> Result<(), OrganelleError> {
+    if s.trim().is_empty() || s != s.trim() {
+        return Err(err(format!("{what} must be non-blank and unpadded")));
+    }
+    Ok(())
+}
+
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -62,10 +87,13 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key]
+    let s = input[key]
         .as_str()
-        .map(String::from)
-        .ok_or_else(|| err(format!("{key} required (string)")))
+        .ok_or_else(|| err(format!("{key} required (string)")))?;
+    if s.chars().count() > 1_000_000 {
+        return Err(err(format!("{key} exceeds 1000000 chars")));
+    }
+    Ok(String::from(s))
 }
 #[allow(dead_code)]
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -95,8 +123,12 @@ fn is_word(c: char) -> bool {
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
-        "slug" => Ok(serde_json::json!({"slug": slug(&text_of(input, "model")?)})),
+        "slug" => {
+            check_fields(input, &["model"])?;
+            Ok(serde_json::json!({"slug": slug(&text_of(input, "model")?)}))
+        }
         "extract_verdict" => {
+            check_fields(input, &["content"])?;
             let content = text_of(input, "content")?;
             let chars: Vec<char> = content.chars().collect();
             let tail: String = chars[chars.len().saturating_sub(300)..].iter().collect();
@@ -137,6 +169,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"verdict": best.map(|(_, w)| w).unwrap_or("INVALID")}))
         }
         "normalize_answer" => {
+            check_fields(input, &["content"])?;
             let t = text_of(input, "content")?.trim().to_lowercase();
             let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
             let t = t
@@ -147,9 +180,43 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"normalized": t}))
         }
         "tally" => {
+            check_fields(input, &["type", "votes"])?;
+            let btype = ballot_type(input)?;
             let votes = input["votes"]
                 .as_array()
                 .ok_or_else(|| err("votes array required"))?;
+            if votes.len() > 100_000 {
+                return Err(err("votes exceeds 100000 entries"));
+            }
+            for v in votes {
+                check_fields(v, &["vote", "valid", "normalized", "model"])?;
+                let is_valid = v["valid"]
+                    .as_bool()
+                    .ok_or_else(|| err("vote.valid must be a boolean"))?;
+                if is_valid && btype == "verdict" {
+                    let vote = v["vote"]
+                        .as_str()
+                        .ok_or_else(|| err("vote.vote required (string)"))?;
+                    unpadded_nonblank(vote, "vote.vote")?;
+                }
+                if is_valid && btype == "answer" {
+                    if v["normalized"].as_str().is_none() {
+                        return Err(err("vote.normalized required (string)"));
+                    }
+                    let model = v["model"]
+                        .as_str()
+                        .ok_or_else(|| err("vote.model required (string)"))?;
+                    unpadded_nonblank(model, "vote.model")?;
+                }
+            }
+            if btype == "answer" {
+                let mut seen = std::collections::HashSet::new();
+                for v in votes.iter().filter(|v| v["valid"].as_bool() == Some(true)) {
+                    if !seen.insert(v["model"].as_str().unwrap_or("")) {
+                        return Err(err("duplicate model in answer tally"));
+                    }
+                }
+            }
             let valid: Vec<&Value> = votes
                 .iter()
                 .filter(|v| v["valid"].as_bool().unwrap_or(false))
@@ -160,14 +227,19 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 return Ok(serde_json::json!({"verdict": "EXPIRED", "detail":
                     {"reason": format!("quorum {quorum} not reached ({} valid)", valid.len())}}));
             }
-            if input["type"].as_str() == Some("verdict") {
+            if btype == "verdict" {
                 // counts in first-seen order; max() keeps first maximum.
                 let mut counts: Vec<(String, usize)> = Vec::new();
+                let mut index: std::collections::HashMap<String, usize> =
+                    std::collections::HashMap::new();
                 for v in &valid {
                     let k = v["vote"].as_str().unwrap_or("").to_string();
-                    match counts.iter_mut().find(|(c, _)| *c == k) {
-                        Some(e) => e.1 += 1,
-                        None => counts.push((k, 1)),
+                    match index.get(&k) {
+                        Some(&i) => counts[i].1 += 1,
+                        None => {
+                            index.insert(k.clone(), counts.len());
+                            counts.push((k, 1));
+                        }
                     }
                 }
                 let (top, topn) = counts
@@ -188,11 +260,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 }
             } else {
                 let mut clusters: Vec<(String, Vec<String>)> = Vec::new();
+                let mut index: std::collections::HashMap<String, usize> =
+                    std::collections::HashMap::new();
                 for v in &valid {
                     let k = v["normalized"].as_str().unwrap_or("").to_string();
-                    match clusters.iter_mut().find(|(c, _)| *c == k) {
-                        Some(e) => e.1.push(v["model"].as_str().unwrap_or("").into()),
-                        None => clusters.push((k, vec![v["model"].as_str().unwrap_or("").into()])),
+                    match index.get(&k) {
+                        Some(&i) => clusters[i].1.push(v["model"].as_str().unwrap_or("").into()),
+                        None => {
+                            index.insert(k.clone(), clusters.len());
+                            clusters.push((k, vec![v["model"].as_str().unwrap_or("").into()]));
+                        }
                     }
                 }
                 let (top_norm, members) = clusters
@@ -216,15 +293,25 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
         }
         "ballot" => {
-            let suffix = if input["type"].as_str() == Some("verdict") {
+            check_fields(input, &["type", "text", "now_epoch"])?;
+            let suffix = if ballot_type(input)? == "verdict" {
                 "\nEvaluate the proposition above. Think step by step, then give your\nfinal verdict on its own line at the very end, exactly one word:\nAUTHORIZED or UNKNOWN or DENIED.\n\nFinal verdict:"
             } else {
                 "\nAnswer with the final answer only, no explanation:"
             };
-            let prompt = format!("{}\n{}", text_of(input, "text")?.trim_end(), suffix);
+            let text = text_of(input, "text")?;
+            if text.trim().is_empty() {
+                return Err(err("text must be non-blank"));
+            }
+            let prompt = format!("{}\n{}", text.trim_end(), suffix);
             let hash = sha256_hex(prompt.as_bytes());
             let prompt_hash = &hash[..16];
-            let now = input["now_epoch"].as_i64().unwrap_or(0);
+            let now = match input.get("now_epoch") {
+                None => 0,
+                Some(v) => v
+                    .as_i64()
+                    .ok_or_else(|| err("now_epoch must be an integer"))?,
+            };
             Ok(
                 serde_json::json!({"prompt": prompt, "prompt_hash": prompt_hash,
                 "ballot_id": format!("bal_{prompt_hash}_{:05}", now.rem_euclid(100000)),
@@ -233,7 +320,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             )
         }
         "job_spec" => {
+            check_fields(input, &["ballot_id", "voter", "prompt"])?;
             let voter = text_of(input, "voter")?;
+            unpadded_nonblank(&voter, "voter")?;
+            unpadded_nonblank(&text_of(input, "ballot_id")?, "ballot_id")?;
+            if text_of(input, "prompt")?.trim().is_empty() {
+                return Err(err("prompt must be non-blank"));
+            }
             Ok(serde_json::json!({
                 "organelle": "voting", "capability": "inference",
                 "input": {"messages": [{"role": "user",
@@ -244,6 +337,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "data_class": "public", "max_cost": 0}))
         }
         "job_output" => {
+            check_fields(input, &["status", "response"])?;
+            if let Some(s) = input.get("status") {
+                if s.as_i64().is_none() {
+                    return Err(err("status must be an integer"));
+                }
+            }
             if input["status"].as_i64() != Some(200) {
                 return Ok(
                     serde_json::json!({"state": "unknown", "content": Value::Null,
@@ -251,6 +350,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 );
             }
             let r = &input["response"];
+            if !r.is_object() {
+                return Err(err("response must be an object"));
+            }
+            for key in ["executions", "receipts"] {
+                if let Some(v) = r.get(key) {
+                    if !v.is_array() {
+                        return Err(err(format!("response.{key} must be an array")));
+                    }
+                }
+            }
             let state = r["job"]["state"].clone();
             let mut model_actual = Value::Null;
             if let Some(exs) = r["executions"].as_array() {
@@ -281,7 +390,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"state": state, "content": Value::Null,
                 "receipt_id": Value::Null, "model_actual": model_actual}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 
