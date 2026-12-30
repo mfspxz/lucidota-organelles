@@ -219,12 +219,48 @@ pub fn symbol_vector(symbol: &str, dim: usize) -> Vec<i64> {
     let seed = u64::from_be_bytes(digest[..8].try_into().unwrap());
     random_vector(dim, Some(seed as i128))
 }
+
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+
 fn vec_i64(v: &Value) -> Result<Vec<i64>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("vector array required"))?
-        .iter()
+    let a = v.as_array().ok_or_else(|| err("vector array required"))?;
+    if a.len() > 100_000 {
+        return Err(err("vector exceeds 100000 elements"));
+    }
+    a.iter()
         .map(|x| x.as_i64().ok_or_else(|| err("vector ints required")))
         .collect()
+}
+fn bipolar(v: &[i64]) -> Result<(), OrganelleError> {
+    if v.is_empty() {
+        return Err(err("vector must not be empty"));
+    }
+    if v.iter().any(|x| *x != 1 && *x != -1) {
+        return Err(err("vector elements must be bipolar (+1/-1)"));
+    }
+    Ok(())
+}
+fn dim_of(input: &Value) -> Result<usize, OrganelleError> {
+    match input.get("dim") {
+        None => Ok(10000),
+        Some(v) => {
+            let d = v.as_u64().ok_or_else(|| err("dim must be an integer"))?;
+            if d == 0 || d > 1_000_000 {
+                return Err(err("dim out of range"));
+            }
+            Ok(d as usize)
+        }
+    }
 }
 pub fn bind(a: &[i64], b: &[i64]) -> Result<Vec<i64>, OrganelleError> {
     if a.len() != b.len() {
@@ -287,43 +323,71 @@ pub fn hdc_similarity(a: &[i64], b: &[i64]) -> Result<f64, OrganelleError> {
     Ok(total as f64 / a.len() as f64)
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
-    let dim = input["dim"].as_u64().unwrap_or(10000) as usize;
-    if dim > 1_000_000 {
-        return Err(err("dim out of range"));
-    }
     match op {
         "random_vector" => {
+            check_fields(input, &["seed", "dim"])?;
+            let dim = dim_of(input)?;
             let seed = input["seed"]
                 .as_i64()
                 .ok_or_else(|| err("seed required (int)"))?;
             Ok(serde_json::json!({"vector": random_vector(dim, Some(seed as i128)), "dim": dim}))
         }
         "symbol_vector" => {
+            check_fields(input, &["symbol", "dim"])?;
+            let dim = dim_of(input)?;
             let symbol = input["symbol"]
                 .as_str()
                 .ok_or_else(|| err("symbol required"))?;
+            if symbol.trim().is_empty()
+                || symbol.trim() != symbol
+                || symbol.chars().count() > 1_000_000
+            {
+                return Err(err("symbol must be non-blank unpadded, <=1000000 chars"));
+            }
             Ok(
                 serde_json::json!({"vector": symbol_vector(symbol, dim), "dim": dim, "symbol": symbol}),
             )
         }
         "bind" => {
-            Ok(serde_json::json!({"vector": bind(&vec_i64(&input["a"])?, &vec_i64(&input["b"])?)?}))
+            check_fields(input, &["a", "b"])?;
+            let (a, b) = (vec_i64(&input["a"])?, vec_i64(&input["b"])?);
+            bipolar(&a)?;
+            bipolar(&b)?;
+            Ok(serde_json::json!({"vector": bind(&a, &b)?}))
         }
         "bundle" => {
-            let vecs: Vec<Vec<i64>> = input["vectors"]
+            check_fields(input, &["vectors"])?;
+            let arr = input["vectors"]
                 .as_array()
-                .ok_or_else(|| err("vectors required"))?
-                .iter()
-                .map(vec_i64)
-                .collect::<Result<_, _>>()?;
+                .ok_or_else(|| err("vectors required"))?;
+            if arr.len() > 100_000 {
+                return Err(err("vectors exceed 100000 entries"));
+            }
+            let vecs: Vec<Vec<i64>> = arr.iter().map(vec_i64).collect::<Result<_, _>>()?;
+            let work: usize = vecs.iter().map(|v| v.len()).sum();
+            if work > 10_000_000 {
+                return Err(err("bundle work exceeds 10000000 elements"));
+            }
+            for v in &vecs {
+                bipolar(v)?;
+            }
             Ok(serde_json::json!({"vector": bundle(&vecs)?}))
         }
         "permute" => {
-            let shifts = input["shifts"].as_i64().unwrap_or(1);
+            check_fields(input, &["vector", "shifts"])?;
+            let shifts = match input.get("shifts") {
+                None => 1,
+                Some(v) => v.as_i64().ok_or_else(|| err("shifts must be an integer"))?,
+            };
             Ok(serde_json::json!({"vector": permute(&vec_i64(&input["vector"])?, shifts)}))
         }
-        "similarity" => Ok(serde_json::json!({
-            "similarity": hdc_similarity(&vec_i64(&input["a"])?, &vec_i64(&input["b"])?)?})),
+        "similarity" => {
+            check_fields(input, &["a", "b"])?;
+            let (a, b) = (vec_i64(&input["a"])?, vec_i64(&input["b"])?);
+            bipolar(&a)?;
+            bipolar(&b)?;
+            Ok(serde_json::json!({"similarity": hdc_similarity(&a, &b)?}))
+        }
         _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }

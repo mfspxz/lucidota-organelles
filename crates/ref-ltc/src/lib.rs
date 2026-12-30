@@ -107,6 +107,25 @@ fn norm(a: &[f64]) -> f64 {
     dot(a, a).sqrt()
 }
 
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+
+fn nz(x: f64) -> f64 {
+    if x == 0.0 {
+        0.0
+    } else {
+        x
+    }
+}
 use sha2::{Digest, Sha256};
 const MAX_FEATURE_DIM: i64 = 1024;
 const MAX_HIDDEN_SIZE: i64 = 512;
@@ -129,6 +148,24 @@ struct Cell {
 }
 fn cell_of(input: &Value) -> Result<Cell, OrganelleError> {
     let w = &input["weights"];
+    check_fields(
+        w,
+        &[
+            "Wx_f",
+            "WI_f",
+            "b_f",
+            "Wx_tau",
+            "WI_tau",
+            "b_tau",
+            "tau_base",
+            "epsilon",
+            "attractor",
+            "A",
+        ],
+    )?;
+    if w.get("A").is_some() && w.get("attractor").is_some() {
+        return Err(err("weights A and attractor are mutually exclusive"));
+    }
     let hidden = w["b_f"].as_array().map_or(0, |a| a.len()) as i64;
     let inp = w["WI_f"]
         .as_array()
@@ -159,8 +196,20 @@ fn cell_of(input: &Value) -> Result<Cell, OrganelleError> {
         wx_tau: matrix(&w["Wx_tau"])?,
         wi_tau: matrix(&w["WI_tau"])?,
         b_tau: f64_list(&w["b_tau"])?,
-        tau_base: num_or(w, "tau_base", 1.0)?,
-        epsilon: num_or(w, "epsilon", 0.01)?,
+        tau_base: num_or(w, "tau_base", 1.0).and_then(|v| {
+            if v > 0.0 {
+                Ok(v)
+            } else {
+                Err(err("tau_base must be > 0"))
+            }
+        })?,
+        epsilon: num_or(w, "epsilon", 0.01).and_then(|v| {
+            if v > 0.0 {
+                Ok(v)
+            } else {
+                Err(err("epsilon must be > 0"))
+            }
+        })?,
         attractor,
     };
     // Shape validation: malformed weights indexed out of bounds in cell_step.
@@ -219,11 +268,15 @@ fn cell_step(
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
-        "constants" => Ok(serde_json::json!({
+        "constants" => {
+            check_fields(input, &[])?;
+            Ok(serde_json::json!({
             "MAX_FEATURE_DIM": MAX_FEATURE_DIM,
             "MAX_HIDDEN_SIZE": MAX_HIDDEN_SIZE, "MAX_DELTA_T": MAX_DELTA_T,
-            "MAX_SUB_STEPS": MAX_SUB_STEPS, "MAX_SUB_DT": MAX_SUB_DT})),
+            "MAX_SUB_STEPS": MAX_SUB_STEPS, "MAX_SUB_DT": MAX_SUB_DT}))
+        }
         "step" => {
+            check_fields(input, &["x", "I", "dt", "max_sub_dt", "weights"])?;
             let cell = cell_of(input)?;
             let x = cell_step(
                 &cell,
@@ -232,11 +285,18 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 num(input, "dt")?,
                 num_or(input, "max_sub_dt", 0.1)?,
             )?;
-            Ok(serde_json::json!({"x": x}))
+            if x.iter().any(|v| !v.is_finite()) {
+                return Err(err("step output not finite"));
+            }
+            Ok(serde_json::json!({"x": x.iter().map(|v| nz(*v)).collect::<Vec<_>>()}))
         }
         "sequence" => {
+            check_fields(input, &["sequence", "weights", "x0", "dt_scale"])?;
             let cell = cell_of(input)?;
             let dt_scale = num_or(input, "dt_scale", 1.0 / 3600.0)?;
+            if dt_scale <= 0.0 {
+                return Err(err("dt_scale must be > 0"));
+            }
             let hidden = cell.b_f.len();
             let mut x = if input.get("x0").is_some() {
                 f64_list(&input["x0"])?
@@ -245,15 +305,21 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             };
             let mut states = Vec::new();
             let mut prev_t: Option<f64> = None;
-            for item in input["sequence"]
+            let seq = input["sequence"]
                 .as_array()
-                .ok_or_else(|| err("sequence [[t, I],...] required"))?
-            {
+                .ok_or_else(|| err("sequence [[t, I],...] required"))?;
+            if seq.len() > 100_000 {
+                return Err(err("sequence exceeds 100000 items"));
+            }
+            for item in seq {
                 let pair = item
                     .as_array()
                     .filter(|p| p.len() == 2)
                     .ok_or_else(|| err("sequence items [t, I] required"))?;
-                let t = pair[0].as_f64().ok_or_else(|| err("t required"))?;
+                let t = pair[0]
+                    .as_f64()
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| err("t required (finite number)"))?;
                 let inp = f64_list(&pair[1])?;
                 if inp.len() != cell.wi_f[0].len() {
                     return Err(err(format!(
@@ -270,8 +336,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"x": x, "states": states}))
         }
         "feature_hash" => {
+            check_fields(input, &["text", "dim", "seed"])?;
             let text = text_of(input, "text")?;
-            let dim = input["dim"].as_i64().unwrap_or(32);
+            if text.chars().count() > 1_000_000 {
+                return Err(err("text exceeds 1000000 chars"));
+            }
+            let dim = match input.get("dim") {
+                None => 32,
+                Some(v) => v.as_i64().ok_or_else(|| err("dim must be an integer"))?,
+            };
             if dim < 0 {
                 return Err(err("feature dimension must be non-negative"));
             }
@@ -280,7 +353,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     "feature dimension exceeds cap of {MAX_FEATURE_DIM}"
                 )));
             }
-            let seed = input["seed"].as_str().unwrap_or("ltc-fh");
+            let seed = match input.get("seed") {
+                None => "ltc-fh",
+                Some(v) => v.as_str().ok_or_else(|| err("seed must be a string"))?,
+            };
             let raw = Sha256::digest(format!("{seed}:{text}").as_bytes());
             let repeats = ((dim * 2) as f64 / raw.len() as f64).ceil() as usize;
             let padded: Vec<u8> = raw
@@ -305,13 +381,28 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"vector": vec}))
         }
         "evidence_intensity" => {
+            check_fields(input, &["states"])?;
             let states = matrix(&input["states"])?;
+            if states.len() > 100_000 {
+                return Err(err("states exceed 100000 rows"));
+            }
+            if states.iter().map(|s| s.len()).sum::<usize>() > 1_000_000 {
+                return Err(err("states exceed 1000000 elements"));
+            }
+            if !states.is_empty()
+                && (states[0].is_empty() || states.iter().any(|s| s.len() != states[0].len()))
+            {
+                return Err(err("states must be non-empty equal-length rows"));
+            }
             if states.is_empty() {
                 return Ok(serde_json::json!({"final_norm": 0.0,
                     "mean_norm": 0.0, "drift": 0.0, "peak_norm": 0.0,
                     "peak_idx": -1}));
             }
             let norms: Vec<f64> = states.iter().map(|s| norm(s)).collect();
+            if norms.iter().any(|v| !v.is_finite()) {
+                return Err(err("state norm not finite"));
+            }
             let peak_idx = norms
                 .iter()
                 .enumerate()
@@ -327,12 +418,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     drift = 1.0 - cos;
                 }
             }
-            Ok(serde_json::json!({"final_norm": norms[norms.len() - 1],
-                "mean_norm": norms.iter().sum::<f64>() / norms.len() as f64,
-                "drift": drift, "peak_norm": norms[peak_idx],
+            let mean_norm = norms.iter().sum::<f64>() / norms.len() as f64;
+            if !mean_norm.is_finite() || !drift.is_finite() {
+                return Err(err("evidence intensity not finite"));
+            }
+            Ok(serde_json::json!({"final_norm": nz(norms[norms.len() - 1]),
+                "mean_norm": nz(mean_norm),
+                "drift": nz(drift), "peak_norm": nz(norms[peak_idx]),
                 "peak_idx": peak_idx}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

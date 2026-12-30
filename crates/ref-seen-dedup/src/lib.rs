@@ -162,6 +162,38 @@ fn blake2b(outlen: usize, data: &[u8]) -> Vec<u8> {
     out
 }
 
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+
+fn capped_text(input: &Value, key: &str) -> Result<String, OrganelleError> {
+    let t = text_of(input, key)?;
+    if t.chars().count() > 1_000_000 {
+        return Err(err(format!("{key} exceeds 1000000 chars")));
+    }
+    Ok(t)
+}
+fn clean_id(id: &str) -> Result<String, OrganelleError> {
+    // Arbitrary string ids are pre-existing check semantics; only
+    // blank/padded identities are rejected, and 64-hex ids are
+    // case-canonicalized.
+    if id.trim().is_empty() || id.trim() != id {
+        return Err(err("id must be non-blank unpadded"));
+    }
+    if is_valid_id(id) {
+        Ok(id.to_lowercase())
+    } else {
+        Ok(id.to_string())
+    }
+}
 fn is_valid_id(id: &str) -> bool {
     id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -254,46 +286,89 @@ fn json_escape(s: &str) -> String {
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
-        "normalize_url" => Ok(serde_json::json!({"url": normalize_url(&text_of(input, "url")?)})),
+        "normalize_url" => {
+            check_fields(input, &["url"])?;
+            Ok(serde_json::json!({"url": normalize_url(&capped_text(input, "url")?)}))
+        }
         "item_id" => {
+            check_fields(input, &["title", "url", "summary"])?;
             // Item::new canonical: {"url":..,"title":trim,"summary":trim}
             // serde_json Map sorts keys (BTree): summary,title,url.
             let canon = format!(
                 "{{\"summary\":{},\"title\":{},\"url\":{}}}",
-                json_escape(text_of(input, "summary")?.trim()),
-                json_escape(text_of(input, "title")?.trim()),
-                json_escape(&normalize_url(&text_of(input, "url")?))
+                json_escape(capped_text(input, "summary")?.trim()),
+                json_escape(capped_text(input, "title")?.trim()),
+                json_escape(&normalize_url(&capped_text(input, "url")?))
             );
             // content_hash: first 32 bytes of blake2b-512 hex.
             let digest = blake2b(64, canon.as_bytes());
             let id: String = digest[..32].iter().map(|b| format!("{b:02x}")).collect();
             Ok(serde_json::json!({"id": id, "canonical": canon,
-                "url": normalize_url(&text_of(input, "url")?)}))
+                "url": normalize_url(&capped_text(input, "url")?)}))
         }
         "triple_id" => {
+            check_fields(
+                input,
+                &["subject", "verb", "object", "valid_from", "valid_to"],
+            )?;
+            let ident = |key: &str| -> Result<String, OrganelleError> {
+                let t = capped_text(input, key)?;
+                if t.trim().is_empty() || t.trim() != t {
+                    return Err(err(format!("{key} must be non-blank unpadded")));
+                }
+                Ok(t)
+            };
+            let valid_from = match input.get("valid_from") {
+                None => 0,
+                Some(v) => v
+                    .as_i64()
+                    .ok_or_else(|| err("valid_from must be an integer"))?,
+            };
+            let valid_to = match input.get("valid_to") {
+                None => i64::MAX,
+                Some(v) => v
+                    .as_i64()
+                    .ok_or_else(|| err("valid_to must be an integer"))?,
+            };
+            if valid_from > valid_to {
+                return Err(err("valid_from must be <= valid_to"));
+            }
             // DedupKey serde struct order: subject,verb,object,valid_from,valid_to.
             let canon = format!(
                 "{{\"subject\":{},\"verb\":{},\"object\":{},\"valid_from\":{},\"valid_to\":{}}}",
-                json_escape(&text_of(input, "subject")?),
-                json_escape(&text_of(input, "verb")?),
-                json_escape(&text_of(input, "object")?),
-                input["valid_from"].as_i64().unwrap_or(0),
-                input["valid_to"].as_i64().unwrap_or(i64::MAX)
+                json_escape(&ident("subject")?),
+                json_escape(&ident("verb")?),
+                json_escape(&ident("object")?),
+                valid_from,
+                valid_to
             );
             Ok(serde_json::json!({"id": sha256_hex(canon.as_bytes()), "canonical": canon}))
         }
         "load" => {
-            let mode = input["mode"].as_str().unwrap_or("krx");
+            check_fields(input, &["text", "mode"])?;
+            let mode = match input.get("mode") {
+                None => "krx",
+                Some(v) => match v.as_str() {
+                    Some(m @ ("krx" | "triple")) => m,
+                    _ => return Err(err("mode must be krx or triple")),
+                },
+            };
+            let text = text_of(input, "text")?;
+            if text.lines().count() > 100_000 {
+                return Err(err("seen-set text exceeds 100000 lines"));
+            }
             let mut seen: Vec<String> = Vec::new();
+            let mut seen_set = std::collections::HashSet::new();
             let mut rejected = 0u32;
-            for line in text_of(input, "text")?.lines() {
+            for line in text.lines() {
                 let id = line.trim();
                 if id.is_empty() {
                     continue;
                 }
                 if is_valid_id(id) {
-                    if !seen.iter().any(|x| x == id) {
-                        seen.push(id.to_string());
+                    let id = id.to_lowercase();
+                    if seen_set.insert(id.clone()) {
+                        seen.push(id);
                     }
                 } else {
                     rejected += 1;
@@ -309,13 +384,31 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             )
         }
         "check" => {
-            let mut seen: Vec<String> = str_list(&input["seen"]).unwrap_or_default();
+            check_fields(input, &["seen", "ids"])?;
+            let seen_raw = match input.get("seen") {
+                None => Vec::new(),
+                Some(v) => str_list(v)?,
+            };
+            let ids_raw = str_list(&input["ids"])?;
+            if seen_raw.len() > 100_000 || ids_raw.len() > 100_000 {
+                return Err(err("seen/ids exceed 100000 entries"));
+            }
+            let mut seen: Vec<String> = Vec::new();
+            let mut seen_set = std::collections::HashSet::new();
+            for id in &seen_raw {
+                let id = clean_id(id)?;
+                if seen_set.insert(id.clone()) {
+                    seen.push(id);
+                }
+            }
             let mut results = Vec::new();
             let mut appended = Vec::new();
-            for id in str_list(&input["ids"])? {
-                if seen.contains(&id) {
+            for raw in &ids_raw {
+                let id = clean_id(raw)?;
+                if seen_set.contains(&id) {
                     results.push(serde_json::json!({"id": id, "new": false}));
                 } else {
+                    seen_set.insert(id.clone());
                     seen.push(id.clone());
                     appended.push(id.clone());
                     results.push(serde_json::json!({"id": id, "new": true}));
@@ -324,7 +417,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"results": results, "appended": appended,
                 "len": seen.len()}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

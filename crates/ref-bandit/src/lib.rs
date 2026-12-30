@@ -203,6 +203,33 @@ impl PyRandom {
 // becomes a supplied {action: [total_reward, n]} map; update returns the
 // new map). Selection math + CPython Random sequence are exact ports.
 pub type Policy = std::collections::HashMap<String, [f64; 2]>;
+
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+
+fn nz(x: f64) -> f64 {
+    if x == 0.0 {
+        0.0
+    } else {
+        x
+    }
+}
+
+fn unpadded(s: &str, what: &str) -> Result<(), OrganelleError> {
+    if s.trim().is_empty() || s.trim() != s {
+        return Err(err(format!("{what} must be non-blank unpadded")));
+    }
+    Ok(())
+}
 fn policy_from(input: &Value) -> Result<Policy, OrganelleError> {
     let mut p = Policy::new();
     match input.get("policy") {
@@ -211,10 +238,11 @@ fn policy_from(input: &Value) -> Result<Policy, OrganelleError> {
             let o = v
                 .as_object()
                 .ok_or_else(|| err("policy must be an object"))?;
+            if o.len() > 100_000 {
+                return Err(err("policy exceeds 100000 entries"));
+            }
             for (k, v) in o {
-                if k.trim().is_empty() {
-                    return Err(err("policy action ids must be non-blank"));
-                }
+                unpadded(k, "policy action ids")?;
                 let a = v
                     .as_array()
                     .filter(|a| a.len() == 2)
@@ -225,12 +253,17 @@ fn policy_from(input: &Value) -> Result<Policy, OrganelleError> {
                     .ok_or_else(|| err("policy total_reward must be finite"))?;
                 let n = a[1]
                     .as_f64()
-                    .filter(|x| x.is_finite() && *x >= 0.0)
-                    .ok_or_else(|| err("policy n must be finite and >= 0"))?;
+                    .filter(|x| {
+                        x.is_finite() && *x >= 0.0 && *x <= 1_000_000_000.0 && x.fract() == 0.0
+                    })
+                    .ok_or_else(|| err("policy n must be an integer in [0, 1000000000]"))?;
+                if n == 0.0 && total != 0.0 {
+                    return Err(err("policy total_reward nonzero with n=0"));
+                }
                 if n > 0.0 && !(total / n).is_finite() {
                     return Err(err("policy reward (total/n) not finite"));
                 }
-                p.insert(k.clone(), [total, n]);
+                p.insert(k.clone(), [nz(total), n]);
             }
             Ok(p)
         }
@@ -239,7 +272,7 @@ fn policy_from(input: &Value) -> Result<Policy, OrganelleError> {
 fn reward(policy: &Policy, a: &str) -> f64 {
     let s = policy.get(a).copied().unwrap_or([0.0, 0.0]);
     if s[1] != 0.0 {
-        s[0] / s[1]
+        nz(s[0] / s[1])
     } else {
         0.0
     }
@@ -254,23 +287,28 @@ fn policy_json(policy: &Policy) -> Value {
     Value::Object(o)
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
-    let mut policy = policy_from(input)?;
     match op {
         "update" => {
-            for u in input["updates"]
+            check_fields(input, &["policy", "updates"])?;
+            let mut policy = policy_from(input)?;
+            let updates = input["updates"]
                 .as_array()
-                .ok_or_else(|| err("updates required"))?
-            {
+                .ok_or_else(|| err("updates required"))?;
+            if updates.len() > 100_000 {
+                return Err(err("updates exceed 100000 entries"));
+            }
+            for u in updates {
+                check_fields(u, &["action_id", "reward"])?;
                 let action = u["action_id"]
                     .as_str()
-                    .filter(|s| !s.trim().is_empty())
                     .ok_or_else(|| err("action_id required (non-blank string)"))?;
+                unpadded(action, "action_id")?;
                 let r = u["reward"]
                     .as_f64()
                     .filter(|x| x.is_finite())
                     .ok_or_else(|| err("reward required (finite number)"))?;
                 let s = policy.entry(action.to_string()).or_insert([0.0, 0.0]);
-                let total = s[0] + r;
+                let total = nz(s[0] + nz(r));
                 if !total.is_finite() {
                     return Err(err("policy total_reward overflow"));
                 }
@@ -284,13 +322,29 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"policy": policy_json(&policy), "rewards": rewards}))
         }
         "select" => {
+            check_fields(
+                input,
+                &[
+                    "policy",
+                    "actions",
+                    "algorithm",
+                    "epsilon",
+                    "seed",
+                    "context",
+                ],
+            )?;
+            let policy = policy_from(input)?;
             let actions = str_list(&input["actions"])?;
+            if actions.len() > 100_000 {
+                return Err(err("actions exceed 100000 entries"));
+            }
             if actions.is_empty() {
                 return Err(err("actions required"));
             }
             let mut seen = std::collections::HashSet::new();
             for a in &actions {
-                if a.trim().is_empty() || !seen.insert(a.clone()) {
+                unpadded(a, "actions")?;
+                if !seen.insert(a.clone()) {
                     return Err(err("actions must be unique non-blank strings"));
                 }
             }
@@ -320,6 +374,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     let o = v
                         .as_object()
                         .ok_or_else(|| err("context must be an object"))?;
+                    if o.len() > 100_000 {
+                        return Err(err("context exceeds 100000 entries"));
+                    }
+                    for k in o.keys() {
+                        unpadded(k, "context keys")?;
+                    }
                     if o.is_empty() {
                         (1.0, 1.0)
                     } else {

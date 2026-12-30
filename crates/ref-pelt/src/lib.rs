@@ -134,6 +134,27 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
         und_typed,
     })
 }
+
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+
+fn nz(x: f64) -> f64 {
+    if x == 0.0 {
+        0.0
+    } else {
+        x
+    }
+}
+
 fn series_from_input(input: &Value) -> Result<Vec<f64>, OrganelleError> {
     let a = input["series"]
         .as_array()
@@ -372,19 +393,67 @@ pub fn total_cost(y: &[f64], cps: &[usize], penalty: f64) -> f64 {
     total + penalty * cps.len() as f64
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    if op != "pelt" && op != "bruteforce" {
+        return Err(OrganelleError::not_found(format!("unknown op {op}")));
+    }
+    check_fields(input, &["series", "penalty", "min_seg"])?;
     let y = series_from_input(input)?;
-    let penalty = input["penalty"].as_f64().unwrap_or_else(|| bic_penalty(&y));
-    let cfg = PeltConfig {
-        penalty,
-        min_seg: input["min_seg"].as_u64().unwrap_or(2) as usize,
+    {
+        let (mut s1, mut s2) = (0.0f64, 0.0f64);
+        for v in &y {
+            s1 += v;
+            s2 += v * v;
+            if !s1.is_finite() || !s2.is_finite() {
+                return Err(err("series prefix sums not finite"));
+            }
+        }
+    }
+    let penalty = match input.get("penalty") {
+        None => {
+            if y.len() < 2 {
+                return Err(err("series needs >= 2 points for BIC penalty"));
+            }
+            let p = bic_penalty(&y);
+            if !p.is_finite() {
+                return Err(err("BIC penalty not finite"));
+            }
+            nz(p)
+        }
+        Some(v) => {
+            let p = v
+                .as_f64()
+                .filter(|p| p.is_finite() && *p >= 0.0)
+                .ok_or_else(|| err("penalty must be a finite number >= 0"))?;
+            nz(p)
+        }
     };
-    let cps = match op {
-        "pelt" => pelt(&y, &cfg),
-        "bruteforce" => pelt_bruteforce(&y, &cfg),
-        _ => return Err(OrganelleError::not_found(format!("unknown op {op}"))),
+    let min_seg = match input.get("min_seg") {
+        None => 2usize,
+        Some(v) => {
+            let m = v
+                .as_u64()
+                .ok_or_else(|| err("min_seg must be an integer"))?;
+            if m == 0 || m > 100_000 {
+                return Err(err("min_seg must be in [1, 100000]"));
+            }
+            m as usize
+        }
     };
+    if op == "bruteforce" && (y.len() as u128) * (y.len() as u128) > 10_000_000 {
+        return Err(err("bruteforce work exceeds 10000000 (n^2 cap)"));
+    }
+    let cfg = PeltConfig { penalty, min_seg };
+    let cps = if op == "pelt" {
+        pelt(&y, &cfg)
+    } else {
+        pelt_bruteforce(&y, &cfg)
+    };
+    let tc = total_cost(&y, &cps, penalty);
+    if !tc.is_finite() {
+        return Err(err("total_cost not finite"));
+    }
     Ok(serde_json::json!({"changepoints": cps, "penalty": penalty,
-        "min_seg": cfg.min_seg, "total_cost": total_cost(&y, &cps, penalty), "n": y.len()}))
+        "min_seg": cfg.min_seg, "total_cost": nz(tc), "n": y.len()}))
 }
 
 pub fn manifest() -> OrganelleManifest {

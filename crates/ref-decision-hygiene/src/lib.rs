@@ -77,10 +77,46 @@ fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
         .ok_or_else(|| err(format!("{key} required (string)")))
 }
 
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn capped_text(input: &Value, key: &str) -> Result<String, OrganelleError> {
+    let t = text_of(input, key)?;
+    if t.chars().count() > 1_000_000 {
+        return Err(err(format!("{key} exceeds 1000000 chars")));
+    }
+    Ok(t)
+}
+fn rows_of(input: &Value) -> Result<&Vec<Value>, OrganelleError> {
+    let rows = input["rows"]
+        .as_array()
+        .ok_or_else(|| err("rows required"))?;
+    if rows.len() > 100_000 {
+        return Err(err("rows exceed 100000 entries"));
+    }
+    if rows.iter().any(|r| !r.is_object()) {
+        return Err(err("rows must be objects"));
+    }
+    Ok(rows)
+}
+
 fn py_round(x: f64, ndigits: i32) -> f64 {
     // CPython round(): round-half-even on the exact binary value.
     let p = 10f64.powi(ndigits);
-    (x * p).round_ties_even() / p
+    let r = (x * p).round_ties_even() / p;
+    if r == 0.0 {
+        0.0
+    } else {
+        r
+    }
 }
 
 // Mini matcher for the source patterns: \b(?:alt|...)\b, re.I, findall
@@ -238,23 +274,57 @@ fn score(c: &Value) -> Result<(i64, &'static str), OrganelleError> {
     };
     Ok((s, label))
 }
+fn days_in_month(y: u32, m: u32) -> u32 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (y.is_multiple_of(4) && !y.is_multiple_of(100)) || y.is_multiple_of(400) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
 fn valid_month(ts: &str) -> bool {
+    // YYYY-MM exactly, or YYYY-MM-DD with optional [T ]time suffix.
     let b = ts.as_bytes();
-    b.len() >= 7
-        && b[..4].iter().all(|c| c.is_ascii_digit())
-        && b[4] == b'-'
-        && b[5].is_ascii_digit()
-        && b[6].is_ascii_digit()
-        && (1..=12).contains(&ts[5..7].parse::<u32>().unwrap_or(0))
+    if b.len() < 7
+        || !b[..4].iter().all(|c| c.is_ascii_digit())
+        || b[4] != b'-'
+        || !b[5].is_ascii_digit()
+        || !b[6].is_ascii_digit()
+    {
+        return false;
+    }
+    let (y, m) = (
+        ts[..4].parse::<u32>().unwrap_or(0),
+        ts[5..7].parse::<u32>().unwrap_or(0),
+    );
+    if !(1..=12).contains(&m) {
+        return false;
+    }
+    if b.len() == 7 {
+        return true;
+    }
+    valid_day(ts, y, m)
+}
+fn valid_day(ts: &str, y: u32, m: u32) -> bool {
+    let b = ts.as_bytes();
+    if b.len() < 10 || b[7] != b'-' || !b[8].is_ascii_digit() || !b[9].is_ascii_digit() {
+        return false;
+    }
+    let d = ts[8..10].parse::<u32>().unwrap_or(0);
+    if d == 0 || d > days_in_month(y, m) {
+        return false;
+    }
+    b.len() == 10 || b[10] == b'T' || b[10] == b' '
 }
 fn valid_date(ts: &str) -> bool {
     let b = ts.as_bytes();
-    valid_month(ts)
-        && b.len() >= 10
-        && b[7] == b'-'
-        && b[8].is_ascii_digit()
-        && b[9].is_ascii_digit()
-        && (1..=31).contains(&ts[8..10].parse::<u32>().unwrap_or(0))
+    b.len() >= 10 && valid_month(ts) && b[7] == b'-'
 }
 fn row_score(r: &Value) -> Result<i64, OrganelleError> {
     r["score"]
@@ -265,16 +335,19 @@ fn row_score(r: &Value) -> Result<i64, OrganelleError> {
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "counts" => {
-            let c = counts(&text_of(input, "text")?);
+            check_fields(input, &["text"])?;
+            let c = counts(&capped_text(input, "text")?);
             let (s, label) = score(&c)?;
             Ok(serde_json::json!({"counts": c, "score": s, "label": label}))
         }
         "score" => {
+            check_fields(input, &["counts"])?;
             let (s, label) = score(&input["counts"])?;
             Ok(serde_json::json!({"score": s, "label": label}))
         }
         "excerpt" => {
-            let text = text_of(input, "text")?;
+            check_fields(input, &["text", "n"])?;
+            let text = capped_text(input, "text")?;
             let n = match input.get("n") {
                 None => 260usize,
                 Some(v) => v
@@ -288,11 +361,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 collapsed.chars().take(n).collect::<String>()}))
         }
         "monthly" => {
+            check_fields(input, &["rows"])?;
             let mut buckets: std::collections::BTreeMap<String, Vec<i64>> = Default::default();
-            for r in input["rows"]
-                .as_array()
-                .ok_or_else(|| err("rows required"))?
-            {
+            for r in rows_of(input)? {
                 let key = match r.get("occurred_at") {
                     None => "unknown".into(),
                     Some(v) if v.is_null() => "unknown".into(),
@@ -326,9 +397,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"months": out}))
         }
         "compare_halves" => {
-            let rows = input["rows"]
-                .as_array()
-                .ok_or_else(|| err("rows required"))?;
+            check_fields(input, &["rows"])?;
+            let rows = rows_of(input)?;
             let mut dated: Vec<(&Value, i64)> = Vec::new();
             for r in rows {
                 match r.get("occurred_at") {
@@ -367,7 +437,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 } else if delta.abs() <= 500.0 { "roughly_flat" }
                 else { "more_strained_late_signal" } }))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 
