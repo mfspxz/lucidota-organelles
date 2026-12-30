@@ -133,7 +133,7 @@ pub fn manifest() -> OrganelleManifest {
             op: "metrics".to_string(),
             description: "Anti-slop ratio, cockpit honesty, audit debt (labelled composition)"
                 .to_string(),
-            input_schema: serde_json::json!({"type":"object","required":["claims_with_evidence", "total_claims_emitted", "displayed_ok", "unknown_displayed_as_ok", "exports_missing_audit_step"]}),
+            input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["claims_with_evidence","total_claims_emitted","displayed_ok","unknown_displayed_as_ok","exports_missing_audit_step"],"properties":{"claims_with_evidence":{"type":"integer","minimum":0},"total_claims_emitted":{"type":"integer","minimum":0},"displayed_ok":{"type":"integer","minimum":0},"unknown_displayed_as_ok":{"type":"integer","minimum":0},"exports_missing_audit_step":{"type":"integer","minimum":0}}}),
             mutation_class: None,
             required_capability: None,
         }],

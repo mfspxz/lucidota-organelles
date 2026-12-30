@@ -133,7 +133,7 @@ pub fn manifest() -> OrganelleManifest {
         contracts: vec![Contract {
             op: "weekday".to_string(),
             description: "Weekday 0=Sunday..6=Saturday for a Gregorian date".to_string(),
-            input_schema: serde_json::json!({"type":"object","required":["year", "month", "day"]}),
+            input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["year","month","day"],"properties":{"year":{"type":"integer","minimum":1,"maximum":9999},"month":{"type":"integer","minimum":1,"maximum":12},"day":{"type":"integer","minimum":1,"maximum":31}}}),
             mutation_class: None,
             required_capability: None,
         }],

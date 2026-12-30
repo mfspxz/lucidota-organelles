@@ -119,14 +119,14 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "encrypt".to_string(),
                 description: "pow(message, e, n)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["message", "e", "n"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["message","e","n"],"properties":{"message":{"type":"integer","minimum":0},"e":{"type":"integer","minimum":2},"n":{"type":"integer","minimum":4}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "decrypt".to_string(),
                 description: "pow(ciphertext, d, n)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["ciphertext", "d", "n"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["ciphertext","d","n"],"properties":{"ciphertext":{"type":"integer","minimum":0},"d":{"type":"integer","minimum":2},"n":{"type":"integer","minimum":4}}}),
                 mutation_class: None,
                 required_capability: None,
             },

@@ -110,8 +110,27 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "posterior" => {
             check_keys(input, &["prior", "likelihood", "false_positive"])?;
             let (p, l) = (num(input, "prior")?, num(input, "likelihood")?);
-            let m = bayes_marginal(p, l, num(input, "false_positive")?)?;
-            Ok(serde_json::json!({"posterior": bayes_update(p, l, m)?, "marginal": m}))
+            let fp = num(input, "false_positive")?;
+            let m = bayes_marginal(p, l, fp)?;
+            // Marginal underflow/subnormal (wave64): true P(E) > 0 when
+            // p,l > 0, but f64 m is 0 or has lost relative precision.
+            // Posterior from the log ratio of the two terms instead.
+            let posterior = if m < f64::MIN_POSITIVE && p > 0.0 && l > 0.0 {
+                if fp == 0.0 || p >= 1.0 {
+                    1.0
+                } else {
+                    let lr = fp.ln() + (1.0 - p).ln() - l.ln() - p.ln();
+                    if lr >= 0.0 {
+                        let e = (-lr).exp();
+                        e / (1.0 + e)
+                    } else {
+                        1.0 / (1.0 + lr.exp())
+                    }
+                }
+            } else {
+                bayes_update(p, l, m)?
+            };
+            Ok(serde_json::json!({"posterior": posterior, "marginal": m}))
         }
         _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
@@ -128,21 +147,21 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "marginal".to_string(),
                 description: "P(E) = likelihood*prior + false_positive*(1-prior)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["prior", "likelihood", "false_positive"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["prior","likelihood","false_positive"],"properties":{"prior":{"type":"number","minimum":0,"maximum":1},"likelihood":{"type":"number","minimum":0,"maximum":1},"false_positive":{"type":"number","minimum":0,"maximum":1}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "update".to_string(),
                 description: "Posterior = prior*likelihood/marginal".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["prior", "likelihood", "marginal"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["prior","likelihood","marginal"],"properties":{"prior":{"type":"number","minimum":0,"maximum":1},"likelihood":{"type":"number","minimum":0,"maximum":1},"marginal":{"type":"number","minimum":0,"maximum":1}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "posterior".to_string(),
                 description: "Composition: marginal then update in one call".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["prior", "likelihood", "false_positive"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["prior","likelihood","false_positive"],"properties":{"prior":{"type":"number","minimum":0,"maximum":1},"likelihood":{"type":"number","minimum":0,"maximum":1},"false_positive":{"type":"number","minimum":0,"maximum":1}}}),
                 mutation_class: None,
                 required_capability: None,
             },

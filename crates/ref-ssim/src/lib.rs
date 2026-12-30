@@ -19,6 +19,18 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
         .ok_or_else(|| err("number array required"))?
         .iter()
         .map(|x| {
+            // Integers beyond 2^53 round through f64; distinct samples
+            // looked identical. Reject (wave64, as auc/gini).
+            if let Some(u) = x.as_u64() {
+                if u > (1u64 << 53) {
+                    return Err(err("integer beyond exact f64 range"));
+                }
+            }
+            if let Some(i) = x.as_i64() {
+                if i.unsigned_abs() > (1u64 << 53) {
+                    return Err(err("integer beyond exact f64 range"));
+                }
+            }
             x.as_f64()
                 .filter(|f| f.is_finite())
                 .ok_or_else(|| err("finite numbers required"))
@@ -27,6 +39,18 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
+    // Integers beyond 2^53 round through f64; reject rather than
+    // silently accept the rounded value (wave64, as auc/gini).
+    if let Some(u) = input[key].as_u64() {
+        if u > (1u64 << 53) {
+            return Err(err("integer beyond exact f64 range"));
+        }
+    }
+    if let Some(i) = input[key].as_i64() {
+        if i.unsigned_abs() > (1u64 << 53) {
+            return Err(err("integer beyond exact f64 range"));
+        }
+    }
     input[key]
         .as_f64()
         .filter(|f| f.is_finite())
@@ -130,11 +154,33 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "ssim" => {
             check_keys(input, &["x", "y", "dynamic_range", "k1", "k2"])?;
-            let (x, y) = (f64_list(&input["x"])?, f64_list(&input["y"])?);
-            Ok(serde_json::json!({"ssim": ssim(&x, &y,
+            // Params and shape/cap validated before converting samples
+            // (wave64): no unbounded conversion work, and mistyped
+            // params are not masked by mistyped sample elements.
+            let (dynamic_range, k1, k2) = (
                 num_or(input, "dynamic_range", 255.0)?,
-                num_or(input, "k1", 0.01)?, num_or(input, "k2", 0.03)?)?,
-                "n": x.len()}))
+                num_or(input, "k1", 0.01)?,
+                num_or(input, "k2", 0.03)?,
+            );
+            let (xa, ya) = (
+                input["x"]
+                    .as_array()
+                    .ok_or_else(|| err("number array required"))?,
+                input["y"]
+                    .as_array()
+                    .ok_or_else(|| err("number array required"))?,
+            );
+            if xa.len() != ya.len() {
+                return Err(err("samples must have equal length"));
+            }
+            if xa.len() > 1_000_000 {
+                return Err(err("samples capped at 1000000"));
+            }
+            let (x, y) = (f64_list(&input["x"])?, f64_list(&input["y"])?);
+            Ok(
+                serde_json::json!({"ssim": ssim(&x, &y, dynamic_range, k1, k2)?,
+                "n": x.len()}),
+            )
         }
         _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
@@ -150,7 +196,7 @@ pub fn manifest() -> OrganelleManifest {
         contracts: vec![Contract {
             op: "ssim".to_string(),
             description: "Structural similarity of equal-length samples".to_string(),
-            input_schema: serde_json::json!({"type":"object","required":["x", "y"]}),
+            input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x","y"],"properties":{"x":{"type":"array","maxItems":1000000,"items":{"type":"number"}},"y":{"type":"array","maxItems":1000000,"items":{"type":"number"}},"dynamic_range":{"type":"number","minimum":0},"k1":{"type":"number","minimum":0},"k2":{"type":"number","minimum":0}}}),
             mutation_class: None,
             required_capability: None,
         }],

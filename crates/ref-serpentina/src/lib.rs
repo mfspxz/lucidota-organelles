@@ -27,6 +27,18 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
+    // Integers beyond 2^53 round through f64; reject rather than
+    // silently accept the rounded value (wave64, as auc/gini).
+    if let Some(u) = input[key].as_u64() {
+        if u > (1u64 << 53) {
+            return Err(err("integer beyond exact f64 range"));
+        }
+    }
+    if let Some(i) = input[key].as_i64() {
+        if i.unsigned_abs() > (1u64 << 53) {
+            return Err(err("integer beyond exact f64 range"));
+        }
+    }
     input[key]
         .as_f64()
         .filter(|f| f.is_finite())
@@ -80,19 +92,21 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 num(input, "height")?,
                 num(input, "mass")?,
             );
-            if l.min(w).min(h) <= 0.0 {
-                return Err(err("dimensions must be positive"));
-            }
+            // Optionals parsed before dimension validation (wave64):
+            // a mistyped optional must not be masked by a dimension error.
             let b = num_or(input, "b", 1.0 / 3.0)?;
             let k = num_or(input, "k", 0.35)?;
             let lever = num_or(input, "neck_lever", 1.0)?;
+            let max_index = num_or(input, "max_index", 10.0)?;
+            if l.min(w).min(h) <= 0.0 {
+                return Err(err("dimensions must be positive"));
+            }
             if m <= 0.0 || lever <= 0.0 {
                 return Err(err("mass and neck_lever must be positive"));
             }
             if b < 0.0 || k < 0.0 {
                 return Err(err("b and k must be non-negative"));
             }
-            let max_index = num_or(input, "max_index", 10.0)?;
             if max_index <= 0.0 {
                 return Err(err("max_index must be positive"));
             }
@@ -142,7 +156,7 @@ pub fn manifest() -> OrganelleManifest {
             description:
                 "Sphericity/flatness/righting-time/recovery-priority (labelled composition)"
                     .to_string(),
-            input_schema: serde_json::json!({"type":"object","required":["length", "width", "height", "mass"]}),
+            input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["length","width","height","mass"],"properties":{"length":{"type":"number"},"width":{"type":"number"},"height":{"type":"number"},"mass":{"type":"number"},"b":{"type":"number"},"k":{"type":"number"},"neck_lever":{"type":"number"},"max_index":{"type":"number"}}}),
             mutation_class: None,
             required_capability: None,
         }],
