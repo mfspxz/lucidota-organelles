@@ -49,13 +49,23 @@ fn parse_source(v: &Value, frame: &[String]) -> Result<Mass, OrganelleError> {
         if subset.is_empty() {
             return Err(err("empty focal element (mass on empty set)"));
         }
-        *m.entry(subset).or_insert(0.0) += mass;
+        // Wave61: duplicate canonical focal elements ("A" + " A ",
+        // "theta" + "", "A,B" + "B,A") were silently merged by summing.
+        if m.contains_key(&subset) {
+            return Err(err(format!("duplicate focal element {k}")));
+        }
+        m.insert(subset, mass);
         sum += mass;
     }
     if (sum - 1.0).abs() > 1e-9 {
         return Err(err(format!("source masses must sum to 1, got {sum}")));
     }
-    Ok(m.into_iter().filter(|(_, v)| *v > 0.0).collect())
+    // Wave61: normalize within-tolerance sums so belief/plausibility
+    // can never exceed 1 (1.0000000005 was accepted unnormalized).
+    Ok(m.into_iter()
+        .map(|(s, v)| (s, v / sum))
+        .filter(|(_, v)| *v > 0.0)
+        .collect())
 }
 pub fn combine(frame: &[String], sources: &[Value]) -> Result<Value, OrganelleError> {
     if !(2..=64).contains(&frame.len()) {
@@ -65,8 +75,16 @@ pub fn combine(frame: &[String], sources: &[Value]) -> Result<Value, OrganelleEr
     f.sort();
     f.dedup();
     if f.len() != frame.len()
-        || f.iter()
-            .any(|x| x.is_empty() || x.len() > 64 || x.contains(',') || x == "theta")
+        || f.iter().any(|x| {
+            x.is_empty()
+                || x.len() > 64
+                || x.contains(',')
+                || x == "theta"
+                // Wave61: padded/control names were distinct hypotheses
+                // subset keys (trimmed) could never address.
+                || x.trim() != x.as_str()
+                || x.chars().any(|c| c.is_control())
+        })
     {
         return Err(err(
             "frame: unique hypotheses, 1..=64 chars, no comma, not \"theta\"",
@@ -135,8 +153,19 @@ pub fn combine(frame: &[String], sources: &[Value]) -> Result<Value, OrganelleEr
     )
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
-    if !input.is_object() {
-        return Err(err("input: object required"));
+    // Wave61: unknown op masked by input-shape errors; unknown fields
+    // silently ignored.
+    if op != "combine" {
+        return Err(OrganelleError::not_found(format!("unknown op {op}")));
+    }
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input: object required"))?;
+    if let Some(k) = obj
+        .keys()
+        .find(|k| !["frame", "sources"].contains(&k.as_str()))
+    {
+        return Err(err(format!("unknown field {k}")));
     }
     match op {
         "combine" => {
@@ -155,7 +184,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .ok_or_else(|| err("sources: array required"))?;
             combine(&frame, sources)
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => unreachable!("op checked above"),
     }
 }
 
@@ -163,7 +192,7 @@ pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "dempster-shafer".to_string(), codon: "ds".to_string(),
         version: "1.0.0".to_string(), description: "Dempster-Shafer belief combination with conflict, belief/plausibility, pignistic probabilities".to_string(),
-        contracts: vec![Contract { op: "combine".to_string(), description: "combine mass functions over a hypothesis frame".to_string(), input_schema: serde_json::json!({"type":"object"}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "combine".to_string(), description: "combine mass functions over a hypothesis frame".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["frame","sources"],"properties":{"frame":{"type":"array","minItems":2,"maxItems":64,"items":{"type":"string"}},"sources":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object"}}}}), mutation_class: None, required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly, declared_valence: Valence::Proven, required_capability: None, granted_capabilities: vec![] },
         transports: Transport::all().to_vec(),
         receipt_policy: ReceiptPolicy { content_addressed: true, algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },

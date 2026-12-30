@@ -35,7 +35,8 @@ pub fn capture(text: &str, max_chars: usize) -> Result<Value, OrganelleError> {
     if chars.len() <= max_chars {
         return Ok(
             serde_json::json!({"captured":text,"truncated":false,"original_chars":chars.len(),
-          "captured_chars":chars.len(),"omitted_chars":0,"sha256":digest}),
+          "captured_chars":chars.len(),"omitted_chars":0,"head_chars":chars.len(),
+          "tail_chars":0,"sha256":digest}),
         );
     }
     // marker length depends on omitted digits; iterate to fixed point
@@ -79,23 +80,39 @@ pub fn verify(original: &str, captured: &str, max_chars: usize) -> Result<Value,
     )
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
-    if !input.is_object() {
-        return Err(err("input: object required"));
+    // Wave61: unknown op was masked by field errors (not not_found),
+    // unknown/typo'd fields were silently ignored, and integral-float
+    // max_chars was refused.
+    let allowed: &[&str] = match op {
+        "capture" => &["text", "max_chars"],
+        "verify" => &["text", "max_chars", "captured"],
+        _ => return Err(OrganelleError::not_found(format!("unknown op {op}"))),
+    };
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input: object required"))?;
+    if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(err(format!("unknown field {k}")));
     }
     let text = input["text"].as_str().ok_or_else(|| err("text required"))?;
     let max = input["max_chars"]
         .as_u64()
+        .or_else(|| {
+            input["max_chars"]
+                .as_f64()
+                .filter(|f| f.is_finite() && f.fract() == 0.0 && *f >= 0.0)
+                .map(|f| f as u64)
+        })
         .ok_or_else(|| err("max_chars required"))? as usize;
     match op {
         "capture" => capture(text, max),
-        "verify" => verify(
+        _ => verify(
             text,
             input["captured"]
                 .as_str()
                 .ok_or_else(|| err("captured required"))?,
             max,
         ),
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 
@@ -103,8 +120,8 @@ pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "bounded-capture".to_string(), codon: "bt".to_string(),
         version: "1.0.0".to_string(), description: "Bounded capture: middle truncation with explicit loss metadata + sha256 (straitjacket.bounded-stream-capture)".to_string(),
-        contracts: vec![Contract { op: "capture".to_string(), description: "truncate middle to bound with loss marker".to_string(), input_schema: serde_json::json!({"type":"object"}), mutation_class: None, required_capability: None },
-            Contract { op: "verify".to_string(), description: "verify capture fidelity against original".to_string(), input_schema: serde_json::json!({"type":"object"}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "capture".to_string(), description: "truncate middle to bound with loss marker".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text","max_chars"],"properties":{"text":{"type":"string"},"max_chars":{"type":"integer","minimum":32,"maximum":1000000}}}), mutation_class: None, required_capability: None },
+            Contract { op: "verify".to_string(), description: "verify capture fidelity against original".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text","max_chars","captured"],"properties":{"text":{"type":"string"},"max_chars":{"type":"integer","minimum":32,"maximum":1000000},"captured":{"type":"string"}}}), mutation_class: None, required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly, declared_valence: Valence::Proven, required_capability: None, granted_capabilities: vec![] },
         transports: Transport::all().to_vec(),
         receipt_policy: ReceiptPolicy { content_addressed: true, algorithm: RECEIPT_ALGORITHM.into(), chain: true },

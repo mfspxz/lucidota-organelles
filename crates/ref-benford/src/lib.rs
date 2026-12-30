@@ -40,7 +40,10 @@ pub fn analyze(numbers: &[f64]) -> Result<Value, OrganelleError> {
     for &x in numbers {
         counts[(first_digit(x)? - 1) as usize] += 1;
     }
-    let n = numbers.len() as f64;
+    analyze_counts(counts, numbers.len())
+}
+fn analyze_counts(counts: [usize; 9], total: usize) -> Result<Value, OrganelleError> {
+    let n = total as f64;
     let exp = expected();
     let (mut chi2, mut mad) = (0.0f64, 0.0f64);
     let mut digits = Vec::new();
@@ -71,31 +74,58 @@ pub fn analyze(numbers: &[f64]) -> Result<Value, OrganelleError> {
         "nonconformity"
     };
     Ok(
-        serde_json::json!({"sample_size":numbers.len(),"reliable":numbers.len()>=100,
+        serde_json::json!({"sample_size":total,"reliable":total>=100,
         "chi_square":chi2,"df":8,"mad":mad,"verdict":verdict,"digits":digits}),
     )
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
-    if !input.is_object() {
-        return Err(err("input: object required"));
+    // Wave61: unknown op was masked by input-shape errors, unknown
+    // fields were silently ignored, the count cap fired only after
+    // converting every element, and large JSON integers were rounded
+    // through f64 (9999999999999999 read as digit 1, not 9).
+    let allowed: &[&str] = match op {
+        "analyze" => &["numbers"],
+        "expected" => &[],
+        _ => return Err(OrganelleError::not_found(format!("unknown op {op}"))),
+    };
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input: object required"))?;
+    if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(err(format!("unknown field {k}")));
     }
     match op {
         "analyze" => {
             let arr = input["numbers"]
                 .as_array()
                 .ok_or_else(|| err("numbers: array required"))?;
-            let mut v = Vec::new();
-            for x in arr {
-                v.push(
-                    x.as_f64()
-                        .ok_or_else(|| err("numbers[]: numeric required"))?,
-                );
+            if arr.is_empty() || arr.len() > 100_000 {
+                return Err(err("analyze: 1..=100000 numbers required"));
             }
-            analyze(&v)
+            let mut counts = [0usize; 9];
+            for x in arr {
+                let d = if let Some(i) = x.as_i64() {
+                    if i == 0 {
+                        return Err(err("first_digit: finite non-zero required"));
+                    }
+                    (i.unsigned_abs().to_string().as_bytes()[0] - b'0') as usize
+                } else if let Some(u) = x.as_u64() {
+                    if u == 0 {
+                        return Err(err("first_digit: finite non-zero required"));
+                    }
+                    (u.to_string().as_bytes()[0] - b'0') as usize
+                } else {
+                    first_digit(
+                        x.as_f64()
+                            .ok_or_else(|| err("numbers[]: numeric required"))?,
+                    )? as usize
+                };
+                counts[d - 1] += 1;
+            }
+            analyze_counts(counts, arr.len())
         }
-        "expected" => Ok(serde_json::json!({"distribution":
+        _ => Ok(serde_json::json!({"distribution":
             expected().iter().enumerate().map(|(i,p)| serde_json::json!({"digit":i+1,"probability":p})).collect::<Vec<_>>()})),
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 pub fn manifest() -> OrganelleManifest {
@@ -109,14 +139,14 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "analyze".to_string(),
                 description: "First-digit conformity of a number set".to_string(),
-                input_schema: serde_json::json!({"type":"object"}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["numbers"],"properties":{"numbers":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "expected".to_string(),
                 description: "Benford expected distribution P(d)=log10(1+1/d)".to_string(),
-                input_schema: serde_json::json!({"type":"object"}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false}),
                 mutation_class: None,
                 required_capability: None,
             },

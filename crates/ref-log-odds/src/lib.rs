@@ -41,10 +41,20 @@ pub fn sigmoid(x: f64) -> f64 {
         e / (1.0 + e)
     }
 }
-pub fn combine(input: &Value) -> Result<Value, OrganelleError> {
-    if !input.is_object() {
-        return Err(err("input: object required"));
+fn check_fields(input: &Value, allowed: &[&str], what: &str) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err(format!("{what}: object required")))?;
+    if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(err(format!("unknown field {k}")));
     }
+    Ok(())
+}
+pub fn combine(input: &Value) -> Result<Value, OrganelleError> {
+    // Wave61: unknown top-level/evidence fields silently ignored,
+    // duplicate evidence names double-counted, padded/blank/control
+    // names accepted, name bound counted bytes not chars.
+    check_fields(input, &["prior_prob", "evidence"], "input")?;
     let prior = prob(&input["prior_prob"], "prior_prob")?;
     let ev = input["evidence"]
         .as_array()
@@ -54,15 +64,31 @@ pub fn combine(input: &Value) -> Result<Value, OrganelleError> {
     }
     let mut lo = logit(prior);
     let mut rows = Vec::with_capacity(ev.len());
+    let mut seen_names = std::collections::HashSet::new();
     for e in ev {
+        check_fields(
+            e,
+            &[
+                "name",
+                "likelihood_ratio",
+                "sensitivity",
+                "false_positive_rate",
+                "observed",
+            ],
+            "evidence[]",
+        )?;
         let name = e["name"]
             .as_str()
             .ok_or_else(|| err("evidence[].name: string required"))?;
-        if name.is_empty() || name.len() > 256 {
-            return Err(err("evidence[].name: 1..=256 chars required"));
+        if name.is_empty()
+            || name.chars().count() > 256
+            || name.trim() != name
+            || name.chars().any(|c| c.is_control())
+        {
+            return Err(err("evidence[].name: 1..=256 chars, unpadded, no controls"));
         }
-        if !e.is_object() {
-            return Err(err("evidence[]: object required"));
+        if !seen_names.insert(name.to_string()) {
+            return Err(err(format!("duplicate evidence name {name}")));
         }
         if e.get("likelihood_ratio").is_some() && e.get("observed").is_some() {
             return Err(err("evidence[]: observed only with sensitivity form"));
@@ -110,9 +136,7 @@ pub fn combine(input: &Value) -> Result<Value, OrganelleError> {
     )
 }
 pub fn convert(input: &Value) -> Result<Value, OrganelleError> {
-    if !input.is_object() {
-        return Err(err("input: object required"));
-    }
+    check_fields(input, &["prob", "log_odds"], "input")?;
     match (input.get("prob"), input.get("log_odds")) {
         (Some(p), None) => {
             let p = prob(p, "prob")?;
@@ -153,14 +177,14 @@ pub fn manifest() -> OrganelleManifest {
                 op: "combine".to_string(),
                 description: "Posterior from prior + independent evidence likelihood ratios"
                     .to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["prior_prob","evidence"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["prior_prob","evidence"],"properties":{"prior_prob":{"type":"number"},"evidence":{"type":"array","minItems":1,"maxItems":10000,"items":{"type":"object"}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "convert".to_string(),
                 description: "Convert between probability, odds and log-odds".to_string(),
-                input_schema: serde_json::json!({"type":"object"}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"prob":{"type":"number"},"log_odds":{"type":"number"}}}),
                 mutation_class: None,
                 required_capability: None,
             },

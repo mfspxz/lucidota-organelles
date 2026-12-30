@@ -26,8 +26,16 @@ pub fn fingerprint(features: &[(String, f64)]) -> Result<Value, OrganelleError> 
     let mut votes = [0f64; 64];
     let mut total = 0f64;
     for (tok, w) in features {
-        if tok.is_empty() || tok.len() > 256 {
-            return Err(err("fingerprint: token 1..=256 bytes"));
+        // Wave61: padded/blank/control tokens were hashed as distinct
+        // identities while case was folded.
+        if tok.is_empty()
+            || tok.len() > 256
+            || tok.trim() != tok.as_str()
+            || tok.chars().any(|c| c.is_control())
+        {
+            return Err(err(
+                "fingerprint: token 1..=256 bytes, unpadded, no controls",
+            ));
         }
         if !w.is_finite() || *w == 0.0 || w.abs() > 1_000_000.0 {
             return Err(err("fingerprint: weights finite non-zero, |w| <= 1e6"));
@@ -69,32 +77,54 @@ pub fn distance(a: u64, b: u64) -> Value {
     serde_json::json!({"hamming":d,"similarity":1.0-d as f64/64.0,"cosine_estimate":cos_est})
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
-    if !input.is_object() {
-        return Err(err("input: object required"));
+    // Wave61: unknown op masked by input-shape errors, unknown fields
+    // (top-level and per-feature) silently ignored, count cap fired
+    // only after converting every feature.
+    let allowed: &[&str] = match op {
+        "fingerprint" => &["features"],
+        "distance" => &["a", "b"],
+        _ => return Err(OrganelleError::not_found(format!("unknown op {op}"))),
+    };
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input: object required"))?;
+    if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(err(format!("unknown field {k}")));
     }
     match op {
         "fingerprint" => {
             let arr = input["features"]
                 .as_array()
                 .ok_or_else(|| err("features: array required"))?;
+            if arr.len() > 10_000 {
+                return Err(err("fingerprint: 1..=10000 features required"));
+            }
             let mut f = Vec::new();
             for x in arr {
                 match x {
                     Value::String(s) => f.push((s.clone(), 1.0)),
-                    Value::Object(_) => f.push((
-                        x["token"]
-                            .as_str()
-                            .ok_or_else(|| err("features[].token required"))?
-                            .to_string(),
-                        // absent weight defaults to 1.0; present-but-mistyped
-                        // must not silently default (wave30)
-                        match x.get("weight") {
-                            None => 1.0,
-                            Some(w) => w
-                                .as_f64()
-                                .ok_or_else(|| err("features[].weight: numeric required"))?,
-                        },
-                    )),
+                    Value::Object(o) => {
+                        if let Some(k) = o
+                            .keys()
+                            .find(|k| !["token", "weight"].contains(&k.as_str()))
+                        {
+                            return Err(err(format!("unknown field features[].{k}")));
+                        }
+                        f.push((
+                            x["token"]
+                                .as_str()
+                                .ok_or_else(|| err("features[].token required"))?
+                                .to_string(),
+                            // absent weight defaults to 1.0; present-but-mistyped
+                            // must not silently default (wave30)
+                            match x.get("weight") {
+                                None => 1.0,
+                                Some(w) => w
+                                    .as_f64()
+                                    .ok_or_else(|| err("features[].weight: numeric required"))?,
+                            },
+                        ))
+                    }
                     _ => return Err(err("features[]: string or {token,weight} required")),
                 }
             }
@@ -104,7 +134,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             parse_fp(&input["a"], "a")?,
             parse_fp(&input["b"], "b")?,
         )),
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => unreachable!("op checked above"),
     }
 }
 
@@ -119,14 +149,14 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "fingerprint".to_string(),
                 description: "64-bit SimHash of weighted features".to_string(),
-                input_schema: serde_json::json!({"type":"object"}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["features"],"properties":{"features":{"type":"array","minItems":1,"maxItems":10000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "distance".to_string(),
                 description: "Hamming distance + cosine estimate of two fingerprints".to_string(),
-                input_schema: serde_json::json!({"type":"object"}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"string","pattern":"^[0-9a-fA-F]{16}$"},"b":{"type":"string","pattern":"^[0-9a-fA-F]{16}$"}}}),
                 mutation_class: None,
                 required_capability: None,
             },

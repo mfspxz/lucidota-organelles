@@ -1463,6 +1463,7 @@ pub fn build_scenarios(fixture_url: &str, ledger_path: &str, outbox_dir: &str) -
             {"name": "Connection", "value": "close"},
         ],
         "body": FIXTURE_HTML,
+        "body_lossy": false,
         "bytes": fixture_len,
         "truncated": false,
     });

@@ -24,7 +24,7 @@ fn manifest() -> OrganelleManifest {
             op: "fetch".to_string(),
             description: "GET an http:// URL".to_string(),
             input_schema: serde_json::json!({
-                "type": "object", "required": ["url"],
+                "type": "object", "required": ["url"], "additionalProperties": false,
                 "properties": {
                     "url": {"type": "string", "minLength": 8},
                     "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 30000},
@@ -47,6 +47,74 @@ fn manifest() -> OrganelleManifest {
             chain: true,
         },
     }
+}
+
+/// Validate + normalize a fetch URL (wave61): scheme case-insensitive,
+/// authority must be a real host[:port] (no userinfo, port 1..=65535),
+/// empty path becomes "/" so query/fragment-only URLs fetch correctly.
+fn normalize_url(u: &str) -> Option<String> {
+    if !(8..=4096).contains(&u.len())
+        || u.chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+    {
+        return None;
+    }
+    let rest = u.get(7..)?;
+    if !u[..7].eq_ignore_ascii_case("http://") {
+        return None;
+    }
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(auth_end);
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let valid_port = |s: &str| {
+        !s.is_empty()
+            && s.chars().all(|c| c.is_ascii_digit())
+            && s.parse::<u32>().is_ok_and(|p| (1..=65535).contains(&p))
+    };
+    if let Some(inner) = authority.strip_prefix('[') {
+        let close = inner.find(']')?;
+        let host = &inner[..close];
+        if host.is_empty()
+            || !host
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
+        {
+            return None;
+        }
+        let after = &inner[close + 1..];
+        if !after.is_empty() && !after.strip_prefix(':').is_some_and(valid_port) {
+            return None;
+        }
+    } else {
+        let host = match authority.rfind(':') {
+            Some(i) => {
+                if !valid_port(&authority[i + 1..]) {
+                    return None;
+                }
+                &authority[..i]
+            }
+            None => authority,
+        };
+        if host.is_empty()
+            || host.starts_with('.')
+            || host.contains("..")
+            || !host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.' || c == '_')
+        {
+            return None;
+        }
+    }
+    let tail = if tail.is_empty() {
+        "/".to_string()
+    } else if tail.starts_with(['?', '#']) {
+        format!("/{tail}")
+    } else {
+        tail.to_string()
+    };
+    Some(format!("http://{authority}{tail}"))
 }
 
 pub struct HttpFetch {
@@ -78,22 +146,40 @@ impl Organelle for HttpFetch {
         // timeout_ms/max_bytes were passed through (schema bounds were
         // only enforced if the host validated). Validate here, before
         // egress approval; absent fields keep their defaults.
-        let url = input["url"].as_str().filter(|u| {
-            (8..=4096).contains(&u.len())
-                && u.starts_with("http://")
-                && !u.chars().any(|c| c.is_whitespace() || c.is_control())
-        });
+        // Wave61: unknown/typo'd fields were silently ignored, malformed
+        // authorities (empty host, userinfo, port 0/>65535/non-numeric)
+        // reached egress approval or the transport, uppercase schemes
+        // and query/fragment-only URLs were refused, integral-float
+        // bounds were refused though the schema admits them, and lossy
+        // UTF-8 body conversion was silent.
+        if let Some(obj) = input.as_object() {
+            if let Some(k) = obj
+                .keys()
+                .find(|k| !["url", "timeout_ms", "max_bytes"].contains(&k.as_str()))
+            {
+                return Err(OrganelleError::failed(format!("unknown field {k}")));
+            }
+        }
+        let url = input["url"].as_str().and_then(normalize_url);
         let Some(url) = url else {
             return Err(OrganelleError::failed(
-                "url required: http:// string 8..=4096 chars, no whitespace/controls",
+                "url required: http:// string 8..=4096 chars, valid authority, no whitespace/controls/backslash",
             ));
         };
+        let url = url.as_str();
         let bounded = |k: &str, default: u64, max: u64| -> Result<u64, OrganelleError> {
             match input.get(k) {
                 None => Ok(default),
-                Some(v) => v.as_u64().filter(|n| (1..=max).contains(n)).ok_or_else(|| {
-                    OrganelleError::failed(format!("{k} must be integer 1..={max}"))
-                }),
+                Some(v) => {
+                    let n = v.as_u64().or_else(|| {
+                        v.as_f64()
+                            .filter(|f| f.is_finite() && f.fract() == 0.0 && *f >= 0.0)
+                            .map(|f| f as u64)
+                    });
+                    n.filter(|n| (1..=max).contains(n)).ok_or_else(|| {
+                        OrganelleError::failed(format!("{k} must be integer 1..={max}"))
+                    })
+                }
             }
         };
         let timeout_ms = bounded("timeout_ms", 5000, 30_000)?;
@@ -106,6 +192,7 @@ impl Organelle for HttpFetch {
                 "status": r.status,
                 "headers": r.headers.iter().map(|(k, v)| serde_json::json!({"name": k, "value": v})).collect::<Vec<_>>(),
                 "body": String::from_utf8_lossy(&r.body).into_owned(),
+                "body_lossy": std::str::from_utf8(&r.body).is_err(),
                 "bytes": r.body.len(),
                 "truncated": r.truncated,
             })),
