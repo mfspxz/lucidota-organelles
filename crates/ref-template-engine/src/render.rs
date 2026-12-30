@@ -20,6 +20,23 @@ struct Ctx {
     frames: Vec<Frame>,
     /// Macro bindings visible at the current point: name -> (home template, def)
     macros: HashMap<String, (String, Vec<String>, Vec<Node>)>,
+    /// Wave60: work budget — rendered-output cap alone left nested
+    /// empty loops and macro call chains unbounded (CPU/stack).
+    steps: u64,
+    macro_depth: u32,
+}
+
+const MAX_RENDER_STEPS: u64 = 1_000_000;
+const MAX_MACRO_DEPTH: u32 = 128;
+
+impl Ctx {
+    fn step(&mut self) -> Result<(), String> {
+        self.steps += 1;
+        if self.steps > MAX_RENDER_STEPS {
+            return Err(format!("render step budget {MAX_RENDER_STEPS} exceeded"));
+        }
+        Ok(())
+    }
 }
 
 impl Renderer {
@@ -83,7 +100,14 @@ impl Renderer {
         let mut table = MacroTable::new();
         for n in nodes.iter() {
             if let Node::MacroDef { name, params, body } = n {
-                table.insert(name.clone(), (params.clone(), body.clone()));
+                // Wave60: duplicate macro definitions silently
+                // overwrote earlier ones.
+                if table
+                    .insert(name.clone(), (params.clone(), body.clone()))
+                    .is_some()
+                {
+                    return Err(format!("duplicate macro {name} in {rel_path}"));
+                }
             }
         }
         let rc = Rc::new(table);
@@ -94,14 +118,23 @@ impl Renderer {
     pub fn render(&mut self, rel_path: &str, context: Value) -> Result<String, String> {
         let nodes = self.load(rel_path)?;
         let mut frame = Frame::new();
-        if let Value::Map(pairs) = context {
-            for (k, v) in pairs {
-                frame.insert(k, v);
+        // Wave60: a non-map context silently rendered everything
+        // undefined; duplicate keys silently last-won.
+        match context {
+            Value::Map(pairs) => {
+                for (k, v) in pairs {
+                    if frame.insert(k.clone(), v).is_some() {
+                        return Err(format!("duplicate context key {k}"));
+                    }
+                }
             }
+            other => return Err(format!("context must be a map, got {}", other.type_name())),
         }
         let mut ctx = Ctx {
             frames: vec![frame],
             macros: HashMap::new(),
+            steps: 0,
+            macro_depth: 0,
         };
         // Bind this template's own macros.
         let table = self.macro_table(rel_path)?;
@@ -123,6 +156,7 @@ impl Renderer {
         out: &mut String,
     ) -> Result<(), String> {
         for node in nodes {
+            ctx.step()?;
             // Wave29: rendered output was unbounded (loop amplification).
             if out.len() > 1_000_000 {
                 return Err("rendered output exceeds 1000000 bytes".to_string());
@@ -156,22 +190,51 @@ impl Renderer {
                     iter,
                     body,
                 } => {
+                    // Wave60: Jinja iterates string characters;
+                    // non-iterables silently rendered empty and
+                    // tuple-unpack arity mismatches silently
+                    // dropped/left-unbound targets. Undefined
+                    // stays empty (Jinja default Undefined).
                     let items = match self.eval(iter, ctx)? {
                         Value::List(l) => l,
                         Value::Map(m) => m
                             .into_iter()
                             .map(|(k, v)| Value::List(vec![Value::Str(k), v]))
                             .collect(),
-                        _ => Vec::new(),
+                        Value::Str(text) => {
+                            text.chars().map(|c| Value::Str(c.to_string())).collect()
+                        }
+                        Value::Undefined => Vec::new(),
+                        other => {
+                            return Err(format!("for loop over non-iterable {}", other.type_name()))
+                        }
                     };
                     let len = items.len();
                     for (idx, item) in items.into_iter().enumerate() {
+                        ctx.step()?;
                         let mut frame = Frame::new();
                         if targets.len() == 1 {
                             frame.insert(targets[0].clone(), item);
-                        } else if let Value::List(parts) = &item {
-                            for (t, p) in targets.iter().zip(parts.iter()) {
-                                frame.insert(t.clone(), p.clone());
+                        } else {
+                            match &item {
+                                Value::List(parts) if parts.len() == targets.len() => {
+                                    for (t, p) in targets.iter().zip(parts.iter()) {
+                                        frame.insert(t.clone(), p.clone());
+                                    }
+                                }
+                                Value::List(parts) => {
+                                    return Err(format!(
+                                        "tuple unpack arity: {} targets, {} values",
+                                        targets.len(),
+                                        parts.len()
+                                    ))
+                                }
+                                other => {
+                                    return Err(format!(
+                                        "tuple unpack of non-list {}",
+                                        other.type_name()
+                                    ))
+                                }
                             }
                         }
                         let loop_val = crate::vmap![
@@ -289,7 +352,11 @@ impl Renderer {
             Expr::Unary(UnOp::Neg, e) => {
                 let v = self.eval(e, ctx)?;
                 match v {
-                    Value::Int(i) => Ok(Value::Int(-i)),
+                    // Wave60: -i64::MIN panicked (debug) / wrapped.
+                    Value::Int(i) => i
+                        .checked_neg()
+                        .map(Value::Int)
+                        .ok_or_else(|| "integer negation overflow".to_string()),
                     Value::Float(f) => Ok(Value::Float(-f)),
                     _ => Ok(Value::Undefined),
                 }
@@ -336,6 +403,12 @@ impl Renderer {
                     }
                     // Macro call
                     if let Some((_, params, body)) = ctx.macros.get(n).cloned() {
+                        // Wave60: macro call chains/recursion had no
+                        // depth bound (stack overflow, not an error).
+                        if ctx.macro_depth >= MAX_MACRO_DEPTH {
+                            return Err(format!("macro call depth exceeds {MAX_MACRO_DEPTH}"));
+                        }
+                        ctx.step()?;
                         let mut frame = Frame::new();
                         for (i, p) in params.iter().enumerate() {
                             let val = if i < args.len() {
@@ -348,8 +421,10 @@ impl Renderer {
                             frame.insert(p.clone(), val);
                         }
                         ctx.frames.push(frame);
+                        ctx.macro_depth += 1;
                         let mut out = String::new();
                         let r = self.render_nodes(&body, ctx, &mut out);
+                        ctx.macro_depth -= 1;
                         ctx.frames.pop();
                         r?;
                         return Ok(Value::Str(out));
@@ -526,18 +601,69 @@ fn compare(a: &Value, b: &Value, op: BinOp) -> bool {
 
 fn arith(a: &Value, b: &Value, op: BinOp) -> Result<Value, String> {
     match (a, b, op) {
-        (Value::Str(x), Value::Str(y), BinOp::Add) => Ok(Value::Str(format!("{}{}", x, y))),
+        (Value::Str(x), Value::Str(y), BinOp::Add) => {
+            if x.len() + y.len() > 1_000_000 {
+                return Err("string concatenation exceeds 1000000 bytes".into());
+            }
+            Ok(Value::Str(format!("{}{}", x, y)))
+        }
         (Value::List(x), Value::List(y), BinOp::Add) => {
+            if x.len() + y.len() > 100_000 {
+                return Err("list concatenation exceeds 100000 items".into());
+            }
             let mut out = x.clone();
             out.extend(y.iter().cloned());
             Ok(Value::List(out))
+        }
+        // Wave60: integer arithmetic went through f64 and saturated
+        // silently (i64::MAX + 1 rendered as i64::MAX); division /
+        // modulo by zero rendered inf/NaN. Checked i64 arithmetic,
+        // zero divisors are errors (Python/Jinja semantics).
+        (Value::Int(x), Value::Int(y), _) => {
+            let r = match op {
+                BinOp::Add => x.checked_add(*y),
+                BinOp::Sub => x.checked_sub(*y),
+                BinOp::Mul => x.checked_mul(*y),
+                BinOp::Div => {
+                    if *y == 0 {
+                        return Err("division by zero".into());
+                    }
+                    return Ok(Value::Float(*x as f64 / *y as f64));
+                }
+                BinOp::FloorDiv => {
+                    if *y == 0 {
+                        return Err("division by zero".into());
+                    }
+                    // Python floor division rounds toward -inf;
+                    // checked_div truncates toward zero.
+                    match x.checked_div(*y) {
+                        Some(q) if (x % y != 0) && ((x < &0) != (y < &0)) => q.checked_sub(1),
+                        other => other,
+                    }
+                }
+                BinOp::Mod => {
+                    if *y == 0 {
+                        return Err("modulo by zero".into());
+                    }
+                    // Python modulo takes the divisor's sign.
+                    match x.checked_rem(*y) {
+                        Some(r) if r != 0 && ((r < 0) != (*y < 0)) => r.checked_add(*y),
+                        other => other,
+                    }
+                }
+                _ => unreachable!(),
+            };
+            r.map(Value::Int)
+                .ok_or_else(|| "integer arithmetic overflow".to_string())
         }
         _ => {
             let (x, y) = match (a.as_f64(), b.as_f64()) {
                 (Some(x), Some(y)) => (x, y),
                 _ => return Ok(Value::Undefined),
             };
-            let both_int = matches!(a, Value::Int(_)) && matches!(b, Value::Int(_));
+            if matches!(op, BinOp::Div | BinOp::FloorDiv | BinOp::Mod) && y == 0.0 {
+                return Err("division by zero".into());
+            }
             let r = match op {
                 BinOp::Add => x + y,
                 BinOp::Sub => x - y,
@@ -547,15 +673,13 @@ fn arith(a: &Value, b: &Value, op: BinOp) -> Result<Value, String> {
                 BinOp::Mod => x % y,
                 _ => unreachable!(),
             };
-            if both_int && op != BinOp::Div {
-                Ok(Value::Int(r as i64))
-            } else {
-                Ok(Value::Float(r))
+            if !r.is_finite() {
+                return Err("arithmetic result is not finite".into());
             }
+            Ok(Value::Float(r))
         }
     }
 }
-
 fn apply_filter(base: &Value, name: &str, args: &[Value]) -> Result<Value, String> {
     match name {
         "length" => Ok(Value::Int(match base {

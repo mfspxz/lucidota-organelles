@@ -11,10 +11,35 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 fn contract(op: &str, description: &str) -> Contract {
+    // Wave60: schemas were bare {"type":"object"} for every op.
+    let input_schema = match op {
+        "preset" => json!({"type": "object", "additionalProperties": false, "properties": {}}),
+        "recommend" => json!({"type": "object", "additionalProperties": false,
+        "required": ["hardware"],
+        "properties": {
+            "hardware": {"type": "object", "additionalProperties": false,
+                "required": ["name", "kind", "ram_mb", "disk_gb", "has_gpu", "always_online", "trusted_host"],
+                "properties": {
+                    "name": {"type": "string", "minLength": 1, "maxLength": 64},
+                    "kind": {"enum": ["linux_laptop", "constrained_vm", "android_device", "linux_workstation_gpu", "linux_server", "cloudflare_workers_paid"]},
+                    "ram_mb": {"type": "integer", "minimum": 0},
+                    "disk_gb": {"type": "integer", "minimum": 0},
+                    "has_gpu": {"type": "boolean"},
+                    "always_online": {"type": "boolean"},
+                    "trusted_host": {"type": "boolean"}
+                }},
+            "cloud_peer_present": {"type": "boolean"}
+        }}),
+        _ => json!({"type": "object", "additionalProperties": false,
+        "properties": {
+            "fleet": {"type": "object"},
+            "full": {"type": "boolean"}
+        }}),
+    };
     Contract {
         op: op.to_string(),
         description: description.to_string(),
-        input_schema: json!({"type": "object"}),
+        input_schema,
         mutation_class: Some(MutationClass::ReadOnly),
         required_capability: None,
     }
@@ -69,6 +94,10 @@ impl Organelle for ForgeOrg {
         op: &str,
         input: Value,
     ) -> Result<Value, OrganelleError> {
+        // Wave60: unknown op was masked as "failed".
+        if !matches!(op, "preset" | "recommend" | "bundle") {
+            return Err(OrganelleError::not_found(format!("unknown op {op}")));
+        }
         crate::command::run_op(op, &input).map_err(OrganelleError::failed)
     }
 }

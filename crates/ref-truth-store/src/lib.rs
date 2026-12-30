@@ -18,6 +18,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TruthRecord {
     pub id: String,
     pub entity: String,
@@ -49,6 +50,9 @@ pub fn canonical_json(value: &serde_json::Value) -> String {
             let inner: Vec<String> = items.iter().map(canonical_json).collect();
             format!("[{}]", inner.join(","))
         }
+        // Wave60: -0.0 and 0.0 are the same number; canonical form
+        // must not split content identity on the sign of zero.
+        serde_json::Value::Number(n) if n.as_f64() == Some(0.0) => "0.0".to_string(),
         other => other.to_string(),
     }
 }
@@ -65,8 +69,27 @@ pub const MAX_ENTITY_CHARS: usize = 256;
 pub const MAX_PAYLOAD_BYTES: usize = 100_000;
 
 pub fn validate_record(entity: &str, payload: &serde_json::Value) -> Result<(), String> {
-    if entity.is_empty() || entity.chars().count() > MAX_ENTITY_CHARS {
-        return Err("entity must be 1..=256 chars".to_string());
+    // Wave60: padded/blank/control entities are non-canonical
+    // identities (" e", "e " and "e" would be three entities).
+    if entity.is_empty()
+        || entity.chars().count() > MAX_ENTITY_CHARS
+        || entity.trim() != entity
+        || entity.chars().any(|c| c.is_control())
+    {
+        return Err("entity must be 1..=256 chars, unpadded, no controls".to_string());
+    }
+    // Wave60: count canonical escaped bytes, not raw string length:
+    // a quote/backslash escapes to 2 bytes, other controls to 6
+    // (\u00XX), so raw-length accounting let escape expansion
+    // bypass MAX_PAYLOAD_BYTES.
+    fn escaped_len(s: &str) -> usize {
+        s.chars()
+            .map(|c| match c {
+                '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+                c if (c as u32) < 0x20 => 6,
+                c => c.len_utf8(),
+            })
+            .sum()
     }
     let mut stack: Vec<(&serde_json::Value, usize)> = vec![(payload, 0)];
     let (mut nodes, mut bytes) = (0usize, 0usize);
@@ -76,11 +99,11 @@ pub fn validate_record(entity: &str, payload: &serde_json::Value) -> Result<(), 
             return Err("payload exceeds depth/node/byte bounds".to_string());
         }
         match cur {
-            serde_json::Value::String(s) => bytes += s.len() + 2,
+            serde_json::Value::String(s) => bytes += escaped_len(s) + 2,
             serde_json::Value::Array(a) => stack.extend(a.iter().map(|x| (x, depth + 1))),
             serde_json::Value::Object(o) => {
                 for (k, x) in o {
-                    bytes += k.len() + 3;
+                    bytes += escaped_len(k) + 4;
                     stack.push((x, depth + 1));
                 }
             }
@@ -313,7 +336,12 @@ fn manifest() -> OrganelleManifest {
                 op: "upsert".to_string(),
                 description: "upsert (entity,payload); returns content-hash id".to_string(),
                 input_schema: serde_json::json!({
-                    "type": "object", "required": ["entity", "payload"]
+                    "type": "object", "additionalProperties": false,
+                    "required": ["entity", "payload"],
+                    "properties": {
+                        "entity": {"type": "string", "minLength": 1, "maxLength": 256},
+                        "payload": {}
+                    }
                 }),
                 mutation_class: Some(MutationClass::Write),
                 required_capability: Some("ts.write".to_string()),
@@ -322,7 +350,11 @@ fn manifest() -> OrganelleManifest {
                 op: "read".to_string(),
                 description: "read record by content-hash id".to_string(),
                 input_schema: serde_json::json!({
-                    "type": "object", "required": ["id"]
+                    "type": "object", "additionalProperties": false,
+                    "required": ["id"],
+                    "properties": {
+                        "id": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+                    }
                 }),
                 mutation_class: None,
                 required_capability: None,
@@ -372,6 +404,18 @@ impl Organelle for TruthStoreOrganelle {
             .store
             .lock()
             .map_err(|_| OrganelleError::failed("truth-store lock poisoned"))?;
+        // Wave60: unknown/typo'd fields were silently ignored.
+        let allowed: &[&str] = match op {
+            "upsert" => &["entity", "payload"],
+            "read" => &["id"],
+            _ => return Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        };
+        let obj = input
+            .as_object()
+            .ok_or_else(|| OrganelleError::failed("input must be object"))?;
+        if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+            return Err(OrganelleError::failed(format!("unknown field {k}")));
+        }
         match op {
             "upsert" => {
                 let entity = input["entity"]
@@ -412,7 +456,7 @@ impl Organelle for TruthStoreOrganelle {
                     None => Ok(serde_json::json!({"found": false, "id": id})),
                 }
             }
-            _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+            _ => unreachable!("op checked against allowlist above"),
         }
     }
 }

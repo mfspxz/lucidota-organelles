@@ -45,6 +45,18 @@ fn receipt_hash(op: &str, input: &Value, ok: bool, body: &Value) -> String {
 /// The forge ops, transport-neutral. Also the `fg` organelle's
 /// handler body (organelle.rs), so wire and membrane agree.
 pub fn run_op(op: &str, input: &Value) -> Result<Value, String> {
+    // Wave60: unknown/typo'd fields were silently ignored per op
+    // (preset ignored its input entirely).
+    let allowed: &[&str] = match op {
+        "preset" => &[],
+        "recommend" => &["hardware", "cloud_peer_present"],
+        "bundle" => &["fleet", "full"],
+        other => return Err(format!("unknown op {other:?}")),
+    };
+    let obj = input.as_object().ok_or("input must be object")?;
+    if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(format!("unknown field {k} for op {op}"));
+    }
     match op {
         "preset" => serde_json::to_value(preset_just_works()).map_err(|e| e.to_string()),
         "recommend" => {
@@ -87,7 +99,7 @@ pub fn run_op(op: &str, input: &Value) -> Result<Value, String> {
                 }))
             }
         }
-        other => Err(format!("unknown op {other:?}")),
+        _ => unreachable!("op checked against allowlist above"),
     }
 }
 
@@ -114,6 +126,13 @@ pub fn dispatch_line(line: &str) -> Value {
                           "error": format!("malformed JSON line: {e}")})
         }
     };
+    // Wave60: unknown envelope fields were silently ignored.
+    if let Some(obj) = req.as_object() {
+        if let Some(k) = obj.keys().find(|k| !matches!(k.as_str(), "op" | "input")) {
+            return json!({"ok": false, "verdict": "Rejected",
+                          "error": format!("unknown envelope field {k}")});
+        }
+    }
     let Some(op) = req
         .get("op")
         .and_then(Value::as_str)

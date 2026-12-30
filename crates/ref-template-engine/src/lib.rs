@@ -59,10 +59,11 @@ mod organelle_impl {
                     .to_string(),
                 input_schema: serde_json::json!({
                     "type": "object",
+                    "additionalProperties": false,
                     "required": ["templates_dir", "template", "context"],
                     "properties": {
-                        "templates_dir": {"type": "string"},
-                        "template": {"type": "string"},
+                        "templates_dir": {"type": "string", "minLength": 1, "maxLength": 4096},
+                        "template": {"type": "string", "minLength": 1, "maxLength": 4096},
                         "context": {"type": "object"}
                     }
                 }),
@@ -96,23 +97,31 @@ mod organelle_impl {
 
     /// JSON → engine Value (the engine's dynamic model has no serde;
     /// this conversion is the glue's one job).
-    fn to_value(j: &Json) -> Value {
-        match j {
+    fn to_value(j: &Json) -> Result<Value, OrganelleError> {
+        // Wave60: u64 values beyond i64 silently rounded through
+        // f64 (9007199254740993 rendered as ...992).
+        Ok(match j {
             Json::Null => Value::Null,
             Json::Bool(b) => Value::Bool(*b),
             Json::Number(n) => {
                 if let Some(i) = n.as_i64() {
                     Value::Int(i)
+                } else if n.is_u64() {
+                    return Err(OrganelleError::failed("context integer outside i64 range"));
                 } else {
                     Value::Float(n.as_f64().unwrap_or(0.0))
                 }
             }
             Json::String(s) => Value::Str(s.clone()),
-            Json::Array(items) => Value::List(items.iter().map(to_value).collect()),
-            Json::Object(map) => {
-                Value::Map(map.iter().map(|(k, v)| (k.clone(), to_value(v))).collect())
+            Json::Array(items) => {
+                Value::List(items.iter().map(to_value).collect::<Result<_, _>>()?)
             }
-        }
+            Json::Object(map) => Value::Map(
+                map.iter()
+                    .map(|(k, v)| Ok((k.clone(), to_value(v)?)))
+                    .collect::<Result<_, OrganelleError>>()?,
+            ),
+        })
     }
 
     impl Organelle for TemplateEngine {
@@ -129,6 +138,16 @@ mod organelle_impl {
         ) -> Result<Json, OrganelleError> {
             match op {
                 "render" => {
+                    // Wave60: unknown/typo'd fields silently ignored.
+                    let obj = input
+                        .as_object()
+                        .ok_or_else(|| OrganelleError::failed("input must be object"))?;
+                    if let Some(k) = obj
+                        .keys()
+                        .find(|k| !matches!(k.as_str(), "templates_dir" | "template" | "context"))
+                    {
+                        return Err(OrganelleError::failed(format!("unknown field {k}")));
+                    }
                     // Wave29: missing/mistyped fields silently defaulted
                     // to ""/null and rendered against the cwd.
                     let req_str = |k: &str| -> Result<&str, OrganelleError> {
@@ -156,12 +175,23 @@ mod organelle_impl {
                                     "context exceeds depth/node/byte bounds",
                                 ));
                             }
+                            // Wave60: count escaped bytes; raw
+                            // length let escape expansion bypass.
+                            fn escaped_len(s: &str) -> usize {
+                                s.chars()
+                                    .map(|c| match c {
+                                        '"' | '\\' | '\n' | '\r' | '\t' => 2,
+                                        c if (c as u32) < 0x20 => 6,
+                                        c => c.len_utf8(),
+                                    })
+                                    .sum()
+                            }
                             match cur {
-                                Json::String(s) => bytes += s.len() + 2,
+                                Json::String(s) => bytes += escaped_len(s) + 2,
                                 Json::Array(a) => stack.extend(a.iter().map(|x| (x, depth + 1))),
                                 Json::Object(o) => {
                                     for (k, x) in o {
-                                        bytes += k.len() + 3;
+                                        bytes += escaped_len(k) + 4;
                                         stack.push((x, depth + 1));
                                     }
                                 }
@@ -171,7 +201,7 @@ mod organelle_impl {
                         Ok(())
                     }
                     bounds(&input["context"])?;
-                    let context = to_value(&input["context"]);
+                    let context = to_value(&input["context"])?;
                     let mut renderer = Renderer::new(Path::new(dir));
                     let rendered = renderer
                         .render(template, context)

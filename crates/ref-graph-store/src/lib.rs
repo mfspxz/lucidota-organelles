@@ -130,16 +130,30 @@ pub fn thing_id(canonical_thing: &Value) -> Result<String, String> {
     // float/u64 bytes (mirrors organelle_manifest::
     // check_canonical_numbers; this crate's pure core cannot link
     // the manifest crate without breaking its zero-host-dep shape).
+    // Wave60: iterative + depth/node bounded — the recursive check
+    // (and canonical_json below) overflowed the stack on deeply
+    // nested values instead of refusing them.
     fn check(v: &Value) -> Result<(), String> {
-        match v {
-            Value::Number(n) if n.is_f64() => Err("canonical: floats are not permitted".into()),
-            Value::Number(n) if n.as_i64().is_none() => {
-                Err("canonical: integer outside i64 interop range".into())
+        let mut stack: Vec<(&Value, usize)> = vec![(v, 0)];
+        let mut nodes = 0usize;
+        while let Some((cur, depth)) = stack.pop() {
+            nodes += 1;
+            if depth > 64 || nodes > 100_000 {
+                return Err("canonical: depth/node bounds exceeded".into());
             }
-            Value::Array(a) => a.iter().try_for_each(check),
-            Value::Object(m) => m.values().try_for_each(check),
-            _ => Ok(()),
+            match cur {
+                Value::Number(n) if n.is_f64() => {
+                    return Err("canonical: floats are not permitted".into())
+                }
+                Value::Number(n) if n.as_i64().is_none() => {
+                    return Err("canonical: integer outside i64 interop range".into())
+                }
+                Value::Array(a) => stack.extend(a.iter().map(|x| (x, depth + 1))),
+                Value::Object(m) => stack.extend(m.values().map(|x| (x, depth + 1))),
+                _ => {}
+            }
         }
+        Ok(())
     }
     check(canonical_thing)?;
     Ok(hex::encode(Sha256::digest(
@@ -259,6 +273,22 @@ pub struct Assertion {
     pub valid_to_ms: Option<i64>,
 }
 
+/// Wave60: canonical identity strings — non-empty, unpadded, no
+/// controls, bounded. Padded variants (" a" vs "a") were distinct
+/// identities for the same thing.
+fn canonical_identity(field: &str, value: &str) -> Result<(), GraphError> {
+    if value.is_empty()
+        || value.trim() != value
+        || value.chars().count() > 4096
+        || value.chars().any(|c| c.is_control())
+    {
+        return Err(GraphError::Invalid(format!(
+            "{field} must be 1..=4096 chars, unpadded, no controls"
+        )));
+    }
+    Ok(())
+}
+
 impl Assertion {
     /// Build an assertion, deriving its content-hash id.
     /// Validates the doctrine's structural rules: the subject
@@ -275,22 +305,24 @@ impl Assertion {
     ) -> Result<Self, GraphError> {
         let predicate = predicate.into();
         let provenance = provenance.into();
-        if subject.as_node().is_none() {
-            return Err(GraphError::Invalid(
-                "subject must be a node term; a literal cannot be a subject".to_string(),
-            ));
+        match subject.as_node() {
+            None => {
+                return Err(GraphError::Invalid(
+                    "subject must be a node term; a literal cannot be a subject".to_string(),
+                ))
+            }
+            Some(id) => canonical_identity("subject node id", id)?,
         }
-        if predicate.trim().is_empty() {
-            return Err(GraphError::Invalid(
-                "predicate must be non-empty".to_string(),
-            ));
-        }
-        if provenance.trim().is_empty() {
-            return Err(GraphError::Invalid(
-                "provenance must be a non-empty reference; an assertion without provenance \
-                 does not enter the graph"
-                    .to_string(),
-            ));
+        canonical_identity("predicate", &predicate)?;
+        canonical_identity("provenance", &provenance)?;
+        // Wave60: object node identities canonical too, and literal
+        // objects must be canonical values — a float or >i64 literal
+        // previously reached content_id's expect() and PANICKED.
+        match &object {
+            Term::Node { id } => canonical_identity("object node id", id)?,
+            Term::Literal { value } => {
+                thing_id(value).map_err(GraphError::Invalid)?;
+            }
         }
         if let (Some(from), Some(to)) = (valid_from_ms, valid_to_ms) {
             if from >= to {
@@ -593,7 +625,20 @@ impl<S: Store> GraphStore<S> {
     /// matches its content — a mismatched id is refused, so an
     /// assertion's name can never lie about its content).
     pub fn assert_raw(&mut self, assertion: Assertion) -> Result<Assertion, GraphError> {
-        if assertion.id != assertion.content_id() {
+        // Wave60: a self-consistent id is not validation — struct-
+        // literal assertions bypassed every Assertion::new rule
+        // (literal subject, blank predicate/provenance, empty
+        // interval, float literal panicking in content_id).
+        let rebuilt = Assertion::new(
+            assertion.subject.clone(),
+            assertion.predicate.clone(),
+            assertion.object.clone(),
+            assertion.state,
+            assertion.provenance.clone(),
+            assertion.valid_from_ms,
+            assertion.valid_to_ms,
+        )?;
+        if assertion.id != rebuilt.id {
             return Err(GraphError::Invalid(
                 "assertion id does not match its content hash".to_string(),
             ));
@@ -615,13 +660,18 @@ impl<S: Store> GraphStore<S> {
     ) -> Result<NodeDecl, GraphError> {
         let id = id.into();
         let class = class.into();
-        if id.trim().is_empty() {
-            return Err(GraphError::Invalid("node id must be non-empty".to_string()));
+        canonical_identity("node id", &id)?;
+        canonical_identity("node class", &class)?;
+        // Wave60: blank/duplicate traits were silently carried.
+        if traits.len() > 1024 {
+            return Err(GraphError::Invalid("traits cap 1024".to_string()));
         }
-        if class.trim().is_empty() {
-            return Err(GraphError::Invalid(
-                "node class must be non-empty".to_string(),
-            ));
+        let mut seen = std::collections::BTreeSet::new();
+        for t in &traits {
+            canonical_identity("trait", t)?;
+            if !seen.insert(t.clone()) {
+                return Err(GraphError::Invalid(format!("duplicate trait {t:?}")));
+            }
         }
         self.store.put_node(NodeDecl { id, class, traits })
     }
@@ -815,8 +865,10 @@ fn manifest() -> OrganelleManifest {
         "description": "a node id string, or {\"node\": id}, or {\"literal\": value}",
     });
     let obj = |required: &[&str], props: Vec<(String, Value)>| {
+        // Wave60: schemas were open (no additionalProperties).
         serde_json::json!({
             "type": "object",
+            "additionalProperties": false,
             "required": required,
             "properties": Value::Object(props.into_iter().collect()),
         })
@@ -881,14 +933,14 @@ fn manifest() -> OrganelleManifest {
             Contract {
                 op: "stats".to_string(),
                 description: "stats {} -> {assertions, nodes, by_state}: counts with the unknown mass as a number".to_string(),
-                input_schema: serde_json::json!({"type": "object"}),
+                input_schema: serde_json::json!({"type": "object", "additionalProperties": false, "properties": {}}),
                 mutation_class: read,
                 required_capability: None,
             },
             Contract {
                 op: "list".to_string(),
                 description: "list {} -> every assertion in the store, sorted by id".to_string(),
-                input_schema: serde_json::json!({"type": "object"}),
+                input_schema: serde_json::json!({"type": "object", "additionalProperties": false, "properties": {}}),
                 mutation_class: read,
                 required_capability: None,
             },
@@ -936,8 +988,27 @@ fn req_str(input: &Value, field: &str) -> Result<String, OrganelleError> {
 }
 
 #[cfg(feature = "organelle")]
-fn opt_i64(input: &Value, field: &str) -> Option<i64> {
-    input[field].as_i64()
+fn opt_i64(input: &Value, field: &str) -> Result<Option<i64>, OrganelleError> {
+    // Wave60: mistyped optionals were silently dropped — a string
+    // valid_from_ms became "unbounded", a string at_ms disabled
+    // temporal filtering. Absent/null stays None; integral floats
+    // are integers in JSON-schema terms and are accepted exactly.
+    match input.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            if let Some(i) = v.as_i64() {
+                Ok(Some(i))
+            } else if let Some(f) = v.as_f64().filter(|f| f.fract() == 0.0 && f.is_finite()) {
+                if f >= i64::MIN as f64 && f <= i64::MAX as f64 {
+                    Ok(Some(f as i64))
+                } else {
+                    rejected(format!("{field} out of i64 range"))
+                }
+            } else {
+                rejected(format!("{field} must be an integer"))
+            }
+        }
+    }
 }
 
 /// A term from surface JSON: a bare string is a node id;
@@ -946,26 +1017,53 @@ fn opt_i64(input: &Value, field: &str) -> Option<i64> {
 /// `{"kind": "literal", "value": ...}` is also accepted.
 #[cfg(feature = "organelle")]
 fn term_from_json(v: &Value) -> Result<Term, OrganelleError> {
+    // Wave60: ambiguous terms ({"node":..,"literal":..}) silently
+    // picked node, unknown term keys were ignored, blank node ids
+    // were accepted, and {"literal": null} was refused while the
+    // serde shape accepted it.
     if let Some(s) = v.as_str() {
+        if s.is_empty() || s.trim() != s || s.chars().any(|c| c.is_control()) {
+            return rejected("node id must be non-empty, unpadded, no controls");
+        }
         return Ok(Term::node(s.to_string()));
     }
-    if let Some(id) = v["node"].as_str() {
-        return Ok(Term::node(id.to_string()));
+    let obj = match v.as_object() {
+        Some(o) => o,
+        None => return rejected("term must be a node id string or term object"),
+    };
+    let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    match keys.as_slice() {
+        ["node"] => {
+            let id = obj["node"]
+                .as_str()
+                .ok_or_else(|| OrganelleError::new("rejected", "node id must be string"))?;
+            if id.is_empty() || id.trim() != id || id.chars().any(|c| c.is_control()) {
+                return rejected("node id must be non-empty, unpadded, no controls");
+            }
+            Ok(Term::node(id.to_string()))
+        }
+        ["literal"] => Ok(Term::literal(obj["literal"].clone())),
+        ["id", "kind"] | ["kind", "value"] => serde_json::from_value::<Term>(v.clone())
+            .map_err(|e| OrganelleError::new("rejected", format!("term: {e}"))),
+        _ => rejected(format!(
+            "term keys must be exactly node|literal|kind+id|kind+value, got {keys:?}"
+        )),
     }
-    if !v["literal"].is_null() {
-        return Ok(Term::literal(v["literal"].clone()));
-    }
-    serde_json::from_value::<Term>(v.clone())
-        .map_err(|e| OrganelleError::new("rejected", format!("term: {e}")))
 }
 
 #[cfg(feature = "organelle")]
 fn direction_from_json(input: &Value) -> Result<Direction, OrganelleError> {
-    match input["direction"].as_str() {
-        None | Some("both") => Ok(Direction::Both),
-        Some("out") => Ok(Direction::Out),
-        Some("in") => Ok(Direction::In),
-        Some(other) => rejected(format!("direction must be out|in|both, got {other}")),
+    // Wave60: mistyped direction (42/null) silently defaulted to both.
+    match input.get("direction") {
+        None => Ok(Direction::Both),
+        Some(Value::String(d)) => match d.as_str() {
+            "both" => Ok(Direction::Both),
+            "out" => Ok(Direction::Out),
+            "in" => Ok(Direction::In),
+            other => rejected(format!("direction must be out|in|both, got {other}")),
+        },
+        Some(_) => rejected("direction must be out|in|both"),
     }
 }
 
@@ -990,12 +1088,41 @@ impl Organelle for GraphStoreOrganelle {
         fn to_json<T: Serialize>(v: &T) -> Result<Value, OrganelleError> {
             serde_json::to_value(v).map_err(|e| OrganelleError::failed(format!("serialize: {e}")))
         }
+        // Wave60: unknown/typo'd fields were silently ignored.
+        let allowed: &[&str] = match op {
+            "declare_node" => &["id", "class", "traits"],
+            "assert" => &[
+                "subject",
+                "predicate",
+                "object",
+                "state",
+                "provenance",
+                "valid_from_ms",
+                "valid_to_ms",
+            ],
+            "get" => &["id"],
+            "lookup" => &["subject", "predicate", "object", "at_ms"],
+            "neighbors" => &["node", "direction", "at_ms"],
+            "traverse" => &["start", "max_depth", "direction", "at_ms"],
+            "stats" | "list" => &[],
+            _ => return Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        };
+        let obj = input
+            .as_object()
+            .ok_or_else(|| OrganelleError::new("rejected", "input must be object"))?;
+        if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+            return rejected(format!("unknown field {k} for op {op}"));
+        }
         match op {
             "declare_node" => {
                 let id = req_str(&input, "id")?;
                 let class = req_str(&input, "class")?;
-                let traits: Vec<String> =
-                    serde_json::from_value(input["traits"].clone()).unwrap_or_default();
+                // Wave60: mistyped traits silently became [].
+                let traits: Vec<String> = match input.get("traits") {
+                    None => Vec::new(),
+                    Some(v) => serde_json::from_value(v.clone())
+                        .map_err(|e| OrganelleError::new("rejected", format!("traits: {e}")))?,
+                };
                 let node = store.declare_node(id, class, traits).map_err(fail)?;
                 to_json(&node)
             }
@@ -1013,8 +1140,8 @@ impl Organelle for GraphStoreOrganelle {
                         object,
                         state,
                         provenance,
-                        opt_i64(&input, "valid_from_ms"),
-                        opt_i64(&input, "valid_to_ms"),
+                        opt_i64(&input, "valid_from_ms")?,
+                        opt_i64(&input, "valid_to_ms")?,
                     )
                     .map_err(fail)?;
                 to_json(&a)
@@ -1027,17 +1154,25 @@ impl Organelle for GraphStoreOrganelle {
                 }
             }
             "lookup" => {
+                // Wave60: mistyped filters silently widened the
+                // lookup to match-all.
                 let mut q = Query::new();
-                if let Some(s) = input["subject"].as_str() {
-                    q.subject = Some(Term::node(s.to_string()));
+                if let Some(v) = input.get("subject") {
+                    let s = v
+                        .as_str()
+                        .ok_or_else(|| OrganelleError::new("rejected", "subject must be string"))?;
+                    q.subject = Some(term_from_json(&Value::String(s.to_string()))?);
                 }
-                if let Some(p) = input["predicate"].as_str() {
+                if let Some(v) = input.get("predicate") {
+                    let p = v.as_str().ok_or_else(|| {
+                        OrganelleError::new("rejected", "predicate must be string")
+                    })?;
                     q.predicate = Some(p.to_string());
                 }
-                if !input["object"].is_null() {
-                    q.object = Some(term_from_json(&input["object"])?);
+                if let Some(v) = input.get("object") {
+                    q.object = Some(term_from_json(v)?);
                 }
-                q.at_ms = opt_i64(&input, "at_ms");
+                q.at_ms = opt_i64(&input, "at_ms")?;
                 let out = store.lookup(&q).map_err(fail)?;
                 to_json(&out)
             }
@@ -1045,19 +1180,22 @@ impl Organelle for GraphStoreOrganelle {
                 let node = req_str(&input, "node")?;
                 let dir = direction_from_json(&input)?;
                 let out = store
-                    .neighbors(&node, dir, opt_i64(&input, "at_ms"))
+                    .neighbors(&node, dir, opt_i64(&input, "at_ms")?)
                     .map_err(fail)?;
                 to_json(&out)
             }
             "traverse" => {
                 let start = req_str(&input, "start")?;
-                let max_depth = match input["max_depth"].as_u64() {
-                    Some(n) => n as u32,
-                    None => return rejected("max_depth must be a non-negative integer"),
+                // Wave60: max_depth truncated u64 -> u32 (2^32+1
+                // became depth 1); integral floats were refused
+                // though the schema admits them.
+                let max_depth = match opt_i64(&input, "max_depth")? {
+                    Some(n) if (0..=u32::MAX as i64).contains(&n) => n as u32,
+                    _ => return rejected("max_depth must be a non-negative integer"),
                 };
                 let dir = direction_from_json(&input)?;
                 let out = store
-                    .traverse(&start, max_depth, dir, opt_i64(&input, "at_ms"))
+                    .traverse(&start, max_depth, dir, opt_i64(&input, "at_ms")?)
                     .map_err(fail)?;
                 to_json(&out)
             }
@@ -1069,7 +1207,7 @@ impl Organelle for GraphStoreOrganelle {
                 let out = store.list().map_err(fail)?;
                 to_json(&out)
             }
-            _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+            _ => unreachable!("op checked against allowlist above"),
         }
     }
 }

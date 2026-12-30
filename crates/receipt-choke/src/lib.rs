@@ -21,22 +21,43 @@ pub struct RegistryEntry {
 pub struct Registry(pub BTreeMap<u64, RegistryEntry>);
 impl Registry {
     pub fn parse(text: &str) -> Result<Self, String> {
+        // Wave60: canonical form only — padded fields, leading-zero
+        // or signed ids and uppercase world hashes were accepted
+        // malleations of the registry format; entry count bounded.
+        fn canonical_u64(s: &str) -> Option<u64> {
+            if s.is_empty()
+                || !s.bytes().all(|b| b.is_ascii_digit())
+                || (s.len() > 1 && s.starts_with('0'))
+            {
+                return None;
+            }
+            s.parse().ok()
+        }
         let mut m = BTreeMap::new();
         for (n, line) in text.lines().enumerate() {
-            let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
+            if m.len() >= 100_000 {
+                return Err("registry entry cap 100000".into());
+            }
             let p: Vec<&str> = line.split('|').collect();
-            if p.len() != 3 {
+            if p.len() != 3 || p.iter().any(|f| f.trim() != *f) {
                 return Err(format!("registry line {} malformed", n + 1));
             }
-            let id: u64 = p[0].parse().map_err(|_| format!("line {} id", n + 1))?;
+            let id = canonical_u64(p[0]).ok_or(format!("line {} id", n + 1))?;
             let synthetic = match p[1] {
                 "0" => false,
                 "1" => true,
                 _ => return Err(format!("line {} synthetic", n + 1)),
             };
+            if p[2].len() != 64
+                || !p[2]
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return Err(format!("line {} world", n + 1));
+            }
             let world = WorldHash(unhex(p[2]).ok_or(format!("line {} world", n + 1))?);
             if m.insert(id, RegistryEntry { synthetic, world }).is_some() {
                 return Err(format!("duplicate profile {id}"));
@@ -81,33 +102,56 @@ impl Entry {
         format!("{}|hash={}", self.canonical(), hex(&self.hash))
     }
     pub fn parse_line(line: &str) -> Result<Self, String> {
-        let mut f = BTreeMap::new();
-        for part in line.trim().split('|') {
-            let (k, v) = part.split_once('=').ok_or("bad field")?;
-            if !matches!(
-                k,
-                "seq" | "epoch" | "profile" | "evidence" | "state" | "payload" | "prev" | "hash"
-            ) {
-                return Err(format!("unknown field {k}"));
+        // Wave60: canonical lines only. The hash binds the canonical
+        // serialization, so reordered fields, leading-zero/signed
+        // numbers and uppercase hex all verified before — malleable
+        // chain lines export never produces. Require the exact
+        // to_line() shape: field order, canonical decimals,
+        // lowercase hex64.
+        fn canonical_u64(s: &str) -> Option<u64> {
+            if s.is_empty()
+                || !s.bytes().all(|b| b.is_ascii_digit())
+                || (s.len() > 1 && s.starts_with('0'))
+            {
+                return None;
             }
-            if f.insert(k, v).is_some() {
-                return Err(format!("duplicate field {k}"));
-            }
+            s.parse().ok()
         }
-        if f.len() != 8 {
+        fn lower_hex64(s: &str) -> Option<Digest32> {
+            if s.len() != 64
+                || !s
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return None;
+            }
+            unhex(s)
+        }
+        let keys = [
+            "seq", "epoch", "profile", "evidence", "state", "payload", "prev", "hash",
+        ];
+        let parts: Vec<&str> = line.split('|').collect();
+        if parts.len() != keys.len() {
             return Err("field count".into());
         }
-        let get = |k: &str| f.get(k).copied().ok_or(format!("missing {k}"));
+        let mut vals: Vec<&str> = Vec::with_capacity(keys.len());
+        for (part, key) in parts.iter().zip(keys.iter()) {
+            let (k, v) = part.split_once('=').ok_or("bad field")?;
+            if k != *key {
+                return Err(format!("non-canonical field order: want {key} got {k}"));
+            }
+            vals.push(v);
+        }
         Ok(Entry {
-            seq: get("seq")?.parse().map_err(|_| "seq")?,
-            epoch: get("epoch")?.parse().map_err(|_| "epoch")?,
-            profile: get("profile")?.parse().map_err(|_| "profile")?,
-            evidence: match get("evidence")? {
+            seq: canonical_u64(vals[0]).ok_or("seq")?,
+            epoch: canonical_u64(vals[1]).ok_or("epoch")?,
+            profile: canonical_u64(vals[2]).ok_or("profile")?,
+            evidence: match vals[3] {
                 "field_probe" => EvidenceClass::FieldProbe,
                 "exhibit_anchor" => EvidenceClass::ExhibitAnchor,
                 _ => return Err("evidence".into()),
             },
-            state: match get("state")? {
+            state: match vals[4] {
                 "proven" => EpistemicState::Proven,
                 "established" => EpistemicState::Established,
                 "authorized" => EpistemicState::Authorized,
@@ -116,9 +160,9 @@ impl Entry {
                 "unknown" => EpistemicState::Unknown,
                 _ => return Err("state".into()),
             },
-            payload_hash: unhex(get("payload")?).ok_or("payload")?,
-            prev_hash: unhex(get("prev")?).ok_or("prev")?,
-            hash: unhex(get("hash")?).ok_or("hash")?,
+            payload_hash: lower_hex64(vals[5]).ok_or("payload")?,
+            prev_hash: lower_hex64(vals[6]).ok_or("prev")?,
+            hash: lower_hex64(vals[7]).ok_or("hash")?,
         })
     }
 }
@@ -159,6 +203,13 @@ impl ChokePoint {
     }
 
     pub fn ingest(&mut self, req: Ingest) -> Outcome {
+        // Wave60: payload was unbounded at the choke point.
+        if req.payload.len() > 1_000_000 {
+            return Outcome::Rejected(format!(
+                "payload {} bytes exceeds cap 1000000",
+                req.payload.len()
+            ));
+        }
         // Registry gate: unknown profile / world binding checked at witness;
         // here unknown profile rejects before any hash is appended.
         let reg = match self.registry.0.get(&req.profile) {
@@ -204,7 +255,12 @@ impl ChokePoint {
                 hex(&self.head()),
                 hex(&req.claimed_prev)
             );
-            self.quarantine.push(msg.clone());
+            // Wave60: fork spam grew quarantine without bound.
+            // The outcome still reports Quarantined; stored
+            // messages are capped.
+            if self.quarantine.len() < 1024 {
+                self.quarantine.push(msg.clone());
+            }
             return Outcome::Quarantined(msg);
         }
         let mut e = Entry {
@@ -239,7 +295,16 @@ pub fn witness_verify(chain_text: &str, registry_text: &str) -> Result<u64, Stri
     let mut prev = [0u8; 32];
     let mut n: u64 = 0;
     let mut last_epoch: Option<u64> = None;
-    for line in chain_text.lines().filter(|l| !l.trim().is_empty()) {
+    // Wave60: blank lines are non-canonical (export never emits
+    // them) and total input lines are bounded; a million blank
+    // lines previously scanned into a vacuous Ok(0).
+    if chain_text.lines().count() > 1_000_000 {
+        return Err("chain line cap 1000000".into());
+    }
+    for line in chain_text.lines() {
+        if line.trim().is_empty() {
+            return Err("blank line in chain".into());
+        }
         let e = Entry::parse_line(line)?;
         if e.seq != n {
             return Err(format!("seq gap at {n}: got {}", e.seq));
@@ -495,22 +560,60 @@ pub fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "path needs parent dir")
         })?;
     std::fs::create_dir_all(dir)?;
-    let tmp = dir.join(format!(
-        ".{}.tmp-{}",
-        path.file_name().unwrap_or_default().to_string_lossy(),
-        std::process::id()
-    ));
-    {
-        let mut f = std::fs::File::create(&tmp)?;
+    // Wave60: the tmp name was predictable (.{file}.tmp-{pid}) and
+    // File::create followed a pre-planted symlink at that name,
+    // writing through to its target before rename replaced the
+    // destination with the symlink. Use a unique name opened
+    // O_EXCL (create_new) so a planted entry is never followed,
+    // and preserve the existing file's permissions across rename.
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut tmp = None;
+    let mut file = None;
+    for _ in 0..64 {
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = dir.join(format!(
+            ".{}.tmp-{}-{}",
+            path.file_name().unwrap_or_default().to_string_lossy(),
+            std::process::id(),
+            n
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => {
+                tmp = Some(candidate);
+                file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let tmp = tmp.ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::AlreadyExists, "no free tmp name")
+    })?;
+    let mut f = file.expect("tmp file opened with tmp path");
+    let result = (|| -> std::io::Result<()> {
+        #[cfg(unix)]
+        if let Ok(md) = std::fs::metadata(path) {
+            std::fs::set_permissions(&tmp, md.permissions())?;
+        }
         f.write_all(bytes)?;
         f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)?;
+        #[cfg(unix)]
+        {
+            std::fs::File::open(dir)?.sync_all()?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    std::fs::rename(&tmp, path)?;
-    #[cfg(unix)]
-    {
-        std::fs::File::open(dir)?.sync_all()?;
-    }
-    Ok(())
+    result
 }
 #[cfg(test)]
 mod atomic_tests {
@@ -542,7 +645,7 @@ pub fn witness_verify_pinned(
     if let Some(h) = expected_head {
         let last = chain_text
             .lines()
-            .rfind(|l| !l.trim().is_empty())
+            .next_back()
             .ok_or("empty chain with head pin")?;
         if Entry::parse_line(last)?.hash != h {
             return Err("head pin mismatch".into());

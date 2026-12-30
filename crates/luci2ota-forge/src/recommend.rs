@@ -326,6 +326,53 @@ pub fn generate_fleet_bundle(fleet: &FleetSpec) -> Result<DeploymentBundle, Forg
                 "node {name:?} policies/capabilities cap 64"
             )));
         }
+        // Wave60: resource sizing was unchecked beyond RAM totals —
+        // CAS cache larger than its disk, zero/absurd queue caps and
+        // zero memory sizing all generated bundles.
+        let cloudflare = node.hardware.kind == NodeKind::CloudflareWorkersPaid;
+        if !cloudflare && node.cas_cache_gb > node.hardware.disk_gb {
+            return Err(invalid(format!(
+                "node {name:?} cas_cache_gb exceeds disk_gb"
+            )));
+        }
+        if node.ready_queue_cap == 0 || node.ready_queue_cap > 1_000_000 {
+            return Err(invalid(format!(
+                "node {name:?} ready_queue_cap must be 1..=1000000"
+            )));
+        }
+        if node.working_set_mb == 0 || node.estimated_ram_mb == 0 {
+            return Err(invalid(format!(
+                "node {name:?} working_set_mb/estimated_ram_mb must be >= 1"
+            )));
+        }
+        // Wave60: duplicate capabilities / policy subjects were
+        // silently carried into the bundle.
+        let mut caps = std::collections::BTreeSet::new();
+        if node.capabilities.iter().any(|c| !caps.insert(*c)) {
+            return Err(invalid(format!("node {name:?} duplicate capability")));
+        }
+        let mut subjects = std::collections::BTreeSet::new();
+        if node
+            .policies
+            .iter()
+            .any(|pol| !subjects.insert(pol.subject.clone()))
+        {
+            return Err(invalid(format!("node {name:?} duplicate policy subject")));
+        }
+        // Wave60: profile_kind was free text flowing into the
+        // manifest/manual (newline injection included) and could
+        // contradict the node kind whose spine is emitted.
+        let expected_profile = match node.hardware.kind {
+            NodeKind::CloudflareWorkersPaid => "cloudflare-worker",
+            NodeKind::AndroidDevice => "android-apk",
+            _ => "linux-node",
+        };
+        if node.profile_kind != expected_profile {
+            return Err(invalid(format!(
+                "node {name:?} profile_kind {:?} does not match kind (want {expected_profile})",
+                node.profile_kind
+            )));
+        }
     }
 
     let mut compiled_ontologies = Vec::with_capacity(fleet.nodes.len());

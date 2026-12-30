@@ -39,8 +39,15 @@ impl FileChange {
 }
 
 fn ranges_overlap(a: &[(u32, u32)], b: &[(u32, u32)]) -> bool {
-    a.iter()
-        .any(|(s1, e1)| b.iter().any(|(s2, e2)| s1 <= e2 && s2 <= e1))
+    // Wave60: line ranges are 1-indexed inclusive; inverted (40,10)
+    // or zero-based (0,0) ranges are empty and overlap nothing —
+    // the raw interval test phantom-overlapped them.
+    let valid = |(s, e): &(u32, u32)| *s >= 1 && s <= e;
+    a.iter().filter(|r| valid(r)).any(|(s1, e1)| {
+        b.iter()
+            .filter(|r| valid(r))
+            .any(|(s2, e2)| s1 <= e2 && s2 <= e1)
+    })
 }
 
 /// The adapter-facing view of one change: what it touches, what it claims,
@@ -98,8 +105,18 @@ impl ChangeView {
                         });
                     }
                 }
-                ScopeItem::Symbol { name } => v.symbols.push(name.clone()),
-                ScopeItem::Contract { id } => v.contracts.push(id.clone()),
+                // Wave60: dedup symbols/contracts like files already
+                // were; duplicates duplicated downstream conflicts.
+                ScopeItem::Symbol { name } => {
+                    if !v.symbols.contains(name) {
+                        v.symbols.push(name.clone());
+                    }
+                }
+                ScopeItem::Contract { id } => {
+                    if !v.contracts.contains(id) {
+                        v.contracts.push(id.clone());
+                    }
+                }
             }
         }
         v
@@ -157,10 +174,16 @@ pub fn classify(
     //    the rule's patterns implies the contract, even if undeclared.
     for rule in &policy.rules {
         let declared = a.contracts.contains(&rule.forbidden_contract);
+        // Wave60: a skipped (unmeasured) file is still touched;
+        // measuring only `files` let oversized forbidden files
+        // bypass policy by being skipped.
         let measured = a
             .files
             .iter()
-            .any(|f| file_matches_patterns(&f.path, &rule.file_patterns));
+            .any(|f| file_matches_patterns(&f.path, &rule.file_patterns))
+            || a.skipped
+                .iter()
+                .any(|f| file_matches_patterns(&f.path, &rule.file_patterns));
         if declared || measured {
             out.push(ConflictRef {
                 with_change: "POLICY".to_string(),
@@ -186,9 +209,11 @@ pub fn classify(
     }
 
     // 3. Textual: overlapping edits to the same file.
+    // Wave60: duplicate file entries must not duplicate the conflict.
+    let mut textual_paths: HashSet<&str> = HashSet::new();
     for fa in &a.files {
         for fb in &b.files {
-            if fa.overlaps(fb) {
+            if fa.overlaps(fb) && textual_paths.insert(fa.path.as_str()) {
                 out.push(ConflictRef {
                     with_change: b.change_id.clone(),
                     kind: ConflictKind::Textual,
@@ -201,8 +226,11 @@ pub fn classify(
     // 4. Semantic: same invariant claimed from different changes, or same
     //    symbol touched without textual overlap (e.g. different files
     //    implementing the two sides of one invariant).
+    // Wave60: duplicate invariant/symbol entries must not
+    // duplicate the semantic conflict.
+    let mut seen_inv: HashSet<&str> = HashSet::new();
     for inv in &a.invariants {
-        if b.invariants.contains(inv) {
+        if seen_inv.insert(inv.as_str()) && b.invariants.contains(inv) {
             out.push(ConflictRef {
                 with_change: b.change_id.clone(),
                 kind: ConflictKind::Semantic,
@@ -210,8 +238,9 @@ pub fn classify(
             });
         }
     }
+    let mut seen_sym: HashSet<&str> = HashSet::new();
     for sym in &a.symbols {
-        if b.symbols.contains(sym) {
+        if seen_sym.insert(sym.as_str()) && b.symbols.contains(sym) {
             // Only a semantic conflict if there is no textual conflict on it
             // already (avoid double counting the same underlying collision).
             let already_textual = out
@@ -243,11 +272,37 @@ pub fn build_candidate(
     let mut rejected: Vec<(String, Vec<ConflictRef>)> = vec![];
     let mut merged_now: HashSet<String> = merged.clone();
 
+    let mut seen_ids: HashSet<String> = HashSet::new();
     for v in views {
         let mut conflicts = vec![];
+        // Wave60: duplicate/blank change identities were accepted
+        // (same id twice in `accepted`, merged_now ambiguous).
+        if v.change_id.trim().is_empty() || v.change_id.trim() != v.change_id {
+            conflicts.push(ConflictRef {
+                with_change: "POLICY".to_string(),
+                kind: ConflictKind::Policy,
+                detail: format!("blank or padded change_id {:?}", v.change_id),
+            });
+        } else if !seen_ids.insert(v.change_id.clone()) {
+            conflicts.push(ConflictRef {
+                with_change: "POLICY".to_string(),
+                kind: ConflictKind::Policy,
+                detail: format!("duplicate change_id {}", v.change_id),
+            });
+        }
         // policy self-check (classify reports it per pair; do it once here)
+        // Wave60: measure file patterns (incl. skipped files) here
+        // too — declared-only checking let the builder accept what
+        // classify flags as a measured policy violation.
         for rule in &policy.rules {
-            if v.contracts.contains(&rule.forbidden_contract) {
+            let measured = v
+                .files
+                .iter()
+                .any(|f| file_matches_patterns(&f.path, &rule.file_patterns))
+                || v.skipped
+                    .iter()
+                    .any(|f| file_matches_patterns(&f.path, &rule.file_patterns));
+            if v.contracts.contains(&rule.forbidden_contract) || measured {
                 conflicts.push(ConflictRef {
                     with_change: "POLICY".to_string(),
                     kind: ConflictKind::Policy,

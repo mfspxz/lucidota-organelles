@@ -34,6 +34,7 @@ pub enum PackagingMode {
 
 /// Physical or cloud resource budget for one node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NodeHardware {
     pub name: String,
     pub kind: NodeKind,
@@ -117,6 +118,7 @@ pub enum CapabilityPack {
 
 /// Complete 4-layer configuration for a single fleet node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NodeDeploymentSpec {
     pub hardware: NodeHardware,
     pub profile_kind: String, // "linux-node" | "android-apk" | "cloudflare-worker"
@@ -152,6 +154,7 @@ pub struct NodeDeploymentSpec {
 
 /// Multi-node fleet specification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FleetSpec {
     pub fleet_name: String,
     pub nodes: Vec<NodeDeploymentSpec>,
@@ -159,6 +162,7 @@ pub struct FleetSpec {
 
 /// Deterministically generated deployment bundle (sorted file map + BLAKE3 digest).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DeploymentBundle {
     pub fleet_name: String,
     /// Reproducible BLAKE3 digest over the canonical serialized `files` map.
