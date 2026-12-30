@@ -61,38 +61,59 @@ fn checked_distance(a: (f64, f64), b: (f64, f64)) -> Result<f64, OrganelleError>
     }
 }
 fn points(v: &Value) -> Result<Vec<(f64, f64)>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("points array required"))?
-        .iter()
-        .map(point)
-        .collect()
+    let a = v.as_array().ok_or_else(|| err("points array required"))?;
+    if a.len() > 100_000 {
+        return Err(err("points/seeds capped at 100000"));
+    }
+    a.iter().map(point).collect()
 }
 pub fn nearest(p: (f64, f64), seeds: &[(f64, f64)]) -> Result<usize, OrganelleError> {
     if seeds.is_empty() {
         return Err(err("seeds required"));
     }
+    // Compare raw distances: one seed's overflow (inf) must not abort
+    // the query when another seed is finite. Reject only if the best
+    // distance itself overflowed.
     let mut best = 0usize;
-    let mut best_d = checked_distance(p, seeds[0])?;
+    let mut best_d = distance(p, seeds[0]);
     for (i, seed) in seeds.iter().enumerate().skip(1) {
-        let d = checked_distance(p, *seed)?;
+        let d = distance(p, *seed);
         if d < best_d {
             best = i;
             best_d = d;
         }
     }
-    Ok(best)
+    if best_d.is_finite() {
+        Ok(best)
+    } else {
+        Err(err("distance overflow"))
+    }
+}
+fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(err(format!("unknown field {k}")));
+    }
+    Ok(())
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
-        "distance" => Ok(serde_json::json!({"distance":
-            checked_distance(point(&input["a"])?, point(&input["b"])?)?})),
+        "distance" => {
+            check_keys(input, &["a", "b"])?;
+            Ok(serde_json::json!({"distance":
+            checked_distance(point(&input["a"])?, point(&input["b"])?)?}))
+        }
         "nearest" => {
+            check_keys(input, &["point", "seeds"])?;
             let seeds = points(&input["seeds"])?;
             let i = nearest(point(&input["point"])?, &seeds)?;
             Ok(serde_json::json!({"seed_index": i,
                 "distance": checked_distance(point(&input["point"])?, seeds[i])?}))
         }
         "assign" => {
+            check_keys(input, &["points", "seeds"])?;
             let seeds = points(&input["seeds"])?;
             let pts = points(&input["points"])?;
             if seeds.is_empty() && !pts.is_empty() {

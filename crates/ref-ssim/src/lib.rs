@@ -62,6 +62,9 @@ pub fn ssim(
     if x.is_empty() {
         return Err(err("samples must not be empty"));
     }
+    if x.len() > 1_000_000 {
+        return Err(err("samples capped at 1000000"));
+    }
     if !x.iter().chain(y).all(|v| v.is_finite())
         || ![dynamic_range, k1, k2].iter().all(|v| v.is_finite())
     {
@@ -90,32 +93,43 @@ pub fn ssim(
         .map(|(a, b)| (a - mx) * (b - my))
         .sum::<f64>()
         / n;
-    let c1 = (k1 * dynamic_range / s).powi(2);
-    let c2 = (k2 * dynamic_range / s).powi(2);
+    // dynamic_range / s <= 1, so scale before multiplying by k: k*range
+    // overflowed even when the scaled constant was small.
+    let c1 = (k1 * (dynamic_range / s)).powi(2);
+    let c2 = (k2 * (dynamic_range / s)).powi(2);
     // Factorwise: c1/c2 can underflow to 0 when samples >> dynamic_range;
     // a 0/0 factor means that component is identical, i.e. factor 1.
-    let lum_den = mx * mx + my * my + c1;
-    let lum = if lum_den == 0.0 {
-        1.0
-    } else {
-        (2.0 * mx * my + c1) / lum_den
+    // A constant that overflowed to inf dominates its factor: limit 1,
+    // not inf/inf = NaN.
+    let factor = |num: f64, den: f64, c: f64| {
+        if c.is_infinite() || den + c == 0.0 {
+            1.0
+        } else {
+            (num + c) / (den + c)
+        }
     };
-    let con_den = vx + vy + c2;
-    let con = if con_den == 0.0 {
-        1.0
-    } else {
-        (2.0 * cov + c2) / con_den
-    };
-    let out = lum * con;
+    let lum = factor(2.0 * mx * my, mx * mx + my * my, c1);
+    let con = factor(2.0 * cov, vx + vy, c2);
+    let out = (lum * con).clamp(-1.0, 1.0) + 0.0;
     if out.is_finite() {
         Ok(out)
     } else {
         Err(err("ssim not finite"))
     }
 }
+fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(err(format!("unknown field {k}")));
+    }
+    Ok(())
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "ssim" => {
+            check_keys(input, &["x", "y", "dynamic_range", "k1", "k2"])?;
             let (x, y) = (f64_list(&input["x"])?, f64_list(&input["y"])?);
             Ok(serde_json::json!({"ssim": ssim(&x, &y,
                 num_or(input, "dynamic_range", 255.0)?,

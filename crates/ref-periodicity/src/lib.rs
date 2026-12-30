@@ -29,11 +29,26 @@ fn nums(v: &Value, key: &str) -> Result<Vec<f64>, OrganelleError> {
 /// Dominant period = modal inter-arrival diff (ties: smallest diff);
 /// regularity = fraction of diffs within `tol` of it (relative if tol<1? no:
 /// absolute, caller-owned — no hidden policy).
+fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(err(format!("unknown field {k}")));
+    }
+    Ok(())
+}
 pub fn detect(ts: &[f64], tol: f64) -> Result<Value, OrganelleError> {
     if ts.len() < 3 {
         return Err(err("detect: at least 3 timestamps required"));
     }
-    if !(tol > 0.0) || !tol.is_finite() {
+    if ts.len() > 1_000_000 {
+        return Err(err("detect: timestamps capped at 1000000"));
+    }
+    if !ts.iter().all(|v| v.is_finite()) {
+        return Err(err("detect: finite numbers only"));
+    }
+    if tol <= 0.0 || !tol.is_finite() {
         return Err(err("detect: tolerance must be positive finite"));
     }
     let mut s = ts.to_vec();
@@ -56,21 +71,34 @@ pub fn detect(ts: &[f64], tol: f64) -> Result<Value, OrganelleError> {
         });
     let within = diffs.iter().filter(|d| (*d - period).abs() <= tol).count();
     let regularity = within as f64 / diffs.len() as f64;
-    let mean = diffs.iter().sum::<f64>() / diffs.len() as f64;
-    let var = diffs.iter().map(|d| (d - mean).powi(2)).sum::<f64>() / diffs.len() as f64;
     let mut sd = diffs.clone();
     sd.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    // Scaled statistics: unscaled sums overflow for diffs near f64::MAX.
+    let scale = sd[sd.len() - 1];
+    let (mean, std) = if scale == 0.0 {
+        (0.0, 0.0)
+    } else {
+        let ds: Vec<f64> = diffs.iter().map(|d| d / scale).collect();
+        let ms = ds.iter().sum::<f64>() / ds.len() as f64;
+        let vs = ds.iter().map(|d| (d - ms).powi(2)).sum::<f64>() / ds.len() as f64;
+        (scale * ms, scale * vs.sqrt())
+    };
     let median = if sd.len() % 2 == 1 {
         sd[sd.len() / 2]
     } else {
-        (sd[sd.len() / 2 - 1] + sd[sd.len() / 2]) / 2.0
+        let (a, b) = (sd[sd.len() / 2 - 1], sd[sd.len() / 2]);
+        if (a + b).is_finite() {
+            (a + b) / 2.0
+        } else {
+            a / 2.0 + b / 2.0
+        }
     };
     let mut bins: Vec<_> = hist.values().collect();
     bins.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
     Ok(
         serde_json::json!({"n":s.len(),"diffs":diffs.len(),"period":period,"mode_count":mode_count,
       "regularity":regularity,"periodic":regularity>=0.8 && period>0.0,
-      "mean":mean,"median":median,"std":var.sqrt(),"min":sd[0],"max":sd[sd.len()-1],
+      "mean":mean,"median":median,"std":std,"min":sd[0],"max":sd[sd.len()-1],
       "histogram":bins.iter().map(|(d,c)|serde_json::json!({"diff":d,"count":c})).collect::<Vec<_>>()}),
     )
 }
@@ -78,30 +106,54 @@ pub fn histogram(vals: &[f64], width: f64) -> Result<Value, OrganelleError> {
     if vals.is_empty() {
         return Err(err("histogram: values required"));
     }
-    if !(width > 0.0) || !width.is_finite() {
+    if vals.len() > 1_000_000 {
+        return Err(err("histogram: values capped at 1000000"));
+    }
+    if !vals.iter().all(|v| v.is_finite()) {
+        return Err(err("histogram: finite numbers only"));
+    }
+    if width <= 0.0 || !width.is_finite() {
         return Err(err("histogram: bin_width must be positive finite"));
     }
     let mut bins: BTreeMap<i64, usize> = BTreeMap::new();
     for v in vals {
-        *bins.entry((v / width).floor() as i64).or_insert(0) += 1;
+        let r = v / width;
+        // Saturating cast + k+1 overflowed (panic) for huge ratios.
+        if !r.is_finite() || !(-9.0e18..=9.0e18).contains(&r) {
+            return Err(err("histogram: bin index out of range"));
+        }
+        *bins.entry(r.floor() as i64).or_insert(0) += 1;
     }
-    Ok(serde_json::json!({"total":vals.len(),"bin_width":width,
-      "bins":bins.iter().map(|(k,c)|serde_json::json!({"lo":*k as f64*width,"hi":(*k+1) as f64*width,"count":c})).collect::<Vec<_>>()}))
+    let mut out = Vec::new();
+    for (k, c) in &bins {
+        let (lo, hi) = (*k as f64 * width, (*k + 1) as f64 * width);
+        if !lo.is_finite() || !hi.is_finite() {
+            return Err(err("histogram: bin edge out of range"));
+        }
+        out.push(serde_json::json!({"lo":lo,"hi":hi,"count":c}));
+    }
+    Ok(serde_json::json!({"total":vals.len(),"bin_width":width,"bins":out}))
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
-        "detect" => detect(
-            &nums(&input["timestamps"], "timestamps")?,
-            input["tolerance"]
-                .as_f64()
-                .ok_or_else(|| err("tolerance required"))?,
-        ),
-        "histogram" => histogram(
-            &nums(&input["values"], "values")?,
-            input["bin_width"]
-                .as_f64()
-                .ok_or_else(|| err("bin_width required"))?,
-        ),
+        "detect" => {
+            check_keys(input, &["timestamps", "tolerance"])?;
+            detect(
+                &nums(&input["timestamps"], "timestamps")?,
+                input["tolerance"]
+                    .as_f64()
+                    .ok_or_else(|| err("tolerance required"))?,
+            )
+        }
+        "histogram" => {
+            check_keys(input, &["values", "bin_width"])?;
+            histogram(
+                &nums(&input["values"], "values")?,
+                input["bin_width"]
+                    .as_f64()
+                    .ok_or_else(|| err("bin_width required"))?,
+            )
+        }
         _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }

@@ -76,9 +76,28 @@ pub fn update_hypothesis(posterior_in: f64, lr: f64) -> Result<f64, OrganelleErr
         Err(err("posterior not finite"))
     }
 }
+fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(err(format!("unknown field {k}")));
+    }
+    Ok(())
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "update" => {
+            check_keys(
+                input,
+                &[
+                    "id",
+                    "posterior",
+                    "evidence_id",
+                    "likelihood_ratio",
+                    "evidence_ids",
+                ],
+            )?;
             let id = input["id"]
                 .as_str()
                 .filter(|s| !s.trim().is_empty())
@@ -96,28 +115,35 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .cloned()
                     .ok_or_else(|| err("evidence_ids must be an array"))?,
             };
-            let mut seen: Vec<&str> = Vec::new();
+            if ids.len() > 100_000 {
+                return Err(err("evidence_ids capped at 100000"));
+            }
+            // Hash set, not a Vec scan: the duplicate check was O(n^2)
+            // (100001 ids took ~70s).
+            let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
             for v in &ids {
                 let s = v
                     .as_str()
                     .filter(|s| !s.trim().is_empty())
                     .ok_or_else(|| err("evidence_ids must be non-blank strings"))?;
-                if seen.contains(&s) {
+                if !seen.insert(s) {
                     return Err(err("evidence_ids must be unique"));
                 }
-                seen.push(s);
             }
             if seen.contains(&ev) {
                 return Err(err("evidence_id already applied"));
             }
             ids.push(Value::String(ev.to_string()));
-            Ok(serde_json::json!({"id": id, "prior": post,
+            Ok(serde_json::json!({"id": id, "prior": post + 0.0,
                 "posterior": update_hypothesis(post, lr)?, "evidence_ids": ids}))
         }
-        "llr" => Err(err(
-            "claim-specific likelihood models must be supplied by caller",
-        )),
-        _ => Err(err(format!("unknown op {op}"))),
+        "llr" => {
+            check_keys(input, &["claim_id"])?;
+            Err(err(
+                "claim-specific likelihood models must be supplied by caller",
+            ))
+        }
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

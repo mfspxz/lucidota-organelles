@@ -50,15 +50,31 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 }
 
 pub fn shannon_entropy_probs(probs: &[f64]) -> f64 {
-    -probs
+    let e = -probs
         .iter()
         .filter(|&&p| p > 0.0)
         .map(|p| p * p.log2())
-        .sum::<f64>()
+        .sum::<f64>();
+    if e == 0.0 {
+        0.0 // normalize -0.0
+    } else {
+        e
+    }
 }
+fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(err(format!("unknown field {k}")));
+    }
+    Ok(())
+}
+
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "entropy" => {
+            check_keys(input, &["observations", "is_distribution"])?;
             let xs = input["observations"]
                 .as_array()
                 .ok_or_else(|| err("observations array required"))?;
@@ -76,10 +92,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             let probs: Vec<f64> = if is_dist {
                 let p = f64_list(&input["observations"])?;
-                if p.iter().any(|&x| x < 0.0) || (p.iter().sum::<f64>() - 1.0).abs() > 1e-6 {
+                let sum: f64 = p.iter().sum();
+                if p.iter().any(|&x| x < 0.0) || (sum - 1.0).abs() > 1e-6 {
                     return Err(err("distribution must sum to 1"));
                 }
-                p
+                // Within-tolerance sums (e.g. 1.0000005) otherwise yield
+                // negative entropy; normalize to an exact distribution.
+                p.iter().map(|x| x / sum).collect()
             } else {
                 // Counter over JSON values (Python Counter parity: 1 == 1.0 == True).
                 fn key(x: &Value) -> String {
@@ -94,6 +113,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                                 let f = n.as_f64().unwrap_or(f64::NAN);
                                 if f == f.trunc() && f.abs() < 9.223_372_036_854_776e18 {
                                     format!("i:{}", f as i64)
+                                } else if f == f.trunc()
+                                    && (0.0..1.844_674_407_370_955_2e19).contains(&f)
+                                {
+                                    // 1e19 == 10000000000000000000 (Counter parity)
+                                    format!("u:{}", f as u64)
                                 } else {
                                     format!("f:{}", f.to_bits())
                                 }

@@ -66,6 +66,40 @@ fn params(input: &Value) -> Result<Params, OrganelleError> {
         eps: num_or(input, "eps", 1e-12)?,
     })
 }
+fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(err(format!("unknown field {k}")));
+    }
+    Ok(())
+}
+/// a*b/c with exponent splitting, for when b/c or a*(b/c) overflows
+/// but the true product is finite (e.g. 1e-308 * 1e308 / 1e-12 = 1e12).
+fn scaled_mul_div(a: f64, b: f64, c: f64) -> f64 {
+    fn decomp(v: f64) -> (f64, i32) {
+        let mut v = v.abs();
+        let mut adj = 0;
+        if v < f64::MIN_POSITIVE {
+            v *= 2f64.powi(64);
+            adj = -64;
+        }
+        let bits = v.to_bits();
+        let exp = ((bits >> 52) & 0x7ff) as i32 - 1023 + adj;
+        let mant = f64::from_bits((bits & !(0x7ff << 52)) | (1023 << 52));
+        (mant, exp)
+    }
+    if a == 0.0 || b == 0.0 {
+        return 0.0;
+    }
+    let (ma, ea) = decomp(a);
+    let (mb, eb) = decomp(b);
+    let (mc, ec) = decomp(c);
+    let e = ea + eb - ec;
+    let sign = a.signum() * b.signum() * c.signum();
+    sign * (ma * mb / mc) * 2f64.powi(e / 2) * 2f64.powi(e - e / 2)
+}
 pub fn step(u: f64, x: f64, y: f64, p: Params) -> Result<(f64, f64), OrganelleError> {
     if ![u, x, y, p.dt, p.gain, p.decay_x, p.decay_y, p.eps]
         .iter()
@@ -82,8 +116,22 @@ pub fn step(u: f64, x: f64, y: f64, p: Params) -> Result<(f64, f64), OrganelleEr
     if p.gain.abs() > 1e6 || p.decay_x.abs() > 1e6 || p.decay_y.abs() > 1e6 {
         return Err(err("gain/decay out of range"));
     }
-    let ratio = u / x.abs().max(p.eps);
-    let dy = p.gain * ratio - p.decay_y * y;
+    if p.dt == 0.0 {
+        return Ok((x + 0.0, y + 0.0)); // identity; 0 * inf terms are not NaN
+    }
+    let denom = x.abs().max(p.eps);
+    let ratio = u / denom;
+    let gain_term = if p.gain == 0.0 {
+        0.0
+    } else {
+        let direct = p.gain * ratio;
+        if direct.is_finite() {
+            direct
+        } else {
+            scaled_mul_div(p.gain, u, denom)
+        }
+    };
+    let dy = gain_term - p.decay_y * y;
     let dx = u - p.decay_x * x;
     let out = (x + p.dt * dx, y + p.dt * dy);
     if !out.0.is_finite() || !out.1.is_finite() {
@@ -92,13 +140,24 @@ pub fn step(u: f64, x: f64, y: f64, p: Params) -> Result<(f64, f64), OrganelleEr
     Ok(out)
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
-    let p = params(input)?;
     match op {
         "step" => {
+            check_keys(
+                input,
+                &["u", "x", "y", "dt", "gain", "decay_x", "decay_y", "eps"],
+            )?;
+            let p = params(input)?;
             let (x, y) = step(num(input, "u")?, num(input, "x")?, num(input, "y")?, p)?;
             Ok(serde_json::json!({"x": x, "y": y}))
         }
         "series" => {
+            check_keys(
+                input,
+                &[
+                    "inputs", "x0", "y0", "dt", "gain", "decay_x", "decay_y", "eps",
+                ],
+            )?;
+            let p = params(input)?;
             let inputs = f64_list(&input["inputs"])?;
             if inputs.len() > 100_000 {
                 return Err(err("inputs out of range"));
