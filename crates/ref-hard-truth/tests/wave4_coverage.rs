@@ -55,7 +55,11 @@ fn words_and_persona_label() {
 }
 #[test]
 fn lsm_score_identical_vectors_is_one() {
-    let r = handle_op("lsm_score", &json!({"a":{"x":0.5},"b":{"x":0.5}})).unwrap();
+    let r = handle_op(
+        "lsm_score",
+        &json!({"a":{"pronoun":0.5},"b":{"pronoun":0.5}}),
+    )
+    .unwrap();
     assert!((r["score"].as_f64().unwrap() - 1.0).abs() < 1e-6);
 }
 #[test]

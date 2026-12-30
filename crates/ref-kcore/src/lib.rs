@@ -15,6 +15,18 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+
 pub struct KCoreResult {
     pub core: Vec<u32>,
     pub hist: Vec<(u32, usize)>,
@@ -88,6 +100,7 @@ pub fn k_core(n: usize, edges: &[(usize, usize)]) -> KCoreResult {
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "k_core" => {
+            check_fields(input, &["n", "edges"])?;
             let n = input["n"].as_u64().ok_or_else(|| err("n required"))? as usize;
             if n > 1_000_000 {
                 return Err(err("n out of range"));
@@ -99,6 +112,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 return Err(err("edges out of range"));
             }
             let mut edges = Vec::new();
+            let mut seen: std::collections::HashSet<(usize, usize)> =
+                std::collections::HashSet::new();
             for e in raw_edges {
                 let a = e
                     .as_array()
@@ -106,7 +121,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .ok_or_else(|| err("edge must be [a,b]"))?;
                 match (a[0].as_u64(), a[1].as_u64()) {
                     (Some(x), Some(y)) if (x as usize) < n && (y as usize) < n => {
-                        edges.push((x as usize, y as usize))
+                        let (x, y) = (x as usize, y as usize);
+                        if x == y {
+                            return Err(err("self-loop edge rejected"));
+                        }
+                        if !seen.insert((x.min(y), x.max(y))) {
+                            return Err(err("duplicate edge rejected"));
+                        }
+                        edges.push((x, y))
                     }
                     _ => return Err(err("edge out of range")),
                 }

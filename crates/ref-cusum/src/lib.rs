@@ -14,6 +14,18 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+
 pub fn median(mut v: Vec<f64>) -> f64 {
     if v.is_empty() {
         return 0.0;
@@ -78,6 +90,43 @@ pub struct CusumAlarm {
 pub fn cusum(y: &[f64], cfg: &CusumConfig) -> Vec<CusumAlarm> {
     if y.len() < 2 {
         return vec![];
+    }
+    // direct-API guards: invalid config falls back to documented defaults
+    // (handle_op rejects instead); non-finite samples are replaced by the
+    // finite median so one bad sample cannot swallow or NaN the alarms
+    let d = CusumConfig::default();
+    let cfg_owned;
+    let cfg = if (cfg.k_sigma.is_finite() && cfg.k_sigma >= 0.0)
+        && (cfg.h_sigma.is_finite() && cfg.h_sigma > 0.0)
+    {
+        cfg
+    } else {
+        cfg_owned = CusumConfig {
+            k_sigma: if cfg.k_sigma.is_finite() && cfg.k_sigma >= 0.0 {
+                cfg.k_sigma
+            } else {
+                d.k_sigma
+            },
+            h_sigma: if cfg.h_sigma.is_finite() && cfg.h_sigma > 0.0 {
+                cfg.h_sigma
+            } else {
+                d.h_sigma
+            },
+            ..*cfg
+        };
+        &cfg_owned
+    };
+    if y.iter().any(|v| !v.is_finite()) {
+        let finite: Vec<f64> = y.iter().copied().filter(|v| v.is_finite()).collect();
+        if finite.len() < 2 {
+            return vec![];
+        }
+        let fill = median(finite);
+        let cleaned: Vec<f64> = y
+            .iter()
+            .map(|v| if v.is_finite() { *v } else { fill })
+            .collect();
+        return cusum(&cleaned, cfg);
     }
     // CUSUM in sigma units is scale-invariant; rescale extreme magnitudes
     // so diffs/medians cannot overflow to inf/NaN (huge) or fall under the
@@ -146,6 +195,16 @@ fn cusum_inner(y: &[f64], cfg: &CusumConfig) -> Vec<CusumAlarm> {
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "cusum" => {
+            check_fields(
+                input,
+                &[
+                    "series",
+                    "k_sigma",
+                    "h_sigma",
+                    "min_gap",
+                    "rebaseline_window",
+                ],
+            )?;
             let raw_series = input["series"]
                 .as_array()
                 .ok_or_else(|| err("series required"))?;
@@ -188,8 +247,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 min_gap: opt_usize("min_gap", d.min_gap)?,
                 rebaseline_window: opt_usize("rebaseline_window", d.rebaseline_window)?,
             };
-            if !(0.0..=1e6).contains(&cfg.k_sigma) || !(cfg.h_sigma > 0.0 && cfg.h_sigma <= 1e6) {
+            if !(0.0..=1e6).contains(&cfg.k_sigma)
+                || (cfg.k_sigma == 0.0 && cfg.k_sigma.is_sign_negative())
+                || !(cfg.h_sigma > 0.0 && cfg.h_sigma <= 1e6)
+            {
                 return Err(err("k_sigma must be in [0,1e6], h_sigma in (0,1e6]"));
+            }
+            if (1..=2).contains(&cfg.rebaseline_window) {
+                return Err(err("rebaseline_window must be 0 (disabled) or >= 3"));
             }
             let alarms = cusum(&y, &cfg);
             Ok(

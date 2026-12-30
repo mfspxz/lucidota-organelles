@@ -16,6 +16,18 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+
 pub const DAMPING: f64 = 0.85;
 pub const TOL: f64 = 1e-8;
 pub const MAX_ITERS: usize = 200;
@@ -138,15 +150,18 @@ pub fn ppr(n: usize, edges: &[(usize, usize)], seeds: &[usize]) -> PageRankResul
     pagerank_teleport(n, edges, &teleport, DAMPING)
 }
 pub fn top_k(scores: &[f64], k: usize) -> Vec<(usize, f64)> {
+    // direct-API guard: non-finite scores sanitize to 0.0 (never JSON null,
+    // never rank above finite scores); -0.0 canonicalizes to 0.0
+    let clean = |s: f64| if s.is_finite() { s + 0.0 } else { 0.0 };
     let mut idx: Vec<usize> = (0..scores.len()).collect();
     idx.sort_by(|&a, &b| {
-        scores[b]
-            .partial_cmp(&scores[a])
+        clean(scores[b])
+            .partial_cmp(&clean(scores[a]))
             .unwrap_or(std::cmp::Ordering::Equal)
             .then(a.cmp(&b))
     });
     idx.truncate(k);
-    idx.into_iter().map(|i| (i, scores[i])).collect()
+    idx.into_iter().map(|i| (i, clean(scores[i]))).collect()
 }
 fn parse_graph(input: &Value) -> Result<(usize, Vec<(usize, usize)>), OrganelleError> {
     let n = input["n"]
@@ -162,6 +177,7 @@ fn parse_graph(input: &Value) -> Result<(usize, Vec<(usize, usize)>), OrganelleE
         return Err(err("too many edges (max 100000)"));
     }
     let mut edges = Vec::new();
+    let mut seen: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
     for e in raw_edges {
         let a = e
             .as_array()
@@ -170,7 +186,11 @@ fn parse_graph(input: &Value) -> Result<(usize, Vec<(usize, usize)>), OrganelleE
         let (s, t) = (a[0].as_u64(), a[1].as_u64());
         match (s, t) {
             (Some(s), Some(t)) if (s as usize) < n && (t as usize) < n => {
-                edges.push((s as usize, t as usize))
+                let e = (s as usize, t as usize);
+                if !seen.insert(e) {
+                    return Err(err("duplicate directed edge rejected"));
+                }
+                edges.push(e)
             }
             _ => return Err(err("edge endpoint out of range")),
         }
@@ -181,6 +201,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     if !matches!(op, "pagerank" | "ppr") {
         return Err(OrganelleError::not_found(format!("unknown op {op}")));
     }
+    check_fields(
+        input,
+        match op {
+            "ppr" => &["n", "edges", "seeds"],
+            _ => &["n", "edges"],
+        },
+    )?;
     let (n, edges) = parse_graph(input)?;
     let r = match op {
         "pagerank" => pagerank(n, &edges),

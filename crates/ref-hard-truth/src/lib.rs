@@ -15,9 +15,11 @@ fn err(msg: impl Into<String>) -> OrganelleError {
 }
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("number array required"))?
-        .iter()
+    let arr = v.as_array().ok_or_else(|| err("number array required"))?;
+    if arr.len() > 100_000 {
+        return Err(err("number array too long (max 100000)"));
+    }
+    arr.iter()
         .map(|x| {
             x.as_f64()
                 .filter(|f| f.is_finite())
@@ -54,7 +56,7 @@ fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
     v.as_array()
         .ok_or_else(|| err("matrix (array of number arrays) required"))?
         .iter()
-        .map(|r| f64_list(r))
+        .map(f64_list)
         .collect()
 }
 #[allow(dead_code)]
@@ -71,10 +73,24 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key]
+    let t = input[key]
         .as_str()
-        .map(String::from)
-        .ok_or_else(|| err(format!("{key} required (string)")))
+        .ok_or_else(|| err(format!("{key} required (string)")))?;
+    if t.chars().count() > 100_000 {
+        return Err(err(format!("{key} too long (max 100000 chars)")));
+    }
+    Ok(String::from(t))
+}
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
 }
 
 use sha2::{Digest, Sha256};
@@ -326,6 +342,18 @@ fn persona_count(text: &str, alts: &[&str]) -> i64 {
     n
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    check_fields(
+        input,
+        match op {
+            "words" | "lsm_vector" | "stable_hash" | "persona_label" | "parse_vector"
+            | "parse_iso" => &["text"],
+            "lsm_score" => &["a", "b"],
+            "stylometry" => &["text", "dim"],
+            "train_hinge" => &["samples", "epochs"],
+            "softmax" => &["scores"],
+            _ => return Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        },
+    )?;
     match op {
         "words" => Ok(serde_json::json!({"words": words(&text_of(input, "text")?)})),
         "lsm_vector" => {
@@ -336,11 +364,36 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"vector": Value::Object(map)}))
         }
         "lsm_score" => {
+            let a = input["a"]
+                .as_object()
+                .ok_or_else(|| err("a (category object) required"))?;
+            let b = input["b"]
+                .as_object()
+                .ok_or_else(|| err("b (category object) required"))?;
+            let cats: Vec<&str> = CATS.iter().map(|(c, _)| *c).collect();
+            if a.is_empty()
+                || a.len() != b.len()
+                || a.keys()
+                    .any(|k| !cats.contains(&k.as_str()) || !b.contains_key(k))
+            {
+                return Err(err(
+                    "a and b must carry the same non-empty set of known categories",
+                ));
+            }
             let mut detail = serde_json::Map::new();
             let mut vals = Vec::new();
             for (cat, _) in CATS {
-                let av = input["a"][cat].as_f64().unwrap_or(0.0);
-                let bv = input["b"][cat].as_f64().unwrap_or(0.0);
+                let (Some(av), Some(bv)) = (a.get(cat), b.get(cat)) else {
+                    continue;
+                };
+                let av = av
+                    .as_f64()
+                    .filter(|v| v.is_finite() && (0.0..=1.0).contains(v) && !v.is_sign_negative())
+                    .ok_or_else(|| err("category values must be numbers in [0,1]"))?;
+                let bv = bv
+                    .as_f64()
+                    .filter(|v| v.is_finite() && (0.0..=1.0).contains(v) && !v.is_sign_negative())
+                    .ok_or_else(|| err("category values must be numbers in [0,1]"))?;
                 let s = (1.0 - (av - bv).abs() / (av + bv + 1e-6)).clamp(0.0, 1.0);
                 detail.insert(cat.into(), serde_json::json!(py_round(s, 6)));
                 vals.push(s);
@@ -352,9 +405,18 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "stable_hash" => Ok(serde_json::json!({"hash":
             stable_hash(&text_of(input, "text")?)})),
-        "stylometry" => Ok(serde_json::json!({"features": stylometry(
-            &text_of(input, "text")?,
-            input["dim"].as_i64().unwrap_or(96) as usize)?})),
+        "stylometry" => {
+            let dim = match input.get("dim") {
+                None => 96usize,
+                Some(v) => v
+                    .as_u64()
+                    .filter(|d| (1..=100_000).contains(d))
+                    .map(|d| d as usize)
+                    .ok_or_else(|| err("dim must be an integer in 1..=100000"))?,
+            };
+            Ok(serde_json::json!({"features": stylometry(
+                &text_of(input, "text")?, dim)?}))
+        }
         "persona_label" => {
             let text = text_of(input, "text")?;
             let patterns: [(&str, &[&str]); 6] = [
@@ -382,17 +444,36 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let samples = input["samples"]
                 .as_array()
                 .ok_or_else(|| err("samples required"))?;
-            let epochs = input["epochs"].as_i64().unwrap_or(5);
+            if samples.is_empty() || samples.len() > 10_000 {
+                return Err(err("samples must contain 1..=10000 entries"));
+            }
+            let epochs = match input.get("epochs") {
+                None => 5usize,
+                Some(v) => v
+                    .as_u64()
+                    .filter(|e| *e <= 100_000)
+                    .map(|e| e as usize)
+                    .ok_or_else(|| err("epochs must be an integer in 0..=100000"))?,
+            };
+            if epochs.saturating_mul(samples.len()) > 2_000_000 {
+                return Err(err("epochs*samples work cap exceeded (max 2000000)"));
+            }
+            for s in samples {
+                check_fields(s, &["text", "label"])?;
+                text_of(s, "text")?;
+                let label = s["label"]
+                    .as_str()
+                    .ok_or_else(|| err("sample label required (string)"))?;
+                if label.is_empty() || label.trim() != label || label.chars().count() > 4096 {
+                    return Err(err("sample label must be non-empty and unpadded"));
+                }
+            }
             let mut labels: Vec<String> = samples
                 .iter()
                 .filter_map(|s| s["label"].as_str().map(String::from))
                 .collect();
             labels.sort();
             labels.dedup();
-            if labels.is_empty() {
-                return Ok(serde_json::json!({"labels": [],
-                    "weights": [], "mu_sigma": vec![0.0; 96] }));
-            }
             let x: Vec<Vec<f64>> = samples
                 .iter()
                 .map(|s| stylometry(s["text"].as_str().unwrap_or(""), 96))
@@ -422,12 +503,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         continue;
                     };
                     let yi = labels.iter().position(|l| l == label).unwrap();
-                    for ci in 0..labels.len() {
+                    for (ci, wci) in w.iter_mut().enumerate() {
                         let y = if ci == yi { 1.0 } else { -1.0 };
-                        let margin = y * w[ci].iter().zip(row).map(|(a, b)| a * b).sum::<f64>();
+                        let margin = y * wci.iter().zip(row).map(|(a, b)| a * b).sum::<f64>();
                         if margin < 1.0 {
-                            for j in 0..dim {
-                                w[ci][j] += 0.03 * y * row[j];
+                            for (wj, rj) in wci.iter_mut().zip(row) {
+                                *wj += 0.03 * y * rj;
                             }
                         }
                     }
@@ -461,7 +542,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let parsed: Result<Vec<f64>, _> =
                 s.split(',').map(|p| p.trim().parse::<f64>()).collect();
             Ok(serde_json::json!({"vector": match parsed {
-                Ok(v) => serde_json::json!(v), Err(_) => Value::Null }}))
+                Ok(v) if v.iter().all(|x| x.is_finite()) => serde_json::json!(v),
+                _ => Value::Null }}))
         }
         "parse_iso" => {
             // datetime.fromisoformat subset -> epoch seconds (UTC default)
@@ -479,7 +561,31 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .split('-')
                     .map(|p| p.parse().ok())
                     .collect::<Option<_>>()?;
-                if d.len() != 3 {
+                if d.len() != 3
+                    || date
+                        .split('-')
+                        .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
+                    || !(1..=9999).contains(&d[0])
+                    || !(1..=12).contains(&d[1])
+                {
+                    return None;
+                }
+                let leap = (d[0] % 4 == 0 && d[0] % 100 != 0) || d[0] % 400 == 0;
+                let dim = [
+                    31,
+                    if leap { 29 } else { 28 },
+                    31,
+                    30,
+                    31,
+                    30,
+                    31,
+                    31,
+                    30,
+                    31,
+                    30,
+                    31,
+                ][(d[1] - 1) as usize];
+                if d[2] < 1 || d[2] > dim {
                     return None;
                 }
                 let (time, offset) = match rest.rfind(['+', '-']) {
@@ -493,15 +599,35 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 if t.len() < 2 || t.len() > 3 {
                     return None;
                 }
+                if t[0].fract() != 0.0
+                    || t[1].fract() != 0.0
+                    || !(0.0..24.0).contains(&t[0])
+                    || !(0.0..60.0).contains(&t[1])
+                    || t.get(2).is_some_and(|s| !(0.0..60.0).contains(s))
+                {
+                    return None;
+                }
                 let sign = if offset.starts_with('-') { -1.0 } else { 1.0 };
                 let off: Vec<f64> = offset[1..]
                     .split(':')
                     .map(|p| p.parse().ok())
                     .collect::<Option<_>>()?;
+                if off.is_empty()
+                    || off.len() > 3
+                    || off.iter().any(|v| v.fract() != 0.0 || *v < 0.0)
+                    || off[0] > 23.0
+                    || off.get(1).is_some_and(|v| *v > 59.0)
+                    || off.get(2).is_some_and(|v| *v > 59.0)
+                {
+                    return None;
+                }
                 let offset_secs = sign
                     * (off[0] * 3600.0
                         + off.get(1).copied().unwrap_or(0.0) * 60.0
                         + off.get(2).copied().unwrap_or(0.0));
+                if offset_secs.abs() >= 86400.0 {
+                    return None;
+                }
                 // days from civil (Howard Hinnant)
                 let (mut y, m, dd) = (d[0], d[1], d[2]);
                 if m <= 2 {
@@ -523,7 +649,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             };
             Ok(serde_json::json!({"epoch": parse(&s)}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

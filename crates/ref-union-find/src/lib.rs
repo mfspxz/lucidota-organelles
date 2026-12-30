@@ -14,6 +14,18 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+
 use std::collections::HashMap;
 pub struct UnionFind {
     parent: Vec<usize>,
@@ -152,6 +164,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     if !matches!(op, "cluster" | "components") {
         return Err(OrganelleError::not_found(format!("unknown op {op}")));
     }
+    check_fields(
+        input,
+        match op {
+            "cluster" => &["n", "pairs", "threshold"],
+            _ => &["n", "edges"],
+        },
+    )?;
     let n = parse_n(input)?;
     match op {
         "cluster" => {
@@ -166,6 +185,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 return Err(err("too many pairs (max 100000)"));
             }
             let mut pairs = Vec::new();
+            let mut seen: std::collections::HashSet<(usize, usize)> =
+                std::collections::HashSet::new();
             for p in raw_pairs {
                 let a = p
                     .as_array()
@@ -175,7 +196,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     (Some(x), Some(y), Some(s))
                         if (x as usize) < n && (y as usize) < n && s.is_finite() =>
                     {
-                        pairs.push((x as usize, y as usize, s))
+                        let (x, y) = (x as usize, y as usize);
+                        if x == y {
+                            return Err(err("self-pair rejected"));
+                        }
+                        if !seen.insert((x.min(y), x.max(y))) {
+                            return Err(err("duplicate pair rejected"));
+                        }
+                        pairs.push((x, y, s))
                     }
                     _ => return Err(err("pair out of range")),
                 }
@@ -191,6 +219,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 return Err(err("too many edges (max 100000)"));
             }
             let mut edges = Vec::new();
+            let mut seen: std::collections::HashSet<(usize, usize)> =
+                std::collections::HashSet::new();
             for e in raw_edges {
                 let a = e
                     .as_array()
@@ -198,7 +228,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .ok_or_else(|| err("edge must be [a,b]"))?;
                 match (a[0].as_u64(), a[1].as_u64()) {
                     (Some(x), Some(y)) if (x as usize) < n && (y as usize) < n => {
-                        edges.push((x as usize, y as usize))
+                        let (x, y) = (x as usize, y as usize);
+                        if x == y {
+                            return Err(err("self-edge rejected"));
+                        }
+                        if !seen.insert((x.min(y), x.max(y))) {
+                            return Err(err("duplicate edge rejected"));
+                        }
+                        edges.push((x, y))
                     }
                     _ => return Err(err("edge out of range")),
                 }

@@ -13,6 +13,22 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+
+fn valid_id(s: &str) -> bool {
+    !s.is_empty() && s.trim() == s && s.chars().count() <= 4096
+}
+
 use std::collections::{HashMap, HashSet};
 pub fn rrf_fuse(lists: &[Vec<String>], k: f64) -> Vec<(String, f64)> {
     // direct-API guard: non-finite/negative k would yield inf/NaN scores;
@@ -62,25 +78,38 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
     arr.iter()
         .map(|x| {
             x.as_str()
-                .filter(|s| s.chars().count() <= 4096)
+                .filter(|s| valid_id(s))
                 .map(|s| s.to_string())
-                .ok_or_else(|| err("expected string (max 4096 chars)"))
+                .ok_or_else(|| err("expected non-empty unpadded string (max 4096 chars)"))
         })
         .collect()
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "rrf" => {
+            check_fields(input, &["lists", "k"])?;
             let raw_lists = input["lists"]
                 .as_array()
                 .ok_or_else(|| err("lists required"))?;
             if raw_lists.len() > 10_000 {
                 return Err(err("too many lists (max 10000)"));
             }
+            // cumulative cap checked on raw lengths before allocating strings
+            if raw_lists
+                .iter()
+                .map(|l| l.as_array().map_or(0, |a| a.len()))
+                .sum::<usize>()
+                > 1_000_000
+            {
+                return Err(err("too many entries (max 1000000)"));
+            }
             let lists: Vec<Vec<String>> =
                 raw_lists.iter().map(str_list).collect::<Result<_, _>>()?;
-            if lists.iter().map(|l| l.len()).sum::<usize>() > 1_000_000 {
-                return Err(err("too many entries (max 1000000)"));
+            for list in &lists {
+                let mut seen: HashSet<&str> = HashSet::new();
+                if list.iter().any(|id| !seen.insert(id.as_str())) {
+                    return Err(err("duplicate id within one list"));
+                }
             }
             // absent k defaults to 60; present-but-mistyped k is rejected,
             // not silently defaulted
@@ -88,23 +117,26 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 None => 60.0,
                 Some(v) => v.as_f64().ok_or_else(|| err("k must be a number"))?,
             };
-            if !k.is_finite() || k < 0.0 {
+            if !k.is_finite() || k < 0.0 || (k == 0.0 && k.is_sign_negative()) {
                 return Err(err("k must be finite >= 0"));
             }
             Ok(serde_json::json!({"fused": rrf_fuse(&lists, k).iter()
                 .map(|(id, s)| serde_json::json!({"id": id, "score": s})).collect::<Vec<_>>()}))
         }
         "dedup" => {
+            check_fields(input, &["ranking", "groups"])?;
             let ranking = str_list(&input["ranking"])?;
             let groups = input["groups"]
                 .as_object()
                 .ok_or_else(|| err("groups (id->group) required"))?;
             if groups.len() > 100_000
                 || groups
-                    .values()
-                    .any(|g| g.as_str().is_none_or(|s| s.chars().count() > 4096))
+                    .iter()
+                    .any(|(id, g)| !valid_id(id) || g.as_str().is_none_or(|s| !valid_id(s)))
             {
-                return Err(err("groups must map id->group string (max 100000)"));
+                return Err(err(
+                    "groups must map unpadded id->unpadded group string (max 100000)",
+                ));
             }
             let out = dedup_ranking(&ranking, |id| {
                 groups
