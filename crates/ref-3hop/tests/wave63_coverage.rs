@@ -90,7 +90,7 @@ fn candidate_work_budget_rejected_not_unbounded() {
     let n = layer * 4;
     let mut types = Vec::new();
     for i in 0..n {
-        types.push(if (i / layer) % 2 == 0 {
+        types.push(if (i / layer).is_multiple_of(2) {
             "file"
         } else {
             "dependency"
