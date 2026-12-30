@@ -14,12 +14,22 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 #[allow(dead_code)]
+fn exact(v: &Value) -> Option<f64> {
+    // Integer magnitude compared before f64 conversion (>2^53 rounds).
+    if let Some(u) = v.as_u64() {
+        return (u <= 9_007_199_254_740_992).then_some(u as f64);
+    }
+    if let Some(i) = v.as_i64() {
+        return (i.unsigned_abs() <= 9_007_199_254_740_992).then_some(i as f64);
+    }
+    v.as_f64()
+}
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
         .ok_or_else(|| err("number array required"))?
         .iter()
         .map(|x| {
-            x.as_f64()
+            exact(x)
                 .filter(|f| f.is_finite())
                 .ok_or_else(|| err("finite numbers required"))
         })
@@ -27,8 +37,7 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
-        .as_f64()
+    exact(&input[key])
         .filter(|f| f.is_finite())
         .ok_or_else(|| err(format!("{key} required (finite number)")))
 }
@@ -77,10 +86,25 @@ fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
         .ok_or_else(|| err(format!("{key} required (string)")))
 }
 #[allow(dead_code)]
+fn scaled_dot(a: &[f64], b: &[f64]) -> f64 {
+    let direct: f64 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+    if direct.is_finite() {
+        return direct;
+    }
+    // Terms overflowed (inf + -inf = NaN) although the dot is finite:
+    // rescale both sides by max magnitude. Genuine overflow stays
+    // non-finite for callers to reject.
+    let sa = a.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    let sb = b.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    if sa > 0.0 && sb > 0.0 && sa.is_finite() && sb.is_finite() {
+        let s: f64 = a.iter().zip(b).map(|(x, y)| (x / sa) * (y / sb)).sum();
+        s * sa * sb
+    } else {
+        direct
+    }
+}
 fn matvec(w: &[Vec<f64>], x: &[f64]) -> Vec<f64> {
-    w.iter()
-        .map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum())
-        .collect()
+    w.iter().map(|row| scaled_dot(row, x)).collect()
 }
 #[allow(dead_code)]
 fn matmul(a: &[Vec<f64>], b: &[Vec<f64>]) -> Vec<Vec<f64>> {
@@ -100,11 +124,21 @@ fn transpose(a: &[Vec<f64>]) -> Vec<Vec<f64>> {
 }
 #[allow(dead_code)]
 fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
+    scaled_dot(a, b)
 }
 #[allow(dead_code)]
 fn norm(a: &[f64]) -> f64 {
-    dot(a, a).sqrt()
+    // Hypot-style scaling: sqrt(2)*1e308 is finite although the
+    // sum of squares overflows.
+    let scale = a.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    if scale == 0.0 || !scale.is_finite() {
+        return scale;
+    }
+    scale
+        * a.iter()
+            .map(|v| (v / scale) * (v / scale))
+            .sum::<f64>()
+            .sqrt()
 }
 
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
@@ -113,7 +147,7 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err("unknown field"));
         }
     }
     Ok(())
@@ -183,6 +217,28 @@ fn cell_of(input: &Value) -> Result<Cell, OrganelleError> {
     }
     if hidden > MAX_HIDDEN_SIZE {
         return Err(err(format!("hidden_size exceeds cap of {MAX_HIDDEN_SIZE}")));
+    }
+    // Borrowed shape cap before converting any matrix in full.
+    let shape_ok = |key: &str, rows: i64, cols: i64| -> bool {
+        match w[key].as_array() {
+            Some(a) => {
+                a.len() as i64 == rows
+                    && a.iter()
+                        .all(|r| r.as_array().is_some_and(|r| r.len() as i64 == cols))
+            }
+            None => false,
+        }
+    };
+    let vec_ok =
+        |key: &str, len: i64| -> bool { w[key].as_array().is_some_and(|a| a.len() as i64 == len) };
+    if !shape_ok("Wx_f", hidden, hidden)
+        || !shape_ok("WI_f", hidden, inp)
+        || !shape_ok("Wx_tau", hidden, hidden)
+        || !shape_ok("WI_tau", hidden, inp)
+        || !vec_ok("b_tau", hidden)
+        || (w.get("A").is_some() && !vec_ok("A", hidden))
+    {
+        return Err(err("weights shape incompatible with hidden/input size"));
     }
     let attractor = if w.get("A").is_some() {
         f64_list(&w["A"])?
@@ -277,6 +333,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "step" => {
             check_fields(input, &["x", "I", "dt", "max_sub_dt", "weights"])?;
+            // Optionals first: mistyped dt/max_sub_dt masked by weights.
+            num(input, "dt")?;
+            num_or(input, "max_sub_dt", 0.1)?;
             let cell = cell_of(input)?;
             let x = cell_step(
                 &cell,
@@ -292,11 +351,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "sequence" => {
             check_fields(input, &["sequence", "weights", "x0", "dt_scale"])?;
-            let cell = cell_of(input)?;
             let dt_scale = num_or(input, "dt_scale", 1.0 / 3600.0)?;
             if dt_scale <= 0.0 {
                 return Err(err("dt_scale must be > 0"));
             }
+            let cell = cell_of(input)?;
             let hidden = cell.b_f.len();
             let mut x = if input.get("x0").is_some() {
                 f64_list(&input["x0"])?
@@ -310,6 +369,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .ok_or_else(|| err("sequence [[t, I],...] required"))?;
             if seq.len() > 100_000 {
                 return Err(err("sequence exceeds 100000 items"));
+            }
+            // Work budget: items x hidden x (hidden+input) matvec
+            // terms (sub-steps multiply further, capped separately).
+            let work =
+                (seq.len() as u128) * (hidden as u128) * ((hidden + cell.wi_f[0].len()) as u128);
+            if work > 10_000_000 {
+                return Err(err("sequence work exceeds 10000000"));
             }
             for item in seq {
                 let pair = item
@@ -341,6 +407,20 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if text.chars().count() > 1_000_000 {
                 return Err(err("text exceeds 1000000 chars"));
             }
+            // Seed (identity) first and bounded: it was uncapped and
+            // masked by an out-of-range dim.
+            let seed = match input.get("seed") {
+                None => "ltc-fh",
+                Some(v) => {
+                    let s = v.as_str().ok_or_else(|| err("seed must be a string"))?;
+                    if s.chars().count() > 4096
+                        || s.chars().any(|c| (c as u32) < 32 || (c as u32) == 127)
+                    {
+                        return Err(err("seed must be <= 4096 chars, no control characters"));
+                    }
+                    s
+                }
+            };
             let dim = match input.get("dim") {
                 None => 32,
                 Some(v) => v.as_i64().ok_or_else(|| err("dim must be an integer"))?,
@@ -353,10 +433,6 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     "feature dimension exceeds cap of {MAX_FEATURE_DIM}"
                 )));
             }
-            let seed = match input.get("seed") {
-                None => "ltc-fh",
-                Some(v) => v.as_str().ok_or_else(|| err("seed must be a string"))?,
-            };
             let raw = Sha256::digest(format!("{seed}:{text}").as_bytes());
             let repeats = ((dim * 2) as f64 / raw.len() as f64).ceil() as usize;
             let padded: Vec<u8> = raw
@@ -382,13 +458,24 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "evidence_intensity" => {
             check_fields(input, &["states"])?;
-            let states = matrix(&input["states"])?;
-            if states.len() > 100_000 {
+            // Borrowed shape caps before converting every element.
+            let raw = input["states"]
+                .as_array()
+                .ok_or_else(|| err("matrix (array of number arrays) required"))?;
+            if raw.len() > 100_000 {
                 return Err(err("states exceed 100000 rows"));
             }
-            if states.iter().map(|s| s.len()).sum::<usize>() > 1_000_000 {
-                return Err(err("states exceed 1000000 elements"));
+            let mut elements = 0usize;
+            for r in raw {
+                let row = r
+                    .as_array()
+                    .ok_or_else(|| err("matrix (array of number arrays) required"))?;
+                elements += row.len();
+                if elements > 1_000_000 {
+                    return Err(err("states exceed 1000000 elements"));
+                }
             }
+            let states = matrix(&input["states"])?;
             if !states.is_empty()
                 && (states[0].is_empty() || states.iter().any(|s| s.len() != states[0].len()))
             {
@@ -413,12 +500,41 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if states.len() >= 2 {
                 let (na, nb) = (norms[0], norms[norms.len() - 1]);
                 if na > 0.0 && nb > 0.0 {
-                    let cos =
-                        (dot(&states[0], &states[states.len() - 1]) / (na * nb)).clamp(-1.0, 1.0);
+                    let cos = {
+                        let denom = na * nb;
+                        let raw = if denom.is_finite() && denom > 0.0 {
+                            dot(&states[0], &states[states.len() - 1]) / denom
+                        } else {
+                            // na*nb overflowed: normalize each side first.
+                            let a: Vec<f64> = states[0].iter().map(|v| v / na).collect();
+                            let b: Vec<f64> =
+                                states[states.len() - 1].iter().map(|v| v / nb).collect();
+                            dot(&a, &b)
+                        };
+                        // Snap rounding at the poles (drift 2.0, not
+                        // 1.9999999999999998, for opposite states).
+                        let c = raw.clamp(-1.0, 1.0);
+                        if c > 1.0 - 1e-12 {
+                            1.0
+                        } else if c < -1.0 + 1e-12 {
+                            -1.0
+                        } else {
+                            c
+                        }
+                    };
                     drift = 1.0 - cos;
                 }
             }
-            let mean_norm = norms.iter().sum::<f64>() / norms.len() as f64;
+            // Scaled mean: sum of norms can overflow although the
+            // mean is finite.
+            let mean_norm = {
+                let direct: f64 = norms.iter().sum();
+                if direct.is_finite() {
+                    direct / norms.len() as f64
+                } else {
+                    norms.iter().map(|v| v / norms.len() as f64).sum()
+                }
+            };
             if !mean_norm.is_finite() || !drift.is_finite() {
                 return Err(err("evidence intensity not finite"));
             }
@@ -427,7 +543,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "drift": nz(drift), "peak_norm": nz(norms[peak_idx]),
                 "peak_idx": peak_idx}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found("unknown op".to_string())),
     }
 }
 
@@ -442,35 +558,35 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "step".to_string(),
                 description: "LTCCell step, explicit weights".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["x", "I", "dt", "weights"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x","I","dt","weights"],"properties":{"x":{"type":"array"},"I":{"type":"array"},"dt":{"type":"number"},"max_sub_dt":{"type":"number"},"weights":{"type":"object"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "sequence".to_string(),
                 description: "LTCSequence run, explicit weights".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["sequence", "weights"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["sequence","weights"],"properties":{"sequence":{"type":"array","maxItems":100000},"weights":{"type":"object"},"x0":{"type":"array"},"dt_scale":{"type":"number"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "feature_hash".to_string(),
                 description: "SHA256 feature hash vector".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["text"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string"},"dim":{"type":"integer"},"seed":{"type":"string"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "evidence_intensity".to_string(),
                 description: "State trajectory intensity".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["states"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["states"],"properties":{"states":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "constants".to_string(),
                 description: "Caps constants".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":[]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{}}),
                 mutation_class: None,
                 required_capability: None,
             },

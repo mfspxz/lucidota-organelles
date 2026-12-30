@@ -63,8 +63,10 @@ fn vacuous_series_not_null() {
 }
 #[test]
 fn overflow_and_bruteforce_work_capped() {
-    let v = handle_op("pelt", &json!({"series":vec![1e308;20],"penalty":10.0}));
-    assert!(v.is_err(), "squares overflow inf/NaN null: {v:?}");
+    // Wave81: constant huge series cost 0 is finite; the old assertion
+    // encoded the prefix-square overflow defect (scaled segmentation).
+    let v = handle_op("pelt", &json!({"series":vec![1e308;20],"penalty":10.0})).unwrap();
+    assert_eq!(v["total_cost"], 0.0);
     let v = handle_op("pelt", &json!({"series":[0.0,1e308,0.0,1e308,0.0,1e308]}));
     assert!(v.is_err(), "bic sigma overflow: {v:?}");
     // Bruteforce is O(n^2): 100k series was ~10^10 candidate evaluations.

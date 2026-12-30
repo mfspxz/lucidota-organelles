@@ -99,8 +99,12 @@ fn evidence_ragged_overflow_capped() {
         handle_op("evidence_intensity", &json!({"states":[[1.0,0.0],[1.0]]})).is_err(),
         "ragged zip truncation"
     );
-    let v = handle_op("evidence_intensity", &json!({"states":[[1e308,1e308]]}));
-    assert!(v.is_err(), "norm overflow to inf/null: {v:?}");
+    // Wave81: norm sqrt(2)*1e308 is finite; the old assertion encoded
+    // the dot-product overflow defect. Genuine overflow still rejected
+    // via a state whose norm exceeds f64 range.
+    let v = handle_op("evidence_intensity", &json!({"states":[[1e308,1e308]]})).unwrap();
+    assert!(v["peak_norm"].as_f64().unwrap().is_finite());
+    assert!(handle_op("evidence_intensity", &json!({"states":[[1.7e308,1.7e308]]})).is_err());
     let many = vec![vec![0.0]; 100_001];
     assert!(handle_op("evidence_intensity", &json!({"states":many})).is_err());
     assert!(

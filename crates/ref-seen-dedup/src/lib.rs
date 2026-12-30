@@ -168,12 +168,26 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err("unknown field"));
         }
     }
     Ok(())
 }
 
+fn url_text(input: &Value, key: &str) -> Result<String, OrganelleError> {
+    let t = capped_text(input, key)?;
+    // Pinned trim-normalization: outer padding is trimmed by
+    // normalize_url; internal spaces/controls are rejected.
+    if t.trim()
+        .chars()
+        .any(|c| (c as u32) < 32 || (c as u32) == 127 || c == ' ')
+    {
+        return Err(err(format!(
+            "{key} must not contain spaces or control characters"
+        )));
+    }
+    Ok(t)
+}
 fn capped_text(input: &Value, key: &str) -> Result<String, OrganelleError> {
     let t = text_of(input, key)?;
     if t.chars().count() > 1_000_000 {
@@ -182,11 +196,17 @@ fn capped_text(input: &Value, key: &str) -> Result<String, OrganelleError> {
     Ok(t)
 }
 fn clean_id(id: &str) -> Result<String, OrganelleError> {
-    // Arbitrary string ids are pre-existing check semantics; only
-    // blank/padded identities are rejected, and 64-hex ids are
-    // case-canonicalized.
-    if id.trim().is_empty() || id.trim() != id {
-        return Err(err("id must be non-blank unpadded"));
+    // Arbitrary string ids are pre-existing check semantics; blank/
+    // padded identities are rejected and 64-hex ids case-canonicalized.
+    // Identities are bounded (4096/no-control) like every other crate.
+    if id.trim().is_empty()
+        || id.trim() != id
+        || id.chars().count() > 4096
+        || id.chars().any(|c| (c as u32) < 32 || (c as u32) == 127)
+    {
+        return Err(err(
+            "id must be non-blank unpadded, <= 4096 chars, no control characters",
+        ));
     }
     if is_valid_id(id) {
         Ok(id.to_lowercase())
@@ -225,12 +245,18 @@ fn normalize_url(raw: &str) -> String {
         return s.to_string();
     }
     let authority = authority.to_lowercase();
-    let authority = if (scheme == "http" && authority.ends_with(":80"))
-        || (scheme == "https" && authority.ends_with(":443"))
-    {
-        authority.rsplit_once(':').unwrap().0.to_string()
-    } else {
-        authority
+    // Default port dropped including leading-zero forms (:080/:0443),
+    // which previously canonicalized to a different identity.
+    let authority = match authority.rsplit_once(':') {
+        Some((host, port))
+            if !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit())
+                && ((scheme == "http" && port.parse::<u64>() == Ok(80))
+                    || (scheme == "https" && port.parse::<u64>() == Ok(443))) =>
+        {
+            host.to_string()
+        }
+        _ => authority,
     };
     const DROP: [&str; 10] = [
         "utm_source",
@@ -248,7 +274,7 @@ fn normalize_url(raw: &str) -> String {
     if let Some(q) = query {
         for pair in q.split('&').filter(|p| !p.is_empty()) {
             let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-            if !DROP.contains(&k) {
+            if !DROP.contains(&k.to_lowercase().as_str()) {
                 kept.push((k.to_string(), v.to_string()));
             }
         }
@@ -288,7 +314,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "normalize_url" => {
             check_fields(input, &["url"])?;
-            Ok(serde_json::json!({"url": normalize_url(&capped_text(input, "url")?)}))
+            Ok(serde_json::json!({"url": normalize_url(&url_text(input, "url")?)}))
         }
         "item_id" => {
             check_fields(input, &["title", "url", "summary"])?;
@@ -298,26 +324,21 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "{{\"summary\":{},\"title\":{},\"url\":{}}}",
                 json_escape(capped_text(input, "summary")?.trim()),
                 json_escape(capped_text(input, "title")?.trim()),
-                json_escape(&normalize_url(&capped_text(input, "url")?))
+                json_escape(&normalize_url(&url_text(input, "url")?))
             );
             // content_hash: first 32 bytes of blake2b-512 hex.
             let digest = blake2b(64, canon.as_bytes());
             let id: String = digest[..32].iter().map(|b| format!("{b:02x}")).collect();
             Ok(serde_json::json!({"id": id, "canonical": canon,
-                "url": normalize_url(&capped_text(input, "url")?)}))
+                "url": normalize_url(&url_text(input, "url")?)}))
         }
         "triple_id" => {
             check_fields(
                 input,
                 &["subject", "verb", "object", "valid_from", "valid_to"],
             )?;
-            let ident = |key: &str| -> Result<String, OrganelleError> {
-                let t = capped_text(input, key)?;
-                if t.trim().is_empty() || t.trim() != t {
-                    return Err(err(format!("{key} must be non-blank unpadded")));
-                }
-                Ok(t)
-            };
+            // Optionals first: mistyped validity window was masked by
+            // malformed identity fields.
             let valid_from = match input.get("valid_from") {
                 None => 0,
                 Some(v) => v
@@ -329,6 +350,19 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 Some(v) => v
                     .as_i64()
                     .ok_or_else(|| err("valid_to must be an integer"))?,
+            };
+            let ident = |key: &str| -> Result<String, OrganelleError> {
+                let t = capped_text(input, key)?;
+                if t.trim().is_empty()
+                    || t.trim() != t
+                    || t.chars().count() > 4096
+                    || t.chars().any(|c| (c as u32) < 32 || (c as u32) == 127)
+                {
+                    return Err(err(format!(
+                        "{key} must be non-blank unpadded, <= 4096 chars, no control characters"
+                    )));
+                }
+                Ok(t)
             };
             if valid_from > valid_to {
                 return Err(err("valid_from must be <= valid_to"));
@@ -354,6 +388,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 },
             };
             let text = text_of(input, "text")?;
+            // Line cap existed but total size was unbounded (100k lines
+            // of arbitrary length). 100k 64-hex ids need ~6.5M chars.
+            if text.chars().count() > 10_000_000 {
+                return Err(err("seen-set text exceeds 10000000 chars"));
+            }
             if text.lines().count() > 100_000 {
                 return Err(err("seen-set text exceeds 100000 lines"));
             }
@@ -385,14 +424,37 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "check" => {
             check_fields(input, &["seen", "ids"])?;
-            let seen_raw = match input.get("seen") {
-                None => Vec::new(),
-                Some(v) => str_list(v)?,
+            // ids shape first (mistyped ids were masked by malformed
+            // seen), then a borrowed total-identity budget before any
+            // string is cloned.
+            let ids_arr = input["ids"]
+                .as_array()
+                .ok_or_else(|| err("ids must be a string array"))?;
+            let seen_arr = match input.get("seen") {
+                None => None,
+                Some(v) => Some(
+                    v.as_array()
+                        .ok_or_else(|| err("seen must be a string array"))?,
+                ),
             };
-            let ids_raw = str_list(&input["ids"])?;
-            if seen_raw.len() > 100_000 || ids_raw.len() > 100_000 {
+            if ids_arr.len() > 100_000 || seen_arr.map_or(0, |a| a.len()) > 100_000 {
                 return Err(err("seen/ids exceed 100000 entries"));
             }
+            let mut total_chars = 0usize;
+            for v in seen_arr.iter().flat_map(|a| a.iter()).chain(ids_arr) {
+                let s = v.as_str().ok_or_else(|| err("seen/ids must be strings"))?;
+                total_chars += s.chars().count();
+                if total_chars > 1_000_000 {
+                    return Err(err("seen/ids identity chars exceed 1000000 total"));
+                }
+            }
+            let seen_raw: Vec<String> = seen_arr
+                .map(|a| a.iter().map(|v| v.as_str().unwrap().to_string()).collect())
+                .unwrap_or_default();
+            let ids_raw: Vec<String> = ids_arr
+                .iter()
+                .map(|v| v.as_str().unwrap().to_string())
+                .collect();
             let mut seen: Vec<String> = Vec::new();
             let mut seen_set = std::collections::HashSet::new();
             for id in &seen_raw {
@@ -417,7 +479,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"results": results, "appended": appended,
                 "len": seen.len()}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found("unknown op".to_string())),
     }
 }
 
@@ -434,21 +496,21 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "item_id".to_string(),
                 description: "blake2b-512[:32] id over canonical item JSON".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["title", "url", "summary"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["title","url","summary"],"properties":{"title":{"type":"string"},"url":{"type":"string"},"summary":{"type":"string"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "normalize_url".to_string(),
                 description: "Canonical URL form".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["url"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["url"],"properties":{"url":{"type":"string"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "triple_id".to_string(),
                 description: "sha256 id over canonical DedupKey JSON".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["subject", "verb", "object"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["subject","verb","object"],"properties":{"subject":{"type":"string"},"verb":{"type":"string"},"object":{"type":"string"},"valid_from":{"type":"integer"},"valid_to":{"type":"integer"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
@@ -456,14 +518,14 @@ pub fn manifest() -> OrganelleManifest {
                 op: "load".to_string(),
                 description: "Parse persisted seen-set text (krx tolerate / triple fail-closed)"
                     .to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["text", "mode"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string"},"mode":{"type":"string"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "check".to_string(),
                 description: "Check ids against seen-set, in order".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["seen", "ids"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["ids"],"properties":{"seen":{"type":"array","maxItems":100000},"ids":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },

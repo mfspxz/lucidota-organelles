@@ -141,7 +141,7 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err("unknown field"));
         }
     }
     Ok(())
@@ -164,7 +164,15 @@ fn series_from_input(input: &Value) -> Result<Vec<f64>, OrganelleError> {
     }
     a.iter()
         .map(|v| {
-            v.as_f64()
+            // Integer magnitude compared before f64 conversion.
+            let exact = if let Some(u) = v.as_u64() {
+                (u <= 9_007_199_254_740_992).then_some(u as f64)
+            } else if let Some(i) = v.as_i64() {
+                (i.unsigned_abs() <= 9_007_199_254_740_992).then_some(i as f64)
+            } else {
+                v.as_f64()
+            };
+            exact
                 .filter(|x| x.is_finite())
                 .ok_or_else(|| err("series must be finite numbers"))
         })
@@ -180,7 +188,14 @@ pub fn median(mut v: Vec<f64>) -> f64 {
     if n % 2 == 1 {
         v[n / 2]
     } else {
-        (v[n / 2 - 1] + v[n / 2]) / 2.0
+        let (a, b) = (v[n / 2 - 1], v[n / 2]);
+        // Halved fallback: (1e308+1e308)/2 overflowed although the
+        // median is finite. Direct form unchanged when finite.
+        if (a + b).is_finite() {
+            (a + b) / 2.0
+        } else {
+            a / 2.0 + b / 2.0
+        }
     }
 }
 
@@ -195,6 +210,14 @@ pub fn median(mut v: Vec<f64>) -> f64 {
 pub fn robust_sigma(y: &[f64]) -> f64 {
     if y.len() < 2 {
         return 1.0;
+    }
+    // Scale huge series first: diffs/deviations overflowed although
+    // sigma itself is finite. Result rescaled; genuine overflow
+    // stays inf for callers to reject.
+    let scale = y.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    if scale > 1e150 && scale.is_finite() {
+        let scaled: Vec<f64> = y.iter().map(|v| v / scale).collect();
+        return robust_sigma(&scaled) * scale;
     }
     let diffs: Vec<f64> = y.windows(2).map(|w| w[1] - w[0]).collect();
     let med = median(diffs.clone());
@@ -267,12 +290,49 @@ fn cost(s1: &[f64], s2: &[f64], s: usize, t: usize) -> f64 {
     (sq - sum * sum / n).max(0.0)
 }
 
+fn scaled_series(y: &[f64], penalty: f64) -> (Vec<f64>, f64, f64) {
+    // Prefix squares overflow for |y| > ~1e154 although costs can be
+    // finite (constant series cost 0). Segment on y/scale with
+    // penalty/scale^2; changepoints are scale-invariant.
+    let scale = y.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    if scale > 1e150 && scale.is_finite() {
+        let scaled_penalty = penalty / scale / scale;
+        (
+            y.iter().map(|v| v / scale).collect(),
+            // A positive penalty must not underflow to exactly 0:
+            // that flips tie-breaking to maximal changepoints on a
+            // constant huge series. Smallest subnormal preserves
+            // "positive but negligible".
+            if penalty > 0.0 && scaled_penalty == 0.0 {
+                f64::from_bits(1)
+            } else {
+                scaled_penalty
+            },
+            scale,
+        )
+    } else {
+        (y.to_vec(), penalty, 1.0)
+    }
+}
+
 /// PELT segmentation. Returns changepoint positions t in 1..n: a changepoint
 /// at t means a new segment starts at index t (the segment y[..t] ends).
 pub fn pelt(y: &[f64], cfg: &PeltConfig) -> Vec<usize> {
+    pelt_inner(y, cfg, None).unwrap_or_default()
+}
+fn pelt_inner(y: &[f64], cfg: &PeltConfig, eval_cap: Option<u64>) -> Option<Vec<usize>> {
+    if !cfg.penalty.is_finite() || cfg.penalty < 0.0 {
+        return Some(vec![]);
+    }
+    let (y_owned, penalty, _scale) = scaled_series(y, cfg.penalty);
+    let y = &y_owned[..];
+    let cfg = &PeltConfig {
+        penalty,
+        min_seg: cfg.min_seg,
+    };
     let n = y.len();
     if n < 2 || cfg.min_seg == 0 || n < 2 * cfg.min_seg {
-        return vec![];
+        return Some(vec![]);
     }
     let beta = cfg.penalty;
     let mut s1 = vec![0.0; n + 1];
@@ -281,6 +341,7 @@ pub fn pelt(y: &[f64], cfg: &PeltConfig) -> Vec<usize> {
         s1[i + 1] = s1[i] + y[i];
         s2[i + 1] = s2[i] + y[i] * y[i];
     }
+    let mut evals: u64 = 0;
     // F[t] = optimal penalised cost of segmenting y[..t]; prev[t] = last cp.
     let mut f = vec![f64::INFINITY; n + 1];
     let mut prev = vec![0usize; n + 1];
@@ -293,6 +354,10 @@ pub fn pelt(y: &[f64], cfg: &PeltConfig) -> Vec<usize> {
         for &s in &r {
             if t - s < cfg.min_seg {
                 continue;
+            }
+            evals += 1;
+            if eval_cap.is_some_and(|cap| evals > cap) {
+                return None;
             }
             let v = f[s] + cost(&s1, &s2, s, t) + beta;
             if v < best {
@@ -328,12 +393,21 @@ pub fn pelt(y: &[f64], cfg: &PeltConfig) -> Vec<usize> {
         t = s;
     }
     cps.reverse();
-    cps
+    Some(cps)
 }
 
 /// Unpruned O(n^2) dynamic programme — the exactness oracle for [`pelt`].
 /// Same cost, same penalty, same min_seg; only the pruning differs.
 pub fn pelt_bruteforce(y: &[f64], cfg: &PeltConfig) -> Vec<usize> {
+    if !cfg.penalty.is_finite() || cfg.penalty < 0.0 {
+        return vec![];
+    }
+    let (y_owned, penalty, _scale) = scaled_series(y, cfg.penalty);
+    let y = &y_owned[..];
+    let cfg = &PeltConfig {
+        penalty,
+        min_seg: cfg.min_seg,
+    };
     let n = y.len();
     if n < 2 || cfg.min_seg == 0 || n < 2 * cfg.min_seg {
         return vec![];
@@ -377,6 +451,18 @@ pub fn pelt_bruteforce(y: &[f64], cfg: &PeltConfig) -> Vec<usize> {
 
 /// Total penalised cost of a segmentation (for cross-checks).
 pub fn total_cost(y: &[f64], cps: &[usize], penalty: f64) -> f64 {
+    // Normalize changepoints: unsorted/duplicate/out-of-range entries
+    // underflowed usize in cost() and panicked (direct API).
+    let mut cps: Vec<usize> = cps
+        .iter()
+        .copied()
+        .filter(|&cp| cp > 0 && cp < y.len())
+        .collect();
+    cps.sort_unstable();
+    cps.dedup();
+    let cps = &cps[..];
+    let (y_owned, penalty, scale) = scaled_series(y, penalty);
+    let y = &y_owned[..];
     let n = y.len();
     let mut s1 = vec![0.0; n + 1];
     let mut s2 = vec![0.0; n + 1];
@@ -390,41 +476,24 @@ pub fn total_cost(y: &[f64], cps: &[usize], penalty: f64) -> f64 {
         total += cost(&s1, &s2, prev, cp);
         prev = cp;
     }
-    total + penalty * cps.len() as f64
+    // Rescale: genuine overflow stays inf for callers to reject.
+    (total + penalty * cps.len() as f64) * scale * scale
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     if op != "pelt" && op != "bruteforce" {
-        return Err(OrganelleError::not_found(format!("unknown op {op}")));
+        return Err(OrganelleError::not_found("unknown op".to_string()));
     }
     check_fields(input, &["series", "penalty", "min_seg"])?;
-    let y = series_from_input(input)?;
-    {
-        let (mut s1, mut s2) = (0.0f64, 0.0f64);
-        for v in &y {
-            s1 += v;
-            s2 += v * v;
-            if !s1.is_finite() || !s2.is_finite() {
-                return Err(err("series prefix sums not finite"));
-            }
-        }
-    }
-    let penalty = match input.get("penalty") {
-        None => {
-            if y.len() < 2 {
-                return Err(err("series needs >= 2 points for BIC penalty"));
-            }
-            let p = bic_penalty(&y);
-            if !p.is_finite() {
-                return Err(err("BIC penalty not finite"));
-            }
-            nz(p)
-        }
+    // Optionals first: mistyped penalty/min_seg were masked by a
+    // malformed series.
+    let penalty_opt = match input.get("penalty") {
+        None => None,
         Some(v) => {
             let p = v
                 .as_f64()
                 .filter(|p| p.is_finite() && *p >= 0.0)
                 .ok_or_else(|| err("penalty must be a finite number >= 0"))?;
-            nz(p)
+            Some(nz(p))
         }
     };
     let min_seg = match input.get("min_seg") {
@@ -439,12 +508,29 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             m as usize
         }
     };
+    let y = series_from_input(input)?;
+    let penalty = match penalty_opt {
+        Some(p) => p,
+        None => {
+            if y.len() < 2 {
+                return Err(err("series needs >= 2 points for BIC penalty"));
+            }
+            let p = bic_penalty(&y);
+            if !p.is_finite() {
+                return Err(err("BIC penalty not finite"));
+            }
+            nz(p)
+        }
+    };
     if op == "bruteforce" && (y.len() as u128) * (y.len() as u128) > 10_000_000 {
         return Err(err("bruteforce work exceeds 10000000 (n^2 cap)"));
     }
     let cfg = PeltConfig { penalty, min_seg };
     let cps = if op == "pelt" {
-        pelt(&y, &cfg)
+        // Candidate evaluations are quadratic worst-case; budget them
+        // like bruteforce's n^2 cap.
+        pelt_inner(&y, &cfg, Some(10_000_000))
+            .ok_or_else(|| err("pelt work exceeds 10000000 candidate evaluations"))?
     } else {
         pelt_bruteforce(&y, &cfg)
     };
@@ -469,14 +555,14 @@ pub fn manifest() -> OrganelleManifest {
                 description:
                     "PELT exact segmentation, L2 cost; penalty/min_seg optional (BIC default)"
                         .to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["series"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["series"],"properties":{"series":{"type":"array","maxItems":1000000},"penalty":{"type":"number"},"min_seg":{"type":"integer"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "bruteforce".to_string(),
                 description: "Unpruned DP oracle, same cost/penalty".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["series"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["series"],"properties":{"series":{"type":"array","maxItems":1000000},"penalty":{"type":"number"},"min_seg":{"type":"integer"}}}),
                 mutation_class: None,
                 required_capability: None,
             },

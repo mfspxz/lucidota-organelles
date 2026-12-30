@@ -83,7 +83,7 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err("unknown field"));
         }
     }
     Ok(())
@@ -239,7 +239,7 @@ fn score(c: &Value) -> Result<(i64, &'static str), OrganelleError> {
         .ok_or_else(|| err("counts must be an object"))?;
     for k in obj.keys() {
         if !COUNT_KEYS.contains(&k.as_str()) {
-            return Err(err(format!("unknown count {k}")));
+            return Err(err("unknown count"));
         }
     }
     let g = |k: &str| -> Result<i128, OrganelleError> {
@@ -303,7 +303,7 @@ fn valid_month(ts: &str) -> bool {
         ts[..4].parse::<u32>().unwrap_or(0),
         ts[5..7].parse::<u32>().unwrap_or(0),
     );
-    if !(1..=12).contains(&m) {
+    if y == 0 || !(1..=12).contains(&m) {
         return false;
     }
     if b.len() == 7 {
@@ -317,10 +317,95 @@ fn valid_day(ts: &str, y: u32, m: u32) -> bool {
         return false;
     }
     let d = ts[8..10].parse::<u32>().unwrap_or(0);
-    if d == 0 || d > days_in_month(y, m) {
+    if y == 0 || d == 0 || d > days_in_month(y, m) {
         return false;
     }
-    b.len() == 10 || b[10] == b'T' || b[10] == b' '
+    if b.len() == 10 {
+        return true;
+    }
+    // Time suffix must be a real time, not arbitrary garbage after
+    // T/space: HH:MM[:SS[.frac]] with optional Z or +/-HH:MM offset.
+    if b[10] != b'T' && b[10] != b' ' {
+        return false;
+    }
+    valid_time(&ts[11..])
+}
+fn valid_time(s: &str) -> bool {
+    let b = s.as_bytes();
+    let dig = |i: usize| b.get(i).is_some_and(|c| c.is_ascii_digit());
+    if !(dig(0) && dig(1) && b.get(2) == Some(&b':') && dig(3) && dig(4)) {
+        return false;
+    }
+    let hh: u32 = s[0..2].parse().unwrap_or(99);
+    let mm: u32 = s[3..5].parse().unwrap_or(99);
+    if hh > 23 || mm > 59 {
+        return false;
+    }
+    let mut rest = &s[5..];
+    if let Some(r) = rest.strip_prefix(':') {
+        let rb = r.as_bytes();
+        if !(rb.first().is_some_and(|c| c.is_ascii_digit())
+            && rb.get(1).is_some_and(|c| c.is_ascii_digit()))
+        {
+            return false;
+        }
+        let ss: u32 = r[0..2].parse().unwrap_or(99);
+        if ss > 60 {
+            return false;
+        }
+        rest = &r[2..];
+        if let Some(r) = rest.strip_prefix('.') {
+            let n = r.bytes().take_while(|c| c.is_ascii_digit()).count();
+            if n == 0 {
+                return false;
+            }
+            rest = &r[n..];
+        }
+    }
+    if rest.is_empty() || rest == "Z" {
+        return true;
+    }
+    // +/-HH:MM or +/-HHMM or +/-HH offset.
+    let rb = rest.as_bytes();
+    if rb[0] != b'+' && rb[0] != b'-' {
+        return false;
+    }
+    let off = &rest[1..];
+    let parts: Vec<&str> = off.split(':').collect();
+    match parts.len() {
+        1 => {
+            (off.len() == 2 || off.len() == 4)
+                && off.bytes().all(|c| c.is_ascii_digit())
+                && off[..2].parse::<u32>().unwrap_or(99) <= 23
+                && (off.len() == 2 || off[2..].parse::<u32>().unwrap_or(99) <= 59)
+        }
+        2 => {
+            parts[0].len() == 2
+                && parts[1].len() == 2
+                && parts.iter().all(|p| p.bytes().all(|c| c.is_ascii_digit()))
+                && parts[0].parse::<u32>().unwrap_or(99) <= 23
+                && parts[1].parse::<u32>().unwrap_or(99) <= 59
+        }
+        _ => false,
+    }
+}
+fn sort_key(ts: &str) -> String {
+    // Chronological key: date-only is start of day; separator and
+    // missing seconds normalized so string order is time order
+    // (offset ignored, as before). Raw string sort put every
+    // space-separated time before every T-separated time.
+    if ts.len() == 10 {
+        format!("{ts}T00:00:00")
+    } else if ts.len() > 10 {
+        let time = &ts[11..];
+        if time.len() == 5 {
+            format!("{}T{time}:00", &ts[..10])
+        } else {
+            format!("{}T{time}", &ts[..10])
+        }
+    } else {
+        ts.to_string()
+    }
 }
 fn valid_date(ts: &str) -> bool {
     let b = ts.as_bytes();
@@ -347,7 +432,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "excerpt" => {
             check_fields(input, &["text", "n"])?;
-            let text = capped_text(input, "text")?;
+            // Optional first: mistyped n was masked by malformed text.
             let n = match input.get("n") {
                 None => 260usize,
                 Some(v) => v
@@ -356,6 +441,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .map(|n| n as usize)
                     .ok_or_else(|| err("n must be an integer in [0, 100000]"))?,
             };
+            let text = capped_text(input, "text")?;
             let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
             Ok(serde_json::json!({"excerpt":
                 collapsed.chars().take(n).collect::<String>()}))
@@ -402,8 +488,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let mut dated: Vec<(&Value, i64)> = Vec::new();
             for r in rows {
                 match r.get("occurred_at") {
-                    None => continue,
-                    Some(v) if v.is_null() => continue,
+                    None | Some(Value::Null) => {
+                        // Mistyped-but-present score in an undated row
+                        // was silently ignored (monthly validates all).
+                        if r.get("score").is_some() {
+                            row_score(r)?;
+                        }
+                        continue;
+                    }
                     Some(v) => {
                         if !v.as_str().is_some_and(valid_date) {
                             return Err(err("occurred_at must be YYYY-MM-DD..."));
@@ -413,9 +505,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 }
             }
             dated.sort_by(|a, b| {
-                a.0["occurred_at"]
-                    .as_str()
-                    .cmp(&b.0["occurred_at"].as_str())
+                sort_key(a.0["occurred_at"].as_str().unwrap_or(""))
+                    .cmp(&sort_key(b.0["occurred_at"].as_str().unwrap_or("")))
             });
             if dated.len() < 2 {
                 return Ok(serde_json::json!({"available": false,
@@ -437,7 +528,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 } else if delta.abs() <= 500.0 { "roughly_flat" }
                 else { "more_strained_late_signal" } }))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found("unknown op".to_string())),
     }
 }
 
@@ -453,35 +544,35 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "counts".to_string(),
                 description: "Regex feature counts + score/label (composition)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["text"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "score".to_string(),
                 description: "Score from feature counts".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["counts"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["counts"],"properties":{"counts":{"type":"object"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "excerpt".to_string(),
                 description: "Whitespace-collapsed excerpt".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["text"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string"},"n":{"type":"integer"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "monthly".to_string(),
                 description: "Monthly score buckets".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["rows"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["rows"],"properties":{"rows":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "compare_halves".to_string(),
                 description: "Early vs late score comparison".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["rows"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["rows"],"properties":{"rows":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },

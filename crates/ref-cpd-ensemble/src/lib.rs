@@ -182,7 +182,15 @@ fn series_from_input(input: &Value) -> Result<Vec<f64>, OrganelleError> {
     }
     a.iter()
         .map(|v| {
-            v.as_f64()
+            // Integer magnitude compared before f64 conversion.
+            let exact = if let Some(u) = v.as_u64() {
+                (u <= 9_007_199_254_740_992).then_some(u as f64)
+            } else if let Some(i) = v.as_i64() {
+                (i.unsigned_abs() <= 9_007_199_254_740_992).then_some(i as f64)
+            } else {
+                v.as_f64()
+            };
+            exact
                 .filter(|x| x.is_finite())
                 .ok_or_else(|| err("series must be finite numbers"))
         })
@@ -261,6 +269,15 @@ impl Default for EnsembleConfig {
 
 /// Vote: cluster all detectors' candidates, confirm clusters with >= min_votes.
 pub fn ensemble_vote(detectors: &[DetectorVotes], cfg: &EnsembleConfig) -> Vec<Boundary> {
+    // One detector, one vote: duplicate names (direct API) count once,
+    // keeping the first entry, as the op handler already enforces.
+    let mut uniq: Vec<&DetectorVotes> = Vec::new();
+    for d in detectors {
+        if !uniq.iter().any(|u| u.detector == d.detector) {
+            uniq.push(d);
+        }
+    }
+    let detectors = &uniq;
     let mut pooled: Vec<(usize, usize)> = Vec::new(); // (index, detector_idx)
     for (di, d) in detectors.iter().enumerate() {
         for &p in &d.points {
@@ -325,7 +342,21 @@ pub fn segments(y: &[f64], cps: &[usize]) -> Vec<Segment> {
             continue;
         }
         let slice = &y[start..cp];
-        let total: f64 = slice.iter().sum();
+        let direct: f64 = slice.iter().sum();
+        // Partial sums can overflow although total/mean are finite
+        // (cancellation); rescale by max magnitude only then, direct
+        // sum unchanged when finite. Genuine overflow stays inf/NaN
+        // for the op handler to reject.
+        let total = if direct.is_finite() {
+            direct
+        } else {
+            let scale = slice.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            if scale > 0.0 && scale.is_finite() {
+                slice.iter().map(|v| v / scale).sum::<f64>() * scale
+            } else {
+                direct
+            }
+        };
         let total = if total == 0.0 { 0.0 } else { total };
         segs.push(Segment {
             start,
@@ -352,7 +383,7 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err("unknown field"));
         }
     }
     Ok(())
@@ -361,29 +392,81 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "vote" => {
             check_fields(input, &["detectors", "tolerance", "min_votes", "series"])?;
+            // Optionals first: mistyped tolerance/min_votes/series were
+            // masked by malformed detectors.
+            let d = EnsembleConfig::default();
+            let tolerance = match input.get("tolerance") {
+                None => d.tolerance,
+                Some(v) => v
+                    .as_u64()
+                    .filter(|t| *t <= 1_000_000)
+                    .ok_or_else(|| err("tolerance must be an integer in [0,1000000]"))?
+                    as usize,
+            };
+            let min_votes = match input.get("min_votes") {
+                None => d.min_votes,
+                Some(v) => {
+                    let m = v
+                        .as_u64()
+                        .ok_or_else(|| err("min_votes must be a positive integer"))?;
+                    if m == 0 {
+                        return Err(err("min_votes must be a positive integer"));
+                    }
+                    m as usize
+                }
+            };
+            let series = match input.get("series") {
+                None => None,
+                Some(_) => Some(series_from_input(input)?),
+            };
             let dets = input["detectors"]
                 .as_array()
                 .ok_or_else(|| err("detectors required"))?;
             if dets.is_empty() || dets.len() > 100_000 {
                 return Err(err("detectors must be 1..=100000"));
             }
+            // Borrowed shape/identity budget before converting points
+            // or cloning names: points cap and total name chars.
             let mut total_points = 0usize;
+            let mut total_name_chars = 0usize;
+            for det in dets {
+                check_fields(det, &["detector", "points"])?;
+                let name = det["detector"]
+                    .as_str()
+                    .ok_or_else(|| err("detector name required (non-blank unpadded string)"))?;
+                if name.trim().is_empty()
+                    || name.trim() != name
+                    || name.chars().count() > 4096
+                    || name.chars().any(|c| (c as u32) < 32 || (c as u32) == 127)
+                {
+                    return Err(err(
+                        "detector name must be non-blank unpadded, <= 4096 chars, no control characters",
+                    ));
+                }
+                total_name_chars += name.chars().count();
+                if total_name_chars > 1_000_000 {
+                    return Err(err("detector name chars exceed 1000000 total"));
+                }
+                let pts = det["points"]
+                    .as_array()
+                    .ok_or_else(|| err("detector points required (array)"))?;
+                total_points += pts.len();
+                if total_points > 100_000 {
+                    return Err(err("detector points capped at 100000 total"));
+                }
+            }
             let mut seen = std::collections::HashSet::new();
             let mut detectors: Vec<DetectorVotes> = Vec::with_capacity(dets.len());
-            for d in dets {
-                check_fields(d, &["detector", "points"])?;
-                let name = d["detector"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty() && s.trim() == *s)
-                    .ok_or_else(|| err("detector name required (non-blank unpadded string)"))?;
+            for det in dets {
+                let name = det["detector"].as_str().unwrap();
                 if !seen.insert(name.to_string()) {
                     return Err(err(
                         "detector names must be unique (one detector, one vote)",
                     ));
                 }
-                let points = d["points"]
+                let points = det["points"]
                     .as_array()
-                    .ok_or_else(|| err("detector points required (array)"))?
+                    .unwrap()
                     .iter()
                     .map(|v| {
                         v.as_u64()
@@ -392,10 +475,6 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                             .ok_or_else(|| err("detector points must be integers in [0,1000000]"))
                     })
                     .collect::<Result<Vec<usize>, OrganelleError>>()?;
-                total_points += points.len();
-                if total_points > 100_000 {
-                    return Err(err("detector points capped at 100000 total"));
-                }
                 let mut seen_pts = std::collections::HashSet::new();
                 if points.iter().any(|p| !seen_pts.insert(*p)) {
                     return Err(err("detector points must be unique per detector"));
@@ -405,35 +484,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     points,
                 });
             }
-            let d = EnsembleConfig::default();
             let cfg = EnsembleConfig {
-                tolerance: match input.get("tolerance") {
-                    None => d.tolerance,
-                    Some(v) => v
-                        .as_u64()
-                        .filter(|t| *t <= 1_000_000)
-                        .ok_or_else(|| err("tolerance must be an integer in [0,1000000]"))?
-                        as usize,
-                },
-                min_votes: match input.get("min_votes") {
-                    None => d.min_votes,
-                    Some(v) => {
-                        let m = v
-                            .as_u64()
-                            .ok_or_else(|| err("min_votes must be a positive integer"))?;
-                        if m == 0 {
-                            return Err(err("min_votes must be a positive integer"));
-                        }
-                        m as usize
-                    }
-                },
+                tolerance,
+                min_votes,
             };
             let boundaries = ensemble_vote(&detectors, &cfg);
             let confirmed = confirmed_points(&boundaries);
             let mut out = serde_json::json!({"boundaries": serde_json::to_value(&boundaries).unwrap(),
                 "confirmed": confirmed});
-            if input.get("series").is_some() {
-                let y = series_from_input(input)?;
+            if let Some(y) = series {
                 if y.is_empty() {
                     return Err(err("series must not be empty"));
                 }
@@ -451,7 +510,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             Ok(out)
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found("unknown op".to_string())),
     }
 }
 
@@ -465,7 +524,7 @@ pub fn manifest() -> OrganelleManifest {
         contracts: vec![Contract {
             op: "vote".to_string(),
             description: "Diameter-bounded ensemble vote; series optional for segments".to_string(),
-            input_schema: serde_json::json!({"type":"object","required":["detectors"]}),
+            input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["detectors"],"properties":{"detectors":{"type":"array","maxItems":100000},"tolerance":{"type":"integer"},"min_votes":{"type":"integer"},"series":{"type":"array","maxItems":1000000}}}),
             mutation_class: None,
             required_capability: None,
         }],
