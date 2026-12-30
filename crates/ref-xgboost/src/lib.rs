@@ -19,10 +19,25 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err("unknown field"));
         }
     }
     Ok(())
+}
+fn exact(v: &Value) -> Option<f64> {
+    if let Some(u) = v.as_u64() {
+        if u > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(u as f64);
+    }
+    if let Some(i) = v.as_i64() {
+        if i.unsigned_abs() > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(i as f64);
+    }
+    v.as_f64()
 }
 fn nz(x: f64) -> f64 {
     if x == 0.0 {
@@ -40,18 +55,17 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     }
     arr.iter()
         .map(|x| {
-            x.as_f64()
+            exact(x)
                 .filter(|f| f.is_finite())
-                .ok_or_else(|| err("finite numbers required"))
+                .ok_or_else(|| err("finite numbers required (integers <=2^53)"))
         })
         .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
-        .as_f64()
+    exact(&input[key])
         .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+        .ok_or_else(|| err(format!("{key} required (finite number, integers <=2^53)")))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -130,9 +144,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "leaf_weight" => {
             check_fields(input, &["gradient_sum", "hessian_sum", "reg_lambda"])?;
+            let lam = num_or(input, "reg_lambda", 1.0)?;
             let g = num(input, "gradient_sum")?;
             let h = num(input, "hessian_sum")?;
-            let lam = num_or(input, "reg_lambda", 1.0)?;
             // Wave14: h+lam <= 0 used to emit inf (JSON null) or a
             // sign-flipped weight.
             if h < 0.0 || lam < 0.0 || h + lam <= 0.0 {
@@ -140,7 +154,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     "hessian_sum and reg_lambda must be >= 0 with positive sum",
                 ));
             }
-            let weight = -g / (h + lam);
+            // scaled: h+lam can overflow although -g/(h+lam) is finite
+            let scale = h.max(lam);
+            let weight = -(g / scale) / (h / scale + lam / scale);
             if !weight.is_finite() {
                 return Err(err("leaf weight not finite"));
             }
@@ -158,10 +174,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     "gamma",
                 ],
             )?;
-            let (gl, hl) = (num(input, "left_gradient")?, num(input, "left_hessian")?);
-            let (gr, hr) = (num(input, "right_gradient")?, num(input, "right_hessian")?);
             let lam = num_or(input, "reg_lambda", 1.0)?;
             let gamma = num_or(input, "gamma", 0.0)?;
+            let (gl, hl) = (num(input, "left_gradient")?, num(input, "left_hessian")?);
+            let (gr, hr) = (num(input, "right_gradient")?, num(input, "right_hessian")?);
             // Wave14: negative hessians/lambda/gamma and zero denominators
             // used to emit inf/NaN (JSON null) or nonsense gains.
             if hl < 0.0
@@ -194,6 +210,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "config_kwargs" => {
             check_fields(input, &["num_class", "config"])?;
+            // optional config shape validated before required num_class
+            if let Some(cfg) = input.get("config") {
+                if !cfg.is_object() {
+                    return Err(err("config must be an object"));
+                }
+            }
             let num_class = input["num_class"]
                 .as_i64()
                 .ok_or_else(|| err("num_class required"))?;
@@ -238,10 +260,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let get_f = |k: &str, d: f64| -> Result<f64, OrganelleError> {
                 match cfg.get(k) {
                     None => Ok(d),
-                    Some(v) => v
-                        .as_f64()
-                        .filter(|f| f.is_finite())
-                        .ok_or_else(|| err(format!("config.{k} must be a finite number"))),
+                    Some(v) => exact(v).filter(|f| f.is_finite()).ok_or_else(|| {
+                        err(format!(
+                            "config.{k} must be a finite number (integers <=2^53)"
+                        ))
+                    }),
                 }
             };
             let get_s = |k: &str, d: &str| -> Result<String, OrganelleError> {
@@ -249,9 +272,18 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     None => Ok(d.to_string()),
                     Some(v) => v
                         .as_str()
-                        .filter(|s| !s.is_empty() && s.trim() == *s && s.len() <= 1_000_000)
+                        .filter(|s| {
+                            !s.is_empty()
+                                && s.trim() == *s
+                                && s.chars().count() <= 4096
+                                && !s.chars().any(|c| c.is_control())
+                        })
                         .map(String::from)
-                        .ok_or_else(|| err(format!("config.{k} must be a non-empty string"))),
+                        .ok_or_else(|| {
+                            err(format!(
+                                "config.{k} must be a non-empty unpadded string <=4096 chars, no control characters"
+                            ))
+                        }),
                 }
             };
             let objective = if num_class > 2 {
@@ -307,7 +339,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             Ok(serde_json::json!({"kwargs": out}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found("unknown op")),
     }
 }
 
@@ -323,35 +355,35 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "sigmoid".to_string(),
                 description: "Sigmoid of margin(s)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["margin"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["margin"],"properties":{"margin":{}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "grad_hess".to_string(),
                 description: "Binary logistic gradient/hessian".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["y_true", "margin"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["y_true","margin"],"properties":{"y_true":{"type":"array","maxItems":100000,"items":{"type":"number","minimum":0,"maximum":1}},"margin":{"type":"array","maxItems":100000,"items":{"type":"number"}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "leaf_weight".to_string(),
                 description: "Optimal leaf weight".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["gradient_sum", "hessian_sum"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["gradient_sum","hessian_sum"],"properties":{"gradient_sum":{"type":"number"},"hessian_sum":{"type":"number","minimum":0},"reg_lambda":{"type":"number","minimum":0}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "split_gain".to_string(),
                 description: "Split gain".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["left_gradient", "left_hessian", "right_gradient", "right_hessian"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["left_gradient","left_hessian","right_gradient","right_hessian"],"properties":{"left_gradient":{"type":"number"},"left_hessian":{"type":"number","minimum":0},"right_gradient":{"type":"number"},"right_hessian":{"type":"number","minimum":0},"reg_lambda":{"type":"number","minimum":0},"gamma":{"type":"number","minimum":0}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "config_kwargs".to_string(),
                 description: "XGBClassifier kwargs from config (composition)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["num_class"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["num_class"],"properties":{"num_class":{"type":"integer","minimum":2,"maximum":100000},"config":{"type":"object"}}}),
                 mutation_class: None,
                 required_capability: None,
             },

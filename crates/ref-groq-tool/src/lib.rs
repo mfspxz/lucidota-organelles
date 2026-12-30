@@ -82,7 +82,7 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err("unknown field"));
         }
     }
     Ok(())
@@ -95,6 +95,14 @@ fn cap_str(s: &str, what: &str) -> Result<(), OrganelleError> {
 }
 fn padded(s: &str) -> bool {
     s.trim() != s
+}
+fn identity(s: &str, what: &str) -> Result<(), OrganelleError> {
+    if s.chars().count() > 4096 || s.chars().any(|c| c.is_control()) {
+        return Err(err(format!(
+            "{what} must be <=4096 chars, no control characters"
+        )));
+    }
+    Ok(())
 }
 
 const ROUTE_CHAINS: [(&str, &[&str]); 6] = [
@@ -174,22 +182,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 input,
                 &["route", "active", "allow_preview", "model_override"],
             )?;
-            let route = text_of(input, "route")?;
-            if padded(&route) {
-                return Err(err("route must not be padded"));
-            }
-            let chain = ROUTE_CHAINS
-                .iter()
-                .find(|(k, _)| *k == route)
-                .map(|(_, v)| *v)
-                .ok_or_else(|| err(format!("unknown route {route}")))?;
-            let active = str_list(&input["active"])?;
-            if active.len() > 100_000 {
-                return Err(err("active exceeds 100000 entries"));
-            }
-            if active.iter().any(|a| a.trim().is_empty() || padded(a)) {
-                return Err(err("active entries must be non-blank and unpadded"));
-            }
+            // optionals validated before required route/active
             let allow_preview = match input.get("allow_preview") {
                 None => true,
                 Some(v) => v
@@ -198,13 +191,35 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             };
             let over_owned = match input.get("model_override") {
                 None => None,
-                Some(v) => Some(
-                    v.as_str()
+                Some(v) => {
+                    let s = v
+                        .as_str()
                         .filter(|s| !s.is_empty() && !padded(s))
-                        .ok_or_else(|| err("model_override must be a non-empty string"))?
-                        .to_string(),
-                ),
+                        .ok_or_else(|| err("model_override must be a non-empty string"))?;
+                    identity(s, "model_override")?;
+                    Some(s.to_string())
+                }
             };
+            let route = text_of(input, "route")?;
+            if padded(&route) {
+                return Err(err("route must not be padded"));
+            }
+            identity(&route, "route")?;
+            let chain = ROUTE_CHAINS
+                .iter()
+                .find(|(k, _)| *k == route)
+                .map(|(_, v)| *v)
+                .ok_or_else(|| err("unknown route"))?;
+            if input["active"].as_array().map(|a| a.len()).unwrap_or(0) > 100_000 {
+                return Err(err("active exceeds 100000 entries"));
+            }
+            let active = str_list(&input["active"])?;
+            if active.iter().any(|a| a.trim().is_empty() || padded(a)) {
+                return Err(err("active entries must be non-blank and unpadded"));
+            }
+            for a in &active {
+                identity(a, "active entries")?;
+            }
             if let Some(over) = over_owned.as_deref() {
                 if !active.iter().any(|a| a == over) {
                     return Ok(serde_json::json!({"ok": false, "error":
@@ -225,10 +240,21 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 }
                 return Ok(serde_json::json!({"ok": true, "model": cand, "chain": chain}));
             }
+            // bounded echo: full list only when small (pinned format),
+            // otherwise a counted summary
+            let listing = if active.len() <= 16 {
+                active
+                    .iter()
+                    .map(|a| format!("'{a}'"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            } else {
+                format!("{} entries", active.len())
+            };
             Ok(serde_json::json!({"ok": false, "error": format!(
                 "No available model for route='{route}' allow_preview={}. Active: [{}]",
                 if allow_preview { "True" } else { "False" },
-                active.iter().map(|a| format!("'{a}'")).collect::<Vec<_>>().join(", "))}))
+                listing)}))
         }
         "payload" => {
             check_fields(
@@ -242,13 +268,6 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     "json_mode",
                 ],
             )?;
-            let model = text_of(input, "model")?;
-            if model.is_empty() || padded(&model) {
-                return Err(err("model must be non-empty and unpadded"));
-            }
-            cap_str(&model, "model")?;
-            cap_str(&text_of(input, "system")?, "system")?;
-            cap_str(&text_of(input, "prompt")?, "prompt")?;
             let max_tokens = match input.get("max_tokens") {
                 None => 2048,
                 Some(v) => v
@@ -276,6 +295,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .as_bool()
                     .ok_or_else(|| err("json_mode must be a boolean"))?,
             };
+            let model = text_of(input, "model")?;
+            if model.is_empty() || padded(&model) {
+                return Err(err("model must be non-empty and unpadded"));
+            }
+            identity(&model, "model")?;
+            cap_str(&text_of(input, "system")?, "system")?;
+            cap_str(&text_of(input, "prompt")?, "prompt")?;
             let mut p = serde_json::json!({
                 "model": model,
                 "messages": [
@@ -300,22 +326,22 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "retry_sleep" => {
             check_fields(input, &["attempt", "retries"])?;
-            let attempt = input["attempt"]
-                .as_u64()
-                .ok_or_else(|| err("attempt required (non-negative integer)"))?;
             let retries = match input.get("retries") {
                 None => 0,
                 Some(v) => v
                     .as_u64()
                     .ok_or_else(|| err("retries must be a non-negative integer"))?,
             };
+            let attempt = input["attempt"]
+                .as_u64()
+                .ok_or_else(|| err("attempt required (non-negative integer)"))?;
             if attempt < retries && attempt > 63 {
                 return Err(err("attempt too large: 2^attempt overflows u64"));
             }
             Ok(serde_json::json!({"sleep_secs": if attempt < retries {
                 Value::from(2u64.pow(attempt as u32)) } else { Value::Null }}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found("unknown op")),
     }
 }
 
@@ -332,28 +358,28 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "select".to_string(),
                 description: "select_model route chain walk".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["route", "active"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["route","active"],"properties":{"route":{"type":"string","maxLength":4096},"active":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}},"allow_preview":{"type":"boolean"},"model_override":{"type":"string","maxLength":4096}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "payload".to_string(),
                 description: "Chat payload construction".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["model", "prompt", "system"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["model","prompt","system"],"properties":{"model":{"type":"string","maxLength":4096},"system":{"type":"string","maxLength":1000000},"prompt":{"type":"string","maxLength":1000000},"max_tokens":{"type":"integer","minimum":1,"maximum":1000000},"temperature":{"type":"number","minimum":0,"maximum":2},"json_mode":{"type":"boolean"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "routes".to_string(),
                 description: "Route chains and system prompts".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":[]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "retry_sleep".to_string(),
                 description: "Exponential retry sleep 2^attempt".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["attempt"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["attempt"],"properties":{"attempt":{"type":"integer","minimum":0},"retries":{"type":"integer","minimum":0}}}),
                 mutation_class: None,
                 required_capability: None,
             },

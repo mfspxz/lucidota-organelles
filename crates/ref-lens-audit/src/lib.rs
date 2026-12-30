@@ -19,7 +19,7 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err("unknown field"));
         }
     }
     Ok(())
@@ -99,6 +99,49 @@ const CLASSIFICATIONS: [&str; 5] = [
 fn contains_ci(hay: &str, needle: &str) -> bool {
     hay.to_lowercase().contains(&needle.to_lowercase())
 }
+fn identity_ok(s: &str) -> bool {
+    s.chars().count() <= 4096 && !s.chars().any(|c| c.is_control())
+}
+/// Iterative passthrough budget: nodes/depth/total string+key chars.
+fn budget_ok(v: &Value) -> bool {
+    let (mut nodes, mut chars) = (0usize, 0usize);
+    let mut stack: Vec<(&Value, usize)> = vec![(v, 0)];
+    while let Some((cur, depth)) = stack.pop() {
+        nodes += 1;
+        if nodes > 100_000 || depth > 100 {
+            return false;
+        }
+        match cur {
+            Value::String(s) => chars += s.chars().count(),
+            Value::Array(a) => stack.extend(a.iter().map(|x| (x, depth + 1))),
+            Value::Object(o) => {
+                for (k, x) in o {
+                    chars += k.chars().count();
+                    stack.push((x, depth + 1));
+                }
+            }
+            _ => {}
+        }
+        if chars > 1_000_000 {
+            return false;
+        }
+    }
+    true
+}
+fn substantive(v: &Value) -> bool {
+    let mut stack: Vec<&Value> = vec![v];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Value::String(s) if !s.trim().is_empty() => return true,
+            Value::Number(n) if n.as_f64().map(|f| f != 0.0).unwrap_or(false) => return true,
+            Value::Bool(true) => return true,
+            Value::Array(a) => stack.extend(a.iter()),
+            Value::Object(o) => stack.extend(o.values()),
+            _ => {}
+        }
+    }
+    false
+}
 fn enforce(candidate: &Value) -> Result<Vec<String>, OrganelleError> {
     check_fields(
         candidate,
@@ -116,26 +159,26 @@ fn enforce(candidate: &Value) -> Result<Vec<String>, OrganelleError> {
         ],
     )
     .map_err(|_| err("candidate must be an object with known fields only"))?;
-    let key0 = candidate["candidate_key"].as_str().unwrap_or("");
-    if key0.trim().is_empty() || key0.trim() != key0 {
-        return Err(err("candidate_key must be non-blank and unpadded"));
-    }
-    if !CLASSIFICATIONS.contains(&candidate["classification"].as_str().unwrap_or("")) {
-        return Err(err("classification must be a known classification"));
-    }
+    // field types/bounds (optionals included) before key/classification semantics
     for key in [
         "candidate_key",
         "family",
-        "notes",
         "classification",
         "display_name",
         "license_id",
         "source_uri",
     ] {
         if let Some(v) = candidate.get(key) {
-            if !v.is_string() || v.as_str().map(|s| s.len() > 1_000_000).unwrap_or(false) {
-                return Err(err(format!("{key} must be a string <= 1000000 chars")));
+            if !v.is_string() || !v.as_str().map(identity_ok).unwrap_or(false) {
+                return Err(err(format!(
+                    "{key} must be a string <=4096 chars, no control characters"
+                )));
             }
+        }
+    }
+    if let Some(v) = candidate.get("notes") {
+        if !v.is_string() || v.as_str().map(|s| s.len() > 1_000_000).unwrap_or(false) {
+            return Err(err("notes must be a string <= 1000000 chars"));
         }
     }
     for key in ["fast_path_compatible", "benchmark_required"] {
@@ -144,6 +187,28 @@ fn enforce(candidate: &Value) -> Result<Vec<String>, OrganelleError> {
                 return Err(err(format!("{key} must be a boolean")));
             }
         }
+    }
+    if let Some(ev) = candidate.get("benchmark_evidence") {
+        match ev {
+            Value::Null | Value::String(_) | Value::Array(_) | Value::Object(_) => {}
+            _ => {
+                return Err(err(
+                    "benchmark_evidence must be a string, array, object, or null",
+                ))
+            }
+        }
+        if !budget_ok(ev) {
+            return Err(err(
+                "benchmark_evidence exceeds budget (100000 nodes, depth 100, 1000000 chars)",
+            ));
+        }
+    }
+    let key0 = candidate["candidate_key"].as_str().unwrap_or("");
+    if key0.trim().is_empty() || key0.trim() != key0 {
+        return Err(err("candidate_key must be non-blank and unpadded"));
+    }
+    if !CLASSIFICATIONS.contains(&candidate["classification"].as_str().unwrap_or("")) {
+        return Err(err("classification must be a known classification"));
     }
     let mut findings = Vec::new();
     let key = candidate["candidate_key"].as_str().unwrap_or("");
@@ -167,36 +232,7 @@ fn enforce(candidate: &Value) -> Result<Vec<String>, OrganelleError> {
     {
         findings.push("FP_HOTPATH_CONFLICT: FP16/FP32 adapter note cannot be fast_path_compatible without benchmark evidence".into());
     }
-    if let Some(ev) = candidate.get("benchmark_evidence") {
-        match ev {
-            Value::Null | Value::String(_) => {}
-            Value::Array(a) if a.len() <= 100_000 => {}
-            Value::Object(o) if o.len() <= 100_000 => {}
-            _ => {
-                return Err(err(
-                    "benchmark_evidence must be a string, array, object, or null",
-                ))
-            }
-        }
-        if ev.as_str().map(|s| s.len() > 1_000_000).unwrap_or(false) {
-            return Err(err("benchmark_evidence exceeds 1000000 chars"));
-        }
-    }
-    let evidence_missing = matches!(&candidate["benchmark_evidence"], Value::Null)
-        || candidate["benchmark_evidence"]
-            .as_str()
-            .map(|s| s.trim().is_empty())
-            .unwrap_or(false)
-        || candidate["benchmark_evidence"]
-            .as_array()
-            .map(|a| a.is_empty())
-            .unwrap_or(false)
-        || candidate["benchmark_evidence"]
-            .as_object()
-            .map(|o| o.is_empty())
-            .unwrap_or(false)
-        || candidate["benchmark_evidence"].as_i64() == Some(0)
-        || candidate["benchmark_evidence"].as_f64() == Some(0.0);
+    let evidence_missing = !substantive(&candidate["benchmark_evidence"]);
     if candidate["fast_path_compatible"].as_bool().unwrap_or(false)
         && candidate["benchmark_required"].as_bool().unwrap_or(false)
         && evidence_missing
@@ -205,7 +241,7 @@ fn enforce(candidate: &Value) -> Result<Vec<String>, OrganelleError> {
     }
     Ok(findings)
 }
-fn vendors(input: &Value) -> Result<Vec<Value>, OrganelleError> {
+fn vendors(input: &Value) -> Result<&Vec<Value>, OrganelleError> {
     check_fields(&input["manifest"], &["vendors", "fast_path_contract"])
         .map_err(|_| err("manifest must be an object with known fields only"))?;
     let manifest = input
@@ -214,24 +250,16 @@ fn vendors(input: &Value) -> Result<Vec<Value>, OrganelleError> {
         .ok_or_else(|| err("manifest object required"))?;
     let list = manifest["vendors"]
         .as_array()
-        .cloned()
         .ok_or_else(|| err("manifest.vendors array required"))?;
     if list.len() > 100_000 {
         return Err(err("manifest.vendors exceeds 100000 entries"));
     }
     let mut seen = std::collections::HashSet::new();
-    for c in &list {
+    for c in list {
         enforce(c)?;
         let k = c["candidate_key"].as_str().unwrap_or("");
         if !seen.insert(k.to_string()) {
-            return Err(err(format!("duplicate candidate_key {k}")));
-        }
-        let class = c["classification"].as_str().unwrap_or("");
-        if !CLASSIFICATIONS.contains(&class) {
-            return Err(err(format!(
-                "invalid classification {class:?} for {}",
-                c["candidate_key"].as_str().unwrap_or("")
-            )));
+            return Err(err("duplicate candidate_key"));
         }
     }
     Ok(list)
@@ -251,6 +279,40 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "report" => {
             check_fields(input, &["manifest", "local_hits", "root", "created_at"])?;
+            // optionals validated before the manifest
+            for key in ["created_at", "root"] {
+                if let Some(v) = input.get(key) {
+                    if !v.is_string() || !v.as_str().map(identity_ok).unwrap_or(false) {
+                        return Err(err(format!(
+                            "{key} must be a string <=4096 chars, no control characters"
+                        )));
+                    }
+                }
+            }
+            let hits: &[Value] = match input.get("local_hits") {
+                None => &[],
+                Some(v) => {
+                    let a = v
+                        .as_array()
+                        .ok_or_else(|| err("local_hits must be an array"))?;
+                    if a.len() > 100_000 {
+                        return Err(err("local_hits exceeds 100000 entries"));
+                    }
+                    if !budget_ok(v) {
+                        return Err(err(
+                            "local_hits exceeds budget (100000 nodes, depth 100, 1000000 chars)",
+                        ));
+                    }
+                    a
+                }
+            };
+            if let Some(contract) = input["manifest"].get("fast_path_contract") {
+                if !budget_ok(contract) {
+                    return Err(err(
+                        "fast_path_contract exceeds budget (100000 nodes, depth 100, 1000000 chars)",
+                    ));
+                }
+            }
             let list = vendors(input)?;
             let mut summary = serde_json::Map::new();
             let mut sorted = CLASSIFICATIONS;
@@ -260,7 +322,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             let mut candidates = Vec::new();
             let mut violations = Vec::new();
-            for candidate in &list {
+            for candidate in list {
                 let findings = enforce(candidate)?;
                 let class = candidate["classification"].as_str().unwrap();
                 summary[class] = serde_json::json!(summary[class].as_i64().unwrap() + 1);
@@ -284,27 +346,6 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     "notes": candidate["notes"].as_str().unwrap_or(""),
                     "audit_findings": findings }));
             }
-            // scan_local filesystem walk supplied as local_hits
-            for key in ["created_at", "root"] {
-                if let Some(v) = input.get(key) {
-                    if !v.is_string() || v.as_str().map(|s| s.len() > 1_000_000).unwrap_or(false) {
-                        return Err(err(format!("{key} must be a string")));
-                    }
-                }
-            }
-            let hits = match input.get("local_hits") {
-                None => Vec::new(),
-                Some(v) => {
-                    let a = v
-                        .as_array()
-                        .cloned()
-                        .ok_or_else(|| err("local_hits must be an array"))?;
-                    if a.len() > 100_000 {
-                        return Err(err("local_hits exceeds 100000 entries"));
-                    }
-                    a
-                }
-            };
             Ok(serde_json::json!({
                 "schema": "lucidota.ternary_lab.lens_audit_report.v1",
                 "created_at": input["created_at"].as_str().unwrap_or(""),
@@ -322,7 +363,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     "Benchmark any adapter candidate before setting fast_path_compatible=true.",
                     "Build tiny Command Envelope Router backend before attempting general ternary LoRA."] }))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found("unknown op")),
     }
 }
 
@@ -338,21 +379,21 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "enforce".to_string(),
                 description: "Fast-path rule findings for a candidate".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["candidate"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["candidate"],"properties":{"candidate":{"type":"object"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "validate_manifest".to_string(),
                 description: "Validate vendor classifications".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["manifest"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["manifest"],"properties":{"manifest":{"type":"object"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "report".to_string(),
                 description: "Build audit report (hits supplied)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["manifest"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["manifest"],"properties":{"manifest":{"type":"object"},"local_hits":{"type":"array","maxItems":100000},"root":{"type":"string","maxLength":4096},"created_at":{"type":"string","maxLength":4096}}}),
                 mutation_class: None,
                 required_capability: None,
             },

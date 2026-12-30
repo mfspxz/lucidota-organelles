@@ -19,18 +19,17 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
         .ok_or_else(|| err("number array required"))?
         .iter()
         .map(|x| {
-            x.as_f64()
+            exact(x)
                 .filter(|f| f.is_finite())
-                .ok_or_else(|| err("finite numbers required"))
+                .ok_or_else(|| err("finite numbers required (integers <=2^53)"))
         })
         .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
-        .as_f64()
+    exact(&input[key])
         .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+        .ok_or_else(|| err(format!("{key} required (finite number, integers <=2^53)")))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -103,13 +102,28 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
+fn exact(v: &Value) -> Option<f64> {
+    if let Some(u) = v.as_u64() {
+        if u > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(u as f64);
+    }
+    if let Some(i) = v.as_i64() {
+        if i.unsigned_abs() > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(i as f64);
+    }
+    v.as_f64()
+}
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err("unknown field"));
         }
     }
     Ok(())
@@ -223,8 +237,6 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "minhash" => {
             check_fields(input, &["text", "k"])?;
-            let text = text_of(input, "text")?;
-            cap_str(&text, "text")?;
             let k = match input.get("k") {
                 None => 64usize,
                 Some(v) => v
@@ -233,23 +245,27 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .ok_or_else(|| err("k must be int in [1,4096]"))?
                     as usize,
             };
+            let text = text_of(input, "text")?;
+            cap_str(&text, "text")?;
             let norm = normalize(&text);
             let words: Vec<&str> = norm.split_whitespace().collect();
-            let mut shingles: Vec<String> = Vec::new();
+            // dedup on word windows; join only after the work cap passes
+            let mut windows: Vec<&[&str]> = Vec::new();
             if words.len() < 5 {
                 if !words.is_empty() {
-                    shingles.push(words.join(" "));
+                    windows.push(&words[..]);
                 }
             } else {
                 for i in 0..words.len() - 4 {
-                    shingles.push(words[i..i + 5].join(" "));
+                    windows.push(&words[i..i + 5]);
                 }
             }
-            shingles.sort();
-            shingles.dedup();
-            if k as u128 * shingles.len() as u128 > 10_000_000 {
+            windows.sort();
+            windows.dedup();
+            if k as u128 * windows.len() as u128 > 10_000_000 {
                 return Err(err("work cap: k * shingles exceeds 10000000"));
             }
+            let shingles: Vec<String> = windows.iter().map(|w| w.join(" ")).collect();
             let sig: Vec<String> = if shingles.is_empty() {
                 vec![u64::MAX.to_string(); k]
             } else {
@@ -292,26 +308,32 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             check_fields(input, &["values", "int16_max"])?;
             // kernel.mini_embeddings absent from tree: quantized values +
             // INT16_MAX supplied by caller; formatting exact.
-            let values = f64_list(&input["values"])?;
-            if values.len() > 100_000 {
-                return Err(err("values exceeds 100000 entries"));
-            }
             let max = num_or(input, "int16_max", 32767.0)?;
             if max <= 0.0 {
                 return Err(err("int16_max must be > 0"));
             }
+            if input["values"].as_array().map(|a| a.len()).unwrap_or(0) > 100_000 {
+                return Err(err("values exceeds 100000 entries"));
+            }
+            let values = f64_list(&input["values"])?;
             let mut parts = Vec::with_capacity(values.len());
+            let mut total_chars = 2usize;
             for v in &values {
                 let q = v / max;
                 if !q.is_finite() {
                     return Err(err("quantized value overflow: non-finite quotient"));
                 }
-                parts.push(format!("{:.8}", if q == 0.0 { 0.0 } else { q }));
+                let part = format!("{:.8}", if q == 0.0 { 0.0 } else { q });
+                total_chars += part.len() + 1;
+                if total_chars > 1_000_000 {
+                    return Err(err("vector_literal exceeds 1000000 chars"));
+                }
+                parts.push(part);
             }
             let lit = format!("[{}]", parts.join(","));
             Ok(serde_json::json!({"vector_literal": lit}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found("unknown op")),
     }
 }
 
@@ -326,21 +348,21 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "minhash".to_string(),
                 description: "MinHash signature of normalized text (width-5 shingles)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["text"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":1000000},"k":{"type":"integer","minimum":1,"maximum":4096}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "entropy".to_string(),
                 description: "Shannon entropy (bits) of text chars, first 10000".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["text"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":1000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "vector_literal".to_string(),
                 description: "CKDOG vector literal from supplied quantized embedding".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["values"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["values"],"properties":{"values":{"type":"array","maxItems":100000,"items":{"type":"number"}},"int16_max":{"type":"number","minimum":0}}}),
                 mutation_class: None,
                 required_capability: None,
             },

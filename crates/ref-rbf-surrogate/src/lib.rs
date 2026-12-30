@@ -21,18 +21,17 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     }
     a.iter()
         .map(|x| {
-            x.as_f64()
+            exact(x)
                 .filter(|f| f.is_finite())
-                .ok_or_else(|| err("finite numbers required"))
+                .ok_or_else(|| err("finite numbers required (integers <=2^53)"))
         })
         .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
-        .as_f64()
+    exact(&input[key])
         .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+        .ok_or_else(|| err(format!("{key} required (finite number, integers <=2^53)")))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -53,16 +52,18 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 
 #[allow(dead_code)]
 fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
-    let rows: Vec<Vec<f64>> = v
+    let arr = v
         .as_array()
-        .ok_or_else(|| err("matrix (array of number arrays) required"))?
+        .ok_or_else(|| err("matrix (array of number arrays) required"))?;
+    // total-element cap from shape, before converting any element
+    let total: usize = arr
         .iter()
-        .map(f64_list)
-        .collect::<Result<_, _>>()?;
-    if rows.iter().map(|r| r.len()).sum::<usize>() > 100_000 {
+        .map(|r| r.as_array().map(|a| a.len()).unwrap_or(0))
+        .sum();
+    if total > 100_000 {
         return Err(err("matrix: <=100000 elements required"));
     }
-    Ok(rows)
+    arr.iter().map(f64_list).collect()
 }
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
@@ -84,13 +85,28 @@ fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
         .ok_or_else(|| err(format!("{key} required (string)")))
 }
 
+fn exact(v: &Value) -> Option<f64> {
+    if let Some(u) = v.as_u64() {
+        if u > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(u as f64);
+    }
+    if let Some(i) = v.as_i64() {
+        if i.unsigned_abs() > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(i as f64);
+    }
+    v.as_f64()
+}
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let o = input
         .as_object()
         .ok_or_else(|| err("input object required"))?;
     for k in o.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err("unknown field"));
         }
     }
     Ok(())
@@ -133,6 +149,11 @@ fn solve_linear(a: &[Vec<f64>], b: &[f64]) -> Result<Vec<f64>, OrganelleError> {
             "solve_linear requires a non-empty square matrix matching b",
         ));
     }
+    let scale = a
+        .iter()
+        .flat_map(|r| r.iter())
+        .map(|x| x.abs())
+        .fold(0.0f64, f64::max);
     let mut m: Vec<Vec<f64>> = a
         .iter()
         .zip(b)
@@ -150,7 +171,9 @@ fn solve_linear(a: &[Vec<f64>], b: &[f64]) -> Result<Vec<f64>, OrganelleError> {
                 pivot = r;
             }
         }
-        if m[pivot][col].abs() < 1e-12 {
+        // relative singularity: absolute 1e-12 rejected tiny well-conditioned
+        // systems and passed huge relatively-singular ones
+        if m[pivot][col].abs() < 1e-12 * scale {
             return Err(err("singular surrogate system"));
         }
         m.swap(col, pivot);
@@ -177,10 +200,23 @@ fn solve_linear(a: &[Vec<f64>], b: &[f64]) -> Result<Vec<f64>, OrganelleError> {
 }
 type Fit = (Vec<Vec<f64>>, Vec<f64>, f64);
 fn fit(input: &Value) -> Result<Fit, OrganelleError> {
-    let centers = matrix(&input["points"])?;
-    let y = f64_list(&input["values"])?;
+    // optionals validated before required points/values
     let eps = num_or(input, "epsilon", 1.0)?;
     let ridge = num_or(input, "ridge", 1e-9)?;
+    if eps <= 0.0 {
+        return Err(err("epsilon must be positive"));
+    }
+    if ridge < 0.0 {
+        return Err(err("ridge must be non-negative"));
+    }
+    // solve work cap decided from shape before building the O(n^2) kernel
+    if let Some(pts) = input["points"].as_array() {
+        if (pts.len() as u128).pow(3) > 10_000_000 {
+            return Err(err("solve_linear: work cap exceeded"));
+        }
+    }
+    let centers = matrix(&input["points"])?;
+    let y = f64_list(&input["values"])?;
     if centers.is_empty()
         || centers.len() != y.len()
         || centers[0].is_empty()
@@ -189,12 +225,6 @@ fn fit(input: &Value) -> Result<Fit, OrganelleError> {
         return Err(err(
             "points must be non-empty rectangular and match values length",
         ));
-    }
-    if eps <= 0.0 {
-        return Err(err("epsilon must be positive"));
-    }
-    if ridge < 0.0 {
-        return Err(err("ridge must be non-negative"));
     }
     let mut k = Vec::new();
     for (i, a) in centers.iter().enumerate() {
@@ -217,8 +247,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "gaussian" => {
             check_fields(input, &["r", "epsilon"])?;
-            let r = num(input, "r")?;
             let eps = num_or(input, "epsilon", 1.0)?;
+            let r = num(input, "r")?;
             if r < 0.0 {
                 return Err(err("r must be non-negative"));
             }
@@ -272,6 +302,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     "minimize",
                 ],
             )?;
+            let minimize = match input.get("minimize") {
+                None => true,
+                Some(v) => v
+                    .as_bool()
+                    .ok_or_else(|| err("minimize must be a boolean"))?,
+            };
             let (centers, w, eps) = fit(input)?;
             let cands = matrix(&input["candidates"])?;
             if cands.is_empty() {
@@ -282,12 +318,6 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             {
                 return Err(err("grid_search: work cap exceeded"));
             }
-            let minimize = match input.get("minimize") {
-                None => true,
-                Some(v) => v
-                    .as_bool()
-                    .ok_or_else(|| err("minimize must be a boolean"))?,
-            };
             let mut best: Option<(Vec<f64>, f64)> = None;
             for c in cands {
                 let s = predict(&centers, &w, eps, &c)?;
@@ -313,7 +343,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let (point, value) = best.unwrap();
             Ok(serde_json::json!({"point": point, "value": value, "weights": w}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found("unknown op")),
     }
 }
 
@@ -328,35 +358,35 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "gaussian".to_string(),
                 description: "Gaussian kernel".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["r"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["r"],"properties":{"r":{"type":"number","minimum":0},"epsilon":{"type":"number","minimum":0}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "euclidean".to_string(),
                 description: "Euclidean distance".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["a", "b"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"array","maxItems":100000,"items":{"type":"number"}},"b":{"type":"array","maxItems":100000,"items":{"type":"number"}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "solve_linear".to_string(),
                 description: "Gauss-Jordan with partial pivot".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["a", "b"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"array","maxItems":100000},"b":{"type":"array","maxItems":100000,"items":{"type":"number"}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "fit_predict".to_string(),
                 description: "Fit surrogate, predict points (composition)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["points", "values", "queries"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["points","values","queries"],"properties":{"points":{"type":"array","maxItems":100000},"values":{"type":"array","maxItems":100000,"items":{"type":"number"}},"queries":{"type":"array","maxItems":100000},"epsilon":{"type":"number","minimum":0},"ridge":{"type":"number","minimum":0}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "grid_search".to_string(),
                 description: "Best candidate by surrogate prediction".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["points", "values", "candidates"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["points","values","candidates"],"properties":{"points":{"type":"array","maxItems":100000},"values":{"type":"array","maxItems":100000,"items":{"type":"number"}},"candidates":{"type":"array","maxItems":100000},"epsilon":{"type":"number","minimum":0},"ridge":{"type":"number","minimum":0},"minimize":{"type":"boolean"}}}),
                 mutation_class: None,
                 required_capability: None,
             },

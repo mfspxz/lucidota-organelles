@@ -24,17 +24,35 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err("unknown field"));
         }
     }
     Ok(())
 }
 fn cap_str(s: &str, what: &str) -> Result<(), OrganelleError> {
-    if s.chars().count() > 1_000_000 {
-        return Err(err(format!("{what} exceeds 1000000 chars")));
+    if s.chars().count() > 4096 || s.chars().any(|c| c.is_control()) {
+        return Err(err(format!(
+            "{what} exceeds 4096 chars or contains control characters"
+        )));
     }
     Ok(())
 }
+fn exact(v: &Value) -> Option<f64> {
+    if let Some(u) = v.as_u64() {
+        if u > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(u as f64);
+    }
+    if let Some(i) = v.as_i64() {
+        if i.unsigned_abs() > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(i as f64);
+    }
+    v.as_f64()
+}
+
 fn padded(s: &str) -> bool {
     s.trim() != s
 }
@@ -103,7 +121,7 @@ pub fn parse_graph(input: &Value) -> Result<Graph, OrganelleError> {
         cap_str(&t, "edges[]")?;
         if let Some(d) = &declared {
             if !d.contains(&f) || !d.contains(&t) {
-                return Err(err(format!("edges[]: endpoint not in nodes: {f}->{t}")));
+                return Err(err("edges[]: endpoint not in nodes"));
             }
         }
         node_set.insert(f.clone());
@@ -150,6 +168,15 @@ pub fn step(g: &Graph, hub: &[f64]) -> Result<(Vec<f64>, Vec<f64>), OrganelleErr
     if hub.len() != g.nodes.len() {
         return Err(err("hub: length must match nodes"));
     }
+    if hub.iter().any(|w| !w.is_finite() || *w < 0.0) {
+        return Err(err("hub[]: finite >=0 required"));
+    }
+    if g.edges
+        .iter()
+        .any(|&(f, t)| f >= g.nodes.len() || t >= g.nodes.len())
+    {
+        return Err(err("edges[]: index out of bounds"));
+    }
     // scale hub by max weight: unscaled 1e308 weights sum to inf
     let mx = hub.iter().cloned().fold(0.0f64, f64::max);
     let scaled: Vec<f64> = if mx > 0.0 {
@@ -171,10 +198,10 @@ pub fn step(g: &Graph, hub: &[f64]) -> Result<(Vec<f64>, Vec<f64>), OrganelleErr
 }
 pub fn rank(input: &Value) -> Result<Value, OrganelleError> {
     check_fields(input, &["edges", "nodes", "tol", "max_iter"])?;
-    let g = parse_graph(input)?;
+    // optionals validated before the graph
     let tol = match input.get("tol") {
         None => 1e-12,
-        Some(v) => v.as_f64().ok_or_else(|| err("tol: number required"))?,
+        Some(v) => exact(v).ok_or_else(|| err("tol: number required"))?,
     };
     if !(tol > 0.0 && tol < 1.0) {
         return Err(err("tol: (0,1) required"));
@@ -188,8 +215,10 @@ pub fn rank(input: &Value) -> Result<Value, OrganelleError> {
     if max_iter == 0 || max_iter > 1_000_000 {
         return Err(err("max_iter: 1..=1000000 required"));
     }
-    if max_iter as u128 * g.edges.len() as u128 > 10_000_000 {
-        return Err(err("work cap: max_iter * edges exceeds 10000000"));
+    let g = parse_graph(input)?;
+    // per-iteration work is O(edges + nodes), not O(edges) alone
+    if max_iter as u128 * (g.edges.len() + g.nodes.len()) as u128 > 10_000_000 {
+        return Err(err("work cap: max_iter * (edges + nodes) exceeds 10000000"));
     }
     let n = g.nodes.len();
     let mut hub = vec![1.0 / (n as f64).sqrt(); n];
@@ -232,22 +261,32 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "rank" => rank(input),
         "step" => {
             check_fields(input, &["edges", "nodes", "hub"])?;
-            let g = parse_graph(input)?;
+            // hub shape/weights validated before the graph
             let hub_map = input["hub"]
                 .as_object()
                 .ok_or_else(|| err("hub: object node->weight required"))?;
-            let mut hub = vec![0.0; g.nodes.len()];
-            for (k, v) in hub_map {
-                let i = g
-                    .nodes
-                    .iter()
-                    .position(|n| n == k)
-                    .ok_or_else(|| err(format!("hub: unknown node {k}")))?;
-                let w = v.as_f64().ok_or_else(|| err("hub[]: numeric required"))?;
+            if hub_map.len() > 100_000 {
+                return Err(err("hub: exceeds 100000 entries"));
+            }
+            for v in hub_map.values() {
+                let w = exact(v).ok_or_else(|| err("hub[]: numeric (integers <=2^53) required"))?;
                 if !w.is_finite() || w < 0.0 {
                     return Err(err("hub[]: finite >=0 required"));
                 }
-                hub[i] = w;
+            }
+            let g = parse_graph(input)?;
+            let idx: BTreeMap<&str, usize> = g
+                .nodes
+                .iter()
+                .enumerate()
+                .map(|(i, n)| (n.as_str(), i))
+                .collect();
+            let mut hub = vec![0.0; g.nodes.len()];
+            for (k, v) in hub_map {
+                let i = *idx
+                    .get(k.as_str())
+                    .ok_or_else(|| err("hub: unknown node"))?;
+                hub[i] = exact(v).unwrap();
             }
             let (a, h) = step(&g, &hub)?;
             let to_map = |v: &[f64]| -> Value {
@@ -260,7 +299,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             };
             Ok(serde_json::json!({"authority": to_map(&a), "hub": to_map(&h)}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found("unknown op")),
     }
 }
 pub fn manifest() -> OrganelleManifest {
@@ -274,14 +313,14 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "rank".to_string(),
                 description: "Converged hub/authority scores for a directed graph".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["edges"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["edges"],"properties":{"edges":{"type":"array","minItems":1,"maxItems":100000},"nodes":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}},"tol":{"type":"number","minimum":0,"maximum":1},"max_iter":{"type":"integer","minimum":1,"maximum":1000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "step".to_string(),
                 description: "One HITS sweep from given hub weights".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["edges","hub"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["edges","hub"],"properties":{"edges":{"type":"array","minItems":1,"maxItems":100000},"nodes":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}},"hub":{"type":"object"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
