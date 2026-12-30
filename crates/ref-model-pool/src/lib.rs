@@ -102,7 +102,10 @@ fn tier_json(t: &Tier) -> Value {
 }
 fn parse_tier(v: &Value) -> Result<Tier, OrganelleError> {
     if let Some(n) = v.as_str() {
-        return builtin(n).ok_or_else(|| err(format!("unknown tier {n}")));
+        if n.chars().count() > 4096 {
+            return Err(err("model name exceeds 4096 char cap"));
+        }
+        return builtin(n).ok_or_else(|| err("unknown tier"));
     }
     check_fields(v, &["name", "ram_mb", "tier"])?;
     let name = text_of(v, "name")?;
@@ -112,6 +115,7 @@ fn parse_tier(v: &Value) -> Result<Tier, OrganelleError> {
     let tier = text_of(v, "tier")?;
     if name.trim().is_empty()
         || name.trim() != name
+        || name.chars().count() > 4096
         || !(1..=1_000_000_000).contains(&ram_mb)
         || !matches!(tier.as_str(), "T1" | "T2" | "T3")
     {
@@ -174,6 +178,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 let act = a["action"]
                     .as_str()
                     .ok_or_else(|| err("action required (string)"))?;
+                if !matches!(act, "is_loaded" | "load" | "load_with_eviction") {
+                    return Err(err("unknown action"));
+                }
                 let model = parse_tier(&a["model"])?;
                 let mut res = serde_json::json!({"action": act, "model": model.name});
                 match act {
@@ -198,10 +205,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                             }
                         }
                         let evicted_ram: i64 = evict_idx.iter().map(|&i| loaded[i].ram_mb).sum();
-                        let t2_resident = loaded.iter().enumerate().any(|(i, m)| {
-                            Some(i) != existing && !evict_idx.contains(&i) && m.tier == "T2"
-                        });
-                        let failure = if model.tier == "T3" && t2_resident {
+                        let resident = |tier: &str| {
+                            loaded.iter().enumerate().any(|(i, m)| {
+                                Some(i) != existing && !evict_idx.contains(&i) && m.tier == tier
+                            })
+                        };
+                        let failure = if (model.tier == "T3" && resident("T2"))
+                            || (model.tier == "T2" && resident("T3"))
+                        {
                             Some("T3 mutually exclusive with T2 resident")
                         } else if model.ram_mb + base_used - evicted_ram > ceiling {
                             Some("RAM ceiling exceeded")
@@ -257,14 +268,14 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "tiers".to_string(),
                 description: "Built-in ModelTier constants".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":[]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{},"required":[]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "simulate".to_string(),
                 description: "Load/evict/is_loaded sequence, state in/out".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["actions"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"ram_ceiling_mb":{"type":"integer","minimum":0,"maximum":1000000000},"actions":{"type":"array","maxItems":100000,"items":{"type":"object"}}},"required":["actions"]}),
                 mutation_class: None,
                 required_capability: None,
             },

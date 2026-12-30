@@ -14,23 +14,37 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 #[allow(dead_code)]
+fn exact_f64(v: &Value) -> Option<f64> {
+    // Integers beyond 2^53 would round silently through f64; refuse them.
+    if let Some(i) = v.as_i64() {
+        if i.unsigned_abs() > 9_007_199_254_740_992 {
+            return None;
+        }
+    } else if let Some(u) = v.as_u64() {
+        if u > 9_007_199_254_740_992 {
+            return None;
+        }
+    }
+    v.as_f64().filter(|f| f.is_finite())
+}
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
         .ok_or_else(|| err("number array required"))?
         .iter()
-        .map(|x| {
-            x.as_f64()
-                .filter(|f| f.is_finite())
-                .ok_or_else(|| err("finite numbers required"))
-        })
+        .map(|x| exact_f64(x).ok_or_else(|| err("finite numbers required")))
         .collect()
+}
+fn matrix_len(v: &Value) -> Option<usize> {
+    // Element count from array shape only, before converting values.
+    v.as_array().map(|rows| {
+        rows.iter()
+            .map(|r| r.as_array().map_or(1, |a| a.len()))
+            .sum()
+    })
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
-        .as_f64()
-        .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+    exact_f64(&input[key]).ok_or_else(|| err(format!("{key} required (finite number)")))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -169,12 +183,20 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "loss" | "grad" | "step" | "forward" => {
             check_fields(input, &["W", "x", "eta", "target"])?;
+            let eta = eta_of(input)?;
+            if let Some(t) = input.get("target") {
+                cap_len(t.as_array().map_or(0, |a| a.len()), "target")?;
+                f64_list(t).map_err(|_| err("target must be a finite number array"))?;
+            }
+            if let Some(n) = matrix_len(&input["W"]) {
+                cap_len(n, "W elements")?;
+            }
+            if let Some(a) = input["x"].as_array() {
+                cap_len(a.len(), "x")?;
+            }
             let w = matrix(&input["W"])?;
             let x = f64_list(&input["x"])?;
-            cap_len(w.iter().map(|r| r.len()).sum(), "W elements")?;
-            cap_len(x.len(), "x")?;
             check_shape(&w, &x)?;
-            let eta = eta_of(input)?;
             match op {
                 "loss" => Ok(serde_json::json!({"loss": finite(
                     residual(input, &w, &x)?.iter().map(|r| r * r).sum::<f64>(),
@@ -189,17 +211,28 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "sequence" => {
             check_fields(input, &["W0", "x_seq", "eta"])?;
+            let eta = eta_of(input)?;
+            if let Some(a) = input["x_seq"].as_array() {
+                cap_len(a.len(), "x_seq")?;
+            }
+            if let Some(n) = matrix_len(&input["W0"]) {
+                cap_len(n, "W0 elements")?;
+            }
+            // Work budget before conversion: each step touches every
+            // W element, so steps x W elements bounds total work.
+            if let (Some(a), Some(n)) = (input["x_seq"].as_array(), matrix_len(&input["W0"])) {
+                if a.len().saturating_mul(n) > 10_000_000 {
+                    return Err(err("sequence work exceeds 10000000 budget"));
+                }
+            }
             let x_seq = matrix(&input["x_seq"])?;
             let mut w = matrix(&input["W0"])?;
-            cap_len(x_seq.len(), "x_seq")?;
-            cap_len(w.iter().map(|r| r.len()).sum(), "W0 elements")?;
             if x_seq.is_empty() {
                 return Err(err("x_seq must be non-empty"));
             }
             for x in &x_seq {
                 check_shape(&w, x)?;
             }
-            let eta = eta_of(input)?;
             let mut h_all = Vec::new();
             for x in &x_seq {
                 w = step(&serde_json::json!({}), &w, x, eta)?;
@@ -227,42 +260,42 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "loss".to_string(),
                 description: "TTT reconstruction loss".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["W", "x"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"W":{"type":"array","maxItems":100000,"items":{"type":"array"}},"x":{"type":"array","maxItems":100000},"eta":{"type":"number","minimum":0},"target":{"type":"array","maxItems":100000}},"required":["W","x"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "grad".to_string(),
                 description: "TTT gradient".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["W", "x"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"W":{"type":"array","maxItems":100000,"items":{"type":"array"}},"x":{"type":"array","maxItems":100000},"eta":{"type":"number","minimum":0},"target":{"type":"array","maxItems":100000}},"required":["W","x"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "step".to_string(),
                 description: "One TTT weight update".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["W", "x"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"W":{"type":"array","maxItems":100000,"items":{"type":"array"}},"x":{"type":"array","maxItems":100000},"eta":{"type":"number","minimum":0},"target":{"type":"array","maxItems":100000}},"required":["W","x"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "forward".to_string(),
                 description: "Update then project".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["W", "x"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"W":{"type":"array","maxItems":100000,"items":{"type":"array"}},"x":{"type":"array","maxItems":100000},"eta":{"type":"number","minimum":0},"target":{"type":"array","maxItems":100000}},"required":["W","x"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "sequence".to_string(),
                 description: "TTT over a sequence, explicit W0".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["x_seq", "W0"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"x_seq":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array"}},"W0":{"type":"array","maxItems":100000,"items":{"type":"array"}},"eta":{"type":"number","minimum":0}},"required":["x_seq","W0"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "init".to_string(),
                 description: "numpy RNG init (rejected)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":[]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{},"required":[]}),
                 mutation_class: None,
                 required_capability: None,
             },

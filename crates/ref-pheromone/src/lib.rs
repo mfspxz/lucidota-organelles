@@ -26,11 +26,29 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
         .collect()
 }
 #[allow(dead_code)]
+fn exact_f64(v: &Value) -> Option<f64> {
+    // Integers beyond 2^53 would round silently through f64; refuse them.
+    if let Some(i) = v.as_i64() {
+        if i.unsigned_abs() > 9_007_199_254_740_992 {
+            return None;
+        }
+    } else if let Some(u) = v.as_u64() {
+        if u > 9_007_199_254_740_992 {
+            return None;
+        }
+    }
+    v.as_f64().filter(|f| f.is_finite())
+}
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
-        .as_f64()
-        .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+    exact_f64(&input[key]).ok_or_else(|| err(format!("{key} required (finite number)")))
+}
+fn identity(s: &str, what: &str) -> Result<(), OrganelleError> {
+    if s.trim().is_empty() || s.trim() != s || s.chars().count() > 4096 {
+        return Err(err(format!(
+            "{what} must be a non-blank unpadded string of at most 4096 chars"
+        )));
+    }
+    Ok(())
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -147,6 +165,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 if !r.is_object() {
                     return Err(err("row must be an object"));
                 }
+                if serde_json::to_string(r).map_or(true, |s| s.len() > 4096) {
+                    return Err(err("row payload exceeds 4096 cap"));
+                }
                 let hours = num(r, "age_hours")?;
                 if hours < 0.0 {
                     return Err(err("age_hours must be >= 0"));
@@ -183,9 +204,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 ],
             )?;
             let surface_key = text_of(input, "surface_key")?;
-            if surface_key.trim().is_empty() {
-                return Err(err("surface_key must be non-blank"));
-            }
+            identity(&surface_key, "surface_key")?;
             let execute = match input.get("execute") {
                 None => false,
                 Some(v) => v
@@ -194,11 +213,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             };
             let signal_kind = match input.get("signal_kind") {
                 None => "used".to_string(),
-                Some(v) => v
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(String::from)
-                    .ok_or_else(|| err("signal_kind must be a non-blank string"))?,
+                Some(v) => {
+                    let s = v
+                        .as_str()
+                        .ok_or_else(|| err("signal_kind must be a non-blank string"))?;
+                    identity(s, "signal_kind")?;
+                    s.to_string()
+                }
             };
             let signal_value = num_or(input, "signal_value", 1.0)? + 0.0;
             if signal_value < 0.0 {
@@ -206,11 +227,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             let pheromone_uuid = match input.get("pheromone_uuid") {
                 None | Some(Value::Null) => Value::Null,
-                Some(v) => v
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| Value::String(s.to_string()))
-                    .ok_or_else(|| err("pheromone_uuid must be a non-blank string or null"))?,
+                Some(v) => {
+                    let s = v
+                        .as_str()
+                        .ok_or_else(|| err("pheromone_uuid must be a non-blank string or null"))?;
+                    identity(s, "pheromone_uuid")?;
+                    Value::String(s.to_string())
+                }
             };
             Ok(serde_json::json!({
                 "action": "signal",
@@ -236,21 +259,21 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "clamp_limit".to_string(),
                 description: "Clamp row limit to [1, MAX_DB_ROWS=1000]".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["limit"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"limit":{"type":"integer"}},"required":["limit"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "decay".to_string(),
                 description: "Half-life decay of supplied signal rows".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["rows"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"rows":{"type":"array","maxItems":100000,"items":{"type":"object"}},"limit":{"type":"integer"}},"required":["rows"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "signal_report".to_string(),
                 description: "Signal report shape (DB write rejected)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["surface_key"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"surface_key":{"type":"string","maxLength":4096},"execute":{"type":"boolean"},"signal_kind":{"type":"string","maxLength":4096},"signal_value":{"type":"number","minimum":0},"pheromone_uuid":{"maxLength":4096}},"required":["surface_key"]}),
                 mutation_class: None,
                 required_capability: None,
             },

@@ -26,11 +26,21 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
         .collect()
 }
 #[allow(dead_code)]
+fn exact_f64(v: &Value) -> Option<f64> {
+    // Integers beyond 2^53 would round silently through f64; refuse them.
+    if let Some(i) = v.as_i64() {
+        if i.unsigned_abs() > 9_007_199_254_740_992 {
+            return None;
+        }
+    } else if let Some(u) = v.as_u64() {
+        if u > 9_007_199_254_740_992 {
+            return None;
+        }
+    }
+    v.as_f64().filter(|f| f.is_finite())
+}
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
-        .as_f64()
-        .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+    exact_f64(&input[key]).ok_or_else(|| err(format!("{key} required (finite number)")))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -100,6 +110,21 @@ fn scaled_mul_div(a: f64, b: f64, c: f64) -> f64 {
     let (mc, ec) = decompose(c);
     compose(ma * mb / mc, ea + eb - ec)
 }
+fn mul_div_exponent(a: f64, b: f64, c: f64) -> i32 {
+    if a == 0.0 || b == 0.0 {
+        return i32::MIN / 4;
+    }
+    decompose(a).1 + decompose(b).1 - decompose(c).1
+}
+fn scaled_mul_div_shift(a: f64, b: f64, c: f64, shift: i32) -> f64 {
+    if a == 0.0 || b == 0.0 {
+        return 0.0;
+    }
+    let (ma, ea) = decompose(a);
+    let (mb, eb) = decompose(b);
+    let (mc, ec) = decompose(c);
+    compose(ma * mb / mc, ea + eb - ec + shift)
+}
 const K25: f64 = 298.15;
 fn rate(temp_k: f64, input: &Value, activity: bool) -> Result<f64, OrganelleError> {
     let rho = num_or(input, "rho_25", 1.0)?;
@@ -134,7 +159,14 @@ fn rate(temp_k: f64, input: &Value, activity: bool) -> Result<f64, OrganelleErro
     }
     // Exponents via scaled_mul_div so dha/r overflow cannot lose a
     // finite exponent; t_low == 0 is the absolute-zero limit term.
-    let a = scaled_mul_div(dha, (1.0 / K25) - (1.0 / temp_k), r);
+    let diff_a = (1.0 / K25) - (1.0 / temp_k);
+    let diff_b = if t_low == 0.0 {
+        0.0
+    } else {
+        (1.0 / t_low) - (1.0 / temp_k)
+    };
+    let diff_c = (1.0 / t_high) - (1.0 / temp_k);
+    let a = scaled_mul_div(dha, diff_a, r);
     let b = if t_low == 0.0 {
         if dhl < 0.0 {
             f64::NEG_INFINITY
@@ -144,9 +176,9 @@ fn rate(temp_k: f64, input: &Value, activity: bool) -> Result<f64, OrganelleErro
             f64::INFINITY
         }
     } else {
-        scaled_mul_div(dhl, (1.0 / t_low) - (1.0 / temp_k), r)
+        scaled_mul_div(dhl, diff_b, r)
     };
-    let c = scaled_mul_div(dhh, (1.0 / t_high) - (1.0 / temp_k), r);
+    let c = scaled_mul_div(dhh, diff_c, r);
     let numerator = rho * (temp_k / K25) * a.exp();
     let rate = numerator / (1.0 + b.exp() + c.exp());
     if rate.is_finite() && rate >= 0.0 {
@@ -156,7 +188,54 @@ fn rate(temp_k: f64, input: &Value, activity: bool) -> Result<f64, OrganelleErro
     // finite ratio (e.g. tiny rho against a huge activation exponent).
     let m = 0.0f64.max(b).max(c);
     if !m.is_finite() || !a.is_finite() {
-        return Err(err("rate is not finite"));
+        // Exponents themselves overflowed: rescale them by a common
+        // power of two (exact) so the dominant-term comparison and
+        // the log-domain ratio stay computable. The true ratio can
+        // be finite (often 0) even when a and b are both infinite.
+        if !(diff_a.is_finite() && diff_b.is_finite() && diff_c.is_finite()) {
+            // 1/temp_k overflowed: dominant coefficients decide, but
+            // only when 1/temp_k truly dominates the other terms.
+            if temp_k * 2.0 < t_low && temp_k * 2.0 < t_high {
+                let dominant = (-dha) - 0.0f64.max(-dhl).max(-dhh);
+                if dominant < 0.0 {
+                    return Ok(0.0);
+                }
+            }
+            return Err(err("rate is not finite"));
+        }
+        let ea = mul_div_exponent(dha, diff_a, r);
+        let eb = if t_low == 0.0 {
+            if dhl > 0.0 {
+                i32::MAX / 4
+            } else {
+                i32::MIN / 4
+            }
+        } else {
+            mul_div_exponent(dhl, diff_b, r)
+        };
+        let ec = mul_div_exponent(dhh, diff_c, r);
+        let shift = 60 - ea.max(eb).max(ec).max(0);
+        let a_s = scaled_mul_div_shift(dha, diff_a, r, shift);
+        let b_s = if t_low == 0.0 {
+            b
+        } else {
+            scaled_mul_div_shift(dhl, diff_b, r, shift)
+        };
+        let c_s = scaled_mul_div_shift(dhh, diff_c, r, shift);
+        let m_s = 0.0f64.max(b_s).max(c_s);
+        let corr = [0.0, b_s, c_s]
+            .iter()
+            .map(|t| compose(t - m_s, -shift).exp())
+            .sum::<f64>()
+            .ln();
+        let log_rate = rho.ln() + (temp_k / K25).ln() + compose(a_s - m_s, -shift) - corr;
+        if log_rate == f64::NEG_INFINITY {
+            return Ok(0.0);
+        }
+        if !log_rate.is_finite() || log_rate > f64::MAX.ln() {
+            return Err(err("rate is not finite"));
+        }
+        return Ok(log_rate.exp());
     }
     let lse = m + ((-m).exp() + (b - m).exp() + (c - m).exp()).ln();
     let log_rate = rho.ln() + (temp_k / K25).ln() + a - lse;
@@ -189,6 +268,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     "r_cal",
                 ],
             )?;
+            for (k, d) in [
+                ("rho_25", 1.0),
+                ("delta_h_activation", 12000.0),
+                ("t_low", 283.15),
+                ("t_high", 307.15),
+                ("delta_h_low", -45000.0),
+                ("delta_h_high", 65000.0),
+                ("r_cal", 1.987),
+            ] {
+                num_or(input, k, d)?;
+            }
             Ok(serde_json::json!({"rate": rate(num(input, "temp_k")?, input, false)?}))
         }
         "activity" => {
@@ -206,15 +296,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     "r_cal",
                 ],
             )?;
-            let temp_c = num(input, "temp_c")?;
-            if temp_c < -273.15 {
-                return Err(err("temp_c below absolute zero"));
+            for (k, d) in [
+                ("rho_25", 1.0),
+                ("delta_h_activation", 12000.0),
+                ("delta_h_low", -45000.0),
+                ("delta_h_high", 65000.0),
+                ("r_cal", 1.987),
+            ] {
+                num_or(input, k, d)?;
             }
             let low_c = num_or(input, "low_c", 5.0)?;
             let high_c = num_or(input, "high_c", 40.0)?;
-            if low_c < -273.15 || high_c <= low_c {
-                return Err(err("activity range must satisfy -273.15 <= low_c < high_c"));
-            }
             let samples = match input.get("samples") {
                 None => 141i64,
                 Some(v) => v
@@ -222,6 +314,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .filter(|n| (2..=1_000_000).contains(n))
                     .ok_or_else(|| err("samples must be an integer in [2, 1000000]"))?,
             };
+            let temp_c = num(input, "temp_c")?;
+            if temp_c < -273.15 {
+                return Err(err("temp_c below absolute zero"));
+            }
+            if low_c < -273.15 || high_c <= low_c {
+                return Err(err("activity range must satisfy -273.15 <= low_c < high_c"));
+            }
             let mut p = input.clone();
             p["t_low"] = serde_json::json!(low_c + 273.15);
             p["t_high"] = serde_json::json!(high_c + 273.15);
@@ -252,21 +351,21 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "rate".to_string(),
                 description: "Developmental rate at temp_k".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["temp_k"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"temp_k":{"type":"number","minimum":0},"rho_25":{"type":"number","minimum":0},"delta_h_activation":{"type":"number"},"t_low":{"type":"number","minimum":0},"t_high":{"type":"number","minimum":0},"delta_h_low":{"type":"number"},"delta_h_high":{"type":"number"},"r_cal":{"type":"number","minimum":0}},"required":["temp_k"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "activity".to_string(),
                 description: "Normalized activity gate 0..1".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["temp_c"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"temp_c":{"type":"number"},"low_c":{"type":"number"},"high_c":{"type":"number"},"samples":{"type":"integer","minimum":2,"maximum":1000000},"rho_25":{"type":"number","minimum":0},"delta_h_activation":{"type":"number"},"delta_h_low":{"type":"number"},"delta_h_high":{"type":"number"},"r_cal":{"type":"number","minimum":0}},"required":["temp_c"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "c_to_k".to_string(),
                 description: "Celsius to Kelvin".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["celsius"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"celsius":{"type":"number"}},"required":["celsius"]}),
                 mutation_class: None,
                 required_capability: None,
             },

@@ -91,7 +91,16 @@ const LENSES: [(&str, &str); 5] = [
 fn opt_string(input: &Value, key: &str) -> Result<Value, OrganelleError> {
     match input.get(key) {
         None | Some(Value::Null) => Ok(Value::Null),
-        Some(Value::String(s)) if !s.trim().is_empty() => Ok(Value::String(s.clone())),
+        Some(Value::String(s)) if !s.trim().is_empty() => {
+            if s.chars().count() > 4096 {
+                return Err(err(format!("{key} exceeds 4096 char cap")));
+            }
+            // id/path are identities: padded forms must not alias.
+            if (key == "id" || key == "path" || key == "subject_id") && s.trim() != s {
+                return Err(err(format!("{key} must be unpadded")));
+            }
+            Ok(Value::String(s.clone()))
+        }
         Some(Value::String(_)) => Err(err(format!("{key} must be non-blank"))),
         Some(_) => Err(err(format!("{key} must be a string"))),
     }
@@ -124,8 +133,6 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "audit" => {
             check_fields(input, &["text", "id", "title", "path", "exists"])?;
-            let text = text_of(input, "text")?;
-            cap_chars(&text, "text")?;
             let subject_id = opt_string(input, "id")?;
             let title = opt_string(input, "title")?;
             let path = opt_string(input, "path")?;
@@ -134,6 +141,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 Some(Value::Bool(b)) => *b,
                 Some(_) => return Err(err("exists must be a boolean")),
             };
+            let text = text_of(input, "text")?;
+            cap_chars(&text, "text")?;
             let low = text.to_lowercase();
             let mut present: Vec<&str> = LENSES
                 .iter()
@@ -165,6 +174,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "report" => {
             check_fields(input, &["rows", "expected_count"])?;
+            let expected = match input.get("expected_count") {
+                None | Some(Value::Null) => 20usize,
+                Some(v) => v
+                    .as_u64()
+                    .ok_or_else(|| err("expected_count must be a non-negative integer"))?
+                    as usize,
+            };
             let rows = input["rows"].as_array().ok_or_else(|| err("rows array"))?;
             cap_len(rows.len(), "rows")?;
             let known: Vec<&str> = LENSES.iter().map(|(n, _)| *n).collect();
@@ -189,6 +205,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| err("row path required (string)"))?;
+                if path.chars().count() > 4096 {
+                    return Err(err("row path exceeds 4096 char cap"));
+                }
+                // Optional row fields, when present, are validated, not ignored.
+                opt_string(r, "subject_id")?;
+                opt_string(r, "title")?;
+                match r.get("exists") {
+                    None | Some(Value::Null) | Some(Value::Bool(_)) => {}
+                    Some(_) => return Err(err("exists must be a boolean")),
+                }
                 if !seen_paths.insert(path.to_string()) {
                     return Err(err("duplicate row path"));
                 }
@@ -208,6 +234,23 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         return Err(err(format!("duplicate lens {lens}")));
                     }
                 }
+                if let Some(present) = r.get("present_lenses") {
+                    if !present.is_null() {
+                        let present = str_list(present)?;
+                        let mut seen_present = std::collections::HashSet::new();
+                        for lens in &present {
+                            if !known.contains(&lens.as_str()) {
+                                return Err(err(format!("unknown lens {lens}")));
+                            }
+                            if !seen_present.insert(lens.clone()) {
+                                return Err(err(format!("duplicate lens {lens}")));
+                            }
+                            if missing.contains(lens) {
+                                return Err(err(format!("lens {lens} both present and missing")));
+                            }
+                        }
+                    }
+                }
                 if !has_section {
                     errors.push(format!("missing_claim_discipline:{path}"));
                 }
@@ -221,13 +264,6 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     ));
                 }
             }
-            let expected = match input.get("expected_count") {
-                None | Some(Value::Null) => 20usize,
-                Some(v) => v
-                    .as_u64()
-                    .ok_or_else(|| err("expected_count must be a non-negative integer"))?
-                    as usize,
-            };
             Ok(
                 serde_json::json!({"schema":"lucidota.rfc_claim_discipline.v1",
    "passed":errors.is_empty()&&rows.len()==expected,
@@ -253,14 +289,14 @@ pub fn manifest() -> OrganelleManifest {
                 op: "audit".to_string(),
                 description: "Audit one RFC text for five lenses + section + local label"
                     .to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["text"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"text":{"type":"string","maxLength":1000000},"id":{"maxLength":4096},"title":{"maxLength":4096},"path":{"maxLength":4096},"exists":{}},"required":["text"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "report".to_string(),
                 description: "Build discipline report from caller-supplied rows".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["rows"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"rows":{"type":"array","maxItems":100000,"items":{"type":"object"}},"expected_count":{"type":"integer","minimum":0}},"required":["rows"]}),
                 mutation_class: None,
                 required_capability: None,
             },

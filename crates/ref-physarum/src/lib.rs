@@ -26,11 +26,21 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
         .collect()
 }
 #[allow(dead_code)]
+fn exact_f64(v: &Value) -> Option<f64> {
+    // Integers beyond 2^53 would round silently through f64; refuse them.
+    if let Some(i) = v.as_i64() {
+        if i.unsigned_abs() > 9_007_199_254_740_992 {
+            return None;
+        }
+    } else if let Some(u) = v.as_u64() {
+        if u > 9_007_199_254_740_992 {
+            return None;
+        }
+    }
+    v.as_f64().filter(|f| f.is_finite())
+}
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
-        .as_f64()
-        .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+    exact_f64(&input[key]).ok_or_else(|| err(format!("{key} required (finite number)")))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -161,7 +171,13 @@ pub fn update_conductance(
     // overflowing intermediate into NaN/inf when the result is finite.
     let gain_term = scaled_mul3(dt, gain, q.abs());
     let decay_term = scaled_mul3(dt, decay, c);
-    let out = (c + gain_term - decay_term).max(0.0);
+    // Difference of terms first: c + gain - decay left-to-right can
+    // overflow to inf even when the true result is finite.
+    let out = if gain_term >= decay_term {
+        c + (gain_term - decay_term)
+    } else {
+        (c - (decay_term - gain_term)).max(0.0)
+    };
     if out.is_finite() {
         Ok(if out == 0.0 { 0.0 } else { out })
     } else {
@@ -181,16 +197,18 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     "eps",
                 ],
             )?;
+            let eps = num_or(input, "eps", 1e-12)?;
             Ok(serde_json::json!({"flux": flux(num(input, "conductance")?,
             num(input, "edge_length")?, num(input, "pressure_a")?,
-            num(input, "pressure_b")?, num_or(input, "eps", 1e-12)?)?}))
+            num(input, "pressure_b")?, eps)?}))
         }
         "update" => {
             check_keys(input, &["conductance", "q", "dt", "gain", "decay"])?;
+            let dt = num_or(input, "dt", 1.0)?;
+            let gain = num_or(input, "gain", 1.0)?;
+            let decay = num_or(input, "decay", 0.05)?;
             Ok(serde_json::json!({"conductance": update_conductance(
-            num(input, "conductance")?, num(input, "q")?,
-            num_or(input, "dt", 1.0)?, num_or(input, "gain", 1.0)?,
-            num_or(input, "decay", 0.05)?)?}))
+            num(input, "conductance")?, num(input, "q")?, dt, gain, decay)?}))
         }
         "step" => {
             check_keys(
@@ -206,18 +224,21 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     "decay",
                 ],
             )?;
+            let eps = num_or(input, "eps", 1e-12)?;
+            let dt = num_or(input, "dt", 1.0)?;
+            let gain = num_or(input, "gain", 1.0)?;
+            let decay = num_or(input, "decay", 0.05)?;
             let c = num(input, "conductance")?;
             let q = flux(
                 c,
                 num(input, "edge_length")?,
                 num(input, "pressure_a")?,
                 num(input, "pressure_b")?,
-                num_or(input, "eps", 1e-12)?,
+                eps,
             )?;
             Ok(
                 serde_json::json!({"flux": q, "conductance": update_conductance(c, q,
-                num_or(input, "dt", 1.0)?, num_or(input, "gain", 1.0)?,
-                num_or(input, "decay", 0.05)?)?}),
+                dt, gain, decay)?}),
             )
         }
         _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
@@ -236,21 +257,21 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "flux".to_string(),
                 description: "Flux from conductance/length/pressure diff".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["conductance", "edge_length", "pressure_a", "pressure_b"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"conductance":{"type":"number","minimum":0},"edge_length":{"type":"number","minimum":0},"pressure_a":{"type":"number"},"pressure_b":{"type":"number"},"eps":{"type":"number","minimum":0}},"required":["conductance","edge_length","pressure_a","pressure_b"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "update".to_string(),
                 description: "Conductance update from |flux|".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["conductance", "q"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"conductance":{"type":"number","minimum":0},"q":{"type":"number"},"dt":{"type":"number","minimum":0},"gain":{"type":"number","minimum":0},"decay":{"type":"number","minimum":0}},"required":["conductance","q"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "step".to_string(),
                 description: "Flux + conductance update (labelled composition)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["conductance", "edge_length", "pressure_a", "pressure_b"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"conductance":{"type":"number","minimum":0},"edge_length":{"type":"number","minimum":0},"pressure_a":{"type":"number"},"pressure_b":{"type":"number"},"eps":{"type":"number","minimum":0},"dt":{"type":"number","minimum":0},"gain":{"type":"number","minimum":0},"decay":{"type":"number","minimum":0}},"required":["conductance","edge_length","pressure_a","pressure_b"]}),
                 mutation_class: None,
                 required_capability: None,
             },
