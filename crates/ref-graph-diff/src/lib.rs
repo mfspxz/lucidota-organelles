@@ -100,33 +100,50 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     let ids = v
                         .as_object()
                         .ok_or_else(|| err("partition must be an object of id -> [attr_hash]"))?;
-                    if part.trim().is_empty() || part.trim() != part {
-                        return Err(err("partition name must be non-blank and unpadded"));
+                    // ':' would make "part:id" detail keys ambiguous
+                    // (wave68); identities are length-capped too.
+                    if part.trim().is_empty()
+                        || part.trim() != part
+                        || part.contains(':')
+                        || part.len() > 4096
+                    {
+                        return Err(err(
+                            "partition name must be non-blank, unpadded, colon-free",
+                        ));
                     }
                     for (id, attrs) in ids {
-                        if id.trim().is_empty() || id.trim() != id {
-                            return Err(err("id must be non-blank and unpadded"));
+                        if id.trim().is_empty()
+                            || id.trim() != id
+                            || id.contains(':')
+                            || id.len() > 4096
+                        {
+                            return Err(err("id must be non-blank, unpadded, colon-free"));
                         }
                         let attrs = attrs
                             .as_array()
                             .ok_or_else(|| err("attr hashes must be an array of strings"))?;
                         if attrs.iter().any(|a| {
-                            a.as_str()
-                                .is_none_or(|t| t.trim().is_empty() || t.trim() != t)
+                            a.as_str().is_none_or(|t| {
+                                t.trim().is_empty() || t.trim() != t || t.len() > 4096
+                            })
                         }) {
                             return Err(err("attr hashes must be non-blank unpadded strings"));
                         }
                     }
                 }
             }
-            let total: usize = [old, new]
-                .iter()
-                .flat_map(|side| side.values())
-                .filter_map(|v| v.as_object())
-                .flat_map(|ids| ids.values())
-                .filter_map(|a| a.as_array())
-                .map(|a| a.len() + 1)
-                .sum();
+            // Partitions count too: empty partitions previously
+            // bypassed the entry cap entirely (wave68).
+            let total: usize = old.len()
+                + new.len()
+                + [old, new]
+                    .iter()
+                    .flat_map(|side| side.values())
+                    .filter_map(|v| v.as_object())
+                    .flat_map(|ids| ids.values())
+                    .filter_map(|a| a.as_array())
+                    .map(|a| a.len() + 1)
+                    .sum::<usize>();
             if total > 100_000 {
                 return Err(err("diff input capped at 100000 entries"));
             }
@@ -224,14 +241,14 @@ pub fn manifest() -> OrganelleManifest {
                 description:
                     "Added/removed/changed/multiplicity diff of caller-supplied partitions"
                         .to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["old", "new"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["old","new"],"properties":{"old":{"type":"object"},"new":{"type":"object"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "exit_code".to_string(),
                 description: "Diff exit code convention".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["identical"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["identical"],"properties":{"identical":{"type":"boolean"}}}),
                 mutation_class: None,
                 required_capability: None,
             },

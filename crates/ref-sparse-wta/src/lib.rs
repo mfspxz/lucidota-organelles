@@ -19,6 +19,13 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
         .ok_or_else(|| err("number array required"))?
         .iter()
         .map(|x| {
+            // Integers beyond 2^53 round through f64; reject rather
+            // than silently accept the rounded value (wave68).
+            if x.as_u64().is_some_and(|u| u > (1u64 << 53))
+                || x.as_i64().is_some_and(|i| i.unsigned_abs() > (1u64 << 53))
+            {
+                return Err(err("integer beyond exact f64 range"));
+            }
             x.as_f64()
                 .filter(|f| f.is_finite())
                 .ok_or_else(|| err("finite numbers required"))
@@ -107,13 +114,20 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "expand" => {
             check_keys(input, &["values", "m", "salt"])?;
             let m = input["m"].as_u64().ok_or_else(|| err("m required"))? as usize;
-            if m > 10_000_000 {
+            if m == 0 || m > 10_000_000 {
                 return Err(err("m out of range"));
             }
             let salt = match input.get("salt") {
                 None => "",
                 Some(v) => v.as_str().ok_or_else(|| err("salt must be a string"))?,
             };
+            // Salt is re-hashed per value per round (wave68).
+            if salt.len() > 4096 {
+                return Err(err("salt exceeds 4096 cap"));
+            }
+            if input["values"].as_array().map(|a| a.len()).unwrap_or(0) > 1_000_000 {
+                return Err(err("values out of range"));
+            }
             Ok(serde_json::json!({"vector":
                 expand(&f64_list(&input["values"])?, m, salt)?, "m": m}))
         }
@@ -146,8 +160,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // Numeric comparison: 1 and 1.0 are the same value;
             // non-numeric elements are rejected, not compared as
             // opaque JSON.
-            f64_list(&input["a"])?;
-            f64_list(&input["b"])?;
+            // Not f64_list: hamming compares exactly, so integers
+            // beyond 2^53 are valid here (pinned wave35); only
+            // non-numbers / non-finite floats are rejected (wave68).
+            for v in a.iter().chain(b.iter()) {
+                let ok = v.as_i64().is_some()
+                    || v.as_u64().is_some()
+                    || v.as_f64().is_some_and(|f| f.is_finite());
+                if !ok {
+                    return Err(err("finite numbers required"));
+                }
+            }
             // Exact numeric equality: large integers must not collapse
             // through f64 (9007199254740993 vs ...992), while 1 == 1.0
             // and 1e19 == 10000000000000000000 stay equal.
@@ -194,21 +217,21 @@ pub fn manifest() -> OrganelleManifest {
                 op: "expand".to_string(),
                 description: "Hash-expand values into m dims (sha256 salt:i:r, 3 rounds)"
                     .to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["values", "m"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["values","m"],"properties":{"values":{"type":"array","items":{"type":"number"},"maxItems":1000000},"m":{"type":"integer","minimum":1,"maximum":10000000},"salt":{"type":"string","maxLength":4096}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "top_k_mask".to_string(),
                 description: "1/0 mask of the k largest values (ties by index)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["values", "k"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["values","k"],"properties":{"values":{"type":"array","items":{"type":"number"},"maxItems":1000000},"k":{"type":"integer","minimum":0}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "hamming".to_string(),
                 description: "Hamming distance of two equal-length vectors".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["a", "b"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"array","items":{"type":"number"},"maxItems":1000000},"b":{"type":"array","items":{"type":"number"},"maxItems":1000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },

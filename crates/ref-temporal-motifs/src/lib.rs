@@ -27,6 +27,13 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
+    if input[key].as_u64().is_some_and(|u| u > (1u64 << 53))
+        || input[key]
+            .as_i64()
+            .is_some_and(|i| i.unsigned_abs() > (1u64 << 53))
+    {
+        return Err(err("integer beyond exact f64 range"));
+    }
     input[key]
         .as_f64()
         .filter(|f| f.is_finite())
@@ -69,8 +76,10 @@ fn cap_len(len: usize, what: &str) -> Result<(), OrganelleError> {
 fn key_name(input: &Value) -> Result<String, OrganelleError> {
     match input.get("key") {
         None => Ok("type".to_string()),
-        Some(Value::String(s)) if !s.trim().is_empty() => Ok(s.clone()),
-        Some(_) => Err(err("key must be a non-empty string")),
+        Some(Value::String(s)) if !s.trim().is_empty() && s.trim() == s && s.len() <= 4096 => {
+            Ok(s.clone())
+        }
+        Some(_) => Err(err("key must be a non-empty unpadded string")),
     }
 }
 fn key_of(e: &Value, key: &str) -> Result<String, OrganelleError> {
@@ -79,9 +88,9 @@ fn key_of(e: &Value, key: &str) -> Result<String, OrganelleError> {
     }
     e[key]
         .as_str()
-        .filter(|s| !s.trim().is_empty())
+        .filter(|s| !s.trim().is_empty() && s.trim() == *s && s.len() <= 4096)
         .map(String::from)
-        .ok_or_else(|| err(format!("event {key} required (non-blank string)")))
+        .ok_or_else(|| err(format!("event {key} required (non-blank unpadded string)")))
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
@@ -210,21 +219,21 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "sessionize".to_string(),
                 description: "Split events into sessions by time gap".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["events"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["events"],"properties":{"events":{"type":"array","items":{"type":"object"},"maxItems":100000},"gap_seconds":{"type":"number","minimum":0}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "bursts".to_string(),
                 description: "Burst z-scores per key value".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["events"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["events"],"properties":{"events":{"type":"array","items":{"type":"object"},"maxItems":100000},"key":{"type":"string","maxLength":4096}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "motifs".to_string(),
                 description: "Session pattern support mining".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["sessions"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["sessions"],"properties":{"sessions":{"type":"array","items":{"type":"array","items":{"type":"object"}},"maxItems":100000},"key":{"type":"string","maxLength":4096},"min_support":{"type":"integer","minimum":1}}}),
                 mutation_class: None,
                 required_capability: None,
             },

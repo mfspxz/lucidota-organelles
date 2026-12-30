@@ -113,8 +113,18 @@ fn existing_env(input: &Value) -> Result<serde_json::Map<String, Value>, Organel
 fn opt_nonempty_str(input: &Value, key: &str) -> Result<Option<String>, OrganelleError> {
     match input.get(key) {
         None => Ok(None),
-        Some(Value::String(s)) if !s.trim().is_empty() => Ok(Some(s.clone())),
-        Some(_) => Err(err(format!("{key} must be a non-empty string"))),
+        Some(Value::String(s)) if !s.trim().is_empty() && s.trim() == s => Ok(Some(s.clone())),
+        Some(_) => Err(err(format!("{key} must be a non-empty unpadded string"))),
+    }
+}
+fn setdefault_real(env: &mut serde_json::Map<String, Value>, key: &str, value: String) {
+    // An empty/blank existing placeholder must not setdefault-block a
+    // real value, same rule as empty values in later files (wave68).
+    match env.get(key) {
+        Some(Value::String(s)) if !s.trim().is_empty() => {}
+        _ => {
+            env.insert(key.to_string(), Value::String(value));
+        }
     }
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
@@ -147,8 +157,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     if v.is_empty() {
                         continue;
                     }
-                    env.entry(key.to_string())
-                        .or_insert_with(|| Value::String(v.to_string()));
+                    setdefault_real(&mut env, key, v.to_string());
                 }
             }
             Ok(serde_json::json!({"env": Value::Object(env)}))
@@ -190,8 +199,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 if text.is_empty() {
                     return Err(err("text must be non-empty when present"));
                 }
-                env.entry("GROQ_API_KEY".to_string())
-                    .or_insert_with(|| Value::String(text.to_string()));
+                if text.chars().any(char::is_whitespace) {
+                    return Err(err("text must not contain whitespace"));
+                }
+                setdefault_real(&mut env, "GROQ_API_KEY", text.to_string());
             }
             Ok(serde_json::json!({"env": Value::Object(env)}))
         }
@@ -211,21 +222,21 @@ pub fn manifest() -> OrganelleManifest {
                 op: "parse".to_string(),
                 description: "Parse env-file texts with allowlist + setdefault semantics"
                     .to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["texts", "existing"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["texts","existing"],"properties":{"existing":{"type":"object"},"texts":{"type":"array","items":{"type":"string","maxLength":1000000},"maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "paths".to_string(),
                 description: "Env file path resolution order".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":[]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{"home":{"type":"string"},"secret_env":{"type":"string"},"load_dotenv":{"type":"string"},"root":{"type":"string"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "key_file".to_string(),
                 description: "Explicit key-file setdefault (never /tmp implicit)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["existing"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["existing"],"properties":{"existing":{"type":"object"},"text":{"type":"string","maxLength":1000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },

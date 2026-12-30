@@ -19,6 +19,13 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
         .ok_or_else(|| err("number array required"))?
         .iter()
         .map(|x| {
+            // Integers beyond 2^53 round through f64; reject rather
+            // than silently accept the rounded value (wave68).
+            if x.as_u64().is_some_and(|u| u > (1u64 << 53))
+                || x.as_i64().is_some_and(|i| i.unsigned_abs() > (1u64 << 53))
+            {
+                return Err(err("integer beyond exact f64 range"));
+            }
             x.as_f64()
                 .filter(|f| f.is_finite())
                 .ok_or_else(|| err("finite numbers required"))
@@ -138,17 +145,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "cluster" => {
             check_fields(input, &["hashes", "max_distance"], "input")?;
-            // Sorted-name iteration (serde_json object); Python used dict
-            // insertion order — identical when names arrive sorted.
-            let hashes = input["hashes"]
-                .as_object()
-                .ok_or_else(|| err("hashes object required"))?;
-            if hashes.len() > 100_000 {
-                return Err(err("hashes exceeds 100000"));
-            }
-            if hashes.keys().any(|k| k.trim().is_empty()) {
-                return Err(err("hash names must be non-empty"));
-            }
+            // max_distance before hashes: a mistyped optional must not
+            // be masked by hashes shape/cap/name errors (wave68).
             let max_distance = match input.get("max_distance") {
                 None => 4,
                 Some(v) => v
@@ -157,6 +155,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .ok_or_else(|| err("max_distance must be an integer in 0..=64"))?
                     as u32,
             };
+            // Sorted-name iteration (serde_json object); Python used dict
+            // insertion order — identical when names arrive sorted.
+            let hashes = input["hashes"]
+                .as_object()
+                .ok_or_else(|| err("hashes object required"))?;
+            if hashes.len() > 100_000 {
+                return Err(err("hashes exceeds 100000"));
+            }
+            if hashes.keys().any(|k| k.trim().is_empty() || k.trim() != k) {
+                return Err(err("hash names must be non-empty and unpadded"));
+            }
             let get = |k: &str| {
                 hashes[k]
                     .as_u64()
@@ -164,10 +173,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             };
             let mut clusters: Vec<Vec<String>> = Vec::new();
             let mut heads: Vec<u64> = Vec::new();
+            // Greedy head scan is quadratic in distinct clusters;
+            // budget pair checks like wave67 possum (wave68).
+            let mut pair_checks: u64 = 0;
             for k in hashes.keys() {
                 let h = get(k)?;
                 let mut placed = false;
                 for (c, head) in clusters.iter_mut().zip(heads.iter()) {
+                    pair_checks += 1;
+                    if pair_checks > 10_000_000 {
+                        return Err(err("cluster pair-check budget exceeded"));
+                    }
                     if (h ^ head).count_ones() <= max_distance {
                         c.push(k.clone());
                         placed = true;
@@ -198,28 +214,28 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "dhash".to_string(),
                 description: "Difference hash bits of a value series".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["values"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["values"],"properties":{"values":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "phash".to_string(),
                 description: "Average hash bits (first 64 values)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["values"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["values"],"properties":{"values":{"type":"array","items":{"type":"number"},"minItems":1,"maxItems":64}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "hamming".to_string(),
                 description: "Bit-count hamming distance of two hashes".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["a", "b"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"integer","minimum":0},"b":{"type":"integer","minimum":0}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "cluster".to_string(),
                 description: "Greedy cluster names by phash distance to cluster head".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["hashes"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["hashes"],"properties":{"hashes":{"type":"object"},"max_distance":{"type":"integer","minimum":0,"maximum":64}}}),
                 mutation_class: None,
                 required_capability: None,
             },

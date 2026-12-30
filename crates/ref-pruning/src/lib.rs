@@ -27,6 +27,13 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
+    if input[key].as_u64().is_some_and(|u| u > (1u64 << 53))
+        || input[key]
+            .as_i64()
+            .is_some_and(|i| i.unsigned_abs() > (1u64 << 53))
+    {
+        return Err(err("integer beyond exact f64 range"));
+    }
     input[key]
         .as_f64()
         .filter(|f| f.is_finite())
@@ -181,23 +188,24 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             &["t", "lam", "alpha", "edges", "seed"][..]
         },
     )?;
-    let (t, lam, alpha) = (
-        num(input, "t")?,
-        num_or(input, "lam", 1.0)?,
-        num_or(input, "alpha", 0.2)?,
-    );
+    // Optionals before t: a mistyped lam/alpha must not be masked by
+    // a missing/mistyped t (wave68). Defaults 1.0 / 0.2 preserved.
+    let (lam, alpha) = (num_or(input, "lam", 1.0)?, num_or(input, "alpha", 0.2)?);
+    let t = num(input, "t")?;
     match op {
         "probability" => Ok(serde_json::json!({
             "probability": prune_probability(t, lam, alpha)?})),
         "prune_edges" => {
-            let edges = input["edges"]
-                .as_array()
-                .ok_or_else(|| err("edges array required"))?;
-            cap_len(edges.len(), "edges")?;
+            // Seed and probability range before edges: edges shape/cap
+            // errors must not mask them (wave68).
             let seed = input["seed"]
                 .as_i64()
                 .ok_or_else(|| err("seed required (integer; Python str/None seeds rejected)"))?;
             let p = prune_probability(t, lam, alpha)?;
+            let edges = input["edges"]
+                .as_array()
+                .ok_or_else(|| err("edges array required"))?;
+            cap_len(edges.len(), "edges")?;
             let mut rng = PyRandom::new(seed as i128);
             let kept: Vec<Value> = edges
                 .iter()
@@ -224,14 +232,14 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "probability".to_string(),
                 description: "min(1, lam*exp(-alpha*t))".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["t"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["t"],"properties":{"t":{"type":"number","minimum":0},"lam":{"type":"number","minimum":0},"alpha":{"type":"number","minimum":0}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "prune_edges".to_string(),
                 description: "Keep edges where CPython Random(seed).random() >= p".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["edges", "t"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["edges","t","seed"],"properties":{"t":{"type":"number","minimum":0},"lam":{"type":"number","minimum":0},"alpha":{"type":"number","minimum":0},"edges":{"type":"array","maxItems":100000},"seed":{"type":"integer"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
