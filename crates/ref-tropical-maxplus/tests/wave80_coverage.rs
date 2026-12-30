@@ -95,14 +95,16 @@ fn work_budgets80() {
 }
 #[test]
 fn overflow_fallback80() {
-    // dw/db both overflowed: breakpoint -1 lost as NaN.
+    // dw overflowed: pair breakpoint -0.85 lost (db/inf = -0).
+    // (wave80 follow-up: first fixture's breakpoint coincided with
+    // zero crossings, so mutant M5 survived; counted honestly.)
     let v = handle_op(
         "linear_regions",
         &json!({"W":[1e308,-1e308],
-        "b":[1e308,-1e308],"x_range":[-2,2]}),
+        "b":[0.0,-1.7e308],"x_range":[-2,2]}),
     )
     .unwrap();
-    assert_eq!(v["breakpoints"], json!([-1.0]));
+    assert_eq!(v["breakpoints"], json!([-1.7, -0.85, 0.0]));
     // max(w+x)+b overflowed although the result 1e308 is finite.
     let v = handle_op(
         "network_eval",

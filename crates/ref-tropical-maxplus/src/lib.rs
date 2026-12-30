@@ -316,8 +316,9 @@ fn linear_regions(w: &[f64], b: &[f64], x_min: f64, x_max: f64) -> Vec<f64> {
             let dw = w[i] - w[j];
             if dw != 0.0 {
                 let mut xp = (b[j] - b[i]) / dw;
-                if xp.is_nan() {
-                    // dw/db both overflowed; halved ratio is finite.
+                if xp.is_nan() || !dw.is_finite() || !(b[j] - b[i]).is_finite() {
+                    // dw/db overflowed (xp NaN, inf, or false -0);
+                    // halved ratio is finite.
                     xp = (b[j] / 2.0 - b[i] / 2.0) / (w[i] / 2.0 - w[j] / 2.0);
                 }
                 if x_min <= xp && xp <= x_max {
