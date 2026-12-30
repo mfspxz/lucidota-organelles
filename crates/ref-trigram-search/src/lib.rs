@@ -36,6 +36,37 @@ fn trigrams(chars: &[char]) -> BTreeSet<String> {
     }
     chars.windows(3).map(|w| w.iter().collect()).collect()
 }
+fn kmp_positions(hay: &[char], q: &[char]) -> Vec<usize> {
+    if q.is_empty() || hay.len() < q.len() {
+        return Vec::new();
+    }
+    let mut lps = vec![0usize; q.len()];
+    let mut len = 0usize;
+    for i in 1..q.len() {
+        while len > 0 && q[i] != q[len] {
+            len = lps[len - 1];
+        }
+        if q[i] == q[len] {
+            len += 1;
+        }
+        lps[i] = len;
+    }
+    let mut out = Vec::new();
+    let mut j = 0usize;
+    for (i, &c) in hay.iter().enumerate() {
+        while j > 0 && c != q[j] {
+            j = lps[j - 1];
+        }
+        if c == q[j] {
+            j += 1;
+        }
+        if j == q.len() {
+            out.push(i + 1 - q.len());
+            j = lps[j - 1];
+        }
+    }
+    out
+}
 pub fn trigrams_op(text: &str) -> Result<Value, OrganelleError> {
     if text.is_empty() {
         return Err(err("trigrams: text required"));
@@ -64,8 +95,12 @@ pub fn search(docs: &[(String, String)], query: &str) -> Result<Value, Organelle
     }
     let mut ids = BTreeSet::new();
     for (id, _) in docs {
-        if id.is_empty() || !ids.insert(id.clone()) {
-            return Err(err("search: document ids must be non-empty and unique"));
+        // Padded ids pose as distinct docs beside the unpadded id
+        // (wave66, as bayes-claim); blank ids are not identities.
+        if id.trim().is_empty() || id.trim() != id.as_str() || !ids.insert(id.clone()) {
+            return Err(err(
+                "search: document ids must be non-empty, unpadded and unique",
+            ));
         }
     }
     let q = norm(query);
@@ -102,13 +137,10 @@ pub fn search(docs: &[(String, String)], query: &str) -> Result<Value, Organelle
     let mut matches = Vec::new();
     for &i in &candidates {
         let hay = &normed[i];
-        let positions: Vec<usize> = if hay.len() >= q.len() {
-            (0..=hay.len() - q.len())
-                .filter(|&p| hay[p..p + q.len()] == q[..])
-                .collect()
-        } else {
-            Vec::new()
-        };
+        // KMP scan (wave66): naive per-position compare is quadratic on
+        // repetitive text (10k 'a' haystack, 5k 'a' query). Same exact
+        // overlapping positions, linear time.
+        let positions: Vec<usize> = kmp_positions(hay, &q);
         if !positions.is_empty() {
             matches.push(serde_json::json!({"id":docs[i].0,"positions":positions,"occurrences":positions.len()}));
         }
@@ -159,8 +191,8 @@ pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "trigram-search".to_string(), codon: "tg".to_string(),
         version: "1.0.0".to_string(), description: "Substring search via trigram inverted index + exact verification (substring-search-arbitrary-mid-string)".to_string(),
-        contracts: vec![Contract { op: "search".to_string(), description: "exact substring search over documents via trigram index".to_string(), input_schema: serde_json::json!({"type":"object"}), mutation_class: None, required_capability: None },
-            Contract { op: "trigrams".to_string(), description: "unique lowercase char trigrams of text".to_string(), input_schema: serde_json::json!({"type":"object"}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "search".to_string(), description: "exact substring search over documents via trigram index".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["documents","query"],"properties":{"documents":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["id","text"],"properties":{"id":{"type":"string"},"text":{"type":"string"}}}},"query":{"type":"string","maxLength":100000}}}), mutation_class: None, required_capability: None },
+            Contract { op: "trigrams".to_string(), description: "unique lowercase char trigrams of text".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":1000000}}}), mutation_class: None, required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly, declared_valence: Valence::Proven, required_capability: None, granted_capabilities: vec![] },
         transports: Transport::all().to_vec(),
         receipt_policy: ReceiptPolicy { content_addressed: true, algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },

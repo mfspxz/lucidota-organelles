@@ -95,6 +95,7 @@ fn messages_of(input: &Value) -> Result<Vec<Value>, OrganelleError> {
     if msgs.len() > 100_000 {
         return Err(err("messages capped at 100000"));
     }
+    let mut total_chars = 0usize;
     for m in msgs {
         let role = m["role"]
             .as_str()
@@ -102,11 +103,22 @@ fn messages_of(input: &Value) -> Result<Vec<Value>, OrganelleError> {
         if role.trim().is_empty() {
             return Err(err("message role must be non-blank"));
         }
+        // Padded roles pose as distinct identities (wave66).
+        if role.trim() != role {
+            return Err(err("message role must be unpadded"));
+        }
         let content = m["content"]
             .as_str()
             .ok_or_else(|| err("message content required (string)"))?;
-        if content.chars().count() > 1_000_000 {
+        let n = content.chars().count();
+        if n > 1_000_000 {
             return Err(err("message content capped at 1000000 chars"));
+        }
+        // Total budget (wave66): per-message caps alone allow
+        // 100000 x 1000000 chars of hashing/cloning.
+        total_chars += n;
+        if total_chars > 10_000_000 {
+            return Err(err("messages total content capped at 10000000 chars"));
         }
     }
     Ok(msgs.clone())
@@ -159,6 +171,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if model.trim().is_empty() {
                 return Err(err("model must be non-blank"));
             }
+            if model.trim() != model.as_str() {
+                return Err(err("model must be unpadded"));
+            }
             if model.chars().count() > 1_000 {
                 return Err(err("model capped at 1000 chars"));
             }
@@ -180,21 +195,21 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "build_messages".to_string(),
                 description: "Build system+user messages".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["system", "prompt"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["system","prompt"],"properties":{"system":{"type":"string","maxLength":1000000},"prompt":{"type":"string","maxLength":1000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "message_receipts".to_string(),
                 description: "Per-message char count + sha256 receipts".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["messages"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["messages"],"properties":{"messages":{"type":"array","items":{"type":"object"},"maxItems":100000},"log_prompts":{"type":"boolean"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "payload".to_string(),
                 description: "Chat completions payload shape (API caller-applied)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["model", "messages"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["model","messages"],"properties":{"model":{"type":"string","maxLength":1000},"messages":{"type":"array","items":{"type":"object"},"maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },

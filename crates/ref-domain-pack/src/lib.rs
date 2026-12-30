@@ -108,10 +108,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "payload" => {
             check_keys(input, &["prompt", "max_tokens"])?;
-            let prompt = text_of(input, "prompt")?;
-            if prompt.trim().is_empty() || prompt.chars().count() > 100_000 {
-                return Err(err("prompt must be non-blank, capped at 100000 chars"));
-            }
+            // Optional max_tokens parsed first (wave66): mistyped value
+            // must not be masked by prompt errors. Absent default 2500.
             let max_tokens = match input.get("max_tokens") {
                 None => 2500,
                 Some(v) => v
@@ -119,6 +117,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .filter(|n| (1..=1_000_000).contains(n))
                     .ok_or_else(|| err("max_tokens must be an integer in 1..=1000000"))?,
             };
+            let prompt = text_of(input, "prompt")?;
+            if prompt.trim().is_empty() || prompt.chars().count() > 100_000 {
+                return Err(err("prompt must be non-blank, capped at 100000 chars"));
+            }
             Ok(serde_json::json!({"model": "llama-3.3-70b-versatile",
                 "temperature": 0.15,
                 "max_tokens": max_tokens,
@@ -164,21 +166,21 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "workorders".to_string(),
                 description: "Dispatch table: name, prompt, out_file".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":[]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "payload".to_string(),
                 description: "Chat payload for a workorder prompt".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["prompt"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["prompt"],"properties":{"prompt":{"type":"string","maxLength":100000},"max_tokens":{"type":"integer","minimum":1,"maximum":1000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "strip_fences".to_string(),
                 description: "Strip markdown fences from model output".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["content"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["content"],"properties":{"content":{"type":"string","maxLength":1000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },

@@ -20,6 +20,18 @@ fn nums(v: &Value, key: &str) -> Result<Vec<f64>, OrganelleError> {
         .ok_or_else(|| err(format!("{key}: array of numbers required")))?;
     a.iter()
         .map(|x| {
+            // Integers beyond 2^53 round through f64; distinct values
+            // looked identical. Reject (wave66, as fisher/ssim).
+            if let Some(u) = x.as_u64() {
+                if u > (1u64 << 53) {
+                    return Err(err("integer beyond exact f64 range"));
+                }
+            }
+            if let Some(i) = x.as_i64() {
+                if i.unsigned_abs() > (1u64 << 53) {
+                    return Err(err("integer beyond exact f64 range"));
+                }
+            }
             x.as_f64()
                 .filter(|f| f.is_finite())
                 .ok_or_else(|| err(format!("{key}: finite numbers only")))
@@ -54,6 +66,11 @@ pub fn detect(ts: &[f64], tol: f64) -> Result<Value, OrganelleError> {
     let mut s = ts.to_vec();
     s.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let diffs: Vec<f64> = s.windows(2).map(|w| w[1] - w[0]).collect();
+    // Finite timestamps can still overflow the range: inf diffs made
+    // scaled stats NaN, serialising as null (wave66).
+    if !diffs.iter().all(|d| d.is_finite()) {
+        return Err(err("detect: timestamp range out of finite range"));
+    }
     // histogram keyed by exact diff bits (deterministic; -0.0 impossible post-sort)
     let mut hist: BTreeMap<u64, (f64, usize)> = BTreeMap::new();
     for d in &diffs {
@@ -138,21 +155,21 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "detect" => {
             check_keys(input, &["timestamps", "tolerance"])?;
-            detect(
-                &nums(&input["timestamps"], "timestamps")?,
-                input["tolerance"]
-                    .as_f64()
-                    .ok_or_else(|| err("tolerance required"))?,
-            )
+            // Scalar parsed first (wave66): mistyped tolerance must not
+            // be masked by timestamps shape errors.
+            let tol = input["tolerance"]
+                .as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| err("tolerance required (finite number)"))?;
+            detect(&nums(&input["timestamps"], "timestamps")?, tol)
         }
         "histogram" => {
             check_keys(input, &["values", "bin_width"])?;
-            histogram(
-                &nums(&input["values"], "values")?,
-                input["bin_width"]
-                    .as_f64()
-                    .ok_or_else(|| err("bin_width required"))?,
-            )
+            let width = input["bin_width"]
+                .as_f64()
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| err("bin_width required (finite number)"))?;
+            histogram(&nums(&input["values"], "values")?, width)
         }
         _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
@@ -162,8 +179,8 @@ pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "periodicity".to_string(), codon: "cy".to_string(),
         version: "1.0.0".to_string(), description: "Periodicity detection: inter-arrival histogram, dominant period, regularity (open-sable.periodicity-detection)".to_string(),
-        contracts: vec![Contract { op: "detect".to_string(), description: "dominant period + regularity from timestamps".to_string(), input_schema: serde_json::json!({"type":"object"}), mutation_class: None, required_capability: None },
-            Contract { op: "histogram".to_string(), description: "fixed-width value histogram".to_string(), input_schema: serde_json::json!({"type":"object"}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "detect".to_string(), description: "dominant period + regularity from timestamps".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["timestamps","tolerance"],"properties":{"timestamps":{"type":"array","items":{"type":"number"},"maxItems":1000000},"tolerance":{"type":"number","minimum":0}}}), mutation_class: None, required_capability: None },
+            Contract { op: "histogram".to_string(), description: "fixed-width value histogram".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["values","bin_width"],"properties":{"values":{"type":"array","items":{"type":"number"},"maxItems":1000000},"bin_width":{"type":"number","minimum":0}}}), mutation_class: None, required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly, declared_valence: Valence::Proven, required_capability: None, granted_capabilities: vec![] },
         transports: Transport::all().to_vec(),
         receipt_policy: ReceiptPolicy { content_addressed: true, algorithm: RECEIPT_ALGORITHM.into(), chain: true },

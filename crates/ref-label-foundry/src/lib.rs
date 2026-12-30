@@ -90,8 +90,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     }
                     let doc = r["doc_id"]
                         .as_str()
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| err("doc_id required (non-empty string)"))?
+                        // Padded identities split votes from the unpadded
+                        // doc (wave66, as bayes-claim); refuse them.
+                        .filter(|s| !s.is_empty() && s.trim() == *s)
+                        .ok_or_else(|| err("doc_id required (non-empty unpadded string)"))?
                         .to_string();
                     if label == 0 || label == 1 {
                         // Indexed lookup: first-seen order preserved,
@@ -115,6 +117,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "errors" => {
             check_keys(input, &["docs", "given", "probs", "threshold"])?;
+            // Optional threshold parsed first (wave66): mistyped value
+            // must not be masked by array shape/length errors.
+            // Absent default 0.65 preserved.
+            let threshold = num_or(input, "threshold", 0.65)?;
+            if !(0.0..=1.0).contains(&threshold) {
+                return Err(err("threshold must be in [0, 1]"));
+            }
             let docs = input["docs"]
                 .as_array()
                 .ok_or_else(|| err("docs array required"))?;
@@ -127,10 +136,6 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             if docs.len() > 100_000 {
                 return Err(err("docs capped at 100000"));
-            }
-            let threshold = num_or(input, "threshold", 0.65)?;
-            if !(0.0..=1.0).contains(&threshold) {
-                return Err(err("threshold must be in [0, 1]"));
             }
             let mut errs: Vec<Value> = Vec::new();
             for (i, (doc, (g, p))) in docs.iter().zip(given.iter().zip(&probs)).enumerate() {
@@ -148,7 +153,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 // count of errors found so far.
                 let id = match doc.get("id") {
                     None => i.to_string(),
-                    Some(Value::String(s)) if !s.is_empty() => s.clone(),
+                    Some(Value::String(s)) if !s.is_empty() && s.trim() == s.as_str() => s.clone(),
                     Some(_) => {
                         return Err(err("doc id must be a non-empty string"));
                     }
@@ -183,14 +188,14 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "aggregate".to_string(),
                 description: "Majority-vote weak-supervision aggregation".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["batches"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["batches"],"properties":{"batches":{"type":"array","items":{"type":"array","items":{"type":"object"}}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "errors".to_string(),
                 description: "Find label errors by model probability".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["docs", "given", "probs"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["docs","given","probs"],"properties":{"docs":{"type":"array","items":{"type":"object"},"maxItems":100000},"given":{"type":"array","items":{"type":"integer"},"maxItems":100000},"probs":{"type":"array","items":{"type":"number"},"maxItems":100000},"threshold":{"type":"number","minimum":0,"maximum":1}}}),
                 mutation_class: None,
                 required_capability: None,
             },

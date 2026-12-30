@@ -19,6 +19,18 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
         .ok_or_else(|| err("number array required"))?
         .iter()
         .map(|x| {
+            // Integers beyond 2^53 round through f64; distinct values
+            // looked identical. Reject (wave66, as fisher/ssim).
+            if let Some(u) = x.as_u64() {
+                if u > (1u64 << 53) {
+                    return Err(err("integer beyond exact f64 range"));
+                }
+            }
+            if let Some(i) = x.as_i64() {
+                if i.unsigned_abs() > (1u64 << 53) {
+                    return Err(err("integer beyond exact f64 range"));
+                }
+            }
             x.as_f64()
                 .filter(|f| f.is_finite())
                 .ok_or_else(|| err("finite numbers required"))
@@ -27,6 +39,18 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
+    // Integers beyond 2^53 round through f64; reject rather than
+    // silently accept the rounded value (wave66, as fisher).
+    if let Some(u) = input[key].as_u64() {
+        if u > (1u64 << 53) {
+            return Err(err("integer beyond exact f64 range"));
+        }
+    }
+    if let Some(i) = input[key].as_i64() {
+        if i.unsigned_abs() > (1u64 << 53) {
+            return Err(err("integer beyond exact f64 range"));
+        }
+    }
     input[key]
         .as_f64()
         .filter(|f| f.is_finite())
@@ -66,14 +90,19 @@ fn flows(input: &Value, key: &str) -> Result<Vec<f64>, OrganelleError> {
     }
     Ok(xs)
 }
-fn dance(delta: f64, input: &Value) -> Result<f64, OrganelleError> {
+fn dance_params(input: &Value) -> Result<(f64, f64, f64), OrganelleError> {
+    // Parsed before required fields (wave66): mistyped base/gain/limit
+    // must not be masked by store/flow/delta errors. Defaults preserved.
     let base = nonneg(num_or(input, "base", 1.0)?, "base")?;
     let gain = nonneg(num_or(input, "gain", 1.0)?, "gain")?;
     // limit < 0 panics f64::clamp(0.0, limit); reject it instead.
     let limit = nonneg(num_or(input, "limit", 10.0)?, "limit")?;
+    Ok((base, gain, limit))
+}
+fn dance(delta: f64, base: f64, gain: f64, limit: f64) -> f64 {
     // gain*delta overflow is +inf, which clamps to limit: saturation,
     // not a null. delta/base/gain are finite, so no NaN can arise.
-    Ok((base + gain * delta).clamp(0.0, limit))
+    (base + gain * delta).clamp(0.0, limit)
 }
 
 fn mul3(a: f64, b: f64, c: f64) -> f64 {
@@ -134,6 +163,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     "store", "inflow", "outflow", "alpha", "beta", "dt", "base", "gain", "limit",
                 ],
             )?;
+            let (base, gain, limit) = dance_params(input)?;
             let alpha = nonneg(num_or(input, "alpha", 1.0)?, "alpha")?;
             let beta = nonneg(num_or(input, "beta", 1.0)?, "beta")?;
             let dt = nonneg(num_or(input, "dt", 1.0)?, "dt")?;
@@ -164,12 +194,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 return Err(err("store/delta out of finite range"));
             }
             Ok(serde_json::json!({"store": store, "delta": delta,
-                "dance_duration": dance(delta, input)?}))
+                "dance_duration": dance(delta, base, gain, limit)}))
         }
         "dance" => {
             check_keys(input, &["delta_store", "base", "gain", "limit"])?;
+            let (base, gain, limit) = dance_params(input)?;
             Ok(serde_json::json!({"dance_duration":
-            dance(num(input, "delta_store")?, input)?}))
+            dance(num(input, "delta_store")?, base, gain, limit)}))
         }
         _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
@@ -188,14 +219,14 @@ pub fn manifest() -> OrganelleManifest {
                 op: "update".to_string(),
                 description: "Common-store update + dance duration (labelled composition)"
                     .to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["store", "inflow", "outflow"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["store","inflow","outflow"],"properties":{"store":{"type":"number","minimum":0},"inflow":{"type":"array","items":{"type":"number","minimum":0},"maxItems":1000000},"outflow":{"type":"array","items":{"type":"number","minimum":0},"maxItems":1000000},"alpha":{"type":"number","minimum":0},"beta":{"type":"number","minimum":0},"dt":{"type":"number","minimum":0},"base":{"type":"number","minimum":0},"gain":{"type":"number","minimum":0},"limit":{"type":"number","minimum":0}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "dance".to_string(),
                 description: "Dance duration from store delta".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["delta_store"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["delta_store"],"properties":{"delta_store":{"type":"number"},"base":{"type":"number","minimum":0},"gain":{"type":"number","minimum":0},"limit":{"type":"number","minimum":0}}}),
                 mutation_class: None,
                 required_capability: None,
             },
