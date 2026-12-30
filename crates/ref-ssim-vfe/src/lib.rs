@@ -13,11 +13,39 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn nz(x: f64) -> f64 {
+    if x == 0.0 {
+        0.0
+    } else {
+        x
+    }
+}
+fn finite(x: f64, what: &str) -> Result<f64, OrganelleError> {
+    if x.is_finite() {
+        Ok(nz(x))
+    } else {
+        Err(err(format!("{what} not finite")))
+    }
+}
+
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("number array required"))?
-        .iter()
+    let a = v.as_array().ok_or_else(|| err("number array required"))?;
+    if a.len() > 100_000 {
+        return Err(err("number array exceeds 100000 entries"));
+    }
+    a.iter()
         .map(|x| {
             x.as_f64()
                 .filter(|f| f.is_finite())
@@ -51,21 +79,33 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 
 #[allow(dead_code)]
 fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("matrix (array of number arrays) required"))?
-        .iter()
-        .map(f64_list)
-        .collect()
+    let rows = v
+        .as_array()
+        .ok_or_else(|| err("matrix (array of number arrays) required"))?;
+    if rows.len() > 100_000 {
+        return Err(err("matrix exceeds 100000 rows"));
+    }
+    let mut total = 0usize;
+    for r in rows {
+        total += r.as_array().map_or(0, |a| a.len());
+        if total > 100_000 {
+            return Err(err("matrix exceeds 100000 elements"));
+        }
+    }
+    rows.iter().map(f64_list).collect()
 }
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("string array required"))?
-        .iter()
+    let a = v.as_array().ok_or_else(|| err("string array required"))?;
+    if a.len() > 100_000 {
+        return Err(err("string array exceeds 100000 entries"));
+    }
+    a.iter()
         .map(|x| {
             x.as_str()
+                .filter(|s| s.chars().count() <= 1_000_000)
                 .map(String::from)
-                .ok_or_else(|| err("string array required"))
+                .ok_or_else(|| err("string array required (each <= 1000000 chars)"))
         })
         .collect()
 }
@@ -110,6 +150,9 @@ fn ssim(x: &[f64], y: &[f64], dynamic_range: f64, k1: f64, k2: f64) -> Result<f6
     if x.is_empty() {
         return Err(err("samples must not be empty"));
     }
+    if dynamic_range <= 0.0 || k1 < 0.0 || k2 < 0.0 {
+        return Err(err("dynamic_range > 0 and k1, k2 >= 0 required"));
+    }
     let n = x.len() as f64;
     let (mx, my) = (x.iter().sum::<f64>() / n, y.iter().sum::<f64>() / n);
     let vx = x.iter().map(|v| (v - mx).powi(2)).sum::<f64>() / n;
@@ -122,22 +165,32 @@ fn ssim(x: &[f64], y: &[f64], dynamic_range: f64, k1: f64, k2: f64) -> Result<f6
         / n;
     let c1 = (k1 * dynamic_range).powi(2);
     let c2 = (k2 * dynamic_range).powi(2);
-    Ok(((2.0 * mx * my + c1) * (2.0 * cov + c2)) / ((mx * mx + my * my + c1) * (vx + vy + c2)))
+    finite(
+        ((2.0 * mx * my + c1) * (2.0 * cov + c2)) / ((mx * mx + my * my + c1) * (vx + vy + c2)),
+        "ssim",
+    )
 }
 fn kl(mu_q: &[f64], sigma_q: &[f64], mu_p: &[f64], sigma_p: &[f64]) -> Result<f64, OrganelleError> {
     if mu_q.len() != sigma_q.len() || mu_q.len() != mu_p.len() || mu_q.len() != sigma_p.len() {
         return Err(err("mu_q, sigma_q, mu_p, sigma_p must have equal length"));
     }
+    if mu_q.is_empty() {
+        return Err(err("distributions must not be empty"));
+    }
     if sigma_q.iter().chain(sigma_p).any(|&s| s <= 0.0) {
         return Err(err("Standard deviations must be strictly positive."));
     }
-    Ok((0..mu_q.len())
-        .map(|i| {
-            (sigma_p[i] / sigma_q[i]).ln()
-                + (sigma_q[i].powi(2) + (mu_q[i] - mu_p[i]).powi(2)) / (2.0 * sigma_p[i].powi(2))
-                - 0.5
-        })
-        .sum())
+    finite(
+        (0..mu_q.len())
+            .map(|i| {
+                (sigma_p[i] / sigma_q[i]).ln()
+                    + (sigma_q[i].powi(2) + (mu_q[i] - mu_p[i]).powi(2))
+                        / (2.0 * sigma_p[i].powi(2))
+                    - 0.5
+            })
+            .sum(),
+        "kl",
+    )
 }
 fn free_energy(
     mu_q: &[f64],
@@ -160,7 +213,7 @@ fn free_energy(
                     + (2.0 * std::f64::consts::PI * sigma_obs[i].powi(2)).ln()
             })
             .sum::<f64>();
-    Ok(kl(mu_q, sigma_q, mu_p, sigma_p)? + recon)
+    finite(kl(mu_q, sigma_q, mu_p, sigma_p)? + recon, "free_energy")
 }
 fn belief_update(
     mu_q: &[f64],
@@ -169,6 +222,9 @@ fn belief_update(
     sigma_obs: &[f64],
     eta: f64,
 ) -> Result<Vec<f64>, OrganelleError> {
+    if mu_q.is_empty() || obs.is_empty() {
+        return Err(err("mu_q and obs must not be empty"));
+    }
     if sigma_obs.len() != obs.len() {
         return Err(err("sigma_obs must match observation dimensionality."));
     }
@@ -193,20 +249,41 @@ fn belief_update(
                 .sum::<f64>()
         })
         .collect();
-    Ok(mu_q.iter().zip(&grad).map(|(m, g)| m - eta * g).collect())
+    mu_q.iter()
+        .zip(&grad)
+        .map(|(m, g)| finite(m - eta * g, "mu_q_new"))
+        .collect()
 }
 fn hybrid(
     packet: &Value,
     route_in: &Value,
 ) -> Result<(Value, Vec<f64>, Vec<f64>, f64), OrganelleError> {
-    let pick = |v: &Value| {
-        ["text_surface", "raw_command", "text"]
-            .iter()
-            .find_map(|k| v[*k].as_str().filter(|s| !s.is_empty()))
-            .unwrap_or("")
-            .to_string()
+    if !packet.is_object() {
+        return Err(err("packet object required"));
+    }
+    let pick = |v: &Value| -> Result<String, OrganelleError> {
+        // Validate every present text field, even lower-priority ones.
+        for k in ["text_surface", "raw_command", "text"] {
+            if let Some(s) = v.get(k) {
+                if !s.is_string() {
+                    return Err(err(format!("{k} must be a string")));
+                }
+            }
+        }
+        for k in ["text_surface", "raw_command", "text"] {
+            if let Some(s) = v.get(k) {
+                let s = s.as_str().unwrap();
+                if !s.is_empty() {
+                    if s.chars().count() > 1_000_000 {
+                        return Err(err("text exceeds 1000000 chars"));
+                    }
+                    return Ok(s.to_string());
+                }
+            }
+        }
+        Ok(String::new())
     };
-    let text_in = pick(packet);
+    let text_in = pick(packet)?;
     let mut route = route_in
         .as_object()
         .ok_or_else(|| err("route object required"))?
@@ -217,7 +294,7 @@ fn hybrid(
     );
     route.insert("outbound_state".into(), serde_json::json!("draft_only"));
     let route_val = Value::Object(route.clone());
-    let text_out = pick(&route_val);
+    let text_out = pick(&route_val)?;
     let mut vec_in: Vec<f64> = text_in.chars().map(|c| c as u32 as f64).collect();
     let mut vec_out: Vec<f64> = text_out.chars().map(|c| c as u32 as f64).collect();
     let max_len = vec_in.len().max(vec_out.len());
@@ -240,6 +317,18 @@ fn hybrid(
     Ok((Value::Object(route), vec_in, vec_out, similarity))
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    match op {
+        "ssim" => check_fields(input, &["x", "y", "dynamic_range", "k1", "k2"])?,
+        "kl" => check_fields(input, &["mu_q", "sigma_q", "mu_p", "sigma_p"])?,
+        "free_energy" => check_fields(
+            input,
+            &["mu_q", "sigma_q", "mu_p", "sigma_p", "obs", "sigma_obs"],
+        )?,
+        "belief_update" => check_fields(input, &["mu_q", "obs", "A", "sigma_obs", "eta"])?,
+        "hybrid" => check_fields(input, &["packet", "route"])?,
+        "refine" | "evaluate" => check_fields(input, &["packet", "route", "eta"])?,
+        _ => return Err(OrganelleError::not_found(format!("unknown op {op}"))),
+    }
     match op {
         "ssim" => Ok(serde_json::json!({"ssim": ssim(
             &f64_list(&input["x"])?, &f64_list(&input["y"])?,
@@ -265,10 +354,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let (route, vec_in, vec_out, similarity) = hybrid(&input["packet"], &input["route"])?;
             let n = vec_in.len();
             let sigma_obs = vec![1e-6 + (1.0 - similarity) * 255.0f64.powi(2); n];
-            let identity: Vec<Vec<f64>> = (0..n)
-                .map(|i| (0..n).map(|j| if i == j { 1.0 } else { 0.0 }).collect())
-                .collect();
-            let mu_new = belief_update(&vec_out, &vec_in, &identity, &sigma_obs, eta)?;
+            // Identity-A belief step computed directly (was an n x n
+            // identity matrix: quadratic memory for long text).
+            let mu_new: Vec<f64> = vec_out
+                .iter()
+                .zip(&vec_in)
+                .zip(&sigma_obs)
+                .map(|((m, o), s)| finite(m + eta * (o - m) / s.powi(2), "mu_q_new"))
+                .collect::<Result<_, _>>()?;
             let fe_new = free_energy(
                 &mu_new,
                 &vec![1.0; n],
@@ -288,7 +381,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             route.insert("belief_update_step".into(), serde_json::json!(eta));
             Ok(Value::Object(route))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

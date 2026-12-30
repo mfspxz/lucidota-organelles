@@ -9,6 +9,17 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
 
 // ---- Graph shim: same fields/methods the ported code uses, built from
 // explicit (n, edges[, node_types, type_names, node_ids]) input. ----
@@ -58,18 +69,24 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
     if n > 1_000_000 {
         return Err(err("n out of range"));
     }
-    let mut edges: Vec<(u32, u32, u8)> = Vec::new();
-    for e in input["edges"]
+    let edge_arr = input["edges"]
         .as_array()
-        .ok_or_else(|| err("edges required"))?
-    {
+        .ok_or_else(|| err("edges required"))?;
+    if edge_arr.len() > 100_000 {
+        return Err(err("edges exceeds 100000 entries"));
+    }
+    let mut edges: Vec<(u32, u32, u8)> = Vec::new();
+    for e in edge_arr {
         let a = e
             .as_array()
             .filter(|a| a.len() == 2 || a.len() == 3)
             .ok_or_else(|| err("edge must be [a,b] or [a,b,pred]"))?;
         let (x, y) = (a[0].as_u64(), a[1].as_u64());
         let p = if a.len() == 3 {
-            a[2].as_u64().unwrap_or(0) as u8
+            a[2].as_u64()
+                .filter(|p| *p <= 255)
+                .ok_or_else(|| err("edge predicate must be an integer in 0..=255"))?
+                as u8
         } else {
             0
         };
@@ -84,18 +101,51 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
     }
     edges.sort_unstable();
     edges.dedup();
-    let types: Vec<u8> = input["node_types"]
-        .as_array()
-        .map(|a| a.iter().map(|v| v.as_u64().unwrap_or(0) as u8).collect())
-        .unwrap_or_default();
-    let ids: Vec<String> = input["node_ids"]
-        .as_array()
-        .map(|a| {
+    // Optional metadata, when present, is strict: it was silently
+    // defaulted/truncated/coerced (mistyped entries, 256 -> 0, short
+    // arrays padded) even though it does not affect scores.
+    let types: Vec<u8> = match input.get("node_types") {
+        None => Vec::new(),
+        Some(v) => {
+            let a = v
+                .as_array()
+                .ok_or_else(|| err("node_types must be an array"))?;
+            if a.len() != n {
+                return Err(err("node_types length must equal n"));
+            }
             a.iter()
-                .map(|v| v.as_str().unwrap_or("").to_string())
-                .collect()
-        })
-        .unwrap_or_default();
+                .map(|x| {
+                    x.as_u64()
+                        .filter(|t| *t <= 255)
+                        .map(|t| t as u8)
+                        .ok_or_else(|| err("node_types entries must be integers in 0..=255"))
+                })
+                .collect::<Result<_, _>>()?
+        }
+    };
+    let ids: Vec<String> = match input.get("node_ids") {
+        None => Vec::new(),
+        Some(v) => {
+            let a = v
+                .as_array()
+                .ok_or_else(|| err("node_ids must be an array"))?;
+            if a.len() != n {
+                return Err(err("node_ids length must equal n"));
+            }
+            let mut seen = std::collections::HashSet::new();
+            let mut out = Vec::new();
+            for x in a {
+                let s = x
+                    .as_str()
+                    .ok_or_else(|| err("node_ids entries must be strings"))?;
+                if s.trim().is_empty() || s.trim() != s || !seen.insert(s.to_string()) {
+                    return Err(err("node_ids must be unique, non-blank, unpadded"));
+                }
+                out.push(s.to_string());
+            }
+            out
+        }
+    };
     let nodes = (0..n)
         .map(|i| NodeMeta {
             id: ids.get(i).cloned().unwrap_or_else(|| i.to_string()),
@@ -104,14 +154,29 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
             status: String::new(),
         })
         .collect();
-    let type_names: Vec<String> = input["type_names"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .map(|v| v.as_str().unwrap_or("?").to_string())
-                .collect()
-        })
-        .unwrap_or_else(|| vec!["?".to_string()]);
+    let type_names: Vec<String> = match input.get("type_names") {
+        None => vec!["?".to_string()],
+        Some(v) => {
+            let a = v
+                .as_array()
+                .ok_or_else(|| err("type_names must be an array"))?;
+            if a.len() > 100_000 {
+                return Err(err("type_names exceeds 100000 entries"));
+            }
+            let mut seen = std::collections::HashSet::new();
+            let mut out = Vec::new();
+            for x in a {
+                let s = x
+                    .as_str()
+                    .ok_or_else(|| err("type_names entries must be strings"))?;
+                if s.trim().is_empty() || s.trim() != s || !seen.insert(s.to_string()) {
+                    return Err(err("type_names must be unique, non-blank, unpadded"));
+                }
+                out.push(s.to_string());
+            }
+            out
+        }
+    };
     let mut und_typed: Vec<Vec<(u32, u8)>> = vec![Vec::new(); n];
     for &(s, o, p) in &edges {
         und_typed[s as usize].push((o, p));
@@ -300,7 +365,13 @@ pub fn approx_betweenness(g: &Graph, epsilon: f64, delta: f64, seed: u64) -> Bet
     // non-isolated set V' (isolated sources contribute exactly 0, so
     // sampling from V' with |V'|/r is the unbiased estimator), /2 for
     // undirected double-counting.
-    let scale = (candidates.len() as f64 / take as f64) / 2.0;
+    // take == 0 (no candidates, or epsilon so large r == 0): scores
+    // stay zero; was 0/0 = NaN serialized as JSON null.
+    let scale = if take == 0 {
+        0.0
+    } else {
+        (candidates.len() as f64 / take as f64) / 2.0
+    };
     for s in scores.iter_mut() {
         *s *= scale;
     }
@@ -315,13 +386,47 @@ pub fn approx_betweenness(g: &Graph, epsilon: f64, delta: f64, seed: u64) -> Bet
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "betweenness" => {
+            check_fields(
+                input,
+                &[
+                    "n",
+                    "edges",
+                    "node_types",
+                    "node_ids",
+                    "type_names",
+                    "epsilon",
+                    "delta",
+                    "seed",
+                ],
+            )?;
             let g = graph_from_input(input)?;
-            let eps = input["epsilon"].as_f64().unwrap_or(EPSILON);
-            let delta = input["delta"].as_f64().unwrap_or(DELTA);
+            let opt_num = |key: &str, default: f64| -> Result<f64, OrganelleError> {
+                match input.get(key) {
+                    None => Ok(default),
+                    Some(v) => v
+                        .as_f64()
+                        .filter(|f| f.is_finite())
+                        .ok_or_else(|| err(format!("{key} must be a finite number"))),
+                }
+            };
+            let eps = opt_num("epsilon", EPSILON)?;
+            let delta = opt_num("delta", DELTA)?;
             if !(eps > 0.0 && delta > 0.0 && delta < 1.0) {
                 return Err(err("epsilon>0, 0<delta<1"));
             }
-            let seed = input["seed"].as_u64().unwrap_or(0x5EED);
+            let seed = match input.get("seed") {
+                None => 0x5EED,
+                Some(v) => v
+                    .as_u64()
+                    .ok_or_else(|| err("seed must be a non-negative integer"))?,
+            };
+            // Brandes work cap: sources x (n + edges).
+            let candidates = (0..g.n_nodes()).filter(|&v| g.und_degree(v) > 0).count();
+            let take = rk_sample_size(g.n_nodes(), eps, delta).min(candidates);
+            let work = take.saturating_mul(g.n_nodes() + g.edges.len());
+            if work > 10_000_000 {
+                return Err(err("betweenness work exceeds 10000000"));
+            }
             let r = approx_betweenness(&g, eps, delta, seed);
             let mut top: Vec<(usize, f64)> = r.scores.iter().copied().enumerate().collect();
             top.sort_by(|a, b| {

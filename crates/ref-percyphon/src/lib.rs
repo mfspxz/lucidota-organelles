@@ -13,6 +13,18 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -59,15 +71,33 @@ fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("string array required"))?
-        .iter()
+    let a = v.as_array().ok_or_else(|| err("string array required"))?;
+    if a.len() > 100_000 {
+        return Err(err("string array exceeds 100000 entries"));
+    }
+    a.iter()
         .map(|x| {
             x.as_str()
+                .filter(|s| s.chars().count() <= 1_000_000)
                 .map(String::from)
-                .ok_or_else(|| err("string array required"))
+                .ok_or_else(|| err("string array required (each <= 1000000 chars)"))
         })
         .collect()
+}
+fn clean(s: &str, what: &str) -> Result<(), OrganelleError> {
+    if s.trim().is_empty() || s.trim() != s {
+        return Err(err(format!("{what} must be non-blank and unpadded")));
+    }
+    Ok(())
+}
+fn opt_count(input: &Value, key: &str, default: i64) -> Result<i64, OrganelleError> {
+    match input.get(key) {
+        None => Ok(default),
+        Some(v) => v
+            .as_i64()
+            .filter(|n| (0..=100_000).contains(n))
+            .ok_or_else(|| err(format!("{key} must be an integer in 0..=100000"))),
+    }
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
@@ -172,12 +202,35 @@ fn slot_json(
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
+        "scaffold" => check_fields(
+            input,
+            &[
+                "villagers",
+                "psyche_wrath_velocity",
+                "psyche_forensic_shield_ratio",
+                "fluid_slots",
+            ],
+        )?,
+        "curator" => check_fields(input, &["seeds", "top_k"])?,
+        "expansion" => check_fields(input, &["seed", "n"])?,
+        "relevance" => check_fields(input, &["seed"])?,
+        "matrix_summary" => check_fields(input, &["villagers", "source"])?,
+        _ => return Err(OrganelleError::not_found(format!("unknown op {op}"))),
+    }
+    match op {
         "scaffold" => {
             let villagers = str_list(&input["villagers"])?;
             let wrath = num_or(input, "psyche_wrath_velocity", 0.0)?;
             let shield = num_or(input, "psyche_forensic_shield_ratio", 0.0)?;
-            let fluid = input["fluid_slots"].as_i64().unwrap_or(100);
+            for v in &villagers {
+                clean(v, "villager")?;
+            }
+            let fluid = opt_count(input, "fluid_slots", 100)?;
             let seed = {
+                let joined_len: usize = villagers.iter().take(5000).map(|v| v.len() + 1).sum();
+                if joined_len > 1_000_001 {
+                    return Err(err("joined seed exceeds 1000000 chars"));
+                }
                 let joined = villagers
                     .iter()
                     .take(5000)
@@ -232,25 +285,54 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "curator" => {
             let seeds = str_list(&input["seeds"])?;
-            let top_k = input["top_k"].as_u64().unwrap_or(5000) as usize;
-            let mut ranked: Vec<(usize, String)> = seeds.into_iter().enumerate().collect();
+            for s in &seeds {
+                clean(s, "seed")?;
+            }
+            let top_k = opt_count(input, "top_k", 5000)? as usize;
+            // Relevance precomputed once per seed (was per comparison).
+            let mut ranked: Vec<(usize, String, i64)> = seeds
+                .into_iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    let r = relevance(&s);
+                    (i, s, r)
+                })
+                .collect();
             // Python sorted(reverse=True) is stable: ties keep input order.
-            ranked.sort_by(|a, b| relevance(&b.1).cmp(&relevance(&a.1)).then(a.0.cmp(&b.0)));
+            ranked.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
             Ok(serde_json::json!({"ranked":
-                ranked.into_iter().take(top_k).map(|(_, s)| s)
+                ranked.into_iter().take(top_k).map(|(_, s, _)| s)
                     .collect::<Vec<_>>()}))
         }
         "expansion" => {
             let seed = text_of(input, "seed")?;
-            let n = input["n"].as_i64().unwrap_or(8);
+            clean(&seed, "seed")?;
+            if seed.chars().count() > 1_000_000 {
+                return Err(err("seed exceeds 1000000 chars"));
+            }
+            let n = opt_count(input, "n", 8)?;
+            if seed.len().saturating_mul(n as usize) > 10_000_000 {
+                return Err(err("expansion output exceeds 10000000 chars"));
+            }
             Ok(serde_json::json!({"expansion":
                 (0..n).map(|i| format!("{seed}:expand:{i}")).collect::<Vec<_>>()}))
         }
-        "relevance" => Ok(serde_json::json!(
-            {"relevance_confidence_bps": relevance(&text_of(input, "seed")?)})),
+        "relevance" => {
+            let seed = text_of(input, "seed")?;
+            clean(&seed, "seed")?;
+            if seed.chars().count() > 1_000_000 {
+                return Err(err("seed exceeds 1000000 chars"));
+            }
+            Ok(serde_json::json!(
+                {"relevance_confidence_bps": relevance(&seed)}))
+        }
         "matrix_summary" => {
             let villagers = str_list(&input["villagers"])?;
-            let source = input["source"].as_str().unwrap_or("Runtime");
+            let source = match input.get("source") {
+                None => "Runtime",
+                Some(v) => v.as_str().ok_or_else(|| err("source must be a string"))?,
+            };
+            clean(source, "source")?;
             let mut terms: Vec<String> = villagers
                 .iter()
                 .map(|v| v.trim().to_string())
@@ -258,6 +340,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .collect();
             if terms.is_empty() {
                 terms = vec!["lucidota-villager-baseline".into()];
+            }
+            // Repeated-term seed length checked before building it
+            // (one long term x 5000 columns was unbounded amplification).
+            let seed_len: usize = (0..5000).map(|i| terms[i % terms.len()].len() + 1).sum();
+            if seed_len > 1_000_001 {
+                return Err(err("joined seed exceeds 1000000 chars"));
             }
             let seed_terms: Vec<String> = if terms.len() >= 5000 {
                 terms[..5000].to_vec()
@@ -304,7 +392,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "authority": "procedural_scaffold_candidate_not_truth",
                 "boundary_rows": boundary}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

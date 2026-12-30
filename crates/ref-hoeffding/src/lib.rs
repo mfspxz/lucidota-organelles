@@ -10,6 +10,32 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn nz(x: f64) -> f64 {
+    if x == 0.0 {
+        0.0
+    } else {
+        x
+    }
+}
+fn finite(x: f64, what: &str) -> Result<f64, OrganelleError> {
+    if x.is_finite() {
+        Ok(nz(x))
+    } else {
+        Err(err(format!("{what} not finite")))
+    }
+}
+
 type LabelCounts = std::collections::HashMap<i64, usize>;
 type FeatureStats = std::collections::HashMap<String, (LabelCounts, LabelCounts)>;
 
@@ -26,9 +52,11 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
         .collect()
 }
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("number array required"))?
-        .iter()
+    let a = v.as_array().ok_or_else(|| err("number array required"))?;
+    if a.len() > 100_000 {
+        return Err(err("number array exceeds 100000 entries"));
+    }
+    a.iter()
         .map(|x| {
             x.as_f64()
                 .filter(|f| f.is_finite())
@@ -38,10 +66,13 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
 }
 
 pub fn hoeffding_bound(r: f64, delta: f64, n: usize) -> Result<f64, OrganelleError> {
-    if r <= 0.0 || !(0.0 < delta && delta < 1.0) || n == 0 {
+    if !r.is_finite() || r <= 0.0 || !(0.0 < delta && delta < 1.0) || n == 0 {
         return Err(err("r > 0, 0 < delta < 1, n > 0 required"));
     }
-    Ok(((r * r * (1.0 / delta).ln()) / (2.0 * n as f64)).sqrt())
+    finite(
+        ((r * r * (1.0 / delta).ln()) / (2.0 * n as f64)).sqrt(),
+        "epsilon",
+    )
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct SplitDecision {
@@ -66,7 +97,7 @@ pub fn should_split(
         return Err(err("gains finite and tie_threshold >= 0 required"));
     }
     let eps = hoeffding_bound(r, delta, n)?;
-    let gap = best_gain - second_best_gain;
+    let gap = finite(best_gain - second_best_gain, "gain_gap")?;
     let split = gap > eps || eps < tie_threshold;
     let reason = if gap > eps {
         "gap_exceeds_bound"
@@ -89,16 +120,21 @@ pub fn gini_coefficient(values: &[f64]) -> Result<f64, OrganelleError> {
         return Err(err("values must be finite and non-negative"));
     }
     let total: f64 = xs.iter().sum();
+    if !total.is_finite() {
+        return Err(err("gini_coefficient not finite"));
+    }
     if xs.is_empty() || total == 0.0 {
         return Ok(0.0);
     }
     let n = xs.len() as f64;
-    Ok(xs
-        .iter()
-        .enumerate()
-        .map(|(i, x)| (2.0 * (i + 1) as f64 - n - 1.0) * x)
-        .sum::<f64>()
-        / (n * total))
+    finite(
+        xs.iter()
+            .enumerate()
+            .map(|(i, x)| (2.0 * (i + 1) as f64 - n - 1.0) * x)
+            .sum::<f64>()
+            / (n * total),
+        "gini_coefficient",
+    )
 }
 fn counts(labels: &[i64]) -> std::collections::HashMap<i64, usize> {
     let mut c = std::collections::HashMap::new();
@@ -157,13 +193,36 @@ pub fn should_split_hybrid(
     should_split(best, second, 0.5, delta, n, tie_threshold)
 }
 fn labels(v: &Value) -> Result<Vec<i64>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("label array required"))?
-        .iter()
+    let a = v.as_array().ok_or_else(|| err("label array required"))?;
+    if a.len() > 100_000 {
+        return Err(err("label array exceeds 100000 entries"));
+    }
+    a.iter()
         .map(|x| x.as_i64().ok_or_else(|| err("label ints required")))
         .collect()
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    // Per-op fields: delta/tie only where used (were parsed globally).
+    match op {
+        "bound" => check_fields(input, &["r", "n", "delta"])?,
+        "should_split" => check_fields(
+            input,
+            &[
+                "best_gain",
+                "second_best_gain",
+                "r",
+                "n",
+                "delta",
+                "tie_threshold",
+            ],
+        )?,
+        "gini_coefficient" => check_fields(input, &["values"])?,
+        "gini_impurity" => check_fields(input, &["labels"])?,
+        "gini_gain" => check_fields(input, &["parent", "left", "right"])?,
+        "hybrid" => check_fields(input, &["gains", "n", "delta", "tie_threshold"])?,
+        "streaming" => check_fields(input, &["examples", "delta", "tie_threshold"])?,
+        _ => return Err(OrganelleError::not_found(format!("unknown op {op}"))),
+    }
     let opt_num = |key: &str, default: f64| -> Result<f64, OrganelleError> {
         match input.get(key) {
             None => Ok(default),
@@ -186,7 +245,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .ok_or_else(|| err("r required"))?;
             let n = input["n"].as_u64().ok_or_else(|| err("n required"))? as usize;
             Ok(
-                serde_json::json!({"epsilon": hoeffding_bound(r, delta, n)?, "r": r, "delta": delta, "n": n}),
+                serde_json::json!({"epsilon": hoeffding_bound(r, delta, n)?, "r": nz(r), "delta": delta, "n": n}),
             )
         }
         "should_split" => {
@@ -202,7 +261,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "gini_coefficient" => Ok(serde_json::json!({
             "gini_coefficient": gini_coefficient(&f64_list(&input["values"])?)?})),
         "gini_impurity" => Ok(serde_json::json!({
-            "gini_impurity": gini_impurity(&labels(&input["labels"])?)})),
+            "gini_impurity": nz(gini_impurity(&labels(&input["labels"])?))})),
         "gini_gain" => {
             let (parent, left, right) = (
                 labels(&input["parent"])?,
@@ -216,7 +275,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if left.len() + right.len() != parent.len() || combined != counts(&parent) {
                 return Err(err("left and right must partition parent"));
             }
-            Ok(serde_json::json!({"gini_gain": gini_gain(&parent, &left, &right)}))
+            Ok(serde_json::json!({"gini_gain": nz(gini_gain(&parent, &left, &right))}))
         }
         "hybrid" => {
             let gains = f64_list(&input["gains"])?;
@@ -228,27 +287,50 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let examples = input["examples"]
                 .as_array()
                 .ok_or_else(|| err("examples required"))?;
+            if examples.len() > 100_000 {
+                return Err(err("examples exceeds 100000 entries"));
+            }
             let mut class_counts: std::collections::HashMap<i64, usize> =
                 std::collections::HashMap::new();
             let mut feature_stats: FeatureStats = std::collections::HashMap::new();
+            let mut feature_keys: Option<std::collections::BTreeSet<String>> = None;
+            let mut total_feature_entries = 0usize;
             for ex in examples {
+                check_fields(ex, &["label", "features"])?;
                 let label = ex["label"].as_i64().ok_or_else(|| err("label required"))?;
                 *class_counts.entry(label).or_insert(0) += 1;
-                if let Some(feats) = ex.get("features") {
-                    let feats = feats
+                let empty = serde_json::Map::new();
+                let feats = match ex.get("features") {
+                    None => &empty,
+                    Some(v) => v
                         .as_object()
-                        .ok_or_else(|| err("features must be an object"))?;
-                    for (fid, val) in feats {
-                        let bit = val
-                            .as_i64()
-                            .filter(|b| *b == 0 || *b == 1)
-                            .ok_or_else(|| err("feature values must be 0 or 1"))?;
-                        let entry = feature_stats.entry(fid.clone()).or_default();
-                        if bit == 0 {
-                            *entry.0.entry(label).or_insert(0) += 1;
-                        } else {
-                            *entry.1.entry(label).or_insert(0) += 1;
-                        }
+                        .ok_or_else(|| err("features must be an object"))?,
+                };
+                total_feature_entries += feats.len();
+                if total_feature_entries > 100_000 {
+                    return Err(err("feature entries exceed 100000"));
+                }
+                let keys: std::collections::BTreeSet<String> = feats.keys().cloned().collect();
+                match &feature_keys {
+                    None => feature_keys = Some(keys),
+                    Some(prev) if *prev != keys => {
+                        return Err(err("examples must share the same feature set"));
+                    }
+                    _ => {}
+                }
+                for (fid, val) in feats {
+                    if fid.trim().is_empty() || fid.trim() != fid {
+                        return Err(err("feature ids must be non-blank and unpadded"));
+                    }
+                    let bit = val
+                        .as_i64()
+                        .filter(|b| *b == 0 || *b == 1)
+                        .ok_or_else(|| err("feature values must be 0 or 1"))?;
+                    let entry = feature_stats.entry(fid.clone()).or_default();
+                    if bit == 0 {
+                        *entry.0.entry(label).or_insert(0) += 1;
+                    } else {
+                        *entry.1.entry(label).or_insert(0) += 1;
                     }
                 }
             }
@@ -257,22 +339,19 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 return Ok(serde_json::json!({"should_split": false, "epsilon": 0.0,
                     "gain_gap": 0.0, "reason": "insufficient_examples", "n_examples": n}));
             }
-            let parent: Vec<i64> = class_counts
-                .iter()
-                .flat_map(|(&l, &c)| std::iter::repeat_n(l, c))
-                .collect();
+            // Gains from counts directly (was: parent/left/right label
+            // vectors re-expanded per feature).
+            let np = n as f64;
+            let parent_impurity = impurity_from_counts(&class_counts, n);
             let mut gains: Vec<(String, f64)> = feature_stats
                 .iter()
                 .map(|(fid, (l, r))| {
-                    let left: Vec<i64> = l
-                        .iter()
-                        .flat_map(|(&x, &c)| std::iter::repeat_n(x, c))
-                        .collect();
-                    let right: Vec<i64> = r
-                        .iter()
-                        .flat_map(|(&x, &c)| std::iter::repeat_n(x, c))
-                        .collect();
-                    (fid.clone(), gini_gain(&parent, &left, &right))
+                    let nl: usize = l.values().sum();
+                    let nr: usize = r.values().sum();
+                    let gain = parent_impurity
+                        - ((nl as f64 / np) * impurity_from_counts(l, nl)
+                            + (nr as f64 / np) * impurity_from_counts(r, nr));
+                    (fid.clone(), nz(gain))
                 })
                 .collect();
             gains.sort_by(|a, b| a.0.cmp(&b.0));

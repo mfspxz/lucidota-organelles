@@ -13,6 +13,24 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn unpadded(s: &str, what: &str) -> Result<(), OrganelleError> {
+    if s.trim() != s || s.chars().count() > 1_000_000 {
+        return Err(err(format!("{what} must be unpadded and <= 1000000 chars")));
+    }
+    Ok(())
+}
+
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -59,13 +77,16 @@ fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("string array required"))?
-        .iter()
+    let a = v.as_array().ok_or_else(|| err("string array required"))?;
+    if a.len() > 100_000 {
+        return Err(err("string array exceeds 100000 entries"));
+    }
+    a.iter()
         .map(|x| {
             x.as_str()
+                .filter(|s| s.chars().count() <= 1_000_000)
                 .map(String::from)
-                .ok_or_else(|| err("string array required"))
+                .ok_or_else(|| err("string array required (each <= 1000000 chars)"))
         })
         .collect()
 }
@@ -120,6 +141,16 @@ fn breaker_state(
         Some(v) if v.is_object() => v,
         Some(_) => return Err(err("breaker must be an object")),
     };
+    check_fields(
+        b,
+        &[
+            "failure_threshold",
+            "failures",
+            "open",
+            "last_event_at",
+            "allow",
+        ],
+    )?;
     let threshold = threshold_of(b)?.or(fallback_threshold).unwrap_or(3);
     let failures = match opt_i64(b, "failures")? {
         Some(f) if f < 0 => return Err(err("failures must be >= 0")),
@@ -138,15 +169,31 @@ fn breaker_state(
             .as_str()
             .ok_or_else(|| err("breaker.last_event_at must be a string"))?,
     };
+    unpadded(last, "breaker.last_event_at")?;
+    // "allow" is emitted by record and round-trips back in; when
+    // present it must agree with open.
+    if let Some(v) = b.get("allow") {
+        let allow = v
+            .as_bool()
+            .ok_or_else(|| err("breaker.allow must be a boolean"))?;
+        if allow == open {
+            return Err(err("breaker.allow must equal !open"));
+        }
+    }
     Ok((threshold, failures, open, last.into()))
 }
 fn breakers_map(input: &Value) -> Result<serde_json::Map<String, Value>, OrganelleError> {
     match input.get("breakers") {
         None => Ok(Default::default()),
-        Some(v) => v
-            .as_object()
-            .cloned()
-            .ok_or_else(|| err("breakers must be an object")),
+        Some(v) => {
+            let obj = v
+                .as_object()
+                .ok_or_else(|| err("breakers must be an object"))?;
+            if obj.len() > 100_000 {
+                return Err(err("breakers exceeds 100000 entries"));
+            }
+            Ok(obj.clone())
+        }
     }
 }
 fn record(input: &Value, key: &str, success: bool) -> Result<Value, OrganelleError> {
@@ -155,6 +202,7 @@ fn record(input: &Value, key: &str, success: bool) -> Result<Value, OrganelleErr
         None => "",
         Some(v) => v.as_str().ok_or_else(|| err("event_at must be a string"))?,
     };
+    unpadded(event_at, "event_at")?;
     let (failures, open) = if success {
         (0, false)
     } else {
@@ -173,6 +221,36 @@ fn record(input: &Value, key: &str, success: bool) -> Result<Value, OrganelleErr
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
+        "record" => check_fields(
+            input,
+            &["success", "breaker", "failure_threshold", "event_at"],
+        )?,
+        "pool_available" => check_fields(input, &["endpoints", "breakers", "failure_threshold"])?,
+        "select" => check_fields(
+            input,
+            &[
+                "breakers",
+                "failure_threshold",
+                "event_at",
+                "record",
+                "task_class",
+                "require_vram",
+                "prefer_cpu",
+            ],
+        )?,
+        "plan" => check_fields(
+            input,
+            &[
+                "breakers",
+                "failure_threshold",
+                "event_at",
+                "record",
+                "generated_at",
+            ],
+        )?,
+        _ => return Err(OrganelleError::not_found(format!("unknown op {op}"))),
+    }
+    match op {
         "record" => record(
             input,
             "breaker",
@@ -184,11 +262,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let eps = str_list(&input["endpoints"])?;
             let mut seen = std::collections::HashSet::new();
             for e in &eps {
-                if e.trim().is_empty() || !seen.insert(e.clone()) {
-                    return Err(err("endpoints must be unique non-blank strings"));
+                if e.trim().is_empty() || e.trim() != e || !seen.insert(e.clone()) {
+                    return Err(err("endpoints must be unique non-blank unpadded strings"));
                 }
             }
             let breakers = breakers_map(input)?;
+            for k in breakers.keys() {
+                if !seen.contains(k) {
+                    return Err(err(format!("breaker for unknown endpoint {k}")));
+                }
+            }
             let mut available = Vec::new();
             for e in &eps {
                 let (_, _, open, _) = breaker_state(breakers.get(e), threshold_of(input)?)?;
@@ -201,21 +284,23 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "select" | "plan" => {
             threshold_of(input)?;
             if let Some(v) = input.get("event_at") {
-                if !v.is_string() {
-                    return Err(err("event_at must be a string"));
-                }
+                let s = v.as_str().ok_or_else(|| err("event_at must be a string"))?;
+                unpadded(s, "event_at")?;
             }
             let eps = endpoints();
             let known: Vec<&str> = eps
                 .iter()
                 .map(|e| e["engine_id"].as_str().unwrap())
                 .collect();
+            for k in breakers_map(input)?.keys() {
+                if !known.contains(&k.as_str()) {
+                    return Err(err(format!("breaker for unknown engine_id {k}")));
+                }
+            }
             // optional record applied first (composition of record+select)
             let mut state = input.clone();
             if let Some(rec) = input.get("record") {
-                if !rec.is_object() {
-                    return Err(err("record must be an object"));
-                }
+                check_fields(rec, &["engine_id", "success"])?;
                 let id = rec["engine_id"]
                     .as_str()
                     .ok_or_else(|| err("record.engine_id required"))?;
@@ -256,6 +341,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         .as_str()
                         .ok_or_else(|| err("generated_at must be a string"))?,
                 };
+                unpadded(generated_at, "generated_at")?;
                 let mut ep_map = serde_json::Map::new();
                 let mut br_map = serde_json::Map::new();
                 for e in &eps {
@@ -289,6 +375,22 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .as_str()
                     .ok_or_else(|| err("task_class must be a string"))?,
             };
+            // Unknown task classes silently fell through to the CPU
+            // endpoint; only declared endpoint capabilities are valid.
+            const TASK_CLASSES: [&str; 9] = [
+                "semantic_stream",
+                "routing",
+                "fast_negative",
+                "telemetry",
+                "mtime_fragility",
+                "synthesis",
+                "cross_exam",
+                "lora_hot_swap",
+                "abductive_validation",
+            ];
+            if !TASK_CLASSES.contains(&task) {
+                return Err(err(format!("unknown task_class {task}")));
+            }
             let flag = |key: &str| -> Result<bool, OrganelleError> {
                 match input.get(key) {
                     None => Ok(false),
@@ -323,7 +425,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .unwrap().clone(),
                 "breakers": state["breakers"] }))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 
