@@ -15,7 +15,7 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err("unknown field"));
         }
     }
     Ok(())
@@ -64,11 +64,135 @@ impl Graph {
             .unwrap_or("?")
     }
 }
+
+fn exact(v: &Value) -> Option<f64> {
+    // Integer magnitude compared before f64 conversion: integers beyond
+    // 2^53 would silently round through as_f64.
+    if let Some(u) = v.as_u64() {
+        if u > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(u as f64);
+    }
+    if let Some(i) = v.as_i64() {
+        if i.unsigned_abs() > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(i as f64);
+    }
+    v.as_f64()
+}
 fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
     let n = input["n"].as_u64().ok_or_else(|| err("n required"))? as usize;
     if n > 1_000_000 {
         return Err(err("n out of range"));
     }
+    // Optional metadata, when present, is strict: it was silently
+    // defaulted/truncated/coerced (mistyped entries, 256 -> 0, short
+    // arrays padded) even though it does not affect scores.
+    let types: Vec<u8> = match input.get("node_types") {
+        None => Vec::new(),
+        Some(v) => {
+            let a = v
+                .as_array()
+                .ok_or_else(|| err("node_types must be an array"))?;
+            if a.len() != n {
+                return Err(err("node_types length must equal n"));
+            }
+            a.iter()
+                .map(|x| {
+                    x.as_u64()
+                        .filter(|t| *t <= 255)
+                        .map(|t| t as u8)
+                        .ok_or_else(|| err("node_types entries must be integers in 0..=255"))
+                })
+                .collect::<Result<_, _>>()?
+        }
+    };
+    let ids: Vec<String> = match input.get("node_ids") {
+        None => Vec::new(),
+        Some(v) => {
+            let a = v
+                .as_array()
+                .ok_or_else(|| err("node_ids must be an array"))?;
+            if a.len() != n {
+                return Err(err("node_ids length must equal n"));
+            }
+            if a.iter()
+                .filter_map(|x| x.as_str())
+                .map(|t| t.chars().count())
+                .sum::<usize>()
+                > 1_000_000
+            {
+                return Err(err("node_ids identity chars exceed 1000000"));
+            }
+            let mut seen = std::collections::HashSet::new();
+            let mut out = Vec::new();
+            for x in a {
+                let s = x
+                    .as_str()
+                    .ok_or_else(|| err("node_ids entries must be strings"))?;
+                if s.trim().is_empty()
+                    || s.trim() != s
+                    || s.chars().count() > 4096
+                    || s.chars().any(|c| c.is_control())
+                    || !seen.insert(s.to_string())
+                {
+                    return Err(err(
+                        "node_ids must be unique, non-blank, unpadded, <=4096 chars, no controls",
+                    ));
+                }
+                out.push(s.to_string());
+            }
+            out
+        }
+    };
+    let nodes = (0..n)
+        .map(|i| NodeMeta {
+            id: ids.get(i).cloned().unwrap_or_else(|| i.to_string()),
+            graph: 0,
+            type_id: types.get(i).copied().unwrap_or(0),
+            status: String::new(),
+        })
+        .collect();
+    let type_names: Vec<String> = match input.get("type_names") {
+        None => vec!["?".to_string()],
+        Some(v) => {
+            let a = v
+                .as_array()
+                .ok_or_else(|| err("type_names must be an array"))?;
+            if a.len() > 100_000 {
+                return Err(err("type_names exceeds 100000 entries"));
+            }
+            if a.iter()
+                .filter_map(|x| x.as_str())
+                .map(|t| t.chars().count())
+                .sum::<usize>()
+                > 1_000_000
+            {
+                return Err(err("type_names identity chars exceed 1000000"));
+            }
+            let mut seen = std::collections::HashSet::new();
+            let mut out = Vec::new();
+            for x in a {
+                let s = x
+                    .as_str()
+                    .ok_or_else(|| err("type_names entries must be strings"))?;
+                if s.trim().is_empty()
+                    || s.trim() != s
+                    || s.chars().count() > 4096
+                    || s.chars().any(|c| c.is_control())
+                    || !seen.insert(s.to_string())
+                {
+                    return Err(err(
+                        "type_names must be unique, non-blank, unpadded, <=4096 chars, no controls",
+                    ));
+                }
+                out.push(s.to_string());
+            }
+            out
+        }
+    };
     let edge_arr = input["edges"]
         .as_array()
         .ok_or_else(|| err("edges required"))?;
@@ -101,82 +225,6 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
     }
     edges.sort_unstable();
     edges.dedup();
-    // Optional metadata, when present, is strict: it was silently
-    // defaulted/truncated/coerced (mistyped entries, 256 -> 0, short
-    // arrays padded) even though it does not affect scores.
-    let types: Vec<u8> = match input.get("node_types") {
-        None => Vec::new(),
-        Some(v) => {
-            let a = v
-                .as_array()
-                .ok_or_else(|| err("node_types must be an array"))?;
-            if a.len() != n {
-                return Err(err("node_types length must equal n"));
-            }
-            a.iter()
-                .map(|x| {
-                    x.as_u64()
-                        .filter(|t| *t <= 255)
-                        .map(|t| t as u8)
-                        .ok_or_else(|| err("node_types entries must be integers in 0..=255"))
-                })
-                .collect::<Result<_, _>>()?
-        }
-    };
-    let ids: Vec<String> = match input.get("node_ids") {
-        None => Vec::new(),
-        Some(v) => {
-            let a = v
-                .as_array()
-                .ok_or_else(|| err("node_ids must be an array"))?;
-            if a.len() != n {
-                return Err(err("node_ids length must equal n"));
-            }
-            let mut seen = std::collections::HashSet::new();
-            let mut out = Vec::new();
-            for x in a {
-                let s = x
-                    .as_str()
-                    .ok_or_else(|| err("node_ids entries must be strings"))?;
-                if s.trim().is_empty() || s.trim() != s || !seen.insert(s.to_string()) {
-                    return Err(err("node_ids must be unique, non-blank, unpadded"));
-                }
-                out.push(s.to_string());
-            }
-            out
-        }
-    };
-    let nodes = (0..n)
-        .map(|i| NodeMeta {
-            id: ids.get(i).cloned().unwrap_or_else(|| i.to_string()),
-            graph: 0,
-            type_id: types.get(i).copied().unwrap_or(0),
-            status: String::new(),
-        })
-        .collect();
-    let type_names: Vec<String> = match input.get("type_names") {
-        None => vec!["?".to_string()],
-        Some(v) => {
-            let a = v
-                .as_array()
-                .ok_or_else(|| err("type_names must be an array"))?;
-            if a.len() > 100_000 {
-                return Err(err("type_names exceeds 100000 entries"));
-            }
-            let mut seen = std::collections::HashSet::new();
-            let mut out = Vec::new();
-            for x in a {
-                let s = x
-                    .as_str()
-                    .ok_or_else(|| err("type_names entries must be strings"))?;
-                if s.trim().is_empty() || s.trim() != s || !seen.insert(s.to_string()) {
-                    return Err(err("type_names must be unique, non-blank, unpadded"));
-                }
-                out.push(s.to_string());
-            }
-            out
-        }
-    };
     let mut und_typed: Vec<Vec<(u32, u8)>> = vec![Vec::new(); n];
     for &(s, o, p) in &edges {
         und_typed[s as usize].push((o, p));
@@ -301,7 +349,7 @@ pub struct BetweennessResult {
 
 pub fn rk_sample_size(n_nodes: usize, epsilon: f64, delta: f64) -> usize {
     let c = 0.5;
-    let log_term = (n_nodes as f64).log2() + (1.0 / delta).ln();
+    let log_term = (n_nodes as f64).log2() - delta.ln();
     ((c / (epsilon * epsilon)) * log_term).ceil() as usize
 }
 
@@ -399,12 +447,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     "seed",
                 ],
             )?;
-            let g = graph_from_input(input)?;
             let opt_num = |key: &str, default: f64| -> Result<f64, OrganelleError> {
                 match input.get(key) {
                     None => Ok(default),
-                    Some(v) => v
-                        .as_f64()
+                    Some(v) => exact(v)
                         .filter(|f| f.is_finite())
                         .ok_or_else(|| err(format!("{key} must be a finite number"))),
                 }
@@ -420,6 +466,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .as_u64()
                     .ok_or_else(|| err("seed must be a non-negative integer"))?,
             };
+            let g = graph_from_input(input)?;
             // Brandes work cap: sources x (n + edges).
             let candidates = (0..g.n_nodes()).filter(|&v| g.und_degree(v) > 0).count();
             let take = rk_sample_size(g.n_nodes(), eps, delta).min(candidates);
@@ -441,7 +488,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "top_k": top.iter().map(|(n, s)| serde_json::json!({"node": n, "score": s})).collect::<Vec<_>>()}),
             )
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found("unknown op".to_string())),
     }
 }
 
@@ -456,7 +503,7 @@ pub fn manifest() -> OrganelleManifest {
             op: "betweenness".to_string(),
             description: "RK-sampled Brandes betweenness, undirected; epsilon/delta/seed optional"
                 .to_string(),
-            input_schema: serde_json::json!({"type":"object","required":["n","edges"]}),
+            input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n","edges"],"properties":{"n":{"type":"integer"},"edges":{"type":"array","maxItems":100000},"node_types":{"type":"array","maxItems":1000000},"node_ids":{"type":"array","maxItems":1000000},"type_names":{"type":"array","maxItems":100000},"epsilon":{"type":"number"},"delta":{"type":"number"},"seed":{"type":"integer"}}}),
             mutation_class: None,
             required_capability: None,
         }],

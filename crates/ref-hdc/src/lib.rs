@@ -226,7 +226,7 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err("unknown field"));
         }
     }
     Ok(())
@@ -282,11 +282,12 @@ pub fn bundle(vectors: &[Vec<i64>]) -> Result<Vec<i64>, OrganelleError> {
     if vectors.iter().any(|v| v.len() != dim) {
         return Err(err("vectors must have equal length"));
     }
-    let mut sums = vec![0i64; dim];
+    // i128 sums: i64 overflow lost a finite majority sign.
+    let mut sums = vec![0i128; dim];
     for v in vectors {
         for (i, x) in v.iter().enumerate() {
             sums[i] = sums[i]
-                .checked_add(*x)
+                .checked_add(*x as i128)
                 .ok_or_else(|| err("vector element overflow"))?;
         }
     }
@@ -311,13 +312,11 @@ pub fn hdc_similarity(a: &[i64], b: &[i64]) -> Result<f64, OrganelleError> {
     if a.is_empty() {
         return Err(err("vectors must not be empty"));
     }
-    let mut total: i64 = 0;
+    // i128 total: i64 overflow lost a finite similarity.
+    let mut total: i128 = 0;
     for (x, y) in a.iter().zip(b) {
         total = total
-            .checked_add(
-                x.checked_mul(*y)
-                    .ok_or_else(|| err("vector element overflow"))?,
-            )
+            .checked_add((*x as i128) * (*y as i128))
             .ok_or_else(|| err("vector element overflow"))?;
     }
     Ok(total as f64 / a.len() as f64)
@@ -340,9 +339,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .ok_or_else(|| err("symbol required"))?;
             if symbol.trim().is_empty()
                 || symbol.trim() != symbol
-                || symbol.chars().count() > 1_000_000
+                || symbol.chars().count() > 4096
+                || symbol.chars().any(|c| c.is_control())
             {
-                return Err(err("symbol must be non-blank unpadded, <=1000000 chars"));
+                return Err(err(
+                    "symbol must be non-blank unpadded, <=4096 chars, no controls",
+                ));
             }
             Ok(
                 serde_json::json!({"vector": symbol_vector(symbol, dim), "dim": dim, "symbol": symbol}),
@@ -363,11 +365,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if arr.len() > 100_000 {
                 return Err(err("vectors exceed 100000 entries"));
             }
-            let vecs: Vec<Vec<i64>> = arr.iter().map(vec_i64).collect::<Result<_, _>>()?;
-            let work: usize = vecs.iter().map(|v| v.len()).sum();
+            // Borrowed shape cap before converting any vector.
+            let work: usize = arr
+                .iter()
+                .map(|v| v.as_array().map_or(0, |a| a.len()))
+                .sum();
             if work > 10_000_000 {
                 return Err(err("bundle work exceeds 10000000 elements"));
             }
+            let vecs: Vec<Vec<i64>> = arr.iter().map(vec_i64).collect::<Result<_, _>>()?;
             for v in &vecs {
                 bipolar(v)?;
             }
@@ -388,7 +394,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             bipolar(&b)?;
             Ok(serde_json::json!({"similarity": hdc_similarity(&a, &b)?}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found("unknown op".to_string())),
     }
 }
 
@@ -406,7 +412,7 @@ pub fn manifest() -> OrganelleManifest {
                 description:
                     "Bipolar random vector, CPython-Random-exact for int seed; dim optional"
                         .to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["seed"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["seed"],"properties":{"seed":{"type":"integer"},"dim":{"type":"integer"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
@@ -414,35 +420,35 @@ pub fn manifest() -> OrganelleManifest {
                 op: "symbol_vector".to_string(),
                 description: "Deterministic symbol vector (sha256-seeded); dim optional"
                     .to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["symbol"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["symbol"],"properties":{"symbol":{"type":"string"},"dim":{"type":"integer"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "bind".to_string(),
                 description: "Elementwise product of bipolar vectors".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["a","b"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"array","maxItems":100000},"b":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "bundle".to_string(),
                 description: "Majority bundle of bipolar vectors (ties -> +1)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["vectors"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["vectors"],"properties":{"vectors":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "permute".to_string(),
                 description: "Cyclic shift; shifts optional (default 1)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["vector"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["vector"],"properties":{"vector":{"type":"array","maxItems":100000},"shifts":{"type":"integer"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "similarity".to_string(),
                 description: "Cosine-equivalent bipolar similarity in [-1,1]".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["a","b"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"array","maxItems":100000},"b":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },

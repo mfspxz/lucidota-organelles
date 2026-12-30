@@ -210,12 +210,29 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err("unknown field"));
         }
     }
     Ok(())
 }
 
+fn exact(v: &Value) -> Option<f64> {
+    // Integer magnitude compared before f64 conversion: integers beyond
+    // 2^53 would silently round through as_f64.
+    if let Some(u) = v.as_u64() {
+        if u > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(u as f64);
+    }
+    if let Some(i) = v.as_i64() {
+        if i.unsigned_abs() > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(i as f64);
+    }
+    v.as_f64()
+}
 fn nz(x: f64) -> f64 {
     if x == 0.0 {
         0.0
@@ -225,8 +242,14 @@ fn nz(x: f64) -> f64 {
 }
 
 fn unpadded(s: &str, what: &str) -> Result<(), OrganelleError> {
-    if s.trim().is_empty() || s.trim() != s {
-        return Err(err(format!("{what} must be non-blank unpadded")));
+    if s.trim().is_empty()
+        || s.trim() != s
+        || s.chars().count() > 4096
+        || s.chars().any(|c| c.is_control())
+    {
+        return Err(err(format!(
+            "{what} must be non-blank unpadded, <=4096 chars, no controls"
+        )));
     }
     Ok(())
 }
@@ -241,18 +264,19 @@ fn policy_from(input: &Value) -> Result<Policy, OrganelleError> {
             if o.len() > 100_000 {
                 return Err(err("policy exceeds 100000 entries"));
             }
+            if o.keys().map(|k| k.chars().count()).sum::<usize>() > 1_000_000 {
+                return Err(err("policy identity chars exceed 1000000"));
+            }
             for (k, v) in o {
                 unpadded(k, "policy action ids")?;
                 let a = v
                     .as_array()
                     .filter(|a| a.len() == 2)
                     .ok_or_else(|| err("policy entries must be [total_reward, n]"))?;
-                let total = a[0]
-                    .as_f64()
+                let total = exact(&a[0])
                     .filter(|x| x.is_finite())
                     .ok_or_else(|| err("policy total_reward must be finite"))?;
-                let n = a[1]
-                    .as_f64()
+                let n = exact(&a[1])
                     .filter(|x| {
                         x.is_finite() && *x >= 0.0 && *x <= 1_000_000_000.0 && x.fract() == 0.0
                     })
@@ -303,8 +327,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .as_str()
                     .ok_or_else(|| err("action_id required (non-blank string)"))?;
                 unpadded(action, "action_id")?;
-                let r = u["reward"]
-                    .as_f64()
+                let r = exact(&u["reward"])
                     .filter(|x| x.is_finite())
                     .ok_or_else(|| err("reward required (finite number)"))?;
                 let s = policy.entry(action.to_string()).or_insert([0.0, 0.0]);
@@ -333,21 +356,6 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     "context",
                 ],
             )?;
-            let policy = policy_from(input)?;
-            let actions = str_list(&input["actions"])?;
-            if actions.len() > 100_000 {
-                return Err(err("actions exceed 100000 entries"));
-            }
-            if actions.is_empty() {
-                return Err(err("actions required"));
-            }
-            let mut seen = std::collections::HashSet::new();
-            for a in &actions {
-                unpadded(a, "actions")?;
-                if !seen.insert(a.clone()) {
-                    return Err(err("actions must be unique non-blank strings"));
-                }
-            }
             let algorithm = match input.get("algorithm") {
                 None => "linucb",
                 Some(v) => match v.as_str() {
@@ -357,8 +365,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             };
             let epsilon = match input.get("epsilon") {
                 None => 0.1,
-                Some(v) => v
-                    .as_f64()
+                Some(v) => exact(v)
                     .filter(|e| e.is_finite() && (0.0..=1.0).contains(e))
                     .ok_or_else(|| err("epsilon must be a number in [0,1]"))?,
             };
@@ -377,6 +384,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     if o.len() > 100_000 {
                         return Err(err("context exceeds 100000 entries"));
                     }
+                    if o.keys().map(|k| k.chars().count()).sum::<usize>() > 1_000_000 {
+                        return Err(err("context identity chars exceed 1000000"));
+                    }
                     for k in o.keys() {
                         unpadded(k, "context keys")?;
                     }
@@ -386,7 +396,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         let mut vals = Vec::with_capacity(o.len());
                         for x in o.values() {
                             vals.push(
-                                x.as_f64()
+                                exact(x)
                                     .filter(|x| x.is_finite())
                                     .ok_or_else(|| err("context values must be finite numbers"))?,
                             );
@@ -401,6 +411,34 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     }
                 }
             };
+            let policy = policy_from(input)?;
+            // Borrowed shape/identity budget before cloning actions.
+            let raw_actions = input["actions"]
+                .as_array()
+                .ok_or_else(|| err("string array required"))?;
+            if raw_actions.len() > 100_000 {
+                return Err(err("actions exceed 100000 entries"));
+            }
+            if raw_actions
+                .iter()
+                .filter_map(|a| a.as_str())
+                .map(|a| a.chars().count())
+                .sum::<usize>()
+                > 1_000_000
+            {
+                return Err(err("actions identity chars exceed 1000000"));
+            }
+            let actions = str_list(&input["actions"])?;
+            if actions.is_empty() {
+                return Err(err("actions required"));
+            }
+            let mut seen = std::collections::HashSet::new();
+            for a in &actions {
+                unpadded(a, "actions")?;
+                if !seen.insert(a.clone()) {
+                    return Err(err("actions must be unique non-blank strings"));
+                }
+            }
             let mut rng = PyRandom::new(seed as i128);
             let chosen: String = if algorithm == "epsilon_greedy" && rng.random() < epsilon {
                 actions[rng.randbelow(actions.len())].clone()
@@ -420,14 +458,28 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 }
                 best.unwrap().0
             } else {
-                let mut best: Option<(String, f64)> = None;
+                // (action, score, halved score): when scores overflow
+                // to inf, compare halved sums so ordering survives.
+                let mut best: Option<(String, f64, f64)> = None;
                 for a in &actions {
                     let n = policy.get(a).copied().unwrap_or([0.0, 0.0])[1];
                     let exploration =
                         ((0.1 / (1.0 + n).sqrt()) * ctx_max * ctx_ratio).min(f64::MAX);
-                    let score = reward(&policy, a) + exploration;
-                    if best.as_ref().map(|(_, s)| score > *s).unwrap_or(true) {
-                        best = Some((a.clone(), score));
+                    let r = reward(&policy, a);
+                    let score = r + exploration;
+                    let halved = r / 2.0 + exploration / 2.0;
+                    let better = match &best {
+                        None => true,
+                        Some((_, bs, bh)) => {
+                            if score.is_finite() && bs.is_finite() {
+                                score > *bs
+                            } else {
+                                halved > *bh
+                            }
+                        }
+                    };
+                    if better {
+                        best = Some((a.clone(), score, halved));
                     }
                 }
                 best.unwrap().0
@@ -439,7 +491,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "confidence_bound": 1.0 / (1.0 + n_chosen).sqrt(),
                 "algorithm": algorithm}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found("unknown op".to_string())),
     }
 }
 
@@ -448,8 +500,8 @@ pub fn manifest() -> OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "bandit".to_string(), codon: "ba".to_string(),
         version: "1.0.0".to_string(), description: "Reference bandit router organelle (ALGOS bandit_router.py port)".to_string(),
-        contracts: vec![Contract { op: "update".to_string(), description: "Fold reward updates into supplied policy state, return new policy".to_string(), input_schema: serde_json::json!({"type":"object","required":["updates"]}), mutation_class: None, required_capability: None },
-Contract { op: "select".to_string(), description: "LinUCB-lite/Thompson/epsilon-greedy action selection; seed int, policy/context optional".to_string(), input_schema: serde_json::json!({"type":"object","required":["actions"]}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "update".to_string(), description: "Fold reward updates into supplied policy state, return new policy".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["updates"],"properties":{"policy":{"type":"object"},"updates":{"type":"array","maxItems":100000}}}), mutation_class: None, required_capability: None },
+Contract { op: "select".to_string(), description: "LinUCB-lite/Thompson/epsilon-greedy action selection; seed int, policy/context optional".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["actions"],"properties":{"policy":{"type":"object"},"actions":{"type":"array","maxItems":100000},"algorithm":{"type":"string"},"epsilon":{"type":"number"},"seed":{"type":"integer"},"context":{"type":"object"}}}), mutation_class: None, required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly,
             declared_valence: Valence::Proven, required_capability: None,
             granted_capabilities: vec![] },

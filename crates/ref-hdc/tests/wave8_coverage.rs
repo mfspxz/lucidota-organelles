@@ -46,7 +46,9 @@ fn bundle_majority_tie_and_errors() {
     assert_eq!(bundle(&[vec![1, -1], vec![-1, 1]]).unwrap(), vec![1, 1]);
     assert!(bundle(&[]).is_err());
     assert!(bundle(&[vec![1], vec![1, -1]]).is_err());
-    assert!(bundle(&[vec![i64::MAX], vec![1]]).is_err());
+    // wave80: i128 sums — MAX+1 majority sign is finite, no longer
+    // rejected as overflow (pre-existing assertion encoded the defect).
+    assert_eq!(bundle(&[vec![i64::MAX], vec![1]]).unwrap(), vec![1]);
 }
 
 #[test]

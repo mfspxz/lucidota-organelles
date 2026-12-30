@@ -18,7 +18,7 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err("unknown field"));
         }
     }
     Ok(())
@@ -31,8 +31,14 @@ fn ballot_type(input: &Value) -> Result<&str, OrganelleError> {
     }
 }
 fn unpadded_nonblank(s: &str, what: &str) -> Result<(), OrganelleError> {
-    if s.trim().is_empty() || s != s.trim() {
-        return Err(err(format!("{what} must be non-blank and unpadded")));
+    if s.trim().is_empty()
+        || s != s.trim()
+        || s.chars().count() > 4096
+        || s.chars().any(|c| c.is_control())
+    {
+        return Err(err(format!(
+            "{what} must be non-blank and unpadded, <=4096 chars, no controls"
+        )));
     }
     Ok(())
 }
@@ -188,32 +194,63 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if votes.len() > 100_000 {
                 return Err(err("votes exceeds 100000 entries"));
             }
+            // Borrowed total vote-text budget before cloning any field.
+            let text_chars: usize = votes
+                .iter()
+                .flat_map(|v| ["vote", "normalized", "model"].iter().map(move |k| &v[*k]))
+                .filter_map(|v| v.as_str())
+                .map(|t| t.chars().count())
+                .sum();
+            if text_chars > 1_000_000 {
+                return Err(err("vote text chars exceed 1000000"));
+            }
             for v in votes {
                 check_fields(v, &["vote", "valid", "normalized", "model"])?;
                 let is_valid = v["valid"]
                     .as_bool()
                     .ok_or_else(|| err("vote.valid must be a boolean"))?;
-                if is_valid && btype == "verdict" {
-                    let vote = v["vote"]
+                // Present fields are validated in both branches:
+                // mistyped-but-ignored fields silently passed before.
+                if let Some(vote) = v.get("vote") {
+                    let vote = vote
                         .as_str()
-                        .ok_or_else(|| err("vote.vote required (string)"))?;
-                    unpadded_nonblank(vote, "vote.vote")?;
+                        .ok_or_else(|| err("vote.vote must be a string"))?;
+                    if is_valid && btype == "verdict" {
+                        unpadded_nonblank(vote, "vote.vote")?;
+                    }
+                }
+                if let Some(norm) = v.get("normalized") {
+                    if norm.as_str().is_none() {
+                        return Err(err("vote.normalized must be a string"));
+                    }
+                }
+                if let Some(model) = v.get("model") {
+                    let model = model
+                        .as_str()
+                        .ok_or_else(|| err("vote.model must be a string"))?;
+                    unpadded_nonblank(model, "vote.model")?;
+                }
+                if is_valid && btype == "verdict" && v["vote"].as_str().is_none() {
+                    return Err(err("vote.vote required (string)"));
                 }
                 if is_valid && btype == "answer" {
                     if v["normalized"].as_str().is_none() {
                         return Err(err("vote.normalized required (string)"));
                     }
-                    let model = v["model"]
-                        .as_str()
-                        .ok_or_else(|| err("vote.model required (string)"))?;
-                    unpadded_nonblank(model, "vote.model")?;
+                    if v["model"].as_str().is_none() {
+                        return Err(err("vote.model required (string)"));
+                    }
                 }
             }
-            if btype == "answer" {
+            // Duplicate-model rejection applies to both ballot types
+            // (verdict votes carrying a model were exempt before).
+            {
                 let mut seen = std::collections::HashSet::new();
                 for v in votes.iter().filter(|v| v["valid"].as_bool() == Some(true)) {
-                    if !seen.insert(v["model"].as_str().unwrap_or("")) {
-                        return Err(err("duplicate model in answer tally"));
+                    if let Some(model) = v["model"].as_str() {
+                        if !seen.insert(model) {
+                            return Err(err("duplicate model in tally"));
+                        }
                     }
                 }
             }
@@ -294,6 +331,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "ballot" => {
             check_fields(input, &["type", "text", "now_epoch"])?;
+            let now = match input.get("now_epoch") {
+                None => 0,
+                Some(v) => v
+                    .as_i64()
+                    .ok_or_else(|| err("now_epoch must be an integer"))?,
+            };
             let suffix = if ballot_type(input)? == "verdict" {
                 "\nEvaluate the proposition above. Think step by step, then give your\nfinal verdict on its own line at the very end, exactly one word:\nAUTHORIZED or UNKNOWN or DENIED.\n\nFinal verdict:"
             } else {
@@ -306,12 +349,6 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let prompt = format!("{}\n{}", text.trim_end(), suffix);
             let hash = sha256_hex(prompt.as_bytes());
             let prompt_hash = &hash[..16];
-            let now = match input.get("now_epoch") {
-                None => 0,
-                Some(v) => v
-                    .as_i64()
-                    .ok_or_else(|| err("now_epoch must be an integer"))?,
-            };
             Ok(
                 serde_json::json!({"prompt": prompt, "prompt_hash": prompt_hash,
                 "ballot_id": format!("bal_{prompt_hash}_{:05}", now.rem_euclid(100000)),
@@ -323,32 +360,28 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             check_fields(input, &["ballot_id", "voter", "prompt"])?;
             let voter = text_of(input, "voter")?;
             unpadded_nonblank(&voter, "voter")?;
-            unpadded_nonblank(&text_of(input, "ballot_id")?, "ballot_id")?;
-            if text_of(input, "prompt")?.trim().is_empty() {
+            let ballot_id = text_of(input, "ballot_id")?;
+            unpadded_nonblank(&ballot_id, "ballot_id")?;
+            let prompt = text_of(input, "prompt")?;
+            if prompt.trim().is_empty() {
                 return Err(err("prompt must be non-blank"));
             }
             Ok(serde_json::json!({
                 "organelle": "voting", "capability": "inference",
                 "input": {"messages": [{"role": "user",
-                    "content": text_of(input, "prompt")?}],
+                    "content": prompt}],
                     "model": voter, "temperature": 0, "max_tokens": 512},
                 "idempotency_key": format!("ballot_{}_{}",
-                    text_of(input, "ballot_id")?, slug(&voter)),
+                    ballot_id, slug(&voter)),
                 "data_class": "public", "max_cost": 0}))
         }
         "job_output" => {
             check_fields(input, &["status", "response"])?;
-            if let Some(s) = input.get("status") {
-                if s.as_i64().is_none() {
-                    return Err(err("status must be an integer"));
-                }
-            }
-            if input["status"].as_i64() != Some(200) {
-                return Ok(
-                    serde_json::json!({"state": "unknown", "content": Value::Null,
-                    "receipt_id": Value::Null, "model_actual": Value::Null}),
-                );
-            }
+            // Required fields validated before the non-200 bypass:
+            // absent status/response fell into "unknown" before.
+            let status = input["status"]
+                .as_i64()
+                .ok_or_else(|| err("status must be an integer"))?;
             let r = &input["response"];
             if !r.is_object() {
                 return Err(err("response must be an object"));
@@ -359,6 +392,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         return Err(err(format!("response.{key} must be an array")));
                     }
                 }
+            }
+            if status != 200 {
+                return Ok(
+                    serde_json::json!({"state": "unknown", "content": Value::Null,
+                    "receipt_id": Value::Null, "model_actual": Value::Null}),
+                );
             }
             let state = r["job"]["state"].clone();
             let mut model_actual = Value::Null;
@@ -390,7 +429,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"state": state, "content": Value::Null,
                 "receipt_id": Value::Null, "model_actual": model_actual}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found("unknown op".to_string())),
     }
 }
 
@@ -406,49 +445,49 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "slug".to_string(),
                 description: "Model slug".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["model"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["model"],"properties":{"model":{"type":"string"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "extract_verdict".to_string(),
                 description: "Last AUTHORIZED/UNKNOWN/DENIED in tail".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["content"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["content"],"properties":{"content":{"type":"string"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "normalize_answer".to_string(),
                 description: "Normalized answer clustering form".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["content"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["content"],"properties":{"content":{"type":"string"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "tally".to_string(),
                 description: "Quorum tally for verdict/answer ballots".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["type", "votes"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["type","votes"],"properties":{"type":{"type":"string"},"votes":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "ballot".to_string(),
                 description: "Prompt, prompt hash, ballot id".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["type", "text", "now_epoch"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["type","text"],"properties":{"type":{"type":"string"},"text":{"type":"string"},"now_epoch":{"type":"integer"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "job_spec".to_string(),
                 description: "Exchange job spec for one voter".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["ballot_id", "voter", "prompt"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["ballot_id","voter","prompt"],"properties":{"ballot_id":{"type":"string"},"voter":{"type":"string"},"prompt":{"type":"string"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "job_output".to_string(),
                 description: "Parse Exchange job response".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["response", "status"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["response","status"],"properties":{"response":{"type":"object"},"status":{"type":"integer"}}}),
                 mutation_class: None,
                 required_capability: None,
             },

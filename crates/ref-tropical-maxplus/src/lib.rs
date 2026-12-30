@@ -19,10 +19,28 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err("unknown field"));
         }
     }
     Ok(())
+}
+
+fn exact(v: &Value) -> Option<f64> {
+    // Integer magnitude compared before f64 conversion: integers beyond
+    // 2^53 would silently round through as_f64.
+    if let Some(u) = v.as_u64() {
+        if u > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(u as f64);
+    }
+    if let Some(i) = v.as_i64() {
+        if i.unsigned_abs() > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(i as f64);
+    }
+    v.as_f64()
 }
 fn nz(x: f64) -> f64 {
     if x == 0.0 {
@@ -48,7 +66,7 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     }
     a.iter()
         .map(|x| {
-            x.as_f64()
+            exact(x)
                 .filter(|f| f.is_finite())
                 .ok_or_else(|| err("finite numbers required"))
         })
@@ -56,8 +74,7 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
-        .as_f64()
+    exact(&input[key])
         .filter(|f| f.is_finite())
         .ok_or_else(|| err(format!("{key} required (finite number)")))
 }
@@ -80,16 +97,20 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 
 #[allow(dead_code)]
 fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
-    let m: Vec<Vec<f64>> = v
+    let raw = v
         .as_array()
-        .ok_or_else(|| err("matrix (array of number arrays) required"))?
-        .iter()
-        .map(f64_list)
-        .collect::<Result<_, _>>()?;
-    if m.len() > 100_000 || m.iter().map(|r| r.len()).sum::<usize>() > 100_000 {
+        .ok_or_else(|| err("matrix (array of number arrays) required"))?;
+    // Borrowed shape cap before converting any entry.
+    if raw.len() > 100_000
+        || raw
+            .iter()
+            .map(|r| r.as_array().map_or(0, |a| a.len()))
+            .sum::<usize>()
+            > 100_000
+    {
         return Err(err("matrix exceeds 100000 elements"));
     }
-    Ok(m)
+    raw.iter().map(f64_list).collect()
 }
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
@@ -153,22 +174,23 @@ fn f64_list_inf(v: &Value) -> Result<Vec<f64>, OrganelleError> {
             if x.is_null() {
                 Ok(f64::NEG_INFINITY)
             } else {
-                x.as_f64().ok_or_else(|| err("number/null required"))
+                exact(x).ok_or_else(|| err("number/null required"))
             }
         })
         .collect()
 }
 fn matrix_inf(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
-    let m: Vec<Vec<f64>> = v
-        .as_array()
-        .ok_or_else(|| err("matrix required"))?
-        .iter()
-        .map(f64_list_inf)
-        .collect::<Result<_, _>>()?;
-    if m.len() > 100_000 || m.iter().map(|r| r.len()).sum::<usize>() > 100_000 {
+    let raw = v.as_array().ok_or_else(|| err("matrix required"))?;
+    if raw.len() > 100_000
+        || raw
+            .iter()
+            .map(|r| r.as_array().map_or(0, |a| a.len()))
+            .sum::<usize>()
+            > 100_000
+    {
         return Err(err("matrix exceeds 100000 elements"));
     }
-    Ok(m)
+    raw.iter().map(f64_list_inf).collect()
 }
 fn json_inf(v: &[f64]) -> Value {
     serde_json::json!(v
@@ -201,6 +223,21 @@ fn layers_of(input: &Value) -> Result<Layers, OrganelleError> {
         .ok_or_else(|| err("layers required"))?;
     if layers.len() > 100_000 {
         return Err(err("layers exceeds 100000 entries"));
+    }
+    // Borrowed total-work budget before converting any layer.
+    let total: usize = layers
+        .iter()
+        .map(|l| {
+            let w: usize = l["W"].as_array().map_or(0, |rows| {
+                rows.iter()
+                    .map(|r| r.as_array().map_or(0, |a| a.len()))
+                    .sum()
+            });
+            w + l["b"].as_array().map_or(0, |a| a.len())
+        })
+        .sum();
+    if total > 10_000_000 {
+        return Err(err("network work exceeds cap"));
     }
     layers
         .iter()
@@ -246,6 +283,18 @@ fn network_eval(
                     .map(|(wij, hj)| wij + hj)
                     .fold(f64::NEG_INFINITY, f64::max)
                     + bi;
+                // Halving fallback: max(w+h)+b overflowed although
+                // the result is finite after cancellation with b.
+                let z = if z.is_finite() {
+                    z
+                } else {
+                    (row.iter()
+                        .zip(&h)
+                        .map(|(wij, hj)| wij / 2.0 + hj / 2.0)
+                        .fold(f64::NEG_INFINITY, f64::max)
+                        + bi / 2.0)
+                        * 2.0
+                };
                 z.max(0.0)
             })
             .collect();
@@ -266,7 +315,11 @@ fn linear_regions(w: &[f64], b: &[f64], x_min: f64, x_max: f64) -> Vec<f64> {
         for j in i + 1..w.len() {
             let dw = w[i] - w[j];
             if dw != 0.0 {
-                let xp = (b[j] - b[i]) / dw;
+                let mut xp = (b[j] - b[i]) / dw;
+                if xp.is_nan() {
+                    // dw/db both overflowed; halved ratio is finite.
+                    xp = (b[j] / 2.0 - b[i] / 2.0) / (w[i] / 2.0 - w[j] / 2.0);
+                }
                 if x_min <= xp && xp <= x_max {
                     pts.push(xp);
                 }
@@ -388,10 +441,20 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             let y_bound = num(input, "y_bound")?;
             let w0: Vec<f64> = layers[0].0.iter().flatten().cloned().collect();
+            if w0.len().saturating_mul(w0.len()) > 10_000_000 {
+                return Err(err("linear_regions pairwise work exceeds cap"));
+            }
             let mut candidates = vec![x_min, x_max];
             candidates.extend(linear_regions(&w0, &layers[0].1, x_min, x_max));
             candidates.sort_by(|a, b| a.partial_cmp(b).unwrap());
             candidates.dedup();
+            let layer_work: usize = layers
+                .iter()
+                .map(|(w, b)| w.iter().map(|r| r.len()).sum::<usize>() + b.len())
+                .sum();
+            if candidates.len().saturating_mul(layer_work) > 10_000_000 {
+                return Err(err("verify_bound work exceeds cap"));
+            }
             let mut ok = true;
             for xc in &candidates {
                 if !network_eval(&[*xc], &layers)?.iter().all(|o| *o <= y_bound) {
@@ -402,7 +465,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"within_bound": ok,
                 "candidates": candidates}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found("unknown op".to_string())),
     }
 }
 
@@ -418,28 +481,28 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "t_ops".to_string(),
                 description: "t_add/t_mul/t_matmul/t_polyval (null=-inf)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["A", "B"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["A","B","coeffs","x"],"properties":{"A":{"type":"array","maxItems":100000},"B":{"type":"array","maxItems":100000},"coeffs":{"type":"array","maxItems":100000},"x":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "network_eval".to_string(),
                 description: "Tropical ReLU network eval".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["x", "layers"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x","layers"],"properties":{"x":{"type":"array","maxItems":100000},"layers":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "linear_regions".to_string(),
                 description: "Breakpoints of max of lines".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["W", "b", "x_range"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["W","b","x_range"],"properties":{"W":{"type":"array","maxItems":100000},"b":{"type":"array","maxItems":100000},"x_range":{"type":"array","maxItems":2}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "verify_bound".to_string(),
                 description: "Output bound at candidates".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["layers", "x_min", "x_max", "y_bound"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["layers","x_min","x_max","y_bound"],"properties":{"layers":{"type":"array","maxItems":100000},"x_min":{"type":"number"},"x_max":{"type":"number"},"y_bound":{"type":"number"}}}),
                 mutation_class: None,
                 required_capability: None,
             },

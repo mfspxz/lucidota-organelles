@@ -19,10 +19,75 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err("unknown field"));
         }
     }
     Ok(())
+}
+
+fn exact(v: &Value) -> Option<f64> {
+    // Integer magnitude compared before f64 conversion: integers beyond
+    // 2^53 would silently round through as_f64.
+    if let Some(u) = v.as_u64() {
+        if u > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(u as f64);
+    }
+    if let Some(i) = v.as_i64() {
+        if i.unsigned_abs() > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(i as f64);
+    }
+    v.as_f64()
+}
+
+fn scaled_dot(a: &[f64], b: &[f64]) -> f64 {
+    // Direct sum unchanged when finite; scaled fallback when terms
+    // overflow to inf + -inf although the dot itself is finite.
+    let direct: f64 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+    if direct.is_finite() {
+        return direct;
+    }
+    let ma = a.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+    let mb = b.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+    if ma == 0.0 || mb == 0.0 {
+        return 0.0;
+    }
+    let scaled: f64 = a.iter().zip(b).map(|(x, y)| (x / ma) * (y / mb)).sum();
+    (scaled * ma) * mb
+}
+fn true_level2(path: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    let d = path.first().map(|r| r.len()).unwrap_or(0);
+    let mut s2 = vec![vec![0.0; d]; d];
+    for t in 1..path.len() {
+        for i in 0..d {
+            for j in 0..d {
+                s2[i][j] += (path[t - 1][i] - path[0][i]) * (path[t][j] - path[t - 1][j]);
+            }
+        }
+    }
+    s2
+}
+fn scaled_level2(path: &[Vec<f64>]) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
+    // Signature is degree-2 homogeneous: rescale path, scale back
+    // entrywise so a zero entry stays zero (0 * inf would be NaN).
+    let m = path.iter().flatten().fold(0.0f64, |a, x| a.max(x.abs()));
+    if m == 0.0 {
+        let d = path.first().map(|r| r.len()).unwrap_or(0);
+        return (vec![vec![0.0; d]; d], vec![vec![0.0; d]; d]);
+    }
+    let scaled: Vec<Vec<f64>> = path
+        .iter()
+        .map(|r| r.iter().map(|x| x / m).collect())
+        .collect();
+    let back = |mat: Vec<Vec<f64>>| -> Vec<Vec<f64>> {
+        mat.into_iter()
+            .map(|r| r.into_iter().map(|e| (e * m) * m).collect())
+            .collect()
+    };
+    (back(signature(&scaled).1), back(true_level2(&scaled)))
 }
 fn nz(x: f64) -> f64 {
     if x == 0.0 {
@@ -59,7 +124,7 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     }
     a.iter()
         .map(|x| {
-            x.as_f64()
+            exact(x)
                 .filter(|f| f.is_finite())
                 .ok_or_else(|| err("finite numbers required"))
         })
@@ -67,8 +132,7 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
-        .as_f64()
+    exact(&input[key])
         .filter(|f| f.is_finite())
         .ok_or_else(|| err(format!("{key} required (finite number)")))
 }
@@ -91,16 +155,20 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 
 #[allow(dead_code)]
 fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
-    let m: Vec<Vec<f64>> = v
+    let raw = v
         .as_array()
-        .ok_or_else(|| err("matrix (array of number arrays) required"))?
-        .iter()
-        .map(f64_list)
-        .collect::<Result<_, _>>()?;
-    if m.len() > 100_000 || m.iter().map(|r| r.len()).sum::<usize>() > 100_000 {
+        .ok_or_else(|| err("matrix (array of number arrays) required"))?;
+    // Borrowed shape cap before converting any entry.
+    if raw.len() > 100_000
+        || raw
+            .iter()
+            .map(|r| r.as_array().map_or(0, |a| a.len()))
+            .sum::<usize>()
+            > 100_000
+    {
         return Err(err("matrix exceeds 100000 elements"));
     }
-    Ok(m)
+    raw.iter().map(f64_list).collect()
 }
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
@@ -168,10 +236,7 @@ fn signature(path: &[Vec<f64>]) -> (Vec<f64>, Vec<Vec<f64>>) {
     (level1, level2)
 }
 fn energy(xi: &[f64], m: &[Vec<f64>], beta: f64) -> f64 {
-    let scores: Vec<f64> = m
-        .iter()
-        .map(|row| beta * row.iter().zip(xi).map(|(a, b)| a * b).sum::<f64>())
-        .collect();
+    let scores: Vec<f64> = m.iter().map(|row| beta * scaled_dot(row, xi)).collect();
     let mx = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
     let lse = mx + scores.iter().map(|s| (s - mx).exp()).sum::<f64>().ln();
     -lse / beta + 0.5 * xi.iter().map(|x| x * x).sum::<f64>()
@@ -196,11 +261,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "hybrid_update" => &["section", "M", "path", "beta"],
         "update_restriction" => &["src_map", "dst_map", "section", "path"],
         "validate_restriction" => &["node_dims", "edge", "src_map", "dst_map"],
-        _ => return Err(OrganelleError::new("not_found", format!("unknown op {op}"))),
+        _ => return Err(OrganelleError::new("not_found", "unknown op")),
     };
     check_fields(input, allowed)?;
     match op {
         "energy" => {
+            let beta = num_or(input, "beta", 1.0)?;
+            if beta <= 0.0 {
+                return Err(err("beta must be > 0"));
+            }
             let xi = f64_list(&input["xi"])?;
             if xi.is_empty() {
                 return Err(err("xi must be non-empty"));
@@ -210,14 +279,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if m.is_empty() || m.iter().any(|r| r.len() != xi.len()) {
                 return Err(err("M rows must match xi length and be non-empty"));
             }
-            let beta = num_or(input, "beta", 1.0)?;
-            if beta <= 0.0 {
-                return Err(err("beta must be > 0"));
-            }
-            let scores: Vec<f64> = m
-                .iter()
-                .map(|row| beta * row.iter().zip(&xi).map(|(a, b)| a * b).sum::<f64>())
-                .collect();
+            let scores: Vec<f64> = m.iter().map(|row| beta * scaled_dot(row, &xi)).collect();
             finite_vec(&scores, "scores")?;
             let mx = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
             let exps: Vec<f64> = scores.iter().map(|s| (s - mx).exp()).collect();
@@ -243,20 +305,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let path = matrix(&input["path"])?;
             rectangular(&path, "path")?;
             check_path(&path)?;
-            let (l1, l2) = signature(&path);
+            let (l1, mut l2) = signature(&path);
             let level1_direct: Vec<f64> = match (path.first(), path.last()) {
                 (Some(a), Some(b)) => b.iter().zip(a).map(|(x, y)| x - y).collect(),
                 _ => vec![],
             };
             // signature_level2: running.T @ increments (true matrix form)
-            let d = path.first().map(|r| r.len()).unwrap_or(0);
-            let mut s2 = vec![vec![0.0; d]; d];
-            for t in 1..path.len() {
-                for i in 0..d {
-                    for j in 0..d {
-                        s2[i][j] += (path[t - 1][i] - path[0][i]) * (path[t][j] - path[t - 1][j]);
-                    }
-                }
+            let mut s2 = true_level2(&path);
+            if l2.iter().flatten().any(|x| !x.is_finite())
+                || s2.iter().flatten().any(|x| !x.is_finite())
+            {
+                (l2, s2) = scaled_level2(&path);
             }
             finite_vec(&l1, "level1")?;
             finite_mat(&l2, "level2")?;
@@ -269,6 +328,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             )
         }
         "hybrid_update" => {
+            let beta = num_or(input, "beta", 1.0)?;
+            if beta <= 0.0 {
+                return Err(err("beta must be > 0"));
+            }
             let section = f64_list(&input["section"])?;
             if section.is_empty() {
                 return Err(err("section must be non-empty"));
@@ -277,10 +340,6 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             rectangular(&m, "M")?;
             if m.is_empty() || m.iter().any(|r| r.len() != section.len()) {
                 return Err(err("M rows must match section length and be non-empty"));
-            }
-            let beta = num_or(input, "beta", 1.0)?;
-            if beta <= 0.0 {
-                return Err(err("beta must be > 0"));
             }
             let e = energy(&section, &m, beta);
             if !e.is_finite() {
@@ -297,7 +356,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 return Err(err("section length must equal 2 * path dimension"));
             }
             finite_vec(&sig0, "signature")?;
-            let dot: f64 = sig0.iter().zip(&section).map(|(a, b)| a * b).sum();
+            let dot: f64 = scaled_dot(&sig0, &section);
             let updated: Vec<f64> = section.iter().map(|x| nz(x + dot * e)).collect();
             finite_vec(&updated, "section")?;
             Ok(serde_json::json!({"energy": nz(e),
@@ -313,7 +372,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             rectangular(&path, "path")?;
             check_path(&path)?;
             let transformed = lead_lag(&path);
-            let (sig0, sig1) = signature(&transformed);
+            let (sig0, mut sig1) = signature(&transformed);
+            if sig1.iter().flatten().any(|x| !x.is_finite()) {
+                sig1 = scaled_level2(&transformed).0;
+            }
             finite_vec(&sig0, "signature")?;
             finite_mat(&sig1, "signature")?;
             let flat1: Vec<f64> = sig1.iter().flatten().cloned().collect();
@@ -379,10 +441,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let dst = matrix(&input["dst_map"])?;
             rectangular(&src, "src_map")?;
             rectangular(&dst, "dst_map")?;
-            if src.first().map(|r| r.len() as i64) != Some(dims[u]) {
+            if src.first().map_or(0, |r| r.len() as i64) != dims[u] {
                 return Err(err("src_map column dimension must match dim(node u)"));
             }
-            if dst.first().map(|r| r.len() as i64) != Some(dims[v]) {
+            if dst.first().map_or(0, |r| r.len() as i64) != dims[v] {
                 return Err(err("dst_map column dimension must match dim(node v)"));
             }
             if src.len() != dst.len() {
@@ -406,42 +468,42 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "energy".to_string(),
                 description: "Dense-associative energy".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["xi", "M"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["xi","M"],"properties":{"xi":{"type":"array","maxItems":100000},"M":{"type":"array","maxItems":100000},"beta":{"type":"number"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "lead_lag".to_string(),
                 description: "Lead-lag transform".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["path"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["path"],"properties":{"path":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "signature".to_string(),
                 description: "Level1/level2 signature (source broadcast semantics)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["path"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["path"],"properties":{"path":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "hybrid_update".to_string(),
                 description: "Hybrid section update".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["section", "M", "path"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["section","M","path"],"properties":{"section":{"type":"array","maxItems":100000},"M":{"type":"array","maxItems":100000},"path":{"type":"array","maxItems":100000},"beta":{"type":"number"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "update_restriction".to_string(),
                 description: "Restriction map update".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["src_map", "dst_map", "section", "path"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["src_map","dst_map","section","path"],"properties":{"src_map":{"type":"array","maxItems":100000},"dst_map":{"type":"array","maxItems":100000},"section":{"type":"array","maxItems":100000},"path":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "validate_restriction".to_string(),
                 description: "Restriction dimension validation".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["node_dims", "edge", "src_map", "dst_map"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["node_dims","edge","src_map","dst_map"],"properties":{"node_dims":{"type":"array","maxItems":100000},"edge":{"type":"array","maxItems":2},"src_map":{"type":"array","maxItems":100000},"dst_map":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
