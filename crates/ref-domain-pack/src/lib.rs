@@ -48,6 +48,16 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     Ok((a[0], a[1]))
 }
 
+fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(err(format!("unknown field {k}")));
+    }
+    Ok(())
+}
+
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
     v.as_array()
@@ -90,10 +100,14 @@ const WO: [(&str, &str, &str); 9] = [
 ];
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
-        "workorders" => Ok(serde_json::json!({"workorders": WO.iter().map(|w|
+        "workorders" => {
+            check_keys(input, &[])?;
+            Ok(serde_json::json!({"workorders": WO.iter().map(|w|
             serde_json::json!({"name": w.0, "prompt": w.1, "out_file": w.2,
-                "prompt_chars": w.1.chars().count()})).collect::<Vec<_>>() })),
+                "prompt_chars": w.1.chars().count()})).collect::<Vec<_>>() }))
+        }
         "payload" => {
+            check_keys(input, &["prompt", "max_tokens"])?;
             let prompt = text_of(input, "prompt")?;
             if prompt.trim().is_empty() || prompt.chars().count() > 100_000 {
                 return Err(err("prompt must be non-blank, capped at 100000 chars"));
@@ -111,6 +125,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "messages": [{"role": "user", "content": prompt}]}))
         }
         "strip_fences" => {
+            check_keys(input, &["content"])?;
             // groq_call fence extraction, exact.
             let raw = text_of(input, "content")?;
             if raw.chars().count() > 1_000_000 {
@@ -132,7 +147,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             Ok(serde_json::json!({"code": code, "bytes": code.len()}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

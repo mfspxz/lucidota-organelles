@@ -47,6 +47,16 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     Ok((a[0], a[1]))
 }
 
+fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(err(format!("unknown field {k}")));
+    }
+    Ok(())
+}
+
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
     v.as_array()
@@ -82,6 +92,9 @@ fn messages_of(input: &Value) -> Result<Vec<Value>, OrganelleError> {
     if msgs.is_empty() {
         return Err(err("messages must be non-empty"));
     }
+    if msgs.len() > 100_000 {
+        return Err(err("messages capped at 100000"));
+    }
     for m in msgs {
         let role = m["role"]
             .as_str()
@@ -89,8 +102,11 @@ fn messages_of(input: &Value) -> Result<Vec<Value>, OrganelleError> {
         if role.trim().is_empty() {
             return Err(err("message role must be non-blank"));
         }
-        if m["content"].as_str().is_none() {
-            return Err(err("message content required (string)"));
+        let content = m["content"]
+            .as_str()
+            .ok_or_else(|| err("message content required (string)"))?;
+        if content.chars().count() > 1_000_000 {
+            return Err(err("message content capped at 1000000 chars"));
         }
     }
     Ok(msgs.clone())
@@ -99,12 +115,16 @@ fn messages_of(input: &Value) -> Result<Vec<Value>, OrganelleError> {
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "build_messages" => {
+            check_keys(input, &["system", "prompt"])?;
             // system/prompt are manifest-required; mistyped/missing must
             // not silently become "".
             let system = text_of(input, "system")?;
             let prompt = text_of(input, "prompt")?;
             if prompt.trim().is_empty() {
                 return Err(err("prompt must be non-blank"));
+            }
+            if system.chars().count() > 1_000_000 || prompt.chars().count() > 1_000_000 {
+                return Err(err("system/prompt capped at 1000000 chars"));
             }
             let mut msgs = Vec::new();
             if !system.trim().is_empty() {
@@ -114,6 +134,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"messages":msgs}))
         }
         "message_receipts" => {
+            check_keys(input, &["messages", "log_prompts"])?;
             let log = match input.get("log_prompts") {
                 None => false,
                 Some(v) => v.as_bool().ok_or_else(|| err("log_prompts must be bool"))?,
@@ -133,14 +154,18 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"receipts":rows}))
         }
         "payload" => {
+            check_keys(input, &["model", "messages"])?;
             let model = text_of(input, "model")?;
             if model.trim().is_empty() {
                 return Err(err("model must be non-blank"));
             }
+            if model.chars().count() > 1_000 {
+                return Err(err("model capped at 1000 chars"));
+            }
             Ok(serde_json::json!({"model":model,
    "messages":messages_of(input)?,"base_url":"https://api.groq.com/openai/v1"}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

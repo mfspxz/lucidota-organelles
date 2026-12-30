@@ -49,6 +49,89 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     Ok((a[0], a[1]))
 }
 
+fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(err(format!("unknown field {k}")));
+    }
+    Ok(())
+}
+
+fn decompose(x: f64) -> (f64, i32) {
+    // x = m * 2^e with |m| in [1, 2); x must be finite and non-zero.
+    let bits = x.to_bits();
+    let field = ((bits >> 52) & 0x7ff) as i32;
+    if field == 0 {
+        let (m, e) = decompose(x * 18446744073709551616.0);
+        return (m, e - 64);
+    }
+    let m = f64::from_bits((bits & !(0x7ffu64 << 52)) | (1023u64 << 52));
+    (m, field - 1023)
+}
+fn compose(mut m: f64, mut e: i32) -> f64 {
+    while e > 0 {
+        let step = e.min(512);
+        m *= 2f64.powi(step);
+        e -= step;
+        if !m.is_finite() {
+            return m;
+        }
+    }
+    while e < 0 {
+        let step = (-e).min(512);
+        m /= 2f64.powi(step);
+        e += step;
+        if m == 0.0 {
+            return m;
+        }
+    }
+    m
+}
+
+/// Dot product as (mantissa, exponent), exact under cancellation and
+/// intermediate overflow: terms are aligned to the largest exponent.
+fn scaled_dot(weights: &[f64], x: &[f64]) -> (f64, i32) {
+    let terms: Vec<(f64, i32)> = weights
+        .iter()
+        .zip(x)
+        .filter(|(w, xi)| **w != 0.0 && **xi != 0.0)
+        .map(|(w, xi)| {
+            let (mw, ew) = decompose(*w);
+            let (mx, ex) = decompose(*xi);
+            (mw * mx, ew + ex)
+        })
+        .collect();
+    if terms.is_empty() {
+        return (0.0, 0);
+    }
+    let emax = terms.iter().map(|t| t.1).max().unwrap();
+    let sum: f64 = terms.iter().map(|t| compose(t.0, t.1 - emax)).sum();
+    if sum == 0.0 {
+        (0.0, 0)
+    } else {
+        let (m, e) = decompose(sum);
+        (m, e + emax)
+    }
+}
+fn scaled_power(x: &[f64], eps: f64) -> (f64, i32) {
+    let mut terms: Vec<(f64, i32)> = x
+        .iter()
+        .filter(|xi| **xi != 0.0)
+        .map(|xi| {
+            let (m, e) = decompose(*xi);
+            (m * m, 2 * e)
+        })
+        .collect();
+    let (me, ee) = decompose(eps);
+    terms.push((me, ee));
+    let emax = terms.iter().map(|t| t.1).max().unwrap();
+    let sum: f64 = terms.iter().map(|t| compose(t.0, t.1 - emax)).sum();
+    let (m, e) = decompose(sum);
+    (m, e + emax)
+}
+
 pub fn predict(weights: &[f64], x: &[f64]) -> f64 {
     weights.iter().zip(x).map(|(w, xi)| w * xi).sum()
 }
@@ -56,11 +139,18 @@ fn checked_predict(weights: &[f64], x: &[f64]) -> Result<f64, OrganelleError> {
     if weights.is_empty() || weights.len() != x.len() {
         return Err(err("weights and input must have equal non-zero length"));
     }
-    let p = predict(weights, x);
+    if weights.len() > 1_000_000 {
+        return Err(err("dimension capped at 1000000"));
+    }
+    if weights.iter().chain(x).any(|v| !v.is_finite()) {
+        return Err(err("weights and input must be finite"));
+    }
+    let (m, e) = scaled_dot(weights, x);
+    let p = compose(m, e);
     if !p.is_finite() {
         return Err(err("prediction is not finite"));
     }
-    Ok(p)
+    Ok(if p == 0.0 { 0.0 } else { p })
 }
 pub fn update(
     weights: &[f64],
@@ -81,42 +171,99 @@ pub fn update(
     if !target.is_finite() {
         return Err(err("target must be finite"));
     }
-    let error = target - checked_predict(weights, x)?;
-    let power: f64 = x.iter().map(|xi| xi * xi).sum::<f64>() + eps;
-    if !power.is_finite() || power <= 0.0 {
-        return Err(err("input power is not finite"));
+    if weights.len() > 1_000_000 {
+        return Err(err("dimension capped at 1000000"));
     }
-    let next: Vec<f64> = weights
+    if weights.iter().chain(x).any(|v| !v.is_finite()) {
+        return Err(err("weights and input must be finite"));
+    }
+    // Error in exponent space: prediction may overflow while the
+    // error (and the update) stay finite.
+    let (pm, pe) = scaled_dot(weights, x);
+    let (em, ee) = if pm == 0.0 {
+        if target == 0.0 {
+            (0.0, 0)
+        } else {
+            decompose(target)
+        }
+    } else if target == 0.0 {
+        (-pm, pe)
+    } else {
+        let (tm, te) = decompose(target);
+        let emax = te.max(pe);
+        let diff = compose(tm, te - emax) - compose(pm, pe - emax);
+        if diff == 0.0 {
+            (0.0, 0)
+        } else {
+            let (m, e) = decompose(diff);
+            (m, e + emax)
+        }
+    };
+    let error = compose(em, ee);
+    if !error.is_finite() {
+        return Err(err("update result is not finite"));
+    }
+    let error = if error == 0.0 { 0.0 } else { error };
+    let power: f64 = x.iter().map(|xi| xi * xi).sum::<f64>() + eps;
+    let direct: Vec<f64> = weights
         .iter()
         .zip(x)
         .map(|(w, xi)| w + mu * error * xi / power)
         .collect();
-    if !error.is_finite() || next.iter().any(|w| !w.is_finite()) {
+    if power.is_finite() && power > 0.0 && direct.iter().all(|w| w.is_finite()) {
+        return Ok((direct, error));
+    }
+    // Power overflowed (or a term did): exponent-space update.
+    let (qm, qe) = scaled_power(x, eps);
+    let (mm, me) = decompose(mu);
+    let next: Vec<f64> = weights
+        .iter()
+        .zip(x)
+        .map(|(w, xi)| {
+            if em == 0.0 || *xi == 0.0 {
+                *w
+            } else {
+                let (xm, xe) = decompose(*xi);
+                w + compose(mm * em * xm / qm, me + ee + xe - qe)
+            }
+        })
+        .collect();
+    if next.iter().any(|w| !w.is_finite()) {
         return Err(err("update result is not finite"));
     }
     Ok((next, error))
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
-    let weights = f64_list(&input["weights"])?;
-    let mu = num_or(input, "mu", 0.5)?;
-    let eps = num_or(input, "eps", 1e-9)?;
     match op {
-        "predict" => Ok(serde_json::json!({"prediction":
-            checked_predict(&weights, &f64_list(&input["x"])?)?})),
+        "predict" => {
+            check_keys(input, &["weights", "x"])?;
+            let weights = f64_list(&input["weights"])?;
+            Ok(serde_json::json!({"prediction":
+                checked_predict(&weights, &f64_list(&input["x"])?)?}))
+        }
         "update" => {
+            check_keys(input, &["weights", "x", "target", "mu", "eps"])?;
+            let weights = f64_list(&input["weights"])?;
             let (w, e) = update(
                 &weights,
                 &f64_list(&input["x"])?,
                 num(input, "target")?,
-                mu,
-                eps,
+                num_or(input, "mu", 0.5)?,
+                num_or(input, "eps", 1e-9)?,
             )?;
             Ok(serde_json::json!({"weights": w, "error": e}))
         }
         "train" => {
+            check_keys(input, &["weights", "samples", "mu", "eps"])?;
+            let weights = f64_list(&input["weights"])?;
+            let mu = num_or(input, "mu", 0.5)?;
+            let eps = num_or(input, "eps", 1e-9)?;
             let samples = input["samples"]
                 .as_array()
                 .ok_or_else(|| err("samples array required"))?;
+            if samples.len() > 100_000 {
+                return Err(err("samples capped at 100000"));
+            }
             let mut w = weights;
             let mut errors = Vec::new();
             for s in samples {

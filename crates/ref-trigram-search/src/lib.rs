@@ -15,6 +15,17 @@ use std::sync::Arc;
 fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
+
+fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(err(format!("unknown field {k}")));
+    }
+    Ok(())
+}
+
 use std::collections::{BTreeMap, BTreeSet};
 fn norm(s: &str) -> Vec<char> {
     s.to_lowercase().chars().collect()
@@ -29,6 +40,9 @@ pub fn trigrams_op(text: &str) -> Result<Value, OrganelleError> {
     if text.is_empty() {
         return Err(err("trigrams: text required"));
     }
+    if text.chars().count() > 1_000_000 {
+        return Err(err("trigrams: text capped at 1000000 chars"));
+    }
     let t = trigrams(&norm(text));
     Ok(serde_json::json!({"count":t.len(),"trigrams":t.into_iter().collect::<Vec<_>>()}))
 }
@@ -38,6 +52,15 @@ pub fn search(docs: &[(String, String)], query: &str) -> Result<Value, Organelle
     }
     if query.is_empty() {
         return Err(err("search: query required"));
+    }
+    if docs.len() > 100_000 {
+        return Err(err("search: documents capped at 100000"));
+    }
+    if query.chars().count() > 100_000 {
+        return Err(err("search: query capped at 100000 chars"));
+    }
+    if docs.iter().map(|(_, t)| t.len()).sum::<usize>() > 10_000_000 {
+        return Err(err("search: total text capped at 10000000 bytes"));
     }
     let mut ids = BTreeSet::new();
     for (id, _) in docs {
@@ -99,11 +122,13 @@ pub fn search(docs: &[(String, String)], query: &str) -> Result<Value, Organelle
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "search" => {
+            check_keys(input, &["documents", "query"])?;
             let arr = input["documents"]
                 .as_array()
                 .ok_or_else(|| err("documents: array required"))?;
             let mut docs = Vec::new();
             for d in arr {
+                check_keys(d, &["id", "text"])?;
                 docs.push((
                     d["id"]
                         .as_str()
@@ -122,7 +147,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .ok_or_else(|| err("query required"))?,
             )
         }
-        "trigrams" => trigrams_op(input["text"].as_str().ok_or_else(|| err("text required"))?),
+        "trigrams" => {
+            check_keys(input, &["text"])?;
+            trigrams_op(input["text"].as_str().ok_or_else(|| err("text required"))?)
+        }
         _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }

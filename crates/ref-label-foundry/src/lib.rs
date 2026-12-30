@@ -49,10 +49,24 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     Ok((a[0], a[1]))
 }
 
+fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(err(format!("unknown field {k}")));
+    }
+    Ok(())
+}
+
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "aggregate" => {
+            check_keys(input, &["batches"])?;
             let mut votes: Vec<(String, Vec<i64>)> = Vec::new();
+            let mut index: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::new();
+            let mut total = 0usize;
             for batch in input["batches"]
                 .as_array()
                 .ok_or_else(|| err("batches array required"))?
@@ -61,6 +75,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .as_array()
                     .ok_or_else(|| err("batch arrays required"))?
                 {
+                    total += 1;
+                    if total > 100_000 {
+                        return Err(err("records capped at 100000"));
+                    }
                     if !r.is_object() {
                         return Err(err("record objects required"));
                     }
@@ -76,9 +94,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         .ok_or_else(|| err("doc_id required (non-empty string)"))?
                         .to_string();
                     if label == 0 || label == 1 {
-                        if let Some(v) = votes.iter_mut().find(|(d, _)| *d == doc) {
-                            v.1.push(label);
+                        // Indexed lookup: first-seen order preserved,
+                        // no quadratic scan over distinct docs.
+                        if let Some(&i) = index.get(&doc) {
+                            votes[i].1.push(label);
                         } else {
+                            index.insert(doc.clone(), votes.len());
                             votes.push((doc, vec![label]));
                         }
                     }
@@ -93,6 +114,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }).collect::<Vec<_>>()}))
         }
         "errors" => {
+            check_keys(input, &["docs", "given", "probs", "threshold"])?;
             let docs = input["docs"]
                 .as_array()
                 .ok_or_else(|| err("docs array required"))?;
@@ -102,6 +124,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let probs = f64_list(&input["probs"])?;
             if docs.len() != given.len() || given.len() != probs.len() {
                 return Err(err("length mismatch"));
+            }
+            if docs.len() > 100_000 {
+                return Err(err("docs capped at 100000"));
             }
             let threshold = num_or(input, "threshold", 0.65)?;
             if !(0.0..=1.0).contains(&threshold) {
@@ -143,7 +168,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             });
             Ok(serde_json::json!({"errors": errs}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

@@ -49,6 +49,66 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     Ok((a[0], a[1]))
 }
 
+fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(err(format!("unknown field {k}")));
+    }
+    Ok(())
+}
+
+fn decompose(x: f64) -> (f64, i32) {
+    // x = m * 2^e with |m| in [1, 2); x must be finite and non-zero.
+    let bits = x.to_bits();
+    let field = ((bits >> 52) & 0x7ff) as i32;
+    if field == 0 {
+        let (m, e) = decompose(x * 18446744073709551616.0);
+        return (m, e - 64);
+    }
+    let m = f64::from_bits((bits & !(0x7ffu64 << 52)) | (1023u64 << 52));
+    (m, field - 1023)
+}
+fn compose(mut m: f64, mut e: i32) -> f64 {
+    while e > 0 {
+        let step = e.min(512);
+        m *= 2f64.powi(step);
+        e -= step;
+        if !m.is_finite() {
+            return m;
+        }
+    }
+    while e < 0 {
+        let step = (-e).min(512);
+        m /= 2f64.powi(step);
+        e += step;
+        if m == 0.0 {
+            return m;
+        }
+    }
+    m
+}
+/// Product of `num` divided by product of `den`, in exponent space so
+/// intermediate overflow/underflow cannot lose a finite result.
+fn scaled_prod_div(num: &[f64], den: &[f64]) -> f64 {
+    if num.contains(&0.0) {
+        return 0.0;
+    }
+    let (mut m, mut e) = (1.0f64, 0i32);
+    for x in num {
+        let (mx, ex) = decompose(*x);
+        m *= mx;
+        e += ex;
+    }
+    for x in den {
+        let (mx, ex) = decompose(*x);
+        m /= mx;
+        e -= ex;
+    }
+    compose(m, e)
+}
+
 pub fn integrate_strike(
     force: &[f64],
     dt: f64,
@@ -66,10 +126,22 @@ pub fn integrate_strike(
     {
         return Err(err("strike parameters must be finite"));
     }
+    if force.len() > 1_000_000 {
+        return Err(err("force_series capped at 1000000"));
+    }
     let (mut v, mut x, mut peak) = (v0, 0.0, v0);
     for f in force {
         let drag = cd * rho * area * v * v.abs() / (2.0 * m);
-        v = (v + (f / m - drag) * dt).max(0.0);
+        let direct = (f / m - drag) * dt;
+        // Intermediate overflow (f/m, cd*rho*...) must not lose a
+        // finite increment; fall back to exponent-space arithmetic.
+        let increment = if direct.is_finite() {
+            direct
+        } else {
+            scaled_prod_div(&[*f, dt], &[m])
+                - scaled_prod_div(&[cd, rho, area, v, v.abs(), dt], &[2.0, m])
+        };
+        v = (v + increment).max(0.0);
         x += v * dt;
         peak = peak.max(v);
     }
@@ -93,6 +165,18 @@ pub fn pulse_force(peak_force: f64, steps: i64) -> Result<Vec<f64>, OrganelleErr
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "integrate" => {
+            check_keys(
+                input,
+                &[
+                    "force_series",
+                    "dt",
+                    "m_head",
+                    "drag_cd",
+                    "fluid_density",
+                    "area",
+                    "v0",
+                ],
+            )?;
             let (v, x, peak) = integrate_strike(
                 &f64_list(&input["force_series"])?,
                 num(input, "dt")?,
@@ -104,10 +188,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             )?;
             Ok(serde_json::json!({"velocity": v, "distance": x, "peak_velocity": peak}))
         }
-        "pulse" => Ok(serde_json::json!({"force_series": pulse_force(
+        "pulse" => {
+            check_keys(input, &["peak_force", "steps"])?;
+            Ok(serde_json::json!({"force_series": pulse_force(
             num(input, "peak_force")?,
-            input["steps"].as_i64().ok_or_else(|| err("steps required"))?)?})),
+            input["steps"].as_i64().ok_or_else(|| err("steps required"))?)?}))
+        }
         "burst" => {
+            check_keys(
+                input,
+                &["work_value", "cost_drag", "urgency_force", "steps"],
+            )?;
             let steps = match input.get("steps") {
                 None => 12i64,
                 Some(v) => v.as_i64().ok_or_else(|| err("steps must be an integer"))?,
@@ -119,13 +210,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             let series = pulse_force(urgency, steps)?;
             let (_, x, _) = integrate_strike(&series, 0.01, 1.0, cost_drag, 1.0, 1.0, 0.0)?;
-            let score = num(input, "work_value")? * x;
+            let raw_score = num(input, "work_value")? * x;
+            let score = if raw_score == 0.0 { 0.0 } else { raw_score };
             if !score.is_finite() {
                 return Err(err("burst score is not finite"));
             }
             Ok(serde_json::json!({"score": score, "distance": x}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 
