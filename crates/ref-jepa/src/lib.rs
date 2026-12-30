@@ -21,7 +21,7 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     }
     a.iter()
         .map(|x| {
-            x.as_f64()
+            exact(x)
                 .filter(|f| f.is_finite())
                 .ok_or_else(|| err("finite numbers required"))
         })
@@ -29,8 +29,7 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
-        .as_f64()
+    exact(&input[key])
         .filter(|f| f.is_finite())
         .ok_or_else(|| err(format!("{key} required (finite number)")))
 }
@@ -115,10 +114,27 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err("unknown field"));
         }
     }
     Ok(())
+}
+fn exact(v: &Value) -> Option<f64> {
+    // Integer magnitude compared before f64 conversion: integers beyond
+    // 2^53 would silently round through as_f64.
+    if let Some(u) = v.as_u64() {
+        if u > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(u as f64);
+    }
+    if let Some(i) = v.as_i64() {
+        if i.unsigned_abs() > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(i as f64);
+    }
+    v.as_f64()
 }
 fn nz(x: f64) -> f64 {
     if x == 0.0 {
@@ -134,11 +150,19 @@ fn finite_vec(v: &[f64], what: &str) -> Result<(), OrganelleError> {
     Ok(())
 }
 fn capped_matrix(v: &Value, what: &str) -> Result<Vec<Vec<f64>>, OrganelleError> {
-    let m = matrix(v)?;
-    if m.len() > 100_000 || m.iter().map(|r| r.len()).sum::<usize>() > 100_000 {
+    // Borrowed shape cap before converting any entry: a mistyped entry
+    // masked the cap error.
+    let rows = v
+        .as_array()
+        .ok_or_else(|| err("matrix (array of number arrays) required"))?;
+    let total: usize = rows
+        .iter()
+        .map(|r| r.as_array().map_or(0, |a| a.len()))
+        .sum();
+    if rows.len() > 100_000 || total > 100_000 {
         return Err(err(format!("{what} exceeds 100000 elements")));
     }
-    Ok(m)
+    matrix(v)
 }
 
 fn normalize(v: Vec<f64>) -> Vec<f64> {
@@ -230,9 +254,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "collapse_check" => &["X_samples", "W_enc", "b_enc"],
         "vicreg" => &["Z1", "Z2", "lambda_var", "lambda_cov"],
         "init" => &[],
-        _ => return Err(OrganelleError::new("not_found", format!("unknown op {op}"))),
+        _ => return Err(OrganelleError::new("not_found", "unknown op".to_string())),
     };
     check_fields(input, allowed)?;
+    // Optional biases first: mistyped b_enc/b_pred were masked by
+    // malformed required fields.
+    for key in ["b_enc", "b_pred"] {
+        if let Some(v) = input.get(key) {
+            f64_list(v).map_err(|_| err(format!("{key} must be a number array")))?;
+        }
+    }
     match op {
         "encoder" => Ok(serde_json::json!({"s":
             encoder(input, &f64_list(&input["x"])?)?})),
@@ -308,6 +339,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "collapsed": mean_var < 0.01}))
         }
         "vicreg" => {
+            // Optionals first: mistyped lambdas masked by malformed Z.
+            let lambda_var = num_or(input, "lambda_var", 25.0)?;
+            let lambda_cov = num_or(input, "lambda_cov", 1.0)?;
+            if !(0.0..=1e6).contains(&lambda_var) || !(0.0..=1e6).contains(&lambda_cov) {
+                return Err(err("lambda_var/lambda_cov must be in [0, 1e6]"));
+            }
             let z1 = capped_matrix(&input["Z1"], "Z1")?;
             let z2 = capped_matrix(&input["Z2"], "Z2")?;
             let (batch, d) = (z1.len() as f64, z1.first().map_or(0, |r| r.len()));
@@ -318,11 +355,6 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             {
                 return Err(err("Z1/Z2 must share shape, batch >= 2, dim >= 1"));
             }
-            let lambda_var = num_or(input, "lambda_var", 25.0)?;
-            let lambda_cov = num_or(input, "lambda_cov", 1.0)?;
-            if !(0.0..=1e6).contains(&lambda_var) || !(0.0..=1e6).contains(&lambda_cov) {
-                return Err(err("lambda_var/lambda_cov must be in [0, 1e6]"));
-            }
             if z1.len().saturating_mul(d).saturating_mul(d) > 10_000_000 {
                 return Err(err("vicreg work exceeds 10000000"));
             }
@@ -332,10 +364,24 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         let mean = z.iter().map(|r| r[j]).sum::<f64>() / batch;
                         let var =
                             z.iter().map(|r| (r[j] - mean) * (r[j] - mean)).sum::<f64>() / batch;
-                        if var.is_finite() {
+                        if var.is_finite() && mean.is_finite() {
                             (1.0 - (var + 0.0001).sqrt()).max(0.0)
                         } else {
-                            f64::INFINITY
+                            // Variance/mean overflowed although the hinge
+                            // max(0, 1-std) is finite: rescale the column.
+                            let mx = z.iter().map(|r| r[j].abs()).fold(0.0, f64::max);
+                            if mx == 0.0 {
+                                return f64::INFINITY;
+                            }
+                            let mean_s = z.iter().map(|r| r[j] / mx).sum::<f64>() / batch;
+                            let var_s =
+                                z.iter().map(|r| (r[j] / mx - mean_s).powi(2)).sum::<f64>() / batch;
+                            let std_s = (var_s + 0.0001 / (mx * mx)).sqrt();
+                            if std_s >= 1.0 / mx {
+                                0.0
+                            } else {
+                                1.0 - std_s * mx
+                            }
                         }
                     })
                     .sum::<f64>()
@@ -387,49 +433,49 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "encoder".to_string(),
                 description: "Normalized linear encoder".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["x", "W_enc"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x", "W_enc"],"properties":{"x":{"type":"array","maxItems":100000},"W_enc":{"type":"array","maxItems":100000},"b_enc":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "predictor".to_string(),
                 description: "Normalized predictor on [s_y; z]".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["s_y", "z", "W_pred"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["s_y", "z", "W_pred"],"properties":{"s_y":{"type":"array","maxItems":100000},"z":{"type":"array","maxItems":100000},"W_pred":{"type":"array","maxItems":100000},"b_pred":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "energy".to_string(),
                 description: "JEPA energy ||s_x - p_hat||^2".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["x", "y", "z", "W_enc", "W_pred"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x", "y", "z", "W_enc", "W_pred"],"properties":{"x":{"type":"array","maxItems":100000},"y":{"type":"array","maxItems":100000},"z":{"type":"array","maxItems":100000},"W_enc":{"type":"array","maxItems":100000},"b_enc":{"type":"array","maxItems":100000},"W_pred":{"type":"array","maxItems":100000},"b_pred":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "loss_batch".to_string(),
                 description: "Mean batch energy".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["X", "Y", "Z", "W_enc", "W_pred"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["X", "Y", "Z", "W_enc", "W_pred"],"properties":{"X":{"type":"array","maxItems":100000},"Y":{"type":"array","maxItems":100000},"Z":{"type":"array","maxItems":100000},"W_enc":{"type":"array","maxItems":100000},"b_enc":{"type":"array","maxItems":100000},"W_pred":{"type":"array","maxItems":100000},"b_pred":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "collapse_check".to_string(),
                 description: "Mean rep variance + collapsed flag".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["W_enc", "X_samples"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["W_enc", "X_samples"],"properties":{"X_samples":{"type":"array","maxItems":100000},"W_enc":{"type":"array","maxItems":100000},"b_enc":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "vicreg".to_string(),
                 description: "VICReg variance+covariance regularizer".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["Z1", "Z2"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["Z1", "Z2"],"properties":{"Z1":{"type":"array","maxItems":100000},"Z2":{"type":"array","maxItems":100000},"lambda_var":{"type":"number"},"lambda_cov":{"type":"number"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "init".to_string(),
                 description: "numpy RNG init (rejected)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":[]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{}}),
                 mutation_class: None,
                 required_capability: None,
             },

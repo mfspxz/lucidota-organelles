@@ -87,12 +87,15 @@ fn vacuous_and_invalid_ssim_params_rejected() {
 #[test]
 fn overflow_not_null_and_negative_zero_normalized() {
     assert!(handle_op("ssim", &json!({"x":[1e308,1e308],"y":[1e308,1e308]})).is_err());
-    assert!(handle_op(
+    // Wave79: sigma^2 overflow/underflow had finite KL (~1417.5,
+    // scaled fallback); genuine free_energy overflow below retained.
+    let v = handle_op(
         "kl",
         &json!({"mu_q":[0],"sigma_q":[1e-308],
-        "mu_p":[0],"sigma_p":[1e308]})
+        "mu_p":[0],"sigma_p":[1e308]}),
     )
-    .is_err());
+    .unwrap();
+    assert!(v["kl"].as_f64().unwrap().is_finite());
     assert!(handle_op(
         "free_energy",
         &json!({"mu_q":[0],"sigma_q":[1],"mu_p":[0],

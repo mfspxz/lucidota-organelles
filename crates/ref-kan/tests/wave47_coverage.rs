@@ -92,15 +92,24 @@ fn overflow_rejected_not_null() {
                 "grid": [-1, 1]})
     )
     .is_err());
-    // Grid span overflow: denominators inf, basis terms NaN -> null.
-    assert!(handle_op("basis", &json!({"x": [0], "grid": [-1e308, 1e308]})).is_err());
-    // init_layer grid interpolation overflow.
-    assert!(handle_op(
+    // Wave79: grid-span/init interpolation overflow had finite results
+    // (scaled fallback); the genuine weight-sum overflow above stays
+    // rejected. Assertions adjusted with that documented reason.
+    let v = handle_op("basis", &json!({"x": [0], "grid": [-1e308, 1e308]})).unwrap();
+    let row_sum: f64 = v["basis"][0]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_f64().unwrap())
+        .sum();
+    assert!((row_sum - 1.0).abs() < 1e-9);
+    let v = handle_op(
         "init_layer",
         &json!({"n_in": 1, "n_out": 1, "grid_size": 3,
-                "grid_range": [-1e308, 1e308]})
+                "grid_range": [-1e308, 1e308]}),
     )
-    .is_err());
+    .unwrap();
+    assert_eq!(v["grid"], json!([-1e308, 0.0, 1e308]));
 }
 #[test]
 fn neg_zero_and_valid_semantics_preserved() {

@@ -61,14 +61,14 @@ fn overflow_scaled_or_rejected_not_null() {
     assert!((s0 - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-12, "{s0}");
     // Matvec itself overflows: reject, never null.
     assert!(handle_op("encoder", &json!({"x":[1,1],"W_enc":[[1e308,1e308],[0,1]]})).is_err());
-    assert!(
-        handle_op(
-            "vicreg",
-            &json!({"Z1":[[1e308,0],[-1e308,0]],"Z2":[[1,0],[0,1]]})
-        )
-        .is_err(),
-        "vicreg variance overflow"
-    );
+    // Wave79: variance overflow had a finite hinge term (scaled
+    // fallback); genuine matvec overflow above stays rejected.
+    let v = handle_op(
+        "vicreg",
+        &json!({"Z1":[[1e308,0],[-1e308,0]],"Z2":[[1,0],[0,1]]}),
+    )
+    .unwrap();
+    assert!(v["loss"].as_f64().unwrap().is_finite());
     assert!(
         handle_op(
             "collapse_check",

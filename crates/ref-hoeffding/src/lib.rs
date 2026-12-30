@@ -16,10 +16,27 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err("unknown field"));
         }
     }
     Ok(())
+}
+fn exact(v: &Value) -> Option<f64> {
+    // Integer magnitude compared before f64 conversion: integers beyond
+    // 2^53 would silently round through as_f64.
+    if let Some(u) = v.as_u64() {
+        if u > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(u as f64);
+    }
+    if let Some(i) = v.as_i64() {
+        if i.unsigned_abs() > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(i as f64);
+    }
+    v.as_f64()
 }
 fn nz(x: f64) -> f64 {
     if x == 0.0 {
@@ -58,7 +75,7 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     }
     a.iter()
         .map(|x| {
-            x.as_f64()
+            exact(x)
                 .filter(|f| f.is_finite())
                 .ok_or_else(|| err("finite numbers required"))
         })
@@ -69,8 +86,13 @@ pub fn hoeffding_bound(r: f64, delta: f64, n: usize) -> Result<f64, OrganelleErr
     if !r.is_finite() || r <= 0.0 || !(0.0 < delta && delta < 1.0) || n == 0 {
         return Err(err("r > 0, 0 < delta < 1, n > 0 required"));
     }
+    let direct = ((r * r * (1.0 / delta).ln()) / (2.0 * n as f64)).sqrt();
+    if direct.is_finite() {
+        return finite(direct, "epsilon");
+    }
+    // r^2 overflowed although epsilon itself is finite.
     finite(
-        ((r * r * (1.0 / delta).ln()) / (2.0 * n as f64)).sqrt(),
+        r * ((1.0 / delta).ln() / (2.0 * n as f64)).sqrt(),
         "epsilon",
     )
 }
@@ -119,7 +141,17 @@ pub fn gini_coefficient(values: &[f64]) -> Result<f64, OrganelleError> {
     if xs.iter().any(|x| !x.is_finite() || *x < 0.0) {
         return Err(err("values must be finite and non-negative"));
     }
-    let total: f64 = xs.iter().sum();
+    let mut total: f64 = xs.iter().sum();
+    if !total.is_finite() || !(xs.len() as f64 * total).is_finite() {
+        // Total overflowed although the coefficient is scale-invariant.
+        let mx = xs.iter().copied().fold(0.0, f64::max);
+        if mx > 0.0 {
+            for x in &mut xs {
+                *x /= mx;
+            }
+            total = xs.iter().sum();
+        }
+    }
     if !total.is_finite() {
         return Err(err("gini_coefficient not finite"));
     }
@@ -221,26 +253,31 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "gini_gain" => check_fields(input, &["parent", "left", "right"])?,
         "hybrid" => check_fields(input, &["gains", "n", "delta", "tie_threshold"])?,
         "streaming" => check_fields(input, &["examples", "delta", "tie_threshold"])?,
-        _ => return Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => return Err(OrganelleError::not_found("unknown op".to_string())),
     }
     let opt_num = |key: &str, default: f64| -> Result<f64, OrganelleError> {
         match input.get(key) {
             None => Ok(default),
-            Some(v) => v
-                .as_f64()
+            Some(v) => exact(v)
                 .filter(|f| f.is_finite())
                 .ok_or_else(|| err(format!("{key} must be a finite number"))),
         }
     };
     let delta = opt_num("delta", 1e-7)?;
+    // Validate delta range before any bypass (streaming n<2 returned
+    // success without ever checking it).
+    if matches!(op, "bound" | "should_split" | "hybrid" | "streaming")
+        && !(0.0 < delta && delta < 1.0)
+    {
+        return Err(err("delta must be in (0,1)"));
+    }
     let tie = opt_num("tie_threshold", 0.05)?;
     if tie < 0.0 {
         return Err(err("tie_threshold must be >= 0"));
     }
     match op {
         "bound" => {
-            let r = input["r"]
-                .as_f64()
+            let r = exact(&input["r"])
                 .filter(|f| f.is_finite())
                 .ok_or_else(|| err("r required"))?;
             let n = input["n"].as_u64().ok_or_else(|| err("n required"))? as usize;
@@ -249,8 +286,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             )
         }
         "should_split" => {
-            let best = input["best_gain"]
-                .as_f64()
+            let best = exact(&input["best_gain"])
                 .filter(|f| f.is_finite())
                 .ok_or_else(|| err("best_gain required"))?;
             let second = opt_num("second_best_gain", 0.0)?;
@@ -322,6 +358,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     if fid.trim().is_empty() || fid.trim() != fid {
                         return Err(err("feature ids must be non-blank and unpadded"));
                     }
+                    if fid.chars().count() > 4096 || fid.chars().any(|c| c.is_control()) {
+                        return Err(err("feature ids exceed 4096 chars or have controls"));
+                    }
                     let bit = val
                         .as_i64()
                         .filter(|b| *b == 0 || *b == 1)
@@ -365,7 +404,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .collect::<Vec<_>>());
             Ok(v)
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found("unknown op".to_string())),
     }
 }
 
@@ -381,7 +420,7 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "bound".to_string(),
                 description: "Hoeffding epsilon for range r, delta, n".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["r","n"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["r","n"],"properties":{"r":{"type":"number"},"n":{"type":"integer"},"delta":{"type":"number"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
@@ -389,35 +428,35 @@ pub fn manifest() -> OrganelleManifest {
                 op: "should_split".to_string(),
                 description: "Split decision from best/second gain; r/delta/tie optional"
                     .to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["best_gain","n"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["best_gain","n"],"properties":{"best_gain":{"type":"number"},"second_best_gain":{"type":"number"},"r":{"type":"number"},"n":{"type":"integer"},"delta":{"type":"number"},"tie_threshold":{"type":"number"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "gini_coefficient".to_string(),
                 description: "Gini inequality coefficient of non-negative values".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["values"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["values"],"properties":{"values":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "gini_impurity".to_string(),
                 description: "Gini impurity of label distribution".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["labels"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["labels"],"properties":{"labels":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "gini_gain".to_string(),
                 description: "Gini impurity reduction of a split".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["parent","left","right"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["parent","left","right"],"properties":{"parent":{"type":"array","maxItems":100000},"left":{"type":"array","maxItems":100000},"right":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "hybrid".to_string(),
                 description: "Hoeffding-Gini hybrid split over candidate gains (r=0.5)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["gains","n"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["gains","n"],"properties":{"gains":{"type":"array","maxItems":100000},"n":{"type":"integer"},"delta":{"type":"number"},"tie_threshold":{"type":"number"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
@@ -425,7 +464,7 @@ pub fn manifest() -> OrganelleManifest {
                 op: "streaming".to_string(),
                 description: "StreamingNode: fold examples, evaluate binary-feature splits"
                     .to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["examples"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["examples"],"properties":{"examples":{"type":"array","maxItems":100000},"delta":{"type":"number"},"tie_threshold":{"type":"number"}}}),
                 mutation_class: None,
                 required_capability: None,
             },

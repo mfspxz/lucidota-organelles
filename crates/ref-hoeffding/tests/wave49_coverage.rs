@@ -41,7 +41,10 @@ fn unbounded_collections_capped() {
 }
 #[test]
 fn overflow_not_null_and_negative_zero_normalized() {
-    assert!(handle_op("bound", &json!({"r":1e308,"n":100})).is_err());
+    // Wave79: r^2 overflow had a finite epsilon (scaled fallback);
+    // genuine cases below stay rejected. Assertion adjusted.
+    let v = handle_op("bound", &json!({"r":1e308,"n":100})).unwrap();
+    assert!(v["epsilon"].as_f64().unwrap().is_finite());
     assert!(handle_op("bound", &json!({"r":0.5,"delta":5e-324,"n":100})).is_err());
     assert!(handle_op(
         "should_split",
@@ -49,7 +52,12 @@ fn overflow_not_null_and_negative_zero_normalized() {
         "second_best_gain":-1e308,"n":100})
     )
     .is_err());
-    assert!(handle_op("gini_coefficient", &json!({"values":[1e308,1e308]})).is_err());
+    // Wave79: total overflow, coefficient scale-invariant (= 0).
+    assert_eq!(
+        handle_op("gini_coefficient", &json!({"values":[1e308,1e308]})).unwrap()
+            ["gini_coefficient"],
+        json!(0.0)
+    );
     let v = handle_op(
         "should_split",
         &json!({"best_gain":-0.0,

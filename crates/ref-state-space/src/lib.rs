@@ -19,10 +19,27 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err("unknown field"));
         }
     }
     Ok(())
+}
+fn exact(v: &Value) -> Option<f64> {
+    // Integer magnitude compared before f64 conversion: integers beyond
+    // 2^53 would silently round through as_f64.
+    if let Some(u) = v.as_u64() {
+        if u > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(u as f64);
+    }
+    if let Some(i) = v.as_i64() {
+        if i.unsigned_abs() > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(i as f64);
+    }
+    v.as_f64()
 }
 fn nz(x: f64) -> f64 {
     if x == 0.0 {
@@ -59,7 +76,7 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     }
     a.iter()
         .map(|x| {
-            x.as_f64()
+            exact(x)
                 .filter(|f| f.is_finite())
                 .ok_or_else(|| err("finite numbers required"))
         })
@@ -67,8 +84,7 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
-        .as_f64()
+    exact(&input[key])
         .filter(|f| f.is_finite())
         .ok_or_else(|| err(format!("{key} required (finite number)")))
 }
@@ -91,16 +107,19 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 
 #[allow(dead_code)]
 fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
-    let m: Vec<Vec<f64>> = v
+    // Borrowed shape cap before converting any entry: a mistyped entry
+    // masked the cap error.
+    let rows = v
         .as_array()
-        .ok_or_else(|| err("matrix (array of number arrays) required"))?
+        .ok_or_else(|| err("matrix (array of number arrays) required"))?;
+    let total: usize = rows
         .iter()
-        .map(f64_list)
-        .collect::<Result<_, _>>()?;
-    if m.len() > 100_000 || m.iter().map(|r| r.len()).sum::<usize>() > 100_000 {
+        .map(|r| r.as_array().map_or(0, |a| a.len()))
+        .sum();
+    if rows.len() > 100_000 || total > 100_000 {
         return Err(err("matrix exceeds 100000 elements"));
     }
-    Ok(m)
+    rows.iter().map(f64_list).collect()
 }
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
@@ -122,17 +141,32 @@ fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
         .ok_or_else(|| err(format!("{key} required (string)")))
 }
 #[allow(dead_code)]
+fn scaled_dot(a: &[f64], b: &[f64]) -> f64 {
+    let direct: f64 = a.iter().zip(b).map(|(u, v)| u * v).sum();
+    if direct.is_finite() {
+        return direct;
+    }
+    // Term overflow (inf + -inf = NaN) losing a finite dot: rescale.
+    let ma = a.iter().map(|u| u.abs()).fold(0.0, f64::max);
+    let mb = b.iter().map(|v| v.abs()).fold(0.0, f64::max);
+    if ma == 0.0 || mb == 0.0 {
+        return direct;
+    }
+    let s: f64 = a.iter().zip(b).map(|(u, v)| (u / ma) * (v / mb)).sum();
+    s * ma * mb
+}
 fn matvec(w: &[Vec<f64>], x: &[f64]) -> Vec<f64> {
-    w.iter()
-        .map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum())
-        .collect()
+    w.iter().map(|row| scaled_dot(row, x)).collect()
 }
 #[allow(dead_code)]
 fn matmul(a: &[Vec<f64>], b: &[Vec<f64>]) -> Vec<Vec<f64>> {
     a.iter()
         .map(|row| {
             (0..b.first().map_or(0, |r| r.len()))
-                .map(|j| row.iter().zip(b).map(|(x, brow)| x * brow[j]).sum())
+                .map(|j| {
+                    let col: Vec<f64> = b.iter().map(|brow| brow[j]).collect();
+                    scaled_dot(row, &col)
+                })
                 .collect()
         })
         .collect()
@@ -236,6 +270,11 @@ fn semiseparable(
     Ok(m)
 }
 fn sequential(input: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
+    // Optional h0 first: mistyped h0 was masked by malformed requireds.
+    let h0 = match input.get("h0") {
+        Some(v) => Some(f64_list(v).map_err(|_| err("h0 must be a number array"))?),
+        None => None,
+    };
     let x_seq = matrix(&input["x_seq"])?;
     let a = matrix(&input["A"])?;
     let b = matrix(&input["B"])?;
@@ -246,14 +285,14 @@ fn sequential(input: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
             "x_seq must be non-empty with rows matching B input dim",
         ));
     }
-    let mut h = if input.get("h0").is_some() {
-        let h0 = f64_list(&input["h0"])?;
-        if h0.len() != state {
-            return Err(err("h0 length must match state dim"));
+    let mut h = match h0 {
+        Some(h0) => {
+            if h0.len() != state {
+                return Err(err("h0 length must match state dim"));
+            }
+            h0
         }
-        h0
-    } else {
-        vec![0.0; state]
+        None => vec![0.0; state],
     };
     let (out_dim, _) = dims(&c, "C")?;
     let work = (x_seq.len() as u128)
@@ -278,7 +317,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "semiseparable" => &["A_seq", "B_seq", "C_seq"],
         "parallel" => &["x_seq", "A_seq", "B_seq", "C_seq"],
         "verify_duality" => &["x_seq", "A", "B", "C", "tol", "h0"],
-        _ => return Err(OrganelleError::new("not_found", format!("unknown op {op}"))),
+        _ => return Err(OrganelleError::new("not_found", "unknown op".to_string())),
     };
     check_fields(input, allowed)?;
     match op {
@@ -316,12 +355,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"M": nz_mat(&m)}))
         }
         "parallel" => {
+            // x_seq validated before the semiseparable work.
+            let x_seq = matrix(&input["x_seq"])?;
             let m = semiseparable(
                 &seq3(&input["A_seq"])?,
                 &seq3(&input["B_seq"])?,
                 &seq3(&input["C_seq"])?,
             )?;
-            let x_seq = matrix(&input["x_seq"])?;
             if x_seq.len() != m.len() || x_seq.iter().any(|x| x.len() != 1) {
                 return Err(err("x_seq must have one scalar row per sequence step"));
             }
@@ -391,35 +431,35 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "step".to_string(),
                 description: "SSM step h,y".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["h", "x", "A", "B", "C"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["h", "x", "A", "B", "C"],"properties":{"h":{"type":"array","maxItems":100000},"x":{"type":"array","maxItems":100000},"A":{"type":"array","maxItems":100000},"B":{"type":"array","maxItems":100000},"C":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "sequential".to_string(),
                 description: "Sequential SSM outputs".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["x_seq", "A", "B", "C"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x_seq", "A", "B", "C"],"properties":{"x_seq":{"type":"array","maxItems":100000},"A":{"type":"array","maxItems":100000},"B":{"type":"array","maxItems":100000},"C":{"type":"array","maxItems":100000},"h0":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "semiseparable".to_string(),
                 description: "Semiseparable matrix M".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["A_seq", "B_seq", "C_seq"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["A_seq", "B_seq", "C_seq"],"properties":{"A_seq":{"type":"array","maxItems":100000},"B_seq":{"type":"array","maxItems":100000},"C_seq":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "parallel".to_string(),
                 description: "Parallel form M@x_seq".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["x_seq", "A_seq", "B_seq", "C_seq"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x_seq", "A_seq", "B_seq", "C_seq"],"properties":{"x_seq":{"type":"array","maxItems":100000},"A_seq":{"type":"array","maxItems":100000},"B_seq":{"type":"array","maxItems":100000},"C_seq":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "verify_duality".to_string(),
                 description: "Sequential vs parallel, explicit matrices".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["x_seq", "A", "B", "C"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x_seq", "A", "B", "C"],"properties":{"x_seq":{"type":"array","maxItems":100000},"A":{"type":"array","maxItems":100000},"B":{"type":"array","maxItems":100000},"C":{"type":"array","maxItems":100000},"tol":{"type":"number"},"h0":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },

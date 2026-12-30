@@ -19,10 +19,27 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err("unknown field"));
         }
     }
     Ok(())
+}
+fn exact(v: &Value) -> Option<f64> {
+    // Integer magnitude compared before f64 conversion: integers beyond
+    // 2^53 would silently round through as_f64.
+    if let Some(u) = v.as_u64() {
+        if u > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(u as f64);
+    }
+    if let Some(i) = v.as_i64() {
+        if i.unsigned_abs() > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(i as f64);
+    }
+    v.as_f64()
 }
 fn nz(x: f64) -> f64 {
     if x == 0.0 {
@@ -59,7 +76,7 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     }
     a.iter()
         .map(|x| {
-            x.as_f64()
+            exact(x)
                 .filter(|f| f.is_finite())
                 .ok_or_else(|| err("finite numbers required"))
         })
@@ -67,8 +84,7 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
-        .as_f64()
+    exact(&input[key])
         .filter(|f| f.is_finite())
         .ok_or_else(|| err(format!("{key} required (finite number)")))
 }
@@ -159,9 +175,6 @@ fn check_grid_k(grid: &[f64], k: usize) -> Result<(), OrganelleError> {
     if grid.len() < 2 || grid.windows(2).any(|w| w[1] <= w[0]) {
         return Err(err("grid must be strictly increasing with >= 2 points"));
     }
-    if !(grid[grid.len() - 1] - grid[0]).is_finite() {
-        return Err(err("grid span not finite"));
-    }
     Ok(())
 }
 fn parse_k(v: Option<&Value>) -> Result<usize, OrganelleError> {
@@ -175,6 +188,13 @@ fn parse_k(v: Option<&Value>) -> Result<usize, OrganelleError> {
     }
 }
 fn basis(x: &[f64], grid: &[f64], k: usize) -> Vec<Vec<f64>> {
+    if !(grid[grid.len() - 1] - grid[0]).is_finite() {
+        // Span overflowed although basis ratios are finite: halving
+        // x and grid preserves every Cox-de Boor ratio.
+        let xs: Vec<f64> = x.iter().map(|v| v * 0.5).collect();
+        let gs: Vec<f64> = grid.iter().map(|v| v * 0.5).collect();
+        return basis(&xs, &gs, k);
+    }
     let mut t: Vec<f64> = vec![grid[0]; k - 1];
     t.extend_from_slice(grid);
     t.extend(vec![grid[grid.len() - 1]; k - 1]);
@@ -242,6 +262,19 @@ fn layer(
     grid: &[f64],
     k: usize,
 ) -> Result<Vec<Vec<f64>>, OrganelleError> {
+    // Borrowed shape cap before converting any entry: a mistyped entry
+    // masked the cap error.
+    if let Some(outer) = weights.as_array() {
+        let total: usize = outer
+            .iter()
+            .filter_map(|o| o.as_array())
+            .flat_map(|o| o.iter())
+            .map(|r| r.as_array().map_or(0, |a| a.len()))
+            .sum();
+        if total > 100_000 {
+            return Err(err("spline_weights exceeds 100000 elements"));
+        }
+    }
     // weights: (n_out, n_in, n_basis)
     let w: Vec<Vec<Vec<f64>>> = weights
         .as_array()
@@ -301,7 +334,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         // it was silently ignored/validated. Now unknown-field.
         "forward" => &["x", "layers"],
         "init_layer" => &["n_in", "n_out", "grid_size", "grid_range", "k"],
-        _ => return Err(OrganelleError::new("not_found", format!("unknown op {op}"))),
+        _ => return Err(OrganelleError::new("not_found", "unknown op".to_string())),
     };
     check_fields(input, allowed)?;
     let k = parse_k(input.get("k"))?;
@@ -341,12 +374,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             for l in layers {
                 check_fields(l, &["spline_weights", "grid", "k"])?;
-                h = layer(
-                    &h,
-                    &l["spline_weights"],
-                    &f64_list(&l["grid"])?,
-                    parse_k(l.get("k"))?,
-                )?;
+                // Optional k first: mistyped k masked by malformed grid.
+                let lk = parse_k(l.get("k"))?;
+                h = layer(&h, &l["spline_weights"], &f64_list(&l["grid"])?, lk)?;
                 finite_mat(&h, "output")?;
             }
             Ok(serde_json::json!({"output": nz_mat(&h)}))
@@ -358,8 +388,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .filter(|n| (1..=4096).contains(n))
                     .ok_or_else(|| err(format!("{key} must be an integer 1..=4096")))
             };
-            let n_in = dim("n_in")?;
-            let n_out = dim("n_out")?;
+            // Optionals first: mistyped grid_size/grid_range were
+            // masked by malformed n_in/n_out.
             let grid_size = match input.get("grid_size") {
                 None => 5,
                 Some(v) => v
@@ -375,9 +405,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if range.len() != 2 || range[1] <= range[0] {
                 return Err(err("grid_range must be [lo, hi] with lo < hi"));
             }
-            if !(range[1] - range[0]).is_finite() {
-                return Err(err("grid_range span not finite"));
-            }
+            let n_in = dim("n_in")?;
+            let n_out = dim("n_out")?;
             // Per-dim caps alone allowed 4096x4096x4097 allocation.
             let elems = (n_out as u128) * (n_in as u128) * ((grid_size as u128) + (k as u128) - 2);
             if elems > 100_000 {
@@ -385,7 +414,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             let (lo, hi) = (range[0], range[1]);
             let grid: Vec<f64> = (0..grid_size)
-                .map(|i| lo + (hi - lo) * i as f64 / (grid_size - 1) as f64)
+                .map(|i| {
+                    let frac = i as f64 / (grid_size - 1) as f64;
+                    let direct = lo + (hi - lo) * frac;
+                    if direct.is_finite() {
+                        direct
+                    } else {
+                        // Span overflowed although the point is finite.
+                        lo * (1.0 - frac) + hi * frac
+                    }
+                })
                 .collect();
             let n_basis = (grid_size as usize) + k - 2;
             let weights = vec![vec![vec![0.0; n_basis]; n_in as usize]; n_out as usize];
@@ -408,28 +446,28 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "basis".to_string(),
                 description: "B-spline basis (Cox-de Boor)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["x", "grid"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x", "grid"],"properties":{"x":{"type":"array","maxItems":100000},"grid":{"type":"array","maxItems":100000},"k":{"type":"integer"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "layer".to_string(),
                 description: "One KAN layer".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["x", "spline_weights", "grid"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x", "spline_weights", "grid"],"properties":{"x":{"type":"array","maxItems":100000},"spline_weights":{"type":"array","maxItems":100000},"grid":{"type":"array","maxItems":100000},"k":{"type":"integer"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "forward".to_string(),
                 description: "Compose KAN layers".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["x", "layers"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x", "layers"],"properties":{"x":{"type":"array","maxItems":100000},"layers":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "init_layer".to_string(),
                 description: "Zero-weight layer + uniform grid".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["n_in", "n_out"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n_in", "n_out"],"properties":{"n_in":{"type":"integer"},"n_out":{"type":"integer"},"grid_size":{"type":"integer"},"grid_range":{"type":"array","maxItems":100000},"k":{"type":"integer"}}}),
                 mutation_class: None,
                 required_capability: None,
             },

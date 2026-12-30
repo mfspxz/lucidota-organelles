@@ -19,19 +19,36 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err("unknown field"));
         }
     }
     Ok(())
 }
 
+fn exact(v: &Value) -> Option<f64> {
+    // Integer magnitude compared before f64 conversion: integers beyond
+    // 2^53 would silently round through as_f64.
+    if let Some(u) = v.as_u64() {
+        if u > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(u as f64);
+    }
+    if let Some(i) = v.as_i64() {
+        if i.unsigned_abs() > 9_007_199_254_740_992 {
+            return None;
+        }
+        return Some(i as f64);
+    }
+    v.as_f64()
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
         .ok_or_else(|| err("number array required"))?
         .iter()
         .map(|x| {
-            x.as_f64()
+            exact(x)
                 .filter(|f| f.is_finite())
                 .ok_or_else(|| err("finite numbers required"))
         })
@@ -39,8 +56,7 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
-        .as_f64()
+    exact(&input[key])
         .filter(|f| f.is_finite())
         .ok_or_else(|| err(format!("{key} required (finite number)")))
 }
@@ -75,6 +91,15 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
     if a.len() > 100_000 {
         return Err(err("string array exceeds 100000 entries"));
     }
+    // Total identity budget on borrowed entries, before cloning.
+    let total_chars: usize = a
+        .iter()
+        .filter_map(|x| x.as_str())
+        .map(|s| s.chars().count())
+        .sum();
+    if total_chars > 1_000_000 {
+        return Err(err("string array exceeds 1000000 total chars"));
+    }
     a.iter()
         .map(|x| {
             x.as_str()
@@ -87,6 +112,9 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
 fn clean(s: &str, what: &str) -> Result<(), OrganelleError> {
     if s.trim().is_empty() || s.trim() != s {
         return Err(err(format!("{what} must be non-blank and unpadded")));
+    }
+    if s.chars().count() > 4096 || s.chars().any(|c| c.is_control()) {
+        return Err(err(format!("{what} exceeds 4096 chars or has controls")));
     }
     Ok(())
 }
@@ -215,17 +243,18 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "expansion" => check_fields(input, &["seed", "n"])?,
         "relevance" => check_fields(input, &["seed"])?,
         "matrix_summary" => check_fields(input, &["villagers", "source"])?,
-        _ => return Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => return Err(OrganelleError::not_found("unknown op".to_string())),
     }
     match op {
         "scaffold" => {
-            let villagers = str_list(&input["villagers"])?;
+            // Optionals first: mistyped values masked by malformed villagers.
             let wrath = num_or(input, "psyche_wrath_velocity", 0.0)?;
             let shield = num_or(input, "psyche_forensic_shield_ratio", 0.0)?;
+            let fluid = opt_count(input, "fluid_slots", 100)?;
+            let villagers = str_list(&input["villagers"])?;
             for v in &villagers {
                 clean(v, "villager")?;
             }
-            let fluid = opt_count(input, "fluid_slots", 100)?;
             let seed = {
                 let joined_len: usize = villagers.iter().take(5000).map(|v| v.len() + 1).sum();
                 if joined_len > 1_000_001 {
@@ -284,11 +313,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "slots": slots}))
         }
         "curator" => {
+            let top_k = opt_count(input, "top_k", 5000)? as usize;
             let seeds = str_list(&input["seeds"])?;
             for s in &seeds {
                 clean(s, "seed")?;
             }
-            let top_k = opt_count(input, "top_k", 5000)? as usize;
             // Relevance precomputed once per seed (was per comparison).
             let mut ranked: Vec<(usize, String, i64)> = seeds
                 .into_iter()
@@ -305,12 +334,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .collect::<Vec<_>>()}))
         }
         "expansion" => {
+            let n = opt_count(input, "n", 8)?;
             let seed = text_of(input, "seed")?;
             clean(&seed, "seed")?;
-            if seed.chars().count() > 1_000_000 {
-                return Err(err("seed exceeds 1000000 chars"));
-            }
-            let n = opt_count(input, "n", 8)?;
             if seed.len().saturating_mul(n as usize) > 10_000_000 {
                 return Err(err("expansion output exceeds 10000000 chars"));
             }
@@ -327,12 +353,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 {"relevance_confidence_bps": relevance(&seed)}))
         }
         "matrix_summary" => {
-            let villagers = str_list(&input["villagers"])?;
+            // Optional source first: mistyped source masked by villagers.
             let source = match input.get("source") {
                 None => "Runtime",
                 Some(v) => v.as_str().ok_or_else(|| err("source must be a string"))?,
             };
             clean(source, "source")?;
+            let villagers = str_list(&input["villagers"])?;
             let mut terms: Vec<String> = villagers
                 .iter()
                 .map(|v| v.trim().to_string())
@@ -392,7 +419,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "authority": "procedural_scaffold_candidate_not_truth",
                 "boundary_rows": boundary}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found("unknown op".to_string())),
     }
 }
 
@@ -408,35 +435,35 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "scaffold".to_string(),
                 description: "128-slot procedural scaffold (coord_128 as string)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["villagers"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["villagers"],"properties":{"villagers":{"type":"array","maxItems":100000},"psyche_wrath_velocity":{"type":"number"},"psyche_forensic_shield_ratio":{"type":"number"},"fluid_slots":{"type":"integer"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "curator".to_string(),
                 description: "Rank seeds by relevance bps descending".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["seeds"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["seeds"],"properties":{"seeds":{"type":"array","maxItems":100000},"top_k":{"type":"integer"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "expansion".to_string(),
                 description: "Concept expansion seed strings".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["seed"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["seed"],"properties":{"seed":{"type":"string"},"n":{"type":"integer"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "relevance".to_string(),
                 description: "Relevance confidence bps of seed".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["seed"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["seed"],"properties":{"seed":{"type":"string"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "matrix_summary".to_string(),
                 description: "129x5000 matrix summary (uuid/counts/head cells)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["villagers"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["villagers"],"properties":{"villagers":{"type":"array","maxItems":100000},"source":{"type":"string"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
