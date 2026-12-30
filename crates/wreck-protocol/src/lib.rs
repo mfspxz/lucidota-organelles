@@ -645,7 +645,12 @@ impl DecisionRecord {
     /// is refused here, before any envelope exists to invalidate.
     pub fn seal(&mut self, key: &[u8], actor: &str, ts: &str) -> Result<(), String> {
         check_text("seal actor", actor, 256, true)?;
-        check_text("seal ts", ts, 256, true)?;
+        // Empty ts is the historical absent-field default of consumers
+        // (wreck-govern opt_ts); preserve it. A present ts must be
+        // canonical (wave63).
+        if !ts.is_empty() {
+            check_text("seal ts", ts, 256, true)?;
+        }
         let fresh = self.compute_hash()?;
         if self.decision_hash.is_empty() {
             self.decision_hash = fresh;
