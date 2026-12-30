@@ -54,10 +54,16 @@ fn opt_merged(input: &Value) -> Result<HashSet<String>, OrganelleError> {
                 let s = e
                     .as_str()
                     .ok_or_else(|| failed("merged must be an array of strings".to_string()))?;
-                if s.len() > 4096 {
-                    return Err(failed("merged entry exceeds 4096 chars".to_string()));
+                // Wave57: padded/blank/duplicate entries would silently
+                // never match a change_id (or dedupe away) — refuse.
+                if !canonical_id(s) {
+                    return Err(failed(
+                        "merged entries must be canonical change ids".to_string(),
+                    ));
                 }
-                out.insert(s.to_string());
+                if !out.insert(s.to_string()) {
+                    return Err(failed("merged entries must not duplicate".to_string()));
+                }
             }
             Ok(out)
         }
@@ -74,6 +80,9 @@ fn opt_in_flight(input: &Value) -> Result<Vec<ChangeView>, OrganelleError> {
             if arr.len() > 10_000 {
                 return Err(failed("in_flight exceeds 10000 entries".to_string()));
             }
+            for v in arr {
+                check_fields(v, VIEW_FIELDS, "in_flight view")?;
+            }
             serde_json::from_value(v.clone())
                 .map_err(|e| failed(format!("in_flight deserialize: {e}")))
         }
@@ -87,8 +96,12 @@ fn opt_ts(input: &Value) -> Result<String, OrganelleError> {
             let s = v
                 .as_str()
                 .ok_or_else(|| failed("ts must be a string".to_string()))?;
-            if s.len() > 128 {
-                return Err(failed("ts exceeds 128 chars".to_string()));
+            if s.len() > 128
+                || s.trim() != s
+                || s.trim().is_empty()
+                || s.chars().any(|c| c.is_control())
+            {
+                return Err(failed("ts must be canonical, <=128 chars".to_string()));
             }
             Ok(s.to_string())
         }
@@ -126,7 +139,52 @@ fn contract_gated(
 }
 
 fn obj_schema(props: Value, required: &[&str]) -> Value {
-    serde_json::json!({ "type": "object", "properties": props, "required": required })
+    serde_json::json!({ "type": "object", "properties": props, "required": required,
+        "additionalProperties": false })
+}
+
+/// Wave57: unknown/typo'd fields are refused per op (direct handle
+/// bypasses the host schema gate; a typo'd optional field must not
+/// silently fall back to its absent default). Nested claim/view/policy
+/// objects are closed at their top level too.
+fn check_fields(input: &Value, allowed: &[&str], what: &str) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| failed(format!("{what} input must be an object")))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(failed(format!("unknown field {k:?} in {what} input")));
+        }
+    }
+    Ok(())
+}
+
+const VIEW_FIELDS: &[&str] = &[
+    "change_id",
+    "files",
+    "symbols",
+    "invariants",
+    "contracts",
+    "dependencies",
+    "skipped",
+    "blob_provenance",
+];
+const CLAIM_FIELDS: &[&str] = &[
+    "change_id",
+    "agent_id",
+    "task_id",
+    "base",
+    "head",
+    "intent",
+    "scope",
+    "claims",
+    "evidence",
+    "dependencies",
+    "status",
+];
+
+fn canonical_id(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 256 && s.trim() == s && !s.chars().any(|c| c.is_control())
 }
 
 fn to_json<T: serde::Serialize>(t: &T) -> Result<Value, OrganelleError> {
@@ -252,10 +310,22 @@ impl Organelle for GovernOrganelle {
     ) -> Result<Value, OrganelleError> {
         match op {
             "propose" => {
-                if str_in(&input, "agent_id")?.trim().is_empty()
-                    || str_in(&input, "task_id")?.trim().is_empty()
+                check_fields(
+                    &input,
+                    &["change_id", "agent_id", "task_id", "base", "head", "intent"],
+                    "propose",
+                )?;
+                // Wave57: padded identities are non-canonical; blank
+                // intent records no reason for the change.
+                if !canonical_id(&str_in(&input, "agent_id")?)
+                    || !canonical_id(&str_in(&input, "task_id")?)
                 {
-                    return Err(failed("agent_id and task_id must be non-empty".to_string()));
+                    return Err(failed(
+                        "agent_id and task_id must be canonical ids".to_string(),
+                    ));
+                }
+                if str_in(&input, "intent")?.trim().is_empty() {
+                    return Err(failed("intent must be non-blank".to_string()));
                 }
                 let claim = ChangeClaim::propose(
                     &str_in(&input, "change_id")?,
@@ -269,10 +339,29 @@ impl Organelle for GovernOrganelle {
                 to_json(&claim)
             }
             "validate_change_id" => {
+                check_fields(&input, &["id"], "validate_change_id")?;
                 ChangeClaim::validate_change_id(&str_in(&input, "id")?).map_err(failed)?;
                 Ok(serde_json::json!({"valid": true}))
             }
             "classify" => {
+                check_fields(&input, &["a", "b", "merged", "policy"], "classify")?;
+                for k in ["a", "b"] {
+                    if let Some(v) = input.get(k) {
+                        check_fields(v, VIEW_FIELDS, "classify view")?;
+                    }
+                }
+                if let Some(p) = input.get("policy") {
+                    check_fields(p, &["rules"], "classify policy")?;
+                    if let Some(rules) = p.get("rules").and_then(|r| r.as_array()) {
+                        for r in rules {
+                            check_fields(
+                                r,
+                                &["id", "forbidden_contract", "reason", "file_patterns"],
+                                "policy rule",
+                            )?;
+                        }
+                    }
+                }
                 let a: ChangeView = from_json(
                     input
                         .get("a")
@@ -293,6 +382,17 @@ impl Organelle for GovernOrganelle {
                 to_json(&conflicts)
             }
             "decide" => {
+                check_fields(
+                    &input,
+                    &["claim", "view", "in_flight", "merged", "ts"],
+                    "decide",
+                )?;
+                if let Some(c) = input.get("claim") {
+                    check_fields(c, CLAIM_FIELDS, "decide claim")?;
+                }
+                if let Some(v) = input.get("view") {
+                    check_fields(v, VIEW_FIELDS, "decide view")?;
+                }
                 let mut claim: ChangeClaim = from_json(
                     input
                         .get("claim")
@@ -344,6 +444,7 @@ impl Organelle for GovernOrganelle {
                 }
             }
             "canon_insert" => {
+                check_fields(&input, &["rule"], "canon_insert")?;
                 let rule: CanonRule = from_json(
                     input
                         .get("rule")
@@ -358,6 +459,12 @@ impl Organelle for GovernOrganelle {
                 Ok(serde_json::json!({"inserted": id}))
             }
             "canon_get" => {
+                check_fields(&input, &["id"], "canon_get")?;
+                // Wave57: a padded id silently resolving to found:false
+                // hides a caller bug; refuse non-canonical ids.
+                if !canonical_id(&str_in(&input, "id")?) {
+                    return Err(failed("id must be a canonical rule id".to_string()));
+                }
                 let g = self
                     .canon
                     .lock()
@@ -368,6 +475,7 @@ impl Organelle for GovernOrganelle {
                 }
             }
             "canon_active" => {
+                check_fields(&input, &[], "canon_active")?;
                 let g = self
                     .canon
                     .lock()
@@ -375,6 +483,7 @@ impl Organelle for GovernOrganelle {
                 to_json(&g.active())
             }
             "canon_to_policy" => {
+                check_fields(&input, &[], "canon_to_policy")?;
                 let g = self
                     .canon
                     .lock()

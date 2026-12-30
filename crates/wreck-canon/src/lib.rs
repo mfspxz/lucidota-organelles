@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use wreck_graph::{Policy, PolicyRule};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CanonRule {
     pub id: String,
     pub statement: String,
@@ -53,8 +54,24 @@ impl CanonStore {
     /// is never silently rewritten (wave27). Forward references
     /// (superseding a not-yet-present id) remain allowed.
     pub fn try_insert(&mut self, rule: CanonRule) -> Result<(), String> {
-        if rule.id.is_empty() || rule.id.len() > 256 {
-            return Err("wreck-canon: rule id must be 1..=256 chars".into());
+        // Wave57: identities are canonical — padded/control-char ids
+        // would bypass the duplicate-id append-only rule (" R" != "R"),
+        // padded supersedes/forbids would silently never match.
+        fn canonical(s: &str) -> bool {
+            !s.is_empty() && s.len() <= 256 && s.trim() == s && !s.chars().any(|c| c.is_control())
+        }
+        if !canonical(&rule.id) {
+            return Err("wreck-canon: rule id must be canonical 1..=256 chars".into());
+        }
+        if let Some(s) = &rule.supersedes {
+            if !canonical(s) {
+                return Err("wreck-canon: supersedes must be a canonical rule id".into());
+            }
+        }
+        if let Some(f) = &rule.forbids_contract {
+            if !canonical(f) {
+                return Err("wreck-canon: forbids_contract must be canonical".into());
+            }
         }
         if rule.statement.trim().is_empty() || rule.statement.len() > 100_000 {
             return Err("wreck-canon: rule statement must be non-blank, <=100000 chars".into());
@@ -62,14 +79,18 @@ impl CanonStore {
         if rule.authority.trim().is_empty() || rule.authority.len() > 100_000 {
             return Err("wreck-canon: rule authority must be non-blank, <=100000 chars".into());
         }
-        if rule.created.is_empty() || rule.created.len() > 256 {
-            return Err("wreck-canon: rule created must be 1..=256 chars".into());
+        if !canonical(&rule.created) {
+            return Err("wreck-canon: rule created must be canonical 1..=256 chars".into());
         }
+        let mut seen_patterns = std::collections::HashSet::new();
         if rule.contract_file_patterns.len() > 1000
-            || rule
-                .contract_file_patterns
-                .iter()
-                .any(|p| p.is_empty() || p.len() > 4096)
+            || rule.contract_file_patterns.iter().any(|p| {
+                p.is_empty()
+                    || p.len() > 4096
+                    || p.trim() != p
+                    || p.chars().any(|c| c.is_control())
+                    || !seen_patterns.insert(p.as_str())
+            })
         {
             return Err("wreck-canon: contract_file_patterns must be <=1000 non-empty patterns <=4096 chars".into());
         }

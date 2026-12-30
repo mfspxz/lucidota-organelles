@@ -50,6 +50,7 @@ pub enum ComposeError {
 
 /// A pt-forged gate verdict signed by a pt-keystore role key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SignedVerdict {
     /// Canonical JSON of the `GateVerdict` — the exact bytes that were signed.
     pub verdict_json: String,
@@ -80,6 +81,11 @@ pub fn sign_verdict(
 ) -> Result<SignedVerdict, ComposeError> {
     let verdict_json =
         serde_json::to_string(verdict).map_err(|e| ComposeError::Serde(e.to_string()))?;
+    if verdict_json.len() > MAX_VERDICT_JSON {
+        return Err(ComposeError::Serde(
+            "verdict_json exceeds 1000000 bytes".into(),
+        ));
+    }
     let sig = ks.sign(role, verdict_json.as_bytes())?;
     Ok(SignedVerdict {
         verdict_json,
@@ -105,6 +111,7 @@ pub fn sign_verdict(
     note = "unpinned, unbound verification; use verify_signed_verdict_bound_pinned"
 )]
 pub fn verify_signed_verdict(sv: &SignedVerdict) -> Result<GateVerdict, ComposeError> {
+    check_packet(&sv.signer_pubkey, &sv.signature, &sv.verdict_json)?;
     let pk_bytes: [u8; 32] = hex::decode(&sv.signer_pubkey)
         .map_err(|e| ComposeError::BadHex(e.to_string()))?
         .as_slice()
@@ -165,9 +172,41 @@ pub fn verified_context(
 
 pub const BOUND_DOMAIN: &str = "lucidota/verified-context/v1";
 
+/// Wave57 caps: a signed verdict is a gate record, not a blob store;
+/// the validity window is bounded so a binding cannot be effectively
+/// never-expiring.
+const MAX_VERDICT_JSON: usize = 1_000_000;
+const MAX_BINDING_WINDOW_SECS: u64 = 366 * 24 * 3600;
+
+/// Key material is canonical lowercase hex (as minted by hex::encode);
+/// padded/uppercase forms are refused, never trimmed/case-folded into
+/// acceptance.
+fn canonical_hex(s: &str, hex_len: usize) -> bool {
+    s.len() == hex_len
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn check_packet(
+    sv_pubkey: &str,
+    sv_signature: &str,
+    verdict_json: &str,
+) -> Result<(), ComposeError> {
+    if verdict_json.len() > MAX_VERDICT_JSON {
+        return Err(ComposeError::Serde(
+            "verdict_json exceeds 1000000 bytes".into(),
+        ));
+    }
+    if !canonical_hex(sv_pubkey, 64) || !canonical_hex(sv_signature, 128) {
+        return Err(ComposeError::BadKeyMaterial);
+    }
+    Ok(())
+}
+
 /// Context a bound verdict is issued for. Every field is inside the
 /// signature; changing any of them invalidates it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VerdictBinding {
     pub purpose: String,
     pub epoch: u64,
@@ -180,6 +219,7 @@ pub struct VerdictBinding {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SignedVerdictBound {
     pub binding: VerdictBinding,
     pub verdict_json: String,
@@ -219,22 +259,33 @@ fn validate_binding(binding: &VerdictBinding) -> Result<(), ComposeError> {
             "binding expires_at must exceed issued_at".into(),
         ));
     }
+    // Wave57: bounded window — an effectively never-expiring binding
+    // silently widens the authorization scope in time.
+    if binding.expires_at - binding.issued_at > MAX_BINDING_WINDOW_SECS {
+        return Err(ComposeError::Serde(
+            "binding validity window exceeds 366 days".into(),
+        ));
+    }
     for (field, value) in [
         ("purpose", &binding.purpose),
         ("caller", &binding.caller),
         ("operation", &binding.operation),
     ] {
-        if value.trim().is_empty() {
+        // Canonical identities: padded/control/overlong values would
+        // never match the host-enrolled binding they claim to be.
+        if value.trim().is_empty()
+            || value.trim() != value
+            || value.len() > 256
+            || value.chars().any(|c| c.is_control())
+        {
             return Err(ComposeError::Serde(format!(
-                "binding {field} must be non-empty"
+                "binding {field} must be canonical, 1..=256 chars"
             )));
         }
     }
-    let digest = hex::decode(binding.state_digest.trim())
-        .map_err(|e| ComposeError::BadHex(e.to_string()))?;
-    if digest.len() != 32 {
+    if !canonical_hex(&binding.state_digest, 64) {
         return Err(ComposeError::Serde(
-            "binding state_digest must be 64 hex chars (32 bytes)".into(),
+            "binding state_digest must be 64 lowercase hex chars (32 bytes)".into(),
         ));
     }
     Ok(())
@@ -249,6 +300,11 @@ pub fn sign_verdict_bound(
     validate_binding(&binding)?;
     let verdict_json =
         serde_json::to_string(verdict).map_err(|e| ComposeError::Serde(e.to_string()))?;
+    if verdict_json.len() > MAX_VERDICT_JSON {
+        return Err(ComposeError::Serde(
+            "verdict_json exceeds 1000000 bytes".into(),
+        ));
+    }
     let sig = ks.sign(role, &bound_payload(&binding, role, &verdict_json))?;
     Ok(SignedVerdictBound {
         binding,
@@ -267,6 +323,7 @@ pub fn verify_signed_verdict_bound(
     expected: &VerdictBinding,
     now: u64,
 ) -> Result<GateVerdict, ComposeError> {
+    check_packet(&sv.signer_pubkey, &sv.signature, &sv.verdict_json)?;
     validate_binding(&sv.binding)?;
     validate_binding(expected)?;
     if &sv.binding != expected {
@@ -314,11 +371,7 @@ pub fn verify_signed_verdict_bound_pinned(
     pinned_role: KeyRole,
     pinned_pubkey_hex: &str,
 ) -> Result<GateVerdict, ComposeError> {
-    if sv.signer_role != pinned_role
-        || !sv
-            .signer_pubkey
-            .eq_ignore_ascii_case(pinned_pubkey_hex.trim())
-    {
+    if sv.signer_role != pinned_role || sv.signer_pubkey != pinned_pubkey_hex {
         return Err(ComposeError::UnpinnedSigner);
     }
     verify_signed_verdict_bound(sv, expected, now)
@@ -371,7 +424,10 @@ impl HostVerdictTrust {
         clock: fn() -> u64,
     ) -> Result<Self, ComposeError> {
         let pinned_pubkey_hex = pinned_pubkey_hex.into();
-        let pk: [u8; 32] = hex::decode(pinned_pubkey_hex.trim())
+        if !canonical_hex(&pinned_pubkey_hex, 64) {
+            return Err(ComposeError::BadKeyMaterial);
+        }
+        let pk: [u8; 32] = hex::decode(&pinned_pubkey_hex)
             .map_err(|e| ComposeError::BadHex(e.to_string()))?
             .as_slice()
             .try_into()

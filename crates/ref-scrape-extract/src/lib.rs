@@ -23,7 +23,7 @@ fn manifest() -> OrganelleManifest {
             op: "extract".to_string(),
             description: "fetch page, extract title/text/links".to_string(),
             input_schema: serde_json::json!({
-                "type": "object", "required": ["url"],
+                "type": "object", "required": ["url"], "additionalProperties": false,
                 "properties": {
                     "url": {"type": "string", "minLength": 8},
                     "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 30000},
@@ -77,6 +77,18 @@ impl Organelle for ScrapeExtract {
         // defaults (5000ms / 1MiB), present mistyped/out-of-range values
         // (schema bounds) are errors, never silent defaults. Direct
         // handle bypasses the host schema gate.
+        // Wave57: unknown fields refused; URL authority validated
+        // before egress (userinfo/fragment/backslash/control/empty
+        // host/bad port must not reach the egress gate or the wire).
+        if let Some(obj) = input.as_object() {
+            for k in obj.keys() {
+                if !["url", "timeout_ms", "max_bytes"].contains(&k.as_str()) {
+                    return Err(OrganelleError::failed(format!("unknown field {k:?}")));
+                }
+            }
+        } else {
+            return Err(OrganelleError::failed("input must be an object"));
+        }
         let url = input
             .get("url")
             .and_then(|v| v.as_str())
@@ -86,10 +98,58 @@ impl Organelle for ScrapeExtract {
                 "url must be an http:// URL of at most 8192 chars",
             ));
         }
+        if url
+            .chars()
+            .any(|c| c.is_control() || c == ' ' || c == '\\' || c == '#')
+        {
+            return Err(OrganelleError::failed(
+                "url must not contain whitespace, control, backslash or fragment",
+            ));
+        }
+        let authority = url[7..].split('/').next().unwrap_or("");
+        if authority.contains('@') {
+            return Err(OrganelleError::failed("url must not contain userinfo"));
+        }
+        let (url_host, port) = if let Some(rest) = authority.strip_prefix('[') {
+            match rest.split_once(']') {
+                Some((h, "")) => (h, None),
+                Some((h, p)) => (h, p.strip_prefix(':')),
+                None => ("", None),
+            }
+        } else {
+            match authority.split_once(':') {
+                Some((h, p)) => (h, Some(p)),
+                None => (authority, None),
+            }
+        };
+        if url_host.is_empty() {
+            return Err(OrganelleError::failed("url host must be non-empty"));
+        }
+        if authority.starts_with('[') && !authority.contains(']') {
+            return Err(OrganelleError::failed("url IPv6 literal must be closed"));
+        }
+        if let Some(p) = port {
+            let ok = !p.is_empty()
+                && p.bytes().all(|b| b.is_ascii_digit())
+                && p.parse::<u32>().is_ok_and(|n| (1..=65535).contains(&n));
+            if !ok {
+                return Err(OrganelleError::failed("url port must be in 1..=65535"));
+            }
+        } else if authority.contains(':') && !authority.starts_with('[') {
+            return Err(OrganelleError::failed("url port must be in 1..=65535"));
+        }
+        // JSON Schema "integer" admits integral floats (5000.0); the
+        // host gate accepts them, so direct handle must agree.
+        fn int_field(v: &Value) -> Option<u64> {
+            v.as_u64().or_else(|| {
+                v.as_f64()
+                    .filter(|f| f.is_finite() && f.fract() == 0.0 && *f >= 0.0)
+                    .map(|f| f as u64)
+            })
+        }
         let timeout_ms = match input.get("timeout_ms") {
             None => 5000,
-            Some(v) => v
-                .as_u64()
+            Some(v) => int_field(v)
                 .filter(|t| (1..=30_000).contains(t))
                 .ok_or_else(|| {
                     OrganelleError::failed("timeout_ms must be an integer in 1..=30000")
@@ -97,8 +157,7 @@ impl Organelle for ScrapeExtract {
         };
         let max_bytes = match input.get("max_bytes") {
             None => 1_048_576usize,
-            Some(v) => v
-                .as_u64()
+            Some(v) => int_field(v)
                 .filter(|t| (1..=10_000_000).contains(t))
                 .ok_or_else(|| {
                     OrganelleError::failed("max_bytes must be an integer in 1..=10000000")

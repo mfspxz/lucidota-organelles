@@ -2,7 +2,8 @@
 //!
 //! The pt-compose wiring, harvested BY COPY from
 //! `~/workspace/full-send/projects/pt-crypto-infra/app/pt-compose/src/lib.rs`
-//! (kept byte-identical as `compose.rs`). It closes two gaps the
+//! (originally byte-identical as `compose.rs`; wave57 hardened its
+//! input validation, so it is no longer byte-identical). It closes two gaps the
 //! recovered pt crypto-infrastructure trio left open:
 //!
 //! 1. **Signed gate verdicts** — pt-forged's `GateVerdict` provenance
@@ -144,6 +145,21 @@ mod organelle_impl {
                                 ),
                             ));
                         }
+                    }
+                    // Wave57: any other unknown field is refused too
+                    // (schema is additionalProperties:false; direct
+                    // handle must not silently ignore caller input).
+                    if let Some(obj) = input.as_object() {
+                        for k in obj.keys() {
+                            if k != "signed_verdict" {
+                                return Err(OrganelleError::new(
+                                    "rejected",
+                                    format!("unknown field {k:?}"),
+                                ));
+                            }
+                        }
+                    } else {
+                        return Err(OrganelleError::new("rejected", "input must be an object"));
                     }
                     let trust = self.trust.as_ref().ok_or_else(|| {
                         OrganelleError::new(

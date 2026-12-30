@@ -105,7 +105,7 @@ impl NotKnownKind {
 /// A value in the algebra: known with a unit, or not known with a
 /// distinguished kind and a reason.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Val {
     Known {
         value: f64,
@@ -193,7 +193,16 @@ impl Val {
     fn combine(&self, other: &Val, op: fn(f64, f64) -> f64, unit: &str) -> Val {
         match (self, other) {
             (Val::Known { value: a, .. }, Val::Known { value: b, .. }) => {
-                Val::known(op(*a, *b), unit)
+                // Wave57: overflow to inf/NaN serializes as JSON null —
+                // a Known value must never silently become null. Like
+                // division by zero, the result is known not to exist
+                // as a finite Known value.
+                let r = op(*a, *b);
+                if r.is_finite() {
+                    Val::known(r, unit)
+                } else {
+                    Val::false_value("arithmetic overflow: result is not finite")
+                }
             }
             (
                 Val::NotKnown {
@@ -229,8 +238,10 @@ impl Val {
             (Val::Known { value: a, .. }, Val::Known { value: b, .. }) => {
                 if *b == 0.0 {
                     Val::false_value("division by zero")
-                } else {
+                } else if (a / b).is_finite() {
                     Val::known(a / b, unit)
+                } else {
+                    Val::false_value("arithmetic overflow: result is not finite")
                 }
             }
             (
@@ -256,7 +267,14 @@ impl Val {
     /// including a zero scale: `0 * NotKnown = NotKnown`, never 0.
     pub fn scale(&self, w: f64, unit: &str) -> Val {
         match self {
-            Val::Known { value, .. } => Val::known(value * w, unit),
+            Val::Known { value, .. } => {
+                let r = value * w;
+                if r.is_finite() {
+                    Val::known(r, unit)
+                } else {
+                    Val::false_value("arithmetic overflow: result is not finite")
+                }
+            }
             v @ Val::NotKnown { .. } => v.clone(),
         }
     }

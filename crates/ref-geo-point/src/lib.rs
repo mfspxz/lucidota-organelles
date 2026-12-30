@@ -27,7 +27,7 @@ fn manifest() -> OrganelleManifest {
                 op: "distance".to_string(),
                 description: "haversine distance in meters".to_string(),
                 input_schema: serde_json::json!({
-                    "type": "object",
+                    "type": "object", "additionalProperties": false,
                     "required": ["lat1", "lon1", "lat2", "lon2"],
                     "properties": {"lat1": lat, "lon1": coord, "lat2": lat, "lon2": coord}
                 }),
@@ -38,7 +38,7 @@ fn manifest() -> OrganelleManifest {
                 op: "in_bbox".to_string(),
                 description: "point-in-bounding-box test".to_string(),
                 input_schema: serde_json::json!({
-                    "type": "object",
+                    "type": "object", "additionalProperties": false,
                     "required": ["lat", "lon", "min_lat", "min_lon", "max_lat", "max_lon"],
                     "properties": {
                         "lat": lat, "min_lat": lat, "max_lat": lat,
@@ -109,6 +109,25 @@ impl Organelle for GeoPoint {
         };
         let lat = |k: &str| coord(k, -90.0, 90.0);
         let lon = |k: &str| coord(k, -180.0, 180.0);
+        // Wave57: unknown/typo'd fields refused per op (a caller
+        // passing units:"miles" must not silently receive meters).
+        let allowed: &[&str] = match op {
+            "distance" => &["lat1", "lon1", "lat2", "lon2"],
+            "in_bbox" => &["lat", "lon", "min_lat", "min_lon", "max_lat", "max_lon"],
+            _ => return Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        };
+        match input.as_object() {
+            Some(obj) => {
+                for k in obj.keys() {
+                    if !allowed.contains(&k.as_str()) {
+                        return Err(OrganelleError::failed(format!(
+                            "unknown field {k:?} in {op} input"
+                        )));
+                    }
+                }
+            }
+            None => return Err(OrganelleError::failed("input must be an object")),
+        }
         match op {
             "distance" => {
                 let m = haversine_m(lat("lat1")?, lon("lon1")?, lat("lat2")?, lon("lon2")?);

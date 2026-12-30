@@ -83,33 +83,121 @@ pub mod formulas;
 pub mod value;
 use formulas::*;
 use value::*;
-fn prov(input: &Value) -> Provenance {
-    let p = &input["provenance"];
-    Provenance {
-        state: serde_json::from_value(p["state"].clone()).unwrap_or(State::Claimed),
-        source: p["source"].as_str().unwrap_or("batch9 invocation").into(),
-        detail: p["detail"].as_str().unwrap_or("").into(),
+/// Wave57: unknown/typo'd fields refused per op; provenance/scenario
+/// present-but-mistyped values are errors, never silent defaults
+/// (a typo'd provenance state must not downgrade to Claimed).
+fn check_fields(input: &Value, allowed: &[&str], what: &str) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err(format!("{what} input must be an object")))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k:?} in {what} input")));
+        }
     }
+    Ok(())
+}
+fn canonical_label(s: &str, max: usize) -> bool {
+    !s.trim().is_empty() && s.trim() == s && s.len() <= max && !s.chars().any(|c| c.is_control())
+}
+fn prov(input: &Value) -> Result<Provenance, OrganelleError> {
+    let Some(p) = input.get("provenance") else {
+        return Ok(Provenance {
+            state: State::Claimed,
+            source: "batch9 invocation".into(),
+            detail: "".into(),
+        });
+    };
+    check_fields(p, &["state", "source", "detail"], "provenance")?;
+    let state = match p.get("state") {
+        None => State::Claimed,
+        Some(v) => serde_json::from_value(v.clone())
+            .map_err(|e| err(format!("bad provenance state: {e}")))?,
+    };
+    let source = match p.get("source") {
+        None => "batch9 invocation".to_string(),
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| err("provenance source must be a string"))?;
+            if !canonical_label(s, 4096) {
+                return Err(err("provenance source must be canonical, non-blank"));
+            }
+            s.to_string()
+        }
+    };
+    let detail = match p.get("detail") {
+        None => String::new(),
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| err("provenance detail must be a string"))?;
+            if s.len() > 100_000 {
+                return Err(err("provenance detail exceeds 100000 chars"));
+            }
+            s.to_string()
+        }
+    };
+    Ok(Provenance {
+        state,
+        source,
+        detail,
+    })
 }
 fn val_of(v: &Value, default_unit: &str) -> Result<Val, OrganelleError> {
     if let Some(n) = v.as_f64() {
+        if !n.is_finite() {
+            return Err(err("value must be finite"));
+        }
         return Ok(Val::known(n, default_unit));
     }
-    serde_json::from_value(v.clone()).map_err(|e| err(format!("bad Val: {e}")))
+    let val: Val = serde_json::from_value(v.clone()).map_err(|e| err(format!("bad Val: {e}")))?;
+    if let Val::Known { value, unit } = &val {
+        if !value.is_finite() {
+            return Err(err("Val value must be finite"));
+        }
+        if !canonical_label(unit, 256) {
+            return Err(err("Val unit must be canonical, non-blank"));
+        }
+    }
+    Ok(val)
 }
 fn input_of(input: &Value, name: &str, unit: &str) -> Result<Input, OrganelleError> {
     Ok(Input {
         name: name.into(),
         val: val_of(&input[name], unit)?,
-        provenance: prov(input),
+        provenance: prov(input)?,
     })
 }
-fn scenario(input: &Value) -> String {
-    input["scenario"].as_str().unwrap_or("batch9").into()
+fn scenario(input: &Value) -> Result<String, OrganelleError> {
+    match input.get("scenario") {
+        None => Ok("batch9".into()),
+        Some(v) => {
+            let s = v.as_str().ok_or_else(|| err("scenario must be a string"))?;
+            if !canonical_label(s, 256) {
+                return Err(err("scenario must be canonical, non-blank, <=256 chars"));
+            }
+            Ok(s.to_string())
+        }
+    }
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "base_viability" => {
+            check_fields(
+                input,
+                &[
+                    "rides",
+                    "fare",
+                    "rent_day",
+                    "licence_day",
+                    "labour_day",
+                    "energy_day",
+                    "provenance",
+                    "scenario",
+                ],
+                "base_viability",
+            )?;
             let inputs = BaseViabilityInputs::new(
                 input_of(input, "rides", "rides/day")?,
                 input_of(input, "fare", "CAD/ride")?,
@@ -119,18 +207,27 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 input_of(input, "energy_day", "CAD/day")?,
             )
             .map_err(|e| err(e.to_string()))?;
-            let r = base_viability(&inputs, &scenario(input));
+            let r = base_viability(&inputs, &scenario(input)?);
             Ok(serde_json::json!({"v_day": r.output.v_day,
                 "rides_break_even": r.output.rides_break_even,
                 "computation": r.computation}))
         }
         "tour_score" => {
+            check_fields(input, &["terms", "provenance", "scenario"], "tour_score")?;
             let terms_v = input["terms"]
                 .as_array()
                 .ok_or_else(|| err("terms array required"))?;
+            if terms_v.len() > 10_000 {
+                return Err(err("terms exceeds 10000 entries"));
+            }
             let mut terms = Vec::new();
+            let mut seen_names = std::collections::HashSet::new();
             for t in terms_v {
+                check_fields(t, &["name", "weight", "x"], "tour term")?;
                 let name = t["name"].as_str().unwrap_or("").to_string();
+                if !canonical_label(&name, 256) || !seen_names.insert(name.clone()) {
+                    return Err(err("term names must be canonical and unique"));
+                }
                 let weight = domains::Fraction::new(
                     t["weight"]
                         .as_f64()
@@ -141,20 +238,34 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 terms.push(TourTerm {
                     name: name.clone(),
                     weight,
-                    weight_provenance: prov(input),
+                    weight_provenance: prov(input)?,
                     x: Input {
                         name,
                         val: val_of(&t["x"], "fraction")?,
-                        provenance: prov(input),
+                        provenance: prov(input)?,
                     },
                 });
             }
             let inputs = TourScoreInputs::new(terms).map_err(|e| err(e.to_string()))?;
-            let r = tour_score(&inputs, &scenario(input));
+            let r = tour_score(&inputs, &scenario(input)?);
             Ok(serde_json::json!({"score": r.output.score,
                 "computation": r.computation}))
         }
         "risk" => {
+            check_fields(
+                input,
+                &[
+                    "l",
+                    "s",
+                    "e",
+                    "m",
+                    "stop_at",
+                    "mitigate_at",
+                    "provenance",
+                    "scenario",
+                ],
+                "risk",
+            )?;
             let inputs = RiskInputs::new(
                 input_of(input, "l", "ordinal")?,
                 input_of(input, "s", "ordinal")?,
@@ -162,27 +273,60 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 input_of(input, "m", "fraction")?,
             )
             .map_err(|e| err(e.to_string()))?;
-            let thresholds = match (input["stop_at"].as_f64(), input["mitigate_at"].as_f64()) {
-                (Some(stop), Some(mit)) => {
-                    RiskThresholds::new(stop, mit, prov(input)).map_err(|e| err(e.to_string()))?
+            // Wave57: both thresholds absent keeps the file-example
+            // decision; exactly one present (or a mistyped one) must
+            // not silently fall back to it.
+            let thresholds = match (input.get("stop_at"), input.get("mitigate_at")) {
+                (None, None) => RiskThresholds::file_example(),
+                (Some(stop_v), Some(mit_v)) => {
+                    let stop = stop_v
+                        .as_f64()
+                        .filter(|f| f.is_finite())
+                        .ok_or_else(|| err("stop_at must be a finite number"))?;
+                    let mit = mit_v
+                        .as_f64()
+                        .filter(|f| f.is_finite())
+                        .ok_or_else(|| err("mitigate_at must be a finite number"))?;
+                    RiskThresholds::new(stop, mit, prov(input)?).map_err(|e| err(e.to_string()))?
                 }
-                _ => RiskThresholds::file_example(),
+                _ => return Err(err("stop_at and mitigate_at must be supplied together")),
             };
-            let r = risk(&inputs, &thresholds, &scenario(input));
+            let r = risk(&inputs, &thresholds, &scenario(input)?);
             Ok(serde_json::json!({"r": r.output.r,
                 "r_mitigated": r.output.r_mitigated, "band": r.output.band,
                 "computation": r.computation}))
         }
         "accumulation" => {
+            check_fields(
+                input,
+                &[
+                    "gains",
+                    "cap_stat",
+                    "cap_total",
+                    "ev_unit",
+                    "provenance",
+                    "scenario",
+                ],
+                "accumulation",
+            )?;
             let gains_v = input["gains"]
                 .as_array()
                 .ok_or_else(|| err("gains array required"))?;
+            if gains_v.len() > 10_000 {
+                return Err(err("gains exceeds 10000 entries"));
+            }
+            if let Some(u) = input.get("ev_unit") {
+                let s = u.as_str().ok_or_else(|| err("ev_unit must be a string"))?;
+                if !canonical_label(s, 256) {
+                    return Err(err("ev_unit must be canonical, non-blank"));
+                }
+            }
             let mut gains = Vec::new();
             for (i, g) in gains_v.iter().enumerate() {
                 gains.push(Input {
                     name: format!("gain_{i}"),
                     val: val_of(g, "events/day")?,
-                    provenance: prov(input),
+                    provenance: prov(input)?,
                 });
             }
             let inputs = AccumulationInputs::new(
@@ -192,7 +336,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 input["ev_unit"].as_str().unwrap_or(""),
             )
             .map_err(|e| err(e.to_string()))?;
-            let r = accumulation(&inputs, &scenario(input));
+            let r = accumulation(&inputs, &scenario(input)?);
             Ok(serde_json::json!({"final_ev": r.output.final_ev,
                 "total": r.output.total, "cap_check": r.output.cap_check,
                 "steps_capped": r.output.steps_capped,
@@ -200,9 +344,19 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "series": r.output.series, "computation": r.computation}))
         }
         "val_op" => {
+            check_fields(input, &["a", "b", "op", "unit"], "val_op")?;
             let a = val_of(&input["a"], "unit")?;
             let b = val_of(&input["b"], "unit")?;
-            let unit = input["unit"].as_str().unwrap_or("unit");
+            let unit = match input.get("unit") {
+                None => "unit",
+                Some(v) => {
+                    let s = v.as_str().ok_or_else(|| err("unit must be a string"))?;
+                    if !canonical_label(s, 256) {
+                        return Err(err("unit must be canonical, non-blank"));
+                    }
+                    s
+                }
+            };
             let out = match input["op"].as_str().unwrap_or("") {
                 "add" => a.add(&b, unit),
                 "sub" => a.sub(&b, unit),
@@ -214,10 +368,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"result": out,
                 "suggested_action": out.kind().map(|k| k.suggested_action())}))
         }
-        "contracts" => Ok(serde_json::json!({
+        "contracts" => {
+            check_fields(input, &[], "contracts")?;
+            Ok(serde_json::json!({
             "contracts": contracts::all_contracts(),
-            "formula_version": FORMULA_VERSION})),
-        _ => Err(err(format!("unknown op {op}"))),
+            "formula_version": FORMULA_VERSION}))
+        }
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 
@@ -226,12 +383,12 @@ pub fn manifest() -> OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "algebra".to_string(), codon: "ag".to_string(),
         version: "1.0.0".to_string(), description: "Reference algebra primitives BaseViability/TourScore/Risk/Accumulation/Val (w6-algebra port)".to_string(),
-        contracts: vec![Contract { op: "base_viability".to_string(), description: "V_day = rides*fare - costs".to_string(), input_schema: serde_json::json!({"type":"object","required":["rides", "fare", "rent_day", "licence_day", "labour_day", "energy_day"]}), mutation_class: None, required_capability: None },
-Contract { op: "tour_score".to_string(), description: "Score = sum(w_i*x_i)".to_string(), input_schema: serde_json::json!({"type":"object","required":["terms"]}), mutation_class: None, required_capability: None },
-Contract { op: "risk".to_string(), description: "R = L*S*E, R_mitigated, band".to_string(), input_schema: serde_json::json!({"type":"object","required":["l", "s", "e", "m"]}), mutation_class: None, required_capability: None },
-Contract { op: "accumulation".to_string(), description: "EV capped accumulation + cap check".to_string(), input_schema: serde_json::json!({"type":"object","required":["gains", "cap_stat", "cap_total", "ev_unit"]}), mutation_class: None, required_capability: None },
-Contract { op: "val_op".to_string(), description: "Val arithmetic with unknown propagation".to_string(), input_schema: serde_json::json!({"type":"object","required":["a", "b", "op", "unit"]}), mutation_class: None, required_capability: None },
-Contract { op: "contracts".to_string(), description: "Machine-readable formula contracts".to_string(), input_schema: serde_json::json!({"type":"object","required":[]}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "base_viability".to_string(), description: "V_day = rides*fare - costs".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["rides", "fare", "rent_day", "licence_day", "labour_day", "energy_day"]}), mutation_class: None, required_capability: None },
+Contract { op: "tour_score".to_string(), description: "Score = sum(w_i*x_i)".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["terms"]}), mutation_class: None, required_capability: None },
+Contract { op: "risk".to_string(), description: "R = L*S*E, R_mitigated, band".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["l", "s", "e", "m"]}), mutation_class: None, required_capability: None },
+Contract { op: "accumulation".to_string(), description: "EV capped accumulation + cap check".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["gains", "cap_stat", "cap_total", "ev_unit"]}), mutation_class: None, required_capability: None },
+Contract { op: "val_op".to_string(), description: "Val arithmetic with unknown propagation".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a", "b", "op", "unit"]}), mutation_class: None, required_capability: None },
+Contract { op: "contracts".to_string(), description: "Machine-readable formula contracts".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[]}), mutation_class: None, required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly,
             declared_valence: Valence::Proven, required_capability: None,
             granted_capabilities: vec![] },
