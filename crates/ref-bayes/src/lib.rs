@@ -49,6 +49,15 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     Ok((a[0], a[1]))
 }
 
+fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(err(format!("unknown field {k}")));
+    }
+    Ok(())
+}
 pub fn bayes_marginal(
     prior: f64,
     likelihood: f64,
@@ -60,7 +69,7 @@ pub fn bayes_marginal(
     {
         return Err(err("probabilities must be in [0,1]"));
     }
-    Ok(likelihood * prior + false_positive * (1.0 - prior))
+    Ok(likelihood * prior + false_positive * (1.0 - prior) + 0.0)
 }
 pub fn bayes_update(prior: f64, likelihood: f64, marginal: f64) -> Result<f64, OrganelleError> {
     if ![prior, likelihood].iter().all(|x| (0.0..=1.0).contains(x)) {
@@ -69,22 +78,37 @@ pub fn bayes_update(prior: f64, likelihood: f64, marginal: f64) -> Result<f64, O
     if !(marginal > 0.0 && marginal <= 1.0) {
         return Err(err("P(E) must be in (0,1]"));
     }
-    let out = prior * likelihood / marginal;
-    if out.is_finite() && out <= 1.0 {
-        Ok(out)
+    // Divide the smaller factor first: prior*likelihood can underflow
+    // to 0 while the posterior is well inside f64 range. A few ulps
+    // above 1 is boundary rounding (0.1*0.1/0.01), not inconsistency.
+    let (a, b) = if prior <= likelihood {
+        (prior, likelihood)
+    } else {
+        (likelihood, prior)
+    };
+    let out = (a / marginal) * b;
+    if out.is_finite() && out <= 1.0 + 4.0 * f64::EPSILON {
+        Ok(out.min(1.0) + 0.0)
     } else {
         Err(err("inconsistent probabilities: posterior > 1"))
     }
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
-        "marginal" => Ok(serde_json::json!({"marginal": bayes_marginal(
+        "marginal" => {
+            check_keys(input, &["prior", "likelihood", "false_positive"])?;
+            Ok(serde_json::json!({"marginal": bayes_marginal(
             num(input, "prior")?, num(input, "likelihood")?,
-            num(input, "false_positive")?)?})),
-        "update" => Ok(serde_json::json!({"posterior": bayes_update(
+            num(input, "false_positive")?)?}))
+        }
+        "update" => {
+            check_keys(input, &["prior", "likelihood", "marginal"])?;
+            Ok(serde_json::json!({"posterior": bayes_update(
             num(input, "prior")?, num(input, "likelihood")?,
-            num(input, "marginal")?)?})),
+            num(input, "marginal")?)?}))
+        }
         "posterior" => {
+            check_keys(input, &["prior", "likelihood", "false_positive"])?;
             let (p, l) = (num(input, "prior")?, num(input, "likelihood")?);
             let m = bayes_marginal(p, l, num(input, "false_positive")?)?;
             Ok(serde_json::json!({"posterior": bayes_update(p, l, m)?, "marginal": m}))

@@ -57,6 +57,9 @@ fn nonneg(v: f64, key: &str) -> Result<f64, OrganelleError> {
     }
 }
 fn flows(input: &Value, key: &str) -> Result<Vec<f64>, OrganelleError> {
+    if input[key].as_array().map(|a| a.len()).unwrap_or(0) > 1_000_000 {
+        return Err(err(format!("{key} exceeds 1000000 entries")));
+    }
     let xs = f64_list(&input[key])?;
     if xs.iter().any(|x| *x < 0.0) {
         return Err(err(format!("{key} entries must be non-negative")));
@@ -73,15 +76,89 @@ fn dance(delta: f64, input: &Value) -> Result<f64, OrganelleError> {
     Ok((base + gain * delta).clamp(0.0, limit))
 }
 
+fn mul3(a: f64, b: f64, c: f64) -> f64 {
+    // a*b*c via mantissa/exponent split: intermediate products may
+    // overflow/underflow while the true product is in range.
+    if a == 0.0 || b == 0.0 || c == 0.0 {
+        return 0.0;
+    }
+    let split = |x: f64| {
+        let bits = x.to_bits();
+        let exp = ((bits >> 52) & 0x7ff) as i32;
+        if exp == 0 {
+            // Subnormal: scale up exactly, adjust exponent.
+            let y = x * 2f64.powi(64);
+            let yb = y.to_bits();
+            (
+                f64::from_bits((yb & !(0x7ffu64 << 52)) | (1023u64 << 52)),
+                ((yb >> 52) & 0x7ff) as i32 - 1023 - 64,
+            )
+        } else {
+            (
+                f64::from_bits((bits & !(0x7ffu64 << 52)) | (1023u64 << 52)),
+                exp - 1023,
+            )
+        }
+    };
+    let (ma, ea) = split(a);
+    let (mb, eb) = split(b);
+    let (mc, ec) = split(c);
+    let mant = ma * mb * mc; // in [1, 8), sign carried by mantissas
+    let exp = ea + eb + ec;
+    if exp > 1023 {
+        return if mant < 0.0 {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
+    }
+    let half = exp / 2;
+    (mant * 2f64.powi(half)) * 2f64.powi(exp - half)
+}
+
+fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(err(format!("unknown field {k}")));
+    }
+    Ok(())
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "update" => {
+            check_keys(
+                input,
+                &[
+                    "store", "inflow", "outflow", "alpha", "beta", "dt", "base", "gain", "limit",
+                ],
+            )?;
             let alpha = nonneg(num_or(input, "alpha", 1.0)?, "alpha")?;
             let beta = nonneg(num_or(input, "beta", 1.0)?, "beta")?;
             let dt = nonneg(num_or(input, "dt", 1.0)?, "dt")?;
             let store0 = nonneg(num(input, "store")?, "store")?;
-            let delta = alpha * flows(input, "inflow")?.iter().sum::<f64>()
-                - beta * flows(input, "outflow")?.iter().sum::<f64>();
+            let inflow = flows(input, "inflow")?;
+            let outflow = flows(input, "outflow")?;
+            let direct = alpha * inflow.iter().sum::<f64>() - beta * outflow.iter().sum::<f64>();
+            // inf - inf cancellation: rescale flows and rates, then
+            // multiply back with an exponent-split product.
+            let delta = if direct.is_finite() {
+                direct + 0.0
+            } else {
+                let m = inflow
+                    .iter()
+                    .chain(outflow.iter())
+                    .fold(0.0f64, |acc, x| acc.max(*x));
+                let a = alpha.max(beta);
+                if m == 0.0 || a == 0.0 {
+                    0.0
+                } else {
+                    let sin: f64 = inflow.iter().map(|x| x / m).sum();
+                    let sout: f64 = outflow.iter().map(|x| x / m).sum();
+                    mul3(m, a, (alpha / a) * sin - (beta / a) * sout) + 0.0
+                }
+            };
             let store = (store0 + dt * delta).max(0.0);
             if !delta.is_finite() || !store.is_finite() {
                 return Err(err("store/delta out of finite range"));
@@ -89,9 +166,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"store": store, "delta": delta,
                 "dance_duration": dance(delta, input)?}))
         }
-        "dance" => Ok(serde_json::json!({"dance_duration":
-            dance(num(input, "delta_store")?, input)?})),
-        _ => Err(err(format!("unknown op {op}"))),
+        "dance" => {
+            check_keys(input, &["delta_store", "base", "gain", "limit"])?;
+            Ok(serde_json::json!({"dance_duration":
+            dance(num(input, "delta_store")?, input)?}))
+        }
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

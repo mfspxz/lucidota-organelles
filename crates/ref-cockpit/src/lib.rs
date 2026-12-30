@@ -49,23 +49,50 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     Ok((a[0], a[1]))
 }
 
-fn ratio(a: i64, b: i64) -> f64 {
-    // Callers validate 0 <= a <= b; b == 0 is the consistent 0/0 case,
+fn ratio(a: u64, b: u64) -> f64 {
+    // Callers validate a <= b; b == 0 is the consistent 0/0 case,
     // defined as 1.0 upstream. No clamp: impossible counts are rejected,
-    // not laundered into clean-looking ratios.
-    if b == 0 {
+    // not laundered into clean-looking ratios. a < b must not saturate
+    // to 1.0 through f64 rounding of huge counts.
+    if b == 0 || a == b {
         1.0
     } else {
-        a as f64 / b as f64
+        let r = a as f64 / b as f64;
+        if r >= 1.0 {
+            1.0 - 2f64.powi(-53)
+        } else {
+            r
+        }
     }
 }
+
+fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(err(format!("unknown field {k}")));
+    }
+    Ok(())
+}
+
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "metrics" => {
+            check_keys(
+                input,
+                &[
+                    "claims_with_evidence",
+                    "total_claims_emitted",
+                    "displayed_ok",
+                    "unknown_displayed_as_ok",
+                    "exports_missing_audit_step",
+                ],
+            )?;
             let g = |k: &str| {
                 input[k]
-                    .as_i64()
-                    .ok_or_else(|| err(format!("{k} required")))
+                    .as_u64()
+                    .ok_or_else(|| err(format!("{k} required (non-negative integer)")))
             };
             let (cwe, tce, dok, uok, ema) = (
                 g("claims_with_evidence")?,
@@ -74,9 +101,6 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 g("unknown_displayed_as_ok")?,
                 g("exports_missing_audit_step")?,
             );
-            if [cwe, tce, dok, uok, ema].iter().any(|n| *n < 0) {
-                return Err(err("counts must be non-negative"));
-            }
             if cwe > tce {
                 return Err(err(
                     "claims_with_evidence cannot exceed total_claims_emitted",
@@ -86,11 +110,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "anti_slop_ratio": ratio(cwe, tce),
                 // f64 sum: dok + uok as i64 overflows at i64::MAX.
                 "cockpit_honesty": if dok == 0 && uok == 0 { 1.0 }
-                    else { dok as f64 / (dok as f64 + uok as f64) },
+                    else {
+                        let h = dok as f64 / (dok as f64 + uok as f64);
+                        if uok > 0 && h >= 1.0 { 1.0 - 2f64.powi(-53) } else { h }
+                    },
                 // Exact count, not an f64 approximation of it.
                 "audit_debt": ema}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

@@ -65,31 +65,44 @@ fn u64_field(input: &Value, key: &str) -> Result<u64, OrganelleError> {
         .as_u64()
         .ok_or_else(|| err(format!("{key} required (u64)")))
 }
+
+fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(err(format!("unknown field {k}")));
+    }
+    Ok(())
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "encrypt" => {
+            check_keys(input, &["message", "e", "n"])?;
             let (m, e, n) = (
                 u64_field(input, "message")?,
                 u64_field(input, "e")?,
                 u64_field(input, "n")?,
             );
-            if n < 2 || e == 0 || m >= n {
-                return Err(err("n >= 2, e >= 1 and message in [0, n) required"));
+            // n <= 3: every residue is a fixed point; e == 1 is identity.
+            if n < 4 || e < 2 || m >= n {
+                return Err(err("n >= 4, e >= 2 and message in [0, n) required"));
             }
             Ok(serde_json::json!({"ciphertext": powmod(m, e, n)}))
         }
         "decrypt" => {
+            check_keys(input, &["ciphertext", "d", "n"])?;
             let (c, d, n) = (
                 u64_field(input, "ciphertext")?,
                 u64_field(input, "d")?,
                 u64_field(input, "n")?,
             );
-            if n < 2 || d == 0 || c >= n {
-                return Err(err("n >= 2, d >= 1 and ciphertext in [0, n) required"));
+            if n < 4 || d < 2 || c >= n {
+                return Err(err("n >= 4, d >= 2 and ciphertext in [0, n) required"));
             }
             Ok(serde_json::json!({"message": powmod(c, d, n)}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

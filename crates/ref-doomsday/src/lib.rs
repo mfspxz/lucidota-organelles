@@ -85,9 +85,20 @@ pub fn weekday_sunday0(year: i64, month: i64, day: i64) -> Result<i64, Organelle
     let days = era * 146097 + doe - 719468;
     Ok((days + 4).rem_euclid(7)) // 1970-01-01 Thursday = 4 (0=Sunday)
 }
+
+fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(err(format!("unknown field {k}")));
+    }
+    Ok(())
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "weekday" => {
+            check_keys(input, &["year", "month", "day"])?;
             let g = |k: &str| {
                 input[k]
                     .as_i64()

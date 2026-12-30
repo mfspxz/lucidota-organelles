@@ -49,9 +49,31 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     Ok((a[0], a[1]))
 }
 
+fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(err(format!("unknown field {k}")));
+    }
+    Ok(())
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "assess" => {
+            check_keys(
+                input,
+                &[
+                    "length",
+                    "width",
+                    "height",
+                    "mass",
+                    "b",
+                    "k",
+                    "neck_lever",
+                    "max_index",
+                ],
+            )?;
             let (l, w, h, m) = (
                 num(input, "length")?,
                 num(input, "width")?,
@@ -80,7 +102,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let sphericity = ((w.ln() + h.ln() - 2.0 * l.ln()) / 3.0).exp();
             let s = l.max(w).max(h);
             let flatness = (l / s + w / s) / (2.0 * (h / s));
-            let righting = (b * m.ln() + k * flatness - lever.ln()).exp();
+            // Direct terms can be +/-inf cancelling exactly (huge b,k);
+            // fall back to a scaled exponent instead of rejecting.
+            let (tb, tk) = (b * m.ln(), k * flatness);
+            let exponent = if tb.is_finite() && tk.is_finite() {
+                tb + tk - lever.ln()
+            } else {
+                let scale = b.max(k);
+                scale * ((b / scale) * m.ln() + (k / scale) * flatness) - lever.ln()
+            };
+            let righting = exponent.exp();
             if !sphericity.is_finite()
                 || sphericity == 0.0
                 || !flatness.is_finite()
@@ -93,7 +124,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "flatness_index": flatness, "righting_time_index": righting,
                 "recovery_priority": (righting / max_index).clamp(0.0, 1.0)}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 
