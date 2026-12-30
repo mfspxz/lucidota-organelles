@@ -155,9 +155,34 @@ fn py_json_compact(v: &Value) -> String {
         ),
     }
 }
+
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn cap_len(len: usize, what: &str) -> Result<(), OrganelleError> {
+    if len > 100_000 {
+        return Err(err(format!("{what} exceeds 100000 cap")));
+    }
+    Ok(())
+}
+fn cap_chars(s: &str, what: &str) -> Result<(), OrganelleError> {
+    if s.chars().count() > 1_000_000 {
+        return Err(err(format!("{what} exceeds 1000000 char cap")));
+    }
+    Ok(())
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "prompt" => {
+            check_fields(input, &["kind", "ontology", "task", "files"])?;
             let onto = match &input["ontology"] {
                 // Pre-serialized ontology JSON preserves Python dict
                 // insertion order (serde_json Map sorts keys).
@@ -176,11 +201,24 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 None => Vec::new(),
                 Some(v) => str_list(v)?,
             };
-            for key in ["kind", "task"] {
-                if text_of(input, key)?.is_empty() {
-                    return Err(err(format!("{key} must be non-empty")));
+            cap_len(files.len(), "files")?;
+            if files.iter().any(|f| f.trim().is_empty() || f.trim() != f) {
+                return Err(err("files must be non-blank and unpadded"));
+            }
+            {
+                let mut seen = std::collections::HashSet::new();
+                if files.iter().any(|f| !seen.insert(f)) {
+                    return Err(err("files must not contain duplicates"));
                 }
             }
+            for key in ["kind", "task"] {
+                let v = text_of(input, key)?;
+                cap_chars(&v, key)?;
+                if v.trim().is_empty() {
+                    return Err(err(format!("{key} must be non-blank")));
+                }
+            }
+            cap_chars(&onto, "ontology")?;
             let files_s = if files.is_empty() {
                 "none specified".to_string()
             } else {
@@ -193,9 +231,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "prompt_chars": body.chars().count()}),
             )
         }
-        "sha" => Ok(serde_json::json!({"sha256": sha256_hex(text_of(input, "text")?.as_bytes())})),
+        "sha" => {
+            check_fields(input, &["text"])?;
+            let text = text_of(input, "text")?;
+            cap_chars(&text, "text")?;
+            Ok(serde_json::json!({"sha256": sha256_hex(text.as_bytes())}))
+        }
         "parse_result" => {
+            check_fields(input, &["stdout", "subreceipt"])?;
             let stdout = text_of(input, "stdout")?;
+            cap_chars(&stdout, "stdout")?;
             if let Some(sd) = input.get("subreceipt") {
                 if !sd.is_object() {
                     return Err(err("subreceipt must be object"));
@@ -229,7 +274,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .map(String::from);
             }
             // Subreceipt file content caller-supplied; merge {**data, **sd}.
-            if sub.is_some() {
+            // Merge whenever supplied: dropping it when stdout carried no
+            // receipt path silently lost caller data.
+            {
                 if let Some(sd) = input["subreceipt"].as_object() {
                     let mut merged = data.as_object().cloned().unwrap_or_default();
                     for (k, v) in sd {
@@ -240,7 +287,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             Ok(serde_json::json!({"subreceipt_path": sub, "data": data}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

@@ -127,6 +127,9 @@ pub fn signature(tokens: &[String], k: usize) -> Result<Vec<u64>, OrganelleError
     if toks.is_empty() {
         return Ok(vec![MAX64; k]);
     }
+    if k.checked_mul(toks.len()).is_none_or(|n| n > 10_000_000) {
+        return Err(err("signature work k*tokens exceeds 10000000 cap"));
+    }
     Ok((0..k as u32)
         .map(|i| toks.iter().map(|t| hash_seed_token(i, t)).min().unwrap())
         .collect())
@@ -171,20 +174,64 @@ fn int_or(input: &Value, key: &str, default: u64, max: u64) -> Result<usize, Org
 }
 fn tokens_from(input: &Value, key: &str) -> Result<Vec<String>, OrganelleError> {
     if let Some(text) = input[key].as_str() {
-        return shingles(text, int_or(input, "width", 5, 100_000)?);
+        cap_chars(text, key)?;
+        let sh = shingles(text, int_or(input, "width", 5, 100_000)?)?;
+        cap_len(sh.len(), "tokens")?;
+        return Ok(sh);
     }
-    str_list(&input[key])
+    let toks = str_list(&input[key])?;
+    cap_len(toks.len(), "tokens")?;
+    // Empty tokens are established valid input (filtered by signature());
+    // whitespace-only or padded tokens are distinct identities, rejected.
+    if toks
+        .iter()
+        .any(|t| !t.is_empty() && (t.trim().is_empty() || t.trim() != t))
+    {
+        return Err(err("tokens must be non-blank and unpadded"));
+    }
+    Ok(toks)
+}
+
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn cap_len(len: usize, what: &str) -> Result<(), OrganelleError> {
+    if len > 100_000 {
+        return Err(err(format!("{what} exceeds 100000 cap")));
+    }
+    Ok(())
+}
+fn cap_chars(s: &str, what: &str) -> Result<(), OrganelleError> {
+    if s.chars().count() > 1_000_000 {
+        return Err(err(format!("{what} exceeds 1000000 char cap")));
+    }
+    Ok(())
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
-    let k = int_or(input, "k", 128, 100_000)?;
     match op {
         "signature" => {
+            check_fields(input, &["tokens", "width", "k"])?;
+            let k = int_or(input, "k", 128, 100_000)?;
             let toks = tokens_from(input, "tokens")?;
             let sig = signature(&toks, k)?;
-            Ok(serde_json::json!({"signature": sig, "k": k, "n_tokens": toks.len()}))
+            let distinct: std::collections::HashSet<&str> = toks
+                .iter()
+                .map(|t| t.as_str())
+                .filter(|t| !t.is_empty())
+                .collect();
+            Ok(serde_json::json!({"signature": sig, "k": k, "n_tokens": distinct.len()}))
         }
         "similarity" => {
-            if input.get("sig_a").is_some() {
+            if input.get("sig_a").is_some() || input.get("sig_b").is_some() {
+                check_fields(input, &["sig_a", "sig_b"])?;
                 let get = |key: &str| -> Result<Vec<u64>, OrganelleError> {
                     input[key]
                         .as_array()
@@ -194,14 +241,20 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         .collect()
                 };
                 let (a, b) = (get("sig_a")?, get("sig_b")?);
+                cap_len(a.len(), "sig_a")?;
+                cap_len(b.len(), "sig_b")?;
                 return Ok(serde_json::json!({"similarity": similarity(&a, &b)?, "k": a.len()}));
             }
+            check_fields(input, &["a", "b", "width", "k"])?;
+            let k = int_or(input, "k", 128, 100_000)?;
             let a = signature(&tokens_from(input, "a")?, k)?;
             let b = signature(&tokens_from(input, "b")?, k)?;
             Ok(serde_json::json!({"similarity": similarity(&a, &b)?, "k": k}))
         }
         "shingles" => {
+            check_fields(input, &["text", "width"])?;
             let text = input["text"].as_str().ok_or_else(|| err("text required"))?;
+            cap_chars(text, "text")?;
             let width = int_or(input, "width", 5, 100_000)?;
             let sh = shingles(text, width)?;
             Ok(serde_json::json!({"shingles": sh, "width": width}))

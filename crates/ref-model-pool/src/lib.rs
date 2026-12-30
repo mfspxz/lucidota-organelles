@@ -104,12 +104,14 @@ fn parse_tier(v: &Value) -> Result<Tier, OrganelleError> {
     if let Some(n) = v.as_str() {
         return builtin(n).ok_or_else(|| err(format!("unknown tier {n}")));
     }
+    check_fields(v, &["name", "ram_mb", "tier"])?;
     let name = text_of(v, "name")?;
     let ram_mb = v["ram_mb"]
         .as_i64()
         .ok_or_else(|| err("ram_mb required (integer)"))?;
     let tier = text_of(v, "tier")?;
-    if name.is_empty()
+    if name.trim().is_empty()
+        || name.trim() != name
         || !(1..=1_000_000_000).contains(&ram_mb)
         || !matches!(tier.as_str(), "T1" | "T2" | "T3")
     {
@@ -119,13 +121,35 @@ fn parse_tier(v: &Value) -> Result<Tier, OrganelleError> {
     }
     Ok(Tier { name, ram_mb, tier })
 }
+
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn cap_len(len: usize, what: &str) -> Result<(), OrganelleError> {
+    if len > 100_000 {
+        return Err(err(format!("{what} exceeds 100000 cap")));
+    }
+    Ok(())
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
-        "tiers" => Ok(serde_json::json!({"tiers":
+        "tiers" => {
+            check_fields(input, &[])?;
+            Ok(serde_json::json!({"tiers":
             (["qwen-0.5b", "reasoning-t2", "tool-t2", "qwen-7b"]
             .iter().map(|n| tier_json(&builtin(n).unwrap()))
-            .collect::<Vec<_>>())})),
+            .collect::<Vec<_>>())}))
+        }
         "simulate" => {
+            check_fields(input, &["ram_ceiling_mb", "actions"])?;
             let ceiling = match input.get("ram_ceiling_mb") {
                 None => 6000,
                 Some(v) => {
@@ -141,13 +165,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let mut loaded: Vec<Tier> = Vec::new(); // dict insertion order
             let used = |l: &[Tier]| l.iter().map(|m| m.ram_mb).sum::<i64>();
             let mut results = Vec::new();
-            for a in input["actions"]
+            let actions = input["actions"]
                 .as_array()
-                .ok_or_else(|| err("actions required"))?
-            {
-                if !a.is_object() {
-                    return Err(err("action must be object"));
-                }
+                .ok_or_else(|| err("actions required"))?;
+            cap_len(actions.len(), "actions")?;
+            for a in actions {
+                check_fields(a, &["action", "model"])?;
                 let act = a["action"]
                     .as_str()
                     .ok_or_else(|| err("action required (string)"))?;
@@ -219,7 +242,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "loaded": loaded.iter().map(tier_json).collect::<Vec<_>>(),
                 "results": results}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

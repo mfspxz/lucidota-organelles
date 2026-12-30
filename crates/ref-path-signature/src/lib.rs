@@ -125,8 +125,47 @@ fn level2(path: &[Vec<f64>]) -> Vec<Vec<f64>> {
     }
     s2
 }
+
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn cap_len(len: usize, what: &str) -> Result<(), OrganelleError> {
+    if len > 100_000 {
+        return Err(err(format!("{what} exceeds 100000 cap")));
+    }
+    Ok(())
+}
+fn norm0(v: f64) -> f64 {
+    if v == 0.0 {
+        0.0
+    } else {
+        v
+    }
+}
+fn norm_mat(m: Vec<Vec<f64>>) -> Vec<Vec<f64>> {
+    m.into_iter()
+        .map(|r| r.into_iter().map(norm0).collect())
+        .collect()
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    if !matches!(
+        op,
+        "lead_lag" | "signature" | "signature_flat" | "logsig_level2" | "normalize"
+    ) {
+        return Err(OrganelleError::not_found(format!("unknown op {op}")));
+    }
+    check_fields(input, &["path", "depth"])?;
     let path = matrix(&input["path"])?;
+    cap_len(path.len(), "path rows")?;
+    cap_len(path.iter().map(|r| r.len()).sum(), "path elements")?;
     if path.is_empty() || path[0].is_empty() || path.iter().any(|r| r.len() != path[0].len()) {
         return Err(err("path rows must be non-empty and equal length"));
     }
@@ -144,33 +183,50 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     if dim.checked_pow(depth as u32).is_none_or(|n| n > 1_000_000) {
         return Err(err("signature size exceeds 1000000"));
     }
+    if matches!(op, "signature" | "signature_flat") {
+        let level_total: usize = (1..=depth).map(|k| dim.pow(k as u32)).sum();
+        if path
+            .len()
+            .checked_mul(level_total)
+            .is_none_or(|n| n > 10_000_000)
+        {
+            return Err(err("signature work rows*levels exceeds 10000000 cap"));
+        }
+    }
     match op {
-        "lead_lag" => Ok(serde_json::json!({"path": lead_lag(&path)})),
+        "lead_lag" => Ok(serde_json::json!({"path": norm_mat(lead_lag(&path))})),
         "signature" => {
             let levels = signature(&path, depth);
             if levels.iter().flatten().any(|v| !v.is_finite()) {
                 return Err(err("signature result non-finite"));
             }
             let level1: Vec<f64> = match (path.first(), path.last()) {
-                (Some(a), Some(b)) => b.iter().zip(a).map(|(x, y)| x - y).collect(),
+                (Some(a), Some(b)) => b.iter().zip(a).map(|(x, y)| norm0(x - y)).collect(),
                 _ => vec![],
             };
-            Ok(serde_json::json!({"levels": levels,
-                "signature_level1": level1, "signature_level2": level2(&path) }))
+            let s2 = level2(&path);
+            if s2.iter().flatten().any(|v| !v.is_finite()) {
+                return Err(err("signature_level2 result non-finite"));
+            }
+            Ok(serde_json::json!({"levels": norm_mat(levels),
+                "signature_level1": level1, "signature_level2": norm_mat(s2) }))
         }
         "signature_flat" => {
             let flat = signature(&path, depth).concat();
             if flat.iter().any(|v| !v.is_finite()) {
                 return Err(err("signature result non-finite"));
             }
-            Ok(serde_json::json!({"flat": flat}))
+            Ok(serde_json::json!({"flat": flat.into_iter().map(norm0).collect::<Vec<_>>()}))
         }
         "logsig_level2" => {
             let s2 = level2(&path);
             let d = s2.len();
-            Ok(serde_json::json!({"logsig": (0..d).map(|i| (0..d)
+            if s2.iter().flatten().any(|v| !v.is_finite()) {
+                return Err(err("logsig result non-finite"));
+            }
+            Ok(serde_json::json!({"logsig": norm_mat((0..d).map(|i| (0..d)
                 .map(|j| s2[i][j] - s2[j][i]).collect::<Vec<_>>())
-                .collect::<Vec<_>>()}))
+                .collect::<Vec<_>>())}))
         }
         "normalize" => {
             let origin = path[0].clone();
@@ -198,9 +254,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     }
                 }
             }
-            Ok(serde_json::json!({"path": out, "total_variation": tv}))
+            Ok(serde_json::json!({"path": norm_mat(out), "total_variation": norm0(tv)}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

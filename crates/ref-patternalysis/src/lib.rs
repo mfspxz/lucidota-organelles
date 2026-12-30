@@ -107,20 +107,51 @@ const LENSES: [(&str, &str); 20] = [
     ("Executive verdict", "One paragraph: real theater %, and overall honesty of the system.")
 ];
 const SYS: &str = "You are a ruthless senior code-quality analyst reviewing bullshit-audit findings (format 'file: finding') from a self-built AI system called LUCIDOTA. Analyze ONLY through the requested lens. Be concrete, cite real files, no fluff, 4-7 tight bullets. If the findings themselves are noise/false-positive under this lens, say so plainly.";
+
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn cap_len(len: usize, what: &str) -> Result<(), OrganelleError> {
+    if len > 100_000 {
+        return Err(err(format!("{what} exceeds 100000 cap")));
+    }
+    Ok(())
+}
+fn cap_chars(s: &str, what: &str) -> Result<(), OrganelleError> {
+    if s.chars().count() > 1_000_000 {
+        return Err(err(format!("{what} exceeds 1000000 char cap")));
+    }
+    Ok(())
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "digest" => {
+            check_fields(input, &["rows"])?;
             let rows = input["rows"]
                 .as_array()
                 .ok_or_else(|| err("rows array required"))?;
+            cap_len(rows.len(), "rows")?;
             // Missing/non-string file/finding silently became "".
             for r in rows {
-                if !r.is_object()
-                    || r["file"].as_str().filter(|s| !s.is_empty()).is_none()
-                    || !r["finding"].is_string()
-                {
-                    return Err(err("each row requires non-empty file and string finding"));
+                // Row extra fields (severity/line/...) pass through untouched.
+                let file_ok = r["file"]
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty() && s.trim() == s);
+                let finding_ok = r["finding"].as_str().is_some_and(|s| !s.trim().is_empty());
+                if !r.is_object() || !file_ok || !finding_ok {
+                    return Err(err(
+                        "each row requires non-blank unpadded file and non-blank finding",
+                    ));
                 }
+                cap_chars(r["finding"].as_str().unwrap_or(""), "finding")?;
             }
             let real: Vec<&Value> = rows
                 .iter()
@@ -144,10 +175,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "digest": digest}),
             )
         }
-        "lenses" => Ok(serde_json::json!({"lenses": LENSES.iter()
+        "lenses" => {
+            check_fields(input, &[])?;
+            Ok(serde_json::json!({"lenses": LENSES.iter()
             .map(|l| serde_json::json!({"title": l.0, "prompt": l.1}))
-            .collect::<Vec<_>>() })),
+            .collect::<Vec<_>>() }))
+        }
         "payload" => {
+            check_fields(input, &["lens_index", "real_count", "digest"])?;
             let i = input["lens_index"]
                 .as_u64()
                 .ok_or_else(|| err("lens_index required"))? as usize;
@@ -158,7 +193,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .as_u64()
                 .ok_or_else(|| err("real_count required (non-negative integer)"))?;
             let digest = text_of(input, "digest")?;
-            if real_count > 0 && digest.is_empty() {
+            cap_chars(&digest, "digest")?;
+            if real_count > 0 && digest.trim().is_empty() {
                 return Err(err("digest must be non-empty when real_count > 0"));
             }
             Ok(
@@ -172,6 +208,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         // call() retry loop: 7 attempts; HTTP 429/403/503 sleep 4*(attempt+1),
         // other HTTP fails immediately, transport error sleeps 3.
         "retry_policy" => {
+            check_fields(input, &["attempt", "status"])?;
             let attempt = input["attempt"]
                 .as_u64()
                 .ok_or_else(|| err("attempt required (non-negative integer)"))?;
@@ -197,7 +234,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 None => Ok(serde_json::json!({"action": "retry", "sleep_secs": 3})),
             }
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

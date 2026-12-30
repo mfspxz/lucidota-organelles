@@ -79,7 +79,7 @@ fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
 
 fn finite(v: f64, what: &str) -> Result<f64, OrganelleError> {
     if v.is_finite() {
-        Ok(v)
+        Ok(if v == 0.0 { 0.0 } else { v })
     } else {
         Err(err(format!("{what} overflowed to non-finite")))
     }
@@ -147,11 +147,32 @@ fn eta_of(input: &Value) -> Result<f64, OrganelleError> {
     }
     Ok(eta)
 }
+
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn cap_len(len: usize, what: &str) -> Result<(), OrganelleError> {
+    if len > 100_000 {
+        return Err(err(format!("{what} exceeds 100000 cap")));
+    }
+    Ok(())
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "loss" | "grad" | "step" | "forward" => {
+            check_fields(input, &["W", "x", "eta", "target"])?;
             let w = matrix(&input["W"])?;
             let x = f64_list(&input["x"])?;
+            cap_len(w.iter().map(|r| r.len()).sum(), "W elements")?;
+            cap_len(x.len(), "x")?;
             check_shape(&w, &x)?;
             let eta = eta_of(input)?;
             match op {
@@ -167,8 +188,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
         }
         "sequence" => {
+            check_fields(input, &["W0", "x_seq", "eta"])?;
             let x_seq = matrix(&input["x_seq"])?;
             let mut w = matrix(&input["W0"])?;
+            cap_len(x_seq.len(), "x_seq")?;
+            cap_len(w.iter().map(|r| r.len()).sum(), "W0 elements")?;
             if x_seq.is_empty() {
                 return Err(err("x_seq must be non-empty"));
             }
@@ -183,10 +207,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             Ok(serde_json::json!({"H": h_all, "W_final": w}))
         }
-        "init" => Err(err(
-            "numpy default_rng init not ported; supply explicit W/W0",
-        )),
-        _ => Err(err(format!("unknown op {op}"))),
+        "init" => {
+            check_fields(input, &[])?;
+            Err(err(
+                "numpy default_rng init not ported; supply explicit W/W0",
+            ))
+        }
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 pub fn manifest() -> OrganelleManifest {
