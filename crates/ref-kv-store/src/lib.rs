@@ -26,7 +26,8 @@ fn manifest() -> OrganelleManifest {
                 description: "store value under key".to_string(),
                 input_schema: serde_json::json!({
                     "type": "object", "required": ["key", "value"],
-                    "properties": {"key": {"type": "string", "minLength": 1, "maxLength": 1024}}
+                    "additionalProperties": false,
+                    "properties": {"key": {"type": "string", "minLength": 1, "maxLength": 1024}, "value": {}}
                 }),
                 mutation_class: Some(MutationClass::Write),
                 required_capability: Some("kv.write".to_string()),
@@ -36,7 +37,8 @@ fn manifest() -> OrganelleManifest {
                 description: "read value by key".to_string(),
                 input_schema: serde_json::json!({
                     "type": "object", "required": ["key"],
-                    "properties": {"key": {"type": "string"}}
+                    "additionalProperties": false,
+                    "properties": {"key": {"type": "string", "minLength": 1, "maxLength": 1024}}
                 }),
                 mutation_class: None,
                 required_capability: None,
@@ -46,7 +48,8 @@ fn manifest() -> OrganelleManifest {
                 description: "delete key".to_string(),
                 input_schema: serde_json::json!({
                     "type": "object", "required": ["key"],
-                    "properties": {"key": {"type": "string"}}
+                    "additionalProperties": false,
+                    "properties": {"key": {"type": "string", "minLength": 1, "maxLength": 1024}}
                 }),
                 mutation_class: Some(MutationClass::Write),
                 required_capability: Some("kv.write".to_string()),
@@ -54,7 +57,9 @@ fn manifest() -> OrganelleManifest {
             Contract {
                 op: "list".to_string(),
                 description: "list all keys".to_string(),
-                input_schema: serde_json::json!({"type": "object"}),
+                input_schema: serde_json::json!({
+                    "type": "object", "additionalProperties": false, "properties": {}
+                }),
                 mutation_class: None,
                 required_capability: None,
             },
@@ -107,7 +112,22 @@ fn checked_key(input: &Value) -> Result<String, OrganelleError> {
     Ok(key.to_string())
 }
 
+/// Exact serialized length of a JSON string (quotes + escapes).
+fn escaped_len(s: &str) -> usize {
+    let mut n = 2usize;
+    for c in s.chars() {
+        n += match c {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+            c if (c as u32) < 0x20 => 6,
+            c => c.len_utf8(),
+        };
+    }
+    n
+}
+
 /// Iterative bound on a stored value: serialized size, depth, node count.
+/// Wave58: accounting is exact serialized bytes — escape expansion and
+/// wide numbers previously bypassed MAX_VALUE_BYTES.
 fn checked_value(v: &Value) -> Result<(), OrganelleError> {
     let mut stack: Vec<(&Value, usize)> = vec![(v, 0)];
     let mut nodes = 0usize;
@@ -121,19 +141,21 @@ fn checked_value(v: &Value) -> Result<(), OrganelleError> {
             ));
         }
         match cur {
-            Value::String(s) => bytes += s.len() + 2,
+            Value::String(s) => bytes += escaped_len(s),
             Value::Array(a) => {
-                bytes += 2;
+                bytes += 2 + a.len().saturating_sub(1);
                 stack.extend(a.iter().map(|x| (x, depth + 1)));
             }
             Value::Object(o) => {
-                bytes += 2;
+                bytes += 2 + o.len().saturating_sub(1);
                 for (k, x) in o {
-                    bytes += k.len() + 3;
+                    bytes += escaped_len(k) + 1;
                     stack.push((x, depth + 1));
                 }
             }
-            _ => bytes += 8,
+            Value::Number(n) => bytes += n.to_string().len(),
+            Value::Bool(b) => bytes += if *b { 4 } else { 5 },
+            Value::Null => bytes += 4,
         }
         if bytes > MAX_VALUE_BYTES {
             return Err(OrganelleError::new(
@@ -160,6 +182,23 @@ impl Organelle for KvStore {
         // Wave28: missing/mistyped key previously defaulted to "" and a
         // missing value stored as null; store was unbounded. Explicit
         // null value remains valid; absent value is rejected.
+        // Wave58: unknown fields (ttl/default/prefix) were silently ignored.
+        let allowed: &[&str] = match op {
+            "put" => &["key", "value"],
+            "get" | "delete" => &["key"],
+            "list" => &[],
+            _ => return Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        };
+        if let Some(obj) = input.as_object() {
+            for k in obj.keys() {
+                if !allowed.contains(&k.as_str()) {
+                    return Err(OrganelleError::new(
+                        "rejected",
+                        format!("unknown field \"{k}\""),
+                    ));
+                }
+            }
+        }
         let mut data = self
             .data
             .lock()

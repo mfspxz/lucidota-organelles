@@ -27,6 +27,7 @@ fn manifest() -> OrganelleManifest {
                 description: "store text content under its sha256 id".to_string(),
                 input_schema: serde_json::json!({
                     "type": "object", "required": ["content"],
+                    "additionalProperties": false,
                     "properties": {"content": {"type": "string", "maxLength": 1000000}}
                 }),
                 mutation_class: Some(MutationClass::Write),
@@ -37,7 +38,8 @@ fn manifest() -> OrganelleManifest {
                 description: "retrieve content by id".to_string(),
                 input_schema: serde_json::json!({
                     "type": "object", "required": ["id"],
-                    "properties": {"id": {"type": "string", "minLength": 64, "maxLength": 64}}
+                    "additionalProperties": false,
+                    "properties": {"id": {"type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-f]{64}$"}}
                 }),
                 mutation_class: None,
                 required_capability: None,
@@ -104,6 +106,23 @@ impl Organelle for FileCas {
         op: &str,
         input: Value,
     ) -> Result<Value, OrganelleError> {
+        // Wave58: unknown fields (name/id on put, verify on get) were
+        // silently ignored on direct handle.
+        let allowed: &[&str] = match op {
+            "put" => &["content"],
+            "get" => &["id"],
+            _ => return Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        };
+        if let Some(obj) = input.as_object() {
+            for k in obj.keys() {
+                if !allowed.contains(&k.as_str()) {
+                    return Err(OrganelleError::new(
+                        "rejected",
+                        format!("unknown field \"{k}\""),
+                    ));
+                }
+            }
+        }
         match op {
             "put" => {
                 // Wave28: validate before touching disk — missing/mistyped

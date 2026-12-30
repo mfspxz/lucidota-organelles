@@ -23,7 +23,9 @@ fn manifest() -> OrganelleManifest {
                 op: "seal".to_string(),
                 description: "seal a value with its sha256".to_string(),
                 input_schema: serde_json::json!({
-                    "type": "object", "required": ["data"]
+                    "type": "object", "required": ["data"],
+                    "additionalProperties": false,
+                    "properties": {"data": {}}
                 }),
                 mutation_class: None,
                 required_capability: None,
@@ -33,7 +35,8 @@ fn manifest() -> OrganelleManifest {
                 description: "verify a seal against data".to_string(),
                 input_schema: serde_json::json!({
                     "type": "object", "required": ["data", "sha256"],
-                    "properties": {"sha256": {"type": "string"}}
+                    "additionalProperties": false,
+                    "properties": {"data": {}, "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}
                 }),
                 mutation_class: None,
                 required_capability: None,
@@ -60,9 +63,14 @@ pub struct HashSeal {
 
 /// Wave27: bound data before recursive canonical hashing (depth/node
 /// caps, iterative walk). Explicit null remains valid data.
+const MAX_DATA_BYTES: usize = 1_000_000;
+
 fn check_data(v: &Value) -> Result<(), OrganelleError> {
     let mut stack: Vec<(&Value, usize)> = vec![(v, 0)];
     let mut nodes = 0usize;
+    // Wave58: node/depth caps alone let one unbounded string (or many
+    // medium strings / a huge object key) through to canonical hashing.
+    let mut bytes = 0usize;
     while let Some((cur, depth)) = stack.pop() {
         nodes += 1;
         if nodes > 100_000 {
@@ -73,8 +81,36 @@ fn check_data(v: &Value) -> Result<(), OrganelleError> {
         }
         match cur {
             Value::Array(a) => stack.extend(a.iter().map(|e| (e, depth + 1))),
-            Value::Object(o) => stack.extend(o.values().map(|e| (e, depth + 1))),
+            Value::Object(o) => {
+                for (k, val) in o {
+                    bytes += k.len();
+                    stack.push((val, depth + 1));
+                }
+            }
+            Value::String(s) => bytes += s.len(),
             _ => {}
+        }
+        if bytes > MAX_DATA_BYTES {
+            return Err(OrganelleError::failed(format!(
+                "data exceeds {MAX_DATA_BYTES} string/key bytes"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Wave58: unknown/typo'd fields (e.g. algorithm:"md5") were silently
+/// ignored on direct handle; per-op allowlists now reject them.
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| OrganelleError::failed("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(OrganelleError::new(
+                "rejected",
+                format!("unknown field \"{k}\""),
+            ));
         }
     }
     Ok(())
@@ -108,6 +144,7 @@ impl Organelle for HashSeal {
     ) -> Result<Value, OrganelleError> {
         match op {
             "seal" => {
+                check_fields(&input, &["data"])?;
                 let digest = organelle_manifest::hash_value_checked(data_in(&input)?)
                     .map_err(|e| OrganelleError::failed(format!("seal refused: {e}")))?;
                 Ok(serde_json::json!({
@@ -116,6 +153,7 @@ impl Organelle for HashSeal {
                 }))
             }
             "verify" => {
+                check_fields(&input, &["data", "sha256"])?;
                 let digest = organelle_manifest::hash_value_checked(data_in(&input)?)
                     .map_err(|e| OrganelleError::failed(format!("verify refused: {e}")))?;
                 let claimed = input

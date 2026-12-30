@@ -25,6 +25,7 @@ fn manifest() -> OrganelleManifest {
             description: "queue a notification into the local outbox".to_string(),
             input_schema: serde_json::json!({
                 "type": "object", "required": ["channel", "title", "body"],
+                "additionalProperties": false,
                 "properties": {
                     "channel": {"type": "string", "minLength": 1, "maxLength": 256},
                     "title": {"type": "string", "minLength": 1, "maxLength": 4096},
@@ -105,9 +106,29 @@ impl Organelle for Notify {
             }
             Ok(s.to_string())
         };
+        // Wave58: unknown fields (recipient/priority) were silently
+        // dropped; padded/blank/control channel or title queued verbatim.
+        if let Some(obj) = input.as_object() {
+            for k in obj.keys() {
+                if !["channel", "title", "body"].contains(&k.as_str()) {
+                    return Err(OrganelleError::new(
+                        "rejected",
+                        format!("unknown field \"{k}\""),
+                    ));
+                }
+            }
+        }
         let channel = field("channel", 1, 256)?;
         let title = field("title", 1, 4096)?;
         let body = field("body", 0, 100_000)?;
+        for (k, v) in [("channel", &channel), ("title", &title)] {
+            if v.trim() != v || v.trim().is_empty() || v.chars().any(char::is_control) {
+                return Err(OrganelleError::new(
+                    "rejected",
+                    format!("{k} must be canonical: non-blank, unpadded, no control chars"),
+                ));
+            }
+        }
         // P1 lane 3: the outbox dir must sit under an approved write root.
         // The filename is a content hash, so joining it onto the approved
         // dir cannot escape.

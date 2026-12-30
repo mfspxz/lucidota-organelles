@@ -65,6 +65,7 @@ fn manifest() -> OrganelleManifest {
             input_schema: serde_json::json!({
                 "type": "object",
                 "required": ["len"],
+                "additionalProperties": false,
                 "properties": {
                     "len": {"type": "integer", "minimum": 0, "maximum": MAX_FILL_BYTES}
                 }
@@ -181,9 +182,30 @@ impl Organelle for EntropySource {
     ) -> Result<Value, OrganelleError> {
         match op {
             "fill" => {
-                let len = input["len"]
-                    .as_u64()
-                    .ok_or_else(|| OrganelleError::new("rejected", "len must be an integer"))?;
+                // Wave58: unknown fields (seed/deterministic) were silently
+                // ignored; integral-float len (valid JSON Schema integer)
+                // was rejected on direct handle.
+                if let Some(obj) = input.as_object() {
+                    for k in obj.keys() {
+                        if k != "len" {
+                            return Err(OrganelleError::new(
+                                "rejected",
+                                format!("unknown field \"{k}\""),
+                            ));
+                        }
+                    }
+                }
+                let len = match &input["len"] {
+                    v if v.as_u64().is_some() => v.as_u64().unwrap(),
+                    v => match v.as_f64() {
+                        Some(f)
+                            if f.fract() == 0.0 && (0.0..=MAX_FILL_BYTES as f64).contains(&f) =>
+                        {
+                            f as u64
+                        }
+                        _ => return Err(OrganelleError::new("rejected", "len must be an integer")),
+                    },
+                };
                 // Compare in u64: `len as usize` truncates on 32-bit.
                 if len > MAX_FILL_BYTES as u64 {
                     return Err(OrganelleError::new(

@@ -52,6 +52,8 @@ pub enum DocError {
 pub const MAX_MARKDOWN_BYTES: usize = 16_777_216;
 const MAX_TITLE_BYTES: usize = 4096;
 const MAX_SECTION_DEPTH: usize = 6;
+/// Wave58: section count was unbounded within the markdown byte cap.
+pub const MAX_SECTIONS: usize = 10_000;
 
 fn valid_id_components(id: &str) -> bool {
     let parts: Vec<&str> = id.split('.').collect();
@@ -96,13 +98,23 @@ pub fn compile_manual(
     let mut raw_sections: Vec<(String, String, u8, String)> = Vec::new();
     let mut current: Option<(String, String, u8, String)> = None;
 
+    // Wave58: fenced code blocks are body text — example headings/xrefs
+    // inside them must not become sections or dangling references.
+    let mut in_fence = false;
     for line in markdown.lines() {
-        if let Some((level, id, heading)) = parse_numbered_heading(line)? {
-            if let Some(prev) = current.take() {
-                raw_sections.push(prev);
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+        } else if !in_fence {
+            if let Some((level, id, heading)) = parse_numbered_heading(line)? {
+                if let Some(prev) = current.take() {
+                    raw_sections.push(prev);
+                }
+                current = Some((id, heading, level, String::new()));
+                continue;
             }
-            current = Some((id, heading, level, String::new()));
-        } else if let Some((_, _, _, ref mut body)) = current {
+        }
+        if let Some((_, _, _, ref mut body)) = current {
             if !body.is_empty() {
                 body.push('\n');
             }
@@ -119,6 +131,11 @@ pub fn compile_manual(
     }
     if raw_sections.is_empty() {
         return Err(DocError::EmptyManual);
+    }
+    if raw_sections.len() > MAX_SECTIONS {
+        return Err(DocError::InvalidInput(format!(
+            "manual exceeds {MAX_SECTIONS} sections"
+        )));
     }
 
     let mut ids = BTreeSet::new();
@@ -315,7 +332,21 @@ fn parse_numbered_heading(line: &str) -> Result<Option<(u8, String, String)>, Do
 
 fn extract_xrefs(body: &str) -> Vec<String> {
     let mut out = BTreeSet::new();
-    let chars: Vec<char> = body.chars().collect();
+    // Wave58: xrefs inside fenced code are examples, not references.
+    let mut in_fence = false;
+    let mut kept = String::new();
+    for line in body.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if !in_fence {
+            kept.push_str(line);
+            kept.push('\n');
+        }
+    }
+    let chars: Vec<char> = kept.chars().collect();
     let mut i = 0;
     while i < chars.len() {
         let step = if chars[i] == '→' || chars[i] == '§' {

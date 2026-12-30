@@ -42,6 +42,23 @@ fn compile(input: &Value) -> Result<CompiledManual, OrganelleError> {
 }
 
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    // Wave58: unknown/typo'd fields (titel, limit, theme) were silently
+    // ignored, falling back to defaults; per-op allowlists reject them.
+    let allowed: &[&str] = match op {
+        "compile_manual" => &["markdown", "title", "version"],
+        "lookup" => &["markdown", "title", "version", "id"],
+        "search" => &["markdown", "title", "version", "query"],
+        "render" => &["markdown", "title", "version", "format"],
+        "set_diff" => &["before", "after"],
+        _ => return Err(OrganelleError::not_found(format!("unknown op {op}"))),
+    };
+    if let Some(obj) = input.as_object() {
+        for k in obj.keys() {
+            if !allowed.contains(&k.as_str()) {
+                return Err(err(format!("unknown field \"{k}\"")));
+            }
+        }
+    }
     match op {
         "compile_manual" => {
             let m = compile(input)?;
@@ -68,13 +85,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let query = input["query"]
                 .as_str()
                 .ok_or_else(|| err("query required"))?;
-            let hits: Vec<Value> = m
-                .search(query)
+            let all = m.search(query);
+            let total = all.len();
+            let hits: Vec<Value> = all
                 .into_iter()
                 .take(64)
                 .map(|s| json!({"id": s.id, "title": s.title}))
                 .collect();
-            Ok(json!({"hits": hits}))
+            // Wave58: truncation at 64 was silent; report total/truncated.
+            Ok(json!({"hits": hits, "total": total, "truncated": total > 64}))
         }
         "render" => {
             let m = compile(input)?;
@@ -119,10 +138,39 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 }
 
 fn contract(op: &str, description: &str) -> Contract {
+    // Wave58: schemas were bare {"type":"object"} — no required fields,
+    // no properties, unknown fields accepted at the host gate.
+    let (required, properties): (Vec<&str>, Value) = match op {
+        "compile_manual" => (
+            vec!["markdown"],
+            json!({"markdown": {"type": "string"}, "title": {"type": "string"}, "version": {"type": "string"}}),
+        ),
+        "lookup" => (
+            vec!["markdown", "id"],
+            json!({"markdown": {"type": "string"}, "title": {"type": "string"}, "version": {"type": "string"}, "id": {"type": "string"}}),
+        ),
+        "search" => (
+            vec!["markdown", "query"],
+            json!({"markdown": {"type": "string"}, "title": {"type": "string"}, "version": {"type": "string"}, "query": {"type": "string"}}),
+        ),
+        "render" => (
+            vec!["markdown"],
+            json!({"markdown": {"type": "string"}, "title": {"type": "string"}, "version": {"type": "string"}, "format": {"type": "string"}}),
+        ),
+        _ => (
+            vec!["before", "after"],
+            json!({"before": {"type": "array"}, "after": {"type": "array"}}),
+        ),
+    };
     Contract {
         op: op.to_string(),
         description: description.to_string(),
-        input_schema: json!({"type": "object"}),
+        input_schema: json!({
+            "type": "object",
+            "required": required,
+            "additionalProperties": false,
+            "properties": properties,
+        }),
         mutation_class: Some(MutationClass::ReadOnly),
         required_capability: None,
     }
