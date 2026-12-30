@@ -159,9 +159,22 @@ pub fn cooling(k: i64, t0: f64, alpha: f64) -> Result<f64, OrganelleError> {
             alpha.powf(k as f64)
         })
 }
+
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "acceptance" => {
+            check_fields(input, &["delta_e", "temperature"])?;
             let temperature = num(input, "temperature")?;
             if temperature < 0.0 {
                 return Err(err("temperature must be >= 0"));
@@ -169,10 +182,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"probability": acceptance(
                 num(input, "delta_e")?, temperature)}))
         }
-        "cooling" => Ok(serde_json::json!({"temperature": cooling(
+        "cooling" => {
+            check_fields(input, &["k", "t0", "alpha"])?;
+            Ok(serde_json::json!({"temperature": cooling(
             input["k"].as_i64().ok_or_else(|| err("k required"))?,
-            num_or(input, "t0", 1.0)?, num_or(input, "alpha", 0.95)?)?})),
+            num_or(input, "t0", 1.0)?, num_or(input, "alpha", 0.95)?)? + 0.0}))
+        }
         "decide" => {
+            check_fields(
+                input,
+                &["delta_e", "k", "t0", "alpha", "seed", "dormancy_floor"],
+            )?;
             let delta_e = num(input, "delta_e")?;
             let temp = cooling(
                 input["k"].as_i64().ok_or_else(|| err("k required"))?,
@@ -189,10 +209,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             let draw = PyRandom::new(seed as i128).random();
             Ok(serde_json::json!({"accept": draw <= p, "probability": p,
-                "temperature": temp,
+                "temperature": temp + 0.0,
                 "dormant": temp <= dormancy_floor && delta_e >= 0.0}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

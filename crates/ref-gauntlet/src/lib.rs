@@ -85,10 +85,61 @@ fn score_of(v: &Value) -> Result<f64, OrganelleError> {
     Ok(score)
 }
 
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn cap_len(len: usize, what: &str) -> Result<(), OrganelleError> {
+    if len > 100_000 {
+        return Err(err(format!("{what} exceeds 100000 cap")));
+    }
+    Ok(())
+}
+fn cap_chars(s: &str, what: &str) -> Result<(), OrganelleError> {
+    if s.chars().count() > 1_000_000 {
+        return Err(err(format!("{what} exceeds 1000000 char cap")));
+    }
+    Ok(())
+}
+
+fn valid_result(v: &Value) -> bool {
+    let Ok(score) = score_of(&v["score"]) else {
+        return false;
+    };
+    for k in ["novelty", "correctness", "fusion", "utility"] {
+        if let Some(x) = v.get(k) {
+            if score_of(x).is_err() {
+                return false;
+            }
+        }
+    }
+    for k in ["verdict", "bright_spot"] {
+        if let Some(x) = v.get(k) {
+            if !x.is_string() && !x.is_null() {
+                return false;
+            }
+        }
+    }
+    if let Some(f) = v.get("is_survivor") {
+        if f.as_bool() != Some(score >= 6.0) {
+            return false;
+        }
+    }
+    true
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "prompt" => {
+            check_fields(input, &["code"])?;
             let raw_code = text_of(input, "code")?;
+            cap_chars(&raw_code, "code")?;
             if raw_code.trim().is_empty() {
                 return Err(err("code must be non-blank"));
             }
@@ -99,6 +150,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .replace("{code}", &code)}))
         }
         "parse_response" => {
+            check_fields(input, &["content"])?;
+            cap_chars(&text_of(input, "content")?, "content")?;
             let raw = text_of(input, "content")?
                 .trim()
                 .replace("```json", "")
@@ -106,13 +159,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .trim()
                 .to_string();
             match serde_json::from_str::<Value>(&raw) {
-                Ok(v) if v.is_object() && score_of(&v["score"]).is_ok() => {
+                Ok(v) if v.is_object() && valid_result(&v) => {
                     Ok(serde_json::json!({"ok": true, "result": v}))
                 }
                 _ => Ok(serde_json::json!({"ok": false, "result": Value::Null})),
             }
         }
         "decision" => {
+            check_fields(input, &["result"])?;
             let r = &input["result"];
             if !r.is_object() {
                 return Err(err("result object required"));
@@ -135,6 +189,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .as_str()
                     .ok_or_else(|| err("name required (string)"))?;
                 if name.is_empty()
+                    || !name
+                        .bytes()
+                        .next()
+                        .is_some_and(|b| b.is_ascii_alphanumeric())
                     || name.contains("..")
                     || !name
                         .bytes()
@@ -150,9 +208,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "dst": dst}))
         }
         "leaderboard" => {
+            check_fields(input, &["results", "generated_at"])?;
             let results = input["results"]
                 .as_array()
                 .ok_or_else(|| err("results array required"))?;
+            cap_len(results.len(), "results")?;
             for r in results {
                 if !r.is_object() {
                     return Err(err("results entries must be objects"));
@@ -160,8 +220,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 score_of(&r["score"])?;
             }
             if let Some(g) = input.get("generated_at") {
-                if !g.is_string() {
-                    return Err(err("generated_at must be a string"));
+                if g.as_str().is_none_or(|s| s.trim().is_empty()) {
+                    return Err(err("generated_at must be a non-blank string"));
                 }
             }
             let mut survivors: Vec<Value> = results
@@ -185,7 +245,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "top_10": survivors.iter().take(10).cloned().collect::<Vec<_>>(),
                 "generated_at": input["generated_at"]}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

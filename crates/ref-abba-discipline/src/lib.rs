@@ -91,15 +91,41 @@ const LENSES: [(&str, &str); 5] = [
 fn opt_string(input: &Value, key: &str) -> Result<Value, OrganelleError> {
     match input.get(key) {
         None | Some(Value::Null) => Ok(Value::Null),
-        Some(Value::String(s)) => Ok(Value::String(s.clone())),
+        Some(Value::String(s)) if !s.trim().is_empty() => Ok(Value::String(s.clone())),
+        Some(Value::String(_)) => Err(err(format!("{key} must be non-blank"))),
         Some(_) => Err(err(format!("{key} must be a string"))),
     }
 }
 
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn cap_len(len: usize, what: &str) -> Result<(), OrganelleError> {
+    if len > 100_000 {
+        return Err(err(format!("{what} exceeds 100000 cap")));
+    }
+    Ok(())
+}
+fn cap_chars(s: &str, what: &str) -> Result<(), OrganelleError> {
+    if s.chars().count() > 1_000_000 {
+        return Err(err(format!("{what} exceeds 1000000 char cap")));
+    }
+    Ok(())
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "audit" => {
+            check_fields(input, &["text", "id", "title", "path", "exists"])?;
             let text = text_of(input, "text")?;
+            cap_chars(&text, "text")?;
             let subject_id = opt_string(input, "id")?;
             let title = opt_string(input, "title")?;
             let path = opt_string(input, "path")?;
@@ -138,17 +164,30 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             )
         }
         "report" => {
+            check_fields(input, &["rows", "expected_count"])?;
             let rows = input["rows"].as_array().ok_or_else(|| err("rows array"))?;
+            cap_len(rows.len(), "rows")?;
             let known: Vec<&str> = LENSES.iter().map(|(n, _)| *n).collect();
             let mut seen_paths = std::collections::HashSet::new();
             let mut errors = Vec::new();
             for r in rows {
-                if !r.is_object() {
-                    return Err(err("row object required"));
-                }
+                check_fields(
+                    r,
+                    &[
+                        "path",
+                        "has_claim_discipline_section",
+                        "declares_abba3_5_local",
+                        "missing_lenses",
+                        "subject_id",
+                        "title",
+                        "exists",
+                        "present_lenses",
+                    ],
+                )?;
                 let path = r["path"]
                     .as_str()
-                    .filter(|s| !s.trim().is_empty())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     .ok_or_else(|| err("row path required (string)"))?;
                 if !seen_paths.insert(path.to_string()) {
                     return Err(err("duplicate row path"));
@@ -198,7 +237,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
    "subject_rfc_count":rows.len(),"errors":errors}),
             )
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

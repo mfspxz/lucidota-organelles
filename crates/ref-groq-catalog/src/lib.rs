@@ -134,23 +134,45 @@ fn py_round2(x: f64) -> f64 {
     };
     r / 100.0
 }
+
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn cap_len(len: usize, what: &str) -> Result<(), OrganelleError> {
+    if len > 100_000 {
+        return Err(err(format!("{what} exceeds 100000 cap")));
+    }
+    Ok(())
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "rank" => {
+            check_fields(input, &["models"])?;
             let models = input["models"]
                 .as_array()
                 .ok_or_else(|| err("models array required"))?;
+            cap_len(models.len(), "models")?;
             // Wave14: entries without a non-empty string id used to be
             // silently dropped; duplicate ids silently collapsed.
             let mut ids: Vec<String> = Vec::new();
+            let mut seen: std::collections::HashSet<String> = Default::default();
             for m in models {
                 let id = m
                     .as_object()
                     .and_then(|o| o.get("id"))
                     .and_then(|v| v.as_str())
+                    .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .ok_or_else(|| err("each model requires a non-empty string id"))?;
-                if ids.iter().any(|x| x == id) {
+                    .ok_or_else(|| err("each model requires a non-blank string id"))?;
+                if !seen.insert(id.to_string()) {
                     return Err(err(format!("duplicate model id {id}")));
                 }
                 ids.push(id.to_string());
@@ -177,7 +199,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         .unwrap()
                 })
             });
-            let default_model = if ids.iter().any(|x| x == "llama-3.1-8b-instant") {
+            let default_model = if seen.contains("llama-3.1-8b-instant") {
                 Value::String("llama-3.1-8b-instant".into())
             } else if let Some(first) = ranked.first() {
                 first["id"].clone()
@@ -194,11 +216,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"default_model": default_model,
                 "ranked_known": ranked, "unknown_pricing_models": unknown}))
         }
-        "price_table" => Ok(serde_json::json!({"price": PRICE.iter().map(|p|
+        "price_table" => {
+            check_fields(input, &[])?;
+            Ok(serde_json::json!({"price": PRICE.iter().map(|p|
             serde_json::json!({"id": p.0, "input_per_1m_usd": p.1,
                 "output_per_1m_usd": p.2, "speed_tps": p.3, "role": p.4}))
-            .collect::<Vec<_>>() })),
-        _ => Err(err(format!("unknown op {op}"))),
+                .collect::<Vec<_>>() }))
+        }
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

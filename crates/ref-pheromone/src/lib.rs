@@ -107,11 +107,33 @@ const MAX_DB_ROWS: i64 = 1000;
 fn clamp_limit(limit: i64) -> i64 {
     limit.clamp(1, MAX_DB_ROWS)
 }
+
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn cap_len(len: usize, what: &str) -> Result<(), OrganelleError> {
+    if len > 100_000 {
+        return Err(err(format!("{what} exceeds 100000 cap")));
+    }
+    Ok(())
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
-        "clamp_limit" => Ok(serde_json::json!({"limit":
-            clamp_limit(input["limit"].as_i64().ok_or_else(|| err("limit int required"))?)})),
+        "clamp_limit" => {
+            check_fields(input, &["limit"])?;
+            Ok(serde_json::json!({"limit":
+            clamp_limit(input["limit"].as_i64().ok_or_else(|| err("limit int required"))?)}))
+        }
         "decay" => {
+            check_fields(input, &["rows", "limit"])?;
             let limit = clamp_limit(match input.get("limit") {
                 None => 20,
                 Some(v) => v.as_i64().ok_or_else(|| err("limit must be an integer"))?,
@@ -119,6 +141,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let rows_in = input["rows"]
                 .as_array()
                 .ok_or_else(|| err("rows array required"))?;
+            cap_len(rows_in.len(), "rows")?;
             let mut rows = Vec::new();
             for r in rows_in.iter().take(limit as usize) {
                 if !r.is_object() {
@@ -136,7 +159,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 if signal < 0.0 {
                     return Err(err("signal_value must be >= 0"));
                 }
-                let decayed = signal * 0.5f64.powf(hours / (half_seconds / 3600.0));
+                let decayed = signal * 0.5f64.powf(hours / (half_seconds / 3600.0)) + 0.0;
                 if !decayed.is_finite() {
                     return Err(err("decayed_value overflowed to non-finite"));
                 }
@@ -149,9 +172,19 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "graph_writes_performed": false}))
         }
         "signal_report" => {
+            check_fields(
+                input,
+                &[
+                    "surface_key",
+                    "execute",
+                    "signal_kind",
+                    "signal_value",
+                    "pheromone_uuid",
+                ],
+            )?;
             let surface_key = text_of(input, "surface_key")?;
-            if surface_key.is_empty() {
-                return Err(err("surface_key must be non-empty"));
+            if surface_key.trim().is_empty() {
+                return Err(err("surface_key must be non-blank"));
             }
             let execute = match input.get("execute") {
                 None => false,
@@ -163,11 +196,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 None => "used".to_string(),
                 Some(v) => v
                     .as_str()
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| !s.trim().is_empty())
                     .map(String::from)
-                    .ok_or_else(|| err("signal_kind must be a non-empty string"))?,
+                    .ok_or_else(|| err("signal_kind must be a non-blank string"))?,
             };
-            let signal_value = num_or(input, "signal_value", 1.0)?;
+            let signal_value = num_or(input, "signal_value", 1.0)? + 0.0;
             if signal_value < 0.0 {
                 return Err(err("signal_value must be >= 0"));
             }
@@ -175,9 +208,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 None | Some(Value::Null) => Value::Null,
                 Some(v) => v
                     .as_str()
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| !s.trim().is_empty())
                     .map(|s| Value::String(s.to_string()))
-                    .ok_or_else(|| err("pheromone_uuid must be a non-empty string or null"))?,
+                    .ok_or_else(|| err("pheromone_uuid must be a non-blank string or null"))?,
             };
             Ok(serde_json::json!({
                 "action": "signal",
@@ -189,7 +222,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "pheromone_uuid": pheromone_uuid,
                 "status": "PASS"}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 pub fn manifest() -> OrganelleManifest {

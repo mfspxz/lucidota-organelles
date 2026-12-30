@@ -75,9 +75,21 @@ fn sha256_hex(b: &[u8]) -> String {
         .collect()
 }
 
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "diff" => {
+            check_fields(input, &["old", "new"])?;
             let old = input["old"].as_object().ok_or_else(|| err("old object"))?;
             let new = input["new"].as_object().ok_or_else(|| err("new object"))?;
             // partition -> {id: [attr_hash,...]} ; classes per diff.rs header.
@@ -88,21 +100,21 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     let ids = v
                         .as_object()
                         .ok_or_else(|| err("partition must be an object of id -> [attr_hash]"))?;
-                    if part.trim().is_empty() {
-                        return Err(err("partition name must be non-blank"));
+                    if part.trim().is_empty() || part.trim() != part {
+                        return Err(err("partition name must be non-blank and unpadded"));
                     }
                     for (id, attrs) in ids {
-                        if id.trim().is_empty() {
-                            return Err(err("id must be non-blank"));
+                        if id.trim().is_empty() || id.trim() != id {
+                            return Err(err("id must be non-blank and unpadded"));
                         }
                         let attrs = attrs
                             .as_array()
                             .ok_or_else(|| err("attr hashes must be an array of strings"))?;
-                        if attrs
-                            .iter()
-                            .any(|a| a.as_str().is_none_or(|t| t.trim().is_empty()))
-                        {
-                            return Err(err("attr hashes must be non-blank strings"));
+                        if attrs.iter().any(|a| {
+                            a.as_str()
+                                .is_none_or(|t| t.trim().is_empty() || t.trim() != t)
+                        }) {
+                            return Err(err("attr hashes must be non-blank unpadded strings"));
                         }
                     }
                 }
@@ -176,21 +188,26 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             let identical =
                 added.is_empty() && removed.is_empty() && changed.is_empty() && mult.is_empty();
+            let (added_count, removed_count, changed_count, mult_count) =
+                (added.len(), removed.len(), changed.len(), mult.len());
             for list in [&mut added, &mut removed, &mut changed, &mut mult] {
                 list.truncate(200);
             }
             Ok(
                 serde_json::json!({"identical":identical,"exit_code":if identical{0}else{2},
-   "detail_cap":200,"added":added,"removed":removed,"changed":changed,"multiplicity":mult}),
+   "detail_cap":200,"added":added,"removed":removed,"changed":changed,"multiplicity":mult,
+   "added_count":added_count,"removed_count":removed_count,"changed_count":changed_count,
+   "multiplicity_count":mult_count}),
             )
         }
         "exit_code" => {
+            check_fields(input, &["identical"])?;
             let identical = input["identical"]
                 .as_bool()
                 .ok_or_else(|| err("identical required (bool)"))?;
             Ok(serde_json::json!({"exit_code": if identical { 0 } else { 2 }, "error_code": 1}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 
