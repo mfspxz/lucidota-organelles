@@ -13,6 +13,21 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn ident(s: &str) -> bool {
+    !s.trim().is_empty() && s.trim() == s
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -145,19 +160,54 @@ fn int_or(input: &Value, key: &str, default: i64, lo: i64, hi: i64) -> Result<i6
         }
     }
 }
+fn validate_payload(payload: &Value) -> Result<(), OrganelleError> {
+    let mut stack: Vec<(&Value, usize)> = vec![(payload, 0)];
+    let mut nodes = 0usize;
+    while let Some((v, depth)) = stack.pop() {
+        nodes += 1;
+        if nodes > 100_000 {
+            return Err(err("payload exceeds 100000 nodes"));
+        }
+        if depth > 100 {
+            return Err(err("payload nesting exceeds 100"));
+        }
+        match v {
+            Value::String(s) => {
+                if s.chars().count() > 1_000_000 {
+                    return Err(err("payload string exceeds 1000000 chars"));
+                }
+            }
+            Value::Array(a) => stack.extend(a.iter().map(|x| (x, depth + 1))),
+            Value::Object(o) => {
+                for (k, x) in o {
+                    if k.chars().count() > 1_000_000 {
+                        return Err(err("payload key exceeds 1000000 chars"));
+                    }
+                    stack.push((x, depth + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
-        "constants" => Ok(serde_json::json!({
+        "constants" => {
+            check_fields(input, &[])?;
+            Ok(serde_json::json!({
             "MAX_TEXT_CHARS": 20000, "MAX_JSON_CHARS": 8000, "MAX_LABELS": 64,
             "MAX_SPANS": 256, "MAX_ARRAY_ELEMS": 2000000, "MAX_DB_ROWS": 1000,
             "MAX_HIDDEN": 512, "MAX_DIM": 1024, "MAX_GA_DIM": 32,
             "MAX_FLUID_SLOTS": 256, "MAX_SUBSTEPS": 512, "MAX_EVIDENCE_REFS": 32,
-            "MAX_REF_CHARS": 256, "MAX_RATIONALE": 512})),
+            "MAX_REF_CHARS": 256, "MAX_RATIONALE": 512}))
+        }
         "clamp_int" => {
+            check_fields(input, &["name", "x", "lo", "hi"])?;
             let name = input["name"]
                 .as_str()
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| err("name required (non-empty string)"))?;
+                .filter(|s| ident(s))
+                .ok_or_else(|| err("name required (non-blank unpadded string)"))?;
             let x = input["x"]
                 .as_i64()
                 .ok_or_else(|| err(format!("{name} must be int")))?;
@@ -169,11 +219,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"value": clamp_int(x, lo, hi, name)?}))
         }
         "cap_text" => {
+            check_fields(input, &["s", "limit"])?;
             let text = match input.get("s") {
                 Some(Value::Null) => String::new(),
                 Some(Value::String(s)) => s.clone(),
                 _ => return Err(err("s required (string or null)")),
             };
+            if text.chars().count() > 1_000_000 {
+                return Err(err("s exceeds 1000000 chars"));
+            }
             let limit = int_or(input, "limit", MAX_TEXT_CHARS, 0, MAX_TEXT_CHARS)? as usize;
             let truncated = text.chars().count() > limit;
             Ok(
@@ -182,9 +236,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             )
         }
         "bounded_payload" => {
+            check_fields(input, &["payload", "max_chars"])?;
             if input.get("payload").is_none() {
                 return Err(err("payload required"));
             }
+            validate_payload(&input["payload"])?;
             let mc = int_or(input, "max_chars", MAX_JSON_CHARS, 0, MAX_JSON_CHARS)? as usize;
             let payload = if input["payload"].is_null()
                 || input["payload"] == serde_json::json!({})
@@ -203,12 +259,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             )
         }
         "array_budget" => {
+            check_fields(input, &["sizes", "max_elems"])?;
             let max_elems = int_or(input, "max_elems", 2_000_000, 0, 2_000_000)?;
-            let mut total: i128 = 0;
-            for v in input["sizes"]
+            let sizes = input["sizes"]
                 .as_array()
-                .ok_or_else(|| err("sizes array required"))?
-            {
+                .ok_or_else(|| err("sizes array required"))?;
+            if sizes.len() > 100_000 {
+                return Err(err("sizes exceeds 100000"));
+            }
+            let mut total: i128 = 0;
+            for v in sizes {
                 let n = v
                     .as_i64()
                     .filter(|n| *n >= 0)
@@ -220,7 +280,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             Ok(serde_json::json!({"total": total as i64, "max_elems": max_elems, "ok": true}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

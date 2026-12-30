@@ -13,6 +13,26 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+#[allow(dead_code)]
+fn ident(s: &str) -> bool {
+    !s.trim().is_empty() && s.trim() == s
+}
+
+fn nz(v: f64) -> f64 {
+    v + 0.0
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -137,6 +157,11 @@ impl PyRandom {
 }
 
 fn draw(input: &Value, key: &str) -> Result<f64, OrganelleError> {
+    if let Some(seed) = input.get("seed") {
+        if seed.as_i64().is_none() {
+            return Err(err("seed must be an integer"));
+        }
+    }
     if let Some(r) = input.get(key) {
         let r = r
             .as_f64()
@@ -145,7 +170,7 @@ fn draw(input: &Value, key: &str) -> Result<f64, OrganelleError> {
         if !(0.0..=1.0).contains(&r) {
             return Err(err(format!("{key} must be in [0, 1]")));
         }
-        Ok(r)
+        Ok(nz(r))
     } else {
         let seed = input["seed"]
             .as_i64()
@@ -156,8 +181,12 @@ fn draw(input: &Value, key: &str) -> Result<f64, OrganelleError> {
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "social" => {
+            check_fields(input, &["x", "g_best", "k", "r1", "seed"])?;
             let x = f64_list(&input["x"])?;
             let g = f64_list(&input["g_best"])?;
+            if x.len() > 100_000 {
+                return Err(err("dimension exceeds 100000"));
+            }
             if x.is_empty() || x.len() != g.len() {
                 return Err(err("x and g_best must share non-empty dimension"));
             }
@@ -172,7 +201,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let out: Vec<f64> = x
                 .iter()
                 .zip(&g)
-                .map(|(xi, gj)| xi + r * (gj - k as f64 * xi))
+                .map(|(xi, gj)| nz(xi + r * (gj - k as f64 * xi)))
                 .collect();
             if out.iter().any(|v| !v.is_finite()) {
                 return Err(err("social result non-finite"));
@@ -180,6 +209,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"x": out, "r1": r}))
         }
         "evasion_delta" => {
+            check_fields(input, &["t", "t_max", "delta_max", "alpha"])?;
             let t = input["t"].as_i64().ok_or_else(|| err("t required"))?;
             let t_max = input["t_max"]
                 .as_i64()
@@ -190,11 +220,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 return Err(err("invalid evasion schedule"));
             }
             Ok(
-                serde_json::json!({"delta": dm * (-alpha * t.min(t_max) as f64 / t_max as f64).exp()}),
+                serde_json::json!({"delta": nz(dm * (-alpha * t.min(t_max) as f64 / t_max as f64).exp())}),
             )
         }
         "predator" => {
+            check_fields(input, &["x", "delta", "r2", "seed"])?;
             let x = f64_list(&input["x"])?;
+            if x.len() > 100_000 {
+                return Err(err("dimension exceeds 100000"));
+            }
             let delta = num(input, "delta")?;
             if x.is_empty() {
                 return Err(err("x must be non-empty"));
@@ -204,22 +238,28 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             let r = draw(input, "r2")?;
             let step = (2.0 * r - 1.0) * delta;
-            let out: Vec<f64> = x.iter().map(|xi| xi + step * xi).collect();
+            let out: Vec<f64> = x.iter().map(|xi| nz(xi + step * xi)).collect();
             if out.iter().any(|v| !v.is_finite()) {
                 return Err(err("predator result non-finite"));
             }
             Ok(serde_json::json!({"x": out, "r2": r}))
         }
         "clamp" => {
+            check_fields(input, &["x", "lower", "upper"])?;
             let x = f64_list(&input["x"])?;
+            if x.len() > 100_000 {
+                return Err(err("dimension exceeds 100000"));
+            }
             let lo = num(input, "lower")?;
             let hi = num(input, "upper")?;
             if x.is_empty() || lo > hi {
                 return Err(err("clamp requires non-empty x and lower <= upper"));
             }
-            Ok(serde_json::json!({"x": x.iter().map(|xi| xi.min(hi).max(lo)).collect::<Vec<_>>()}))
+            Ok(
+                serde_json::json!({"x": x.iter().map(|xi| nz(xi.min(hi).max(lo))).collect::<Vec<_>>()}),
+            )
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

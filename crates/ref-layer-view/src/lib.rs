@@ -11,6 +11,21 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn ident(s: &str) -> bool {
+    !s.trim().is_empty() && s.trim() == s
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -95,17 +110,24 @@ fn parse_month(s: &str) -> Result<(i32, u32), OrganelleError> {
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "canonical_id" => {
+            check_fields(input, &["pairs"])?;
             let mut pairs: Vec<(String, String)> = Vec::new();
             let mut seen = std::collections::HashSet::new();
-            for p in input["pairs"]
+            let pair_list = input["pairs"]
                 .as_array()
-                .ok_or_else(|| err("pairs array"))?
-            {
+                .ok_or_else(|| err("pairs array"))?;
+            if pair_list.len() > 100_000 {
+                return Err(err("pairs exceeds 100000"));
+            }
+            for p in pair_list {
                 let a = p.as_array().ok_or_else(|| err("pair [k,v]"))?;
                 if a.len() != 2 {
                     return Err(err("pair [k,v]"));
                 }
                 let k = a[0].as_str().ok_or_else(|| err("pair [k,v] strings"))?;
+                if !ident(k) {
+                    return Err(err("canonical key must be non-blank unpadded"));
+                }
                 let v = a[1].as_str().ok_or_else(|| err("pair [k,v] strings"))?;
                 if !seen.insert(k.to_string()) {
                     return Err(err("duplicate canonical key"));
@@ -126,11 +148,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"id":sha256_hex(s.as_bytes()),"canonical":s}))
         }
         "month_to_quarter" => {
+            check_fields(input, &["month"])?;
             let (year, month) = parse_month(&text_of(input, "month")?)?;
             let q = (month - 1) / 3 + 1;
             Ok(serde_json::json!({"quarter":format!("{year:04}-Q{q}")}))
         }
         "month_range" => {
+            check_fields(input, &["min", "max"])?;
             let (mut y, mut m) = parse_month(&text_of(input, "min")?)?;
             let (ey, em) = parse_month(&text_of(input, "max")?)?;
             if (y, m) > (ey, em) {
@@ -152,12 +176,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"months":out}))
         }
         "derive_stats" => {
+            check_fields(input, &["nodes", "edges"])?;
             let nodes = input["nodes"]
                 .as_array()
                 .ok_or_else(|| err("nodes array"))?;
             let edges = input["edges"]
                 .as_array()
                 .ok_or_else(|| err("edges array"))?;
+            if nodes.len() > 100_000 || edges.len() > 100_000 {
+                return Err(err("nodes/edges exceeds 100000"));
+            }
             let mut ids = std::collections::HashSet::new();
             let mut entity = 0usize;
             for n in nodes {
@@ -166,7 +194,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 }
                 let id = n["id"]
                     .as_str()
-                    .filter(|s| !s.trim().is_empty())
+                    .filter(|s| ident(s))
                     .ok_or_else(|| err("node id required (string)"))?;
                 if !ids.insert(id.to_string()) {
                     return Err(err("duplicate node id"));
@@ -174,6 +202,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 match n.get("type") {
                     None | Some(Value::Null) => {}
                     Some(Value::String(t)) => {
+                        if !ident(t) {
+                            return Err(err("node type must be non-blank unpadded"));
+                        }
                         if t == "document" || t == "message" {
                             entity += 1;
                         }
@@ -191,18 +222,22 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 }
                 let subject = e["subject"]
                     .as_str()
-                    .filter(|s| !s.trim().is_empty())
+                    .filter(|s| ident(s))
                     .ok_or_else(|| err("edge subject required (string)"))?;
                 let object = e["object"]
                     .as_str()
-                    .filter(|s| !s.trim().is_empty())
+                    .filter(|s| ident(s))
                     .ok_or_else(|| err("edge object required (string)"))?;
                 let predicate = e["predicate"]
                     .as_str()
-                    .filter(|s| !s.trim().is_empty())
+                    .filter(|s| ident(s))
                     .ok_or_else(|| err("edge predicate required (string)"))?;
-                if e.get("timestamp").map(|v| !v.is_null()).unwrap_or(false) {
-                    ts += 1;
+                match e.get("timestamp") {
+                    None | Some(Value::Null) => {}
+                    Some(Value::String(t)) if ident(t) => ts += 1,
+                    Some(_) => {
+                        return Err(err("edge timestamp must be a non-blank unpadded string"))
+                    }
                 }
                 if !ids.contains(subject) {
                     dang_s += 1;
@@ -219,7 +254,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
    "label":"views-not-layers; callgraph-implied only"}),
             )
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

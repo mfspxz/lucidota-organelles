@@ -13,6 +13,21 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn ident(s: &str) -> bool {
+    !s.trim().is_empty() && s.trim() == s
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -106,6 +121,7 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
 fn feature_value(v: &Value, k: &str) -> Result<f64, OrganelleError> {
     v.as_f64()
         .filter(|f| f.is_finite() && *f >= 0.0)
+        .map(|f| f + 0.0)
         .ok_or_else(|| err(format!("feature {k} must be a non-negative finite number")))
 }
 fn merge_into(dst: &mut serde_json::Map<String, Value>, src: &Value) -> Result<(), OrganelleError> {
@@ -113,8 +129,17 @@ fn merge_into(dst: &mut serde_json::Map<String, Value>, src: &Value) -> Result<(
         .as_object()
         .ok_or_else(|| err("feature section must be an object"))?;
     for (k, v) in obj {
+        if !ident(k) {
+            return Err(err("feature key must be non-blank unpadded"));
+        }
         feature_value(v, k)?;
-        dst.insert(k.clone(), v.clone());
+        // Preserve the caller's exact number; only -0.0 normalizes.
+        let value = if v.as_f64() == Some(0.0) && v.as_f64().unwrap().is_sign_negative() {
+            serde_json::json!(0.0)
+        } else {
+            v.clone()
+        };
+        dst.insert(k.clone(), value);
     }
     Ok(())
 }
@@ -171,6 +196,10 @@ const MASTER_MAP: [(&str, &str); 24] = [
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "full_features" => {
+            check_fields(
+                input,
+                &["operator", "psyche", "resilience", "rainmaker", "telemetry"],
+            )?;
             // krampus_stickers extractors supplied as dicts, merged in
             // Python update() order: operator, psyche, resilience,
             // rainmaker, telemetry.
@@ -180,6 +209,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 if let Some(section) = input.get(key) {
                     present += 1;
                     merge_into(&mut out, section)?;
+                    if out.len() > 100_000 {
+                        return Err(err("features exceeds 100000"));
+                    }
                 }
             }
             if present == 0 {
@@ -188,15 +220,25 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"features": Value::Object(out)}))
         }
         "master_vector" => {
+            check_fields(input, &["features", "text"])?;
             if let Some(t) = input.get("text") {
                 let t = t.as_str().ok_or_else(|| err("text must be a string"))?;
+                if t.chars().count() > 1_000_000 {
+                    return Err(err("text exceeds 1000000 chars"));
+                }
                 if t.trim().is_empty() {
                     return Ok(serde_json::json!({"master": {}}));
                 }
             }
             let f = &input["features"];
-            if !f.is_object() {
-                return Err(err("features object required"));
+            let fobj = f
+                .as_object()
+                .ok_or_else(|| err("features object required"))?;
+            for (k, v) in fobj {
+                if !MASTER_MAP.iter().any(|(_, src)| src == k) {
+                    return Err(err(format!("unknown feature {k}")));
+                }
+                feature_value(v, k)?;
             }
             let mut master = serde_json::Map::new();
             for (dst, src) in MASTER_MAP {
@@ -205,9 +247,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"master": Value::Object(master)}))
         }
         "brain_xyz" => {
+            check_fields(input, &["master"])?;
             let m = &input["master"];
-            if !m.is_object() {
-                return Err(err("master object required"));
+            let mobj = m.as_object().ok_or_else(|| err("master object required"))?;
+            for (k, v) in mobj {
+                if !MASTER_MAP.iter().any(|(dst, _)| dst == k) {
+                    return Err(err(format!("unknown master feature {k}")));
+                }
+                feature_value(v, k)?;
             }
             let x = getf(m, "visceral_ratio")? * 8.0
                 + getf(m, "ledger_density")? * 6.0
@@ -229,9 +276,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if ![x, y, z].iter().all(|v| v.is_finite()) {
                 return Err(err("brain projection overflowed finite range"));
             }
-            Ok(serde_json::json!({"x": x, "y": y, "z": z}))
+            Ok(serde_json::json!({"x": x + 0.0, "y": y + 0.0, "z": z + 0.0}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

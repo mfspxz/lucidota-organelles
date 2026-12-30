@@ -21,12 +21,27 @@ use std::sync::Arc;
 fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
+
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn ident(s: &str) -> bool {
+    !s.trim().is_empty() && s.trim() == s
+}
 fn node(v: &Value, what: &str) -> Result<String, OrganelleError> {
     let s = v
         .as_str()
         .ok_or_else(|| err(format!("{what}: string required")))?;
-    if s.is_empty() {
-        return Err(err(format!("{what}: non-empty required")));
+    if !ident(s) {
+        return Err(err(format!("{what}: non-blank unpadded required")));
     }
     Ok(s.to_string())
 }
@@ -43,15 +58,26 @@ fn parse_graph(input: &Value) -> Result<Graph, OrganelleError> {
     if edges.is_empty() {
         return Err(err("edges: non-empty required"));
     }
+    if edges.len() > 100_000 {
+        return Err(err("edges: exceeds 100000"));
+    }
     let mut set: BTreeSet<String> = BTreeSet::new();
     if let Some(ns) = input.get("nodes") {
-        for n in ns.as_array().ok_or_else(|| err("nodes: array required"))? {
-            set.insert(node(n, "nodes[]")?);
+        let ns = ns.as_array().ok_or_else(|| err("nodes: array required"))?;
+        if ns.len() > 100_000 {
+            return Err(err("nodes: exceeds 100000"));
+        }
+        for n in ns {
+            if !set.insert(node(n, "nodes[]")?) {
+                return Err(err("nodes[]: duplicate node"));
+            }
         }
     }
     // undirected: canonical (min,max) key, parallel edges sum weights
     let mut wmap: BTreeMap<(String, String), f64> = BTreeMap::new();
     for e in edges {
+        check_fields(e, &["a", "b", "weight"])
+            .map_err(|_| err("edges[]: object with only a/b/weight required"))?;
         let a = node(&e["a"], "edges[].a")?;
         let b = node(&e["b"], "edges[].b")?;
         if a == b {
@@ -72,7 +98,14 @@ fn parse_graph(input: &Value) -> Result<Graph, OrganelleError> {
         set.insert(a.clone());
         set.insert(b.clone());
         let key = if a < b { (a, b) } else { (b, a) };
-        *wmap.entry(key).or_insert(0.0) += w;
+        let entry = wmap.entry(key).or_insert(0.0);
+        *entry += w;
+        if !entry.is_finite() {
+            return Err(err("edges[]: summed weight overflowed finite range"));
+        }
+    }
+    if set.len() > 100_000 {
+        return Err(err("nodes: exceeds 100000"));
     }
     let nodes: Vec<String> = set.into_iter().collect();
     let idx: BTreeMap<String, usize> = nodes
@@ -96,6 +129,7 @@ fn parse_graph(input: &Value) -> Result<Graph, OrganelleError> {
     })
 }
 pub fn communities(input: &Value) -> Result<Value, OrganelleError> {
+    check_fields(input, &["edges", "nodes", "max_iter"])?;
     let g = parse_graph(input)?;
     let max_iter = match input.get("max_iter") {
         Some(v) => {
@@ -109,24 +143,28 @@ pub fn communities(input: &Value) -> Result<Value, OrganelleError> {
         }
         None => 100,
     };
+    let work = max_iter.saturating_mul(g.nodes.len() + 2 * g.edges.len());
+    if work > 10_000_000 {
+        return Err(err("communities: work cap 10000000 exceeded"));
+    }
     let mut labels: Vec<String> = g.nodes.clone();
     let mut seen: HashSet<Vec<String>> = HashSet::from([labels.clone()]);
     let (mut rounds, mut oscillated, mut converged) = (0usize, false, false);
     for _ in 0..max_iter {
         rounds += 1;
         let mut next = labels.clone();
-        for i in 0..g.nodes.len() {
-            if g.adj[i].is_empty() {
+        for (i, adj_i) in g.adj.iter().enumerate() {
+            if adj_i.is_empty() {
                 continue;
             } // isolated node keeps own label
             let mut votes: BTreeMap<&str, f64> = BTreeMap::new();
-            for &(j, w) in &g.adj[i] {
+            for &(j, w) in adj_i {
                 *votes.entry(labels[j].as_str()).or_insert(0.0) += w;
             }
             // max weight; BTreeMap order + strict > gives smallest-label tie-break
             let mut best: Option<(&str, f64)> = None;
             for (lab, w) in &votes {
-                if best.map_or(true, |(_, bw)| *w > bw) {
+                if best.is_none_or(|(_, bw)| *w > bw) {
                     best = Some((lab, *w));
                 }
             }
@@ -156,10 +194,14 @@ pub fn communities(input: &Value) -> Result<Value, OrganelleError> {
     )
 }
 pub fn score(input: &Value) -> Result<Value, OrganelleError> {
+    check_fields(input, &["edges", "nodes", "communities"])?;
     let g = parse_graph(input)?;
     let comms = input["communities"]
         .as_array()
         .ok_or_else(|| err("communities: array required"))?;
+    if comms.len() > 100_000 {
+        return Err(err("communities: exceeds 100000"));
+    }
     let mut assign: BTreeMap<String, usize> = BTreeMap::new();
     for (ci, c) in comms.iter().enumerate() {
         let members = c
@@ -167,6 +209,9 @@ pub fn score(input: &Value) -> Result<Value, OrganelleError> {
             .ok_or_else(|| err("communities[]: array required"))?;
         if members.is_empty() {
             return Err(err("communities[]: non-empty required"));
+        }
+        if assign.len() + members.len() > 100_000 {
+            return Err(err("communities: members exceed 100000"));
         }
         for m in members {
             let n = node(m, "communities[][]")?;
@@ -200,9 +245,15 @@ pub fn score(input: &Value) -> Result<Value, OrganelleError> {
         }
     }
     // Q = sum_c [ l_c/m - (d_c/2m)^2 ], l_c = internal weight counted once
+    if !m.is_finite() || m <= 0.0 {
+        return Err(err("score: total weight overflowed finite range"));
+    }
     let q: f64 = (0..comms.len())
         .map(|c| internal[c] / m - (dsum[c] / (2.0 * m)).powi(2))
         .sum();
+    if !q.is_finite() || !(intra_w / m).is_finite() {
+        return Err(err("score: modularity overflowed finite range"));
+    }
     Ok(
         serde_json::json!({"modularity": q, "community_count": comms.len(),
         "total_weight": m, "intra_weight": intra_w, "intra_fraction": intra_w / m}),

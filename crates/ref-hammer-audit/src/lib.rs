@@ -12,6 +12,21 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn ident(s: &str) -> bool {
+    !s.trim().is_empty() && s.trim() == s
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -77,13 +92,18 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 const LAW_PROMPT: &str = "You are a LUCIDOTA law auditor. Review this Python script for violations.\nFlag ONLY real issues; do not flag style or minor nits.\n\nLaw checks:\n1. RAW_GRAPH_WRITE — direct INSERT/UPDATE to lucidota_go.graph_item or lucidota_go.graph_edge\n   without going through a command_envelope_uuid or graph_materialization_helper\n2. MISSING_WORKER_CONTRACT — ABSURD worker that lacks absurd_worker_contracts.py validation\n3. SLOP — any function >10× PocketFlow (~100 LOC), i.e. >1000 LOC\n4. MISSING_RECEIPT — script claims completion but writes no receipt to 05_OUTPUTS/\n5. AMBIENT_GRAPH_TRUTH — script constructs \"canonical\" graph facts in memory then persists\n   without the promotion gate\n\nReturn JSON only, no prose:\n{\n  \"violations\": [\n    {\"law\": \"RAW_GRAPH_WRITE|MISSING_WORKER_CONTRACT|SLOP|MISSING_RECEIPT|AMBIENT_GRAPH_TRUTH\",\n     \"line\": <int or null>, \"detail\": \"<one sentence>\"}\n  ],\n  \"verdict\": \"CLEAN\" | \"VIOLATIONS_FOUND\"\n}\n\nScript path: {path}\nScript content:\n---\n{content}\n---";
-fn opt_u64(input: &Value, key: &str, default: u64) -> Result<usize, OrganelleError> {
+fn opt_u64(input: &Value, key: &str, default: u64, cap: u64) -> Result<usize, OrganelleError> {
     match input.get(key) {
         None => Ok(default as usize),
-        Some(v) => v
-            .as_u64()
-            .map(|n| n as usize)
-            .ok_or_else(|| err(format!("{key} must be a non-negative integer"))),
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| err(format!("{key} must be a non-negative integer")))?;
+            if n > cap {
+                return Err(err(format!("{key} exceeds {cap}")));
+            }
+            Ok(n as usize)
+        }
     }
 }
 const LAWS: [&str; 5] = [
@@ -95,6 +115,11 @@ const LAWS: [&str; 5] = [
 ];
 fn validate_finding(f: &Value) -> Result<(usize, &str), String> {
     let obj = f.as_object().ok_or("finding must be an object")?;
+    for k in obj.keys() {
+        if !["violations", "verdict"].contains(&k.as_str()) {
+            return Err(format!("unknown finding field {k}"));
+        }
+    }
     let violations = obj
         .get("violations")
         .and_then(Value::as_array)
@@ -112,8 +137,16 @@ fn validate_finding(f: &Value) -> Result<(usize, &str), String> {
     if verdict == "VIOLATIONS_FOUND" && violations.is_empty() {
         return Err("VIOLATIONS_FOUND verdict without violations".to_string());
     }
+    if violations.len() > 100_000 {
+        return Err("violations exceeds 100000".to_string());
+    }
     for v in violations {
         let v = v.as_object().ok_or("violation must be an object")?;
+        for k in v.keys() {
+            if !["law", "line", "detail"].contains(&k.as_str()) {
+                return Err(format!("unknown violation field {k}"));
+            }
+        }
         let law = v
             .get("law")
             .and_then(Value::as_str)
@@ -126,8 +159,9 @@ fn validate_finding(f: &Value) -> Result<(usize, &str), String> {
             Some(n) if n.as_u64().is_some() => {}
             _ => return Err("line must be a non-negative integer or null".to_string()),
         }
-        if v.get("detail").and_then(Value::as_str).is_none() {
-            return Err("detail string required".to_string());
+        match v.get("detail").and_then(Value::as_str) {
+            Some(d) if !d.trim().is_empty() => {}
+            _ => return Err("detail must be a non-blank string".to_string()),
         }
     }
     Ok((violations.len(), verdict))
@@ -135,12 +169,17 @@ fn validate_finding(f: &Value) -> Result<(usize, &str), String> {
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "prompt" => {
-            let max = opt_u64(input, "max_chars", 6000)?;
+            check_fields(input, &["path", "content", "max_chars"])?;
+            let max = opt_u64(input, "max_chars", 6000, 1_000_000)?;
             let path = text_of(input, "path")?;
-            if path.is_empty() {
-                return Err(err("path must be non-empty"));
+            if !ident(&path) {
+                return Err(err("path must be non-blank unpadded"));
             }
-            let content: String = text_of(input, "content")?.chars().take(max).collect();
+            let raw_content = text_of(input, "content")?;
+            if raw_content.chars().count() > 1_000_000 {
+                return Err(err("content exceeds 1000000 chars"));
+            }
+            let content: String = raw_content.chars().take(max).collect();
             // Intended {path}/{content} substitution, single-pass so a
             // placeholder inside path/content is never re-expanded. Source
             // _LAW_PROMPT.format() crashes on its unescaped JSON braces
@@ -150,6 +189,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"prompt": format!("{pre}{path}{mid}{content}{post}")}))
         }
         "parse_response" => {
+            check_fields(input, &["text"])?;
+            if text_of(input, "text")?.chars().count() > 1_000_000 {
+                return Err(err("text exceeds 1000000 chars"));
+            }
             // _call_groq fence strip + json.loads; PARSE_ERROR on failure,
             // including well-formed JSON that is not a valid finding.
             let mut text = text_of(input, "text")?.trim().to_string();
@@ -170,19 +213,24 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
         }
         "receipt" => {
+            check_fields(input, &["findings", "ts", "model"])?;
             let findings = input["findings"]
                 .as_array()
                 .ok_or_else(|| err("findings array required"))?;
-            if input.get("ts").is_none() || input["ts"].is_null() {
-                return Err(err("ts required"));
+            if findings.len() > 100_000 {
+                return Err(err("findings exceeds 100000"));
+            }
+            match input.get("ts") {
+                Some(Value::String(t)) if ident(t) => {}
+                _ => return Err(err("ts must be a non-blank unpadded string")),
             }
             let model = match input.get("model") {
                 None => "llama-3.3-70b-versatile".to_string(),
                 Some(v) => v
                     .as_str()
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| ident(s))
                     .map(String::from)
-                    .ok_or_else(|| err("model must be a non-empty string"))?,
+                    .ok_or_else(|| err("model must be a non-blank unpadded string"))?,
             };
             let mut total = 0usize;
             let mut clean = 0usize;
@@ -207,8 +255,18 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "exit_code": if pass { 0 } else { 4 }}))
         }
         "recent_filter" => {
+            check_fields(input, &["changed", "existing", "max_files"])?;
             let existing = str_list(&input["existing"])?;
-            let mut targets: Vec<String> = str_list(&input["changed"])?
+            let changed = str_list(&input["changed"])?;
+            if existing.len() > 100_000 || changed.len() > 100_000 {
+                return Err(err("changed/existing exceeds 100000"));
+            }
+            for p in existing.iter().chain(&changed) {
+                if !ident(p) || p == "scripts/.py" {
+                    return Err(err("paths must be non-blank unpadded"));
+                }
+            }
+            let mut targets: Vec<String> = changed
                 .into_iter()
                 .filter(|p| p.starts_with("scripts/") && p.ends_with(".py"))
                 .filter(|p| existing.contains(p))
@@ -216,10 +274,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // Python set() then list: order unspecified; sorted here (labelled).
             targets.sort();
             targets.dedup();
-            targets.truncate(opt_u64(input, "max_files", 20)?);
+            targets.truncate(opt_u64(input, "max_files", 20, 100_000)?);
             Ok(serde_json::json!({"targets": targets}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 pub fn manifest() -> OrganelleManifest {
