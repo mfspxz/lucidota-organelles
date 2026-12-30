@@ -13,11 +13,32 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn nz(x: f64) -> f64 {
+    if x == 0.0 {
+        0.0
+    } else {
+        x
+    }
+}
+
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("number array required"))?
-        .iter()
+    let arr = v.as_array().ok_or_else(|| err("number array required"))?;
+    if arr.len() > 100_000 {
+        return Err(err("number array exceeds 100000 elements"));
+    }
+    arr.iter()
         .map(|x| {
             x.as_f64()
                 .filter(|f| f.is_finite())
@@ -83,6 +104,7 @@ fn sigmoid(x: f64) -> f64 {
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "sigmoid" => {
+            check_fields(input, &["margin"])?;
             if input["margin"].is_array() {
                 Ok(serde_json::json!({"p": f64_list(&input["margin"])?
                     .iter().map(|m| sigmoid(*m)).collect::<Vec<_>>()}))
@@ -91,6 +113,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
         }
         "grad_hess" => {
+            check_fields(input, &["y_true", "margin"])?;
             let y = f64_list(&input["y_true"])?;
             let m = f64_list(&input["margin"])?;
             if y.len() != m.len() {
@@ -106,6 +129,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "hess": p.iter().map(|pi| pi * (1.0 - pi)).collect::<Vec<_>>() }))
         }
         "leaf_weight" => {
+            check_fields(input, &["gradient_sum", "hessian_sum", "reg_lambda"])?;
             let g = num(input, "gradient_sum")?;
             let h = num(input, "hessian_sum")?;
             let lam = num_or(input, "reg_lambda", 1.0)?;
@@ -120,9 +144,20 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if !weight.is_finite() {
                 return Err(err("leaf weight not finite"));
             }
-            Ok(serde_json::json!({"weight": weight}))
+            Ok(serde_json::json!({"weight": nz(weight)}))
         }
         "split_gain" => {
+            check_fields(
+                input,
+                &[
+                    "left_gradient",
+                    "left_hessian",
+                    "right_gradient",
+                    "right_hessian",
+                    "reg_lambda",
+                    "gamma",
+                ],
+            )?;
             let (gl, hl) = (num(input, "left_gradient")?, num(input, "left_hessian")?);
             let (gr, hr) = (num(input, "right_gradient")?, num(input, "right_hessian")?);
             let lam = num_or(input, "reg_lambda", 1.0)?;
@@ -140,22 +175,32 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     "hessians, reg_lambda, gamma must be >= 0 with positive denominators",
                 ));
             }
-            let parent = (gl + gr) * (gl + gr) / (hl + hr + lam);
-            let children = gl * gl / (hl + lam) + gr * gr / (hr + lam);
-            let gain = 0.5 * (children - parent) - gamma;
+            // Scaled by max |gradient|: gain is homogeneous of degree 1
+            // when gradients, hessians and lambda all scale together, so
+            // gl*gl overflow no longer rejects a finite true gain.
+            let m = gl.abs().max(gr.abs());
+            let gain = if m == 0.0 {
+                -gamma
+            } else {
+                let (gl, gr, hl, hr, lam) = (gl / m, gr / m, hl / m, hr / m, lam / m);
+                let parent = (gl + gr) * (gl + gr) / (hl + hr + lam);
+                let children = gl * gl / (hl + lam) + gr * gr / (hr + lam);
+                m * 0.5 * (children - parent) - gamma
+            };
             if !gain.is_finite() {
                 return Err(err("split gain not finite"));
             }
-            Ok(serde_json::json!({"gain": gain}))
+            Ok(serde_json::json!({"gain": nz(gain)}))
         }
         "config_kwargs" => {
+            check_fields(input, &["num_class", "config"])?;
             let num_class = input["num_class"]
                 .as_i64()
                 .ok_or_else(|| err("num_class required"))?;
             // Wave14: num_class 0/1/negative silently became binary, a
             // non-object config and malformed fields silently defaulted,
             // and an explicit non-binary objective was silently overridden.
-            if num_class < 2 {
+            if !(2..=100_000).contains(&num_class) {
                 return Err(err("num_class must be >= 2"));
             }
             let cfg = match input.get("config") {
@@ -163,6 +208,25 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 Some(v) if v.is_object() => v,
                 Some(_) => return Err(err("config must be an object")),
             };
+            if cfg.is_object() {
+                check_fields(
+                    cfg,
+                    &[
+                        "objective",
+                        "n_estimators",
+                        "learning_rate",
+                        "max_depth",
+                        "subsample",
+                        "colsample_bytree",
+                        "reg_lambda",
+                        "min_child_weight",
+                        "random_state",
+                        "n_jobs",
+                        "eval_metric",
+                        "tree_method",
+                    ],
+                )?;
+            }
             let get_i = |k: &str, d: i64| -> Result<i64, OrganelleError> {
                 match cfg.get(k) {
                     None => Ok(d),
@@ -185,7 +249,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     None => Ok(d.to_string()),
                     Some(v) => v
                         .as_str()
-                        .filter(|s| !s.is_empty())
+                        .filter(|s| !s.is_empty() && s.trim() == *s && s.len() <= 1_000_000)
                         .map(String::from)
                         .ok_or_else(|| err(format!("config.{k} must be a non-empty string"))),
                 }
@@ -209,8 +273,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let random_state = get_i("random_state", 414)?;
             let n_jobs = get_i("n_jobs", -1)?;
             if n_estimators <= 0
+                || n_estimators > 1_000_000
                 || learning_rate <= 0.0
-                || max_depth < 0
+                || learning_rate > 1.0
+                || !(0..=1000).contains(&max_depth)
+                || random_state > i32::MAX as i64
+                || n_jobs > 100_000
                 || !(0.0 < subsample && subsample <= 1.0)
                 || !(0.0 < colsample && colsample <= 1.0)
                 || reg_lambda < 0.0
@@ -233,13 +301,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "random_state": random_state,
                 "n_jobs": n_jobs,
                 "eval_metric": get_s("eval_metric", "mlogloss")?,
-                "tree_method": "hist" });
+                "tree_method": get_s("tree_method", "hist")? });
             if num_class > 2 {
                 out["num_class"] = serde_json::json!(num_class);
             }
             Ok(serde_json::json!({"kwargs": out}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

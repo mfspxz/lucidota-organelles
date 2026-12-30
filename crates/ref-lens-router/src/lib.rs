@@ -13,6 +13,48 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn validate_value(v: &Value) -> Result<(), OrganelleError> {
+    // Iterative: py_json recursion and cloning need bounded depth/nodes.
+    let mut stack: Vec<(&Value, usize)> = vec![(v, 1)];
+    let mut nodes = 0usize;
+    while let Some((cur, depth)) = stack.pop() {
+        if depth > 100 {
+            return Err(err("value nesting exceeds depth 100"));
+        }
+        nodes += 1;
+        if nodes > 100_000 {
+            return Err(err("value exceeds 100000 nodes"));
+        }
+        match cur {
+            Value::String(s) if s.len() > 1_000_000 => {
+                return Err(err("string exceeds 1000000 chars"));
+            }
+            Value::Array(a) => stack.extend(a.iter().map(|x| (x, depth + 1))),
+            Value::Object(o) => {
+                for (k, x) in o {
+                    if k.len() > 1_000_000 {
+                        return Err(err("key exceeds 1000000 chars"));
+                    }
+                    stack.push((x, depth + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -164,8 +206,15 @@ fn primitive_id(input: &Value) -> i64 {
 }
 fn validate_input(input: &Value) -> Result<(), OrganelleError> {
     for key in ["raw_command", "normalized_intent"] {
-        if input.get(key).and_then(|v| v.as_str()).is_none() {
-            return Err(err(format!("{key} required (string)")));
+        match input.get(key).and_then(|v| v.as_str()) {
+            Some(s) if s.len() <= 1_000_000 => {}
+            _ => return Err(err(format!("{key} required (string <=1000000 chars)"))),
+        }
+    }
+    validate_value(&input["context"])?;
+    if let Some(v) = input.get("db_check") {
+        if !v.is_null() {
+            validate_value(v)?;
         }
     }
     if input.get("context").filter(|v| v.is_object()).is_none() {
@@ -182,8 +231,8 @@ fn validate_input(input: &Value) -> Result<(), OrganelleError> {
         }
     }
     if let Some(v) = input.get("created_at") {
-        if !v.is_string() {
-            return Err(err("created_at must be a string"));
+        if !v.is_string() || v.as_str().map(|s| s.len() > 1_000_000).unwrap_or(false) {
+            return Err(err("created_at must be a string <=1000000 chars"));
         }
     }
     Ok(())
@@ -227,6 +276,23 @@ fn confidence(input: &Value) -> i64 {
     base.clamp(0, 9900)
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    let allowed: &[&str] = match op {
+        "payload_hash" | "primitive_id" | "confidence" => {
+            &["raw_command", "normalized_intent", "context"]
+        }
+        "ternary_vector" => &["raw_command", "normalized_intent", "context", "dims"],
+        "route_stub" => &[
+            "raw_command",
+            "normalized_intent",
+            "context",
+            "dims",
+            "dry_run",
+            "created_at",
+            "db_check",
+        ],
+        _ => return Err(OrganelleError::not_found(format!("unknown op {op}"))),
+    };
+    check_fields(input, allowed)?;
     validate_input(input)?;
     match op {
         "payload_hash" => Ok(serde_json::json!({"payload_sha256": payload_hash(input)})),
@@ -249,7 +315,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     "reason": "dry-run: DB schema check skipped"})
             } else { input["db_check"].clone() },
             "created_at": input["created_at"].as_str().unwrap_or("") })),
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

@@ -13,11 +13,32 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn nz(x: f64) -> f64 {
+    if x == 0.0 {
+        0.0
+    } else {
+        x
+    }
+}
+
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("number array required"))?
-        .iter()
+    let arr = v.as_array().ok_or_else(|| err("number array required"))?;
+    if arr.len() > 100_000 {
+        return Err(err("number array exceeds 100000 elements"));
+    }
+    arr.iter()
         .map(|x| {
             x.as_f64()
                 .filter(|f| f.is_finite())
@@ -51,11 +72,23 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 
 #[allow(dead_code)]
 fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("matrix (array of number arrays) required"))?
-        .iter()
-        .map(f64_list)
-        .collect()
+    let rows = v
+        .as_array()
+        .ok_or_else(|| err("matrix (array of number arrays) required"))?;
+    if rows.len() > 100_000 {
+        return Err(err("matrix exceeds 100000 rows"));
+    }
+    let mut total = 0usize;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let row = f64_list(r)?;
+        total += row.len();
+        if total > 100_000 {
+            return Err(err("matrix exceeds 100000 elements"));
+        }
+        out.push(row);
+    }
+    Ok(out)
 }
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
@@ -138,6 +171,7 @@ fn decay(t: &[f64], alpha: f64, scale: f64) -> Vec<f64> {
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "gamma" => {
+            check_fields(input, &["z"])?;
             let z = num(input, "z")?;
             if z == 0.0 || (z < 0.0 && z.fract() == 0.0) {
                 return Err(err("gamma pole at non-positive integers"));
@@ -146,12 +180,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if !g.is_finite() {
                 return Err(err("gamma result non-finite"));
             }
-            Ok(serde_json::json!({"gamma": g}))
+            Ok(serde_json::json!({"gamma": nz(g)}))
         }
         "derivative" => {
+            check_fields(input, &["f", "t", "alpha"])?;
             let f = f64_list(&input["f"])?;
             let t = f64_list(&input["t"])?;
             let alpha = num(input, "alpha")?;
+            if f.len() as u128 * f.len() as u128 > 10_000_000 {
+                return Err(err("derivative work cap exceeded"));
+            }
             if f.len() != t.len() || f.is_empty() {
                 return Err(err("f and t must match and be non-empty"));
             }
@@ -176,9 +214,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if result.iter().any(|v| !v.is_finite()) {
                 return Err(err("derivative result non-finite"));
             }
-            Ok(serde_json::json!({"derivative": result}))
+            Ok(serde_json::json!({"derivative": result.iter().map(|v| nz(*v)).collect::<Vec<_>>()}))
         }
         "decay" => {
+            check_fields(input, &["t", "alpha", "scale"])?;
             let t = f64_list(&input["t"])?;
             let alpha = num(input, "alpha")?;
             let scale = num_or(input, "scale", 1.0)?;
@@ -192,9 +231,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if out.iter().any(|v| !v.is_finite()) {
                 return Err(err("decay result non-finite"));
             }
-            Ok(serde_json::json!({"decay": out}))
+            Ok(serde_json::json!({"decay": out.iter().map(|v| nz(*v)).collect::<Vec<_>>()}))
         }
         "ssm_step" => {
+            check_fields(input, &["h_history", "x", "alpha", "A", "B", "C", "dt"])?;
             let hist = matrix(&input["h_history"])?;
             let x = f64_list(&input["x"])?;
             let alpha = num(input, "alpha")?;
@@ -216,6 +256,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 || hist.iter().any(|r| r.len() != dim)
             {
                 return Err(err("A/C/h_history shapes must match B dimension"));
+            }
+            if hist.len() as u128 * (dim as u128) * (dim as u128) > 10_000_000 {
+                return Err(err("ssm_step work cap exceeded"));
             }
             let bx = matvec(&b, &x);
             let h_new = if hist.is_empty() {
@@ -243,9 +286,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if h_new.iter().chain(&y_new).any(|v| !v.is_finite()) {
                 return Err(err("ssm_step result non-finite"));
             }
-            Ok(serde_json::json!({"h_new": h_new, "y_new": y_new}))
+            Ok(
+                serde_json::json!({"h_new": h_new.iter().map(|v| nz(*v)).collect::<Vec<_>>(), "y_new": y_new.iter().map(|v| nz(*v)).collect::<Vec<_>>()}),
+            )
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

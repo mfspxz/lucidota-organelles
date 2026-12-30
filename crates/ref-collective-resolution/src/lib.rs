@@ -20,6 +20,25 @@ use std::sync::Arc;
 fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn nz(x: f64) -> f64 {
+    if x == 0.0 {
+        0.0
+    } else {
+        x
+    }
+}
+
 pub const MAX_N: usize = 11;
 struct Problem {
     records: Vec<String>,
@@ -27,6 +46,14 @@ struct Problem {
     given: Vec<(usize, usize, f64)>,
 }
 fn parse(input: &Value) -> Result<Problem, OrganelleError> {
+    parse_op(input, false)
+}
+fn parse_op(input: &Value, allow_clusters: bool) -> Result<Problem, OrganelleError> {
+    if allow_clusters {
+        check_fields(input, &["records", "pairs", "clusters"])?;
+    } else {
+        check_fields(input, &["records", "pairs"])?;
+    }
     let recs = input["records"]
         .as_array()
         .ok_or_else(|| err("records: array required"))?;
@@ -41,8 +68,10 @@ fn parse(input: &Value) -> Result<Problem, OrganelleError> {
         let s = r
             .as_str()
             .ok_or_else(|| err("records[]: string required"))?;
-        if s.is_empty() || idx.contains_key(s) {
-            return Err(err("records[]: non-empty unique required"));
+        if s.trim().is_empty() || s.trim() != s || s.len() > 1_000_000 || idx.contains_key(s) {
+            return Err(err(
+                "records[]: non-blank unpadded unique <=1000000 chars required",
+            ));
         }
         idx.insert(s.to_string(), records.len());
         records.push(s.to_string());
@@ -53,7 +82,12 @@ fn parse(input: &Value) -> Result<Problem, OrganelleError> {
     let pairs = input["pairs"]
         .as_array()
         .ok_or_else(|| err("pairs: array required"))?;
+    if pairs.len() > 100_000 {
+        return Err(err("pairs: exceeds 100000 entries"));
+    }
+    let mut abs_sum = 0.0f64;
     for p in pairs {
+        check_fields(p, &["a", "b", "weight"])?;
         let a = p["a"]
             .as_str()
             .and_then(|s| idx.get(s))
@@ -70,6 +104,11 @@ fn parse(input: &Value) -> Result<Problem, OrganelleError> {
             .ok_or_else(|| err("pairs[].weight: numeric required"))?;
         if !weight.is_finite() {
             return Err(err("pairs[].weight: finite required"));
+        }
+        let weight = nz(weight);
+        abs_sum += weight.abs();
+        if !abs_sum.is_finite() {
+            return Err(err("pairs[].weight: total magnitude overflow"));
         }
         let (a, b) = if a < b { (*a, *b) } else { (*b, *a) };
         if given.iter().any(|&(x, y, _)| x == a && y == b) {
@@ -107,8 +146,10 @@ fn solve(p: &Problem) -> Best {
     ) {
         if i == p.records.len() {
             best.evaluated += 1;
-            let better = obj > best.objective + 1e-12
-                || ((obj - best.objective).abs() <= 1e-12
+            // Exact comparison: an absolute epsilon tie-break chose
+            // strictly worse partitions and drove margin negative.
+            let better = obj > best.objective
+                || (obj == best.objective
                     && (intra < best.intra || (intra == best.intra && *assign < best.assign)));
             if better {
                 if best.evaluated > 1 {
@@ -126,8 +167,8 @@ fn solve(p: &Problem) -> Best {
         for c in 0..=nclusters {
             // incremental objective: weights from i to earlier members of c
             let (mut add, mut add_intra) = (0.0f64, 0usize);
-            for j in 0..i {
-                if assign[j] == c {
+            for (j, &aj) in assign.iter().enumerate().take(i) {
+                if aj == c {
                     add += p.w[j][i];
                     add_intra += 1;
                 }
@@ -168,18 +209,21 @@ pub fn resolve(input: &Value) -> Result<Value, OrganelleError> {
     let best = solve(&p);
     Ok(
         serde_json::json!({"records": p.records, "clusters": clusters_of(&p.records, &best.assign),
-        "assignment": best.assign, "objective": best.objective,
-        "runner_up_objective": best.runner_up, "margin": best.objective - best.runner_up,
+        "assignment": best.assign, "objective": nz(best.objective),
+        "runner_up_objective": nz(best.runner_up), "margin": nz(best.objective - best.runner_up),
         "partitions_evaluated": best.evaluated, "exact": true,
         "conflicts": conflicts(&p, &best.assign),
         "note": "missing pairs weigh 0; ties break to fewer merges; transitivity hard-enforced"}),
     )
 }
 pub fn score(input: &Value) -> Result<Value, OrganelleError> {
-    let p = parse(input)?;
+    let p = parse_op(input, true)?;
     let clusters = input["clusters"]
         .as_array()
         .ok_or_else(|| err("clusters: array required"))?;
+    if clusters.len() > 100_000 {
+        return Err(err("clusters: exceeds 100000 entries"));
+    }
     let mut assign = vec![usize::MAX; p.records.len()];
     for (ci, c) in clusters.iter().enumerate() {
         let members = c
@@ -217,8 +261,8 @@ pub fn score(input: &Value) -> Result<Value, OrganelleError> {
     let best = solve(&p);
     Ok(
         serde_json::json!({"clusters": clusters_of(&p.records, &assign),
-        "objective": objective, "optimal_objective": best.objective,
-        "gap_to_optimal": best.objective - objective,
+        "objective": nz(objective), "optimal_objective": nz(best.objective),
+        "gap_to_optimal": nz(best.objective - objective),
         "is_optimal": (best.objective - objective).abs() <= 1e-12,
         "conflicts": conflicts(&p, &assign)}),
     )

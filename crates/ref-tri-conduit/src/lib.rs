@@ -13,6 +13,25 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn nz(x: f64) -> f64 {
+    if x == 0.0 {
+        0.0
+    } else {
+        x
+    }
+}
+
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -78,17 +97,29 @@ fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
 }
 
 fn data_of(input: &Value) -> Result<Vec<u8>, OrganelleError> {
+    let sources = ["data_text", "data_bytes", "data_len"]
+        .iter()
+        .filter(|k| input.get(k).is_some())
+        .count();
+    if sources > 1 {
+        return Err(err("exactly one data source allowed"));
+    }
     if let Some(t) = input.get("data_text") {
-        return Ok(t
+        let t = t
             .as_str()
-            .ok_or_else(|| err("data_text must be a string"))?
-            .as_bytes()
-            .to_vec());
+            .ok_or_else(|| err("data_text must be a string"))?;
+        if t.len() > 10_000_000 {
+            return Err(err("data_text exceeds 10000000 bytes"));
+        }
+        return Ok(t.as_bytes().to_vec());
     }
     if let Some(a) = input.get("data_bytes") {
         let a = a
             .as_array()
             .ok_or_else(|| err("data_bytes must be an array"))?;
+        if a.len() > 10_000_000 {
+            return Err(err("data_bytes exceeds 10000000 entries"));
+        }
         return a
             .iter()
             .map(|v| {
@@ -115,8 +146,13 @@ fn validate_signal_params(input: &Value) -> Result<(), OrganelleError> {
         }
     }
     if let Some(v) = input.get("mime") {
-        if !v.is_string() {
-            return Err(err("mime must be a string"));
+        if !v.is_string() || v.as_str().map(|s| s.len() > 1_000_000).unwrap_or(false) {
+            return Err(err("mime must be a string <=1000000 chars"));
+        }
+    }
+    if let Some(v) = input.get("standby_temperature") {
+        if v.as_f64().filter(|f| f.is_finite()).is_none() {
+            return Err(err("standby_temperature must be a finite number"));
         }
     }
     for key in ["keyword_hits", "structural_links"] {
@@ -206,6 +242,42 @@ fn recovery(data_len: usize, max_bytes: i64, parse_error: bool) -> f64 {
     (index / 12.0).clamp(0.0, 1.0)
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
+    let allowed: &[&str] = match op {
+        "signal_scores" => &[
+            "data_text",
+            "data_bytes",
+            "data_len",
+            "status_code",
+            "mime",
+            "keyword_hits",
+            "structural_links",
+        ],
+        "recovery" => &[
+            "data_text",
+            "data_bytes",
+            "data_len",
+            "max_bytes",
+            "parse_error",
+        ],
+        "decide" => &[
+            "data_text",
+            "data_bytes",
+            "data_len",
+            "status_code",
+            "mime",
+            "keyword_hits",
+            "structural_links",
+            "max_bytes",
+            "parse_error",
+            "observations",
+            "range_r",
+            "delta",
+            "tie_threshold",
+            "standby_temperature",
+        ],
+        _ => return Err(OrganelleError::not_found(format!("unknown op {op}"))),
+    };
+    check_fields(input, allowed)?;
     validate_signal_params(input)?;
     let data = data_of(input)?;
     match op {
@@ -230,7 +302,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if range_r <= 0.0 || !(0.0 < delta && delta < 1.0) || tie < 0.0 {
                 return Err(err("r > 0, 0 < delta < 1, n > 0 required"));
             }
-            let epsilon = ((range_r * range_r * (1.0 / delta).ln()) / (2.0 * n as f64)).sqrt();
+            // Scaled: range_r^2 and 1/delta both overflowed to inf/null.
+            let epsilon = range_r * ((-delta.ln()) / (2.0 * n as f64)).sqrt();
+            if !epsilon.is_finite() {
+                return Err(err("epsilon not finite"));
+            }
             let gap = signal - noise;
             let should_split = gap > epsilon || epsilon < tie;
             let split_reason = if gap > epsilon {
@@ -259,12 +335,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 };
                 ("standby", 1.0 - acceptance, "hoeffding_wait")
             };
-            Ok(serde_json::json!({"action": action, "confidence_gap": gap,
-                "epsilon": epsilon, "signal_score": signal,
-                "noise_score": noise, "dormancy_probability": dormancy,
-                "recovery_priority": rec, "reason": reason }))
+            Ok(
+                serde_json::json!({"action": action, "confidence_gap": nz(gap),
+                "epsilon": nz(epsilon), "signal_score": nz(signal),
+                "noise_score": nz(noise), "dormancy_probability": nz(dormancy),
+                "recovery_priority": rec, "reason": reason }),
+            )
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 
