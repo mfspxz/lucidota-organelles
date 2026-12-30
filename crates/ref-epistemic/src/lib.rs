@@ -77,6 +77,27 @@ fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
         .ok_or_else(|| err(format!("{key} required (string)")))
 }
 
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn cap_str(s: &str, what: &str) -> Result<(), OrganelleError> {
+    if s.chars().count() > 1_000_000 {
+        return Err(err(format!("{what} exceeds 1000000 chars")));
+    }
+    Ok(())
+}
+fn padded(s: &str) -> bool {
+    s.trim() != s
+}
+
 const FLAGS: [&str; 5] = ["FACT", "PROBABLE", "POSSIBLE", "BULLSHIT", "SURE_MAYBE"];
 fn flag(
     input: &Value,
@@ -92,9 +113,10 @@ fn flag(
     if !(0..=10000).contains(&bps) {
         return Err(err("confidence_bps must be 0..10000"));
     }
-    if authority.trim().is_empty() {
-        return Err(err("authority_class must be non-blank"));
+    if authority.trim().is_empty() || padded(authority) {
+        return Err(err("authority_class must be non-blank and unpadded"));
     }
+    cap_str(rationale, "rationale")?;
     if rationale.trim().is_empty() {
         return Err(err("rationale must be non-blank"));
     }
@@ -102,8 +124,10 @@ fn flag(
         None => "",
         Some(v) => v
             .as_str()
-            .ok_or_else(|| err("generated_at must be a string"))?,
+            .filter(|s| !s.trim().is_empty() && !padded(s))
+            .ok_or_else(|| err("generated_at must be a non-blank unpadded string"))?,
     };
+    cap_str(generated_at, "generated_at")?;
     Ok(serde_json::json!({"label": label, "confidence_bps": bps,
         "authority_class": authority,
         "rationale": rationale.chars().take(512).collect::<String>(),
@@ -118,8 +142,11 @@ fn refs_of(input: &Value) -> Result<Vec<String>, OrganelleError> {
         None => Ok(Vec::new()),
         Some(v) => {
             let refs = str_list(v)?;
-            if refs.iter().any(|r| r.trim().is_empty()) {
-                return Err(err("evidence_refs entries must be non-blank"));
+            if refs.len() > 100_000 {
+                return Err(err("evidence_refs exceeds 100000 entries"));
+            }
+            if refs.iter().any(|r| r.trim().is_empty() || padded(r)) {
+                return Err(err("evidence_refs entries must be non-blank and unpadded"));
             }
             Ok(refs)
         }
@@ -148,24 +175,39 @@ fn sha_of(input: &Value) -> Result<String, OrganelleError> {
 }
 fn non_blank(input: &Value, key: &str) -> Result<String, OrganelleError> {
     let v = text_of(input, key)?;
-    if v.trim().is_empty() {
-        return Err(err(format!("{key} must be non-blank")));
+    if v.trim().is_empty() || padded(&v) {
+        return Err(err(format!("{key} must be non-blank and unpadded")));
     }
+    cap_str(&v, key)?;
     Ok(v)
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
-        "certainty" => flag(
-            input,
-            &text_of(input, "label")?,
-            input["confidence_bps"]
-                .as_i64()
-                .ok_or_else(|| err("confidence_bps required"))?,
-            &text_of(input, "authority_class")?,
-            &text_of(input, "rationale")?,
-            refs_of(input)?,
-        ),
+        "certainty" => {
+            check_fields(
+                input,
+                &[
+                    "label",
+                    "confidence_bps",
+                    "authority_class",
+                    "rationale",
+                    "evidence_refs",
+                    "generated_at",
+                ],
+            )?;
+            flag(
+                input,
+                &text_of(input, "label")?,
+                input["confidence_bps"]
+                    .as_i64()
+                    .ok_or_else(|| err("confidence_bps required"))?,
+                &text_of(input, "authority_class")?,
+                &text_of(input, "rationale")?,
+                refs_of(input)?,
+            )
+        }
         "filesystem_observation" => {
+            check_fields(input, &["sha256", "path", "mtime_utc", "generated_at"])?;
             let mut refs = vec![
                 format!("sha256:{}", sha_of(input)?),
                 format!("path:{}", non_blank(input, "path")?),
@@ -173,14 +215,23 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if let Some(m) = input.get("mtime_utc") {
                 let m = m
                     .as_str()
-                    .filter(|m| !m.trim().is_empty())
-                    .ok_or_else(|| err("mtime_utc must be a non-blank string"))?;
+                    .filter(|m| !m.trim().is_empty() && !padded(m))
+                    .ok_or_else(|| err("mtime_utc must be a non-blank unpadded string"))?;
                 refs.push(format!("mtime:{m}"));
             }
             flag(input, "FACT", 10000, "filesystem_observation",
                 "Local file bytes were hashed and copied into CAS; this proves byte custody, not semantic truth.", refs)
         }
         "parser_extraction" => {
+            check_fields(
+                input,
+                &[
+                    "sha256",
+                    "extract_method",
+                    "injection_detected",
+                    "generated_at",
+                ],
+            )?;
             let refs = vec![
                 format!("sha256:{}", sha_of(input)?),
                 format!("extract:{}", non_blank(input, "extract_method")?),
@@ -199,31 +250,41 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     "Text was deterministically extracted from a local artifact; semantic claims remain unverified until corroborated.", refs)
             }
         }
-        "abductive_hypothesis" => flag(
-            input,
-            "POSSIBLE",
-            3500,
-            "abductive_hypothesis",
-            &rationale_of(input, "Abductive bridge candidate")?,
-            refs_of(input)?,
-        ),
-        "comment_prior" => flag(
-            input,
-            "SURE_MAYBE",
-            2500,
-            "comment_prior",
-            &rationale_of(input, "Operator or system comment; useful but not proof")?,
-            refs_of(input)?,
-        ),
-        "contradiction" => flag(
-            input,
-            "BULLSHIT",
-            8000,
-            "contradiction_scan",
-            &rationale_of(input, "Contradiction or falsification marker")?,
-            refs_of(input)?,
-        ),
+        "abductive_hypothesis" => {
+            check_fields(input, &["rationale", "evidence_refs", "generated_at"])?;
+            flag(
+                input,
+                "POSSIBLE",
+                3500,
+                "abductive_hypothesis",
+                &rationale_of(input, "Abductive bridge candidate")?,
+                refs_of(input)?,
+            )
+        }
+        "comment_prior" => {
+            check_fields(input, &["rationale", "evidence_refs", "generated_at"])?;
+            flag(
+                input,
+                "SURE_MAYBE",
+                2500,
+                "comment_prior",
+                &rationale_of(input, "Operator or system comment; useful but not proof")?,
+                refs_of(input)?,
+            )
+        }
+        "contradiction" => {
+            check_fields(input, &["rationale", "evidence_refs", "generated_at"])?;
+            flag(
+                input,
+                "BULLSHIT",
+                8000,
+                "contradiction_scan",
+                &rationale_of(input, "Contradiction or falsification marker")?,
+                refs_of(input)?,
+            )
+        }
         "normalize_flag" => {
+            check_fields(input, &["value", "default"])?;
             let default_raw = match input.get("default") {
                 None => "SURE_MAYBE",
                 Some(v) => v.as_str().ok_or_else(|| err("default must be a string"))?,
@@ -243,7 +304,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"label":
                 if FLAGS.contains(&v.as_str()) { v } else { default }}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

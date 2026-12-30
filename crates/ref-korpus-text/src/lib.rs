@@ -102,6 +102,25 @@ fn transpose(a: &[Vec<f64>]) -> Vec<Vec<f64>> {
 fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
+
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn cap_str(s: &str, what: &str) -> Result<(), OrganelleError> {
+    if s.chars().count() > 1_000_000 {
+        return Err(err(format!("{what} exceeds 1000000 chars")));
+    }
+    Ok(())
+}
+
 const B2_IV: [u64; 8] = [
     0x6a09e667f3bcc908,
     0xbb67ae8584caa73b,
@@ -203,7 +222,9 @@ fn normalize(text: &str) -> String {
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "minhash" => {
+            check_fields(input, &["text", "k"])?;
             let text = text_of(input, "text")?;
+            cap_str(&text, "text")?;
             let k = match input.get("k") {
                 None => 64usize,
                 Some(v) => v
@@ -226,6 +247,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             shingles.sort();
             shingles.dedup();
+            if k as u128 * shingles.len() as u128 > 10_000_000 {
+                return Err(err("work cap: k * shingles exceeds 10000000"));
+            }
             let sig: Vec<String> = if shingles.is_empty() {
                 vec![u64::MAX.to_string(); k]
             } else {
@@ -243,7 +267,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"signature": sig, "shingle_count": shingles.len()}))
         }
         "entropy" => {
+            check_fields(input, &["text"])?;
             let text = text_of(input, "text")?;
+            cap_str(&text, "text")?;
             if text.is_empty() {
                 return Ok(serde_json::json!({"entropy": 0.0}));
             }
@@ -260,27 +286,32 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     p * p.log2()
                 })
                 .sum::<f64>();
-            Ok(serde_json::json!({"entropy": entropy}))
+            Ok(serde_json::json!({"entropy": if entropy == 0.0 { 0.0 } else { entropy }}))
         }
         "vector_literal" => {
+            check_fields(input, &["values", "int16_max"])?;
             // kernel.mini_embeddings absent from tree: quantized values +
             // INT16_MAX supplied by caller; formatting exact.
             let values = f64_list(&input["values"])?;
+            if values.len() > 100_000 {
+                return Err(err("values exceeds 100000 entries"));
+            }
             let max = num_or(input, "int16_max", 32767.0)?;
             if max <= 0.0 {
                 return Err(err("int16_max must be > 0"));
             }
-            let lit = format!(
-                "[{}]",
-                values
-                    .iter()
-                    .map(|v| format!("{:.8}", v / max))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            );
+            let mut parts = Vec::with_capacity(values.len());
+            for v in &values {
+                let q = v / max;
+                if !q.is_finite() {
+                    return Err(err("quantized value overflow: non-finite quotient"));
+                }
+                parts.push(format!("{:.8}", if q == 0.0 { 0.0 } else { q }));
+            }
+            let lit = format!("[{}]", parts.join(","));
             Ok(serde_json::json!({"vector_literal": lit}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

@@ -76,6 +76,27 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn cap_str(s: &str, what: &str) -> Result<(), OrganelleError> {
+    if s.chars().count() > 1_000_000 {
+        return Err(err(format!("{what} exceeds 1000000 chars")));
+    }
+    Ok(())
+}
+fn padded(s: &str) -> bool {
+    s.trim() != s
+}
+
 const ROUTE_CHAINS: [(&str, &[&str]); 6] = [
     (
         "scout",
@@ -149,13 +170,26 @@ const PREVIEW: [&str; 1] = ["qwen/qwen3-32b"];
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "select" => {
+            check_fields(
+                input,
+                &["route", "active", "allow_preview", "model_override"],
+            )?;
             let route = text_of(input, "route")?;
+            if padded(&route) {
+                return Err(err("route must not be padded"));
+            }
             let chain = ROUTE_CHAINS
                 .iter()
                 .find(|(k, _)| *k == route)
                 .map(|(_, v)| *v)
                 .ok_or_else(|| err(format!("unknown route {route}")))?;
             let active = str_list(&input["active"])?;
+            if active.len() > 100_000 {
+                return Err(err("active exceeds 100000 entries"));
+            }
+            if active.iter().any(|a| a.trim().is_empty() || padded(a)) {
+                return Err(err("active entries must be non-blank and unpadded"));
+            }
             let allow_preview = match input.get("allow_preview") {
                 None => true,
                 Some(v) => v
@@ -166,7 +200,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 None => None,
                 Some(v) => Some(
                     v.as_str()
-                        .filter(|s| !s.is_empty())
+                        .filter(|s| !s.is_empty() && !padded(s))
                         .ok_or_else(|| err("model_override must be a non-empty string"))?
                         .to_string(),
                 ),
@@ -197,16 +231,30 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 active.iter().map(|a| format!("'{a}'")).collect::<Vec<_>>().join(", "))}))
         }
         "payload" => {
+            check_fields(
+                input,
+                &[
+                    "model",
+                    "system",
+                    "prompt",
+                    "max_tokens",
+                    "temperature",
+                    "json_mode",
+                ],
+            )?;
             let model = text_of(input, "model")?;
-            if model.is_empty() {
-                return Err(err("model must be non-empty"));
+            if model.is_empty() || padded(&model) {
+                return Err(err("model must be non-empty and unpadded"));
             }
+            cap_str(&model, "model")?;
+            cap_str(&text_of(input, "system")?, "system")?;
+            cap_str(&text_of(input, "prompt")?, "prompt")?;
             let max_tokens = match input.get("max_tokens") {
                 None => 2048,
                 Some(v) => v
                     .as_u64()
-                    .filter(|n| *n > 0)
-                    .ok_or_else(|| err("max_tokens must be a positive integer"))?,
+                    .filter(|n| (1..=1_000_000).contains(n))
+                    .ok_or_else(|| err("max_tokens must be an integer in 1..=1000000"))?,
             };
             let temperature = match input.get("temperature") {
                 None => 0.2,
@@ -215,7 +263,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     if !(0.0..=2.0).contains(&t) {
                         return Err(err("temperature must be between 0 and 2"));
                     }
-                    t
+                    if t == 0.0 {
+                        0.0
+                    } else {
+                        t
+                    }
                 }
             };
             let json_mode = match input.get("json_mode") {
@@ -236,14 +288,18 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             Ok(p)
         }
-        "routes" => Ok(serde_json::json!({
+        "routes" => {
+            check_fields(input, &[])?;
+            Ok(serde_json::json!({
             "route_chains": ROUTE_CHAINS.iter().map(|(k, v)|
                 serde_json::json!({"route": k, "chain": v})).collect::<Vec<_>>(),
             "system_prompts": SYSTEM_PROMPTS.iter().map(|(k, v)|
                 serde_json::json!({"route": k, "system": v})).collect::<Vec<_>>(),
             "preview_models": PREVIEW,
-            "stable_models": ["llama-3.3-70b-versatile", "openai/gpt-oss-120b"]})),
+            "stable_models": ["llama-3.3-70b-versatile", "openai/gpt-oss-120b"]}))
+        }
         "retry_sleep" => {
+            check_fields(input, &["attempt", "retries"])?;
             let attempt = input["attempt"]
                 .as_u64()
                 .ok_or_else(|| err("attempt required (non-negative integer)"))?;
@@ -259,7 +315,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"sleep_secs": if attempt < retries {
                 Value::from(2u64.pow(attempt as u32)) } else { Value::Null }}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

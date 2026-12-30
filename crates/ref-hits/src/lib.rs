@@ -18,6 +18,27 @@ fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
 
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn cap_str(s: &str, what: &str) -> Result<(), OrganelleError> {
+    if s.chars().count() > 1_000_000 {
+        return Err(err(format!("{what} exceeds 1000000 chars")));
+    }
+    Ok(())
+}
+fn padded(s: &str) -> bool {
+    s.trim() != s
+}
+
 pub struct Graph {
     pub nodes: Vec<String>,
     pub edges: Vec<(usize, usize)>,
@@ -30,16 +51,25 @@ pub fn parse_graph(input: &Value) -> Result<Graph, OrganelleError> {
     if raw.is_empty() {
         return Err(err("edges: non-empty required"));
     }
+    if raw.len() > 100_000 {
+        return Err(err("edges: exceeds 100000 entries"));
+    }
     let mut declared: Option<BTreeSet<String>> = None;
     if let Some(ns) = input.get("nodes") {
         let arr = ns.as_array().ok_or_else(|| err("nodes: array required"))?;
+        if arr.len() > 100_000 {
+            return Err(err("nodes: exceeds 100000 entries"));
+        }
         let mut set = BTreeSet::new();
         for n in arr {
-            set.insert(
-                n.as_str()
-                    .ok_or_else(|| err("nodes[]: string required"))?
-                    .to_string(),
-            );
+            let n = n.as_str().ok_or_else(|| err("nodes[]: string required"))?;
+            if n.trim().is_empty() || padded(n) {
+                return Err(err("nodes[]: non-blank unpadded id required"));
+            }
+            cap_str(n, "nodes[]")?;
+            if !set.insert(n.to_string()) {
+                return Err(err("nodes[]: duplicate node id"));
+            }
         }
         if set.is_empty() {
             return Err(err("nodes: non-empty required"));
@@ -54,8 +84,11 @@ pub fn parse_graph(input: &Value) -> Result<Graph, OrganelleError> {
                 return Err(err("edges[]: [from,to] pair required"));
             }
             (a[0].as_str(), a[1].as_str())
-        } else {
+        } else if e.is_object() {
+            check_fields(e, &["from", "to"])?;
             (e["from"].as_str(), e["to"].as_str())
+        } else {
+            return Err(err("edges[]: [from,to] pair or {from,to} object required"));
         };
         let f = f
             .ok_or_else(|| err("edges[]: from string required"))?
@@ -63,9 +96,11 @@ pub fn parse_graph(input: &Value) -> Result<Graph, OrganelleError> {
         let t = t
             .ok_or_else(|| err("edges[]: to string required"))?
             .to_string();
-        if f.is_empty() || t.is_empty() {
-            return Err(err("edges[]: empty node id"));
+        if f.trim().is_empty() || t.trim().is_empty() || padded(&f) || padded(&t) {
+            return Err(err("edges[]: non-blank unpadded node id required"));
         }
+        cap_str(&f, "edges[]")?;
+        cap_str(&t, "edges[]")?;
         if let Some(d) = &declared {
             if !d.contains(&f) || !d.contains(&t) {
                 return Err(err(format!("edges[]: endpoint not in nodes: {f}->{t}")));
@@ -115,9 +150,16 @@ pub fn step(g: &Graph, hub: &[f64]) -> Result<(Vec<f64>, Vec<f64>), OrganelleErr
     if hub.len() != g.nodes.len() {
         return Err(err("hub: length must match nodes"));
     }
+    // scale hub by max weight: unscaled 1e308 weights sum to inf
+    let mx = hub.iter().cloned().fold(0.0f64, f64::max);
+    let scaled: Vec<f64> = if mx > 0.0 {
+        hub.iter().map(|w| w / mx).collect()
+    } else {
+        hub.to_vec()
+    };
     let mut a = vec![0.0; g.nodes.len()];
     for &(f, t) in &g.edges {
-        a[t] += hub[f];
+        a[t] += scaled[f];
     }
     normalize(&mut a)?;
     let mut h = vec![0.0; g.nodes.len()];
@@ -128,14 +170,26 @@ pub fn step(g: &Graph, hub: &[f64]) -> Result<(Vec<f64>, Vec<f64>), OrganelleErr
     Ok((a, h))
 }
 pub fn rank(input: &Value) -> Result<Value, OrganelleError> {
+    check_fields(input, &["edges", "nodes", "tol", "max_iter"])?;
     let g = parse_graph(input)?;
-    let tol = input["tol"].as_f64().unwrap_or(1e-12);
+    let tol = match input.get("tol") {
+        None => 1e-12,
+        Some(v) => v.as_f64().ok_or_else(|| err("tol: number required"))?,
+    };
     if !(tol > 0.0 && tol < 1.0) {
         return Err(err("tol: (0,1) required"));
     }
-    let max_iter = input["max_iter"].as_u64().unwrap_or(1000);
+    let max_iter = match input.get("max_iter") {
+        None => 1000,
+        Some(v) => v
+            .as_u64()
+            .ok_or_else(|| err("max_iter: non-negative integer required"))?,
+    };
     if max_iter == 0 || max_iter > 1_000_000 {
         return Err(err("max_iter: 1..=1000000 required"));
+    }
+    if max_iter as u128 * g.edges.len() as u128 > 10_000_000 {
+        return Err(err("work cap: max_iter * edges exceeds 10000000"));
     }
     let n = g.nodes.len();
     let mut hub = vec![1.0 / (n as f64).sqrt(); n];
@@ -177,6 +231,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "rank" => rank(input),
         "step" => {
+            check_fields(input, &["edges", "nodes", "hub"])?;
             let g = parse_graph(input)?;
             let hub_map = input["hub"]
                 .as_object()

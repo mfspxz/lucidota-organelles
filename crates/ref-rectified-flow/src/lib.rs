@@ -15,9 +15,11 @@ fn err(msg: impl Into<String>) -> OrganelleError {
 }
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("number array required"))?
-        .iter()
+    let a = v.as_array().ok_or_else(|| err("number array required"))?;
+    if a.len() > 100_000 {
+        return Err(err("number array exceeds 100000 entries"));
+    }
+    a.iter()
         .map(|x| {
             x.as_f64()
                 .filter(|f| f.is_finite())
@@ -51,11 +53,17 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 
 #[allow(dead_code)]
 fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("matrix (array of number arrays) required"))?
-        .iter()
-        .map(f64_list)
-        .collect()
+    let rows = v
+        .as_array()
+        .ok_or_else(|| err("matrix (array of number arrays) required"))?;
+    if rows.len() > 100_000 {
+        return Err(err("matrix exceeds 100000 rows"));
+    }
+    let m: Vec<Vec<f64>> = rows.iter().map(f64_list).collect::<Result<_, _>>()?;
+    if m.iter().map(|r| r.len()).sum::<usize>() > 100_000 {
+        return Err(err("matrix exceeds 100000 elements"));
+    }
+    Ok(m)
 }
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
@@ -107,6 +115,31 @@ fn norm(a: &[f64]) -> f64 {
     dot(a, a).sqrt()
 }
 
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn nz(x: f64) -> f64 {
+    if x == 0.0 {
+        0.0
+    } else {
+        x
+    }
+}
+fn finite_mat(m: &[Vec<f64>], what: &str) -> Result<(), OrganelleError> {
+    if m.iter().flatten().any(|x| !x.is_finite()) {
+        return Err(err(format!("{what} overflow: non-finite output")));
+    }
+    Ok(())
+}
+
 fn shape(m: &[Vec<f64>], what: &str) -> Result<(usize, usize), OrganelleError> {
     if m.is_empty() || m[0].is_empty() || m.iter().any(|r| r.len() != m[0].len()) {
         return Err(err(format!(
@@ -144,6 +177,7 @@ fn velocity(input: &Value, z: &[f64], t: f64) -> Result<Vec<f64>, OrganelleError
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "interpolant" => {
+            check_fields(input, &["x0", "x1", "t"])?;
             let x0 = matrix(&input["x0"])?;
             let x1 = matrix(&input["x1"])?;
             same_shape(&x0, &x1)?;
@@ -158,24 +192,28 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .map(|((a, b), ti)| {
                     a.iter()
                         .zip(b)
-                        .map(|(u, v)| ti * v + (1.0 - ti) * u)
+                        .map(|(u, v)| nz(ti * v + (1.0 - ti) * u))
                         .collect()
                 })
                 .collect();
+            finite_mat(&out, "x_t")?;
             Ok(serde_json::json!({"x_t": out}))
         }
         "target" => {
+            check_fields(input, &["x0", "x1"])?;
             let x0 = matrix(&input["x0"])?;
             let x1 = matrix(&input["x1"])?;
             same_shape(&x0, &x1)?;
             let out: Vec<Vec<f64>> = x0
                 .iter()
                 .zip(&x1)
-                .map(|(a, b)| a.iter().zip(b).map(|(u, v)| v - u).collect())
+                .map(|(a, b)| a.iter().zip(b).map(|(u, v)| nz(v - u)).collect())
                 .collect();
+            finite_mat(&out, "target")?;
             Ok(serde_json::json!({"target": out}))
         }
         "loss" => {
+            check_fields(input, &["v_pred", "x0", "x1"])?;
             let vp = matrix(&input["v_pred"])?;
             let x0 = matrix(&input["x0"])?;
             let x1 = matrix(&input["x1"])?;
@@ -191,9 +229,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     n += 1;
                 }
             }
-            Ok(serde_json::json!({"loss": s / n as f64}))
+            let loss = s / n as f64;
+            if !loss.is_finite() {
+                return Err(err("loss overflow: non-finite output"));
+            }
+            Ok(serde_json::json!({"loss": nz(loss)}))
         }
         "euler" | "midpoint" => {
+            check_fields(input, &["x0", "A", "c", "d", "steps"])?;
             let steps = match input.get("steps") {
                 None => 10,
                 Some(v) => v
@@ -205,6 +248,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let mut z = f64_list(&input["x0"])?;
             if z.is_empty() {
                 return Err(err("x0 must not be empty"));
+            }
+            if steps as u128 * (z.len() as u128).pow(2) > 10_000_000 {
+                return Err(err("work cap: steps * dim^2 exceeds 10000000"));
             }
             velocity(input, &z, 0.0)?;
             let mut traj = vec![z.clone()];
@@ -224,36 +270,51 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         .map(|((zi, a), b)| zi + 0.5 * dt * (a + b))
                         .collect();
                 }
+                if z.iter().any(|x| !x.is_finite()) {
+                    return Err(err("trajectory overflow: non-finite state"));
+                }
+                z = z.iter().map(|x| nz(*x)).collect();
                 traj.push(z.clone());
             }
             Ok(serde_json::json!({"trajectory": traj}))
         }
         "straightness" => {
+            check_fields(input, &["trajectory"])?;
             let traj = matrix(&input["trajectory"])?;
             shape(&traj, "trajectory")?;
-            let arc: f64 = traj
+            // half-differences + max-scaled norms: raw diff/norm overflow
+            // at 1e308 scale (inf/inf = NaN -> null before)
+            let scaled_norm = |d: &[f64]| -> f64 {
+                let m = d.iter().map(|x| x.abs()).fold(0.0f64, f64::max);
+                if m == 0.0 {
+                    0.0
+                } else {
+                    m * d.iter().map(|x| (x / m).powi(2)).sum::<f64>().sqrt()
+                }
+            };
+            let half_diff = |a: &[f64], b: &[f64]| -> Vec<f64> {
+                a.iter().zip(b).map(|(x, y)| x * 0.5 - y * 0.5).collect()
+            };
+            let segs: Vec<f64> = traj
                 .windows(2)
-                .map(|w| {
-                    let d: Vec<f64> = w[1].iter().zip(&w[0]).map(|(a, b)| a - b).collect();
-                    norm(&d)
-                })
-                .sum();
-            let chord_d: Vec<f64> = traj[traj.len() - 1]
-                .iter()
-                .zip(&traj[0])
-                .map(|(a, b)| a - b)
+                .map(|w| scaled_norm(&half_diff(&w[1], &w[0])))
                 .collect();
-            let v = if arc > 1e-12 {
-                norm(&chord_d) / arc
+            let chord = scaled_norm(&half_diff(&traj[traj.len() - 1], &traj[0]));
+            let mx = segs.iter().cloned().fold(0.0f64, f64::max);
+            let v = if mx > 0.0 {
+                (chord / mx) / segs.iter().map(|s| s / mx).sum::<f64>()
             } else {
                 1.0
             };
-            Ok(serde_json::json!({"straightness": v.clamp(0.0, 1.0)}))
+            Ok(serde_json::json!({"straightness": nz(v.clamp(0.0, 1.0))}))
         }
-        "sample_t" => Err(err(
-            "numpy RNG sample_t not ported; supply explicit t values",
-        )),
-        _ => Err(err(format!("unknown op {op}"))),
+        "sample_t" => {
+            check_fields(input, &[])?;
+            Err(err(
+                "numpy RNG sample_t not ported; supply explicit t values",
+            ))
+        }
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

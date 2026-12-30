@@ -15,9 +15,11 @@ fn err(msg: impl Into<String>) -> OrganelleError {
 }
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("number array required"))?
-        .iter()
+    let a = v.as_array().ok_or_else(|| err("number array required"))?;
+    if a.len() > 100_000 {
+        return Err(err("number array exceeds 100000 entries"));
+    }
+    a.iter()
         .map(|x| {
             x.as_f64()
                 .filter(|f| f.is_finite())
@@ -51,11 +53,17 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 
 #[allow(dead_code)]
 fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("matrix (array of number arrays) required"))?
-        .iter()
-        .map(f64_list)
-        .collect()
+    let rows = v
+        .as_array()
+        .ok_or_else(|| err("matrix (array of number arrays) required"))?;
+    if rows.len() > 100_000 {
+        return Err(err("matrix exceeds 100000 rows"));
+    }
+    let m: Vec<Vec<f64>> = rows.iter().map(f64_list).collect::<Result<_, _>>()?;
+    if m.iter().map(|r| r.len()).sum::<usize>() > 100_000 {
+        return Err(err("matrix exceeds 100000 elements"));
+    }
+    Ok(m)
 }
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
@@ -107,20 +115,45 @@ fn norm(a: &[f64]) -> f64 {
     dot(a, a).sqrt()
 }
 
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn nz(x: f64) -> f64 {
+    if x == 0.0 {
+        0.0
+    } else {
+        x
+    }
+}
+
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "bic" => {
+            check_fields(input, &["log_likelihood", "n_params", "n_samples"])?;
             let (ll, np, ns) = (
                 num(input, "log_likelihood")?,
                 num(input, "n_params")?,
                 num(input, "n_samples")?,
             );
-            if np < 0.0 || ns <= 0.0 {
-                return Err(err("n_params >= 0 and n_samples > 0 required"));
+            if np < 0.0 || ns < 1.0 {
+                return Err(err("n_params >= 0 and n_samples >= 1 required"));
             }
-            Ok(serde_json::json!({"bic": -2.0 * ll + np * ns.ln()}))
+            let bic = -2.0 * ll + np * ns.ln();
+            if !bic.is_finite() {
+                return Err(err("bic overflow: non-finite output"));
+            }
+            Ok(serde_json::json!({"bic": nz(bic)}))
         }
         "waic" => {
+            check_fields(input, &["log_likelihoods"])?;
             let ll = matrix(&input["log_likelihoods"])?;
             if ll.is_empty()
                 || ll.iter().any(|r| r.is_empty())
@@ -135,13 +168,20 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 let mx = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
                 let mean_exp = row.iter().map(|v| (v - mx).exp()).sum::<f64>() / row.len() as f64;
                 lppd_sum += mean_exp.ln() + mx;
-                let mean = row.iter().sum::<f64>() / row.len() as f64;
+                // shift by first element: raw sum overflows at 1e308 scale
+                let d: Vec<f64> = row.iter().map(|v| v - row[0]).collect();
+                let mean_d = d.iter().sum::<f64>() / d.len() as f64;
                 p_sum +=
-                    row.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / row.len() as f64;
+                    d.iter().map(|v| (v - mean_d) * (v - mean_d)).sum::<f64>() / d.len() as f64;
             }
-            Ok(serde_json::json!({"waic": -2.0 * (lppd_sum - p_sum)}))
+            let waic = -2.0 * (lppd_sum - p_sum);
+            if !waic.is_finite() {
+                return Err(err("waic overflow: non-finite output"));
+            }
+            Ok(serde_json::json!({"waic": nz(waic)}))
         }
         "estimate_rlct" => {
+            check_fields(input, &["losses", "n_values"])?;
             let losses = f64_list(&input["losses"])?;
             let ns = f64_list(&input["n_values"])?;
             if ns.iter().any(|n| *n <= std::f64::consts::E) {
@@ -151,6 +191,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             if losses.iter().any(|l| *l <= 0.0) {
                 return Err(err("all losses must be > 0"));
+            }
+            if losses.len() < 2 {
+                return Err(err("at least two loss/n points required"));
             }
             if losses.len() != ns.len() {
                 return Err(err(
@@ -166,9 +209,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 return Err(err("n_values have no variance in log(log(n)) space"));
             }
             let cov: f64 = x.iter().zip(&y).map(|(a, b)| (a - xm) * (b - ym)).sum();
-            Ok(serde_json::json!({"lambda_rlct": cov / var_x}))
+            let lambda = cov / var_x;
+            if !lambda.is_finite() {
+                return Err(err("lambda_rlct overflow: non-finite output"));
+            }
+            Ok(serde_json::json!({"lambda_rlct": nz(lambda)}))
         }
         "free_energy" => {
+            check_fields(input, &["n", "L0", "lambda_rlct", "m"])?;
             let n = num(input, "n")?;
             if n <= 1.0 {
                 return Err(err("n must be > 1"));
@@ -190,9 +238,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 }
                 fe -= (m - 1) as f64 * n.ln().ln();
             }
-            Ok(serde_json::json!({"free_energy": fe}))
+            if !fe.is_finite() {
+                return Err(err("free_energy overflow: non-finite output"));
+            }
+            Ok(serde_json::json!({"free_energy": nz(fe)}))
         }
         "grokking_threshold" => {
+            check_fields(input, &["lambda_memorize", "lambda_generalize", "n_train"])?;
             let lam_mem = num(input, "lambda_memorize")?;
             let lam_gen = num(input, "lambda_generalize")?;
             let n_train = input["n_train"]
@@ -219,6 +271,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"threshold": found}))
         }
         "activation_patterns" => {
+            check_fields(input, &["W_layers", "x_samples"])?;
             let layers: Vec<Vec<Vec<f64>>> = input["W_layers"]
                 .as_array()
                 .ok_or_else(|| err("W_layers required"))?
@@ -234,6 +287,20 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 return Err(err(
                     "W_layers must be non-empty layers of equal-length rows",
                 ));
+            }
+            if samples.is_empty() || samples.iter().any(|r| r.is_empty()) {
+                return Err(err("x_samples must be non-empty rows"));
+            }
+            let layer_elems: usize = layers
+                .iter()
+                .map(|w| w.iter().map(|r| r.len()).sum::<usize>())
+                .sum();
+            if layer_elems > 100_000 {
+                return Err(err("W_layers exceeds 100000 elements"));
+            }
+            let sig_len: usize = layers.iter().map(|w| w.len()).sum();
+            if (samples.len() as u128).pow(2) * sig_len as u128 > 10_000_000 {
+                return Err(err("work cap: samples^2 * pattern length exceeds 10000000"));
             }
             // shape chain: each layer row length must match incoming width
             let mut width = samples.first().map_or(0, |r| r.len());
@@ -264,7 +331,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             Ok(serde_json::json!({"count": patterns.len()}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 
