@@ -138,6 +138,15 @@ fn nonblank(input: &Value, key: &str) -> Result<String, OrganelleError> {
     }
     Ok(v.trim().to_string())
 }
+fn nonblank_capped(input: &Value, key: &str) -> Result<String, OrganelleError> {
+    // Identity strings (model/hash/chunk/rep) are bounded; padded values
+    // still normalize by trimming (pinned semantics).
+    let v = nonblank(input, key)?;
+    if v.len() > 4096 {
+        return Err(err(format!("{key} exceeds 4096 cap")));
+    }
+    Ok(v)
+}
 
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
@@ -147,7 +156,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 return Err(err("config exceeds 1000000 cap"));
             }
             Ok(
-                serde_json::json!({"model":nonblank(input,"model")?.trim().to_lowercase(),
+                serde_json::json!({"model":nonblank_capped(input,"model")?.trim().to_lowercase(),
    "config":canon_config(&text_of(input,"config")?)?}),
             )
         }
@@ -161,8 +170,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let mut seen_chunks = std::collections::HashSet::new();
             for r in input["refs"].as_array().ok_or_else(|| err("refs array"))? {
                 check_fields(r, &["content_sha256", "chunk_id"])?;
-                let hash = nonblank(r, "content_sha256")?;
-                let chunk = nonblank(r, "chunk_id")?;
+                let hash = nonblank_capped(r, "content_sha256")?;
+                let chunk = nonblank_capped(r, "chunk_id")?;
                 if !seen_chunks.insert(chunk.clone()) {
                     return Err(err("duplicate chunk_id"));
                 }
@@ -183,11 +192,33 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     "config",
                 ],
             )?;
+            // Scalar fields first: mistyped model/config/hash/rep must
+            // not be masked by members shape/cap/duplicate errors.
+            let rep = nonblank_capped(input, "rep_chunk_id")?;
+            let hash = nonblank_capped(input, "content_sha256")?;
+            let model = nonblank_capped(input, "model")?;
+            let config = nonblank(input, "config")?;
+            if config.len() > 1_000_000 {
+                return Err(err("config exceeds 1000000 cap"));
+            }
+            // Members cap before element conversion/cloning.
+            cap_len(
+                input["members"].as_array().map(|a| a.len()).unwrap_or(0),
+                "members",
+            )?;
             let members: Vec<String> = str_list(&input["members"])?
                 .iter()
                 .map(|m| m.trim().to_string())
                 .collect();
-            cap_len(members.len(), "members")?;
+            if members.iter().any(|m| m.len() > 4096) {
+                return Err(err("members exceeds 4096 cap"));
+            }
+            // Rows clone config/model/hash/rep per member: budget the
+            // amplification instead of materializing unbounded output.
+            let per_row = config.len() + model.len() + hash.len() + rep.len();
+            if members.len().saturating_mul(per_row) > 10_000_000 {
+                return Err(err("fan_out row payload exceeds 10000000 budget"));
+            }
             let mut seen = std::collections::HashSet::new();
             for m in &members {
                 if m.trim().is_empty() {
@@ -197,13 +228,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     return Err(err("duplicate member"));
                 }
             }
-            let rep = nonblank(input, "rep_chunk_id")?;
             if !members.contains(&rep) {
                 return Err(err("rep_chunk_id must be a member"));
             }
-            let hash = nonblank(input, "content_sha256")?;
-            let model = nonblank(input, "model")?;
-            let config = nonblank(input, "config")?;
             let rows: Vec<Value> = members
                 .iter()
                 .map(|m| {
@@ -249,11 +276,11 @@ pub fn manifest() -> OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "p6-dedup".to_string(), codon: "p6".to_string(),
         version: "1.0.0".to_string(), description: "Reference P6 content-hash grouping fan-out near-empty filter (u1/u4/u6 A43 A45 A46 port)".to_string(),
-        contracts: vec![Contract { op: "canonical_key".to_string(), description: "Canonical model+config key".to_string(), input_schema: serde_json::json!({"type":"object","required":["model", "config"]}), mutation_class: None, required_capability: None },
-Contract { op: "group_by_hash".to_string(), description: "Group chunk refs by content hash, rep=first sorted".to_string(), input_schema: serde_json::json!({"type":"object","required":["refs"]}), mutation_class: None, required_capability: None },
-Contract { op: "fan_out".to_string(), description: "Representative fan-out completion plan (DB caller-applied)".to_string(), input_schema: serde_json::json!({"type":"object","required":["members", "rep_chunk_id", "content_sha256", "model", "config"]}), mutation_class: None, required_capability: None },
-Contract { op: "is_filtered".to_string(), description: "Near-empty filter whitespace/separators".to_string(), input_schema: serde_json::json!({"type":"object","required":["text", "scope"]}), mutation_class: None, required_capability: None },
-Contract { op: "constants".to_string(), description: "Lease/heartbeat/batch constants".to_string(), input_schema: serde_json::json!({"type":"object","required":[]}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "canonical_key".to_string(), description: "Canonical model+config key".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"model":{"type":"string","maxLength":4096},"config":{"type":"string","maxLength":1000000}},"required":["model","config"]}), mutation_class: None, required_capability: None },
+Contract { op: "group_by_hash".to_string(), description: "Group chunk refs by content hash, rep=first sorted".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"refs":{"type":"array","maxItems":100000,"items":{"type":"object"}}},"required":["refs"]}), mutation_class: None, required_capability: None },
+Contract { op: "fan_out".to_string(), description: "Representative fan-out completion plan (DB caller-applied)".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"members":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}},"rep_chunk_id":{"type":"string","maxLength":4096},"content_sha256":{"type":"string","maxLength":4096},"model":{"type":"string","maxLength":4096},"config":{"type":"string","maxLength":1000000}},"required":["members","rep_chunk_id","content_sha256","model","config"]}), mutation_class: None, required_capability: None },
+Contract { op: "is_filtered".to_string(), description: "Near-empty filter whitespace/separators".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"text":{"type":"string","maxLength":1000000},"scope":{"type":"string","enum":["whitespace","separators"]}},"required":["text","scope"]}), mutation_class: None, required_capability: None },
+Contract { op: "constants".to_string(), description: "Lease/heartbeat/batch constants".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{},"required":[]}), mutation_class: None, required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly,
             declared_valence: Valence::Proven, required_capability: None,
             granted_capabilities: vec![] },

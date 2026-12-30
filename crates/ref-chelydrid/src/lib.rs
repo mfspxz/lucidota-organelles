@@ -19,6 +19,12 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
         .ok_or_else(|| err("number array required"))?
         .iter()
         .map(|x| {
+            // Integers beyond 2^53 would round silently through as_f64.
+            if x.as_u64().is_some_and(|u| u > (1u64 << 53))
+                || x.as_i64().is_some_and(|i| i < -(1i64 << 53))
+            {
+                return Err(err("value beyond exact integer range"));
+            }
             x.as_f64()
                 .filter(|f| f.is_finite())
                 .ok_or_else(|| err("finite numbers required"))
@@ -27,8 +33,13 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
-        .as_f64()
+    // Integers beyond 2^53 would round silently through as_f64.
+    let v = &input[key];
+    if v.as_u64().is_some_and(|u| u > (1u64 << 53)) || v.as_i64().is_some_and(|i| i < -(1i64 << 53))
+    {
+        return Err(err(format!("{key} beyond exact integer range")));
+    }
+    v.as_f64()
         .filter(|f| f.is_finite())
         .ok_or_else(|| err(format!("{key} required (finite number)")))
 }
@@ -177,14 +188,27 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     "v0",
                 ],
             )?;
+            // Optionals first: mistyped drag/fluid/area/v0 must not be
+            // masked by force_series/dt/m_head errors.
+            let drag_cd = num_or(input, "drag_cd", 0.3)?;
+            let fluid_density = num_or(input, "fluid_density", 1000.0)?;
+            let area = num_or(input, "area", 0.001)?;
+            let v0 = num_or(input, "v0", 0.0)?;
+            // Force cap before element conversion/cloning.
+            if input["force_series"]
+                .as_array()
+                .is_some_and(|a| a.len() > 1_000_000)
+            {
+                return Err(err("force_series exceeds 1000000 cap"));
+            }
             let (v, x, peak) = integrate_strike(
                 &f64_list(&input["force_series"])?,
                 num(input, "dt")?,
                 num(input, "m_head")?,
-                num_or(input, "drag_cd", 0.3)?,
-                num_or(input, "fluid_density", 1000.0)?,
-                num_or(input, "area", 0.001)?,
-                num_or(input, "v0", 0.0)?,
+                drag_cd,
+                fluid_density,
+                area,
+                v0,
             )?;
             Ok(serde_json::json!({"velocity": v, "distance": x, "peak_velocity": peak}))
         }
@@ -203,6 +227,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 None => 12i64,
                 Some(v) => v.as_i64().ok_or_else(|| err("steps must be an integer"))?,
             };
+            // work_value before urgency/cost so its type error is not
+            // masked by theirs.
+            let work_value = num(input, "work_value")?;
             let urgency = num(input, "urgency_force")?;
             let cost_drag = num(input, "cost_drag")?;
             if urgency < 0.0 || cost_drag < 0.0 {
@@ -210,7 +237,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             let series = pulse_force(urgency, steps)?;
             let (_, x, _) = integrate_strike(&series, 0.01, 1.0, cost_drag, 1.0, 1.0, 0.0)?;
-            let raw_score = num(input, "work_value")? * x;
+            let raw_score = work_value * x;
             let score = if raw_score == 0.0 { 0.0 } else { raw_score };
             if !score.is_finite() {
                 return Err(err("burst score is not finite"));
@@ -233,21 +260,21 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "integrate".to_string(),
                 description: "Strike integration under quadratic drag".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["force_series", "dt", "m_head"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"force_series":{"type":"array","maxItems":1000000,"items":{"type":"number"}},"dt":{"type":"number","minimum":0},"m_head":{"type":"number","minimum":0},"drag_cd":{"type":"number","minimum":0},"fluid_density":{"type":"number","minimum":0},"area":{"type":"number","minimum":0},"v0":{"type":"number","minimum":0}},"required":["force_series","dt","m_head"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "pulse".to_string(),
                 description: "Triangular pulse force series".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["peak_force", "steps"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"peak_force":{"type":"number","minimum":0},"steps":{"type":"integer","minimum":1,"maximum":1000000}},"required":["peak_force","steps"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "burst".to_string(),
                 description: "Burst admission score (composition of pulse+integrate)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["work_value", "cost_drag", "urgency_force"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"work_value":{"type":"number"},"cost_drag":{"type":"number","minimum":0},"urgency_force":{"type":"number","minimum":0},"steps":{"type":"integer","minimum":1,"maximum":1000000}},"required":["work_value","cost_drag","urgency_force"]}),
                 mutation_class: None,
                 required_capability: None,
             },

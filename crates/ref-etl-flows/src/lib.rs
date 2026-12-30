@@ -86,6 +86,49 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     }
     Ok(())
 }
+fn validate_elements(
+    elems: &[Value],
+    statuses: &[&str],
+    harness: bool,
+) -> Result<(), OrganelleError> {
+    let mut seen_ids = std::collections::HashSet::new();
+    for c in elems {
+        // Mistyped gating is checked before status so a bogus status
+        // cannot mask it.
+        if harness {
+            if let Some(g) = c.get("gating") {
+                if !g.is_boolean() {
+                    return Err(err("gating must be a boolean"));
+                }
+            }
+        }
+        match c["status"].as_str() {
+            Some(s) if statuses.contains(&s) => {}
+            _ => return Err(err(format!("status must be {}", statuses.join("/")))),
+        }
+        // id/name are identities echoed in verdicts when present.
+        for key in ["id", "name"] {
+            if let Some(v) = c.get(key) {
+                let s = v
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty() && s.trim() == *s && s.len() <= 4096)
+                    .ok_or_else(|| err(format!("{key} must be a non-blank unpadded string")))?;
+                if key == "id" && !seen_ids.insert(s.to_string()) {
+                    return Err(err(format!("duplicate id {s}")));
+                }
+            }
+        }
+        // Passthrough echo clones elements; bound each element's payload.
+        if serde_json::to_string(c)
+            .map(|s| s.len())
+            .unwrap_or(usize::MAX)
+            > 4096
+        {
+            return Err(err("check/suite element exceeds 4096 cap"));
+        }
+    }
+    Ok(())
+}
 fn cap_len(len: usize, what: &str) -> Result<(), OrganelleError> {
     if len > 100_000 {
         return Err(err(format!("{what} exceeds 100000 cap")));
@@ -118,16 +161,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .filter(|a| !a.is_empty())
                 .ok_or_else(|| err("checks required (non-empty array)"))?
                 .clone();
-            for c in &checks {
-                match c["status"].as_str() {
-                    Some("Passed" | "Failed" | "Unavailable" | "Simulated" | "Stub") => {}
-                    _ => {
-                        return Err(err(
-                            "check status must be Passed/Failed/Unavailable/Simulated/Stub",
-                        ))
-                    }
-                }
-            }
+            validate_elements(
+                &checks,
+                &["Passed", "Failed", "Unavailable", "Simulated", "Stub"],
+                false,
+            )?;
             let failed: Vec<Value> = checks
                 .iter()
                 .filter(|c| c["status"].as_str() == Some("Failed"))
@@ -163,21 +201,18 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .filter(|a| !a.is_empty())
                 .ok_or_else(|| err("suites required (non-empty array)"))?
                 .clone();
-            for s in &suites {
-                match s["status"].as_str() {
-                    Some(
-                        "Passed" | "Failed" | "Unavailable" | "Simulated" | "Stub" | "Fabricated",
-                    ) => {}
-                    _ => return Err(err(
-                        "suite status must be Passed/Failed/Unavailable/Simulated/Stub/Fabricated",
-                    )),
-                }
-                if let Some(g) = s.get("gating") {
-                    if !g.is_boolean() {
-                        return Err(err("gating must be a boolean"));
-                    }
-                }
-            }
+            validate_elements(
+                &suites,
+                &[
+                    "Passed",
+                    "Failed",
+                    "Unavailable",
+                    "Simulated",
+                    "Stub",
+                    "Fabricated",
+                ],
+                true,
+            )?;
             let gating: Vec<Value> = suites
                 .iter()
                 .filter(|s| {
@@ -220,21 +255,21 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "accounting".to_string(),
                 description: "Stage accounting identity items_in=outcomes+unchanged".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["items_in", "outcomes", "unchanged_skipped"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"items_in":{"type":"integer","minimum":0},"outcomes":{"type":"integer","minimum":0},"unchanged_skipped":{"type":"integer","minimum":0}},"required":["items_in","outcomes","unchanged_skipped"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "guard_verdict".to_string(),
                 description: "Guard verdict from check statuses".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["checks"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"checks":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"object"}}},"required":["checks"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "harness_verdict".to_string(),
                 description: "Harness verdict from suite statuses+gating".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["suites"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"suites":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"object"}}},"required":["suites"]}),
                 mutation_class: None,
                 required_capability: None,
             },

@@ -27,8 +27,13 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
-        .as_f64()
+    // Integers beyond 2^53 would round silently through as_f64.
+    let v = &input[key];
+    if v.as_u64().is_some_and(|u| u > (1u64 << 53)) || v.as_i64().is_some_and(|i| i < -(1i64 << 53))
+    {
+        return Err(err(format!("{key} beyond exact integer range")));
+    }
+    v.as_f64()
         .filter(|f| f.is_finite())
         .ok_or_else(|| err(format!("{key} required (finite number)")))
 }
@@ -137,6 +142,11 @@ impl PyRandom {
 }
 
 pub fn acceptance(delta_e: f64, temperature: f64) -> f64 {
+    // Direct API: non-finite inputs or negative temperature fail closed
+    // instead of yielding NaN.
+    if !delta_e.is_finite() || !temperature.is_finite() || temperature < 0.0 {
+        return 0.0;
+    }
     if delta_e < 0.0 {
         1.0
     } else if temperature <= 0.0 {
@@ -146,7 +156,7 @@ pub fn acceptance(delta_e: f64, temperature: f64) -> f64 {
     }
 }
 pub fn cooling(k: i64, t0: f64, alpha: f64) -> Result<f64, OrganelleError> {
-    if k < 0 || t0 < 0.0 || !(0.0..=1.0).contains(&alpha) {
+    if k < 0 || !t0.is_finite() || t0 < 0.0 || !(0.0..=1.0).contains(&alpha) {
         return Err(err("invalid cooling parameters"));
     }
     // k as i32 truncates for k > i32::MAX (powi of a wrapped negative
@@ -184,29 +194,36 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "cooling" => {
             check_fields(input, &["k", "t0", "alpha"])?;
+            // Optionals first: mistyped t0/alpha must not be masked by k.
+            let t0 = num_or(input, "t0", 1.0)?;
+            let alpha = num_or(input, "alpha", 0.95)?;
             Ok(serde_json::json!({"temperature": cooling(
             input["k"].as_i64().ok_or_else(|| err("k required"))?,
-            num_or(input, "t0", 1.0)?, num_or(input, "alpha", 0.95)?)? + 0.0}))
+            t0, alpha)? + 0.0}))
         }
         "decide" => {
             check_fields(
                 input,
                 &["delta_e", "k", "t0", "alpha", "seed", "dormancy_floor"],
             )?;
+            // Optionals first: mistyped t0/alpha/dormancy_floor must not
+            // be masked by missing delta_e/k/seed.
+            let t0 = num_or(input, "t0", 1.0)?;
+            let alpha = num_or(input, "alpha", 0.95)?;
+            let dormancy_floor = num_or(input, "dormancy_floor", 0.05)?;
+            if dormancy_floor < 0.0 {
+                return Err(err("dormancy_floor must be >= 0"));
+            }
             let delta_e = num(input, "delta_e")?;
             let temp = cooling(
                 input["k"].as_i64().ok_or_else(|| err("k required"))?,
-                num_or(input, "t0", 1.0)?,
-                num_or(input, "alpha", 0.95)?,
+                t0,
+                alpha,
             )?;
             let p = acceptance(delta_e, temp);
             let seed = input["seed"]
                 .as_i64()
                 .ok_or_else(|| err("seed required (integer; Python str/None seeds rejected)"))?;
-            let dormancy_floor = num_or(input, "dormancy_floor", 0.05)?;
-            if dormancy_floor < 0.0 {
-                return Err(err("dormancy_floor must be >= 0"));
-            }
             let draw = PyRandom::new(seed as i128).random();
             Ok(serde_json::json!({"accept": draw <= p, "probability": p,
                 "temperature": temp + 0.0,
@@ -227,21 +244,21 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "acceptance".to_string(),
                 description: "Annealing acceptance probability".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["delta_e", "temperature"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"delta_e":{"type":"number"},"temperature":{"type":"number","minimum":0}},"required":["delta_e","temperature"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "cooling".to_string(),
                 description: "Geometric cooling temperature".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["k"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"k":{"type":"integer","minimum":0},"t0":{"type":"number","minimum":0},"alpha":{"type":"number","minimum":0,"maximum":1}},"required":["k"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "decide".to_string(),
                 description: "Dormancy decision with seeded draw".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["delta_e", "k", "seed"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"delta_e":{"type":"number"},"k":{"type":"integer","minimum":0},"t0":{"type":"number","minimum":0},"alpha":{"type":"number","minimum":0,"maximum":1},"seed":{"type":"integer"},"dormancy_floor":{"type":"number","minimum":0}},"required":["delta_e","k","seed"]}),
                 mutation_class: None,
                 required_capability: None,
             },

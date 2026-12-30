@@ -164,14 +164,46 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // silently dropped; duplicate ids silently collapsed.
             let mut ids: Vec<String> = Vec::new();
             let mut seen: std::collections::HashSet<String> = Default::default();
+            let mut total_id_bytes = 0usize;
             for m in models {
-                let id = m
-                    .as_object()
+                let obj = m.as_object();
+                let id = obj
                     .and_then(|o| o.get("id"))
                     .and_then(|v| v.as_str())
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| err("each model requires a non-blank string id"))?;
+                // Padded ids normalize by trimming (pinned); internal
+                // whitespace/control and unbounded length do not.
+                if id.len() > 4096 || id.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                    return Err(err(format!("invalid model id {id}")));
+                }
+                // Known catalog fields, when present, must be well-typed
+                // instead of silently ignored beside a valid id.
+                if let Some(o) = obj {
+                    if let Some(v) = o.get("object") {
+                        if v.as_str() != Some("model") {
+                            return Err(err("model object must be \"model\""));
+                        }
+                    }
+                    if let Some(v) = o.get("created") {
+                        if v.as_u64().is_none() {
+                            return Err(err("model created must be a non-negative integer"));
+                        }
+                    }
+                    if let Some(v) = o.get("owned_by") {
+                        let ok = v.as_str().is_some_and(|s| {
+                            !s.trim().is_empty() && s.trim() == s && s.len() <= 4096
+                        });
+                        if !ok {
+                            return Err(err("model owned_by must be a non-blank unpadded string"));
+                        }
+                    }
+                }
+                total_id_bytes += id.len();
+                if total_id_bytes > 1_000_000 {
+                    return Err(err("model ids exceed 1000000 total budget"));
+                }
                 if !seen.insert(id.to_string()) {
                     return Err(err(format!("duplicate model id {id}")));
                 }
@@ -239,14 +271,14 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "rank".to_string(),
                 description: "Rank known models by efficiency, guard-only last".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["models"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"models":{"type":"array","maxItems":100000,"items":{"type":"object"}}},"required":["models"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "price_table".to_string(),
                 description: "Embedded price/speed/role table".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":[]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{},"required":[]}),
                 mutation_class: None,
                 required_capability: None,
             },

@@ -27,8 +27,13 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
-        .as_f64()
+    // Integers beyond 2^53 would round silently through as_f64.
+    let v = &input[key];
+    if v.as_u64().is_some_and(|u| u > (1u64 << 53)) || v.as_i64().is_some_and(|i| i < -(1i64 << 53))
+    {
+        return Err(err(format!("{key} beyond exact integer range")));
+    }
+    v.as_f64()
         .filter(|f| f.is_finite())
         .ok_or_else(|| err(format!("{key} required (finite number)")))
 }
@@ -110,8 +115,12 @@ fn cap_len(len: usize, what: &str) -> Result<(), OrganelleError> {
     Ok(())
 }
 fn allocate(input: &Value) -> Result<Value, OrganelleError> {
-    let total = num(input, "total_units")?;
+    // Optionals first: mistyped target/groups (and the groups cap) must
+    // not be masked by a missing total_units; cap before cloning groups.
     let target = num_or(input, "deterministic_target_pct", 90.0)?;
+    if let Some(g) = input.get("groups") {
+        cap_len(g.as_array().map(|a| a.len()).unwrap_or(0), "groups")?;
+    }
     let groups: Vec<String> = if input.get("groups").is_some() {
         str_list(&input["groups"])?
     } else {
@@ -120,6 +129,7 @@ fn allocate(input: &Value) -> Result<Value, OrganelleError> {
             .map(|s| s.to_string())
             .collect()
     };
+    let total = num(input, "total_units")?;
     if total <= 0.0 {
         return Err(err("total_units must be positive"));
     }
@@ -132,6 +142,16 @@ fn allocate(input: &Value) -> Result<Value, OrganelleError> {
     cap_len(groups.len(), "groups")?;
     if groups.iter().any(|g| g.trim().is_empty()) {
         return Err(err("group names must be non-empty"));
+    }
+    // Padded names are distinct identities beside the trimmed name;
+    // colon names make model_group:<name> edges ambiguous.
+    if groups
+        .iter()
+        .any(|g| g.trim() != g || g.contains(':') || g.len() > 4096)
+    {
+        return Err(err(
+            "group names must be unpadded, colon-free and within 4096 cap",
+        ));
     }
     {
         let mut sorted = groups.clone();
@@ -192,16 +212,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 input,
                 &["total_units", "deterministic_target_pct", "groups"],
             )?;
+            // allocate() validates optionals before total_units and
+            // honours custom groups (previously silently ignored here).
+            let plan = allocate(input)?;
             let total = num(input, "total_units")?;
-            let target = num_or(input, "deterministic_target_pct", 90.0)?;
-            // groups was silently ignored (malformed groups accepted,
-            // valid custom groups dropped) in savings.
-            let mut plan_inp = serde_json::json!({"total_units": total,
-                "deterministic_target_pct": target});
-            if let Some(g) = input.get("groups") {
-                plan_inp["groups"] = g.clone();
-            }
-            let plan = allocate(&plan_inp)?;
             let planned = plan["llm_units"].as_f64().unwrap();
             let mut per = serde_json::Map::new();
             for lane in plan["lanes"].as_array().unwrap() {
@@ -234,14 +248,14 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "allocate".to_string(),
                 description: "Deterministic/LLM workshare allocation".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["total_units"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"total_units":{"type":"number","minimum":0},"deterministic_target_pct":{"type":"number","minimum":0,"maximum":100},"groups":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}}},"required":["total_units"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "savings".to_string(),
                 description: "Token savings summary".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["total_units"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"total_units":{"type":"number","minimum":0},"deterministic_target_pct":{"type":"number","minimum":0,"maximum":100},"groups":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}}},"required":["total_units"]}),
                 mutation_class: None,
                 required_capability: None,
             },
