@@ -19,6 +19,18 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
         .ok_or_else(|| err("number array required"))?
         .iter()
         .map(|x| {
+            // Integers beyond 2^53 round through f64; distinct values
+            // looked identical. Reject (wave65, as ssim/auc/gini).
+            if let Some(u) = x.as_u64() {
+                if u > (1u64 << 53) {
+                    return Err(err("integer beyond exact f64 range"));
+                }
+            }
+            if let Some(i) = x.as_i64() {
+                if i.unsigned_abs() > (1u64 << 53) {
+                    return Err(err("integer beyond exact f64 range"));
+                }
+            }
             x.as_f64()
                 .filter(|f| f.is_finite())
                 .ok_or_else(|| err("finite numbers required"))
@@ -96,8 +108,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "entropy" => {
             check_keys(input, &["probabilities", "eps"])?;
+            // Optional eps parsed first (wave65): mistyped eps must not
+            // be masked by probability conversion errors.
+            let eps = num_or(input, "eps", 1e-12)?;
             Ok(serde_json::json!({"entropy": entropy(
-            &f64_list(&input["probabilities"])?, num_or(input, "eps", 1e-12)?)?}))
+            &f64_list(&input["probabilities"])?, eps)?}))
         }
         "expected" => {
             check_keys(input, &["p_hit", "hit_state", "miss_state"])?;
@@ -152,21 +167,21 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "entropy".to_string(),
                 description: "Normalized Shannon entropy (nats)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["probabilities"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["probabilities"],"properties":{"probabilities":{"type":"array","maxItems":1000000,"items":{"type":"number"}},"eps":{"type":"number","minimum":0,"maximum":1}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "expected".to_string(),
                 description: "Expected entropy under hit/miss".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["p_hit", "hit_state", "miss_state"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["p_hit","hit_state","miss_state"],"properties":{"p_hit":{"type":"number","minimum":0,"maximum":1},"hit_state":{"type":"array","maxItems":1000000,"items":{"type":"number"}},"miss_state":{"type":"array","maxItems":1000000,"items":{"type":"number"}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "best_action".to_string(),
                 description: "Action minimizing expected entropy".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["actions"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["actions"],"properties":{"actions":{"type":"object"}}}),
                 mutation_class: None,
                 required_capability: None,
             },

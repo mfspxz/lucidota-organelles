@@ -19,6 +19,18 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
         .ok_or_else(|| err("number array required"))?
         .iter()
         .map(|x| {
+            // Integers beyond 2^53 round through f64; distinct values
+            // looked identical. Reject (wave65, as ssim/auc/gini).
+            if let Some(u) = x.as_u64() {
+                if u > (1u64 << 53) {
+                    return Err(err("integer beyond exact f64 range"));
+                }
+            }
+            if let Some(i) = x.as_i64() {
+                if i.unsigned_abs() > (1u64 << 53) {
+                    return Err(err("integer beyond exact f64 range"));
+                }
+            }
             x.as_f64()
                 .filter(|f| f.is_finite())
                 .ok_or_else(|| err("finite numbers required"))
@@ -27,6 +39,18 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
+    // Integers beyond 2^53 round through f64; reject rather than
+    // silently accept the rounded value (wave65, as ssim).
+    if let Some(u) = input[key].as_u64() {
+        if u > (1u64 << 53) {
+            return Err(err("integer beyond exact f64 range"));
+        }
+    }
+    if let Some(i) = input[key].as_i64() {
+        if i.unsigned_abs() > (1u64 << 53) {
+            return Err(err("integer beyond exact f64 range"));
+        }
+    }
     input[key]
         .as_f64()
         .filter(|f| f.is_finite())
@@ -110,9 +134,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "score" => {
             check_keys(input, &["theta", "center", "width", "eps"])?;
+            // Optional eps parsed first (wave65): mistyped eps must not
+            // be masked by required-field errors.
+            let eps = num_or(input, "eps", 1e-12)?;
             Ok(serde_json::json!({"score": fisher_score(
             num(input, "theta")?, num(input, "center")?, num(input, "width")?,
-            num_or(input, "eps", 1e-12)?)?}))
+            eps)?}))
         }
         "best_angle" => {
             check_keys(input, &["candidates", "center", "width"])?;
@@ -160,21 +187,21 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "beam".to_string(),
                 description: "Gaussian beam intensity".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["theta", "center", "width"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["theta","center","width"],"properties":{"theta":{"type":"number"},"center":{"type":"number"},"width":{"type":"number"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "score".to_string(),
                 description: "Fisher score".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["theta", "center", "width"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["theta","center","width"],"properties":{"theta":{"type":"number"},"center":{"type":"number"},"width":{"type":"number"},"eps":{"type":"number","minimum":0,"maximum":1}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "best_angle".to_string(),
                 description: "Candidate maximizing Fisher score".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["candidates", "center", "width"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["candidates","center","width"],"properties":{"candidates":{"type":"array","maxItems":100000,"items":{"type":"number"}},"center":{"type":"number"},"width":{"type":"number"}}}),
                 mutation_class: None,
                 required_capability: None,
             },

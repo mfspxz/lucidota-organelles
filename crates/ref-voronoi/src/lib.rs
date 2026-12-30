@@ -19,6 +19,18 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
         .ok_or_else(|| err("number array required"))?
         .iter()
         .map(|x| {
+            // Integers beyond 2^53 round through f64; distinct values
+            // looked identical. Reject (wave65, as ssim/auc/gini).
+            if let Some(u) = x.as_u64() {
+                if u > (1u64 << 53) {
+                    return Err(err("integer beyond exact f64 range"));
+                }
+            }
+            if let Some(i) = x.as_i64() {
+                if i.unsigned_abs() > (1u64 << 53) {
+                    return Err(err("integer beyond exact f64 range"));
+                }
+            }
             x.as_f64()
                 .filter(|f| f.is_finite())
                 .ok_or_else(|| err("finite numbers required"))
@@ -116,6 +128,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             check_keys(input, &["points", "seeds"])?;
             let seeds = points(&input["seeds"])?;
             let pts = points(&input["points"])?;
+            // Work budget (wave65, ref-lof precedent): each array is
+            // capped at 100000, but assign is O(points*seeds).
+            if pts
+                .len()
+                .checked_mul(seeds.len())
+                .is_none_or(|n| n > 16_000_000)
+            {
+                return Err(err(
+                    "assign: work budget points*seeds at most 16000000 exceeded",
+                ));
+            }
             if seeds.is_empty() && !pts.is_empty() {
                 return Err(err("seeds required"));
             }
@@ -148,21 +171,21 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "distance".to_string(),
                 description: "Euclidean distance between two points".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["a", "b"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}},"b":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "nearest".to_string(),
                 description: "Index of nearest seed (ties by index)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["point", "seeds"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["point","seeds"],"properties":{"point":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}},"seeds":{"type":"array","maxItems":100000,"items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "assign".to_string(),
                 description: "Group points by nearest seed index".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["points", "seeds"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["points","seeds"],"properties":{"points":{"type":"array","maxItems":100000,"items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}}},"seeds":{"type":"array","maxItems":100000,"items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}}}}}),
                 mutation_class: None,
                 required_capability: None,
             },

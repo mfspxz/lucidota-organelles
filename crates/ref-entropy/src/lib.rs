@@ -75,18 +75,20 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "entropy" => {
             check_keys(input, &["observations", "is_distribution"])?;
-            let xs = input["observations"]
-                .as_array()
-                .ok_or_else(|| err("observations array required"))?;
-            if xs.len() > 1_000_000 {
-                return Err(err("observations capped at 1000000"));
-            }
+            // Optional parsed first: a mistyped is_distribution must not
+            // be masked by observations shape/cap errors (wave65).
             let is_dist = match input.get("is_distribution") {
                 None => false,
                 Some(v) => v
                     .as_bool()
                     .ok_or_else(|| err("is_distribution must be a bool"))?,
             };
+            let xs = input["observations"]
+                .as_array()
+                .ok_or_else(|| err("observations array required"))?;
+            if xs.len() > 1_000_000 {
+                return Err(err("observations capped at 1000000"));
+            }
             if xs.is_empty() && !is_dist {
                 return Ok(serde_json::json!({"entropy": 0.0, "n": 0}));
             }
@@ -155,7 +157,7 @@ pub fn manifest() -> OrganelleManifest {
             op: "entropy".to_string(),
             description: "Shannon entropy (bits) of observations or a probability distribution"
                 .to_string(),
-            input_schema: serde_json::json!({"type":"object","required":["observations"]}),
+            input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["observations"],"properties":{"observations":{"type":"array","maxItems":1000000},"is_distribution":{"type":"boolean"}}}),
             mutation_class: None,
             required_capability: None,
         }],

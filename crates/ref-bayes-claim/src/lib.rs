@@ -98,15 +98,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     "evidence_ids",
                 ],
             )?;
+            // Padded identities refused (wave65): " ev1 " evaded the
+            // exact-string duplicate check and applied evidence twice.
             let id = input["id"]
                 .as_str()
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| err("id required (non-blank)"))?;
+                .filter(|s| !s.trim().is_empty() && s.trim() == *s)
+                .ok_or_else(|| err("id required (non-blank, unpadded)"))?;
             let post = num(input, "posterior")?;
             let ev = input["evidence_id"]
                 .as_str()
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| err("evidence_id required (non-blank)"))?;
+                .filter(|s| !s.trim().is_empty() && s.trim() == *s)
+                .ok_or_else(|| err("evidence_id required (non-blank, unpadded)"))?;
             let lr = num(input, "likelihood_ratio")?;
             let mut ids: Vec<Value> = match input.get("evidence_ids") {
                 None => Vec::new(),
@@ -124,8 +126,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             for v in &ids {
                 let s = v
                     .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or_else(|| err("evidence_ids must be non-blank strings"))?;
+                    .filter(|s| !s.trim().is_empty() && s.trim() == *s)
+                    .ok_or_else(|| err("evidence_ids must be non-blank unpadded strings"))?;
                 if !seen.insert(s) {
                     return Err(err("evidence_ids must be unique"));
                 }
@@ -159,7 +161,7 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "update".to_string(),
                 description: "Odds-form posterior update appending evidence id".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["id", "posterior", "evidence_id", "likelihood_ratio"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["id","posterior","evidence_id","likelihood_ratio"],"properties":{"id":{"type":"string"},"posterior":{"type":"number","minimum":0,"maximum":1},"evidence_id":{"type":"string"},"likelihood_ratio":{"type":"number","minimum":0},"evidence_ids":{"type":"array","maxItems":100000,"items":{"type":"string"}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
@@ -167,7 +169,7 @@ pub fn manifest() -> OrganelleManifest {
                 op: "llr".to_string(),
                 description: "Claim-specific LLR: NotImplemented in source, always rejected"
                     .to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["claim_id"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["claim_id"],"properties":{"claim_id":{"type":"string"}}}),
                 mutation_class: None,
                 required_capability: None,
             },

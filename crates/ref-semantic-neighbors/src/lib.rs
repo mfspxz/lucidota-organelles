@@ -19,6 +19,18 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
         .ok_or_else(|| err("number array required"))?
         .iter()
         .map(|x| {
+            // Integers beyond 2^53 round through f64; distinct values
+            // looked identical. Reject (wave65, as ssim/auc/gini).
+            if let Some(u) = x.as_u64() {
+                if u > (1u64 << 53) {
+                    return Err(err("integer beyond exact f64 range"));
+                }
+            }
+            if let Some(i) = x.as_i64() {
+                if i.unsigned_abs() > (1u64 << 53) {
+                    return Err(err("integer beyond exact f64 range"));
+                }
+            }
             x.as_f64()
                 .filter(|f| f.is_finite())
                 .ok_or_else(|| err("finite numbers required"))
@@ -98,6 +110,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "neighbors" => {
             check_keys(input, &["documents", "doc_id", "k"])?;
+            // Optional k parsed first: mistyped k must not be masked by
+            // document shape/id errors (wave65).
+            let k = match input.get("k") {
+                None => 5usize,
+                Some(v) => v
+                    .as_u64()
+                    .filter(|k| *k >= 1)
+                    .ok_or_else(|| err("k must be a positive integer"))?
+                    as usize,
+            };
             let docs = input["documents"]
                 .as_object()
                 .ok_or_else(|| err("documents object required"))?;
@@ -111,14 +133,6 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if docs.keys().any(|d| d.trim().is_empty()) {
                 return Err(err("document ids must be non-blank"));
             }
-            let k = match input.get("k") {
-                None => 5usize,
-                Some(v) => v
-                    .as_u64()
-                    .filter(|k| *k >= 1)
-                    .ok_or_else(|| err("k must be a positive integer"))?
-                    as usize,
-            };
             let v = f64_list(
                 docs.get(doc_id)
                     .ok_or_else(|| err("doc_id not in documents"))?,
@@ -156,7 +170,7 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "neighbors".to_string(),
                 description: "Top-k cosine neighbors of doc_id among documents".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["documents", "doc_id"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["documents","doc_id"],"properties":{"documents":{"type":"object"},"doc_id":{"type":"string"},"k":{"type":"integer","minimum":1}}}),
                 mutation_class: None,
                 required_capability: None,
             },
@@ -164,7 +178,7 @@ pub fn manifest() -> OrganelleManifest {
                 op: "cosine".to_string(),
                 description: "Cosine similarity (equal-length non-zero vectors, scaled)"
                     .to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["a", "b"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"array","maxItems":1000000,"items":{"type":"number"}},"b":{"type":"array","maxItems":1000000,"items":{"type":"number"}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
