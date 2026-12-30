@@ -13,11 +13,32 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn norm0(v: f64) -> f64 {
+    if v == 0.0 {
+        0.0
+    } else {
+        v
+    }
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("number array required"))?
-        .iter()
+    let a = v.as_array().ok_or_else(|| err("number array required"))?;
+    if a.len() > 100_000 {
+        return Err(err("number array too large"));
+    }
+    a.iter()
         .map(|x| {
             x.as_f64()
                 .filter(|f| f.is_finite())
@@ -100,10 +121,14 @@ fn valid_kernel(k: i64, f: i64) -> Result<f64, OrganelleError> {
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
-        "kernel_weight" => Ok(serde_json::json!({"weight": valid_kernel(
+        "kernel_weight" => {
+            check_fields(input, &["subset_size", "feature_count"])?;
+            Ok(serde_json::json!({"weight": valid_kernel(
             input["subset_size"].as_i64().ok_or_else(|| err("subset_size required"))?,
-            input["feature_count"].as_i64().ok_or_else(|| err("feature_count required"))?)?})),
+            input["feature_count"].as_i64().ok_or_else(|| err("feature_count required"))?)?}))
+        }
         "exact_shapley" => {
+            check_fields(input, &["values", "feature_index", "feature_count"])?;
             // value_fn supplied as table indexed by coalition bitmask
             let values = f64_list(&input["values"])?;
             let j_raw = input["feature_index"]
@@ -139,15 +164,19 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if !total.is_finite() {
                 return Err(err("shapley value not finite"));
             }
-            Ok(serde_json::json!({"shapley_value": total,
+            Ok(serde_json::json!({"shapley_value": norm0(total),
                 "feature_index": j, "feature_count": f}))
         }
         "mean_abs" => {
+            check_fields(input, &["feature_names", "tensor"])?;
             let names = str_list(&input["feature_names"])?;
             // Wave14: empty/duplicate/blank names and ragged or
             // width-mismatched tensors used to panic (longer row), silently
             // truncate (shorter row / min(names, sums)), or rank nothing.
-            if names.is_empty() || names.iter().any(|n| n.is_empty()) {
+            if names.is_empty()
+                || names.len() > 100_000
+                || names.iter().any(|n| n.trim().is_empty() || n.trim() != n)
+            {
                 return Err(err("feature_names must be non-empty strings"));
             }
             let mut seen = std::collections::HashSet::new();
@@ -157,7 +186,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let rows = input["tensor"]
                 .as_array()
                 .ok_or_else(|| err("tensor required"))?;
-            if rows.is_empty() {
+            if rows.is_empty() || rows.len() > 100_000 {
                 return Err(err("unsupported_shap_tensor_shape"));
             }
             // ndim 2: rows x (features+bias); ndim 3: rows x classes x (..)
@@ -186,6 +215,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     flat.push(f64_list(r)?);
                 }
             }
+            if flat.iter().map(|r| r.len()).sum::<usize>() > 100_000 {
+                return Err(err("tensor too large"));
+            }
             if flat.iter().any(|row| row.len() != width) {
                 return Err(err("tensor rows must have feature_names.len()+1 entries"));
             }
@@ -203,7 +235,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .map(|i| {
                     serde_json::json!({
                 "feature": names[i],
-                "mean_abs_shap": sums[i] / count as f64 })
+                "mean_abs_shap": norm0(sums[i] / count as f64) })
                 })
                 .collect();
             // Python sorted(reverse=True) is stable
@@ -219,7 +251,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "tree_tensor" => Err(err(
             "xgboost/shap optional dependencies not in organelle; use exact_shapley/mean_abs",
         )),
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

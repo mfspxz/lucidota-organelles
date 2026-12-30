@@ -18,12 +18,27 @@ use std::sync::Arc;
 fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
+
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
 fn node(v: &Value, what: &str) -> Result<String, OrganelleError> {
     let s = v
         .as_str()
         .ok_or_else(|| err(format!("{what}: string required")))?;
-    if s.is_empty() {
-        return Err(err(format!("{what}: non-empty required")));
+    if s.trim().is_empty() || s.trim() != s {
+        return Err(err(format!("{what}: non-blank unpadded required")));
+    }
+    if s.chars().count() > 1_000_000 {
+        return Err(err(format!("{what}: too large")));
     }
     Ok(s.to_string())
 }
@@ -36,17 +51,22 @@ fn parse_graph(input: &Value) -> Result<Graph, OrganelleError> {
     let edges = input["edges"]
         .as_array()
         .ok_or_else(|| err("edges: array required"))?;
-    if edges.is_empty() {
-        return Err(err("edges: non-empty required"));
+    if edges.is_empty() || edges.len() > 100_000 {
+        return Err(err("edges: 1..=100000 required"));
     }
     let mut set: BTreeSet<String> = BTreeSet::new();
     if let Some(ns) = input.get("nodes") {
-        for n in ns.as_array().ok_or_else(|| err("nodes: array required"))? {
+        let ns = ns.as_array().ok_or_else(|| err("nodes: array required"))?;
+        if ns.len() > 100_000 {
+            return Err(err("nodes: too large"));
+        }
+        for n in ns {
             set.insert(node(n, "nodes[]")?);
         }
     }
     let mut pairs: BTreeSet<(String, String)> = BTreeSet::new();
     for e in edges {
+        check_fields(e, &["from", "to"])?;
         let f = node(&e["from"], "edges[].from")?;
         let t = node(&e["to"], "edges[].to")?;
         if f == t {
@@ -55,6 +75,9 @@ fn parse_graph(input: &Value) -> Result<Graph, OrganelleError> {
         set.insert(f.clone());
         set.insert(t.clone());
         pairs.insert((f, t));
+    }
+    if pairs.len().saturating_mul(pairs.len()) > 10_000_000 {
+        return Err(err("edges: work too large (E^2 per iteration)"));
     }
     if set.len() > 256 {
         return Err(err("nodes: <=256 required (dense matrix)"));
@@ -82,6 +105,7 @@ fn decay(input: &Value) -> Result<f64, OrganelleError> {
     Ok(c)
 }
 /// Fixed-point iteration; returns (matrix, iterations, max_delta).
+#[allow(clippy::needless_range_loop)]
 fn simrank(g: &Graph, c: f64) -> (Vec<Vec<f64>>, usize, f64) {
     let n = g.nodes.len();
     let mut s = vec![vec![0.0; n]; n];
@@ -125,14 +149,21 @@ fn simrank(g: &Graph, c: f64) -> (Vec<Vec<f64>>, usize, f64) {
     }
     (s, iter, delta)
 }
+#[allow(clippy::needless_range_loop)]
 pub fn similarity(input: &Value) -> Result<Value, OrganelleError> {
+    check_fields(input, &["edges", "nodes", "decay", "pairs"])?;
     let g = parse_graph(input)?;
     let c = decay(input)?;
     let (s, iter, delta) = simrank(&g, c);
     let mut rows = Vec::new();
     match input.get("pairs") {
         Some(ps) => {
-            for p in ps.as_array().ok_or_else(|| err("pairs: array required"))? {
+            let ps = ps.as_array().ok_or_else(|| err("pairs: array required"))?;
+            if ps.len() > 100_000 {
+                return Err(err("pairs: too large"));
+            }
+            for p in ps {
+                check_fields(p, &["a", "b"])?;
                 let a = node(&p["a"], "pairs[].a")?;
                 let b = node(&p["b"], "pairs[].b")?;
                 let (ia, ib) = (
@@ -161,6 +192,7 @@ pub fn similarity(input: &Value) -> Result<Value, OrganelleError> {
     )
 }
 pub fn topk(input: &Value) -> Result<Value, OrganelleError> {
+    check_fields(input, &["edges", "nodes", "decay", "node", "k"])?;
     let g = parse_graph(input)?;
     let c = decay(input)?;
     let q = node(&input["node"], "node")?;

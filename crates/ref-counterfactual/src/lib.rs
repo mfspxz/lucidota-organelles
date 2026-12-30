@@ -13,11 +13,33 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+
+fn norm0(v: f64) -> f64 {
+    if v == 0.0 {
+        0.0
+    } else {
+        v
+    }
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("number array required"))?
-        .iter()
+    let a = v.as_array().ok_or_else(|| err("number array required"))?;
+    if a.len() > 100_000 {
+        return Err(err("number array too large"));
+    }
+    a.iter()
         .map(|x| {
             x.as_f64()
                 .filter(|f| f.is_finite())
@@ -76,11 +98,14 @@ fn confounders(input: &Value, tname: &str, oname: &str) -> Result<Vec<String>, O
             let list = v
                 .as_array()
                 .ok_or_else(|| err("confounders must be a string array"))?;
+            if list.len() > 100_000 {
+                return Err(err("confounders too large"));
+            }
             let mut out: Vec<String> = Vec::new();
             for c in list {
                 let c = c
                     .as_str()
-                    .filter(|c| !c.trim().is_empty())
+                    .filter(|c| !c.trim().is_empty() && c.trim() == *c)
                     .ok_or_else(|| err("confounders must be non-blank strings"))?;
                 if c == tname || c == oname {
                     return Err(err("confounder collides with treatment/outcome"));
@@ -98,11 +123,11 @@ type Estimate = (Option<f64>, Option<(f64, f64)>);
 fn estimate(input: &Value) -> Result<Estimate, OrganelleError> {
     let tname = input["treatment"]
         .as_str()
-        .filter(|t| !t.trim().is_empty())
+        .filter(|t| !t.trim().is_empty() && t.trim() == *t)
         .ok_or_else(|| err("treatment required (non-blank string)"))?;
     let oname = input["outcome"]
         .as_str()
-        .filter(|t| !t.trim().is_empty())
+        .filter(|t| !t.trim().is_empty() && t.trim() == *t)
         .ok_or_else(|| err("outcome required (non-blank string)"))?;
     if tname == oname {
         return Err(err("treatment and outcome must differ"));
@@ -145,14 +170,16 @@ fn estimate(input: &Value) -> Result<Estimate, OrganelleError> {
     }
     let ate = mean(&yt) - mean(&yc);
     let spread = pstdev(&y);
-    if !ate.is_finite() || !spread.is_finite() {
+    let (lo, hi) = (ate - spread, ate + spread);
+    if !ate.is_finite() || !spread.is_finite() || !lo.is_finite() || !hi.is_finite() {
         return Err(err("estimate not finite"));
     }
-    Ok((Some(ate), Some((ate - spread, ate + spread))))
+    Ok((Some(norm0(ate)), Some((norm0(lo), norm0(hi)))))
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "estimate" => {
+            check_fields(input, &["treatment", "outcome", "data", "confounders"])?;
             let (ate, ci) = estimate(input)?;
             Ok(
                 serde_json::json!({"treatment": input["treatment"], "outcome": input["outcome"],
@@ -167,10 +194,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             )
         }
         "heterogeneous" => {
+            check_fields(input, &["treatment", "outcome", "data", "confounders"])?;
             let (ate, _) = estimate(input)?;
             Ok(serde_json::json!({"overall": ate}))
         }
         "refutation" => {
+            check_fields(input, &["ate_estimate", "refutation_passed", "methods"])?;
             let ate = match input.get("ate_estimate") {
                 None => return Err(err("ate_estimate required")),
                 Some(v) if v.is_null() => None,
@@ -193,13 +222,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 Some(v) => {
                     let list = v
                         .as_array()
-                        .filter(|a| !a.is_empty())
+                        .filter(|a| !a.is_empty() && a.len() <= 100_000)
                         .ok_or_else(|| err("methods must be a non-empty string array"))?;
                     let mut out: Vec<String> = Vec::new();
                     for m in list {
                         let m = m
                             .as_str()
-                            .filter(|m| !m.trim().is_empty())
+                            .filter(|m| !m.trim().is_empty() && m.trim() == *m)
                             .ok_or_else(|| err("methods must be non-blank strings"))?;
                         if out.iter().any(|x| x == m) {
                             return Err(err("methods must be unique"));
@@ -215,7 +244,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             Ok(Value::Object(out))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

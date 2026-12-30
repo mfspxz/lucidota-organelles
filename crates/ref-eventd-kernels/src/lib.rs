@@ -12,6 +12,18 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -104,6 +116,7 @@ fn opt_bool(input: &Value, key: &str, default: bool) -> Result<bool, OrganelleEr
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "debounce_sim" => {
+            check_fields(input, &["events_ms", "debounce_secs"])?;
             // file_watch_task discrete model: event sets pending (unless in
             // post-fire cooldown); 1s tick then debounce sleep, drain,
             // fire, cooldown = fire + debounce. debounce floored at 2s.
@@ -114,6 +127,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .ok_or_else(|| err("debounce_secs too large"))?;
             let mut events: Vec<i64> = input["events_ms"]
                 .as_array()
+                .filter(|a| a.len() <= 100_000)
                 .ok_or_else(|| err("events_ms array required"))?
                 .iter()
                 .map(|v| v.as_i64().ok_or_else(|| err("events_ms must be integers")))
@@ -143,10 +157,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "debounce_ms": debounce_ms}))
         }
         "ledger_chunk" => {
+            check_fields(input, &["data", "offset", "pattern", "path"])?;
             // ledger_task chunk: complete lines only, pattern substring,
             // source_key ledger:{path}:{line_off}. Faithful quirk: empty
             // and pattern-mismatch lines do NOT advance line_off.
             let data = text_of(input, "data")?;
+            if data.chars().count() > 1_000_000 {
+                return Err(err("data too large"));
+            }
             let mut off = usize::try_from(opt_u64(input, "offset", 0)?)
                 .map_err(|_| err("offset too large"))?;
             let pattern = opt_str(input, "pattern", "")?;
@@ -190,6 +208,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "rotated": rotated}))
         }
         "interval_decision" => {
+            check_fields(
+                input,
+                &[
+                    "code",
+                    "fire_on_exit",
+                    "on_change_only",
+                    "output",
+                    "prev_hash",
+                    "emit_kind",
+                ],
+            )?;
             let code = match input.get("code") {
                 None => 0,
                 Some(v) => v.as_i64().ok_or_else(|| err("code must be an integer"))?,
@@ -198,6 +227,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 None => Vec::new(),
                 Some(v) => v
                     .as_array()
+                    .filter(|a| a.len() <= 100_000)
                     .ok_or_else(|| err("fire_on_exit must be an array"))?
                     .iter()
                     .map(|x| {
@@ -206,8 +236,22 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     })
                     .collect::<Result<_, OrganelleError>>()?,
             };
+            if fire_on_exit
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                != fire_on_exit.len()
+            {
+                return Err(err("fire_on_exit must be unique"));
+            }
+            if input.get("prev_hash").is_some() {
+                opt_str(input, "prev_hash", "")?;
+            }
             let on_change = opt_bool(input, "on_change_only", false)?;
             let output = text_of(input, "output")?;
+            if output.chars().count() > 1_000_000 {
+                return Err(err("output too large"));
+            }
             let hash = sha256_hex(output.as_bytes());
             let mut fire = fire_on_exit.contains(&code);
             let mut hash_written = false;
@@ -224,7 +268,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 fire = true;
             }
             let emit_kind = opt_str(input, "emit_kind", "watch.fired")?;
-            if emit_kind.trim().is_empty() {
+            if emit_kind.trim().is_empty() || emit_kind.trim() != emit_kind {
                 return Err(err("emit_kind must be non-blank"));
             }
             let kind = if code != 0 && !fire_on_exit.contains(&code) {
@@ -236,21 +280,35 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "hash_written": hash_written}))
         }
         "ignore_filter" => {
+            check_fields(input, &["paths", "ignore_dirs"])?;
             let ignore = str_list(&input["ignore_dirs"])?;
-            if ignore.iter().any(|d| d.trim().is_empty()) {
-                return Err(err("ignore_dirs entries must be non-blank"));
+            if ignore.len() > 100_000
+                || ignore.iter().any(|d| d.trim().is_empty() || d.trim() != d)
+                || ignore
+                    .iter()
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+                    != ignore.len()
+            {
+                return Err(err("ignore_dirs entries must be non-blank unpadded unique"));
             }
             let paths = str_list(&input["paths"])?;
+            if paths.len() > 100_000 || paths.iter().any(|p| p.trim().is_empty() || p.trim() != p) {
+                return Err(err("paths entries must be non-blank unpadded"));
+            }
             let skip = paths
                 .iter()
                 .any(|p| p.split('/').any(|c| ignore.iter().any(|d| d == c)));
             Ok(serde_json::json!({"skip": skip}))
         }
-        "effective" => Ok(serde_json::json!({
+        "effective" => {
+            check_fields(input, &["debounce_secs", "every_secs"])?;
+            Ok(serde_json::json!({
             "debounce_secs": opt_u64(input, "debounce_secs", 10)?.max(2),
             "every_secs": opt_u64(input, "every_secs", 0)?.max(30),
-            "ledger_poll_secs": 5})),
-        _ => Err(err(format!("unknown op {op}"))),
+            "ledger_poll_secs": 5}))
+        }
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

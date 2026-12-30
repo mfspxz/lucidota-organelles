@@ -13,6 +13,18 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -104,8 +116,50 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
 }
 
 fn packet_fields(packet: &Value) -> Result<(String, String, Value), OrganelleError> {
-    if !packet.is_object() {
-        return Err(err("packet object required"));
+    check_fields(
+        packet,
+        &[
+            "text_surface",
+            "raw_command",
+            "text",
+            "normalized_intent",
+            "intent",
+            "source",
+            "source_ref",
+            "epistemic_flag",
+            "ontology_terms",
+            "payload",
+        ],
+    )?;
+    for k in [
+        "text_surface",
+        "raw_command",
+        "text",
+        "normalized_intent",
+        "intent",
+        "source",
+        "source_ref",
+        "epistemic_flag",
+    ] {
+        if let Some(s) = packet.get(k).and_then(|v| v.as_str()) {
+            if s.chars().count() > 1_000_000 {
+                return Err(err(format!("packet.{k} too large")));
+            }
+            // Identity fields: padded/whitespace-only distinct from clean.
+            if [
+                "normalized_intent",
+                "intent",
+                "source",
+                "source_ref",
+                "epistemic_flag",
+            ]
+            .contains(&k)
+                && !s.is_empty()
+                && s.trim() != s
+            {
+                return Err(err(format!("packet.{k} must be unpadded")));
+            }
+        }
     }
     // Present-but-malformed fields were silently skipped/defaulted.
     for k in [
@@ -125,8 +179,23 @@ fn packet_fields(packet: &Value) -> Result<(String, String, Value), OrganelleErr
         }
     }
     if let Some(v) = packet.get("ontology_terms") {
-        if !v.is_null() && !v.is_array() {
-            return Err(err("packet.ontology_terms must be an array"));
+        if !v.is_null() {
+            let terms = v
+                .as_array()
+                .ok_or_else(|| err("packet.ontology_terms must be an array"))?;
+            if terms.len() > 100_000 {
+                return Err(err("packet.ontology_terms too large"));
+            }
+            let mut seen = std::collections::HashSet::new();
+            for t in terms {
+                let t = t
+                    .as_str()
+                    .filter(|t| !t.trim().is_empty() && t.trim() == *t)
+                    .ok_or_else(|| err("ontology_terms must be non-blank unpadded strings"))?;
+                if !seen.insert(t) {
+                    return Err(err("ontology_terms must be unique"));
+                }
+            }
         }
     }
     if let Some(v) = packet.get("payload") {
@@ -162,21 +231,28 @@ fn packet_fields(packet: &Value) -> Result<(String, String, Value), OrganelleErr
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
-        "parse_context" => match input.get("text") {
-            None => Ok(serde_json::json!({"context": {}})),
-            Some(v) if !v.is_string() => Err(err("text must be a string")),
-            Some(v) if v.as_str() == Some("") => Ok(serde_json::json!({"context": {}})),
-            Some(v) => {
-                let t = v.as_str().unwrap();
-                let v: Value = serde_json::from_str(t)
-                    .map_err(|e| err(format!("context must be valid JSON: {e}")))?;
-                if !v.is_object() {
-                    return Err(err("context must be a JSON object"));
+        "parse_context" => {
+            check_fields(input, &["text"])?;
+            match input.get("text") {
+                None => Ok(serde_json::json!({"context": {}})),
+                Some(v) if !v.is_string() => Err(err("text must be a string")),
+                Some(v) if v.as_str() == Some("") => Ok(serde_json::json!({"context": {}})),
+                Some(v) => {
+                    let t = v.as_str().unwrap();
+                    if t.chars().count() > 1_000_000 {
+                        return Err(err("text too large"));
+                    }
+                    let v: Value = serde_json::from_str(t)
+                        .map_err(|e| err(format!("context must be valid JSON: {e}")))?;
+                    if !v.is_object() {
+                        return Err(err("context must be a JSON object"));
+                    }
+                    Ok(serde_json::json!({"context": v}))
                 }
-                Ok(serde_json::json!({"context": v}))
             }
-        },
+        }
         "route_packet" => {
+            check_fields(input, &["packet", "route"])?;
             // FairyFuse backend route_command supplied as `route` dict;
             // packet normalization + channel stamps exact. The backend
             // receives text[:4096], intent, context (echoed for parity).
@@ -196,9 +272,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "backend_context": context}))
         }
         "heartbeat" => {
+            check_fields(input, &["created_at", "cycle", "pid", "status"])?;
             let created_at = text_of(input, "created_at")?;
             let status = text_of(input, "status")?;
-            if created_at.is_empty() || status.is_empty() {
+            if created_at.trim().is_empty()
+                || status.trim().is_empty()
+                || created_at.trim() != created_at
+                || status.trim() != status
+            {
                 return Err(err("created_at and status must be non-empty"));
             }
             let cycle = input["cycle"]
@@ -215,7 +296,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "always_on": true, "engine_channel": "cpu_fairyfuse_ternary",
                 "status": status}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

@@ -13,11 +13,25 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("number array required"))?
-        .iter()
+    let a = v.as_array().ok_or_else(|| err("number array required"))?;
+    if a.len() > 100_000 {
+        return Err(err("number array too large"));
+    }
+    a.iter()
         .map(|x| {
             x.as_f64()
                 .filter(|f| f.is_finite())
@@ -51,11 +65,19 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 
 #[allow(dead_code)]
 fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("matrix (array of number arrays) required"))?
-        .iter()
-        .map(f64_list)
-        .collect()
+    let rows = v
+        .as_array()
+        .ok_or_else(|| err("matrix (array of number arrays) required"))?;
+    if rows.len() > 100_000
+        || rows
+            .iter()
+            .map(|r| r.as_array().map_or(0, |a| a.len()))
+            .sum::<usize>()
+            > 100_000
+    {
+        return Err(err("matrix too large"));
+    }
+    rows.iter().map(f64_list).collect()
 }
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
@@ -128,11 +150,15 @@ fn gate(input: &Value, x: &[f64], inp: &[f64]) -> Result<Vec<f64>, OrganelleErro
         return Err(err("W must be [hidden][hidden+input], b must be [hidden]"));
     }
     let concat: Vec<f64> = x.iter().chain(inp).cloned().collect();
-    Ok(matvec(&w, &concat)
-        .iter()
-        .zip(&b)
-        .map(|(s, bi)| sigmoid1(s + bi))
-        .collect())
+    let mut out = Vec::new();
+    for (s, bi) in matvec(&w, &concat).iter().zip(&b) {
+        let pre = s + bi;
+        if pre.is_nan() {
+            return Err(err("gate preactivation is NaN"));
+        }
+        out.push(sigmoid1(pre));
+    }
+    Ok(out)
 }
 fn step(input: &Value, x: &[f64], inp: &[f64], dt: f64) -> Result<(Vec<f64>, f64), OrganelleError> {
     let tau = num(input, "tau")?;
@@ -160,9 +186,9 @@ fn step(input: &Value, x: &[f64], inp: &[f64], dt: f64) -> Result<(Vec<f64>, f64
     Ok((x_new, tau_sys))
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
-    let dt = num_or(input, "dt", 0.1)?;
     match op {
         "sigmoid" => {
+            check_fields(input, &["x"])?;
             let x = f64_list(&input["x"])?;
             if x.is_empty() {
                 return Err(err("x must be non-empty"));
@@ -170,19 +196,36 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"y":
                 x.iter().map(|v| sigmoid1(*v)).collect::<Vec<_>>()}))
         }
-        "f" => Ok(serde_json::json!({"f": gate(input,
-            &f64_list(&input["x"])?, &f64_list(&input["I"])?)?})),
+        "f" => {
+            check_fields(input, &["x", "I", "W", "b"])?;
+            Ok(serde_json::json!({"f": gate(input,
+            &f64_list(&input["x"])?, &f64_list(&input["I"])?)?}))
+        }
         "step" => {
+            check_fields(input, &["x", "I", "W", "b", "tau", "A", "dt"])?;
+            let dt = num_or(input, "dt", 0.1)?;
             let (x_new, tau_sys) =
                 step(input, &f64_list(&input["x"])?, &f64_list(&input["I"])?, dt)?;
             Ok(serde_json::json!({"x_new": x_new, "tau_sys": tau_sys}))
         }
         "forward" => {
+            check_fields(
+                input,
+                &["I_seq", "W", "b", "tau", "A", "dt", "x0", "x", "I"],
+            )?; // x/I: legacy step-shaped input, preserved
+            let dt = num_or(input, "dt", 0.1)?;
             let seq = matrix(&input["I_seq"])?;
             if seq.is_empty() || seq.iter().any(|r| r.is_empty() || r.len() != seq[0].len()) {
                 return Err(err("I_seq must be non-empty with equal non-empty rows"));
             }
             let hidden = f64_list(&input["A"])?.len();
+            let work = seq
+                .len()
+                .saturating_mul(hidden)
+                .saturating_mul(hidden.saturating_add(seq[0].len()));
+            if work > 10_000_000 {
+                return Err(err("forward work too large"));
+            }
             if hidden == 0 {
                 return Err(err("A must be non-empty"));
             }
@@ -207,7 +250,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "init" => Err(err(
             "numpy default_rng init not ported; supply explicit W/b/tau/A",
         )),
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 
