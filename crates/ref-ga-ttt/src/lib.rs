@@ -13,6 +13,24 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn nz(v: f64) -> f64 {
+    if v == 0.0 {
+        0.0
+    } else {
+        v
+    }
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -135,6 +153,7 @@ fn mv_clean(m: Mv) -> Mv {
     m.into_iter().filter(|(_, v)| v.abs() > 1e-15).collect()
 }
 fn mv_parse(v: &Value) -> Result<(Mv, i64), OrganelleError> {
+    check_fields(v, &["n", "components"])?;
     let n = v["n"]
         .as_i64()
         .filter(|n| (0..=64).contains(n))
@@ -169,7 +188,9 @@ fn mv_parse(v: &Value) -> Result<(Mv, i64), OrganelleError> {
             *m.entry(blade).or_insert(0.0) += coef;
         }
     }
-    Ok((mv_clean(m), n))
+    let m = mv_clean(m);
+    mv_finite(&m)?;
+    Ok((m, n))
 }
 fn mv_finite(m: &Mv) -> Result<(), OrganelleError> {
     if m.values().all(|v| v.is_finite()) {
@@ -180,7 +201,7 @@ fn mv_finite(m: &Mv) -> Result<(), OrganelleError> {
 }
 fn mv_json(m: &Mv, n: i64) -> Value {
     serde_json::json!({"n": n, "components":
-        m.iter().map(|(b, c)| serde_json::json!([b, c])).collect::<Vec<_>>()})
+        m.iter().map(|(b, c)| serde_json::json!([b, nz(*c)])).collect::<Vec<_>>()})
 }
 fn mv_add(a: &Mv, b: &Mv) -> Mv {
     let mut r = a.clone();
@@ -332,6 +353,9 @@ fn gpu_total_mb(input: &Value) -> Result<i64, OrganelleError> {
     }
 }
 fn check_w_x(w: &[Vec<f64>], x: &[f64]) -> Result<(), OrganelleError> {
+    if w.len() > 512 || x.len() > 512 {
+        return Err(err("W/x dimension exceeds 512"));
+    }
     if w.is_empty() || x.is_empty() {
         return Err(err("W and x must be non-empty"));
     }
@@ -343,6 +367,7 @@ fn check_w_x(w: &[Vec<f64>], x: &[f64]) -> Result<(), OrganelleError> {
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "product" => {
+            check_fields(input, &["a", "b"])?;
             let (a, na) = mv_parse(&input["a"])?;
             let (b, nb) = mv_parse(&input["b"])?;
             if na != nb {
@@ -354,9 +379,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"geometric": mv_json(&mv_mul(&a, &b), n),
                 "outer": mv_json(&mv_outer(&a, &b), n),
                 "reverse_a": mv_json(&mv_reverse(&a), na),
-                "scalar_a": mv_scalar(&a)}))
+                "scalar_a": nz(mv_scalar(&a))}))
         }
         "apply_rotor" => {
+            check_fields(input, &["R", "x"])?;
             let (r, rn) = mv_parse(&input["R"])?;
             let x = f64_list(&input["x"])?;
             if x.is_empty() || x.len() as i64 != rn {
@@ -369,32 +395,53 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if !rotated.iter().all(|v| v.is_finite()) {
                 return Err(err("rotated result not finite"));
             }
-            Ok(serde_json::json!({"rotated": rotated}))
+            Ok(serde_json::json!({"rotated": rotated.iter().map(|v| nz(*v)).collect::<Vec<_>>()}))
         }
         "forward" => {
+            check_fields(input, &["W", "R", "x", "eta_w", "eta_r"])?;
             let w = matrix(&input["W"])?;
             let (r, rn) = mv_parse(&input["R"])?;
             let x = f64_list(&input["x"])?;
             check_w_x(&w, &x)?;
-            let (w_new, r_new) = forward(
-                &w,
-                &r,
-                &x,
-                num_or(input, "eta_w", 0.01)?,
-                num_or(input, "eta_r", 0.001)?,
-            );
+            if rn != x.len() as i64 {
+                return Err(err("rotor dimension must equal len(x)"));
+            }
+            if mv_scalar(&mv_mul(&r, &mv_reverse(&r))) <= 0.0 {
+                return Err(err("rotor must be non-zero"));
+            }
+            let eta_w = num_or(input, "eta_w", 0.01)?;
+            let eta_r = num_or(input, "eta_r", 0.001)?;
+            if eta_w < 0.0 || eta_r < 0.0 {
+                return Err(err("eta_w/eta_r must be >= 0"));
+            }
+            let (w_new, r_new) = forward(&w, &r, &x, eta_w, eta_r);
             if !w_new.iter().flatten().all(|v| v.is_finite()) {
                 return Err(err("W_new not finite"));
             }
             mv_finite(&r_new)?;
-            Ok(serde_json::json!({"W_new": w_new, "R_new": mv_json(&r_new, rn)}))
+            Ok(
+                serde_json::json!({"W_new": w_new.iter().map(|row| row.iter().map(|v| nz(*v)).collect::<Vec<_>>()).collect::<Vec<_>>(), "R_new": mv_json(&r_new, rn)}),
+            )
         }
         "hybrid" => {
+            check_fields(
+                input,
+                &["x_seq", "W0", "R0", "eta_w", "eta_r", "gpu_total_mb"],
+            )?;
             let x_seq = matrix(&input["x_seq"])?;
             let mut w = matrix(&input["W0"])?;
             let (mut r, rn) = mv_parse(&input["R0"])?;
             let eta_w = num_or(input, "eta_w", 0.01)?;
             let eta_r = num_or(input, "eta_r", 0.001)?;
+            if eta_w < 0.0 || eta_r < 0.0 {
+                return Err(err("eta_w/eta_r must be >= 0"));
+            }
+            if x_seq.len() > 10_000 {
+                return Err(err("x_seq exceeds 10000 steps"));
+            }
+            if mv_scalar(&mv_mul(&r, &mv_reverse(&r))) <= 0.0 {
+                return Err(err("rotor must be non-zero"));
+            }
             let total_mb = gpu_total_mb(input)?;
             let (decision, _) = residency(total_mb);
             let (ew, er) = if decision == "allow" {
@@ -408,6 +455,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let mut h = Vec::new();
             for x in &x_seq {
                 check_w_x(&w, x)?;
+                if rn != x.len() as i64 {
+                    return Err(err("rotor dimension must equal len(x)"));
+                }
                 let (w2, r2) = forward(&w, &r, x, ew, er);
                 if !w2.iter().flatten().all(|v| v.is_finite()) {
                     return Err(err("W not finite"));
@@ -420,19 +470,23 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if !h.iter().flatten().all(|v| v.is_finite()) {
                 return Err(err("H not finite"));
             }
-            Ok(serde_json::json!({"H": h, "W_final": w,
-                "R_final": mv_json(&r, rn), "decision": decision}))
+            Ok(
+                serde_json::json!({"H": h.iter().map(|row| row.iter().map(|v| nz(*v)).collect::<Vec<_>>()).collect::<Vec<_>>(), "W_final": w.iter().map(|row| row.iter().map(|v| nz(*v)).collect::<Vec<_>>()).collect::<Vec<_>>(),
+                "R_final": mv_json(&r, rn), "decision": decision}),
+            )
         }
         "residency" => {
+            check_fields(input, &["gpu_total_mb", "include_gpu"])?;
+            let supplied = gpu_total_mb(input)?;
             let total = if strict_bool(input, "include_gpu", true)? {
-                gpu_total_mb(input)?
+                supplied
             } else {
                 4096
             };
             let (decision, headroom) = residency(total);
             Ok(serde_json::json!({"decision": decision, "headroom": headroom}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

@@ -4,11 +4,28 @@ use organelle_manifest::{
     Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence,
     MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
 };
-use serde::Serialize;
 use serde_json::Value;
 use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
+}
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn nz(v: f64) -> f64 {
+    if v == 0.0 {
+        0.0
+    } else {
+        v
+    }
 }
 
 // ---- Graph shim: same fields/methods the ported code uses, built from
@@ -54,6 +71,7 @@ impl Graph {
             .unwrap_or("?")
     }
 }
+#[allow(dead_code)]
 fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
     let n = input["n"].as_u64().ok_or_else(|| err("n required"))? as usize;
     if n > 1_000_000 {
@@ -157,9 +175,9 @@ pub fn median(mut v: Vec<f64>) -> f64 {
     v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let n = v.len();
     if n % 2 == 1 {
-        v[n / 2]
+        nz(v[n / 2])
     } else {
-        (v[n / 2 - 1] + v[n / 2]) / 2.0
+        nz(v[n / 2 - 1] / 2.0 + v[n / 2] / 2.0)
     }
 }
 
@@ -179,18 +197,18 @@ pub fn robust_sigma(y: &[f64]) -> f64 {
     let med = median(diffs.clone());
     let mad = median(diffs.iter().map(|d| (d - med).abs()).collect());
     let s = 1.4826 * mad / std::f64::consts::SQRT_2;
-    if s > 1e-12 {
+    if s.is_finite() && s > 1e-12 {
         return s;
     }
     let mean_abs: f64 = diffs.iter().map(|d| (d - med).abs()).sum::<f64>() / diffs.len() as f64;
     let s_mean = (std::f64::consts::PI / 2.0).sqrt() * mean_abs / std::f64::consts::SQRT_2;
-    if s_mean > 1e-12 {
+    if s_mean.is_finite() && s_mean > 1e-12 {
         return s_mean;
     }
     let med_y = median(y.to_vec());
     let mad_y = median(y.iter().map(|v| (v - med_y).abs()).collect());
     let s2 = 1.4826 * mad_y;
-    if s2 > 1e-12 {
+    if s2.is_finite() && s2 > 1e-12 {
         s2
     } else {
         1.0
@@ -460,18 +478,70 @@ fn log_add_exp(a: f64, b: f64) -> f64 {
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "bocpd" => {
+            check_fields(
+                input,
+                &["series", "lambda", "cp_threshold", "min_gap", "max_run"],
+            )?;
             let y = series_from_input(input)?;
-            let d = BocpdConfig::default();
-            let cfg = BocpdConfig {
-                lambda: input["lambda"].as_f64().unwrap_or(d.lambda),
-                cp_threshold: input["cp_threshold"].as_f64().unwrap_or(d.cp_threshold),
-                min_gap: input["min_gap"].as_u64().unwrap_or(d.min_gap as u64) as usize,
-                max_run: input["max_run"].as_u64().unwrap_or(d.max_run as u64) as usize,
-            };
-            if !(cfg.lambda > 1.0) {
-                return Err(err("lambda must be > 1"));
+            if y.len() < 2 {
+                return Err(err("series must have at least 2 points"));
             }
-            let (cands, cp_probs) = bocpd(&y, &cfg);
+            let d = BocpdConfig::default();
+            let lambda = match input.get("lambda") {
+                None => d.lambda,
+                Some(v) => v
+                    .as_f64()
+                    .filter(|f| f.is_finite() && *f > 1.0)
+                    .ok_or_else(|| err("lambda must be a finite number > 1"))?,
+            };
+            let cp_threshold = match input.get("cp_threshold") {
+                None => d.cp_threshold,
+                Some(v) => v
+                    .as_f64()
+                    .filter(|f| (0.0..=1.0).contains(f))
+                    .ok_or_else(|| err("cp_threshold must be a number in [0,1]"))?,
+            };
+            let min_gap = match input.get("min_gap") {
+                None => d.min_gap,
+                Some(v) => {
+                    let n = v
+                        .as_u64()
+                        .filter(|n| *n <= 1_000_000)
+                        .ok_or_else(|| err("min_gap must be an integer in [0,1000000]"))?;
+                    n as usize
+                }
+            };
+            let max_run = match input.get("max_run") {
+                None => d.max_run,
+                Some(v) => {
+                    let n = v
+                        .as_u64()
+                        .filter(|n| (1..=10_000).contains(n))
+                        .ok_or_else(|| err("max_run must be an integer in [1,10000]"))?;
+                    n as usize
+                }
+            };
+            if y.len().saturating_mul(max_run.min(y.len())) > 10_000_000 {
+                return Err(err("series*max_run work exceeds 10000000"));
+            }
+            let cfg = BocpdConfig {
+                lambda,
+                cp_threshold,
+                min_gap,
+                max_run,
+            };
+            let (mut cands, cp_probs) = bocpd(&y, &cfg);
+            if cp_probs.len() != y.len()
+                || cp_probs
+                    .iter()
+                    .any(|p| !p.is_finite() || *p < -1e-9 || *p > 1.0 + 1e-9)
+            {
+                return Err(err("cp_probs not finite probabilities"));
+            }
+            let cp_probs: Vec<f64> = cp_probs.iter().map(|p| nz(p.clamp(0.0, 1.0))).collect();
+            for c in &mut cands {
+                c.cp_prob = nz(c.cp_prob.clamp(0.0, 1.0));
+            }
             Ok(
                 serde_json::json!({"candidates": serde_json::to_value(&cands).unwrap(),
                 "cp_probs": cp_probs, "n": y.len()}),

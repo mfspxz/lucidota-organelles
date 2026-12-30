@@ -76,6 +76,84 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn nz(v: f64) -> f64 {
+    if v == 0.0 {
+        0.0
+    } else {
+        v
+    }
+}
+fn clean(s: &str) -> Result<(), OrganelleError> {
+    if s.is_empty() || s.trim() != s || s.len() > 4096 {
+        return Err(err("identities must be non-blank, unpadded, <= 4096 chars"));
+    }
+    Ok(())
+}
+fn canonical_class(s: &str) -> Result<(), OrganelleError> {
+    clean(s)?;
+    if !s
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    {
+        return Err(err("class names must be canonical lowercase"));
+    }
+    Ok(())
+}
+const EXTRA_FIELDS: &[&str] = &[
+    "value",
+    "priority",
+    "priority_minted_by",
+    "second_opinion",
+    "characterizes",
+    "characterizes_source",
+    "campaign",
+];
+fn validate_extra(extra: &Value) -> Result<(), OrganelleError> {
+    check_fields(extra, EXTRA_FIELDS)?;
+    for key in ["priority_minted_by", "characterizes_source", "campaign"] {
+        if let Some(v) = opt_str(extra, key)? {
+            clean(v)?;
+        }
+    }
+    Ok(())
+}
+fn validate_task(task: &Value) -> Result<(), OrganelleError> {
+    check_fields(
+        task,
+        &[
+            "task_class",
+            "security_class",
+            "failure_cost",
+            "input_size",
+            "extra",
+        ],
+    )?;
+    if let Some(tc) = opt_str(task, "task_class")? {
+        canonical_class(tc)?;
+    }
+    if let Some(sc) = opt_str(task, "security_class")? {
+        if !["low", "medium", "high", "critical"].contains(&sc) {
+            return Err(err("security_class must be low/medium/high/critical"));
+        }
+    }
+    if let Some(fc) = opt_str(task, "failure_cost")? {
+        if !["low", "medium", "high", "extreme"].contains(&fc) {
+            return Err(err("failure_cost must be low/medium/high/extreme"));
+        }
+    }
+    Ok(())
+}
 fn req_obj<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
     match input.get(key) {
         Some(v) if v.is_object() => Ok(v),
@@ -114,9 +192,12 @@ fn opt_bool(input: &Value, key: &str, default: bool) -> Result<bool, OrganelleEr
 }
 fn valid_keys(v: &Value, key: &str) -> Result<Vec<String>, OrganelleError> {
     let keys = str_list(v).map_err(|_| err(format!("{key} must be a string array")))?;
+    if keys.len() > 100_000 {
+        return Err(err(format!("{key} exceeds 100000 entries")));
+    }
     let mut seen = std::collections::HashSet::new();
     for k in &keys {
-        if k.trim().is_empty() || !seen.insert(k.clone()) {
+        if clean(k).is_err() || !seen.insert(k.clone()) {
             return Err(err(format!(
                 "{key} entries must be unique non-blank strings"
             )));
@@ -126,7 +207,10 @@ fn valid_keys(v: &Value, key: &str) -> Result<Vec<String>, OrganelleError> {
 }
 fn extra_of(task: &Value) -> Result<Value, OrganelleError> {
     match opt_obj(task, "extra")? {
-        Some(e) => Ok(e.clone()),
+        Some(e) => {
+            validate_extra(e)?;
+            Ok(e.clone())
+        }
         None => Ok(serde_json::json!({})),
     }
 }
@@ -134,6 +218,7 @@ fn task_value(extra: &Value) -> Result<f64, OrganelleError> {
     if !extra.is_object() {
         return Err(err("extra required (object)"));
     }
+    validate_extra(extra)?;
     match extra.get("value") {
         None => Ok(0.0),
         Some(v) => {
@@ -147,7 +232,7 @@ fn task_value(extra: &Value) -> Result<f64, OrganelleError> {
             if !n.is_finite() {
                 return Err(err("extra.value must be a finite number"));
             }
-            Ok(n.clamp(0.0, 1.0))
+            Ok(nz(n.clamp(0.0, 1.0)))
         }
     }
 }
@@ -155,6 +240,9 @@ fn production_priority(extra: &Value) -> Result<String, OrganelleError> {
     if !extra.is_object() {
         return Err(err("extra required (object)"));
     }
+    validate_extra(extra)?;
+    // Validate value even when explicit priority shadows it.
+    task_value(extra)?;
     let minted_by = opt_str(extra, "priority_minted_by")?;
     if let Some(explicit) = opt_str(extra, "priority")? {
         if !["P0", "P1", "P2", "P3", "P4", "P5"].contains(&explicit) {
@@ -187,7 +275,11 @@ fn choose_strategy(task: &Value, nvidia: bool, cheap: bool) -> Result<String, Or
     if !task.is_object() {
         return Err(err("task required (object)"));
     }
+    validate_task(task)?;
     let extra = extra_of(task)?;
+    // Validate value/second_opinion even on early-return paths.
+    task_value(&extra)?;
+    opt_bool(&extra, "second_opinion", false)?;
     let high = ["high", "critical"].contains(&opt_str(task, "security_class")?.unwrap_or(""))
         || ["high", "extreme"].contains(&opt_str(task, "failure_cost")?.unwrap_or(""));
     let input_size = match task.get("input_size") {
@@ -218,16 +310,27 @@ fn compat_prefixes(task_class: &str) -> Option<&'static [&'static str]> {
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
-        "task_value" => Ok(serde_json::json!({"value": task_value(req_obj(input, "extra")?)?})),
-        "priority" => Ok(serde_json::json!({
-            "priority": production_priority(req_obj(input, "extra")?)?})),
-        "strategy" => Ok(serde_json::json!({"strategy": choose_strategy(
-            req_obj(input, "task")?,
-            opt_bool(input, "nvidia_feasible", false)?,
-            opt_bool(input, "cheap_feasible", false)?)?})),
+        "task_value" => {
+            check_fields(input, &["extra"])?;
+            Ok(serde_json::json!({"value": task_value(req_obj(input, "extra")?)?}))
+        }
+        "priority" => {
+            check_fields(input, &["extra"])?;
+            Ok(serde_json::json!({
+                "priority": production_priority(req_obj(input, "extra")?)?}))
+        }
+        "strategy" => {
+            check_fields(input, &["task", "nvidia_feasible", "cheap_feasible"])?;
+            Ok(serde_json::json!({"strategy": choose_strategy(
+                req_obj(input, "task")?,
+                opt_bool(input, "nvidia_feasible", false)?,
+                opt_bool(input, "cheap_feasible", false)?)?}))
+        }
         "compat" => {
+            check_fields(input, &["task_class", "feasible"])?;
             let task_class = opt_nonblank_str(input, "task_class")?
                 .ok_or_else(|| err("task_class required (string)"))?;
+            canonical_class(task_class)?;
             let feasible = valid_keys(&input["feasible"], "feasible")?;
             let mut infeasible = serde_json::Map::new();
             let kept: Vec<String> = match compat_prefixes(task_class) {
@@ -250,19 +353,48 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"feasible": kept, "infeasible": infeasible}))
         }
         "rank" => {
+            check_fields(
+                input,
+                &[
+                    "task",
+                    "feasible",
+                    "infeasible",
+                    "exclude",
+                    "budget_infeasible",
+                    "campaign_valid",
+                    "quota",
+                ],
+            )?;
             // _route_impl with registry/budget/quality caller-supplied:
             // feasible entries {key, has_evidence, quality, quality_note};
             // budget_infeasible {key: reason} pre-applied by caller.
             let task = req_obj(input, "task")?.clone();
+            validate_task(&task)?;
+            // Validate campaign_valid/quota up front: empty-feasible early
+            // return previously shadowed their mistypes.
+            opt_bool(input, "campaign_valid", false)?;
+            if let Some(q) = opt_obj(input, "quota")? {
+                check_fields(q, &["utilization"])?;
+                if let Some(v) = q.get("utilization") {
+                    v.as_f64()
+                        .filter(|u| u.is_finite() && *u >= 0.0)
+                        .ok_or_else(|| err("quota.utilization must be a finite number >= 0"))?;
+                }
+            }
             let extra = extra_of(&task)?;
             let task_class = opt_nonblank_str(&task, "task_class")?.unwrap_or("");
             let mut infeasible: serde_json::Map<String, Value> = match opt_obj(input, "infeasible")?
             {
                 None => Default::default(),
                 Some(o) => {
-                    for v in o.as_object().unwrap().values() {
-                        if !v.is_string() {
-                            return Err(err("infeasible reasons must be strings"));
+                    if o.as_object().unwrap().len() > 100_000 {
+                        return Err(err("infeasible exceeds 100000 entries"));
+                    }
+                    for (k, v) in o.as_object().unwrap() {
+                        clean(k)?;
+                        match v.as_str() {
+                            Some(r) if !r.trim().is_empty() => {}
+                            _ => return Err(err("infeasible reasons must be non-blank strings")),
                         }
                     }
                     o.as_object().unwrap().clone()
@@ -272,14 +404,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .as_array()
                 .ok_or_else(|| err("feasible array required"))?
                 .clone();
+            if feasible.len() > 100_000 {
+                return Err(err("feasible exceeds 100000 entries"));
+            }
             {
                 let mut seen = std::collections::HashSet::new();
                 for f in &feasible {
-                    if !f.is_object() {
-                        return Err(err("feasible entries must be objects"));
-                    }
+                    check_fields(f, &["key", "has_evidence", "quality", "quality_note"])?;
                     let k = opt_nonblank_str(f, "key")?
                         .ok_or_else(|| err("feasible entry key required"))?;
+                    clean(k)?;
                     if !seen.insert(k.to_string()) {
                         return Err(err("feasible keys must be unique"));
                     }
@@ -344,9 +478,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             if let Some(budget) = opt_obj(input, "budget_infeasible")? {
                 let budget = budget.as_object().unwrap().clone();
-                for v in budget.values() {
-                    if !v.is_string() {
-                        return Err(err("budget_infeasible reasons must be strings"));
+                if budget.len() > 100_000 {
+                    return Err(err("budget_infeasible exceeds 100000 entries"));
+                }
+                for (k, v) in &budget {
+                    clean(k)?;
+                    match v.as_str() {
+                        Some(r) if !r.trim().is_empty() => {}
+                        _ => {
+                            return Err(err("budget_infeasible reasons must be non-blank strings"))
+                        }
                     }
                 }
                 feasible.retain(|f| {
@@ -493,7 +634,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let reason = format!(
                 "chose {best_key}: priority={}, effective_quality={} ({qnote}), waste_avoidance={}, strategy={strategy}, policy=gov-1.1{}",
                 priority,
-                if has_ev { format!("{:.3}", -best.2) } else { "UNKNOWN".into() },
+                if has_ev { format!("{:.3}", nz(-best.2)) } else { "UNKNOWN".into() },
                 if best.3 == 0 { "yes" } else { "no" },
                 if notes.is_empty() { String::new() } else { format!(" [{notes}]") });
             let mut feasible_sources: Vec<String> = feasible
@@ -510,12 +651,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"chosen_source": best_key,
                 "feasible_sources": feasible_sources,
                 "infeasible": infeasible_sorted, "strategy": strategy,
-                "predicted_success": if has_ev { serde_json::json!(-best.2) }
+                "predicted_success": if has_ev { serde_json::json!(nz(-best.2)) }
                     else { Value::Null },
                 "reason": reason,
                 "ranked": ranked.iter().map(|r| r.7.clone()).collect::<Vec<_>>()}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

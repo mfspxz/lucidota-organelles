@@ -13,6 +13,30 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn nz(v: f64) -> f64 {
+    if v == 0.0 {
+        0.0
+    } else {
+        v
+    }
+}
+fn check_text(text: &str) -> Result<(), OrganelleError> {
+    if text.chars().count() > 1_000_000 {
+        return Err(err("text exceeds 1000000 chars"));
+    }
+    Ok(())
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -202,14 +226,14 @@ const FEATURE_REGEXES: [(&str, &str); 7] = [
 
 fn prob(v: f64, key: &str) -> Result<f64, OrganelleError> {
     if v.is_finite() && (0.0..=1.0).contains(&v) {
-        Ok(v)
+        Ok(nz(v))
     } else {
         Err(err(format!("{key} must be a number in [0,1]")))
     }
 }
 fn nonneg(v: f64, key: &str) -> Result<f64, OrganelleError> {
     if v.is_finite() && v >= 0.0 {
-        Ok(v)
+        Ok(nz(v))
     } else {
         Err(err(format!("{key} must be a finite number >= 0")))
     }
@@ -222,7 +246,7 @@ fn opt_prob(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleErro
 }
 fn req_nonblank<'a>(input: &'a Value, key: &str) -> Result<&'a str, OrganelleError> {
     match input.get(key).and_then(|v| v.as_str()) {
-        Some(s) if !s.trim().is_empty() => Ok(s),
+        Some(s) if !s.is_empty() && s.trim() == s => Ok(s),
         _ => Err(err(format!("{key} required (non-blank string)"))),
     }
 }
@@ -302,20 +326,27 @@ fn bayesian_update(
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "features" => {
-            let feats = extract_features(&text_of(input, "text")?);
+            check_fields(input, &["text"])?;
+            let text = text_of(input, "text")?;
+            check_text(&text)?;
+            let feats = extract_features(&text);
             let counts: Vec<usize> = feats.iter().map(|(_, c)| *c).collect();
             let obj: serde_json::Map<String, Value> = feats
                 .iter()
                 .map(|(n, c)| (n.clone(), serde_json::json!(c)))
                 .collect();
             Ok(serde_json::json!({"features": Value::Object(obj),
-                "shannon_entropy": shannon(&counts),
-                "normalised_entropy": normalised(&counts)}))
+                "shannon_entropy": nz(shannon(&counts)),
+                "normalised_entropy": nz(normalised(&counts))}))
         }
         "weights" => {
+            check_fields(input, &["classifications"])?;
             let classes = str_list(&input["classifications"])?;
-            if classes.iter().any(|c| c.trim().is_empty()) {
-                return Err(err("classifications must be non-blank strings"));
+            if classes.len() > 100_000 {
+                return Err(err("classifications exceeds 100000"));
+            }
+            if classes.iter().any(|c| c.is_empty() || c.trim() != c) {
+                return Err(err("classifications must be non-blank unpadded strings"));
             }
             let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
             for c in &classes {
@@ -333,11 +364,23 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"weights": Value::Object(weights)}))
         }
         "pruning" => {
+            check_fields(input, &["t", "lam", "alpha"])?;
             let (lam, alpha) = damper_params(input)?;
-            Ok(serde_json::json!({"probability": pruning(
-                nonneg(num(input, "t")?, "t")?, lam, alpha)}))
+            Ok(serde_json::json!({"probability": nz(pruning(
+                nonneg(num(input, "t")?, "t")?, lam, alpha))}))
         }
         "hybrid_likelihood" => {
+            check_fields(
+                input,
+                &[
+                    "raw_likelihood",
+                    "t",
+                    "classification_weight",
+                    "entropy_factor",
+                    "lam",
+                    "alpha",
+                ],
+            )?;
             let (lam, alpha) = damper_params(input)?;
             let likelihood = hybrid_likelihood(
                 nonneg(num(input, "raw_likelihood")?, "raw_likelihood")?,
@@ -350,14 +393,28 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if !likelihood.is_finite() {
                 return Err(err("likelihood not finite"));
             }
-            Ok(serde_json::json!({"likelihood": likelihood}))
+            Ok(serde_json::json!({"likelihood": nz(likelihood)}))
         }
         "update" => {
+            check_fields(
+                input,
+                &[
+                    "hypothesis",
+                    "evidence",
+                    "raw_likelihood",
+                    "t",
+                    "class_weights",
+                    "lam",
+                    "alpha",
+                ],
+            )?;
             let hyp = &input["hypothesis"];
             let ev = &input["evidence"];
             if !hyp.is_object() || !ev.is_object() {
                 return Err(err("hypothesis and evidence objects required"));
             }
+            check_fields(hyp, &["id", "prior", "posterior", "evidence_ids"])?;
+            check_fields(ev, &["id", "classification", "text"])?;
             let hyp_id = req_nonblank(hyp, "id")?;
             let prior = req_prob(hyp, "prior")?;
             let posterior_in = opt_prob(hyp, "posterior", 0.0)?;
@@ -365,9 +422,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 None => Vec::new(),
                 Some(v) => {
                     let ids = str_list(v)?;
+                    if ids.len() > 100_000 {
+                        return Err(err("evidence_ids exceeds 100000"));
+                    }
                     let mut seen = std::collections::HashSet::new();
                     for id in &ids {
-                        if id.trim().is_empty() || !seen.insert(id.clone()) {
+                        if id.is_empty() || id.trim() != id || !seen.insert(id.clone()) {
                             return Err(err("evidence_ids must be unique non-blank strings"));
                         }
                     }
@@ -382,11 +442,21 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let ev_text = ev["text"]
                 .as_str()
                 .ok_or_else(|| err("evidence.text required (string)"))?;
+            check_text(ev_text)?;
             let class_weights = &input["class_weights"];
             let weights_obj = class_weights
                 .as_object()
                 .ok_or_else(|| err("class_weights required (object)"))?;
+            if weights_obj.len() > 100_000 {
+                return Err(err("class_weights exceeds 100000"));
+            }
+            if !weights_obj.contains_key(ev_class) {
+                return Err(err("evidence classification missing from class_weights"));
+            }
             for (k, v) in weights_obj {
+                if k.is_empty() || k.trim() != k {
+                    return Err(err("class_weights keys must be non-blank unpadded"));
+                }
                 let w = v
                     .as_f64()
                     .ok_or_else(|| err(format!("class_weights.{k} must be a number in [0,1]")))?;
@@ -406,15 +476,33 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 lam,
                 alpha,
             )?;
-            Ok(serde_json::json!({"id": hyp_id, "prior": prior,
-                "posterior": posterior, "evidence_ids": ids}))
+            Ok(serde_json::json!({"id": hyp_id, "prior": nz(prior),
+                "posterior": nz(posterior), "evidence_ids": ids}))
         }
         "sequence" => {
+            check_fields(
+                input,
+                &[
+                    "hypothesis_id",
+                    "evidences",
+                    "prior",
+                    "lam",
+                    "alpha",
+                    "raw_likelihoods",
+                    "seed",
+                ],
+            )?;
             let hypothesis_id = req_nonblank(input, "hypothesis_id")?;
             let mut evs = input["evidences"]
                 .as_array()
                 .ok_or_else(|| err("evidences required"))?
                 .clone();
+            if evs.is_empty() || evs.len() > 10_000 {
+                return Err(err("evidences must have 1..=10000 entries"));
+            }
+            if input.get("seed").is_some() && input.get("raw_likelihoods").is_some() {
+                return Err(err("seed and raw_likelihoods are mutually exclusive"));
+            }
             // Validate every evidence before sorting: mistyped timestamps
             // previously sorted as t=0 and blank ids were recorded.
             let mut seen_ids = std::collections::HashSet::new();
@@ -422,13 +510,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 if !ev.is_object() {
                     return Err(err("evidences entries must be objects"));
                 }
+                check_fields(ev, &["id", "classification", "text", "timestamp"])?;
                 let id = req_nonblank(ev, "id")?;
                 if !seen_ids.insert(id.to_string()) {
                     return Err(err("evidence ids must be unique"));
                 }
                 req_nonblank(ev, "classification")?;
-                if !ev["text"].is_string() {
-                    return Err(err("evidence.text required (string)"));
+                match ev["text"].as_str() {
+                    Some(t) => check_text(t)?,
+                    None => return Err(err("evidence.text required (string)")),
                 }
                 nonneg(num(ev, "timestamp")?, "timestamp")?;
             }
@@ -514,9 +604,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 ids = i2;
             }
             Ok(serde_json::json!({"id": hypothesis_id,
-                "prior": prior, "posterior": posterior, "evidence_ids": ids}))
+                "prior": nz(prior), "posterior": nz(posterior), "evidence_ids": ids}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 
