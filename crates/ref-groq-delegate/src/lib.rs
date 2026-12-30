@@ -156,6 +156,24 @@ fn py_json_compact(v: &Value) -> String {
     }
 }
 
+fn check_depth(v: &Value) -> Result<(), OrganelleError> {
+    // Iterative: py_json_compact recurses and a deeply nested ontology
+    // overflowed the stack. Bound depth and node count before serializing.
+    let mut stack: Vec<(&Value, usize)> = vec![(v, 0)];
+    let mut nodes = 0usize;
+    while let Some((cur, depth)) = stack.pop() {
+        nodes += 1;
+        if depth > 128 || nodes > 100_000 {
+            return Err(err("ontology too deep or too large"));
+        }
+        match cur {
+            Value::Array(a) => stack.extend(a.iter().map(|x| (x, depth + 1))),
+            Value::Object(o) => stack.extend(o.values().map(|x| (x, depth + 1))),
+            _ => {}
+        }
+    }
+    Ok(())
+}
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
@@ -183,41 +201,69 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "prompt" => {
             check_fields(input, &["kind", "ontology", "task", "files"])?;
+            // Optional files first: mistyped optional not masked by
+            // missing/malformed required fields. Caps from shape, before
+            // cloning strings.
+            let files: Vec<String> = match input.get("files") {
+                None => Vec::new(),
+                Some(v) => {
+                    let a = v
+                        .as_array()
+                        .ok_or_else(|| err("files must be a string array"))?;
+                    cap_len(a.len(), "files")?;
+                    let mut seen = std::collections::HashSet::new();
+                    let mut out = Vec::new();
+                    for f in a {
+                        let f = f
+                            .as_str()
+                            .filter(|f| {
+                                !f.trim().is_empty()
+                                    && f.trim() == *f
+                                    && f.chars().count() <= 4096
+                                    && !f.chars().any(|c| c.is_control() || c == ',')
+                            })
+                            .ok_or_else(|| err("files must be non-blank and unpadded"))?;
+                        if !seen.insert(f.to_string()) {
+                            return Err(err("files must not contain duplicates"));
+                        }
+                        out.push(f.to_string());
+                    }
+                    out
+                }
+            };
+            if files.iter().map(|f| f.chars().count()).sum::<usize>() > 1_000_000 {
+                return Err(err("files exceeds 1000000 char cap"));
+            }
+            let kind = text_of(input, "kind")?;
+            if kind.trim().is_empty()
+                || kind.trim() != kind
+                || kind.chars().count() > 4096
+                || kind.chars().any(|c| c.is_control())
+            {
+                return Err(err("kind must be non-blank"));
+            }
+            let task = text_of(input, "task")?;
+            cap_chars(&task, "task")?;
+            if task.trim().is_empty() {
+                return Err(err("task must be non-blank"));
+            }
             let onto = match &input["ontology"] {
-                // Pre-serialized ontology JSON preserves Python dict
-                // insertion order (serde_json Map sorts keys).
                 Value::String(s) => {
+                    cap_chars(s, "ontology")?;
                     let parsed: Value = serde_json::from_str(s)
                         .map_err(|_| err("ontology string must be JSON object"))?;
                     if !parsed.is_object() {
                         return Err(err("ontology string must be JSON object"));
                     }
+                    check_depth(&parsed)?;
                     s.clone()
                 }
-                Value::Object(_) => py_json_compact(&input["ontology"]),
+                Value::Object(_) => {
+                    check_depth(&input["ontology"])?;
+                    py_json_compact(&input["ontology"])
+                }
                 _ => return Err(err("ontology required (object or JSON-object string)")),
             };
-            let files = match input.get("files") {
-                None => Vec::new(),
-                Some(v) => str_list(v)?,
-            };
-            cap_len(files.len(), "files")?;
-            if files.iter().any(|f| f.trim().is_empty() || f.trim() != f) {
-                return Err(err("files must be non-blank and unpadded"));
-            }
-            {
-                let mut seen = std::collections::HashSet::new();
-                if files.iter().any(|f| !seen.insert(f)) {
-                    return Err(err("files must not contain duplicates"));
-                }
-            }
-            for key in ["kind", "task"] {
-                let v = text_of(input, key)?;
-                cap_chars(&v, key)?;
-                if v.trim().is_empty() {
-                    return Err(err(format!("{key} must be non-blank")));
-                }
-            }
             cap_chars(&onto, "ontology")?;
             let files_s = if files.is_empty() {
                 "none specified".to_string()
@@ -225,7 +271,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 files.join(", ")
             };
             let body = format!("You are a bounded LUCIDOTA Groq worker. Do exactly this {} slice, no repo mutation.\nONTOLOGY: {}\nTASK: {}\nFILES: {}\nRULES: local-first; no VRAM; no secrets; no completion claims without proof; keep answer terse.\nReturn JSON only: {{\"summary\":\"\",\"findings\":[],\"commands_to_run\":[],\"safe_patch_plan\":[],\"blockers\":[],\"next_small_step\":\"\"}}",
-                text_of(input, "kind")?, onto, text_of(input, "task")?, files_s);
+                kind, onto, task, files_s);
             Ok(
                 serde_json::json!({"prompt": body, "prompt_sha256": sha256_hex(body.as_bytes()),
                 "prompt_chars": body.chars().count()}),
@@ -239,13 +285,22 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "parse_result" => {
             check_fields(input, &["stdout", "subreceipt"])?;
-            let stdout = text_of(input, "stdout")?;
-            cap_chars(&stdout, "stdout")?;
+            // Optional subreceipt first: mistyped optional not masked by
+            // missing stdout; payload bounded before cloning into output.
             if let Some(sd) = input.get("subreceipt") {
                 if !sd.is_object() {
                     return Err(err("subreceipt must be object"));
                 }
+                if serde_json::to_string(sd)
+                    .map(|s| s.len())
+                    .unwrap_or(usize::MAX)
+                    > 4096
+                {
+                    return Err(err("subreceipt exceeds 4096 payload cap"));
+                }
             }
+            let stdout = text_of(input, "stdout")?;
+            cap_chars(&stdout, "stdout")?;
             let mut sub: Option<String> = stdout
                 .lines()
                 .find(|l| l.starts_with("RECEIPT_PATH="))
@@ -271,7 +326,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .or_else(|| data["receipt_path"].as_str())
                     .or_else(|| data["report_path"].as_str())
                     .filter(|s| !s.trim().is_empty())
-                    .map(String::from);
+                    .map(|s| s.trim().to_string());
             }
             // Subreceipt file content caller-supplied; merge {**data, **sd}.
             // Merge whenever supplied: dropping it when stdout carried no
@@ -296,9 +351,9 @@ pub fn manifest() -> OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "groq-delegate".to_string(), codon: "dg".to_string(),
         version: "1.0.0".to_string(), description: "Reference Groq goal delegate prompt/receipt kernel (scripts/groq_goal_delegate.py port)".to_string(),
-        contracts: vec![Contract { op: "prompt".to_string(), description: "Bounded worker prompt construction".to_string(), input_schema: serde_json::json!({"type":"object","required":["task", "kind", "ontology"]}), mutation_class: None, required_capability: None },
-Contract { op: "sha".to_string(), description: "sha256 hex of text".to_string(), input_schema: serde_json::json!({"type":"object","required":["text"]}), mutation_class: None, required_capability: None },
-Contract { op: "parse_result".to_string(), description: "model_runner_result stdout/subreceipt parsing".to_string(), input_schema: serde_json::json!({"type":"object","required":["stdout"]}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "prompt".to_string(), description: "Bounded worker prompt construction".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"task":{"type":"string","maxLength":1000000},"kind":{"type":"string","maxLength":4096},"ontology":{},"files":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}}},"required":["task", "kind", "ontology"]}), mutation_class: None, required_capability: None },
+Contract { op: "sha".to_string(), description: "sha256 hex of text".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"text":{"type":"string","maxLength":1000000}},"required":["text"]}), mutation_class: None, required_capability: None },
+Contract { op: "parse_result".to_string(), description: "model_runner_result stdout/subreceipt parsing".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"stdout":{"type":"string","maxLength":1000000},"subreceipt":{"type":"object"}},"required":["stdout"]}), mutation_class: None, required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly,
             declared_valence: Valence::Proven, required_capability: None,
             granted_capabilities: vec![] },

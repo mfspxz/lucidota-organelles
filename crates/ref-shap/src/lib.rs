@@ -25,6 +25,18 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     }
     Ok(())
 }
+fn exact_f64(v: &Value) -> Option<f64> {
+    if let Some(i) = v.as_i64() {
+        if i.unsigned_abs() > (1u64 << 53) {
+            return None;
+        }
+    } else if let Some(u) = v.as_u64() {
+        if u > (1u64 << 53) {
+            return None;
+        }
+    }
+    v.as_f64().filter(|f| f.is_finite())
+}
 fn norm0(v: f64) -> f64 {
     if v == 0.0 {
         0.0
@@ -34,16 +46,15 @@ fn norm0(v: f64) -> f64 {
 }
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
+    f64_list_capped(v, 100_000)
+}
+fn f64_list_capped(v: &Value, cap: usize) -> Result<Vec<f64>, OrganelleError> {
     let a = v.as_array().ok_or_else(|| err("number array required"))?;
-    if a.len() > 100_000 {
+    if a.len() > cap {
         return Err(err("number array too large"));
     }
     a.iter()
-        .map(|x| {
-            x.as_f64()
-                .filter(|f| f.is_finite())
-                .ok_or_else(|| err("finite numbers required"))
-        })
+        .map(|x| exact_f64(x).ok_or_else(|| err("finite numbers required")))
         .collect()
 }
 #[allow(dead_code)]
@@ -123,34 +134,39 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "kernel_weight" => {
             check_fields(input, &["subset_size", "feature_count"])?;
-            Ok(serde_json::json!({"weight": valid_kernel(
-            input["subset_size"].as_i64().ok_or_else(|| err("subset_size required"))?,
-            input["feature_count"].as_i64().ok_or_else(|| err("feature_count required"))?)?}))
+            let f = input["feature_count"]
+                .as_i64()
+                .ok_or_else(|| err("feature_count required"))?;
+            let k = input["subset_size"]
+                .as_i64()
+                .ok_or_else(|| err("subset_size required"))?;
+            Ok(serde_json::json!({"weight": valid_kernel(k, f)?}))
         }
         "exact_shapley" => {
             check_fields(input, &["values", "feature_index", "feature_count"])?;
-            // value_fn supplied as table indexed by coalition bitmask
-            let values = f64_list(&input["values"])?;
+            // Scalar types/range before converting the value table, so a
+            // mistyped feature_index is not masked by malformed values.
             let j_raw = input["feature_index"]
                 .as_i64()
                 .ok_or_else(|| err("feature_index required"))?;
             let f_raw = input["feature_count"]
                 .as_i64()
                 .ok_or_else(|| err("feature_count required"))?;
-            // Wave14: negative/huge counts cast to usize then panicked on
-            // 1 << f (debug) or wrapped (release).
             if !(1..=30).contains(&f_raw) || j_raw < 0 || j_raw >= f_raw {
                 return Err(err(
                     "require 1 <= feature_count <= 30 and 0 <= feature_index < feature_count",
                 ));
             }
             let (j, f) = (j_raw as usize, f_raw as usize);
-            if values.len() != 1usize << f {
+            let raw_values = input["values"]
+                .as_array()
+                .ok_or_else(|| err("number array required"))?;
+            if raw_values.len() != 1usize << f {
                 return Err(err("values must have 2^feature_count entries"));
             }
+            let values = f64_list(&input["values"])?; // 100000 cap pinned (wave41)
             let others: Vec<usize> = (0..f).filter(|&i| i != j).collect();
-            let mut total = 0.0;
-            // combinations(others, k) order = bitmask order over others
+            let mut terms: Vec<f64> = Vec::new();
             for mask in 0..(1usize << others.len()) {
                 let k = mask.count_ones() as i64;
                 let mut s = 0usize;
@@ -159,8 +175,21 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         s |= 1 << feat;
                     }
                 }
-                total += kernel_weight(k, f as i64) * (values[s | (1 << j)] - values[s]);
+                // Scale before differencing: a-b overflows for opposite
+                // huge values though w*(a-b) is finite.
+                let w = kernel_weight(k, f as i64);
+                terms.push(w * values[s | (1 << j)] - w * values[s]);
             }
+            // Scaled accumulation: huge cancelling terms overflow a plain
+            // running total though the Shapley value is finite.
+            let scale = terms.iter().map(|x| x.abs()).fold(0.0f64, f64::max);
+            let total = if scale == 0.0 {
+                0.0
+            } else if !scale.is_finite() {
+                f64::INFINITY
+            } else {
+                scale * terms.iter().map(|x| x / scale).sum::<f64>()
+            };
             if !total.is_finite() {
                 return Err(err("shapley value not finite"));
             }
@@ -169,13 +198,21 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "mean_abs" => {
             check_fields(input, &["feature_names", "tensor"])?;
+            let raw_names = input["feature_names"]
+                .as_array()
+                .ok_or_else(|| err("string array required"))?;
+            if raw_names.len() > 100_000 {
+                return Err(err("feature_names must be non-empty strings"));
+            }
             let names = str_list(&input["feature_names"])?;
             // Wave14: empty/duplicate/blank names and ragged or
             // width-mismatched tensors used to panic (longer row), silently
             // truncate (shorter row / min(names, sums)), or rank nothing.
             if names.is_empty()
                 || names.len() > 100_000
-                || names.iter().any(|n| n.trim().is_empty() || n.trim() != n)
+                || names
+                    .iter()
+                    .any(|n| n.trim().is_empty() || n.trim() != n || n.chars().count() > 4096)
             {
                 return Err(err("feature_names must be non-empty strings"));
             }
@@ -197,7 +234,20 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .map(|v| v.is_array())
                 .unwrap_or(false);
             let width = names.len() + 1;
+            // Element budget checked from shape during flattening, before
+            // converting rows beyond the cap.
             let mut flat: Vec<Vec<f64>> = Vec::new();
+            let mut elems = 0usize;
+            let mut push_row =
+                |flat: &mut Vec<Vec<f64>>, row: &Value| -> Result<(), OrganelleError> {
+                    let a = row.as_array().ok_or_else(|| err("number array required"))?;
+                    elems += a.len();
+                    if elems > 100_000 {
+                        return Err(err("tensor too large"));
+                    }
+                    flat.push(f64_list(row)?);
+                    Ok(())
+                };
             if is3 {
                 for r in rows {
                     let classes = r
@@ -207,16 +257,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         return Err(err("unsupported_shap_tensor_shape"));
                     }
                     for c in classes {
-                        flat.push(f64_list(c)?);
+                        push_row(&mut flat, c)?;
                     }
                 }
             } else {
                 for r in rows {
-                    flat.push(f64_list(r)?);
+                    push_row(&mut flat, r)?;
                 }
-            }
-            if flat.iter().map(|r| r.len()).sum::<usize>() > 100_000 {
-                return Err(err("tensor too large"));
             }
             if flat.iter().any(|row| row.len() != width) {
                 return Err(err("tensor rows must have feature_names.len()+1 entries"));
@@ -248,9 +295,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             });
             Ok(serde_json::json!({"ranked": ranked}))
         }
-        "tree_tensor" => Err(err(
-            "xgboost/shap optional dependencies not in organelle; use exact_shapley/mean_abs",
-        )),
+        "tree_tensor" => {
+            check_fields(input, &[])?;
+            Err(err(
+                "xgboost/shap optional dependencies not in organelle; use exact_shapley/mean_abs",
+            ))
+        }
         _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
@@ -267,28 +317,28 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "kernel_weight".to_string(),
                 description: "Shapley kernel weight".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["subset_size", "feature_count"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"subset_size":{"type":"integer","minimum":0},"feature_count":{"type":"integer","minimum":1,"maximum":170}},"required":["subset_size", "feature_count"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "exact_shapley".to_string(),
                 description: "Exact Shapley value from value table".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["values", "feature_index", "feature_count"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"values":{"type":"array","maxItems":100000,"items":{"type":"number"}},"feature_index":{"type":"integer","minimum":0},"feature_count":{"type":"integer","minimum":1,"maximum":30}},"required":["values", "feature_index", "feature_count"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "mean_abs".to_string(),
                 description: "Mean |SHAP| by feature from tensor".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["tensor", "feature_names"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"tensor":{"type":"array","maxItems":100000},"feature_names":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}}},"required":["tensor", "feature_names"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "tree_tensor".to_string(),
                 description: "XGBoost TreeSHAP tensor (optional dep, rejected)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":[]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{},"required":[]}),
                 mutation_class: None,
                 required_capability: None,
             },

@@ -37,7 +37,7 @@ fn node(v: &Value, what: &str) -> Result<String, OrganelleError> {
     if s.trim().is_empty() || s.trim() != s {
         return Err(err(format!("{what}: non-blank unpadded required")));
     }
-    if s.chars().count() > 1_000_000 {
+    if s.chars().count() > 4096 {
         return Err(err(format!("{what}: too large")));
     }
     Ok(s.to_string())
@@ -61,7 +61,12 @@ fn parse_graph(input: &Value) -> Result<Graph, OrganelleError> {
             return Err(err("nodes: too large"));
         }
         for n in ns {
-            set.insert(node(n, "nodes[]")?);
+            if !set.insert(node(n, "nodes[]")?) {
+                return Err(err("nodes: duplicates not allowed"));
+            }
+            if set.len() > 256 {
+                return Err(err("nodes: <=256 required (dense matrix)"));
+            }
         }
     }
     let mut pairs: BTreeSet<(String, String)> = BTreeSet::new();
@@ -74,6 +79,9 @@ fn parse_graph(input: &Value) -> Result<Graph, OrganelleError> {
         }
         set.insert(f.clone());
         set.insert(t.clone());
+        if set.len() > 256 {
+            return Err(err("nodes: <=256 required (dense matrix)"));
+        }
         pairs.insert((f, t));
     }
     if pairs.len().saturating_mul(pairs.len()) > 10_000_000 {
@@ -149,11 +157,42 @@ fn simrank(g: &Graph, c: f64) -> (Vec<Vec<f64>>, usize, f64) {
     }
     (s, iter, delta)
 }
+fn validate_nodes_shape(input: &Value) -> Result<(), OrganelleError> {
+    if let Some(ns) = input.get("nodes") {
+        let ns = ns.as_array().ok_or_else(|| err("nodes: array required"))?;
+        if ns.len() > 100_000 {
+            return Err(err("nodes: too large"));
+        }
+        for n in ns {
+            node(n, "nodes[]")?;
+        }
+    }
+    Ok(())
+}
+fn validate_pairs_shape(input: &Value) -> Result<(), OrganelleError> {
+    if let Some(ps) = input.get("pairs") {
+        let ps = ps.as_array().ok_or_else(|| err("pairs: array required"))?;
+        if ps.len() > 100_000 {
+            return Err(err("pairs: too large"));
+        }
+        for p in ps {
+            check_fields(p, &["a", "b"])?;
+            node(&p["a"], "pairs[].a")?;
+            node(&p["b"], "pairs[].b")?;
+        }
+    }
+    Ok(())
+}
 #[allow(clippy::needless_range_loop)]
 pub fn similarity(input: &Value) -> Result<Value, OrganelleError> {
     check_fields(input, &["edges", "nodes", "decay", "pairs"])?;
-    let g = parse_graph(input)?;
+    // Optional/scalar shapes first: mistyped decay/nodes/pairs must not be
+    // masked by missing/malformed edges, and pairs are shape-checked
+    // before the fixed-point work runs.
     let c = decay(input)?;
+    validate_nodes_shape(input)?;
+    validate_pairs_shape(input)?;
+    let g = parse_graph(input)?;
     let (s, iter, delta) = simrank(&g, c);
     let mut rows = Vec::new();
     match input.get("pairs") {
@@ -167,12 +206,8 @@ pub fn similarity(input: &Value) -> Result<Value, OrganelleError> {
                 let a = node(&p["a"], "pairs[].a")?;
                 let b = node(&p["b"], "pairs[].b")?;
                 let (ia, ib) = (
-                    *g.idx
-                        .get(&a)
-                        .ok_or_else(|| err(format!("pairs: unknown node {a}")))?,
-                    *g.idx
-                        .get(&b)
-                        .ok_or_else(|| err(format!("pairs: unknown node {b}")))?,
+                    *g.idx.get(&a).ok_or_else(|| err("pairs: unknown node"))?,
+                    *g.idx.get(&b).ok_or_else(|| err("pairs: unknown node"))?,
                 );
                 rows.push(serde_json::json!({"a": a, "b": b, "similarity": s[ia][ib]}));
             }
@@ -193,19 +228,17 @@ pub fn similarity(input: &Value) -> Result<Value, OrganelleError> {
 }
 pub fn topk(input: &Value) -> Result<Value, OrganelleError> {
     check_fields(input, &["edges", "nodes", "decay", "node", "k"])?;
-    let g = parse_graph(input)?;
     let c = decay(input)?;
-    let q = node(&input["node"], "node")?;
-    let qi = *g
-        .idx
-        .get(&q)
-        .ok_or_else(|| err(format!("node: unknown {q}")))?;
+    validate_nodes_shape(input)?;
     let k = input["k"]
         .as_u64()
         .ok_or_else(|| err("k: positive integer required"))?;
     if k == 0 {
         return Err(err("k: >=1 required"));
     }
+    let q = node(&input["node"], "node")?;
+    let g = parse_graph(input)?;
+    let qi = *g.idx.get(&q).ok_or_else(|| err("node: unknown"))?;
     let (s, iter, delta) = simrank(&g, c);
     let mut ranked: Vec<(String, f64)> = g
         .nodes
@@ -233,8 +266,8 @@ pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "simrank".to_string(), codon: "sp".to_string(),
         version: "1.0.0".to_string(), description: "SimRank structural-context similarity: exact fixed point over in-neighbourhoods, pair scores and top-k".to_string(),
-        contracts: vec![Contract { op: "similarity".to_string(), description: "SimRank pair similarities (all pairs or requested pairs) at decay C".to_string(), input_schema: serde_json::json!({"type":"object","required":["edges"]}), mutation_class: None, required_capability: None },
-            Contract { op: "topk".to_string(), description: "Top-k most SimRank-similar nodes to a query node".to_string(), input_schema: serde_json::json!({"type":"object","required":["edges","node","k"]}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "similarity".to_string(), description: "SimRank pair similarities (all pairs or requested pairs) at decay C".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"edges":{"type":"array","maxItems":100000,"items":{"type":"object"}},"nodes":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}},"decay":{"type":"number","minimum":0,"maximum":1},"pairs":{"type":"array","maxItems":100000,"items":{"type":"object"}}},"required":["edges"]}), mutation_class: None, required_capability: None },
+            Contract { op: "topk".to_string(), description: "Top-k most SimRank-similar nodes to a query node".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"edges":{"type":"array","maxItems":100000,"items":{"type":"object"}},"nodes":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}},"decay":{"type":"number","minimum":0,"maximum":1},"node":{"type":"string","maxLength":4096},"k":{"type":"integer","minimum":1}},"required":["edges","node","k"]}), mutation_class: None, required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly, declared_valence: Valence::Proven, required_capability: None, granted_capabilities: vec![] },
         transports: Transport::all().to_vec(),
         receipt_policy: ReceiptPolicy { content_addressed: true, algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },

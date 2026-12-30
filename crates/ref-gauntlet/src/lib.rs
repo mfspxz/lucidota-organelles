@@ -181,6 +181,30 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     return Err(err("is_survivor contradicts score>=6 rule"));
                 }
             }
+            // Optional subfields validated when present, win or lose:
+            // mistyped novelty/verdict/gen/name must not be ignored.
+            for k in ["novelty", "correctness", "fusion", "utility"] {
+                if let Some(x) = r.get(k) {
+                    score_of(x)?;
+                }
+            }
+            for k in ["verdict", "bright_spot"] {
+                if let Some(x) = r.get(k) {
+                    if !x.is_string() && !x.is_null() {
+                        return Err(err(format!("{k} must be a string or null")));
+                    }
+                }
+            }
+            if let Some(g) = r.get("gen") {
+                g.as_u64()
+                    .ok_or_else(|| err("gen required (non-negative integer)"))?;
+            }
+            if let Some(n) = r.get("name") {
+                let n = n.as_str().ok_or_else(|| err("name required (string)"))?;
+                if n.chars().count() > 4096 {
+                    return Err(err("name exceeds 4096 cap"));
+                }
+            }
             let dst = if survivor {
                 let gen = r["gen"]
                     .as_u64()
@@ -209,6 +233,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "leaderboard" => {
             check_fields(input, &["results", "generated_at"])?;
+            // Optional stamp first: mistyped optional not masked by
+            // missing/malformed results.
+            if let Some(g) = input.get("generated_at") {
+                if g.as_str().is_none_or(|s| {
+                    s.trim().is_empty() || s.trim() != s || s.chars().count() > 4096
+                }) {
+                    return Err(err("generated_at must be a non-blank string"));
+                }
+            }
             let results = input["results"]
                 .as_array()
                 .ok_or_else(|| err("results array required"))?;
@@ -218,10 +251,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     return Err(err("results entries must be objects"));
                 }
                 score_of(&r["score"])?;
-            }
-            if let Some(g) = input.get("generated_at") {
-                if g.as_str().is_none_or(|s| s.trim().is_empty()) {
-                    return Err(err("generated_at must be a non-blank string"));
+                if !valid_result(r) {
+                    return Err(err("results entries must be valid results"));
+                }
+                if serde_json::to_string(r)
+                    .map(|s| s.len())
+                    .unwrap_or(usize::MAX)
+                    > 4096
+                {
+                    return Err(err("results entry exceeds 4096 payload cap"));
                 }
             }
             let mut survivors: Vec<Value> = results
@@ -262,28 +300,28 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "prompt".to_string(),
                 description: "Adversarial prompt, code truncated to 3000 chars".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["code"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"code":{"type":"string","maxLength":1000000}},"required":["code"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "parse_response".to_string(),
                 description: "Strip fences and parse score JSON".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["content"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"content":{"type":"string","maxLength":1000000}},"required":["content"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "decision".to_string(),
                 description: "Survivor decision for one result".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["result"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"result":{"type":"object"}},"required":["result"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "leaderboard".to_string(),
                 description: "Survivors, survival rate, top 10".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["results"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"results":{"type":"array","maxItems":100000,"items":{"type":"object"}},"generated_at":{"type":"string","maxLength":4096}},"required":["results"]}),
                 mutation_class: None,
                 required_capability: None,
             },
