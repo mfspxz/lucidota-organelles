@@ -49,6 +49,66 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     Ok((a[0], a[1]))
 }
 
+fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(err(format!("unknown field {k}")));
+    }
+    Ok(())
+}
+
+fn decompose(x: f64) -> (f64, i32) {
+    // x = m * 2^e with |m| in [1, 2); x must be finite and non-zero.
+    let bits = x.to_bits();
+    let field = ((bits >> 52) & 0x7ff) as i32;
+    if field == 0 {
+        let (m, e) = decompose(x * 18446744073709551616.0); // 2^64, subnormal lift
+        return (m, e - 64);
+    }
+    let m = f64::from_bits((bits & !(0x7ffu64 << 52)) | (1023u64 << 52));
+    (m, field - 1023)
+}
+fn compose(mut m: f64, mut e: i32) -> f64 {
+    while e > 0 {
+        let step = e.min(512);
+        m *= 2f64.powi(step);
+        e -= step;
+        if !m.is_finite() {
+            return m;
+        }
+    }
+    while e < 0 {
+        let step = (-e).min(512);
+        m /= 2f64.powi(step);
+        e += step;
+        if m == 0.0 {
+            return m;
+        }
+    }
+    m
+}
+/// a*b/c computed in exponent space so intermediate overflow/underflow
+/// cannot lose a finite result. Zero factors give +0.
+fn scaled_mul_div(a: f64, b: f64, c: f64) -> f64 {
+    if a == 0.0 || b == 0.0 {
+        return 0.0;
+    }
+    let (ma, ea) = decompose(a);
+    let (mb, eb) = decompose(b);
+    let (mc, ec) = decompose(c);
+    compose(ma * mb / mc, ea + eb - ec)
+}
+fn scaled_mul3(a: f64, b: f64, c: f64) -> f64 {
+    if a == 0.0 || b == 0.0 || c == 0.0 {
+        return 0.0;
+    }
+    let (ma, ea) = decompose(a);
+    let (mb, eb) = decompose(b);
+    let (mc, ec) = decompose(c);
+    compose(ma * mb * mc, ea + eb + ec)
+}
 pub fn flux(c: f64, len: f64, pa: f64, pb: f64, eps: f64) -> Result<f64, OrganelleError> {
     if ![c, len, pa, pb, eps].iter().all(|x| x.is_finite()) {
         return Err(err("finite numbers required"));
@@ -62,9 +122,18 @@ pub fn flux(c: f64, len: f64, pa: f64, pb: f64, eps: f64) -> Result<f64, Organel
     if eps <= 0.0 {
         return Err(err("eps must be positive"));
     }
-    let out = c / len.max(eps) * (pa - pb);
+    let len_eff = len.max(eps);
+    let diff = pa - pb;
+    let out = if c == 0.0 || diff == 0.0 {
+        0.0
+    } else if diff.is_finite() {
+        scaled_mul_div(c, diff, len_eff)
+    } else {
+        // pa-pb overflowed: split into per-pressure terms.
+        scaled_mul_div(c, pa, len_eff) - scaled_mul_div(c, pb, len_eff)
+    };
     if out.is_finite() {
-        Ok(out)
+        Ok(if out == 0.0 { 0.0 } else { out })
     } else {
         Err(err("flux not finite"))
     }
@@ -85,23 +154,58 @@ pub fn update_conductance(
     if dt < 0.0 || decay < 0.0 || gain < 0.0 {
         return Err(err("dt, gain and decay must be non-negative"));
     }
-    let out = (c + dt * (gain * q.abs() - decay * c)).max(0.0);
+    if dt == 0.0 {
+        return Ok(if c == 0.0 { 0.0 } else { c });
+    }
+    // Scaled terms: zero gain/decay and tiny dt cannot turn an
+    // overflowing intermediate into NaN/inf when the result is finite.
+    let gain_term = scaled_mul3(dt, gain, q.abs());
+    let decay_term = scaled_mul3(dt, decay, c);
+    let out = (c + gain_term - decay_term).max(0.0);
     if out.is_finite() {
-        Ok(out)
+        Ok(if out == 0.0 { 0.0 } else { out })
     } else {
         Err(err("conductance not finite"))
     }
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
-        "flux" => Ok(serde_json::json!({"flux": flux(num(input, "conductance")?,
+        "flux" => {
+            check_keys(
+                input,
+                &[
+                    "conductance",
+                    "edge_length",
+                    "pressure_a",
+                    "pressure_b",
+                    "eps",
+                ],
+            )?;
+            Ok(serde_json::json!({"flux": flux(num(input, "conductance")?,
             num(input, "edge_length")?, num(input, "pressure_a")?,
-            num(input, "pressure_b")?, num_or(input, "eps", 1e-12)?)?})),
-        "update" => Ok(serde_json::json!({"conductance": update_conductance(
+            num(input, "pressure_b")?, num_or(input, "eps", 1e-12)?)?}))
+        }
+        "update" => {
+            check_keys(input, &["conductance", "q", "dt", "gain", "decay"])?;
+            Ok(serde_json::json!({"conductance": update_conductance(
             num(input, "conductance")?, num(input, "q")?,
             num_or(input, "dt", 1.0)?, num_or(input, "gain", 1.0)?,
-            num_or(input, "decay", 0.05)?)?})),
+            num_or(input, "decay", 0.05)?)?}))
+        }
         "step" => {
+            check_keys(
+                input,
+                &[
+                    "conductance",
+                    "edge_length",
+                    "pressure_a",
+                    "pressure_b",
+                    "eps",
+                    "dt",
+                    "gain",
+                    "decay",
+                ],
+            )?;
             let c = num(input, "conductance")?;
             let q = flux(
                 c,
@@ -116,7 +220,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 num_or(input, "decay", 0.05)?)?}),
             )
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

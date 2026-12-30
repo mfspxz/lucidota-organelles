@@ -49,9 +49,22 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     Ok((a[0], a[1]))
 }
 
+fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(err(format!("unknown field {k}")));
+    }
+    Ok(())
+}
+
 pub fn expand(values: &[f64], m: usize, salt: &str) -> Result<Vec<f64>, OrganelleError> {
-    if m == 0 {
-        return Err(err("m must be positive"));
+    if m == 0 || m > 10_000_000 {
+        return Err(err("m out of range"));
+    }
+    if values.len() > 1_000_000 {
+        return Err(err("values out of range"));
     }
     let mut out = vec![0.0f64; m];
     for (i, v) in values.iter().enumerate() {
@@ -66,12 +79,24 @@ pub fn expand(values: &[f64], m: usize, salt: &str) -> Result<Vec<f64>, Organell
     if out.iter().any(|v| !v.is_finite()) {
         return Err(err("expanded vector is not finite"));
     }
+    for v in &mut out {
+        if *v == 0.0 {
+            *v = 0.0;
+        }
+    }
     Ok(out)
 }
 pub fn top_k_mask(values: &[f64], k: i64) -> Vec<i64> {
     let k = k.max(0).min(values.len() as i64) as usize;
     let mut idx: Vec<usize> = (0..values.len()).collect();
-    idx.sort_by(|&a, &b| values[b].partial_cmp(&values[a]).unwrap().then(a.cmp(&b)));
+    // NaN (direct-API only; handle_op rejects it) sorts last, never panics.
+    let key = |v: f64| if v.is_nan() { f64::NEG_INFINITY } else { v };
+    idx.sort_by(|&a, &b| {
+        key(values[b])
+            .partial_cmp(&key(values[a]))
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.cmp(&b))
+    });
     let winners: std::collections::HashSet<usize> = idx[..k].iter().copied().collect();
     (0..values.len())
         .map(|i| if winners.contains(&i) { 1 } else { 0 })
@@ -80,6 +105,7 @@ pub fn top_k_mask(values: &[f64], k: i64) -> Vec<i64> {
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "expand" => {
+            check_keys(input, &["values", "m", "salt"])?;
             let m = input["m"].as_u64().ok_or_else(|| err("m required"))? as usize;
             if m > 10_000_000 {
                 return Err(err("m out of range"));
@@ -92,6 +118,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 expand(&f64_list(&input["values"])?, m, salt)?, "m": m}))
         }
         "top_k_mask" => {
+            check_keys(input, &["values", "k"])?;
+            if input["values"].as_array().map(|a| a.len()).unwrap_or(0) > 1_000_000 {
+                return Err(err("values out of range"));
+            }
             let k = input["k"].as_i64().ok_or_else(|| err("k required"))?;
             if k < 0 {
                 return Err(err("k must be non-negative"));
@@ -100,6 +130,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 top_k_mask(&f64_list(&input["values"])?, k)}))
         }
         "hamming" => {
+            check_keys(input, &["a", "b"])?;
             let a = input["a"]
                 .as_array()
                 .ok_or_else(|| err("a array required"))?;
@@ -109,12 +140,41 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if a.len() != b.len() {
                 return Err(err("vectors must be same length"));
             }
+            if a.len() > 1_000_000 {
+                return Err(err("vectors out of range"));
+            }
             // Numeric comparison: 1 and 1.0 are the same value;
             // non-numeric elements are rejected, not compared as
             // opaque JSON.
-            let a = f64_list(&input["a"])?;
-            let b = f64_list(&input["b"])?;
-            let d = a.iter().zip(&b).filter(|(x, y)| x != y).count();
+            f64_list(&input["a"])?;
+            f64_list(&input["b"])?;
+            // Exact numeric equality: large integers must not collapse
+            // through f64 (9007199254740993 vs ...992), while 1 == 1.0
+            // and 1e19 == 10000000000000000000 stay equal.
+            fn as_int(v: &Value) -> Option<i128> {
+                v.as_i64()
+                    .map(|x| x as i128)
+                    .or_else(|| v.as_u64().map(|x| x as i128))
+            }
+            fn num_eq(x: &Value, y: &Value) -> bool {
+                match (as_int(x), as_int(y)) {
+                    (Some(a), Some(b)) => a == b,
+                    (Some(a), None) | (None, Some(a)) => {
+                        let f = if as_int(x).is_some() {
+                            y.as_f64().unwrap()
+                        } else {
+                            x.as_f64().unwrap()
+                        };
+                        f.fract() == 0.0 && f.abs() < 1.7014118346046923e38 && f as i128 == a
+                    }
+                    (None, None) => x.as_f64() == y.as_f64(),
+                }
+            }
+            let d = a
+                .iter()
+                .zip(b.iter())
+                .filter(|(x, y)| !num_eq(x, y))
+                .count();
             Ok(serde_json::json!({"hamming": d}))
         }
         _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),

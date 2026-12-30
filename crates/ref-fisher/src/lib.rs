@@ -49,6 +49,16 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     Ok((a[0], a[1]))
 }
 
+fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(err(format!("unknown field {k}")));
+    }
+    Ok(())
+}
+
 fn check_beam_inputs(theta: f64, center: f64, width: f64) -> Result<(), OrganelleError> {
     if !theta.is_finite() || !center.is_finite() || !width.is_finite() {
         return Err(err("finite numbers required"));
@@ -58,9 +68,18 @@ fn check_beam_inputs(theta: f64, center: f64, width: f64) -> Result<(), Organell
     }
     Ok(())
 }
+fn scaled_z(theta: f64, center: f64, width: f64) -> f64 {
+    // theta-center can overflow while (theta-center)/width is modest.
+    let diff = theta - center;
+    if diff.is_finite() {
+        diff / width
+    } else {
+        theta / width - center / width
+    }
+}
 pub fn gaussian_beam(theta: f64, center: f64, width: f64) -> Result<f64, OrganelleError> {
     check_beam_inputs(theta, center, width)?;
-    let z = (theta - center) / width;
+    let z = scaled_z(theta, center, width);
     // |z| >= 40: exp(-z^2/2) underflows to 0 anyway; avoids inf*inf NaN paths.
     if !z.is_finite() || z.abs() >= 40.0 {
         return Ok(0.0);
@@ -74,7 +93,7 @@ pub fn fisher_score(theta: f64, center: f64, width: f64, eps: f64) -> Result<f64
     }
     let intensity = gaussian_beam(theta, center, width)?.max(eps);
     // (theta-center)/width^2 == z/width: avoids width^2 over/underflow.
-    let z = (theta - center) / width;
+    let z = scaled_z(theta, center, width);
     let factor = z / width;
     let score = intensity * factor * factor;
     if !score.is_finite() {
@@ -84,12 +103,19 @@ pub fn fisher_score(theta: f64, center: f64, width: f64, eps: f64) -> Result<f64
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
-        "beam" => Ok(serde_json::json!({"intensity": gaussian_beam(
-            num(input, "theta")?, num(input, "center")?, num(input, "width")?)?})),
-        "score" => Ok(serde_json::json!({"score": fisher_score(
+        "beam" => {
+            check_keys(input, &["theta", "center", "width"])?;
+            Ok(serde_json::json!({"intensity": gaussian_beam(
+            num(input, "theta")?, num(input, "center")?, num(input, "width")?)?}))
+        }
+        "score" => {
+            check_keys(input, &["theta", "center", "width", "eps"])?;
+            Ok(serde_json::json!({"score": fisher_score(
             num(input, "theta")?, num(input, "center")?, num(input, "width")?,
-            num_or(input, "eps", 1e-12)?)?})),
+            num_or(input, "eps", 1e-12)?)?}))
+        }
         "best_angle" => {
+            check_keys(input, &["candidates", "center", "width"])?;
             let cands = f64_list(&input["candidates"])?;
             if cands.len() > 100_000 {
                 return Err(err("candidates out of range"));
@@ -101,19 +127,22 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let mut best = cands[0];
             let mut best_key = (
                 fisher_score(best, center, width, 1e-12)?,
-                -(best - center).abs(),
+                -scaled_z(best, center, width).abs(),
             );
             for t in &cands[1..] {
                 let key = (
                     fisher_score(*t, center, width, 1e-12)?,
-                    -(*t - center).abs(),
+                    -scaled_z(*t, center, width).abs(),
                 );
                 if key > best_key {
                     best = *t;
                     best_key = key;
                 }
             }
-            Ok(serde_json::json!({"theta": best, "score": best_key.0}))
+            Ok(
+                serde_json::json!({"theta": if best == 0.0 { 0.0 } else { best },
+                "score": best_key.0}),
+            )
         }
         _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }

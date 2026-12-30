@@ -49,7 +49,20 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     Ok((a[0], a[1]))
 }
 
+fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(err(format!("unknown field {k}")));
+    }
+    Ok(())
+}
+
 pub fn entropy(probs: &[f64], eps: f64) -> Result<f64, OrganelleError> {
+    if probs.len() > 1_000_000 {
+        return Err(err("probabilities out of range"));
+    }
     if !(eps > 0.0 && eps < 1.0) {
         return Err(err("eps must be in (0,1)"));
     }
@@ -81,17 +94,24 @@ fn expected(p_hit: f64, hit: &[f64], miss: &[f64]) -> Result<f64, OrganelleError
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
-        "entropy" => Ok(serde_json::json!({"entropy": entropy(
-            &f64_list(&input["probabilities"])?, num_or(input, "eps", 1e-12)?)?})),
-        "expected" => Ok(serde_json::json!({"expected_entropy": expected(
+        "entropy" => {
+            check_keys(input, &["probabilities", "eps"])?;
+            Ok(serde_json::json!({"entropy": entropy(
+            &f64_list(&input["probabilities"])?, num_or(input, "eps", 1e-12)?)?}))
+        }
+        "expected" => {
+            check_keys(input, &["p_hit", "hit_state", "miss_state"])?;
+            Ok(serde_json::json!({"expected_entropy": expected(
             num(input, "p_hit")?, &f64_list(&input["hit_state"])?,
-            &f64_list(&input["miss_state"])?)?})),
+            &f64_list(&input["miss_state"])?)?}))
+        }
         "best_action" => {
+            check_keys(input, &["actions"])?;
             let actions = input["actions"]
                 .as_object()
                 .ok_or_else(|| err("actions required"))?;
-            if actions.is_empty() {
-                return Err(err("actions required"));
+            if actions.is_empty() || actions.len() > 100_000 {
+                return Err(err("actions out of range"));
             }
             let mut best: Option<(f64, String)> = None;
             for (name, spec) in actions {
@@ -117,7 +137,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let (e, name) = best.unwrap();
             Ok(serde_json::json!({"action": name, "expected_entropy": e}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

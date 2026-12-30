@@ -49,7 +49,20 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     Ok((a[0], a[1]))
 }
 
+fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("object input required"))?;
+    if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(err(format!("unknown field {k}")));
+    }
+    Ok(())
+}
+
 fn cosine_checked(a: &[f64], b: &[f64]) -> Result<f64, OrganelleError> {
+    if a.len() > 1_000_000 {
+        return Err(err("vector out of range"));
+    }
     if a.len() != b.len() || a.is_empty() {
         return Err(err("vectors must be non-empty and equal length"));
     }
@@ -67,7 +80,8 @@ fn cosine_checked(a: &[f64], b: &[f64]) -> Result<f64, OrganelleError> {
     let nb: f64 = b.iter().map(|y| (y / sb).powi(2)).sum::<f64>().sqrt();
     let out = dot / (na * nb);
     if out.is_finite() {
-        Ok(out.clamp(-1.0, 1.0))
+        let out = out.clamp(-1.0, 1.0);
+        Ok(if out == 0.0 { 0.0 } else { out })
     } else {
         Err(err("cosine not finite"))
     }
@@ -77,9 +91,13 @@ pub fn cosine(a: &[f64], b: &[f64]) -> f64 {
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
-        "cosine" => Ok(serde_json::json!({"cosine":
-            cosine_checked(&f64_list(&input["a"])?, &f64_list(&input["b"])?)?})),
+        "cosine" => {
+            check_keys(input, &["a", "b"])?;
+            Ok(serde_json::json!({"cosine":
+            cosine_checked(&f64_list(&input["a"])?, &f64_list(&input["b"])?)?}))
+        }
         "neighbors" => {
+            check_keys(input, &["documents", "doc_id", "k"])?;
             let docs = input["documents"]
                 .as_object()
                 .ok_or_else(|| err("documents object required"))?;
@@ -87,6 +105,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .as_str()
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| err("doc_id required (non-blank)"))?;
+            if docs.len() > 100_000 {
+                return Err(err("documents out of range"));
+            }
             if docs.keys().any(|d| d.trim().is_empty()) {
                 return Err(err("document ids must be non-blank"));
             }
