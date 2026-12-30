@@ -347,12 +347,23 @@ pub struct VehiclesFeed {
     pub vehicles: Vec<Vehicle>,
 }
 
+/// Wave59: entity count bound. Each entity is a few wire bytes but a
+/// full output struct; unbounded counts amplify input into output.
+const MAX_ENTITIES: usize = 100_000;
+fn entities(root: &FieldMap) -> Result<Vec<FieldMap>, DecodeError> {
+    let ents = subs(root, 2)?;
+    if ents.len() > MAX_ENTITIES {
+        return Err(err("too many entities (cap 100000)"));
+    }
+    Ok(ents)
+}
+
 /// Transcription of the JS `decodeVehicles`.
 pub fn decode_vehicles(buf: &[u8]) -> Result<VehiclesFeed, DecodeError> {
     let root = parse_fields(buf)?;
     let ts = feed_ts(&root)?;
     let mut vehicles = Vec::new();
-    for ent in subs(&root, 2)? {
+    for ent in entities(&root)? {
         let vp = match sub(&ent, 4)? {
             None => continue,
             Some(v) => v,
@@ -406,7 +417,7 @@ pub fn decode_trips(buf: &[u8]) -> Result<TripsFeed, DecodeError> {
     let root = parse_fields(buf)?;
     let ts = feed_ts(&root)?;
     let mut trips = Vec::new();
-    for ent in subs(&root, 2)? {
+    for ent in entities(&root)? {
         let tu = match sub(&ent, 3)? {
             None => continue,
             Some(v) => v,
@@ -464,7 +475,7 @@ pub fn decode_alerts(buf: &[u8]) -> Result<AlertsFeed, DecodeError> {
     let root = parse_fields(buf)?;
     let ts = feed_ts(&root)?;
     let mut alerts = Vec::new();
-    for ent in subs(&root, 2)? {
+    for ent in entities(&root)? {
         let al = match sub(&ent, 5)? {
             None => continue,
             Some(v) => v,
@@ -817,9 +828,11 @@ impl AlertsFeed {
 fn manifest() -> OrganelleManifest {
     let bytes_input = serde_json::json!({
         "type": "object",
+        "additionalProperties": false,
         "required": ["bytes_hex"],
         "properties": {
-            "bytes_hex": {"type": "string", "description": "hex-encoded GTFS-RT feed payload"}
+            "bytes_hex": {"type": "string", "description": "hex-encoded GTFS-RT feed payload",
+                          "pattern": "^([0-9a-fA-F]{2})*$", "maxLength": 16777216}
         }
     });
     OrganelleManifest {
@@ -891,9 +904,32 @@ impl Organelle for GtfsRtDecode {
         op: &str,
         input: Value,
     ) -> Result<Value, OrganelleError> {
+        // Wave59: unknown op reports not_found before input
+        // validation masks it as rejected; unknown fields were
+        // silently ignored; payload size was unbounded.
+        if !["decode_vehicles", "decode_trips", "decode_alerts"].contains(&op) {
+            return Err(OrganelleError::not_found(format!("unknown op {op}")));
+        }
+        let obj = input
+            .as_object()
+            .ok_or_else(|| OrganelleError::new("rejected", "input must be object"))?;
+        for k in obj.keys() {
+            if k != "bytes_hex" {
+                return Err(OrganelleError::new(
+                    "rejected",
+                    format!("unknown field {k:?}"),
+                ));
+            }
+        }
         let hex_str = input["bytes_hex"]
             .as_str()
             .ok_or_else(|| OrganelleError::new("rejected", "bytes_hex must be a hex string"))?;
+        if hex_str.len() > 16_777_216 {
+            return Err(OrganelleError::new(
+                "rejected",
+                "bytes_hex exceeds 8MiB payload cap",
+            ));
+        }
         let buf = hex::decode(hex_str)
             .map_err(|e| OrganelleError::new("rejected", format!("bytes_hex: {e}")))?;
         let rejected = |e: DecodeError| OrganelleError::new("rejected", e.0);
@@ -1013,10 +1049,11 @@ mod organelle_tests {
 
     #[test]
     fn decode_rejects_bad_hex() {
-        // Host semantics: an error raised inside handle() lands as
-        // verdict Failed with the organelle's code preserved in the
-        // receipt ("failed:rejected"); Rejected verdicts are the
-        // host gates' own.  The code is what callers key on.
+        // Wave59: the input schema now carries the hex pattern, so
+        // the host gate rejects bad hex before handle() runs
+        // (verdict Rejected, previously Failed from inside handle).
+        // Direct handle() still reports code "rejected" (wave59
+        // coverage); through the host the gate fires first.
         let h = Host::new();
         h.register(organelle()).unwrap();
         let ctx = CallContext::new("test", vec![]);
@@ -1028,8 +1065,7 @@ mod organelle_tests {
                 serde_json::json!({"bytes_hex": "zz"}),
             )
             .unwrap_err();
-        assert_eq!(err.verdict, organelle_host::CallVerdict::Failed);
-        assert!(err.reason.contains("[rejected]"), "reason: {}", err.reason);
+        assert_eq!(err.verdict, organelle_host::CallVerdict::Rejected);
         assert!(err.reason.contains("bytes_hex"), "reason: {}", err.reason);
     }
 

@@ -219,7 +219,11 @@ pub fn check_fork(frame: ForkQuarantineFrame) -> Result<(), ContractError> {
         ));
     }
     if frame.local_head != frame.remote_head {
-        return Err(ContractError::QuarantineActive(frame.reason));
+        // Wave59: name the divergence that exists, not the (possibly
+        // mislabelled) reason field.
+        return Err(ContractError::QuarantineActive(
+            QuarantineReason::DivergentMerkleRoot,
+        ));
     }
     Ok(())
 }
@@ -230,6 +234,11 @@ pub fn validate_reconciliation(
     frame: ForkQuarantineFrame,
     rec: ReconciliationReceipt,
 ) -> Result<(), ContractError> {
+    // Wave59: a frame that is not actually quarantined (hash-class
+    // reason, all hashes equal) has nothing to reconcile.
+    if check_fork(frame).is_ok() {
+        return Err(ContractError::HashMismatch);
+    }
     if rec.epoch.0 < frame.epoch.0 || rec.reason != frame.reason {
         return Err(ContractError::HashMismatch);
     }
@@ -253,15 +262,22 @@ pub fn validate_merge(
     existing: ReceiptBinding,
     incoming: ReceiptBinding,
 ) -> Result<(), ContractError> {
+    // Wave59: neither side of a merge may itself be an invalid
+    // binding (e.g. FieldProbe holding Proven smuggled in by merge).
+    validate_binding(existing, false)?;
+    validate_binding(incoming, false)?;
+    // Wave59: Proven -> Established is a downgrade, and losing
+    // ExhibitAnchor class at any state is a downgrade.
+    fn rank(s: EpistemicState) -> u8 {
+        match s {
+            EpistemicState::Proven => 2,
+            EpistemicState::Established => 1,
+            _ => 0,
+        }
+    }
     if existing.evidence_class == EvidenceClass::ExhibitAnchor
-        && matches!(
-            existing.epistemic_state,
-            EpistemicState::Established | EpistemicState::Proven
-        )
-        && !matches!(
-            incoming.epistemic_state,
-            EpistemicState::Established | EpistemicState::Proven
-        )
+        && (incoming.evidence_class == EvidenceClass::FieldProbe
+            || rank(incoming.epistemic_state) < rank(existing.epistemic_state))
     {
         return Err(ContractError::DowngradeForbidden);
     }

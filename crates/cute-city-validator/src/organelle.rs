@@ -23,12 +23,25 @@ fn check_input_bounds(v: &Value) -> Result<(), OrganelleError> {
         if depth > 64 || nodes > 100_000 || bytes > 1_000_000 {
             return Err(err("input exceeds depth/node/byte bounds"));
         }
+        // Wave59: count canonical escaped bytes, not raw length:
+        // quotes/backslashes/short escapes serialize to 2 bytes and
+        // other control chars to 6, which bypassed the byte bound.
+        fn escaped_len(s: &str) -> usize {
+            s.chars()
+                .map(|c| match c {
+                    '"' | '\\' | '\n' | '\r' | '\t' => 2,
+                    c if (c as u32) < 0x20 => 6,
+                    c => c.len_utf8(),
+                })
+                .sum::<usize>()
+                + 2
+        }
         match cur {
-            Value::String(s) => bytes += s.len() + 2,
+            Value::String(s) => bytes += escaped_len(s),
             Value::Array(a) => stack.extend(a.iter().map(|x| (x, depth + 1))),
             Value::Object(o) => {
                 for (k, x) in o {
-                    bytes += k.len() + 3;
+                    bytes += escaped_len(k) + 1;
                     stack.push((x, depth + 1));
                 }
             }
@@ -41,9 +54,23 @@ fn check_input_bounds(v: &Value) -> Result<(), OrganelleError> {
     Ok(())
 }
 
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    // Wave59: unknown/typo'd fields were silently ignored.
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k:?}")));
+        }
+    }
+    Ok(())
+}
+
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "validate" => {
+            check_fields(input, &["dataset"])?;
             let ds = input
                 .get("dataset")
                 .ok_or_else(|| err("dataset required"))?;
@@ -54,17 +81,24 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             )
         }
         "canonical_json" => {
+            check_fields(input, &["value"])?;
             let v = input.get("value").ok_or_else(|| err("value required"))?;
             check_input_bounds(v)?;
             Ok(serde_json::json!({"canonical": crate::canonical_json(v)}))
         }
         "receipt_digest" => {
+            check_fields(input, &["receipt"])?;
             let r = input
                 .get("receipt")
                 .ok_or_else(|| err("receipt required"))?;
             if !r.is_object() {
                 return Err(err("receipt must be object"));
             }
+            // Wave59: typo'd receipt fields silently digested as null.
+            // Signing fields plus signature are the receipt shape.
+            let mut allowed: Vec<&str> = crate::RECEIPT_SIGNING_FIELDS.to_vec();
+            allowed.push("signature");
+            check_fields(r, &allowed)?;
             check_input_bounds(r)?;
             Ok(serde_json::json!({"digest": crate::receipt_digest(r)}))
         }
@@ -79,9 +113,9 @@ pub fn manifest() -> OrganelleManifest {
         version: "0.1.0".to_string(),
         description: "Canonical primitives validator: 10 executable-contract invariants over a dataset value (registry row 205)".to_string(),
         contracts: vec![
-            Contract { op: "validate".to_string(), description: "run all invariant checks over dataset, return errors".to_string(), input_schema: serde_json::json!({"type":"object","required":["dataset"]}), mutation_class: None, required_capability: None },
-            Contract { op: "canonical_json".to_string(), description: "canonical JSON encoding of value".to_string(), input_schema: serde_json::json!({"type":"object","required":["value"]}), mutation_class: None, required_capability: None },
-            Contract { op: "receipt_digest".to_string(), description: "sha256 digest of receipt signing input".to_string(), input_schema: serde_json::json!({"type":"object","required":["receipt"]}), mutation_class: None, required_capability: None },
+            Contract { op: "validate".to_string(), description: "run all invariant checks over dataset, return errors".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["dataset"],"properties":{"dataset":{}}}), mutation_class: None, required_capability: None },
+            Contract { op: "canonical_json".to_string(), description: "canonical JSON encoding of value".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["value"],"properties":{"value":{}}}), mutation_class: None, required_capability: None },
+            Contract { op: "receipt_digest".to_string(), description: "sha256 digest of receipt signing input".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["receipt"],"properties":{"receipt":{}}}), mutation_class: None, required_capability: None },
         ],
         authority: Authority { mutation_class: MutationClass::ReadOnly, declared_valence: Valence::Proven, required_capability: None, granted_capabilities: vec![] },
         transports: Transport::all().to_vec(),

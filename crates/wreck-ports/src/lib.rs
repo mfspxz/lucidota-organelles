@@ -53,16 +53,47 @@ const MAX_FORKS: usize = 256;
 /// A workspace-relative file path that cannot escape the repo: no
 /// absolute paths, no `.`/`..` segments, no `.git`, no backslashes.
 fn valid_rel_path(path: &str) -> bool {
+    // Wave59: nested .git segments were accepted (git silently drops
+    // nested-repo contents on add), as were control/non-ASCII bytes
+    // (git diff --name-only quoting then breaks measured-path
+    // matching) and space-padded segments.
     !path.is_empty()
         && path.len() <= 4096
+        && path.is_ascii()
+        && !path.chars().any(char::is_control)
         && !path.starts_with('/')
         && !path.ends_with('/')
         && !path.contains('\\')
-        && !path.contains('\0')
-        && path
-            .split('/')
-            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
-        && path.split('/').next() != Some(".git")
+        && path.split('/').all(|seg| {
+            !seg.is_empty()
+                && seg != "."
+                && seg != ".."
+                && !seg.eq_ignore_ascii_case(".git")
+                && seg.trim() == seg
+        })
+}
+
+/// Wave59: canonical identity names (workspace, repo, change_id):
+/// non-blank, unpadded, no control chars. Internal spaces preserved.
+fn canonical_name(v: &Value, key: &str) -> Result<String, OrganelleError> {
+    let s = str_in(v, key)?;
+    if s.trim() != s || s.trim().is_empty() || s.chars().any(char::is_control) {
+        return Err(failed(format!("field {key:?} must be canonical")));
+    }
+    Ok(s)
+}
+
+/// Wave59: unknown/typo'd top-level fields were silently ignored.
+fn check_fields(v: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = v
+        .as_object()
+        .ok_or_else(|| failed("input must be object".to_string()))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(failed(format!("unknown field {k:?}")));
+        }
+    }
+    Ok(())
 }
 
 fn valid_fork_name(name: &str) -> bool {
@@ -106,14 +137,20 @@ fn contract_gated(
 }
 
 fn obj_schema(props: Value, required: &[&str]) -> Value {
-    serde_json::json!({ "type": "object", "properties": props, "required": required })
+    serde_json::json!({ "type": "object", "additionalProperties": false,
+                        "properties": props, "required": required })
+}
+
+fn name_schema() -> Value {
+    serde_json::json!({"type": "string", "minLength": 1, "maxLength": 256})
 }
 
 fn file_list_schema() -> Value {
     serde_json::json!({
-        "type": "array",
-        "items": {"type": "object", "properties": {
-            "path": {"type": "string"}, "content": {"type": "string"}},
+        "type": "array", "minItems": 1, "maxItems": 1000,
+        "items": {"type": "object", "additionalProperties": false, "properties": {
+            "path": {"type": "string", "minLength": 1, "maxLength": 4096},
+            "content": {"type": "string", "maxLength": 1000000}},
             "required": ["path", "content"]}
     })
 }
@@ -133,6 +170,8 @@ fn parse_files(v: &Value) -> Result<Vec<(String, String)>, OrganelleError> {
     let mut total = 0usize;
     let mut out = Vec::with_capacity(arr.len());
     for f in arr {
+        // Wave59: extra file fields (e.g. mode) were silently dropped.
+        check_fields(f, &["path", "content"])?;
         let path = str_in_capped(f, "path", 1, 4096)?;
         let content = str_in_capped(f, "content", 0, MAX_FILE_BYTES)?;
         if !valid_rel_path(&path) {
@@ -242,7 +281,7 @@ fn wp_manifest() -> OrganelleManifest {
                 "workspace_init",
                 "init a local git workspace from files -> base SHA",
                 obj_schema(
-                    serde_json::json!({"ws": {"type": "string"}, "files": file_list_schema()}),
+                    serde_json::json!({"ws": name_schema(), "files": file_list_schema()}),
                     &["ws", "files"],
                 ),
                 MutationClass::Write,
@@ -252,7 +291,7 @@ fn wp_manifest() -> OrganelleManifest {
                 "workspace_fork",
                 "fork the baseline in a workspace",
                 obj_schema(
-                    serde_json::json!({"ws": {"type": "string"}, "name": {"type": "string"}}),
+                    serde_json::json!({"ws": name_schema(), "name": name_schema()}),
                     &["ws", "name"],
                 ),
                 MutationClass::Write,
@@ -262,7 +301,7 @@ fn wp_manifest() -> OrganelleManifest {
                 "workspace_commit",
                 "commit files on a fork -> head SHA",
                 obj_schema(
-                    serde_json::json!({"ws": {"type": "string"}, "fork": {"type": "string"}, "message": {"type": "string"}, "files": file_list_schema()}),
+                    serde_json::json!({"ws": name_schema(), "fork": name_schema(), "message": {"type": "string", "minLength": 1, "maxLength": 4096}, "files": file_list_schema()}),
                     &["ws", "fork", "files", "message"],
                 ),
                 MutationClass::Write,
@@ -272,7 +311,7 @@ fn wp_manifest() -> OrganelleManifest {
                 "workspace_diff",
                 "build the ChangeView (base, head) for a fork",
                 obj_schema(
-                    serde_json::json!({"ws": {"type": "string"}, "fork": {"type": "string"}, "change_id": {"type": "string"}, "scope": {"type": "array"}}),
+                    serde_json::json!({"ws": name_schema(), "fork": name_schema(), "change_id": name_schema(), "scope": {"type": "array", "maxItems": 1000, "items": {"type": "object"}}}),
                     &["ws", "fork", "change_id"],
                 ),
             ),
@@ -280,7 +319,7 @@ fn wp_manifest() -> OrganelleManifest {
                 "workspace_merge",
                 "execute the merge port for a claim -> new SHA; requires sealed wg verdict_token (accept, bound to claim, single-use)",
                 obj_schema(
-                    serde_json::json!({"ws": {"type": "string"}, "claim": {"type": "object"}, "verdict_token": {"type": "object"}}),
+                    serde_json::json!({"ws": name_schema(), "claim": {"type": "object"}, "verdict_token": {"type": "object"}}),
                     &["ws", "claim", "verdict_token"],
                 ),
                 MutationClass::Write,
@@ -289,7 +328,7 @@ fn wp_manifest() -> OrganelleManifest {
             contract_gated(
                 "token_for",
                 "mint (or return cached) short-lived token for a repo",
-                obj_schema(serde_json::json!({"repo": {"type": "string"}}), &["repo"]),
+                obj_schema(serde_json::json!({"repo": name_schema()}), &["repo"]),
                 MutationClass::Write,
                 "wp.tokens",
             ),
@@ -297,7 +336,7 @@ fn wp_manifest() -> OrganelleManifest {
                 "token_adjudicate",
                 "adjudicate a presented token after a provider rejection",
                 obj_schema(
-                    serde_json::json!({"repo": {"type": "string"}, "presented": {"type": "string"}}),
+                    serde_json::json!({"repo": name_schema(), "presented": {"type": "string", "maxLength": 4096}}),
                     &["repo", "presented"],
                 ),
                 MutationClass::Write,
@@ -306,7 +345,7 @@ fn wp_manifest() -> OrganelleManifest {
             contract_gated(
                 "token_revoke",
                 "revoke a repo's token",
-                obj_schema(serde_json::json!({"repo": {"type": "string"}}), &["repo"]),
+                obj_schema(serde_json::json!({"repo": name_schema()}), &["repo"]),
                 MutationClass::Write,
                 "wp.tokens",
             ),
@@ -466,7 +505,8 @@ impl Organelle for PortsOrganelle {
     ) -> Result<Value, OrganelleError> {
         match op {
             "workspace_init" => {
-                let ws = str_in(&input, "ws")?;
+                check_fields(&input, &["ws", "files"])?;
+                let ws = canonical_name(&input, "ws")?;
                 let files = parse_files(&input)?;
                 let refs: Vec<(&str, &str)> = files
                     .iter()
@@ -503,7 +543,8 @@ impl Organelle for PortsOrganelle {
                 Ok(serde_json::json!({"ws": ws, "base": base_s}))
             }
             "workspace_fork" => {
-                let ws = str_in(&input, "ws")?;
+                check_fields(&input, &["ws", "name"])?;
+                let ws = canonical_name(&input, "ws")?;
                 let name = str_in(&input, "name")?;
                 if !valid_fork_name(&name) {
                     return Err(failed(format!("invalid fork name {name:?}")));
@@ -521,7 +562,8 @@ impl Organelle for PortsOrganelle {
                 })
             }
             "workspace_commit" => {
-                let ws = str_in(&input, "ws")?;
+                check_fields(&input, &["ws", "fork", "message", "files"])?;
+                let ws = canonical_name(&input, "ws")?;
                 let fork = str_in(&input, "fork")?;
                 let message = str_in_capped(&input, "message", 1, 4096)?;
                 let files = parse_files(&input)?;
@@ -542,14 +584,29 @@ impl Organelle for PortsOrganelle {
                 })
             }
             "workspace_diff" => {
-                let ws = str_in(&input, "ws")?;
+                check_fields(&input, &["ws", "fork", "change_id", "scope"])?;
+                let ws = canonical_name(&input, "ws")?;
                 let fork = str_in(&input, "fork")?;
-                let change_id = str_in(&input, "change_id")?;
+                let change_id = canonical_name(&input, "change_id")?;
                 // Absent scope defaults empty; present-but-mistyped was
                 // silently swallowed to empty (wave28).
                 let scope: Vec<ScopeItem> = match input.get("scope") {
                     None => Vec::new(),
                     Some(v) => {
+                        // Wave59: unknown scope-item fields were
+                        // silently ignored by serde.
+                        if let Some(items) = v.as_array() {
+                            for item in items {
+                                let allowed: &[&str] =
+                                    match item.get("kind").and_then(|k| k.as_str()) {
+                                        Some("file") => &["kind", "path"],
+                                        Some("symbol") => &["kind", "name"],
+                                        Some("contract") => &["kind", "id"],
+                                        _ => &["kind", "path", "name", "id"],
+                                    };
+                                check_fields(item, allowed)?;
+                            }
+                        }
                         let parsed: Vec<ScopeItem> = serde_json::from_value(v.clone())
                             .map_err(|e| failed(format!("invalid scope: {e}")))?;
                         if parsed.len() > 1000 {
@@ -574,7 +631,8 @@ impl Organelle for PortsOrganelle {
                 })
             }
             "workspace_merge" => {
-                let ws = str_in(&input, "ws")?;
+                check_fields(&input, &["ws", "claim", "verdict_token"])?;
+                let ws = canonical_name(&input, "ws")?;
                 let claim: ChangeClaim = from_json(
                     input
                         .get("claim")
@@ -591,15 +649,17 @@ impl Organelle for PortsOrganelle {
                 })
             }
             "token_for" => {
+                check_fields(&input, &["repo"])?;
                 let t = self
                     .custodian
-                    .token_for(&str_in(&input, "repo")?)
+                    .token_for(&canonical_name(&input, "repo")?)
                     .map_err(failed)?;
                 Ok(serde_json::json!({"token_prefix": &t[..8.min(t.len())], "len": t.len()}))
             }
             "token_adjudicate" => {
+                check_fields(&input, &["repo", "presented"])?;
                 let a = self.custodian.adjudicate(
-                    &str_in(&input, "repo")?,
+                    &canonical_name(&input, "repo")?,
                     &str_in_capped(&input, "presented", 0, 4096)?,
                 );
                 let s = match a {
@@ -609,8 +669,9 @@ impl Organelle for PortsOrganelle {
                 Ok(serde_json::json!({"adjudication": s}))
             }
             "token_revoke" => {
+                check_fields(&input, &["repo"])?;
                 self.custodian
-                    .revoke(&str_in(&input, "repo")?)
+                    .revoke(&canonical_name(&input, "repo")?)
                     .map_err(failed)?;
                 Ok(serde_json::json!({"revoked": true}))
             }

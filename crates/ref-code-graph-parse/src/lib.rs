@@ -71,6 +71,7 @@ pub enum Layer {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ParseConfig {
     /// Which edge layers to emit. Must be non-empty.
     pub layers: BTreeSet<Layer>,
@@ -80,6 +81,10 @@ pub struct ParseConfig {
     /// inside the parsed set. Exact-path resolution always applies.
     pub cross_file_resolution: bool,
 }
+
+/// Wave59 bounds: per-file budget cap and file-count cap.
+pub const MAX_FILE_BYTES: usize = 16_777_216;
+pub const MAX_FILES: usize = 10_000;
 
 impl ParseConfig {
     pub fn new(
@@ -94,6 +99,12 @@ impl ParseConfig {
         }
         if max_file_bytes == 0 {
             return Err(ParseError::Config("max_file_bytes must be positive".into()));
+        }
+        // Wave59: the per-file budget itself was unbounded.
+        if max_file_bytes > MAX_FILE_BYTES {
+            return Err(ParseError::Config(format!(
+                "max_file_bytes must be <= {MAX_FILE_BYTES}"
+            )));
         }
         Ok(Self {
             layers,
@@ -139,6 +150,7 @@ impl std::error::Error for ParseError {}
 // ---------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SourceFile {
     pub path: String,
     pub crate_name: String,
@@ -630,6 +642,36 @@ impl<'ast> syn::visit::Visit<'ast> for CallVisitor {
 
 /// Parse a set of Rust source files into a code graph.
 pub fn parse_files(cfg: &ParseConfig, files: &[SourceFile]) -> Result<CodeGraph, ParseError> {
+    // Wave59: struct-literal configs bypass ParseConfig::new, empty
+    // file sets vacuously succeeded, file count was unbounded, and
+    // blank/padded/duplicate file identities were accepted.
+    ParseConfig::new(
+        cfg.layers.clone(),
+        cfg.max_file_bytes,
+        cfg.cross_file_resolution,
+    )?;
+    if files.is_empty() {
+        return Err(ParseError::Config("files must be non-empty".into()));
+    }
+    if files.len() > MAX_FILES {
+        return Err(ParseError::Config(format!("files must be <= {MAX_FILES}")));
+    }
+    let mut seen_files: BTreeSet<(&str, &str)> = BTreeSet::new();
+    for file in files {
+        for (what, v) in [("path", &file.path), ("crate_name", &file.crate_name)] {
+            if v.trim().is_empty() || v.trim() != v.as_str() || v.chars().any(char::is_control) {
+                return Err(ParseError::Config(format!(
+                    "file {what} must be canonical non-blank: {v:?}"
+                )));
+            }
+        }
+        if !seen_files.insert((file.crate_name.as_str(), file.path.as_str())) {
+            return Err(ParseError::Config(format!(
+                "duplicate file identity {}:{}",
+                file.crate_name, file.path
+            )));
+        }
+    }
     let mut all_nodes: Vec<SymbolNode> = vec![];
     let mut assertions: Vec<Assertion> = vec![];
     let mut by_qualified: BTreeMap<String, String> = BTreeMap::new();
@@ -671,6 +713,30 @@ pub fn parse_files(cfg: &ParseConfig, files: &[SourceFile]) -> Result<CodeGraph,
             fn_by_name.entry(n.clone()).or_default().extend(ids.clone());
         }
         per_file.push((idx, col.out));
+    }
+
+    // Wave59: duplicate defined-symbol identities (same kind/crate/
+    // module/qualified name, e.g. a free fn defined in two files of
+    // one crate) collided on node id and dedup silently kept one
+    // location. Methods are excluded: inherent + trait impls of one
+    // type legitimately share a qualified name (labelled UNKNOWN).
+    {
+        let mut seen_symbols: BTreeMap<String, String> = BTreeMap::new();
+        for (idx, fs) in &per_file {
+            for node in &fs.nodes {
+                if node.kind == "method" {
+                    continue;
+                }
+                if let Some(prev_file) =
+                    seen_symbols.insert(node.id.clone(), files[*idx].path.clone())
+                {
+                    return Err(ParseError::Config(format!(
+                        "duplicate symbol {} {} in {} and {}",
+                        node.kind, node.qualified, prev_file, files[*idx].path
+                    )));
+                }
+            }
+        }
     }
 
     let prov = |file: &str, line: u32| format!("ref-code-graph-parse/1 file={file} line={line}");
@@ -867,10 +933,11 @@ fn manifest() -> OrganelleManifest {
                     .to_string(),
                 input_schema: serde_json::json!({
                     "type": "object",
+                    "additionalProperties": false,
                     "required": ["source", "ranges"],
                     "properties": {
-                        "source": {"type": "string"},
-                        "ranges": {"type": "array", "items": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2}}
+                        "source": {"type": "string", "maxLength": 16777216},
+                        "ranges": {"type": "array", "maxItems": 10000, "items": {"type": "array", "items": {"type": "integer", "minimum": 1}, "minItems": 2, "maxItems": 2}}
                     }
                 }),
                 mutation_class: None,
@@ -882,10 +949,23 @@ fn manifest() -> OrganelleManifest {
                     .to_string(),
                 input_schema: serde_json::json!({
                     "type": "object",
+                    "additionalProperties": false,
                     "required": ["config", "files"],
                     "properties": {
-                        "config": {"type": "object", "required": ["layers", "max_file_bytes", "cross_file_resolution"]},
-                        "files": {"type": "array", "items": {"type": "object", "required": ["path", "crate_name", "source"]}}
+                        "config": {"type": "object", "additionalProperties": false,
+                                   "required": ["layers", "max_file_bytes", "cross_file_resolution"],
+                                   "properties": {
+                                       "layers": {"type": "array", "minItems": 1,
+                                                  "items": {"enum": ["call_graph", "data_flow", "ownership"]}},
+                                       "max_file_bytes": {"type": "integer", "minimum": 1, "maximum": 16777216},
+                                       "cross_file_resolution": {"type": "boolean"}}},
+                        "files": {"type": "array", "minItems": 1, "maxItems": 10000,
+                                  "items": {"type": "object", "additionalProperties": false,
+                                            "required": ["path", "crate_name", "source"],
+                                            "properties": {
+                                                "path": {"type": "string", "minLength": 1},
+                                                "crate_name": {"type": "string", "minLength": 1},
+                                                "source": {"type": "string"}}}}
                     }
                 }),
                 mutation_class: None,
@@ -932,23 +1012,71 @@ impl Organelle for CodeGraphParse {
         op: &str,
         input: serde_json::Value,
     ) -> Result<serde_json::Value, OrganelleError> {
+        // Wave59: unknown fields were silently ignored, and mistyped
+        // enclosing_functions input silently became empty/dropped
+        // (including u64 line numbers truncating to u32).
+        let check_fields = |allowed: &[&str]| -> Result<(), OrganelleError> {
+            let obj = input
+                .as_object()
+                .ok_or_else(|| OrganelleError::failed("input must be object"))?;
+            for k in obj.keys() {
+                if !allowed.contains(&k.as_str()) {
+                    return Err(OrganelleError::failed(format!("unknown field {k:?}")));
+                }
+            }
+            Ok(())
+        };
         match op {
             "enclosing_functions" => {
-                let source = input["source"].as_str().unwrap_or("");
-                let mut ranges = vec![];
-                if let Some(rs) = input["ranges"].as_array() {
-                    for r in rs {
-                        if let (Some(a), Some(b)) = (
-                            r[0].as_u64().map(|x| x as u32),
-                            r[1].as_u64().map(|x| x as u32),
-                        ) {
-                            ranges.push((a, b));
+                check_fields(&["source", "ranges"])?;
+                let source = input["source"]
+                    .as_str()
+                    .ok_or_else(|| OrganelleError::failed("source must be a string"))?;
+                if source.len() > MAX_FILE_BYTES {
+                    return Err(OrganelleError::failed("source exceeds byte cap"));
+                }
+                let rs = input["ranges"]
+                    .as_array()
+                    .ok_or_else(|| OrganelleError::failed("ranges must be an array"))?;
+                if rs.len() > MAX_FILES {
+                    return Err(OrganelleError::failed("ranges exceeds count cap"));
+                }
+                let line = |v: &serde_json::Value| -> Result<u32, OrganelleError> {
+                    let n = if let Some(n) = v.as_u64() {
+                        n
+                    } else if let Some(f) = v.as_f64() {
+                        if f.is_finite() && f.fract() == 0.0 && f >= 0.0 && f <= u32::MAX as f64 {
+                            f as u64
+                        } else {
+                            return Err(OrganelleError::failed(
+                                "range bounds must be integers in 1..=4294967295",
+                            ));
                         }
+                    } else {
+                        return Err(OrganelleError::failed(
+                            "range bounds must be integers in 1..=4294967295",
+                        ));
+                    };
+                    u32::try_from(n).ok().filter(|n| *n >= 1).ok_or_else(|| {
+                        OrganelleError::failed("range bounds must be integers in 1..=4294967295")
+                    })
+                };
+                let mut ranges = vec![];
+                for r in rs {
+                    let pair = r
+                        .as_array()
+                        .filter(|a| a.len() == 2)
+                        .ok_or_else(|| OrganelleError::failed("each range must be [start, end]"))?;
+                    let (a, b) = (line(&pair[0])?, line(&pair[1])?);
+                    if a > b {
+                        return Err(OrganelleError::failed("range start must be <= end"));
                     }
+                    ranges.push((a, b));
                 }
                 Ok(serde_json::json!({"functions": enclosing_functions(source, &ranges)}))
             }
             "parse" => {
+                check_fields(&["config", "files"])?;
                 let cfg: ParseConfig = serde_json::from_value(input["config"].clone())
                     .map_err(|e| OrganelleError::failed(format!("config: {e}")))?;
                 let cfg =

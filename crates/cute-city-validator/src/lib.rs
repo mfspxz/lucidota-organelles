@@ -988,8 +988,12 @@ pub fn receipt_digest(r: &Value) -> String {
 }
 
 pub fn receipt_chain_digest(chain: &[Value]) -> String {
+    // Wave59: empty chain panicked. It is defined as sha256 of the
+    // empty input instead.
     let mut it = chain.iter();
-    let first = it.next().expect("chain digest needs at least one receipt");
+    let Some(first) = it.next() else {
+        return hex::encode(Sha256::digest(b""));
+    };
     let mut d = receipt_digest(first);
     for r in it {
         let joined = format!("{}{}", d, receipt_digest(r));
@@ -1189,7 +1193,10 @@ fn check_receipt_chain(signed: &[&Value]) -> Vec<String> {
         by_id.insert(vkey(field(r, "id").unwrap_or(&Value::Null)));
     }
     // Insertion-ordered children map, mirroring the Python dict.
+    // Wave59: indexed by prev key; the linear scans made chain
+    // checking quadratic in the number of signed receipts.
     let mut children: Vec<(String, Vec<Value>)> = Vec::new();
+    let mut child_index: HashMap<String, usize> = HashMap::new();
     let mut genesis: Vec<Value> = Vec::new();
     for r in signed {
         let prev = field(r, "prev_receipt").unwrap_or(&Value::Null);
@@ -1203,9 +1210,14 @@ fn check_receipt_chain(signed: &[&Value]) -> Vec<String> {
             ));
         } else {
             let pk = vkey(prev);
-            match children.iter_mut().find(|(k, _)| *k == pk) {
-                Some((_, kids)) => kids.push(field(r, "id").cloned().unwrap_or(Value::Null)),
-                None => children.push((pk, vec![field(r, "id").cloned().unwrap_or(Value::Null)])),
+            match child_index.get(&pk) {
+                Some(&i) => children[i]
+                    .1
+                    .push(field(r, "id").cloned().unwrap_or(Value::Null)),
+                None => {
+                    child_index.insert(pk.clone(), children.len());
+                    children.push((pk, vec![field(r, "id").cloned().unwrap_or(Value::Null)]));
+                }
             }
         }
     }
@@ -1229,8 +1241,8 @@ fn check_receipt_chain(signed: &[&Value]) -> Vec<String> {
             continue;
         }
         visited.insert(ck.clone());
-        if let Some((_, kids)) = children.iter().find(|(k, _)| *k == ck) {
-            stack.extend(kids.iter().cloned());
+        if let Some(&i) = child_index.get(&ck) {
+            stack.extend(children[i].1.iter().cloned());
         }
     }
     let unreachable: Vec<Value> = signed
@@ -1293,6 +1305,13 @@ fn dataset_shape_violations(ds: &Value) -> Vec<String> {
     if let Some(v) = obj.get("receipt_keys") {
         if !v.is_object() {
             violations.push("DATASET_MALFORMED: receipt_keys must be object".to_string());
+        }
+    }
+    // Wave59: unknown top-level keys (typo'd table names) were
+    // silently ignored, so the dataset validated clean unchecked.
+    for key in obj.keys() {
+        if key != "receipt_keys" && !DATASET_TABLES.contains(&key.as_str()) {
+            violations.push(format!("DATASET_MALFORMED: unknown table {key}"));
         }
     }
     violations
