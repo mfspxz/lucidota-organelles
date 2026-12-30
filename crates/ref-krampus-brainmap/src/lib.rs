@@ -26,7 +26,10 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     Ok(())
 }
 fn ident(s: &str) -> bool {
-    !s.trim().is_empty() && s.trim() == s
+    !s.trim().is_empty()
+        && s.trim() == s
+        && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control())
 }
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
@@ -118,6 +121,20 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
+fn exact_f64(v: &Value) -> Option<f64> {
+    if let Some(u) = v.as_u64() {
+        if u > 9_007_199_254_740_992 {
+            return None;
+        }
+    }
+    if let Some(i) = v.as_i64() {
+        if i.unsigned_abs() > 9_007_199_254_740_992 {
+            return None;
+        }
+    }
+    v.as_f64()
+}
+
 fn feature_value(v: &Value, k: &str) -> Result<f64, OrganelleError> {
     v.as_f64()
         .filter(|f| f.is_finite() && *f >= 0.0)
@@ -143,10 +160,22 @@ fn merge_into(dst: &mut serde_json::Map<String, Value>, src: &Value) -> Result<(
     }
     Ok(())
 }
+fn feature_value_exact(v: &Value, k: &str) -> Result<f64, OrganelleError> {
+    // Projection paths convert to f64: integers beyond 2^53 would round.
+    // full_features preserves the caller's exact number and does not use this.
+    exact_f64(v)
+        .filter(|f| f.is_finite() && *f >= 0.0)
+        .map(|f| f + 0.0)
+        .ok_or_else(|| {
+            err(format!(
+                "feature {k} must be a non-negative finite exact number"
+            ))
+        })
+}
 fn getf(m: &Value, k: &str) -> Result<f64, OrganelleError> {
     match m.get(k) {
         None => Ok(0.0),
-        Some(v) => feature_value(v, k),
+        Some(v) => feature_value_exact(v, k),
     }
 }
 const MASTER_MAP: [(&str, &str); 24] = [
@@ -203,6 +232,19 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // krampus_stickers extractors supplied as dicts, merged in
             // Python update() order: operator, psyche, resilience,
             // rainmaker, telemetry.
+            // Count cap from shape before merging/cloning any section.
+            let total_keys: usize = ["operator", "psyche", "resilience", "rainmaker", "telemetry"]
+                .iter()
+                .map(|key| {
+                    input
+                        .get(key)
+                        .and_then(|s| s.as_object())
+                        .map_or(0, |o| o.len())
+                })
+                .sum();
+            if total_keys > 100_000 {
+                return Err(err("features exceeds 100000 cap"));
+            }
             let mut out = serde_json::Map::new();
             let mut present = 0;
             for key in ["operator", "psyche", "resilience", "rainmaker", "telemetry"] {
@@ -221,14 +263,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "master_vector" => {
             check_fields(input, &["features", "text"])?;
+            let mut blank_text = false;
             if let Some(t) = input.get("text") {
                 let t = t.as_str().ok_or_else(|| err("text must be a string"))?;
                 if t.chars().count() > 1_000_000 {
                     return Err(err("text exceeds 1000000 chars"));
                 }
-                if t.trim().is_empty() {
-                    return Ok(serde_json::json!({"master": {}}));
-                }
+                blank_text = t.trim().is_empty();
+            }
+            if blank_text && input.get("features").is_none() {
+                return Ok(serde_json::json!({"master": {}}));
             }
             let f = &input["features"];
             let fobj = f
@@ -236,9 +280,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .ok_or_else(|| err("features object required"))?;
             for (k, v) in fobj {
                 if !MASTER_MAP.iter().any(|(_, src)| src == k) {
-                    return Err(err(format!("unknown feature {k}")));
+                    return Err(err("unknown feature"));
                 }
-                feature_value(v, k)?;
+                feature_value_exact(v, k)?;
+            }
+            if blank_text {
+                return Ok(serde_json::json!({"master": {}}));
             }
             let mut master = serde_json::Map::new();
             for (dst, src) in MASTER_MAP {
@@ -252,9 +299,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let mobj = m.as_object().ok_or_else(|| err("master object required"))?;
             for (k, v) in mobj {
                 if !MASTER_MAP.iter().any(|(dst, _)| dst == k) {
-                    return Err(err(format!("unknown master feature {k}")));
+                    return Err(err("unknown master feature"));
                 }
-                feature_value(v, k)?;
+                feature_value_exact(v, k)?;
             }
             let x = getf(m, "visceral_ratio")? * 8.0
                 + getf(m, "ledger_density")? * 6.0
@@ -295,21 +342,21 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "full_features".to_string(),
                 description: "Merge supplied extractor feature dicts in order".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":[]}),
+                input_schema: serde_json::json!({"type":"object","required":[],"additionalProperties":false,"properties":{"operator":{"type":"object"},"psyche":{"type":"object"},"resilience":{"type":"object"},"rainmaker":{"type":"object"},"telemetry":{"type":"object"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "master_vector".to_string(),
                 description: "20+ dim master vector from feature dict".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["features"]}),
+                input_schema: serde_json::json!({"type":"object","required":[],"additionalProperties":false,"properties":{"features":{"type":"object"},"text":{"type":"string","maxLength":1000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "brain_xyz".to_string(),
                 description: "3-axis projection of master vector".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["master"]}),
+                input_schema: serde_json::json!({"type":"object","required":["master"],"additionalProperties":false,"properties":{"master":{"type":"object"}}}),
                 mutation_class: None,
                 required_capability: None,
             },

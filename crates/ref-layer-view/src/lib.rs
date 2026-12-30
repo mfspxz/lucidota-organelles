@@ -18,13 +18,17 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("object input required"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            // Bounded message: never echo an unbounded field name.
+            return Err(err("unknown field"));
         }
     }
     Ok(())
 }
 fn ident(s: &str) -> bool {
-    !s.trim().is_empty() && s.trim() == s
+    !s.trim().is_empty()
+        && s.trim() == s
+        && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control())
 }
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
@@ -112,6 +116,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "canonical_id" => {
             check_fields(input, &["pairs"])?;
             let mut pairs: Vec<(String, String)> = Vec::new();
+            let mut payload_chars = 0usize;
             let mut seen = std::collections::HashSet::new();
             let pair_list = input["pairs"]
                 .as_array()
@@ -129,6 +134,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     return Err(err("canonical key must be non-blank unpadded"));
                 }
                 let v = a[1].as_str().ok_or_else(|| err("pair [k,v] strings"))?;
+                if v.chars().count() > 4096 {
+                    return Err(err("canonical value exceeds 4096 chars"));
+                }
+                payload_chars += k.chars().count() + v.chars().count();
+                if payload_chars > 1_000_000 {
+                    return Err(err("canonical payload exceeds 1000000 char cap"));
+                }
                 if !seen.insert(k.to_string()) {
                     return Err(err("duplicate canonical key"));
                 }
@@ -254,7 +266,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
    "label":"views-not-layers; callgraph-implied only"}),
             )
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found("unknown op")),
     }
 }
 
@@ -269,28 +281,28 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "canonical_id".to_string(),
                 description: "Canonical sorted-key JSON sha256 id".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["pairs"]}),
+                input_schema: serde_json::json!({"type":"object","required":["pairs"],"additionalProperties":false,"properties":{"pairs":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "month_to_quarter".to_string(),
                 description: "YYYY-MM to YYYY-Qn".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["month"]}),
+                input_schema: serde_json::json!({"type":"object","required":["month"],"additionalProperties":false,"properties":{"month":{"type":"string","maxLength":7}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "month_range".to_string(),
                 description: "Inclusive month range".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["min", "max"]}),
+                input_schema: serde_json::json!({"type":"object","required":["min","max"],"additionalProperties":false,"properties":{"min":{"type":"string","maxLength":7},"max":{"type":"string","maxLength":7}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "derive_stats".to_string(),
                 description: "Layer view counts from caller-supplied nodes/edges".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["nodes", "edges"]}),
+                input_schema: serde_json::json!({"type":"object","required":["nodes","edges"],"additionalProperties":false,"properties":{"nodes":{"type":"array","maxItems":100000},"edges":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },

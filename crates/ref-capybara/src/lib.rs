@@ -14,6 +14,20 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
+fn exact_f64(v: &Value) -> Option<f64> {
+    if let Some(u) = v.as_u64() {
+        if u > 9_007_199_254_740_992 {
+            return None;
+        }
+    }
+    if let Some(i) = v.as_i64() {
+        if i.unsigned_abs() > 9_007_199_254_740_992 {
+            return None;
+        }
+    }
+    v.as_f64()
+}
+
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
@@ -35,20 +49,21 @@ fn nz(v: f64) -> f64 {
 }
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("number array required"))?
-        .iter()
+    let a = v.as_array().ok_or_else(|| err("number array required"))?;
+    if a.len() > 100_000 {
+        return Err(err("dimension exceeds 100000"));
+    }
+    a.iter()
         .map(|x| {
-            x.as_f64()
+            exact_f64(x)
                 .filter(|f| f.is_finite())
-                .ok_or_else(|| err("finite numbers required"))
+                .ok_or_else(|| err("finite exact numbers required"))
         })
         .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
-        .as_f64()
+    exact_f64(&input[key])
         .filter(|f| f.is_finite())
         .ok_or_else(|| err(format!("{key} required (finite number)")))
 }
@@ -163,10 +178,9 @@ fn draw(input: &Value, key: &str) -> Result<f64, OrganelleError> {
         }
     }
     if let Some(r) = input.get(key) {
-        let r = r
-            .as_f64()
+        let r = exact_f64(r)
             .filter(|f| f.is_finite())
-            .ok_or_else(|| err("finite number required"))?;
+            .ok_or_else(|| err(format!("{key} must be a finite exact number")))?;
         if !(0.0..=1.0).contains(&r) {
             return Err(err(format!("{key} must be in [0, 1]")));
         }
@@ -182,14 +196,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "social" => {
             check_fields(input, &["x", "g_best", "k", "r1", "seed"])?;
-            let x = f64_list(&input["x"])?;
-            let g = f64_list(&input["g_best"])?;
-            if x.len() > 100_000 {
-                return Err(err("dimension exceeds 100000"));
-            }
-            if x.is_empty() || x.len() != g.len() {
-                return Err(err("x and g_best must share non-empty dimension"));
-            }
+            // Optionals validated before required vectors so a mistyped
+            // k/r1/seed is never masked by malformed x.
             let k = match input.get("k") {
                 None => 1,
                 Some(v) => v.as_i64().ok_or_else(|| err("k must be integer 1 or 2"))?,
@@ -198,10 +206,29 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 return Err(err("k is normally 1 or 2"));
             }
             let r = draw(input, "r1")?;
+            if let Some(a) = input["x"].as_array() {
+                if a.len() > 100_000 {
+                    return Err(err("dimension exceeds 100000"));
+                }
+            }
+            let x = f64_list(&input["x"])?;
+            let g = f64_list(&input["g_best"])?;
+            if x.is_empty() || x.len() != g.len() {
+                return Err(err("x and g_best must share non-empty dimension"));
+            }
+            // Scaled form of xi + r*(gj - k*xi): cancelling extremes
+            // stay finite instead of overflowing the difference.
             let out: Vec<f64> = x
                 .iter()
                 .zip(&g)
-                .map(|(xi, gj)| nz(xi + r * (gj - k as f64 * xi)))
+                .map(|(xi, gj)| {
+                    let m = xi.abs().max(gj.abs());
+                    if m == 0.0 {
+                        nz(*xi)
+                    } else {
+                        nz(m * (xi / m + r * (gj / m - k as f64 * (xi / m))))
+                    }
+                })
                 .collect();
             if out.iter().any(|v| !v.is_finite()) {
                 return Err(err("social result non-finite"));
@@ -210,12 +237,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "evasion_delta" => {
             check_fields(input, &["t", "t_max", "delta_max", "alpha"])?;
+            let dm = num_or(input, "delta_max", 1.0)?;
+            let alpha = num_or(input, "alpha", 3.0)?;
             let t = input["t"].as_i64().ok_or_else(|| err("t required"))?;
             let t_max = input["t_max"]
                 .as_i64()
                 .ok_or_else(|| err("t_max required"))?;
-            let dm = num_or(input, "delta_max", 1.0)?;
-            let alpha = num_or(input, "alpha", 3.0)?;
+            if t.unsigned_abs() > 9_007_199_254_740_992
+                || t_max.unsigned_abs() > 9_007_199_254_740_992
+            {
+                return Err(err("t/t_max must be exact integers within 2^53"));
+            }
             if t < 0 || t_max <= 0 || dm < 0.0 || alpha < 0.0 {
                 return Err(err("invalid evasion schedule"));
             }
@@ -225,11 +257,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "predator" => {
             check_fields(input, &["x", "delta", "r2", "seed"])?;
-            let x = f64_list(&input["x"])?;
-            if x.len() > 100_000 {
-                return Err(err("dimension exceeds 100000"));
-            }
             let delta = num(input, "delta")?;
+            let x = f64_list(&input["x"])?;
             if x.is_empty() {
                 return Err(err("x must be non-empty"));
             }
@@ -246,12 +275,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "clamp" => {
             check_fields(input, &["x", "lower", "upper"])?;
-            let x = f64_list(&input["x"])?;
-            if x.len() > 100_000 {
-                return Err(err("dimension exceeds 100000"));
-            }
             let lo = num(input, "lower")?;
             let hi = num(input, "upper")?;
+            let x = f64_list(&input["x"])?;
             if x.is_empty() || lo > hi {
                 return Err(err("clamp requires non-empty x and lower <= upper"));
             }
@@ -276,28 +302,28 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "social".to_string(),
                 description: "Social interaction step toward g_best".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["x", "g_best"]}),
+                input_schema: serde_json::json!({"type":"object","required":["x","g_best"],"additionalProperties":false,"properties":{"x":{"type":"array","maxItems":100000},"g_best":{"type":"array","maxItems":100000},"k":{"type":"integer","minimum":1,"maximum":2},"r1":{"type":"number","minimum":0,"maximum":1},"seed":{"type":"integer"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "evasion_delta".to_string(),
                 description: "Exponential evasion schedule".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["t", "t_max"]}),
+                input_schema: serde_json::json!({"type":"object","required":["t","t_max"],"additionalProperties":false,"properties":{"t":{"type":"integer"},"t_max":{"type":"integer"},"delta_max":{"type":"number"},"alpha":{"type":"number"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "predator".to_string(),
                 description: "Predator evasion step".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["x", "delta"]}),
+                input_schema: serde_json::json!({"type":"object","required":["x","delta"],"additionalProperties":false,"properties":{"x":{"type":"array","maxItems":100000},"delta":{"type":"number"},"r2":{"type":"number","minimum":0,"maximum":1},"seed":{"type":"integer"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "clamp".to_string(),
                 description: "Clamp vector to [lower, upper]".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["x", "lower", "upper"]}),
+                input_schema: serde_json::json!({"type":"object","required":["x","lower","upper"],"additionalProperties":false,"properties":{"x":{"type":"array","maxItems":100000},"lower":{"type":"number"},"upper":{"type":"number"}}}),
                 mutation_class: None,
                 required_capability: None,
             },

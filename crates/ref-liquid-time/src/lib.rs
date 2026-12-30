@@ -14,6 +14,20 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
+fn exact_f64(v: &Value) -> Option<f64> {
+    if let Some(u) = v.as_u64() {
+        if u > 9_007_199_254_740_992 {
+            return None;
+        }
+    }
+    if let Some(i) = v.as_i64() {
+        if i.unsigned_abs() > 9_007_199_254_740_992 {
+            return None;
+        }
+    }
+    v.as_f64()
+}
+
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
@@ -33,16 +47,15 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     }
     a.iter()
         .map(|x| {
-            x.as_f64()
+            exact_f64(x)
                 .filter(|f| f.is_finite())
-                .ok_or_else(|| err("finite numbers required"))
+                .ok_or_else(|| err("finite exact numbers required"))
         })
         .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
-        .as_f64()
+    exact_f64(&input[key])
         .filter(|f| f.is_finite())
         .ok_or_else(|| err(format!("{key} required (finite number)")))
 }
@@ -173,11 +186,22 @@ fn step(input: &Value, x: &[f64], inp: &[f64], dt: f64) -> Result<(Vec<f64>, f64
         return Err(err("A must be [hidden]"));
     }
     let f = gate(input, x, inp)?;
+    // Rearranged + scaled: xi*(1-dt*(1/tau+f)) + dt*f*ai, summed with
+    // scaling so cancelling terms that overflow the bracket stay finite.
     let x_new: Vec<f64> = x
         .iter()
         .zip(&f)
         .zip(&a)
-        .map(|((xi, fi), ai)| xi + dt * (-(1.0 / tau + fi) * xi + fi * ai))
+        .map(|((xi, fi), ai)| {
+            let t1 = xi * (1.0 - dt * (1.0 / tau + fi));
+            let t2 = dt * fi * ai;
+            let m = t1.abs().max(t2.abs());
+            if m == 0.0 || !m.is_finite() {
+                t1 + t2
+            } else {
+                m * (t1 / m + t2 / m)
+            }
+        })
         .collect();
     let tau_sys = f.iter().map(|fi| tau / (1.0 + tau * fi)).sum::<f64>() / f.len() as f64;
     if x_new.iter().any(|v| !v.is_finite()) || !tau_sys.is_finite() {
@@ -213,6 +237,26 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 input,
                 &["I_seq", "W", "b", "tau", "A", "dt", "x0", "x", "I"],
             )?; // x/I: legacy step-shaped input, preserved
+                // Legacy x/I are preserved as field names only; mistyped
+                // values are rejected, never silently ignored.
+            for key in ["x", "I"] {
+                if let Some(v) = input.get(key) {
+                    f64_list(v)?;
+                }
+            }
+            // Optional x0 validated before required sequence/params.
+            let x0_early = match input.get("x0") {
+                Some(v) => {
+                    let x0 = f64_list(v).map_err(|_| err("x0 must be a number array"))?;
+                    if let Some(a) = input["A"].as_array() {
+                        if x0.len() != a.len() {
+                            return Err(err("x0 must be [hidden]"));
+                        }
+                    }
+                    Some(x0)
+                }
+                None => None,
+            };
             let dt = num_or(input, "dt", 0.1)?;
             let seq = matrix(&input["I_seq"])?;
             if seq.is_empty() || seq.iter().any(|r| r.is_empty() || r.len() != seq[0].len()) {
@@ -229,8 +273,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if hidden == 0 {
                 return Err(err("A must be non-empty"));
             }
-            let mut x = if input.get("x0").is_some() {
-                let x0 = f64_list(&input["x0"])?;
+            let mut x = if let Some(x0) = x0_early {
                 if x0.len() != hidden {
                     return Err(err("x0 must be [hidden]"));
                 }
@@ -247,9 +290,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             Ok(serde_json::json!({"X": xs, "tau_sys_seq": taus}))
         }
-        "init" => Err(err(
-            "numpy default_rng init not ported; supply explicit W/b/tau/A",
-        )),
+        "init" => {
+            check_fields(input, &[])?;
+            Err(err(
+                "numpy default_rng init not ported; supply explicit W/b/tau/A",
+            ))
+        }
         _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
@@ -267,35 +313,35 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "sigmoid".to_string(),
                 description: "Stable sigmoid".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["x"]}),
+                input_schema: serde_json::json!({"type":"object","required":["x"],"additionalProperties":false,"properties":{"x":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "f".to_string(),
                 description: "Gate f = sigmoid(W[x;I]+b)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["x", "I", "W", "b"]}),
+                input_schema: serde_json::json!({"type":"object","required":["x","I","W","b"],"additionalProperties":false,"properties":{"x":{"type":"array"},"I":{"type":"array"},"W":{"type":"array"},"b":{"type":"array"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "step".to_string(),
                 description: "One Euler LTC step".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["x", "I", "W", "b", "tau", "A"]}),
+                input_schema: serde_json::json!({"type":"object","required":["x","I","W","b","tau","A"],"additionalProperties":false,"properties":{"x":{"type":"array"},"I":{"type":"array"},"W":{"type":"array"},"b":{"type":"array"},"tau":{"type":"number"},"A":{"type":"array"},"dt":{"type":"number"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "forward".to_string(),
                 description: "LTC over input sequence".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["I_seq", "W", "b", "tau", "A"]}),
+                input_schema: serde_json::json!({"type":"object","required":["I_seq","W","b","tau","A"],"additionalProperties":false,"properties":{"I_seq":{"type":"array"},"W":{"type":"array"},"b":{"type":"array"},"tau":{"type":"number"},"A":{"type":"array"},"dt":{"type":"number"},"x0":{"type":"array"},"x":{"type":"array"},"I":{"type":"array"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "init".to_string(),
                 description: "numpy RNG init (rejected)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":[]}),
+                input_schema: serde_json::json!({"type":"object","required":[],"additionalProperties":false,"properties":{}}),
                 mutation_class: None,
                 required_capability: None,
             },
