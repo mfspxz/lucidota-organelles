@@ -20,6 +20,29 @@ use std::sync::Arc;
 fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
+fn check_fields(input: &Value, allowed: &[&str], what: &str) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err(format!("{what}: object required")))?;
+    if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(err(format!("unknown field {k}")));
+    }
+    Ok(())
+}
+fn canonical_name(v: &Value, what: &str) -> Result<String, OrganelleError> {
+    let name = v
+        .as_str()
+        .ok_or_else(|| err(format!("{what}: string required")))?;
+    // Wave62: padded/blank/control names were distinct identities that
+    // bypassed duplicate guards; bound promised chars but counted bytes.
+    if name.trim() != name || name.is_empty() || name.chars().any(|c| c.is_control()) {
+        return Err(err(format!("{what}: canonical name required")));
+    }
+    if name.chars().count() > 256 {
+        return Err(err(format!("{what}: 1..=256 chars required")));
+    }
+    Ok(name.to_string())
+}
 fn prob(v: &Value, what: &str) -> Result<f64, OrganelleError> {
     let x = v
         .as_f64()
@@ -41,16 +64,9 @@ pub fn weight(fields: &Value) -> Result<(f64, Vec<Value>), OrganelleError> {
     let mut rows = Vec::with_capacity(arr.len());
     let mut names = std::collections::BTreeSet::new();
     for f in arr {
-        if !f.is_object() {
-            return Err(err("fields[]: object required"));
-        }
-        let name = f["name"]
-            .as_str()
-            .ok_or_else(|| err("fields[].name: string required"))?;
-        if name.is_empty() || name.len() > 256 {
-            return Err(err("fields[].name: 1..=256 chars required"));
-        }
-        if !names.insert(name.to_string()) {
+        check_fields(f, &["name", "m", "u", "agree"], "fields[]")?;
+        let name = canonical_name(&f["name"], "fields[].name")?;
+        if !names.insert(name.clone()) {
             return Err(err("fields[]: duplicate field name"));
         }
         let m = prob(&f["m"], "fields[].m")?;
@@ -75,9 +91,7 @@ pub fn weight(fields: &Value) -> Result<(f64, Vec<Value>), OrganelleError> {
     Ok((total, rows))
 }
 pub fn score(input: &Value) -> Result<Value, OrganelleError> {
-    if !input.is_object() {
-        return Err(err("input: object required"));
-    }
+    check_fields(input, &["prior_match_prob", "fields"], "input")?;
     let prior = prob(&input["prior_match_prob"], "prior_match_prob")?;
     let (w, rows) = weight(&input["fields"])?;
     let lr = 2f64.powf(w);
@@ -93,9 +107,7 @@ pub fn score(input: &Value) -> Result<Value, OrganelleError> {
     )
 }
 pub fn classify(input: &Value) -> Result<Value, OrganelleError> {
-    if !input.is_object() {
-        return Err(err("input: object required"));
-    }
+    check_fields(input, &["upper", "lower", "pairs"], "input")?;
     let upper = input["upper"]
         .as_f64()
         .ok_or_else(|| err("upper: numeric required"))?;
@@ -113,15 +125,12 @@ pub fn classify(input: &Value) -> Result<Value, OrganelleError> {
     }
     let (mut nm, mut np, mut nn) = (0u64, 0u64, 0u64);
     let mut rows = Vec::with_capacity(pairs.len());
+    let mut ids = std::collections::BTreeSet::new();
     for p in pairs {
-        if !p.is_object() {
-            return Err(err("pairs[]: object required"));
-        }
-        let id = p["id"]
-            .as_str()
-            .ok_or_else(|| err("pairs[].id: string required"))?;
-        if id.is_empty() || id.len() > 256 {
-            return Err(err("pairs[].id: 1..=256 chars required"));
+        check_fields(p, &["id", "fields"], "pairs[]")?;
+        let id = canonical_name(&p["id"], "pairs[].id")?;
+        if !ids.insert(id.clone()) {
+            return Err(err("pairs[]: duplicate pair id"));
         }
         let (w, _) = weight(&p["fields"])?;
         let class = if w >= upper {
@@ -164,7 +173,7 @@ pub fn manifest() -> OrganelleManifest {
                 description:
                     "Total weight, likelihood ratio and posterior match probability for one pair"
                         .to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["prior_match_prob","fields"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["prior_match_prob","fields"],"properties":{"prior_match_prob":{"type":"number"},"fields":{"type":"array","minItems":1,"maxItems":1024,"items":{"type":"object"}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
@@ -173,7 +182,7 @@ pub fn manifest() -> OrganelleManifest {
                 description:
                     "Match/possible/non-match classification of pairs by weight thresholds"
                         .to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["upper","lower","pairs"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["upper","lower","pairs"],"properties":{"upper":{"type":"number"},"lower":{"type":"number"},"pairs":{"type":"array","minItems":1,"maxItems":10000,"items":{"type":"object"}}}}),
                 mutation_class: None,
                 required_capability: None,
             },

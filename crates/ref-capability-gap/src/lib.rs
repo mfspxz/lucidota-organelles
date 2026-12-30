@@ -27,9 +27,23 @@ pub const MAX_ID_CHARS: usize = 256;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+fn check_fields(input: &Value, allowed: &[&str], what: &str) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err(format!("{what}: object required")))?;
+    if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(err(format!("unknown field {k}")));
+    }
+    Ok(())
+}
 
 /// Normalize one capability id. Empty-after-normalization is an error.
 pub fn normalize_id(raw: &str) -> Result<String, OrganelleError> {
+    // Wave62: raw length was unbounded (megabytes of separators scanned
+    // for a short id); 4096 chars is generous over the 256-char output cap.
+    if raw.len() > 16_384 {
+        return Err(err("capability id: raw length at most 16384 bytes"));
+    }
     let mut out = String::with_capacity(raw.len());
     let mut last_dash = true; // suppress leading separator run
     for c in raw.trim().chars() {
@@ -38,7 +52,14 @@ pub fn normalize_id(raw: &str) -> Result<String, OrganelleError> {
             // set hash ambiguous: {"a\nb"} vs {"a", "b"}.
             return Err(err("capability id: control characters rejected"));
         }
-        if matches!(c, '-' | '_' | ' ' | '\t') {
+        if matches!(c, '\u{00ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+        {
+            // Wave62: invisible format chars made ids invisibly distinct.
+            return Err(err("capability id: invisible format characters rejected"));
+        }
+        // Wave62: unicode whitespace (NBSP, em-space) is a separator too;
+        // trim() already treated it as whitespace at the edges.
+        if matches!(c, '-' | '_' | ' ' | '\t') || c.is_whitespace() {
             if !last_dash {
                 out.push('-');
                 last_dash = true;
@@ -140,16 +161,17 @@ fn gap_json(g: &Gap) -> Value {
 }
 
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
-    if !input.is_object() {
-        return Err(err("input: object required"));
-    }
+    // Wave62: unknown op was masked by the shape check; unknown fields
+    // were silently ignored.
     match op {
         "gap" => {
+            check_fields(input, &["required", "available"], "input")?;
             let required = id_list(&input["required"], "required")?;
             let available = id_list(&input["available"], "available")?;
             Ok(gap_json(&gap(&required, &available)))
         }
         "frequency" => {
+            check_fields(input, &["items"], "input")?;
             let items = id_list(&input["items"], "items")?;
             let mut counts: BTreeMap<String, usize> = BTreeMap::new();
             for it in &items {
@@ -178,8 +200,8 @@ pub fn manifest() -> OrganelleManifest {
         version: "1.0.0".to_string(),
         description: "Capability-gap detection: normalized missing-set calculation + frequency counting (open-sable.capability-gap-detection)".to_string(),
         contracts: vec![
-            Contract { op: "gap".to_string(), description: "missing = required - available over normalized ids, with coverage and set hashes".to_string(), input_schema: serde_json::json!({"type":"object","required":["required","available"]}), mutation_class: None, required_capability: None },
-            Contract { op: "frequency".to_string(), description: "frequency counting over normalized ids, count-desc/id-asc deterministic ranking".to_string(), input_schema: serde_json::json!({"type":"object","required":["items"]}), mutation_class: None, required_capability: None },
+            Contract { op: "gap".to_string(), description: "missing = required - available over normalized ids, with coverage and set hashes".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["required","available"],"properties":{"required":{"type":"array","maxItems":10000},"available":{"type":"array","maxItems":10000}}}), mutation_class: None, required_capability: None },
+            Contract { op: "frequency".to_string(), description: "frequency counting over normalized ids, count-desc/id-asc deterministic ranking".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["items"],"properties":{"items":{"type":"array","maxItems":10000}}}), mutation_class: None, required_capability: None },
         ],
         authority: Authority {
             mutation_class: MutationClass::ReadOnly,

@@ -19,8 +19,29 @@ pub const MAX_TEXT_BYTES: usize = 100_000;
 pub const MAX_QUERY_TERMS: usize = 1_000;
 pub const MAX_K1: f64 = 1_000.0;
 pub const MAX_TOP_K: usize = 10_000;
+pub const MAX_QUERY_BYTES: usize = 100_000;
 fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
+}
+fn check_fields(input: &Value, allowed: &[&str], what: &str) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err(format!("{what}: object required")))?;
+    if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(err(format!("unknown field {k}")));
+    }
+    Ok(())
+}
+fn integral_u64(v: &Value, what: &str) -> Result<u64, OrganelleError> {
+    // Wave62: integral floats (2.0) from JSON producers were refused;
+    // non-integral/negative/beyond-exact-range still rejected.
+    if let Some(u) = v.as_u64() {
+        return Ok(u);
+    }
+    match v.as_f64() {
+        Some(x) if x >= 0.0 && x.fract() == 0.0 && x <= 9_007_199_254_740_992.0 => Ok(x as u64),
+        _ => Err(err(format!("{what}: integer required"))),
+    }
 }
 
 pub fn tokenize(text: &str) -> Vec<String> {
@@ -62,6 +83,10 @@ pub fn rank(
     if top_k == 0 || top_k > MAX_TOP_K {
         return Err(err("rank: top_k must be in 1..=10000"));
     }
+    // Wave62: query byte length was unbounded (tokenized fully first).
+    if query.len() > MAX_QUERY_BYTES {
+        return Err(err("rank: query at most 100000 bytes"));
+    }
     let qterms: Vec<String> = {
         let mut seen = BTreeSet::new();
         tokenize(query)
@@ -82,8 +107,14 @@ pub fn rank(
         if id.chars().count() > MAX_ID_CHARS || text.len() > MAX_TEXT_BYTES {
             return Err(err("rank: id at most 256 chars, text at most 100000 bytes"));
         }
-        if id.is_empty() || !ids.insert(id.clone()) {
-            return Err(err(format!("rank: empty/duplicate id {id}")));
+        // Wave62: padded/blank/control ids were distinct identities
+        // bypassing the duplicate-id guard.
+        if id.trim() != id.as_str()
+            || id.is_empty()
+            || id.chars().any(|c| c.is_control())
+            || !ids.insert(id.clone())
+        {
+            return Err(err(format!("rank: empty/duplicate/non-canonical id {id}")));
         }
         let toks = tokenize(text);
         lens.push(toks.len());
@@ -140,16 +171,20 @@ pub fn rank(
     )
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
-    if !input.is_object() {
-        return Err(err("input: object required"));
-    }
+    // Wave62: unknown op masked by shape check; unknown fields ignored;
+    // document cap fired only after cloning every document.
     match op {
         "rank" => {
+            check_fields(input, &["documents", "query", "k1", "b", "top_k"], "input")?;
             let arr = input["documents"]
                 .as_array()
                 .ok_or_else(|| err("documents: array required"))?;
+            if arr.len() > MAX_DOCS {
+                return Err(err("documents: at most 5000 documents"));
+            }
             let mut docs = Vec::new();
             for d in arr {
+                check_fields(d, &["id", "text"], "documents[]")?;
                 docs.push((
                     d["id"]
                         .as_str()
@@ -171,7 +206,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             };
             let top_k = match input.get("top_k") {
                 None => 10usize,
-                Some(v) => v.as_u64().ok_or_else(|| err("top_k: integer required"))? as usize,
+                Some(v) => integral_u64(v, "top_k")? as usize,
             };
             rank(
                 &docs,
@@ -184,12 +219,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             )
         }
         "idf" => {
-            let n = input["doc_count"]
-                .as_u64()
-                .ok_or_else(|| err("doc_count required"))? as usize;
-            let d = input["doc_freq"]
-                .as_u64()
-                .ok_or_else(|| err("doc_freq required"))? as usize;
+            check_fields(input, &["doc_count", "doc_freq"], "input")?;
+            let n = integral_u64(&input["doc_count"], "doc_count")? as usize;
+            let d = integral_u64(&input["doc_freq"], "doc_freq")? as usize;
             Ok(serde_json::json!({"doc_count":n,"doc_freq":d,"idf":idf(n,d)?}))
         }
         _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
@@ -206,14 +238,14 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "rank".to_string(),
                 description: "Rank documents against a query by exact BM25".to_string(),
-                input_schema: serde_json::json!({"type":"object"}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["documents","query"],"properties":{"documents":{"type":"array","maxItems":5000},"query":{"type":"string"},"k1":{"type":"number"},"b":{"type":"number"},"top_k":{"type":"integer"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "idf".to_string(),
                 description: "Non-negative Robertson IDF for doc_count/doc_freq".to_string(),
-                input_schema: serde_json::json!({"type":"object"}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["doc_count","doc_freq"],"properties":{"doc_count":{"type":"integer"},"doc_freq":{"type":"integer"}}}),
                 mutation_class: None,
                 required_capability: None,
             },

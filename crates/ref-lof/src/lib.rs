@@ -15,8 +15,31 @@ use serde_json::Value;
 use std::sync::Arc;
 pub const MAX_POINTS: usize = 2_000;
 pub const MAX_DIM: usize = 1_024;
+/// Wave62: exact O(n^2 * dim) work budget; n=2000 x dim=1024 was
+/// admitted (~4e9 operations) under the separate n/dim caps.
+pub const MAX_WORK: u64 = 16_000_000;
 fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
+}
+fn check_fields(input: &Value, allowed: &[&str], what: &str) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err(format!("{what}: object required")))?;
+    if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(err(format!("unknown field {k}")));
+    }
+    Ok(())
+}
+fn integral_u64(v: &Value, what: &str) -> Result<u64, OrganelleError> {
+    // Wave62: integral floats (2.0) from JSON producers were refused;
+    // non-integral/negative/beyond-exact-range still rejected.
+    if let Some(u) = v.as_u64() {
+        return Ok(u);
+    }
+    match v.as_f64() {
+        Some(x) if x >= 0.0 && x.fract() == 0.0 && x <= 9_007_199_254_740_992.0 => Ok(x as u64),
+        _ => Err(err(format!("{what}: integer required"))),
+    }
 }
 
 pub struct Lof {
@@ -36,11 +59,14 @@ pub fn parse_points(input: &Value) -> Result<(Vec<Vec<f64>>, usize), OrganelleEr
     if arr.len() > MAX_POINTS {
         return Err(err("points: at most 2000 (exact O(n^2))"));
     }
-    let k = input["k"]
-        .as_u64()
-        .ok_or_else(|| err("k: integer required"))? as usize;
+    let k = integral_u64(&input["k"], "k")? as usize;
     if k < 1 || k >= arr.len() {
         return Err(err("k: 1 <= k < n required"));
+    }
+    // Work budget from raw shape, before converting any coordinates.
+    let dim0 = arr[0].as_array().map_or(0, |r| r.len()) as u64;
+    if (arr.len() as u64).pow(2) * dim0 > MAX_WORK {
+        return Err(err("points: work budget n^2*dim at most 16000000 exceeded"));
     }
     let mut pts = Vec::new();
     let mut dim = 0usize;
@@ -111,6 +137,11 @@ pub fn compute(pts: &[Vec<f64>], k: usize) -> Result<Lof, OrganelleError> {
     if dim == 0 || dim > MAX_DIM {
         return Err(err("compute: 1..=1024 dimensions required"));
     }
+    if (n as u64).pow(2) * dim as u64 > MAX_WORK {
+        return Err(err(
+            "compute: work budget n^2*dim at most 16000000 exceeded",
+        ));
+    }
     for p in pts {
         if p.len() != dim || p.iter().any(|x| !x.is_finite()) {
             return Err(err("compute: uniform finite points required"));
@@ -172,6 +203,7 @@ pub fn compute(pts: &[Vec<f64>], k: usize) -> Result<Lof, OrganelleError> {
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "score" => {
+            check_fields(input, &["points", "k"], "input")?;
             let (pts, k) = parse_points(input)?;
             let r = compute(&pts, k)?;
             let mut rows: Vec<Value> = (0..pts.len())
@@ -193,14 +225,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "max_lof": rows[0]["lof"], "max_index": rows[0]["index"]}))
         }
         "explain" => {
+            check_fields(input, &["points", "k", "index"], "input")?;
+            // Wave62: index was validated only after the full compute,
+            // so compute errors masked a bad index.
+            let i = integral_u64(&input["index"], "index")? as usize;
             let (pts, k) = parse_points(input)?;
-            let r = compute(&pts, k)?;
-            let i = input["index"]
-                .as_u64()
-                .ok_or_else(|| err("index: integer required"))? as usize;
             if i >= pts.len() {
                 return Err(err("index: out of range"));
             }
+            let r = compute(&pts, k)?;
             let nb: Vec<Value> = r.neighbors[i]
                 .iter()
                 .map(|&o| {
@@ -228,14 +261,14 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "score".to_string(),
                 description: "LOF score for every point".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["points","k"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["points","k"],"properties":{"points":{"type":"array","maxItems":2000},"k":{"type":"integer"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "explain".to_string(),
                 description: "Neighbor/reachability breakdown for one point".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["points","k","index"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["points","k","index"],"properties":{"points":{"type":"array","maxItems":2000},"k":{"type":"integer"},"index":{"type":"integer"}}}),
                 mutation_class: None,
                 required_capability: None,
             },

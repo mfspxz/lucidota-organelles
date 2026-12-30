@@ -18,8 +18,31 @@ use serde_json::Value;
 use std::sync::Arc;
 pub const MAX_DIM: usize = 1_024;
 pub const MAX_WORK: u64 = 2_000_000; // trees * n scoring budget
+/// Wave62: total input cells cap; n x dim was unbounded for conversion
+/// (1e6 x 1024 admitted) under the separate n/dim caps.
+pub const MAX_CELLS: u64 = 1_000_000;
 fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
+}
+fn check_fields(input: &Value, allowed: &[&str], what: &str) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err(format!("{what}: object required")))?;
+    if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(err(format!("unknown field {k}")));
+    }
+    Ok(())
+}
+fn integral_u64(v: &Value, what: &str) -> Result<u64, OrganelleError> {
+    // Wave62: integral floats (2.0) from JSON producers were refused;
+    // non-integral/negative/beyond-exact-range still rejected.
+    if let Some(u) = v.as_u64() {
+        return Ok(u);
+    }
+    match v.as_f64() {
+        Some(x) if x >= 0.0 && x.fract() == 0.0 && x <= 9_007_199_254_740_992.0 => Ok(x as u64),
+        _ => Err(err(format!("{what}: integer required"))),
+    }
 }
 
 /// c(n): average path length of unsuccessful search in a BST of n keys.
@@ -149,17 +172,26 @@ pub fn parse_points(input: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
     Ok(pts)
 }
 pub fn score(input: &Value) -> Result<Value, OrganelleError> {
-    let pts = parse_points(input)?;
-    let n = pts.len();
+    // Wave62: unknown fields silently defaulted (typo'd "sed"); optionals
+    // and the work budget were validated only after converting every
+    // point, so point-shape errors masked them.
+    check_fields(input, &["points", "trees", "subsample", "seed"], "input")?;
+    let raw = input["points"]
+        .as_array()
+        .ok_or_else(|| err("points: array required"))?;
+    if raw.len() < 2 {
+        return Err(err("points: at least 2 required"));
+    }
+    if raw.len() > 1_000_000 {
+        return Err(err("points: at most 1000000"));
+    }
+    let n = raw.len();
     // Absent optionals keep defaults; present-mistyped are rejected,
     // never silently defaulted.
     let opt_u64 = |key: &str| -> Result<Option<u64>, OrganelleError> {
         match input.get(key) {
             None => Ok(None),
-            Some(v) => v
-                .as_u64()
-                .map(Some)
-                .ok_or_else(|| err(format!("{key}: integer required"))),
+            Some(v) => integral_u64(v, key).map(Some),
         }
     };
     let trees = opt_u64("trees")?.unwrap_or(100);
@@ -177,6 +209,11 @@ pub fn score(input: &Value) -> Result<Value, OrganelleError> {
     if seed == 0 {
         return Err(err("seed: non-zero required (xorshift fixed point)"));
     }
+    let dim0 = raw[0].as_array().map_or(0, |r| r.len()) as u64;
+    if n as u64 * dim0 > MAX_CELLS {
+        return Err(err("points: cells budget n*dim at most 1000000 exceeded"));
+    }
+    let pts = parse_points(input)?;
     let limit = (psi as f64).log2().ceil() as usize;
     let mut rng = Rng(seed);
     let mut total = vec![0.0f64; n];
@@ -225,9 +262,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "score" => score(input),
         "c_factor" => {
-            let n = input["n"]
-                .as_u64()
-                .ok_or_else(|| err("n: integer required"))? as usize;
+            check_fields(input, &["n"], "input")?;
+            let n = integral_u64(&input["n"], "n")? as usize;
             if n > 10_000_000 {
                 return Err(err("n: at most 10000000"));
             }
@@ -248,14 +284,14 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "score".to_string(),
                 description: "Anomaly scores s=2^(-E[h]/c(psi)) for points".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["points"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["points"],"properties":{"points":{"type":"array"},"trees":{"type":"integer"},"subsample":{"type":"integer"},"seed":{"type":"integer"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "c_factor".to_string(),
                 description: "c(n)=2H(n-1)-2(n-1)/n average BST path length".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["n"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n"],"properties":{"n":{"type":"integer"}}}),
                 mutation_class: None,
                 required_capability: None,
             },

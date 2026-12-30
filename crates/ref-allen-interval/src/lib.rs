@@ -16,6 +16,15 @@ use std::sync::Arc;
 fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
+fn check_fields(input: &Value, allowed: &[&str], what: &str) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err(format!("{what}: object required")))?;
+    if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(err(format!("unknown field {k}")));
+    }
+    Ok(())
+}
 
 pub const RELATIONS: [&str; 13] = [
     "before",
@@ -157,15 +166,16 @@ fn interval(v: &Value, key: &str) -> Result<(f64, f64), OrganelleError> {
     Ok((endpoint(&a[0], 0)?, endpoint(&a[1], 1)?))
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
-    if !input.is_object() {
-        return Err(err("input: object required"));
-    }
+    // Wave62: unknown op was masked by the shape check; unknown fields
+    // were silently ignored.
     match op {
         "relate" => {
+            check_fields(input, &["a", "b"], "input")?;
             let r = relate(interval(input, "a")?, interval(input, "b")?)?;
             Ok(serde_json::json!({"relation":r,"inverse":inverse(r).unwrap()}))
         }
         "compose" => {
+            check_fields(input, &["first", "second"], "input")?;
             let r1 = input["first"]
                 .as_str()
                 .ok_or_else(|| err("first required"))?;
@@ -188,7 +198,7 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "relate".to_string(),
                 description: "Relation of interval a to interval b".to_string(),
-                input_schema: serde_json::json!({"type":"object"}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"array","minItems":2,"maxItems":2},"b":{"type":"array","minItems":2,"maxItems":2}}}),
                 mutation_class: None,
                 required_capability: None,
             },
@@ -197,7 +207,7 @@ pub fn manifest() -> OrganelleManifest {
                 description:
                     "Possible relations for first then second (exact order-type enumeration)"
                         .to_string(),
-                input_schema: serde_json::json!({"type":"object"}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["first","second"],"properties":{"first":{"type":"string"},"second":{"type":"string"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
