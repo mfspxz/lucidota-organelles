@@ -23,12 +23,26 @@ use std::sync::Arc;
 fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
+
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let o = input
+        .as_object()
+        .ok_or_else(|| err("input object required"))?;
+    for k in o.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
 fn node(v: &Value, what: &str) -> Result<String, OrganelleError> {
     let s = v
         .as_str()
         .ok_or_else(|| err(format!("{what}: string required")))?;
-    if s.is_empty() {
-        return Err(err(format!("{what}: non-empty required")));
+    if s.is_empty() || s.trim() != s || s.len() > 1_000_000 {
+        return Err(err(format!(
+            "{what}: non-blank, unpadded, <=1000000 chars required"
+        )));
     }
     Ok(s.to_string())
 }
@@ -40,17 +54,24 @@ fn parse_graph(input: &Value) -> Result<Graph, OrganelleError> {
     let edges = input["edges"]
         .as_array()
         .ok_or_else(|| err("edges: array required"))?;
-    if edges.is_empty() {
-        return Err(err("edges: non-empty required"));
+    if edges.is_empty() || edges.len() > 100_000 {
+        return Err(err("edges: 1..=100000 required"));
     }
     let mut set: BTreeSet<String> = BTreeSet::new();
     if let Some(ns) = input.get("nodes") {
-        for n in ns.as_array().ok_or_else(|| err("nodes: array required"))? {
-            set.insert(node(n, "nodes[]")?);
+        let ns = ns.as_array().ok_or_else(|| err("nodes: array required"))?;
+        if ns.len() > 100_000 {
+            return Err(err("nodes: <=100000 required"));
+        }
+        for n in ns {
+            if !set.insert(node(n, "nodes[]")?) {
+                return Err(err("nodes[]: duplicates not allowed"));
+            }
         }
     }
     let mut wmap: BTreeMap<(String, String), f64> = BTreeMap::new();
     for e in edges {
+        check_fields(e, &["from", "to", "weight"])?;
         let f = node(&e["from"], "edges[].from")?;
         let t = node(&e["to"], "edges[].to")?;
         if f == t {
@@ -70,7 +91,14 @@ fn parse_graph(input: &Value) -> Result<Graph, OrganelleError> {
         };
         set.insert(f.clone());
         set.insert(t.clone());
-        *wmap.entry((f, t)).or_insert(0.0) += w;
+        let summed = wmap.entry((f, t)).or_insert(0.0);
+        *summed += w;
+        if !summed.is_finite() {
+            return Err(err("edges[]: summed weight overflow"));
+        }
+    }
+    if set.len() > 100_000 {
+        return Err(err("nodes: <=100000 required"));
     }
     let nodes: Vec<String> = set.into_iter().collect();
     let idx: BTreeMap<String, usize> = nodes
@@ -113,35 +141,51 @@ fn apply_a(g: &Graph, x: &[f64]) -> Vec<f64> {
     y
 }
 fn norm(x: &[f64]) -> f64 {
-    x.iter().map(|v| v * v).sum::<f64>().sqrt()
+    let m = x.iter().map(|v| v.abs()).fold(0.0, f64::max);
+    if m == 0.0 || !m.is_finite() {
+        return m;
+    }
+    m * x.iter().map(|v| (v / m) * (v / m)).sum::<f64>().sqrt()
 }
 /// sigma_max via power iteration on A^T A. Returns (sigma, iters, converged).
 fn sigma_max(g: &Graph) -> (f64, usize, bool) {
     let n = g.nodes.len();
     let mut x = vec![1.0 / (n as f64).sqrt(); n];
-    let (mut lam, mut converged) = (0.0, false);
+    let (mut sigma, mut converged) = (0.0, false);
     for i in 1..=10000 {
-        let y = apply_at(g, &apply_a(g, &x));
-        let ny = norm(&y);
-        if ny == 0.0 {
+        // Staged scaling: sigma = sqrt(||A x|| * ||A^T (A x/||A x||)||),
+        // so neither A^T A nor lambda_max = sigma^2 need overflow.
+        let y1 = apply_a(g, &x);
+        let s1 = norm(&y1);
+        if s1 == 0.0 {
             return (0.0, i, true);
         }
-        let new_lam = ny; // x unit => ||A^T A x|| -> lambda_max
-        x = y.iter().map(|v| v / ny).collect();
-        if (new_lam - lam).abs() < 1e-13 * new_lam.max(1.0) {
-            lam = new_lam;
-            converged = true;
-            return (lam.sqrt(), i, converged);
+        let u: Vec<f64> = y1.iter().map(|v| v / s1).collect();
+        let y2 = apply_at(g, &u);
+        let s2 = norm(&y2);
+        if s2 == 0.0 {
+            return (0.0, i, true);
         }
-        lam = new_lam;
+        let new_sigma = s1.sqrt() * s2.sqrt();
+        x = y2.iter().map(|v| v / s2).collect();
+        if (new_sigma - sigma).abs() < 1e-13 * new_sigma.max(1.0) {
+            sigma = new_sigma;
+            converged = true;
+            return (sigma, i, converged);
+        }
+        sigma = new_sigma;
     }
-    (lam.sqrt(), 10000, converged)
+    (sigma, 10000, converged)
 }
 pub fn centrality(input: &Value) -> Result<Value, OrganelleError> {
+    check_fields(input, &["edges", "nodes", "alpha", "beta"])?;
     let g = parse_graph(input)?;
     let alpha = positive(input, "alpha", 0.1)?;
     let beta = positive(input, "beta", 1.0)?;
     let (sigma, _, _) = sigma_max(&g);
+    if !sigma.is_finite() {
+        return Err(err("sigma_max non-finite"));
+    }
     if alpha * sigma >= 1.0 {
         return Err(err(format!(
             "alpha={alpha} rejected: alpha*sigma_max(A)={:.6} >= 1 (sufficient bound; \
@@ -166,6 +210,9 @@ pub fn centrality(input: &Value) -> Result<Value, OrganelleError> {
             break;
         }
     }
+    if x.iter().any(|v| !v.is_finite()) || !residual.is_finite() {
+        return Err(err("centrality result non-finite"));
+    }
     let mut rows: Vec<Value> = g
         .nodes
         .iter()
@@ -187,6 +234,11 @@ pub fn centrality(input: &Value) -> Result<Value, OrganelleError> {
     )
 }
 pub fn spectral_radius(input: &Value) -> Result<Value, OrganelleError> {
+    // alpha/beta accepted (existing callers pass the centrality input
+    // shape) but validated, never silently ignored when mistyped.
+    check_fields(input, &["edges", "nodes", "alpha", "beta"])?;
+    let _ = positive(input, "alpha", 0.1)?;
+    let _ = positive(input, "beta", 1.0)?;
     let g = parse_graph(input)?;
     let n = g.nodes.len();
     let mut x = vec![1.0 / (n as f64).sqrt(); n];
@@ -209,6 +261,9 @@ pub fn spectral_radius(input: &Value) -> Result<Value, OrganelleError> {
         rho = ny;
     }
     let (sigma, _, _) = sigma_max(&g);
+    if !rho.is_finite() || !sigma.is_finite() {
+        return Err(err("spectral result non-finite"));
+    }
     Ok(
         serde_json::json!({"spectral_radius": rho, "converged": converged,
         "iterations": iter, "sigma_max": sigma,

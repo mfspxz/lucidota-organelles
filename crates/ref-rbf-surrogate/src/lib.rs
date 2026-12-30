@@ -15,9 +15,11 @@ fn err(msg: impl Into<String>) -> OrganelleError {
 }
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("number array required"))?
-        .iter()
+    let a = v.as_array().ok_or_else(|| err("number array required"))?;
+    if a.len() > 100_000 {
+        return Err(err("number array: <=100000 required"));
+    }
+    a.iter()
         .map(|x| {
             x.as_f64()
                 .filter(|f| f.is_finite())
@@ -51,11 +53,16 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 
 #[allow(dead_code)]
 fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
-    v.as_array()
+    let rows: Vec<Vec<f64>> = v
+        .as_array()
         .ok_or_else(|| err("matrix (array of number arrays) required"))?
         .iter()
         .map(f64_list)
-        .collect()
+        .collect::<Result<_, _>>()?;
+    if rows.iter().map(|r| r.len()).sum::<usize>() > 100_000 {
+        return Err(err("matrix: <=100000 elements required"));
+    }
+    Ok(rows)
 }
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
@@ -77,6 +84,24 @@ fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
         .ok_or_else(|| err(format!("{key} required (string)")))
 }
 
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let o = input
+        .as_object()
+        .ok_or_else(|| err("input object required"))?;
+    for k in o.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn norm0(x: f64) -> f64 {
+    if x == 0.0 {
+        0.0
+    } else {
+        x
+    }
+}
 fn gaussian(r: f64, eps: f64) -> f64 {
     (-((eps * r) * (eps * r))).exp()
 }
@@ -84,14 +109,25 @@ fn euclidean(a: &[f64], b: &[f64]) -> Result<f64, OrganelleError> {
     if a.is_empty() || a.len() != b.len() {
         return Err(err("vectors must be non-empty with same dimension"));
     }
-    Ok(a.iter()
-        .zip(b)
-        .map(|(x, y)| (x - y) * (x - y))
-        .sum::<f64>()
-        .sqrt())
+    let diffs: Vec<f64> = a.iter().zip(b).map(|(x, y)| x - y).collect();
+    if diffs.iter().any(|d| !d.is_finite()) {
+        return Err(err("euclidean distance overflow"));
+    }
+    let m = diffs.iter().map(|d| d.abs()).fold(0.0, f64::max);
+    if m == 0.0 {
+        return Ok(0.0);
+    }
+    let d = m * diffs.iter().map(|x| (x / m) * (x / m)).sum::<f64>().sqrt();
+    if !d.is_finite() {
+        return Err(err("euclidean distance overflow"));
+    }
+    Ok(d)
 }
 fn solve_linear(a: &[Vec<f64>], b: &[f64]) -> Result<Vec<f64>, OrganelleError> {
     let n = b.len();
+    if (n as u128).pow(3) > 10_000_000 {
+        return Err(err("solve_linear: work cap exceeded"));
+    }
     if n == 0 || a.len() != n || a.iter().any(|r| r.len() != n) {
         return Err(err(
             "solve_linear requires a non-empty square matrix matching b",
@@ -133,7 +169,11 @@ fn solve_linear(a: &[Vec<f64>], b: &[f64]) -> Result<Vec<f64>, OrganelleError> {
             }
         }
     }
-    Ok(m.iter().map(|row| *row.last().unwrap()).collect())
+    let x: Vec<f64> = m.iter().map(|row| norm0(*row.last().unwrap())).collect();
+    if x.iter().any(|v| !v.is_finite()) {
+        return Err(err("solve_linear: solution non-finite"));
+    }
+    Ok(x)
 }
 type Fit = (Vec<Vec<f64>>, Vec<f64>, f64);
 fn fit(input: &Value) -> Result<Fit, OrganelleError> {
@@ -176,6 +216,7 @@ fn predict(centers: &[Vec<f64>], w: &[f64], eps: f64, x: &[f64]) -> Result<f64, 
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "gaussian" => {
+            check_fields(input, &["r", "epsilon"])?;
             let r = num(input, "r")?;
             let eps = num_or(input, "epsilon", 1.0)?;
             if r < 0.0 {
@@ -186,28 +227,60 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             Ok(serde_json::json!({"value": gaussian(r, eps)}))
         }
-        "euclidean" => Ok(serde_json::json!({"distance":
-            euclidean(&f64_list(&input["a"])?, &f64_list(&input["b"])?)?})),
-        "solve_linear" => Ok(serde_json::json!({"x":
-            solve_linear(&matrix(&input["a"])?, &f64_list(&input["b"])?)?})),
+        "euclidean" => {
+            check_fields(input, &["a", "b"])?;
+            Ok(serde_json::json!({"distance":
+            euclidean(&f64_list(&input["a"])?, &f64_list(&input["b"])?)?}))
+        }
+        "solve_linear" => {
+            check_fields(input, &["a", "b"])?;
+            Ok(serde_json::json!({"x":
+            solve_linear(&matrix(&input["a"])?, &f64_list(&input["b"])?)?}))
+        }
         "fit_predict" => {
+            check_fields(input, &["points", "values", "queries", "epsilon", "ridge"])?;
             let (centers, w, eps) = fit(input)?;
             let queries = matrix(&input["queries"])?;
             if queries.is_empty() {
                 return Err(err("queries required"));
             }
+            if (queries.len() as u128) * (centers.len() as u128) * (centers[0].len() as u128)
+                > 10_000_000
+            {
+                return Err(err("fit_predict: work cap exceeded"));
+            }
             let mut preds = Vec::new();
             for q in queries {
-                preds.push(predict(&centers, &w, eps, &q)?);
+                let p = predict(&centers, &w, eps, &q)?;
+                if !p.is_finite() {
+                    return Err(err("prediction non-finite"));
+                }
+                preds.push(norm0(p));
             }
             Ok(serde_json::json!({"weights": w, "epsilon": eps,
                 "predictions": preds}))
         }
         "grid_search" => {
+            check_fields(
+                input,
+                &[
+                    "points",
+                    "values",
+                    "candidates",
+                    "epsilon",
+                    "ridge",
+                    "minimize",
+                ],
+            )?;
             let (centers, w, eps) = fit(input)?;
             let cands = matrix(&input["candidates"])?;
             if cands.is_empty() {
                 return Err(err("candidates required"));
+            }
+            if (cands.len() as u128) * (centers.len() as u128) * (centers[0].len() as u128)
+                > 10_000_000
+            {
+                return Err(err("grid_search: work cap exceeded"));
             }
             let minimize = match input.get("minimize") {
                 None => true,
@@ -218,6 +291,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let mut best: Option<(Vec<f64>, f64)> = None;
             for c in cands {
                 let s = predict(&centers, &w, eps, &c)?;
+                if !s.is_finite() {
+                    return Err(err("prediction non-finite"));
+                }
+                let s = norm0(s);
                 // Python min/max: first extremum wins ties.
                 let better = match &best {
                     None => true,
@@ -236,7 +313,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let (point, value) = best.unwrap();
             Ok(serde_json::json!({"point": point, "value": value, "weights": w}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

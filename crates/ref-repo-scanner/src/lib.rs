@@ -75,6 +75,17 @@ fn sha256_hex(b: &[u8]) -> String {
         .collect()
 }
 
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let o = input
+        .as_object()
+        .ok_or_else(|| err("input object required"))?;
+    for k in o.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
 fn pos_int(input: &Value, key: &str) -> Result<u64, OrganelleError> {
     input[key]
         .as_u64()
@@ -90,11 +101,23 @@ fn nonneg_int(v: &Value, what: &str) -> Result<u64, OrganelleError> {
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "sliding_window" => {
+            check_fields(input, &["text", "window", "step"])?;
             let text = text_of(input, "text")?;
             let window = pos_int(input, "window")? as usize;
             let step = pos_int(input, "step")? as usize;
             let chars: Vec<char> = text.chars().collect();
             let total = chars.len();
+            if total > 1_000_000 {
+                return Err(err("text: <=1000000 chars required"));
+            }
+            if total > 0 {
+                let windows = (total - 1) / step + 1;
+                if windows > 100_000
+                    || (windows as u128) * (window.min(total) as u128) > 100_000_000
+                {
+                    return Err(err("sliding_window: chunk/work cap exceeded"));
+                }
+            }
             let mut seen = std::collections::HashSet::new();
             let mut chunks = Vec::new();
             let (mut pos, mut cid, mut skipped) = (0usize, 0usize, 0usize);
@@ -127,6 +150,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"chunks":chunks,"skipped_duplicates":skipped}))
         }
         "char_to_file_line" => {
+            check_fields(input, &["char_pos", "geometry"])?;
             let pos = nonneg_int(&input["char_pos"], "char_pos")?;
             let geo = input["geometry"]
                 .as_array()
@@ -134,14 +158,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // Validate the sorted, non-overlapping, end-exclusive spans the
             // binary search assumes; malformed geometry used to silently
             // resolve to the wrong file or "unknown".
+            if geo.len() > 100_000 {
+                return Err(err("geometry: <=100000 entries required"));
+            }
             let mut spans: Vec<(u64, u64, String, u64)> = Vec::new();
             for g in geo {
-                if !g.is_object() {
-                    return Err(err("geometry entry object required"));
-                }
+                check_fields(g, &["file", "char_start", "char_end", "line_count"])?;
                 let file = g["file"]
                     .as_str()
-                    .filter(|s| !s.trim().is_empty())
+                    .filter(|s| !s.trim().is_empty() && s.trim() == *s)
                     .ok_or_else(|| err("geometry file required (string)"))?;
                 let start = nonneg_int(&g["char_start"], "char_start")?;
                 let end = nonneg_int(&g["char_end"], "char_end")?;
@@ -165,7 +190,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 } else if pos >= *e {
                     lo = mid as isize + 1;
                 } else {
-                    let line = ((pos - s) as f64 / (e - s) as f64 * *lines as f64) as i64 + 1;
+                    let line = ((pos - s) as u128 * *lines as u128 / (e - s) as u128 + 1) as u64;
                     return Ok(serde_json::json!({"file":file,"line":line}));
                 }
             }
@@ -221,9 +246,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 ".cache",
                 ".mypy_cache",
             ];
+            check_fields(input, &["paths"])?;
             let paths = str_list(&input["paths"])?;
-            if paths.iter().any(|p| p.trim().is_empty()) {
-                return Err(err("paths must be non-blank strings"));
+            if paths.len() > 100_000
+                || paths.iter().any(|p| {
+                    p.trim().is_empty()
+                        || p.trim() != p
+                        || p.split(['/', '\\']).any(|c| c.trim() != c)
+                })
+            {
+                return Err(err("paths must be <=100000 non-blank unpadded strings"));
             }
             let kept: Vec<String> = paths
                 .iter()
@@ -236,12 +268,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .collect();
             Ok(serde_json::json!({"kept":kept,"skipped":paths.len()-kept.len()}))
         }
-        "defaults" => Ok(
-            serde_json::json!({"default_model":"llama-3.3-70b-versatile",
+        "defaults" => {
+            check_fields(input, &[])?;
+            Ok(
+                serde_json::json!({"default_model":"llama-3.3-70b-versatile",
    "default_window":12000,"default_step":8000,"default_concurrent":40,
    "modes":["security","review","algo","custom"]}),
-        ),
-        _ => Err(err(format!("unknown op {op}"))),
+            )
+        }
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

@@ -160,12 +160,43 @@ fn py_json_sorted_compact(v: &Value) -> String {
         }
     }
 }
+
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let o = input
+        .as_object()
+        .ok_or_else(|| err("input object required"))?;
+    for k in o.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn check_batch(v: &Value) -> Result<(), OrganelleError> {
+    let mut stack = vec![(v, 0usize)];
+    let mut nodes = 0usize;
+    while let Some((cur, depth)) = stack.pop() {
+        nodes += 1;
+        if depth > 100 || nodes > 100_000 {
+            return Err(err("batch: nesting/node cap exceeded"));
+        }
+        match cur {
+            Value::Array(a) => stack.extend(a.iter().map(|x| (x, depth + 1))),
+            Value::Object(o) => stack.extend(o.values().map(|x| (x, depth + 1))),
+            Value::String(s) if s.len() > 1_000_000 => {
+                return Err(err("batch: string cap exceeded"));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
 fn opt_str<'a>(input: &'a Value, key: &str, default: &'a str) -> Result<&'a str, OrganelleError> {
     match input.get(key) {
         None => Ok(default),
         Some(v) => v
             .as_str()
-            .filter(|t| !t.is_empty())
+            .filter(|t| !t.is_empty() && t.trim() == *t)
             .ok_or_else(|| err(format!("{key} must be a non-empty string"))),
     }
 }
@@ -187,9 +218,13 @@ fn opt_int(
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "plan" => {
+            check_fields(input, &["batches", "max_cloud_workers"])?;
             let batches = input["batches"]
                 .as_array()
                 .ok_or_else(|| err("batches array required"))?;
+            if batches.len() > 100_000 {
+                return Err(err("batches: <=100000 required"));
+            }
             if batches.iter().any(|b| !b.is_object()) {
                 return Err(err("each batch must be an object"));
             }
@@ -199,6 +234,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "selected_workers": selected, "batches": batches}))
         }
         "command" => {
+            check_fields(
+                input,
+                &["batch", "python", "model", "max_tokens", "execute"],
+            )?;
+            check_batch(&input["batch"])?;
             if !input["batch"].is_object() {
                 return Err(err("batch object required"));
             }
@@ -229,11 +269,28 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "env_setdefault": {"GROQ_LOAD_DOTENV": "1"}}))
         }
         "parse_launch" => {
+            check_fields(
+                input,
+                &[
+                    "stdout",
+                    "stderr",
+                    "returncode",
+                    "elapsed_ms",
+                    "batch_size",
+                    "subreceipt",
+                ],
+            )?;
             let stdout = text_of(input, "stdout")?;
+            if stdout.len() > 1_000_000 {
+                return Err(err("stdout: <=1000000 chars required"));
+            }
             let stderr = match input.get("stderr") {
                 None => "",
                 Some(v) => v.as_str().ok_or_else(|| err("stderr must be a string"))?,
             };
+            if stderr.len() > 1_000_000 {
+                return Err(err("stderr: <=1000000 chars required"));
+            }
             let returncode = opt_int(input, "returncode", 124, -1_000_000, 1_000_000)?;
             if let Some(v) = input.get("elapsed_ms") {
                 if v.as_f64().filter(|f| f.is_finite() && *f >= 0.0).is_none() {
@@ -250,23 +307,44 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .find(|l| l.starts_with("REPORT_PATH="))
                 .map(|l| l.split_once('=').unwrap().1.trim().to_string())
                 .unwrap_or_default();
+            // Validate a present subreceipt even without REPORT_PATH;
+            // mistyped values used to be silently dropped there.
+            let validated = match input.get("subreceipt") {
+                None => None,
+                Some(sr) => {
+                    if !sr.is_object() {
+                        return Err(err("subreceipt must be an object"));
+                    }
+                    let mut bl: Vec<Value> = Vec::new();
+                    if let Some(b) = sr.get("blockers") {
+                        let arr = b
+                            .as_array()
+                            .ok_or_else(|| err("blockers must be an array"))?;
+                        if arr.len() > 100_000
+                            || arr.iter().any(|x| {
+                                x.as_str()
+                                    .map(|s| s.is_empty() || s.trim() != s)
+                                    .unwrap_or(true)
+                            })
+                        {
+                            return Err(err(
+                                "blockers must be <=100000 non-blank unpadded strings",
+                            ));
+                        }
+                        bl.extend(arr.iter().cloned());
+                    }
+                    Some((sr.clone(), bl))
+                }
+            };
             let mut blockers: Vec<Value> = Vec::new();
             let mut subreceipt = serde_json::json!({});
             if !report_path.is_empty() {
-                match input.get("subreceipt") {
-                    Some(sr) if sr.is_object() => {
-                        subreceipt = sr.clone();
-                        if let Some(b) = sr.get("blockers") {
-                            let arr = b
-                                .as_array()
-                                .ok_or_else(|| err("blockers must be an array"))?;
-                            if arr.iter().any(|x| !x.is_string()) {
-                                return Err(err("blockers must be strings"));
-                            }
-                            blockers.extend(arr.iter().cloned());
-                        }
+                match validated {
+                    Some((sr, bl)) => {
+                        subreceipt = sr;
+                        blockers = bl;
                     }
-                    _ => blockers.push(Value::String("subreceipt_parse_failed".into())),
+                    None => blockers.push(Value::String("subreceipt_parse_failed".into())),
                 }
             }
             let tail = |s: &str| -> String {
@@ -281,7 +359,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "stdout_tail": tail(&stdout), "stderr_tail": tail(stderr),
                 "batch_size": input["batch_size"]}))
         }
-        _ => Err(err(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
     }
 }
 

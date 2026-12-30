@@ -21,6 +21,18 @@ use std::sync::Arc;
 fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
+
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let o = input
+        .as_object()
+        .ok_or_else(|| err("input object required"))?;
+    for k in o.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
 fn pos(v: &Value, what: &str) -> Result<f64, OrganelleError> {
     let x = v
         .as_f64()
@@ -46,14 +58,14 @@ fn count(v: &Value, what: &str) -> Result<u64, OrganelleError> {
 /// Lanczos log-gamma (g=7, 9 coefficients), reflection below 0.5.
 pub fn lgamma(x: f64) -> f64 {
     const C: [f64; 9] = [
-        0.99999999999980993,
+        0.9999999999998099,
         676.5203681218851,
         -1259.1392167224028,
-        771.32342877765313,
-        -176.61502916214059,
+        771.3234287776531,
+        -176.6150291621406,
         12.507343278686905,
         -0.13857109526572012,
-        9.9843695780195716e-6,
+        9.984369578019572e-6,
         1.5056327351493116e-7,
     ];
     if x < 0.5 {
@@ -129,6 +141,7 @@ pub fn beta_quantile(p: f64, a: f64, b: f64) -> f64 {
     0.5 * (lo + hi)
 }
 pub fn posterior(input: &Value) -> Result<Value, OrganelleError> {
+    check_fields(input, &["alpha", "beta", "matches", "nonmatches", "level"])?;
     let a0 = pos(&input["alpha"], "alpha")?;
     let b0 = pos(&input["beta"], "beta")?;
     let m = count(&input["matches"], "matches")? as f64;
@@ -138,9 +151,24 @@ pub fn posterior(input: &Value) -> Result<Value, OrganelleError> {
         None => 0.95,
     };
     let (a, b) = (a0 + m, b0 + n);
+    if !(a.is_finite() && b.is_finite() && (a + b).is_finite()) || a > 1e15 || b > 1e15 {
+        return Err(err(
+            "posterior parameters too large (finite <=1e15 required)",
+        ));
+    }
     let mean = a / (a + b);
     let var = a * b / ((a + b).powi(2) * (a + b + 1.0));
     let tail = (1.0 - level) / 2.0;
+    let ci = [beta_quantile(tail, a, b), beta_quantile(1.0 - tail, a, b)];
+    let median = beta_quantile(0.5, a, b);
+    if !(mean.is_finite()
+        && var.is_finite()
+        && median.is_finite()
+        && ci.iter().all(|x| x.is_finite() && (0.0..=1.0).contains(x))
+        && ci[0] <= ci[1])
+    {
+        return Err(err("posterior result non-finite"));
+    }
     Ok(serde_json::json!({"prior_alpha": a0, "prior_beta": b0,
         "matches": m, "nonmatches": n,
         "posterior_alpha": a, "posterior_beta": b,
@@ -148,27 +176,33 @@ pub fn posterior(input: &Value) -> Result<Value, OrganelleError> {
         "posterior_mode": if a > 1.0 && b > 1.0 { serde_json::json!((a - 1.0) / (a + b - 2.0)) } else { Value::Null },
         "posterior_variance": var, "posterior_sd": var.sqrt(),
         "level": level,
-        "credible_interval": [beta_quantile(tail, a, b), beta_quantile(1.0 - tail, a, b)],
-        "median": beta_quantile(0.5, a, b),
+        "credible_interval": ci,
+        "median": median,
         "scope": "exact Beta-Bernoulli conjugate core; not the full partition-prior MCMC sampler"}))
 }
 pub fn evidence(input: &Value) -> Result<Value, OrganelleError> {
+    check_fields(
+        input,
+        &["alpha", "beta", "fields", "trials", "batch_matches"],
+    )?;
     let a = pos(&input["alpha"], "alpha")?;
     let b = pos(&input["beta"], "beta")?;
     let fields = input["fields"]
         .as_array()
         .ok_or_else(|| err("fields: array required"))?;
-    if fields.is_empty() {
-        return Err(err("fields: non-empty required"));
+    if fields.is_empty() || fields.len() > 100_000 {
+        return Err(err("fields: 1..=100000 required"));
     }
     let mut log_lr = 0.0f64;
     let mut rows = Vec::with_capacity(fields.len());
+    let mut seen = std::collections::HashSet::new();
     for f in fields {
+        check_fields(f, &["name", "m", "u", "agree"])?;
         let name = f["name"]
             .as_str()
             .ok_or_else(|| err("fields[].name: string required"))?;
-        if name.is_empty() {
-            return Err(err("fields[].name: non-empty required"));
+        if name.is_empty() || name.trim() != name || !seen.insert(name.to_string()) {
+            return Err(err("fields[].name: non-blank, unpadded, unique required"));
         }
         let m = prob(&f["m"], "fields[].m")?;
         let u = prob(&f["u"], "fields[].u")?;
@@ -176,7 +210,13 @@ pub fn evidence(input: &Value) -> Result<Value, OrganelleError> {
             .as_bool()
             .ok_or_else(|| err("fields[].agree: boolean required"))?;
         let lr = if agree { m / u } else { (1.0 - m) / (1.0 - u) };
+        if !lr.is_finite() {
+            return Err(err("fields[]: likelihood ratio overflow"));
+        }
         log_lr += lr.ln();
+        if !log_lr.is_finite() {
+            return Err(err("log likelihood ratio overflow"));
+        }
         rows.push(serde_json::json!({"name": name, "agree": agree, "likelihood_ratio": lr}));
     }
     // Beta-binomial marginal for an optional labelled batch.
@@ -189,6 +229,9 @@ pub fn evidence(input: &Value) -> Result<Value, OrganelleError> {
             let log_c =
                 lgamma(t as f64 + 1.0) - lgamma(k as f64 + 1.0) - lgamma((t - k) as f64 + 1.0);
             let lm = log_c + lbeta(a + k as f64, b + (t - k) as f64) - lbeta(a, b);
+            if !lm.is_finite() {
+                return Err(err("beta-binomial marginal non-finite"));
+            }
             serde_json::json!({"trials": t, "batch_matches": k,
                 "log_marginal": lm, "marginal": lm.exp()})
         }
@@ -197,6 +240,9 @@ pub fn evidence(input: &Value) -> Result<Value, OrganelleError> {
     };
     let prior = a / (a + b);
     let odds = prior / (1.0 - prior) * log_lr.exp();
+    if !(prior.is_finite() && odds.is_finite() && log_lr.exp().is_finite()) {
+        return Err(err("evidence result non-finite"));
+    }
     Ok(serde_json::json!({"alpha": a, "beta": b,
         "prior_predictive_match_prob": prior, "fields": rows,
         "log_likelihood_ratio": log_lr, "likelihood_ratio": log_lr.exp(),

@@ -27,6 +27,25 @@ struct Event {
     time: f64,
     duration: f64,
 }
+
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let o = input
+        .as_object()
+        .ok_or_else(|| err("input object required"))?;
+    for k in o.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {k}")));
+        }
+    }
+    Ok(())
+}
+fn norm0(x: f64) -> f64 {
+    if x == 0.0 {
+        0.0
+    } else {
+        x
+    }
+}
 fn finite(v: &Value, what: &str) -> Result<f64, OrganelleError> {
     let x = v
         .as_f64()
@@ -34,14 +53,16 @@ fn finite(v: &Value, what: &str) -> Result<f64, OrganelleError> {
     if !x.is_finite() {
         return Err(err(format!("{what}: finite required")));
     }
-    Ok(x)
+    Ok(norm0(x))
 }
 fn node(v: &Value, what: &str) -> Result<String, OrganelleError> {
     let s = v
         .as_str()
         .ok_or_else(|| err(format!("{what}: string required")))?;
-    if s.is_empty() {
-        return Err(err(format!("{what}: non-empty required")));
+    if s.is_empty() || s.trim() != s || s.len() > 1_000_000 {
+        return Err(err(format!(
+            "{what}: non-blank, unpadded, <=1000000 chars required"
+        )));
     }
     Ok(s.to_string())
 }
@@ -49,11 +70,12 @@ fn parse_events(input: &Value) -> Result<Vec<Event>, OrganelleError> {
     let evs = input["events"]
         .as_array()
         .ok_or_else(|| err("events: array required"))?;
-    if evs.is_empty() {
-        return Err(err("events: non-empty required"));
+    if evs.is_empty() || evs.len() > 100_000 {
+        return Err(err("events: 1..=100000 required"));
     }
     let mut out = Vec::with_capacity(evs.len());
     for e in evs {
+        check_fields(e, &["from", "to", "time", "duration"])?;
         let from = node(&e["from"], "events[].from")?;
         let to = node(&e["to"], "events[].to")?;
         if from == to {
@@ -70,6 +92,9 @@ fn parse_events(input: &Value) -> Result<Vec<Event>, OrganelleError> {
             }
             None => 0.0,
         };
+        if !(time + duration).is_finite() {
+            return Err(err("events[]: time+duration overflow"));
+        }
         out.push(Event {
             from,
             to,
@@ -128,6 +153,7 @@ fn earliest(events: &[Event], source: &str, start: f64) -> HashMap<String, (f64,
     best
 }
 pub fn earliest_arrival(input: &Value) -> Result<Value, OrganelleError> {
+    check_fields(input, &["events", "source", "target", "start_time"])?;
     let events = parse_events(input)?;
     let source = node(&input["source"], "source")?;
     let target = node(&input["target"], "target")?;
@@ -142,6 +168,9 @@ pub fn earliest_arrival(input: &Value) -> Result<Value, OrganelleError> {
             "reachable": false, "arrival_time": Value::Null, "path": [],
             "note": "no time-respecting path (static connectivity does not imply temporal)"})),
         Some(&(arrival, _)) => {
+            if !(arrival - start).is_finite() {
+                return Err(err("travel_time overflow"));
+            }
             let mut path = Vec::new();
             let mut cur = target.clone();
             while let Some((_, Some(i))) = best.get(&cur) {
@@ -158,6 +187,7 @@ pub fn earliest_arrival(input: &Value) -> Result<Value, OrganelleError> {
     }
 }
 pub fn reachable(input: &Value) -> Result<Value, OrganelleError> {
+    check_fields(input, &["events", "source", "start_time", "end_time"])?;
     let events = parse_events(input)?;
     let source = node(&input["source"], "source")?;
     let start = finite(&input["start_time"], "start_time")?;
@@ -185,12 +215,18 @@ pub fn reachable(input: &Value) -> Result<Value, OrganelleError> {
             .then_with(|| a["node"].as_str().cmp(&b["node"].as_str()))
     });
     // Static reachability ignoring timestamps, for the temporal gap.
+    let mut adjacency: HashMap<&str, Vec<&str>> = HashMap::new();
+    for e in &events {
+        adjacency.entry(&e.from).or_default().push(&e.to);
+    }
     let mut static_seen: HashSet<String> = HashSet::from([source.clone()]);
     let mut stack = vec![source.clone()];
     while let Some(u) = stack.pop() {
-        for e in &events {
-            if e.from == u && static_seen.insert(e.to.clone()) {
-                stack.push(e.to.clone());
+        if let Some(tos) = adjacency.get(u.as_str()) {
+            for to in tos {
+                if static_seen.insert((*to).to_string()) {
+                    stack.push((*to).to_string());
+                }
             }
         }
     }
