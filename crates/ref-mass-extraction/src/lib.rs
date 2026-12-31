@@ -86,12 +86,23 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     }
     Ok(())
 }
+
+fn invisible(c: char) -> bool {
+    // Wave116: bidi/invisible lookalikes passed the controls-only check.
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
+                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
+        )
+}
+
 fn clean_str(s: &str) -> bool {
     !s.trim().is_empty() && s.trim() == s
 }
 
 fn identity_ok(s: &str) -> bool {
-    clean_str(s) && s.chars().count() <= 4096 && !s.chars().any(|c| c.is_control())
+    clean_str(s) && s.chars().count() <= 4096 && !s.chars().any(invisible)
 }
 fn check_passthrough(v: &Value, what: &str) -> Result<(), OrganelleError> {
     // Borrowed iterative walk: total key+string chars, depth, node count.
@@ -169,30 +180,38 @@ fn extract_json(text: &str) -> Option<Value> {
             }
         }
     }
-    let (mut depth, mut in_str, mut esc) = (0i32, false, false);
-    for (i, c) in cleaned.char_indices() {
-        if esc {
-            esc = false;
+    // Scan every '{' start: an invalid brace block before the real
+    // object hid it (the old single depth walk never restarted).
+    for (start, c) in cleaned.char_indices() {
+        if c != '{' {
             continue;
         }
-        if c == '\\' && in_str {
-            esc = true;
-            continue;
-        }
-        if c == '"' {
-            in_str = !in_str;
-            continue;
-        }
-        if in_str {
-            continue;
-        }
-        if c == '{' {
-            depth += 1;
-        } else if c == '}' {
-            depth -= 1;
-            if depth == 0 {
-                if let Ok(v) = serde_json::from_str::<Value>(&cleaned[..i + 1]) {
-                    return Some(v);
+        let (mut depth, mut in_str, mut esc) = (0i32, false, false);
+        for (i, c) in cleaned[start..].char_indices() {
+            if esc {
+                esc = false;
+                continue;
+            }
+            if c == '\\' && in_str {
+                esc = true;
+                continue;
+            }
+            if c == '"' {
+                in_str = !in_str;
+                continue;
+            }
+            if in_str {
+                continue;
+            }
+            if c == '{' {
+                depth += 1;
+            } else if c == '}' {
+                depth -= 1;
+                if depth == 0 {
+                    if let Ok(v) = serde_json::from_str::<Value>(&cleaned[start..start + i + 1]) {
+                        return Some(v);
+                    }
+                    break;
                 }
             }
         }
@@ -278,6 +297,34 @@ fn req_nonempty(input: &Value, key: &str) -> Result<String, OrganelleError> {
     }
     Ok(s)
 }
+
+fn grapheme_take(s: &str, n: usize) -> String {
+    // Char truncation split combining sequences / ZWJ emoji / flags.
+    let mut out = String::new();
+    let mut clusters = 0usize;
+    let mut prev_zwj = false;
+    let mut ri_run = 0usize;
+    for c in s.chars() {
+        let cp = c as u32;
+        let extend = matches!(cp, 0x300..=0x36f | 0x1ab0..=0x1aff | 0x1dc0..=0x1dff
+            | 0x20d0..=0x20ff | 0xfe00..=0xfe0f | 0xfe20..=0xfe2f
+            | 0x1f3fb..=0x1f3ff | 0xe0100..=0xe01ef)
+            || c == '\u{200d}';
+        let ri = (0x1f1e6..=0x1f1ff).contains(&cp);
+        let joins = extend || prev_zwj || (ri && ri_run % 2 == 1);
+        if !joins {
+            if clusters == n {
+                break;
+            }
+            clusters += 1;
+        }
+        out.push(c);
+        prev_zwj = c == '\u{200d}';
+        ri_run = if ri { ri_run + 1 } else { 0 };
+    }
+    out
+}
+
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "extract_json" => {
@@ -380,6 +427,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 if !lb.is_object() {
                     return Err(err("label must be an object"));
                 }
+                // Trim-normalization pinned by wave83 guard.
                 let rid = lb["id"]
                     .as_str()
                     .map(|s| s.trim().to_string())
@@ -521,7 +569,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                                 .as_str()
                                 .ok_or_else(|| err("sections.conclusion must be a string"))?,
                         };
-                        let truncated: String = text.chars().take(2000).collect();
+                        let truncated: String = grapheme_take(text, 2000);
                         messages = vec![
                             serde_json::json!({"role":"user","content":if issues.is_empty(){"Analyze this case"}else{issues}}),
                             serde_json::json!({"role":"assistant","content":if concl.is_empty(){truncated.as_str()}else{concl}}),
@@ -577,7 +625,7 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "chunk_records".to_string(),
                 description: "Chunk records".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["records", "chunk_size"],"properties":{"records":{"type":"array","maxItems":100000},"chunk_size":{"type":"integer","minimum":1}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["records", "chunk_size"],"properties":{"records":{"type":"array","items":{"type":"object"},"maxItems":100000},"chunk_size":{"type":"integer","minimum":1}}}),
                 mutation_class: None,
                 required_capability: None,
             },
@@ -585,7 +633,7 @@ pub fn manifest() -> OrganelleManifest {
                 op: "merge_labels".to_string(),
                 description: "Merge labels with source records (timestamps caller-supplied)"
                     .to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["records", "labels", "source_file", "source_sha"],"properties":{"records":{"type":"array","maxItems":100000},"labels":{"type":"array","maxItems":100000},"source_file":{"type":"string"},"source_sha":{"type":"string"},"now":{"type":"string"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["records", "labels", "source_file", "source_sha"],"properties":{"records":{"type":"array","items":{"type":"object"},"maxItems":100000},"labels":{"type":"array","items":{"type":"object"},"maxItems":100000},"source_file":{"type":"string","minLength":1,"maxLength":4096},"source_sha":{"type":"string","minLength":1,"maxLength":4096},"now":{"type":"string","maxLength":4096}}}),
                 mutation_class: None,
                 required_capability: None,
             },

@@ -1,36 +1,70 @@
 {
-  "schema_version": "1",
-  "name": "bocpd",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "bo",
-  "version": "1.0.0",
-  "description": "Reference BOCPD change-point organelle (inventory A31)",
   "contracts": [
     {
-      "op": "bocpd",
       "description": "Bayesian online changepoint candidates + P(r=0) series; config optional",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "cp_threshold": {
+            "default": 0.5,
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "lambda": {
+            "default": 50.0,
+            "minimum": 1,
+            "type": "number"
+          },
+          "max_run": {
+            "default": 500,
+            "maximum": 10000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "min_gap": {
+            "default": 7,
+            "maximum": 1000000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "series": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 1000000,
+            "minItems": 2,
+            "type": "array"
+          }
+        },
         "required": [
           "series"
         ],
         "type": "object"
-      }
+      },
+      "op": "bocpd"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference BOCPD change-point organelle (inventory A31)",
+  "name": "bocpd",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

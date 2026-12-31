@@ -30,11 +30,19 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
         .map(|x| exact_f64(x).ok_or_else(|| err("finite numbers required")))
         .collect()
 }
+
+fn invisible(c: char) -> bool {
+    // Wave116: bidi/invisible lookalikes passed the controls-only check.
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
+                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
+        )
+}
+
 fn clean_identity(t: &str) -> bool {
-    !t.trim().is_empty()
-        && t.trim() == t
-        && t.chars().count() <= 4096
-        && !t.chars().any(|c| c.is_control())
+    !t.trim().is_empty() && t.trim() == t && t.chars().count() <= 4096 && !t.chars().any(invisible)
 }
 use std::collections::{HashMap, HashSet};
 const RRF_K: f64 = 60.0;
@@ -109,8 +117,12 @@ impl ModelIndex {
             })
             .collect();
         let k = keep.min(scored.len());
+        // Total order incl. id: score-only select_nth retained an
+        // arbitrary tied row at the keep boundary.
         scored.select_nth_unstable_by(k.saturating_sub(1), |a, b| {
-            b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| self.ids[a.0].cmp(&self.ids[b.0]))
         });
         scored.truncate(k);
         scored.sort_by(|a, b| {
@@ -554,19 +566,23 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 let vdedup = ref_rank_fusion::dedup_ranking(&vraw_ids, group_of);
                 let vraw50: Vec<String> = vraw_ids.iter().take(TOP_N).cloned().collect();
                 let vdedup50: Vec<String> = vdedup.iter().take(TOP_N).cloned().collect();
+                // Fusion/pool depth is TOP_N for every list; FTS lists
+                // were fused/pooled unbounded (oracle inflation).
+                let fts_p50: Vec<String> = fts_p.iter().take(TOP_N).cloned().collect();
+                let fts_t50: Vec<String> = fts_t.iter().take(TOP_N).cloned().collect();
                 let fused_raw: Vec<String> =
-                    ref_rank_fusion::rrf_fuse(&[fts_p.clone(), fts_t.clone(), vraw50], RRF_K)
+                    ref_rank_fusion::rrf_fuse(&[fts_p50.clone(), fts_t50.clone(), vraw50], RRF_K)
                         .into_iter()
                         .map(|(id, _)| id)
                         .collect();
                 let fused_dedup: Vec<String> =
-                    ref_rank_fusion::rrf_fuse(&[fts_p.clone(), fts_t.clone(), vdedup50], RRF_K)
+                    ref_rank_fusion::rrf_fuse(&[fts_p50, fts_t50, vdedup50], RRF_K)
                         .into_iter()
                         .map(|(id, _)| id)
                         .collect();
                 let mut pool: HashSet<String> = HashSet::new();
-                pool.extend(fts_p.iter().cloned());
-                pool.extend(fts_t.iter().cloned());
+                pool.extend(fts_p.iter().take(TOP_N).cloned());
+                pool.extend(fts_t.iter().take(TOP_N).cloned());
                 pool.extend(vraw_ids.iter().take(TOP_N).cloned());
                 per_query.push(QueryResult {
                     query_id: query_id_opt.unwrap_or_else(|| chunk_id.clone()),
@@ -595,8 +611,8 @@ pub fn manifest() -> OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "retrieval-eval".to_string(), codon: "re".to_string(),
         version: "1.0.0".to_string(), description: "Reference retrieval eval organelle (inventory A18, A19)".to_string(),
-        contracts: vec![Contract { op: "self_retrieval".to_string(), description: "A18 brute-force cosine top-k + exact sim-1.0 tie stats for a self-query".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["ids","vectors"],"properties":{"ids":{"type":"array","maxItems":100000},"vectors":{"type":"array"},"query_index":{"type":"integer","minimum":0},"query_id":{"type":"string","maxLength":4096},"keep":{"type":"integer","minimum":1,"maximum":100000},"model":{"type":"string","maxLength":4096}}}), mutation_class: None, required_capability: None },
-Contract { op: "eval".to_string(), description: "A19 known-item eval: FTS phrase/term + vector + RRF ranks, oracle + reranker gap".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["queries"],"properties":{"queries":{"type":"array","maxItems":100000},"groups":{"type":"object"},"name":{"type":"string","maxLength":4096},"seed":{"type":"string","maxLength":4096}}}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "self_retrieval".to_string(), description: "A18 brute-force cosine top-k + exact sim-1.0 tie stats for a self-query".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["ids","vectors"],"properties":{"ids":{"type":"array","items":{"type":"string","minLength":1,"maxLength":4096},"minItems":1,"maxItems":100000},"vectors":{"type":"array","items":{"type":"array","items":{"type":"number"},"minItems":1},"minItems":1,"maxItems":100000},"query_index":{"type":"integer","minimum":0},"query_id":{"type":"string","maxLength":4096},"keep":{"type":"integer","minimum":1,"maximum":100000,"default":50},"model":{"type":"string","minLength":1,"maxLength":4096,"default":"supplied"}}}), mutation_class: None, required_capability: None },
+Contract { op: "eval".to_string(), description: "A19 known-item eval: FTS phrase/term + vector + RRF ranks, oracle + reranker gap".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["queries"],"properties":{"queries":{"type":"array","items":{"type":"object"},"minItems":1,"maxItems":100000},"groups":{"type":"object","additionalProperties":{"type":"string","minLength":1,"maxLength":4096}},"name":{"type":"string","minLength":1,"maxLength":4096,"default":"supplied"},"seed":{"type":"string","minLength":1,"maxLength":4096,"default":"supplied"}}}), mutation_class: None, required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly,
             declared_valence: Valence::Proven, required_capability: None,
             granted_capabilities: vec![] },

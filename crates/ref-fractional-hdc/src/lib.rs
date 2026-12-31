@@ -284,7 +284,15 @@ fn similarity(x: &[C], y: &[C]) -> f64 {
         .zip(y)
         .map(|(a, b)| (a.0 / sx) * (b.0 / sy) + (a.1 / sx) * (b.1 / sy))
         .sum();
-    nz((re / (nx * ny)).clamp(-1.0, 1.0))
+    let c = (re / (nx * ny)).clamp(-1.0, 1.0);
+    // Snap rounding at the poles (identical vectors scored 1-2e-16).
+    nz(if c > 1.0 - 1e-12 {
+        1.0
+    } else if c < -1.0 + 1e-12 {
+        -1.0
+    } else {
+        c
+    })
 }
 fn bundle(hvs: &[Vec<C>], weights: Option<Vec<f64>>) -> Result<Vec<C>, OrganelleError> {
     if hvs.is_empty() {
@@ -310,15 +318,22 @@ fn bundle(hvs: &[Vec<C>], weights: Option<Vec<f64>>) -> Result<Vec<C>, Organelle
     if !wsum.is_finite() || wsum <= 0.0 {
         return Err(err("weights must have a positive finite sum"));
     }
-    let s: f64 = wsum + 1e-30;
-    for v in w.iter_mut() {
-        *v /= s;
-    }
+    // No divide-by-wsum: near-cancelling weights normalized to ~1e12
+    // each and wi*hv overflowed although the average is finite. The
+    // final normalization makes any common weight scale cancel; the
+    // hypervectors are likewise scaled by their global max component.
+    let hscale = hvs
+        .iter()
+        .flat_map(|hv| hv.iter())
+        .map(|c| c.0.abs().max(c.1.abs()))
+        .fold(0.0f64, f64::max);
     let mut result = vec![(0.0, 0.0); d];
-    for (wi, hv) in w.iter().zip(hvs) {
-        for i in 0..d {
-            result[i].0 += wi * hv[i].0;
-            result[i].1 += wi * hv[i].1;
+    if hscale > 0.0 {
+        for (wi, hv) in w.iter().zip(hvs) {
+            for i in 0..d {
+                result[i].0 += wi * (hv[i].0 / hscale);
+                result[i].1 += wi * (hv[i].1 / hscale);
+            }
         }
     }
     // Scaled normalization: unscaled norm of a 1e308 result is inf and
@@ -516,6 +531,22 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             {
                 return Err(err("encode_sequence work capped"));
             }
+            // Common scale: bind overflowed to inf before bundle
+            // normalization although the normalized encoding is finite.
+            let smax = items
+                .iter()
+                .flat_map(|hv| hv.iter())
+                .chain(pos.iter())
+                .map(|c| c.0.abs().max(c.1.abs()))
+                .fold(0.0f64, f64::max);
+            let (items, pos) = if smax > 0.0 && smax != 1.0 {
+                (
+                    items.iter().map(|hv| scaled(hv, smax)).collect::<Vec<_>>(),
+                    scaled(&pos, smax),
+                )
+            } else {
+                (items, pos)
+            };
             let bound: Vec<Vec<C>> = items
                 .iter()
                 .enumerate()
@@ -542,56 +573,56 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "bind".to_string(),
                 description: "Circular convolution bind (complex pairs)".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["X","Y"],"properties":{"X":{"type":"array","maxItems":8192},"Y":{"type":"array","maxItems":8192}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["X","Y"],"properties":{"X":{"type":"array","minItems":1,"maxItems":8192},"Y":{"type":"array","minItems":1,"maxItems":8192}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "unbind".to_string(),
                 description: "Circular correlation unbind".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["Z","Y"],"properties":{"Z":{"type":"array","maxItems":8192},"Y":{"type":"array","maxItems":8192}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["Z","Y"],"properties":{"Z":{"type":"array","minItems":1,"maxItems":8192},"Y":{"type":"array","minItems":1,"maxItems":8192}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "fractional_power".to_string(),
                 description: "Fractional power via FFT phase".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["Y","alpha"],"properties":{"Y":{"type":"array","maxItems":8192},"alpha":{"type":"number"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["Y","alpha"],"properties":{"Y":{"type":"array","minItems":1,"maxItems":8192},"alpha":{"type":"number","minimum":-1000000,"maximum":1000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "bundle".to_string(),
                 description: "Weighted normalized bundle".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["hvs"],"properties":{"hvs":{"type":"array","maxItems":10000},"weights":{"type":"array","maxItems":10000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["hvs"],"properties":{"hvs":{"type":"array","items":{"type":"array"},"minItems":1,"maxItems":10000},"weights":{"type":"array","items":{"type":"number"},"maxItems":10000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "similarity".to_string(),
                 description: "Cosine similarity (real part)".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["X","Y"],"properties":{"X":{"type":"array","maxItems":8192},"Y":{"type":"array","maxItems":8192}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["X","Y"],"properties":{"X":{"type":"array","minItems":1,"maxItems":8192},"Y":{"type":"array","minItems":1,"maxItems":8192}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "cleanup".to_string(),
                 description: "Nearest codebook entry".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["query","codebook"],"properties":{"query":{"type":"array","maxItems":8192},"codebook":{"type":"array","maxItems":10000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["query","codebook"],"properties":{"query":{"type":"array","minItems":1,"maxItems":8192},"codebook":{"type":"array","items":{"type":"array"},"minItems":1,"maxItems":10000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "encode_sequence".to_string(),
                 description: "Positional encode, supplied pos".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["items","pos"],"properties":{"items":{"type":"array","maxItems":10000},"pos":{"type":"array","maxItems":8192}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["items","pos"],"properties":{"items":{"type":"array","items":{"type":"array"},"minItems":1,"maxItems":10000},"pos":{"type":"array","minItems":1,"maxItems":8192}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "fractional_blend".to_string(),
                 description: "bind(X, Y^alpha)".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["X","Y","alpha"],"properties":{"X":{"type":"array","maxItems":8192},"Y":{"type":"array","maxItems":8192},"alpha":{"type":"number"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["X","Y","alpha"],"properties":{"X":{"type":"array","minItems":1,"maxItems":8192},"Y":{"type":"array","minItems":1,"maxItems":8192},"alpha":{"type":"number","minimum":-1000000,"maximum":1000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },

@@ -1,14 +1,121 @@
 {
-  "schema_version": "1",
-  "name": "ltc",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "lc",
-  "version": "1.0.0",
-  "description": "Reference LTC cell organelle (ALGOS ltc.py port)",
   "contracts": [
     {
-      "op": "step",
       "description": "LTCCell step, explicit weights",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "I": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 1024,
+            "minItems": 1,
+            "type": "array"
+          },
+          "dt": {
+            "type": "number"
+          },
+          "max_sub_dt": {
+            "default": 0.1,
+            "type": "number"
+          },
+          "weights": {
+            "additionalProperties": false,
+            "properties": {
+              "A": {
+                "items": {
+                  "type": "number"
+                },
+                "type": "array"
+              },
+              "WI_f": {
+                "items": {
+                  "items": {
+                    "type": "number"
+                  },
+                  "type": "array"
+                },
+                "type": "array"
+              },
+              "WI_tau": {
+                "items": {
+                  "items": {
+                    "type": "number"
+                  },
+                  "type": "array"
+                },
+                "type": "array"
+              },
+              "Wx_f": {
+                "items": {
+                  "items": {
+                    "type": "number"
+                  },
+                  "type": "array"
+                },
+                "type": "array"
+              },
+              "Wx_tau": {
+                "items": {
+                  "items": {
+                    "type": "number"
+                  },
+                  "type": "array"
+                },
+                "type": "array"
+              },
+              "attractor": {
+                "default": 1.0,
+                "type": "number"
+              },
+              "b_f": {
+                "items": {
+                  "type": "number"
+                },
+                "type": "array"
+              },
+              "b_tau": {
+                "items": {
+                  "type": "number"
+                },
+                "type": "array"
+              },
+              "epsilon": {
+                "default": 0.01,
+                "type": "number"
+              },
+              "tau_base": {
+                "default": 1.0,
+                "type": "number"
+              }
+            },
+            "required": [
+              "Wx_f",
+              "WI_f",
+              "b_f",
+              "Wx_tau",
+              "WI_tau",
+              "b_tau"
+            ],
+            "type": "object"
+          },
+          "x": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 512,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
         "required": [
           "x",
           "I",
@@ -16,63 +123,120 @@
           "weights"
         ],
         "type": "object"
-      }
+      },
+      "op": "step"
     },
     {
-      "op": "sequence",
       "description": "LTCSequence run, explicit weights",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "dt_scale": {
+            "default": 0.0002777777777777778,
+            "type": "number"
+          },
+          "sequence": {
+            "items": {
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "weights": {
+            "type": "object"
+          },
+          "x0": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 512,
+            "type": "array"
+          }
+        },
         "required": [
           "sequence",
           "weights"
         ],
         "type": "object"
-      }
+      },
+      "op": "sequence"
     },
     {
-      "op": "feature_hash",
       "description": "SHA256 feature hash vector",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "dim": {
+            "default": 32,
+            "maximum": 1024,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "seed": {
+            "default": "ltc-fh",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "text": {
+            "maxLength": 1000000,
+            "type": "string"
+          }
+        },
         "required": [
           "text"
         ],
         "type": "object"
-      }
+      },
+      "op": "feature_hash"
     },
     {
-      "op": "evidence_intensity",
       "description": "State trajectory intensity",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "states": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
           "states"
         ],
         "type": "object"
-      }
+      },
+      "op": "evidence_intensity"
     },
     {
-      "op": "constants",
       "description": "Caps constants",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {},
         "required": [],
         "type": "object"
-      }
+      },
+      "op": "constants"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference LTC cell organelle (ALGOS ltc.py port)",
+  "name": "ltc",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

@@ -1,45 +1,105 @@
 {
-  "schema_version": "1",
-  "name": "mass-extraction",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "mx",
-  "version": "1.0.0",
-  "description": "Reference Groq mass extraction JSON merge kernels (A75 port)",
   "contracts": [
     {
-      "op": "extract_json",
       "description": "Extract JSON object from fenced/truncated text",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "maxLength": 1000000,
+            "type": "string"
+          }
+        },
         "required": [
           "text"
         ],
         "type": "object"
-      }
+      },
+      "op": "extract_json"
     },
     {
-      "op": "extract_jsonl",
       "description": "Extract JSONL objects or wrapped list",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "maxLength": 1000000,
+            "type": "string"
+          }
+        },
         "required": [
           "text"
         ],
         "type": "object"
-      }
+      },
+      "op": "extract_jsonl"
     },
     {
-      "op": "chunk_records",
       "description": "Chunk records",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "chunk_size": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "records": {
+            "items": {
+              "type": "object"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
           "records",
           "chunk_size"
         ],
         "type": "object"
-      }
+      },
+      "op": "chunk_records"
     },
     {
-      "op": "merge_labels",
       "description": "Merge labels with source records (timestamps caller-supplied)",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "labels": {
+            "items": {
+              "type": "object"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "now": {
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "records": {
+            "items": {
+              "type": "object"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "source_file": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "source_sha": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
         "required": [
           "records",
           "labels",
@@ -47,24 +107,23 @@
           "source_sha"
         ],
         "type": "object"
-      }
+      },
+      "op": "merge_labels"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference Groq mass extraction JSON merge kernels (A75 port)",
+  "name": "mass-extraction",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

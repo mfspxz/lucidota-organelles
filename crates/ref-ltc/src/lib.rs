@@ -103,6 +103,7 @@ fn scaled_dot(a: &[f64], b: &[f64]) -> f64 {
         direct
     }
 }
+#[allow(dead_code)]
 fn matvec(w: &[Vec<f64>], x: &[f64]) -> Vec<f64> {
     w.iter().map(|row| scaled_dot(row, x)).collect()
 }
@@ -139,6 +140,16 @@ fn norm(a: &[f64]) -> f64 {
             .map(|v| (v / scale) * (v / scale))
             .sum::<f64>()
             .sqrt()
+}
+
+fn invisible(c: char) -> bool {
+    // Wave116: bidi/invisible lookalikes passed the controls-only check.
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
+                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
+        )
 }
 
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
@@ -304,18 +315,48 @@ fn cell_step(
     let max_sub_dt = max_sub_dt0.min(MAX_SUB_DT);
     let n_steps = ((dt / max_sub_dt).ceil() as i64).clamp(1, MAX_SUB_STEPS);
     let sub_dt = dt / n_steps as f64;
+    // Combined preactivation: Wx*x and WI*I computed separately each
+    // overflow to +/-inf although their sum is finite (inf + -inf = NaN).
+    fn preact(wx: &[Vec<f64>], wi: &[Vec<f64>], b: &[f64], x: &[f64], inp: &[f64]) -> Vec<f64> {
+        wx.iter()
+            .zip(wi)
+            .zip(b)
+            .map(|((wxr, wir), &bi)| {
+                let direct: f64 = wxr.iter().zip(x).map(|(a, v)| a * v).sum::<f64>()
+                    + wir.iter().zip(inp).map(|(a, v)| a * v).sum::<f64>()
+                    + bi;
+                if direct.is_finite() {
+                    return direct;
+                }
+                let sa = wxr.iter().chain(wir).fold(bi.abs(), |m, v| m.max(v.abs()));
+                let sv = x.iter().chain(inp).fold(1.0f64, |m, v| m.max(v.abs()));
+                if sa == 0.0 || !sa.is_finite() || !sv.is_finite() {
+                    return direct;
+                }
+                let s: f64 = wxr
+                    .iter()
+                    .zip(x)
+                    .map(|(a, v)| (a / sa) * (v / sv))
+                    .sum::<f64>()
+                    + wir
+                        .iter()
+                        .zip(inp)
+                        .map(|(a, v)| (a / sa) * (v / sv))
+                        .sum::<f64>()
+                    + (bi / sa) / sv;
+                s * sa * sv
+            })
+            .collect()
+    }
     for _ in 0..n_steps {
-        let tau_pre = matvec(&cell.wx_tau, &x);
-        let tau_in = matvec(&cell.wi_tau, inp);
-        let f_pre = matvec(&cell.wx_f, &x);
-        let f_in = matvec(&cell.wi_f, inp);
+        let tau_pre = preact(&cell.wx_tau, &cell.wi_tau, &cell.b_tau, &x, inp);
+        let f_pre = preact(&cell.wx_f, &cell.wi_f, &cell.b_f, &x, inp);
         x = x
             .iter()
             .enumerate()
             .map(|(i, xi)| {
-                let tau = cell.tau_base * sigmoid_clip(tau_pre[i] + tau_in[i] + cell.b_tau[i])
-                    + cell.epsilon;
-                let f_gate = sigmoid_clip(f_pre[i] + f_in[i] + cell.b_f[i]);
+                let tau = cell.tau_base * sigmoid_clip(tau_pre[i]) + cell.epsilon;
+                let f_gate = sigmoid_clip(f_pre[i]);
                 xi + sub_dt * ((-xi + f_gate * (cell.attractor[i] - xi)) / tau)
             })
             .collect();
@@ -382,8 +423,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .as_array()
                     .filter(|p| p.len() == 2)
                     .ok_or_else(|| err("sequence items [t, I] required"))?;
-                let t = pair[0]
-                    .as_f64()
+                let t = exact(&pair[0])
                     .filter(|v| v.is_finite())
                     .ok_or_else(|| err("t required (finite number)"))?;
                 let inp = f64_list(&pair[1])?;
@@ -399,7 +439,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 states.push(x.clone());
                 prev_t = Some(t);
             }
-            Ok(serde_json::json!({"x": x, "states": states}))
+            let nz_vec = |v: &[f64]| v.iter().map(|a| nz(*a)).collect::<Vec<_>>();
+            Ok(serde_json::json!({"x": nz_vec(&x),
+                "states": states.iter().map(|s| nz_vec(s)).collect::<Vec<_>>()}))
         }
         "feature_hash" => {
             check_fields(input, &["text", "dim", "seed"])?;
@@ -413,10 +455,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 None => "ltc-fh",
                 Some(v) => {
                     let s = v.as_str().ok_or_else(|| err("seed must be a string"))?;
-                    if s.chars().count() > 4096
-                        || s.chars().any(|c| (c as u32) < 32 || (c as u32) == 127)
+                    if s.is_empty()
+                        || s.trim() != s
+                        || s.chars().count() > 4096
+                        || s.chars().any(invisible)
                     {
-                        return Err(err("seed must be <= 4096 chars, no control characters"));
+                        return Err(err(
+                            "seed must be non-blank unpadded <= 4096 chars, no bidi/invisible characters",
+                        ));
                     }
                     s
                 }
@@ -558,28 +604,28 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "step".to_string(),
                 description: "LTCCell step, explicit weights".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x","I","dt","weights"],"properties":{"x":{"type":"array"},"I":{"type":"array"},"dt":{"type":"number"},"max_sub_dt":{"type":"number"},"weights":{"type":"object"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x","I","dt","weights"],"properties":{"x":{"type":"array","items":{"type":"number"},"minItems":1,"maxItems":512},"I":{"type":"array","items":{"type":"number"},"minItems":1,"maxItems":1024},"dt":{"type":"number"},"max_sub_dt":{"type":"number","default":0.1},"weights":{"type":"object","additionalProperties":false,"required":["Wx_f","WI_f","b_f","Wx_tau","WI_tau","b_tau"],"properties":{"Wx_f":{"type":"array","items":{"type":"array","items":{"type":"number"}}},"WI_f":{"type":"array","items":{"type":"array","items":{"type":"number"}}},"b_f":{"type":"array","items":{"type":"number"}},"Wx_tau":{"type":"array","items":{"type":"array","items":{"type":"number"}}},"WI_tau":{"type":"array","items":{"type":"array","items":{"type":"number"}}},"b_tau":{"type":"array","items":{"type":"number"}},"tau_base":{"type":"number","default":1.0},"epsilon":{"type":"number","default":0.01},"attractor":{"type":"number","default":1.0},"A":{"type":"array","items":{"type":"number"}}}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "sequence".to_string(),
                 description: "LTCSequence run, explicit weights".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["sequence","weights"],"properties":{"sequence":{"type":"array","maxItems":100000},"weights":{"type":"object"},"x0":{"type":"array"},"dt_scale":{"type":"number"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["sequence","weights"],"properties":{"sequence":{"type":"array","items":{"type":"array"},"maxItems":100000},"weights":{"type":"object"},"x0":{"type":"array","items":{"type":"number"},"maxItems":512},"dt_scale":{"type":"number","default":1.0/3600.0}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "feature_hash".to_string(),
                 description: "SHA256 feature hash vector".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string"},"dim":{"type":"integer"},"seed":{"type":"string"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":1000000},"dim":{"type":"integer","minimum":0,"maximum":1024,"default":32},"seed":{"type":"string","minLength":1,"maxLength":4096,"default":"ltc-fh"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "evidence_intensity".to_string(),
                 description: "State trajectory intensity".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["states"],"properties":{"states":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["states"],"properties":{"states":{"type":"array","items":{"type":"array","items":{"type":"number"}},"maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },

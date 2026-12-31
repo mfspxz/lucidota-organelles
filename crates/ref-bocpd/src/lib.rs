@@ -199,7 +199,13 @@ pub fn median(mut v: Vec<f64>) -> f64 {
 pub fn robust_sigma(y: &[f64]) -> f64 {
     let max_abs = y.iter().fold(0.0f64, |m, x| m.max(x.abs()));
     let diff_overflow = y.windows(2).any(|w| !(w[1] - w[0]).is_finite());
-    if max_abs > 0.0 && (diff_overflow || max_abs < 1e-100) {
+    // Constant series keeps the pinned 1.0 fallback at any scale.
+    if y.len() >= 2 && y.iter().all(|x| *x == y[0]) {
+        return 1.0;
+    }
+    if max_abs > 0.0 && (diff_overflow || max_abs < 1e-6) {
+        // (was <1e-100: the inner absolute 1e-12 floor destroyed sigma
+        // for genuinely varying series at e.g. 1e-50 scale)
         // Scale-relative sigma: absolute 1e-12 floor / diff overflow
         // otherwise destroys the estimate at extreme magnitudes.
         let scaled: Vec<f64> = y.iter().map(|x| x / max_abs).collect();
@@ -415,8 +421,10 @@ pub fn bocpd(y: &[f64], cfg: &BocpdConfig) -> (Vec<BocpdCandidate>, Vec<f64>) {
     let mu0 = median(y.to_vec());
     let sigma = robust_sigma(y);
     let sigma2 = sigma * sigma;
-    let log_hazard = (1.0 / cfg.lambda).ln();
-    let log_survival = (1.0 - 1.0 / cfg.lambda).ln();
+    // 1/lambda underflows to 0 at lambda=1e308 (log hazard -inf);
+    // log1p keeps survival accurate for lambda near 1.
+    let log_hazard = -cfg.lambda.ln();
+    let log_survival = (-1.0 / cfg.lambda).ln_1p();
 
     // log R[r] = log posterior of run length r at the current step.
     // Start: r=0 with probability 1 before any observation.
@@ -490,7 +498,8 @@ pub fn bocpd(y: &[f64], cfg: &BocpdConfig) -> (Vec<BocpdCandidate>, Vec<f64>) {
 
         // Candidate emission.
         let gap_ok = last_candidate.is_none_or(|l| t - l >= cfg.min_gap);
-        if cp_prob > cfg.cp_threshold && gap_ok {
+        // No candidate at t=0: no prior run to change from.
+        if t > 0 && cp_prob > cfg.cp_threshold && gap_ok {
             let map_r = log_r
                 .iter()
                 .enumerate()
@@ -538,10 +547,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let d = BocpdConfig::default();
             let lambda = match input.get("lambda") {
                 None => d.lambda,
-                Some(v) => v
-                    .as_f64()
-                    .filter(|f| f.is_finite() && *f > 1.0)
-                    .ok_or_else(|| err("lambda must be a finite number > 1"))?,
+                Some(v) => {
+                    // Integer magnitude compared before conversion.
+                    let exact = match (v.as_i64(), v.as_u64()) {
+                        (Some(i), _) => i.unsigned_abs() <= (1u64 << 53),
+                        (None, Some(u)) => u <= (1u64 << 53),
+                        _ => true,
+                    };
+                    v.as_f64()
+                        .filter(|f| exact && f.is_finite() && *f > 1.0)
+                        .ok_or_else(|| err("lambda must be a finite number > 1"))?
+                }
             };
             let cp_threshold = match input.get("cp_threshold") {
                 None => d.cp_threshold,
@@ -615,7 +631,7 @@ pub fn manifest() -> OrganelleManifest {
             op: "bocpd".to_string(),
             description: "Bayesian online changepoint candidates + P(r=0) series; config optional"
                 .to_string(),
-            input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["series"],"properties":{"series":{"type":"array","maxItems":1000000},"lambda":{"type":"number"},"cp_threshold":{"type":"number","minimum":0,"maximum":1},"min_gap":{"type":"integer","minimum":0},"max_run":{"type":"integer","minimum":1}}}),
+            input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["series"],"properties":{"series":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":1000000},"lambda":{"type":"number","minimum":1,"default":50.0},"cp_threshold":{"type":"number","minimum":0,"maximum":1,"default":0.5},"min_gap":{"type":"integer","minimum":0,"maximum":1000000,"default":7},"max_run":{"type":"integer","minimum":1,"maximum":10000,"default":500}}}),
             mutation_class: None,
             required_capability: None,
         }],

@@ -1,47 +1,123 @@
 {
- "authority": {
-  "declared_valence": "proven",
-  "granted_capabilities": [],
-  "mutation_class": "read_only",
-  "required_capability": null
- },
- "codon": "re",
- "contracts": [
-  {
-   "description": "A18 brute-force cosine top-k + exact sim-1.0 tie stats for a self-query",
-   "input_schema": {
-    "required": [
-     "ids",
-     "vectors"
-    ],
-    "type": "object"
-   },
-   "op": "self_retrieval"
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
   },
-  {
-   "description": "A19 known-item eval: FTS phrase/term + vector + RRF ranks, oracle + reranker gap",
-   "input_schema": {
-    "required": [
-     "queries"
-    ],
-    "type": "object"
-   },
-   "op": "eval"
-  }
- ],
- "description": "Reference retrieval eval organelle (inventory A18, A19)",
- "name": "retrieval-eval",
- "receipt_policy": {
-  "algorithm": "sha256",
-  "chain": true,
-  "content_addressed": true
- },
- "schema_version": "1",
- "transports": [
-  "native",
-  "unix_socket",
-  "mcp",
-  "rest"
- ],
- "version": "1.0.0"
+  "codon": "re",
+  "contracts": [
+    {
+      "description": "A18 brute-force cosine top-k + exact sim-1.0 tie stats for a self-query",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "ids": {
+            "items": {
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "keep": {
+            "default": 50,
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "model": {
+            "default": "supplied",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "query_id": {
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "query_index": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "vectors": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "ids",
+          "vectors"
+        ],
+        "type": "object"
+      },
+      "op": "self_retrieval"
+    },
+    {
+      "description": "A19 known-item eval: FTS phrase/term + vector + RRF ranks, oracle + reranker gap",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "groups": {
+            "additionalProperties": {
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "name": {
+            "default": "supplied",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "queries": {
+            "items": {
+              "type": "object"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "seed": {
+            "default": "supplied",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "queries"
+        ],
+        "type": "object"
+      },
+      "op": "eval"
+    }
+  ],
+  "description": "Reference retrieval eval organelle (inventory A18, A19)",
+  "name": "retrieval-eval",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
+  },
+  "schema_version": "1",
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "version": "1.0.0"
 }
