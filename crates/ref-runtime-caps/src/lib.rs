@@ -14,6 +14,20 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
+/// Wave106: bounded/masked error echo.
+fn echo(s: &str) -> String {
+    s.chars().take(64).map(|c| {
+        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
+    }).collect()
+}
+#[allow(dead_code)]
+/// Wave106: canonical identity (non-blank unpadded, <=4096 chars, no
+/// control/invisible/bidi lookalikes).
+fn canonical(s: &str) -> bool {
+    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+}
+
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
@@ -26,10 +40,8 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     Ok(())
 }
 fn ident(s: &str) -> bool {
-    !s.trim().is_empty()
-        && s.trim() == s
-        && s.chars().count() <= 4096
-        && !s.chars().any(|c| c.is_control())
+    // Wave106: invisible/bidi lookalikes were distinct names.
+    canonical(s)
 }
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
@@ -69,11 +81,19 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 
 pub const MAX_TEXT_CHARS: i64 = 20_000;
 pub const MAX_JSON_CHARS: i64 = 8_000;
-fn clamp_int(x: i64, lo: i64, hi: i64, name: &str) -> Result<i64, OrganelleError> {
+fn clamp_int(x: i128, lo: i128, hi: i128, name: &str) -> Result<i128, OrganelleError> {
     if x < lo || x > hi {
-        return Err(err(format!("{name}={x} outside [{lo},{hi}]")));
+        // Wave106: caller name was echoed at up to 4096 chars.
+        return Err(err(format!("{}={x} outside [{lo},{hi}]", echo(name))));
     }
     Ok(x)
+}
+fn int128(v: &Value) -> Option<i128> {
+    // Wave106: Python ints are arbitrary precision; u64 values beyond
+    // i64 were rejected outright.
+    v.as_i64()
+        .map(i128::from)
+        .or_else(|| v.as_u64().map(i128::from))
 }
 // Python json.dumps(sort_keys=True, default=str): separators (', ', ': '),
 // ensure_ascii escapes, Python float repr.
@@ -159,7 +179,7 @@ fn int_or(input: &Value, key: &str, default: i64, lo: i64, hi: i64) -> Result<i6
             let x = v
                 .as_i64()
                 .ok_or_else(|| err(format!("{key} must be int")))?;
-            clamp_int(x, lo, hi, key)
+            clamp_int(x as i128, lo as i128, hi as i128, key).map(|v| v as i64)
         }
     }
 }
@@ -221,15 +241,20 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .as_str()
                 .filter(|s| ident(s))
                 .ok_or_else(|| err("name required (non-blank unpadded string)"))?;
-            let x = input["x"]
-                .as_i64()
-                .ok_or_else(|| err(format!("{name} must be int")))?;
-            let lo = input["lo"].as_i64().ok_or_else(|| err("lo required"))?;
-            let hi = input["hi"].as_i64().ok_or_else(|| err("hi required"))?;
+            let x =
+                int128(&input["x"]).ok_or_else(|| err(format!("{} must be int", echo(name))))?;
+            let lo = int128(&input["lo"]).ok_or_else(|| err("lo required"))?;
+            let hi = int128(&input["hi"]).ok_or_else(|| err("hi required"))?;
             if lo > hi {
                 return Err(err("lo must be <= hi"));
             }
-            Ok(serde_json::json!({"value": clamp_int(x, lo, hi, name)?}))
+            let value = clamp_int(x, lo, hi, name)?;
+            let value = if let Ok(v) = i64::try_from(value) {
+                serde_json::json!(v)
+            } else {
+                serde_json::json!(u64::try_from(value).unwrap_or(0))
+            };
+            Ok(serde_json::json!({"value": value}))
         }
         "cap_text" => {
             check_fields(input, &["s", "limit"])?;
@@ -260,7 +285,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 || input["payload"] == serde_json::json!({})
                 || input["payload"] == serde_json::json!([])
                 || input["payload"] == Value::Bool(false)
-                || input["payload"] == Value::String(String::new());
+                || input["payload"] == Value::String(String::new())
+                // Wave106: Python `payload or {}` -- numeric zero is falsy.
+                || input["payload"].as_f64() == Some(0.0);
             let raw = if falsy {
                 "{}".to_string()
             } else {
@@ -315,28 +342,28 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "clamp_int".to_string(),
                 description: "Validate int within [lo, hi]".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x","lo","hi","name"],"properties":{"name":{"type":"string","maxLength":4096},"x":{"type":"integer"},"lo":{"type":"integer"},"hi":{"type":"integer"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x","lo","hi","name"],"properties":{"name":{"type":"string","minLength":1,"maxLength":4096},"x":{"type":"integer"},"lo":{"type":"integer"},"hi":{"type":"integer"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "cap_text".to_string(),
                 description: "Cap text length (codepoints), report truncation".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["s"],"properties":{"s":{"type":"string","maxLength":1000000},"limit":{"type":"integer","minimum":0,"maximum":20000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["s"],"properties":{"s":{"maxLength":1000000},"limit":{"type":"integer","minimum":0,"maximum":20000,"default":20000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "bounded_payload".to_string(),
                 description: "Sorted-key JSON payload capped to max_chars".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["payload"],"properties":{"payload":{},"max_chars":{"type":"integer","minimum":0,"maximum":8000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["payload"],"properties":{"payload":{},"max_chars":{"type":"integer","minimum":0,"maximum":8000,"default":8000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "array_budget".to_string(),
                 description: "Reject array sizes over budget".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["sizes"],"properties":{"sizes":{"type":"array","maxItems":100000,"items":{"type":"integer","minimum":0}},"max_elems":{"type":"integer","minimum":0,"maximum":2000000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["sizes"],"properties":{"sizes":{"type":"array","maxItems":100000,"items":{"type":"integer","minimum":0}},"max_elems":{"type":"integer","minimum":0,"maximum":2000000,"default":2000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },

@@ -1,1 +1,148 @@
-{"schema_version":"1","name":"label-propagation","codon":"lb","version":"1.0.0","description":"Deterministic synchronous label-propagation communities (weighted, smallest-label tie-break, oscillation reported) + exact modularity score","contracts":[{"op":"communities","description":"Label-propagation community partition of an undirected weighted graph","input_schema":{"type":"object","required":["edges"]}},{"op":"score","description":"Weighted modularity Q and intra-community weight fraction of a partition","input_schema":{"type":"object","required":["edges","communities"]}}],"authority":{"mutation_class":"read_only","declared_valence":"proven","required_capability":null,"granted_capabilities":[]},"transports":["native","unix_socket","mcp","rest"],"receipt_policy":{"content_addressed":true,"algorithm":"sha256","chain":true}}
+{
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
+  "codon": "lb",
+  "contracts": [
+    {
+      "description": "Label-propagation community partition of an undirected weighted graph",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "edges": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "a": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "b": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "weight": {
+                  "minimum": 0,
+                  "type": "number"
+                }
+              },
+              "required": [
+                "a",
+                "b"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "max_iter": {
+            "default": 100,
+            "maximum": 10000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "nodes": {
+            "items": {
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
+        "required": [
+          "edges"
+        ],
+        "type": "object"
+      },
+      "op": "communities"
+    },
+    {
+      "description": "Weighted modularity Q and intra-community weight fraction of a partition",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "communities": {
+            "items": {
+              "items": {
+                "maxLength": 4096,
+                "minLength": 1,
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "edges": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "a": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "b": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "weight": {
+                  "minimum": 0,
+                  "type": "number"
+                }
+              },
+              "required": [
+                "a",
+                "b"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "nodes": {
+            "items": {
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
+        "required": [
+          "edges",
+          "communities"
+        ],
+        "type": "object"
+      },
+      "op": "score"
+    }
+  ],
+  "description": "Deterministic synchronous label-propagation communities (weighted, smallest-label tie-break, oscillation reported) + exact modularity score",
+  "name": "label-propagation",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
+  },
+  "schema_version": "1",
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "version": "1.0.0"
+}

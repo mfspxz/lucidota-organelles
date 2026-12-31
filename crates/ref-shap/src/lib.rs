@@ -14,13 +14,27 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
+/// Wave106: bounded/masked error echo.
+fn echo(s: &str) -> String {
+    s.chars().take(64).map(|c| {
+        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
+    }).collect()
+}
+#[allow(dead_code)]
+/// Wave106: canonical identity (non-blank unpadded, <=4096 chars, no
+/// control/invisible/bidi lookalikes).
+fn canonical(s: &str) -> bool {
+    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+}
+
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
         .ok_or_else(|| err("object input required"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -204,16 +218,22 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if raw_names.len() > 100_000 {
                 return Err(err("feature_names must be non-empty strings"));
             }
+            // Wave106: total feature-name text budget on borrowed
+            // strings before cloning the name list.
+            let mut budget = 10_000_000usize;
+            for n in raw_names {
+                if let Some(s) = n.as_str() {
+                    budget = budget
+                        .checked_sub(s.len())
+                        .ok_or_else(|| err("feature_names: total text budget exceeded"))?;
+                }
+            }
+            let _ = budget;
             let names = str_list(&input["feature_names"])?;
             // Wave14: empty/duplicate/blank names and ragged or
             // width-mismatched tensors used to panic (longer row), silently
             // truncate (shorter row / min(names, sums)), or rank nothing.
-            if names.is_empty()
-                || names.len() > 100_000
-                || names
-                    .iter()
-                    .any(|n| n.trim().is_empty() || n.trim() != n || n.chars().count() > 4096)
-            {
+            if names.is_empty() || names.len() > 100_000 || names.iter().any(|n| !canonical(n)) {
                 return Err(err("feature_names must be non-empty strings"));
             }
             let mut seen = std::collections::HashSet::new();
@@ -301,7 +321,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "xgboost/shap optional dependencies not in organelle; use exact_shapley/mean_abs",
             ))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -317,21 +340,21 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "kernel_weight".to_string(),
                 description: "Shapley kernel weight".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"subset_size":{"type":"integer","minimum":0},"feature_count":{"type":"integer","minimum":1,"maximum":170}},"required":["subset_size", "feature_count"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"subset_size":{"type":"integer","minimum":0,"maximum":169},"feature_count":{"type":"integer","minimum":1,"maximum":170}},"required":["subset_size", "feature_count"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "exact_shapley".to_string(),
                 description: "Exact Shapley value from value table".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"values":{"type":"array","maxItems":100000,"items":{"type":"number"}},"feature_index":{"type":"integer","minimum":0},"feature_count":{"type":"integer","minimum":1,"maximum":30}},"required":["values", "feature_index", "feature_count"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"values":{"type":"array","minItems":2,"maxItems":100000,"items":{"type":"number"}},"feature_index":{"type":"integer","minimum":0,"maximum":29},"feature_count":{"type":"integer","minimum":1,"maximum":30}},"required":["values", "feature_index", "feature_count"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "mean_abs".to_string(),
                 description: "Mean |SHAP| by feature from tensor".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"tensor":{"type":"array","maxItems":100000},"feature_names":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}}},"required":["tensor", "feature_names"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"tensor":{"type":"array","minItems":1,"maxItems":100000},"feature_names":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}}},"required":["tensor", "feature_names"]}),
                 mutation_class: None,
                 required_capability: None,
             },

@@ -1,68 +1,122 @@
 {
-  "schema_version": "1",
-  "name": "shap",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "sh",
-  "version": "1.0.0",
-  "description": "Reference SHAP attribution organelle (ALGOS shap_attribution.py port)",
   "contracts": [
     {
-      "op": "kernel_weight",
       "description": "Shapley kernel weight",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "feature_count": {
+            "maximum": 170,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "subset_size": {
+            "maximum": 169,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
         "required": [
           "subset_size",
           "feature_count"
         ],
         "type": "object"
-      }
+      },
+      "op": "kernel_weight"
     },
     {
-      "op": "exact_shapley",
       "description": "Exact Shapley value from value table",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "feature_count": {
+            "maximum": 30,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "feature_index": {
+            "maximum": 29,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "values": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "minItems": 2,
+            "type": "array"
+          }
+        },
         "required": [
           "values",
           "feature_index",
           "feature_count"
         ],
         "type": "object"
-      }
+      },
+      "op": "exact_shapley"
     },
     {
-      "op": "mean_abs",
       "description": "Mean |SHAP| by feature from tensor",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "feature_names": {
+            "items": {
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "tensor": {
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
         "required": [
           "tensor",
           "feature_names"
         ],
         "type": "object"
-      }
+      },
+      "op": "mean_abs"
     },
     {
-      "op": "tree_tensor",
       "description": "XGBoost TreeSHAP tensor (optional dep, rejected)",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {},
         "required": [],
         "type": "object"
-      }
+      },
+      "op": "tree_tensor"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference SHAP attribution organelle (ALGOS shap_attribution.py port)",
+  "name": "shap",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

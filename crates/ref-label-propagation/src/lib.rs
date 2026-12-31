@@ -22,22 +22,34 @@ fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
 
+/// Wave106: bounded/masked error echo.
+fn echo(s: &str) -> String {
+    s.chars().take(64).map(|c| {
+        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
+    }).collect()
+}
+#[allow(dead_code)]
+/// Wave106: canonical identity (non-blank unpadded, <=4096 chars, no
+/// control/invisible/bidi lookalikes).
+fn canonical(s: &str) -> bool {
+    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+}
+
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
         .ok_or_else(|| err("object input required"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
 }
 fn ident(s: &str) -> bool {
-    !s.trim().is_empty()
-        && s.trim() == s
-        && s.chars().count() <= 4096
-        && !s.chars().any(|c| c.is_control())
+    // Wave106: invisible/bidi lookalikes were distinct nodes.
+    canonical(s)
 }
 fn exact_f64(x: &Value) -> Option<f64> {
     // Integers beyond 2^53 in magnitude round through as_f64; reject
@@ -80,6 +92,28 @@ fn parse_graph(input: &Value) -> Result<Graph, OrganelleError> {
     if edges.len() > 100_000 {
         return Err(err("edges: exceeds 100000"));
     }
+    // Wave106: total identity-text budget on borrowed strings before
+    // cloning nodes/edges into the set and weight map.
+    let mut budget = 10_000_000usize;
+    if let Some(ns) = input.get("nodes").and_then(|v| v.as_array()) {
+        for n in ns {
+            if let Some(s) = n.as_str() {
+                budget = budget
+                    .checked_sub(s.len())
+                    .ok_or_else(|| err("graph: total identity text budget exceeded"))?;
+            }
+        }
+    }
+    for e in edges {
+        for key in ["a", "b"] {
+            if let Some(s) = e[key].as_str() {
+                budget = budget
+                    .checked_sub(s.len())
+                    .ok_or_else(|| err("graph: total identity text budget exceeded"))?;
+            }
+        }
+    }
+    let _ = budget;
     let mut set: BTreeSet<String> = BTreeSet::new();
     if let Some(ns) = input.get("nodes") {
         let ns = ns.as_array().ok_or_else(|| err("nodes: array required"))?;
@@ -280,15 +314,18 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "communities" => communities(input),
         "score" => score(input),
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "label-propagation".to_string(), codon: "lb".to_string(),
         version: "1.0.0".to_string(), description: "Deterministic synchronous label-propagation communities (weighted, smallest-label tie-break, oscillation reported) + exact modularity score".to_string(),
-        contracts: vec![Contract { op: "communities".to_string(), description: "Label-propagation community partition of an undirected weighted graph".to_string(), input_schema: serde_json::json!({"type":"object","required":["edges"],"additionalProperties":false,"properties":{"edges":{"type":"array","maxItems":100000},"nodes":{"type":"array","maxItems":100000},"max_iter":{"type":"integer","minimum":1,"maximum":10000}}}), mutation_class: None, required_capability: None },
-            Contract { op: "score".to_string(), description: "Weighted modularity Q and intra-community weight fraction of a partition".to_string(), input_schema: serde_json::json!({"type":"object","required":["edges","communities"],"additionalProperties":false,"properties":{"edges":{"type":"array","maxItems":100000},"nodes":{"type":"array","maxItems":100000},"communities":{"type":"array","maxItems":100000}}}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "communities".to_string(), description: "Label-propagation community partition of an undirected weighted graph".to_string(), input_schema: serde_json::json!({"type":"object","required":["edges"],"additionalProperties":false,"properties":{"edges":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"string","minLength":1,"maxLength":4096},"b":{"type":"string","minLength":1,"maxLength":4096},"weight":{"type":"number","minimum":0}}}},"nodes":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"max_iter":{"type":"integer","minimum":1,"maximum":10000,"default":100}}}), mutation_class: None, required_capability: None },
+            Contract { op: "score".to_string(), description: "Weighted modularity Q and intra-community weight fraction of a partition".to_string(), input_schema: serde_json::json!({"type":"object","required":["edges","communities"],"additionalProperties":false,"properties":{"edges":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"string","minLength":1,"maxLength":4096},"b":{"type":"string","minLength":1,"maxLength":4096},"weight":{"type":"number","minimum":0}}}},"nodes":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"communities":{"type":"array","maxItems":100000,"items":{"type":"array","minItems":1,"items":{"type":"string","minLength":1,"maxLength":4096}}}}}), mutation_class: None, required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly, declared_valence: Valence::Proven, required_capability: None, granted_capabilities: vec![] },
         transports: Transport::all().to_vec(),
         receipt_policy: ReceiptPolicy { content_addressed: true, algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },

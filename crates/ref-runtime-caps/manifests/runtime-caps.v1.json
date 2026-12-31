@@ -1,22 +1,42 @@
 {
-  "schema_version": "1",
-  "name": "runtime-caps",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "rc",
-  "version": "1.0.0",
-  "description": "Reference runtime caps organelle (ALGOS runtime_caps.py port)",
   "contracts": [
     {
-      "op": "constants",
       "description": "Cap constants",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {},
         "required": [],
         "type": "object"
-      }
+      },
+      "op": "constants"
     },
     {
-      "op": "clamp_int",
       "description": "Validate int within [lo, hi]",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "hi": {
+            "type": "integer"
+          },
+          "lo": {
+            "type": "integer"
+          },
+          "name": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "x": {
+            "type": "integer"
+          }
+        },
         "required": [
           "x",
           "lo",
@@ -24,54 +44,92 @@
           "name"
         ],
         "type": "object"
-      }
+      },
+      "op": "clamp_int"
     },
     {
-      "op": "cap_text",
       "description": "Cap text length (codepoints), report truncation",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "default": 20000,
+            "maximum": 20000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "s": {
+            "maxLength": 1000000
+          }
+        },
         "required": [
           "s"
         ],
         "type": "object"
-      }
+      },
+      "op": "cap_text"
     },
     {
-      "op": "bounded_payload",
       "description": "Sorted-key JSON payload capped to max_chars",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "max_chars": {
+            "default": 8000,
+            "maximum": 8000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "payload": {}
+        },
         "required": [
           "payload"
         ],
         "type": "object"
-      }
+      },
+      "op": "bounded_payload"
     },
     {
-      "op": "array_budget",
       "description": "Reject array sizes over budget",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "max_elems": {
+            "default": 2000000,
+            "maximum": 2000000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sizes": {
+            "items": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
           "sizes"
         ],
         "type": "object"
-      }
+      },
+      "op": "array_budget"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference runtime caps organelle (ALGOS runtime_caps.py port)",
+  "name": "runtime-caps",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

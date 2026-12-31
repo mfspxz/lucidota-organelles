@@ -1,76 +1,181 @@
 {
-  "schema_version": "1",
-  "name": "path-signature",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "sg",
-  "version": "1.0.0",
-  "description": "Reference path signature organelle (ALGOS path_signature.py port)",
   "contracts": [
     {
-      "op": "lead_lag",
       "description": "Lead-lag transform",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "depth": {
+            "default": 3,
+            "maximum": 10,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "path": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
         "required": [
           "path"
         ],
         "type": "object"
-      }
+      },
+      "op": "lead_lag"
     },
     {
-      "op": "signature",
       "description": "Signature levels (flat per level)",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "depth": {
+            "default": 3,
+            "maximum": 10,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "path": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
         "required": [
           "path"
         ],
         "type": "object"
-      }
+      },
+      "op": "signature"
     },
     {
-      "op": "signature_flat",
       "description": "Flattened signature",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "depth": {
+            "default": 3,
+            "maximum": 10,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "path": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
         "required": [
           "path"
         ],
         "type": "object"
-      }
+      },
+      "op": "signature_flat"
     },
     {
-      "op": "logsig_level2",
       "description": "Level-2 log signature",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "depth": {
+            "default": 3,
+            "maximum": 10,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "path": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
         "required": [
           "path"
         ],
         "type": "object"
-      }
+      },
+      "op": "logsig_level2"
     },
     {
-      "op": "normalize",
       "description": "Normalize path to unit total variation",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "depth": {
+            "default": 3,
+            "maximum": 10,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "path": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
         "required": [
           "path"
         ],
         "type": "object"
-      }
+      },
+      "op": "normalize"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference path signature organelle (ALGOS path_signature.py port)",
+  "name": "path-signature",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

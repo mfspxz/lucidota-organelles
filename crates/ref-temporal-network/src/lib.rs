@@ -28,13 +28,27 @@ struct Event {
     duration: f64,
 }
 
+/// Wave106: bounded/masked error echo.
+fn echo(s: &str) -> String {
+    s.chars().take(64).map(|c| {
+        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
+    }).collect()
+}
+#[allow(dead_code)]
+/// Wave106: canonical identity (non-blank unpadded, <=4096 chars, no
+/// control/invisible/bidi lookalikes).
+fn canonical(s: &str) -> bool {
+    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+}
+
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let o = input
         .as_object()
         .ok_or_else(|| err("input object required"))?;
     for k in o.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -72,11 +86,9 @@ fn node(v: &Value, what: &str) -> Result<String, OrganelleError> {
     let s = v
         .as_str()
         .ok_or_else(|| err(format!("{what}: string required")))?;
-    if s.is_empty()
-        || s.trim() != s
-        || s.chars().count() > 4096
-        || s.chars().any(|c| c.is_control())
-    {
+    // Wave106: canonical identity; invisible/bidi lookalikes were
+    // distinct nodes beside the plain form.
+    if !canonical(s) {
         return Err(err(format!(
             "{what}: non-blank, unpadded, <=4096 chars, no control required"
         )));
@@ -90,6 +102,19 @@ fn parse_events(input: &Value) -> Result<Vec<Event>, OrganelleError> {
     if evs.is_empty() || evs.len() > 100_000 {
         return Err(err("events: 1..=100000 required"));
     }
+    // Wave106: total identity-text budget on borrowed strings before
+    // cloning event endpoints.
+    let mut budget = 10_000_000usize;
+    for e in evs {
+        for key in ["from", "to"] {
+            if let Some(s) = e[key].as_str() {
+                budget = budget
+                    .checked_sub(s.len())
+                    .ok_or_else(|| err("events: total identity text budget exceeded"))?;
+            }
+        }
+    }
+    let _ = budget;
     let mut out = Vec::with_capacity(evs.len());
     for e in evs {
         check_fields(e, &["from", "to", "time", "duration"])?;
@@ -261,15 +286,18 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "earliest_arrival" => earliest_arrival(input),
         "reachable" => reachable(input),
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "temporal-network".to_string(), codon: "te".to_string(),
         version: "1.0.0".to_string(), description: "Temporal network analysis: earliest-arrival time-respecting paths and temporal reachability vs static".to_string(),
-        contracts: vec![Contract { op: "earliest_arrival".to_string(), description: "Earliest arrival via time-respecting path (waiting allowed, FIFO)".to_string(), input_schema: serde_json::json!({"type":"object","required":["events","source","target","start_time"],"additionalProperties":false,"properties":{"events":{"type":"array","maxItems":100000},"source":{"type":"string","maxLength":4096},"target":{"type":"string","maxLength":4096},"start_time":{"type":"number"}}}), mutation_class: None, required_capability: None },
-            Contract { op: "reachable".to_string(), description: "Temporally reachable set in window plus static-only gap".to_string(), input_schema: serde_json::json!({"type":"object","required":["events","source","start_time"],"additionalProperties":false,"properties":{"events":{"type":"array","maxItems":100000},"source":{"type":"string","maxLength":4096},"start_time":{"type":"number"},"end_time":{"type":"number"}}}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "earliest_arrival".to_string(), description: "Earliest arrival via time-respecting path (waiting allowed, FIFO)".to_string(), input_schema: serde_json::json!({"type":"object","required":["events","source","target","start_time"],"additionalProperties":false,"properties":{"events":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["from","to","time"],"properties":{"from":{"type":"string","minLength":1,"maxLength":4096},"to":{"type":"string","minLength":1,"maxLength":4096},"time":{"type":"number"},"duration":{"type":"number","minimum":0}}}},"source":{"type":"string","minLength":1,"maxLength":4096},"target":{"type":"string","minLength":1,"maxLength":4096},"start_time":{"type":"number"}}}), mutation_class: None, required_capability: None },
+            Contract { op: "reachable".to_string(), description: "Temporally reachable set in window plus static-only gap".to_string(), input_schema: serde_json::json!({"type":"object","required":["events","source","start_time"],"additionalProperties":false,"properties":{"events":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["from","to","time"],"properties":{"from":{"type":"string","minLength":1,"maxLength":4096},"to":{"type":"string","minLength":1,"maxLength":4096},"time":{"type":"number"},"duration":{"type":"number","minimum":0}}}},"source":{"type":"string","minLength":1,"maxLength":4096},"start_time":{"type":"number"},"end_time":{"type":"number"}}}), mutation_class: None, required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly, declared_valence: Valence::Proven, required_capability: None, granted_capabilities: vec![] },
         transports: Transport::all().to_vec(),
         receipt_policy: ReceiptPolicy { content_addressed: true, algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },

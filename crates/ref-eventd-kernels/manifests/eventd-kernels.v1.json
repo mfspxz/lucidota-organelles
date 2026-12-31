@@ -1,80 +1,178 @@
 {
-  "schema_version": "1",
-  "name": "eventd-kernels",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "ek",
-  "version": "1.0.0",
-  "description": "Reference eventd watch kernels: debounce, ledger tail, interval change (eventd/src/main.rs port)",
   "contracts": [
     {
-      "op": "debounce_sim",
       "description": "Quiet-period debounce + cooldown simulation",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "debounce_secs": {
+            "default": 10,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "events_ms": {
+            "items": {
+              "type": "integer"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
-          "events_ms",
-          "debounce_secs"
+          "events_ms"
         ],
         "type": "object"
-      }
+      },
+      "op": "debounce_sim"
     },
     {
-      "op": "ledger_chunk",
       "description": "Byte-offset ledger tail chunk processing",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "data": {
+            "maxLength": 1000000,
+            "type": "string"
+          },
+          "offset": {
+            "default": 0,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "path": {
+            "default": "",
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "pattern": {
+            "default": "",
+            "maxLength": 4096,
+            "type": "string"
+          }
+        },
         "required": [
-          "data",
-          "offset",
-          "pattern",
-          "path"
+          "data"
         ],
         "type": "object"
-      }
+      },
+      "op": "ledger_chunk"
     },
     {
-      "op": "interval_decision",
       "description": "Interval fire decision incl. change hash",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "default": 0,
+            "type": "integer"
+          },
+          "emit_kind": {
+            "default": "watch.fired",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "fire_on_exit": {
+            "items": {
+              "type": "integer"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "on_change_only": {
+            "default": false,
+            "type": "boolean"
+          },
+          "output": {
+            "maxLength": 1000000,
+            "type": "string"
+          },
+          "prev_hash": {
+            "maxLength": 4096,
+            "type": "string"
+          }
+        },
         "required": [
-          "code",
           "output"
         ],
         "type": "object"
-      }
+      },
+      "op": "interval_decision"
     },
     {
-      "op": "ignore_filter",
       "description": "Ignore-dir path filter",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "ignore_dirs": {
+            "items": {
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "paths": {
+            "items": {
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
           "paths",
           "ignore_dirs"
         ],
         "type": "object"
-      }
+      },
+      "op": "ignore_filter"
     },
     {
-      "op": "effective",
       "description": "Debounce/interval floors",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "debounce_secs": {
+            "default": 10,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "every_secs": {
+            "default": 0,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
         "required": [],
         "type": "object"
-      }
+      },
+      "op": "effective"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference eventd watch kernels: debounce, ledger tail, interval change (eventd/src/main.rs port)",
+  "name": "eventd-kernels",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

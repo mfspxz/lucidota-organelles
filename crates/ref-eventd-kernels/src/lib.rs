@@ -13,13 +13,27 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
+/// Wave106: bounded/masked error echo.
+fn echo(s: &str) -> String {
+    s.chars().take(64).map(|c| {
+        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
+    }).collect()
+}
+#[allow(dead_code)]
+/// Wave106: canonical identity (non-blank unpadded, <=4096 chars, no
+/// control/invisible/bidi lookalikes).
+fn canonical(s: &str) -> bool {
+    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+}
+
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
         .ok_or_else(|| err("object input required"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -66,6 +80,16 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
     if a.len() > 100_000 {
         return Err(err("string array capped at 100000"));
     }
+    // Wave106: total text budget on borrowed strings before cloning.
+    let mut budget = 10_000_000usize;
+    for x in a {
+        if let Some(s) = x.as_str() {
+            budget = budget
+                .checked_sub(s.len())
+                .ok_or_else(|| err("string array total text budget exceeded"))?;
+        }
+    }
+    let _ = budget;
     a.iter()
         .map(|x| {
             x.as_str()
@@ -75,7 +99,12 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
         .collect()
 }
 fn ident_ok(s: &str) -> bool {
-    s.chars().count() <= 4096 && !s.chars().any(|c| c.is_control())
+    // Wave106: invisible/bidi lookalikes were distinct identities.
+    s.chars().count() <= 4096
+        && !s.chars().any(|c| {
+            c.is_control()
+                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+        })
 }
 
 #[allow(dead_code)]
@@ -329,7 +358,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             "every_secs": opt_u64(input, "every_secs", 0)?.max(30),
             "ledger_poll_secs": 5}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -338,11 +370,11 @@ pub fn manifest() -> OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "eventd-kernels".to_string(), codon: "ek".to_string(),
         version: "1.0.0".to_string(), description: "Reference eventd watch kernels: debounce, ledger tail, interval change (eventd/src/main.rs port)".to_string(),
-        contracts: vec![Contract { op: "debounce_sim".to_string(), description: "Quiet-period debounce + cooldown simulation".to_string(), input_schema: serde_json::json!({"type":"object","required":["events_ms"],"additionalProperties":false,"properties":{"events_ms":{"type":"array","maxItems":100000},"debounce_secs":{"type":"integer","minimum":0}}}), mutation_class: None, required_capability: None },
-Contract { op: "ledger_chunk".to_string(), description: "Byte-offset ledger tail chunk processing".to_string(), input_schema: serde_json::json!({"type":"object","required":["data"],"additionalProperties":false,"properties":{"data":{"type":"string","maxLength":1000000},"offset":{"type":"integer","minimum":0},"pattern":{"type":"string","maxLength":4096},"path":{"type":"string","maxLength":4096}}}), mutation_class: None, required_capability: None },
-Contract { op: "interval_decision".to_string(), description: "Interval fire decision incl. change hash".to_string(), input_schema: serde_json::json!({"type":"object","required":["output"],"additionalProperties":false,"properties":{"code":{"type":"integer"},"fire_on_exit":{"type":"array","maxItems":100000},"on_change_only":{"type":"boolean"},"output":{"type":"string","maxLength":1000000},"prev_hash":{"type":"string","maxLength":4096},"emit_kind":{"type":"string","maxLength":4096}}}), mutation_class: None, required_capability: None },
-Contract { op: "ignore_filter".to_string(), description: "Ignore-dir path filter".to_string(), input_schema: serde_json::json!({"type":"object","required":["paths","ignore_dirs"],"additionalProperties":false,"properties":{"paths":{"type":"array","maxItems":100000},"ignore_dirs":{"type":"array","maxItems":100000}}}), mutation_class: None, required_capability: None },
-Contract { op: "effective".to_string(), description: "Debounce/interval floors".to_string(), input_schema: serde_json::json!({"type":"object","required":[],"additionalProperties":false,"properties":{"debounce_secs":{"type":"integer","minimum":0},"every_secs":{"type":"integer","minimum":0}}}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "debounce_sim".to_string(), description: "Quiet-period debounce + cooldown simulation".to_string(), input_schema: serde_json::json!({"type":"object","required":["events_ms"],"additionalProperties":false,"properties":{"events_ms":{"type":"array","maxItems":100000,"items":{"type":"integer"}},"debounce_secs":{"type":"integer","minimum":0,"default":10}}}), mutation_class: None, required_capability: None },
+Contract { op: "ledger_chunk".to_string(), description: "Byte-offset ledger tail chunk processing".to_string(), input_schema: serde_json::json!({"type":"object","required":["data"],"additionalProperties":false,"properties":{"data":{"type":"string","maxLength":1000000},"offset":{"type":"integer","minimum":0,"default":0},"pattern":{"type":"string","maxLength":4096,"default":""},"path":{"type":"string","maxLength":4096,"default":""}}}), mutation_class: None, required_capability: None },
+Contract { op: "interval_decision".to_string(), description: "Interval fire decision incl. change hash".to_string(), input_schema: serde_json::json!({"type":"object","required":["output"],"additionalProperties":false,"properties":{"code":{"type":"integer","default":0},"fire_on_exit":{"type":"array","maxItems":100000,"items":{"type":"integer"}},"on_change_only":{"type":"boolean","default":false},"output":{"type":"string","maxLength":1000000},"prev_hash":{"type":"string","maxLength":4096},"emit_kind":{"type":"string","minLength":1,"maxLength":4096,"default":"watch.fired"}}}), mutation_class: None, required_capability: None },
+Contract { op: "ignore_filter".to_string(), description: "Ignore-dir path filter".to_string(), input_schema: serde_json::json!({"type":"object","required":["paths","ignore_dirs"],"additionalProperties":false,"properties":{"paths":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"ignore_dirs":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}}}}), mutation_class: None, required_capability: None },
+Contract { op: "effective".to_string(), description: "Debounce/interval floors".to_string(), input_schema: serde_json::json!({"type":"object","required":[],"additionalProperties":false,"properties":{"debounce_secs":{"type":"integer","minimum":0,"default":10},"every_secs":{"type":"integer","minimum":0,"default":0}}}), mutation_class: None, required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly,
             declared_valence: Valence::Proven, required_capability: None,
             granted_capabilities: vec![] },

@@ -78,6 +78,18 @@ fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
     if elements > 100_000 {
         return Err(err("path elements exceeds 100000 cap"));
     }
+    // Wave106: shape from borrowed lengths before converting elements,
+    // so a mistyped element cannot mask a ragged path.
+    if let Some(first) = rows.first() {
+        let width = first.as_array().map_or(0, |a| a.len());
+        if width == 0
+            || rows
+                .iter()
+                .any(|r| r.as_array().is_none_or(|a| a.len() != width))
+        {
+            return Err(err("path rows must be non-empty and equal length"));
+        }
+    }
     rows.iter().map(f64_list).collect()
 }
 #[allow(dead_code)]
@@ -149,13 +161,27 @@ fn level2(path: &[Vec<f64>]) -> Vec<Vec<f64>> {
     s2
 }
 
+/// Wave106: bounded/masked error echo.
+fn echo(s: &str) -> String {
+    s.chars().take(64).map(|c| {
+        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
+    }).collect()
+}
+#[allow(dead_code)]
+/// Wave106: canonical identity (non-blank unpadded, <=4096 chars, no
+/// control/invisible/bidi lookalikes).
+fn canonical(s: &str) -> bool {
+    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+}
+
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
         .ok_or_else(|| err("object input required"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -183,7 +209,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         op,
         "lead_lag" | "signature" | "signature_flat" | "logsig_level2" | "normalize"
     ) {
-        return Err(OrganelleError::not_found(format!("unknown op {op}")));
+        return Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        )));
     }
     check_fields(input, &["path", "depth"])?;
     let path = matrix(&input["path"])?;
@@ -211,10 +240,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     {
         return Err(err("signature size exceeds 1000000 cap"));
     }
+    // Wave106: dim^2 was capped but rows x dim^2 total level2 work
+    // was not.
     if matches!(op, "signature" | "logsig_level2")
-        && dim.checked_mul(dim).is_none_or(|n| n > 1_000_000)
+        && (dim.checked_mul(dim).is_none_or(|n| n > 1_000_000)
+            || dim
+                .checked_mul(dim)
+                .and_then(|n| n.checked_mul(path.len()))
+                .is_none_or(|n| n > 10_000_000))
     {
-        return Err(err("level2 work dim^2 exceeds 1000000 cap"));
+        return Err(err("level2 work rows*dim^2 exceeds 10000000 cap"));
     }
     if matches!(op, "signature" | "signature_flat") {
         let level_total: usize = (1..=depth).map(|k| dim.pow(k as u32)).sum();
@@ -293,7 +328,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             Ok(serde_json::json!({"path": norm_mat(out), "total_variation": norm0(tv)}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -309,35 +347,35 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "lead_lag".to_string(),
                 description: "Lead-lag transform".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["path"],"additionalProperties":false,"properties":{"path":{"type":"array","maxItems":100000},"depth":{"type":"integer","minimum":1,"maximum":10}}}),
+                input_schema: serde_json::json!({"type":"object","required":["path"],"additionalProperties":false,"properties":{"path":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"items":{"type":"number"}}},"depth":{"type":"integer","minimum":1,"maximum":10,"default":3}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "signature".to_string(),
                 description: "Signature levels (flat per level)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["path"],"additionalProperties":false,"properties":{"path":{"type":"array","maxItems":100000},"depth":{"type":"integer","minimum":1,"maximum":10}}}),
+                input_schema: serde_json::json!({"type":"object","required":["path"],"additionalProperties":false,"properties":{"path":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"items":{"type":"number"}}},"depth":{"type":"integer","minimum":1,"maximum":10,"default":3}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "signature_flat".to_string(),
                 description: "Flattened signature".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["path"],"additionalProperties":false,"properties":{"path":{"type":"array","maxItems":100000},"depth":{"type":"integer","minimum":1,"maximum":10}}}),
+                input_schema: serde_json::json!({"type":"object","required":["path"],"additionalProperties":false,"properties":{"path":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"items":{"type":"number"}}},"depth":{"type":"integer","minimum":1,"maximum":10,"default":3}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "logsig_level2".to_string(),
                 description: "Level-2 log signature".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["path"],"additionalProperties":false,"properties":{"path":{"type":"array","maxItems":100000},"depth":{"type":"integer","minimum":1,"maximum":10}}}),
+                input_schema: serde_json::json!({"type":"object","required":["path"],"additionalProperties":false,"properties":{"path":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"items":{"type":"number"}}},"depth":{"type":"integer","minimum":1,"maximum":10,"default":3}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "normalize".to_string(),
                 description: "Normalize path to unit total variation".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["path"],"additionalProperties":false,"properties":{"path":{"type":"array","maxItems":100000},"depth":{"type":"integer","minimum":1,"maximum":10}}}),
+                input_schema: serde_json::json!({"type":"object","required":["path"],"additionalProperties":false,"properties":{"path":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"items":{"type":"number"}}},"depth":{"type":"integer","minimum":1,"maximum":10,"default":3}}}),
                 mutation_class: None,
                 required_capability: None,
             },

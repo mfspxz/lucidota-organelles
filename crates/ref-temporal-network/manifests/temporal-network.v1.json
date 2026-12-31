@@ -1,1 +1,147 @@
-{"schema_version":"1","name":"temporal-network","codon":"te","version":"1.0.0","description":"Temporal network analysis: earliest-arrival time-respecting paths and temporal reachability vs static","contracts":[{"op":"earliest_arrival","description":"Earliest arrival via time-respecting path (waiting allowed, FIFO)","input_schema":{"type":"object","required":["events","source","target","start_time"]}},{"op":"reachable","description":"Temporally reachable set in window plus static-only gap","input_schema":{"type":"object","required":["events","source","start_time"]}}],"authority":{"mutation_class":"read_only","declared_valence":"proven","required_capability":null,"granted_capabilities":[]},"transports":["native","unix_socket","mcp","rest"],"receipt_policy":{"content_addressed":true,"algorithm":"sha256","chain":true}}
+{
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
+  "codon": "te",
+  "contracts": [
+    {
+      "description": "Earliest arrival via time-respecting path (waiting allowed, FIFO)",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "events": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "duration": {
+                  "minimum": 0,
+                  "type": "number"
+                },
+                "from": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "time": {
+                  "type": "number"
+                },
+                "to": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "from",
+                "to",
+                "time"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "source": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "start_time": {
+            "type": "number"
+          },
+          "target": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "events",
+          "source",
+          "target",
+          "start_time"
+        ],
+        "type": "object"
+      },
+      "op": "earliest_arrival"
+    },
+    {
+      "description": "Temporally reachable set in window plus static-only gap",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "end_time": {
+            "type": "number"
+          },
+          "events": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "duration": {
+                  "minimum": 0,
+                  "type": "number"
+                },
+                "from": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "time": {
+                  "type": "number"
+                },
+                "to": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "from",
+                "to",
+                "time"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "source": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "start_time": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "events",
+          "source",
+          "start_time"
+        ],
+        "type": "object"
+      },
+      "op": "reachable"
+    }
+  ],
+  "description": "Temporal network analysis: earliest-arrival time-respecting paths and temporal reachability vs static",
+  "name": "temporal-network",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
+  },
+  "schema_version": "1",
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "version": "1.0.0"
+}
