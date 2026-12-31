@@ -66,6 +66,22 @@ pub struct ProvenanceGraph {
     edges: Vec<KnowledgeEdge>,
 }
 
+/// Bounded caller-string echo for errors (wave86).
+fn bounded(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push_str("...");
+    }
+    out
+}
+fn valid_id(s: &str) -> bool {
+    !s.is_empty() && s.trim() == s && s.len() <= 256 && !s.chars().any(|c| c.is_control())
+}
+
 impl ProvenanceGraph {
     pub fn new() -> Self {
         Self::default()
@@ -77,10 +93,12 @@ impl ProvenanceGraph {
         node: KnowledgeNode,
     ) -> Result<(), GraphError> {
         ontology.require_term(&node.ontology_term)?;
-        if node.id.trim().is_empty()
-            || node.id.len() > 256
+        // wave86: padded/control-char node ids and control-char labels
+        // were accepted.
+        if !valid_id(&node.id)
             || node.label.trim().is_empty()
             || node.label.len() > 4096
+            || node.label.chars().any(|c| c.is_control())
             || node.evidence_ids.len() > 1024
             || node
                 .evidence_ids
@@ -89,19 +107,27 @@ impl ProvenanceGraph {
                 .len()
                 != node.evidence_ids.len()
         {
-            return Err(GraphError::Invalid(node.id));
+            return Err(GraphError::Invalid(bounded(&node.id)));
         }
         if node.evidence_ids.is_empty() {
-            return Err(GraphError::MissingProvenance(node.id));
+            return Err(GraphError::MissingProvenance(bounded(&node.id)));
         }
         if self.nodes.contains_key(&node.id) {
-            return Err(GraphError::DuplicateNode(node.id));
+            return Err(GraphError::DuplicateNode(bounded(&node.id)));
         }
         self.nodes.insert(node.id.clone(), node);
         Ok(())
     }
 
     pub fn insert_edge(&mut self, edge: KnowledgeEdge) -> Result<(), GraphError> {
+        // wave86: self-edges counted as contradictions; endpoint echoes
+        // were unbounded.
+        if edge.from == edge.to {
+            return Err(GraphError::Invalid(format!(
+                "self-edge {}",
+                bounded(&edge.from)
+            )));
+        }
         if edge.evidence_ids.len() > 1024
             || edge
                 .evidence_ids
@@ -110,7 +136,11 @@ impl ProvenanceGraph {
                 .len()
                 != edge.evidence_ids.len()
         {
-            return Err(GraphError::Invalid(format!("{}->{}", edge.from, edge.to)));
+            return Err(GraphError::Invalid(format!(
+                "{}->{}",
+                bounded(&edge.from),
+                bounded(&edge.to)
+            )));
         }
         if self
             .edges
@@ -119,20 +149,22 @@ impl ProvenanceGraph {
         {
             return Err(GraphError::DuplicateEdge(format!(
                 "{}->{}",
-                edge.from, edge.to
+                bounded(&edge.from),
+                bounded(&edge.to)
             )));
         }
         if edge.evidence_ids.is_empty() {
             return Err(GraphError::MissingProvenance(format!(
                 "{}->{}",
-                edge.from, edge.to
+                bounded(&edge.from),
+                bounded(&edge.to)
             )));
         }
         if !self.nodes.contains_key(&edge.from) {
-            return Err(GraphError::UnknownNode(edge.from));
+            return Err(GraphError::UnknownNode(bounded(&edge.from)));
         }
         if !self.nodes.contains_key(&edge.to) {
-            return Err(GraphError::UnknownNode(edge.to));
+            return Err(GraphError::UnknownNode(bounded(&edge.to)));
         }
         self.edges.push(edge);
         Ok(())

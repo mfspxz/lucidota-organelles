@@ -159,6 +159,11 @@ pub struct CompiledOntology {
     pub c25_terms: BTreeSet<String>,
 }
 
+/// wave86: catalog/ring/custom names were padded/control/unbounded.
+fn valid_name(s: &str) -> bool {
+    !s.is_empty() && s.trim() == s && s.len() <= 128 && !s.chars().any(|c| c.is_control())
+}
+
 impl CompiledOntology {
     /// Compile and validate an `OntologyPreset` fail-closed.
     pub fn compile(preset: &OntologyPreset) -> Result<Self, OntologyError> {
@@ -173,6 +178,17 @@ impl CompiledOntology {
             OntologyPreset::Go50 { d25, c25 } => {
                 let d25_terms = extract_ring("D-25", d25, 25)?;
                 let c25_terms = extract_ring("C-25", c25, 25)?;
+                // wave86: a term in both rings, or already in GO-50, was
+                // accepted with ambiguous membership (total deduped it).
+                let global: BTreeSet<&str> = GO50_TERMS.iter().copied().collect();
+                if d25_terms.iter().any(|t| c25_terms.contains(t))
+                    || d25_terms
+                        .iter()
+                        .chain(c25_terms.iter())
+                        .any(|t| global.contains(t.as_str()))
+                {
+                    return Err(OntologyError::InvalidTermSyntax);
+                }
                 Ok(Self {
                     label: "go50+d25+c25".into(),
                     public_warning: Some(GO50_PUBLIC_WARNING),
@@ -185,7 +201,7 @@ impl CompiledOntology {
                 if !cfg.certified_only {
                     return Err(OntologyError::UncertifiedImportRejected);
                 }
-                if cfg.catalog_name.trim().is_empty() {
+                if !valid_name(&cfg.catalog_name) {
                     return Err(OntologyError::InvalidTermSyntax);
                 }
                 let terms = validate_term_list(&cfg.imported_terms)?;
@@ -201,7 +217,7 @@ impl CompiledOntology {
                 })
             }
             OntologyPreset::Custom { name, terms } => {
-                if name.trim().is_empty() || name.len() > 128 {
+                if !valid_name(name) {
                     return Err(OntologyError::InvalidTermSyntax);
                 }
                 let set = validate_term_list(terms)?;
@@ -253,7 +269,7 @@ fn extract_ring(
     let raw = match src {
         RingExtensionSource::None => return Ok(BTreeSet::new()),
         RingExtensionSource::Static { ring_name, terms } => {
-            if ring_name.trim().is_empty() {
+            if !valid_name(ring_name) {
                 return Err(OntologyError::InvalidTermSyntax);
             }
             terms
@@ -262,7 +278,7 @@ fn extract_ring(
             if !cfg.certified_only {
                 return Err(OntologyError::UncertifiedImportRejected);
             }
-            if cfg.catalog_name.trim().is_empty() {
+            if !valid_name(&cfg.catalog_name) {
                 return Err(OntologyError::InvalidTermSyntax);
             }
             &cfg.imported_terms

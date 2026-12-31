@@ -15,13 +15,25 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
+/// Bounded caller-string echo for errors (wave86: unbounded echo).
+fn bounded(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push_str("...");
+    }
+    out
+}
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err(format!("unknown field {}", bounded(k))));
         }
     }
     Ok(())
@@ -137,7 +149,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"core": r.core, "max_core": r.max_core,
                 "hist": r.hist.iter().map(|(k, c)| serde_json::json!({"k": k, "count": c})).collect::<Vec<_>>()}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            bounded(op)
+        ))),
     }
 }
 
@@ -151,7 +166,7 @@ pub fn manifest() -> OrganelleManifest {
         contracts: vec![Contract {
             op: "k_core".to_string(),
             description: "Batagelj-Zaversnik core numbers, undirected".to_string(),
-            input_schema: serde_json::json!({"type":"object","required":["n", "edges"]}),
+            input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n","edges"],"properties":{"n":{"type":"integer","minimum":0,"maximum":1000000},"edges":{"type":"array","maxItems":1000000}}}),
             mutation_class: None,
             required_capability: None,
         }],

@@ -60,11 +60,13 @@ impl Graph {
         self.nodes.len()
     }
     pub fn und_degree(&self, v: usize) -> usize {
-        self.und_simple[v].len()
+        // wave86: out-of-range direct-API access panicked.
+        self.und_simple.get(v).map_or(0, |a| a.len())
     }
     pub fn type_name(&self, v: usize) -> &str {
-        self.type_names
-            .get(self.nodes[v].type_id as usize)
+        self.nodes
+            .get(v)
+            .and_then(|n| self.type_names.get(n.type_id as usize))
             .map(|s| s.as_str())
             .unwrap_or("?")
     }
@@ -77,13 +79,25 @@ impl Graph {
         hex_encode(&h.finalize())
     }
 }
+/// Bounded caller-string echo for errors (wave86: unbounded echo).
+fn bounded(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push_str("...");
+    }
+    out
+}
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err(format!("unknown field {}", bounded(k))));
         }
     }
     Ok(())
@@ -150,14 +164,25 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
                 .filter(|a| a.len() == n)
                 .ok_or_else(|| err("node_ids must be an array of length n"))?;
             let mut seen = std::collections::HashSet::new();
+            let mut total_id_chars = 0usize;
             let mut ids = Vec::with_capacity(n);
             for v in a {
                 let id = v
                     .as_str()
-                    .filter(|s| !s.trim().is_empty() && s.trim() == *s && s.len() <= 4096)
+                    .filter(|s| {
+                        !s.trim().is_empty()
+                            && s.trim() == *s
+                            && s.len() <= 4096
+                            && !s.chars().any(|c| c.is_control())
+                    })
                     .ok_or_else(|| {
-                        err("node_ids entries must be non-blank unpadded strings <=4096 bytes")
+                        err("node_ids entries must be non-blank unpadded strings <=4096 bytes, no control chars")
                     })?;
+                // wave86: total identity-char budget (n x 4096 was unbounded).
+                total_id_chars += id.chars().count();
+                if total_id_chars > 1_000_000 {
+                    return Err(err("node_ids total chars over budget (max 1000000)"));
+                }
                 if !seen.insert(id.to_string()) {
                     return Err(err("node_ids must be unique"));
                 }
@@ -187,11 +212,19 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
                 .iter()
                 .map(|v| {
                     v.as_str()
-                        .filter(|s| !s.trim().is_empty() && s.trim() == *s && s.len() <= 4096)
+                        .filter(|s| {
+                            !s.trim().is_empty()
+                                && s.trim() == *s
+                                && s.len() <= 4096
+                                && !s.chars().any(|c| c.is_control())
+                        })
                         .map(String::from)
-                        .ok_or_else(|| err("type_names entries must be non-blank unpadded strings"))
+                        .ok_or_else(|| err("type_names entries must be non-blank unpadded strings, no control chars"))
                 })
                 .collect::<Result<Vec<String>, OrganelleError>>()?;
+            if names.iter().map(|s| s.chars().count()).sum::<usize>() > 1_000_000 {
+                return Err(err("type_names total chars over budget (max 1000000)"));
+            }
             let mut seen = std::collections::HashSet::new();
             if names.iter().any(|n| !seen.insert(n.clone())) {
                 return Err(err("type_names must be unique"));
@@ -306,6 +339,24 @@ pub struct MatchResult {
 /// Count/enumerate matches of `pattern` in `g`, up to `cap` matches.
 pub fn vf2_match(g: &Graph, pattern: &Pattern, cap: usize, sample_cap: usize) -> MatchResult {
     let pn = pattern.nodes.len();
+    // wave86: cap=0 counted one match before noticing; pattern edges naming
+    // nonexistent pattern nodes panicked in neighbours()/mapping indexing.
+    if cap == 0 {
+        return MatchResult {
+            count: 0,
+            truncated: true,
+            samples: Vec::new(),
+        };
+    }
+    if pattern.edges.iter().any(|&(a, b, _)| a >= pn || b >= pn)
+        || pattern.non_edges.iter().any(|&(a, b)| a >= pn || b >= pn)
+    {
+        return MatchResult {
+            count: 0,
+            truncated: false,
+            samples: Vec::new(),
+        };
+    }
     // Static visit order: degree desc, then #constraints desc, then id.
     let mut order: Vec<usize> = (0..pn).collect();
     order.sort_by(|&a, &b| {
@@ -594,12 +645,19 @@ fn wedge_count_exact(g: &Graph, hub_types: &[u8], spoke_types: &[u8], preds: &[u
         if !hub_types.contains(&g.nodes[v].type_id) {
             continue;
         }
-        let mut spokes = 0u64;
+        // wave86: count DISTINCT spoke nodes; one doc linked by both
+        // listed_in and parent was two spokes, inventing a phantom wedge.
+        let mut spoke_set = std::collections::HashSet::new();
         for &(u, p) in &g.und_typed[v] {
-            if preds.contains(&p) && spoke_types.contains(&g.nodes[u as usize].type_id) {
-                spokes += 1;
+            if preds.contains(&p)
+                && g.nodes
+                    .get(u as usize)
+                    .is_some_and(|n| spoke_types.contains(&n.type_id))
+            {
+                spoke_set.insert(u);
             }
         }
+        let spokes = spoke_set.len() as u64;
         total += spokes * spokes.saturating_sub(1) / 2;
     }
     total
@@ -924,7 +982,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "broker_stats" => &["sample_cap", "top_n"],
         "time_window" => &["sample_cap", "timestamps"],
-        _ => return Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => {
+            return Err(OrganelleError::not_found(format!(
+                "unknown op {}",
+                bounded(op)
+            )))
+        }
     };
     let mut allowed: Vec<&str> = vec!["n", "edges", "node_types", "node_ids", "type_names"];
     allowed.extend_from_slice(extra);
@@ -944,6 +1007,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
     };
     let sample_cap = opt_cap("sample_cap", 20)?;
+    // wave86: mistyped top_n was masked by a malformed graph (validated
+    // only after graph construction).
+    let top_n = if op == "broker_stats" {
+        opt_cap("top_n", 10)?
+    } else {
+        10
+    };
     let g = graph_from_input(input)?;
     match op {
         "triangle" => Ok(receipt_json(&motif_triangle(&g), sample_cap)),
@@ -951,12 +1021,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "star3" => Ok(receipt_json(&motif_star3(&g), sample_cap)),
         "broker_star3" => Ok(receipt_json(&motif_broker_star3(&g), sample_cap)),
         "path_through_hub" => Ok(receipt_json(&motif_path_through_hub(&g), sample_cap)),
-        "broker_stats" => {
-            let top_n = opt_cap("top_n", 10)?;
-            Ok(
-                serde_json::json!({"brokers": serde_json::to_value(broker_stats(&g, top_n)).unwrap()}),
-            )
-        }
+        "broker_stats" => Ok(
+            serde_json::json!({"brokers": serde_json::to_value(broker_stats(&g, top_n)).unwrap()}),
+        ),
         "time_window" => {
             let mut ts: HashMap<u32, Vec<(String, i64)>> = HashMap::new();
             let ts_arr = input["timestamps"]
@@ -977,8 +1044,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     as u32;
                 let kind = a[1]
                     .as_str()
-                    .filter(|s| !s.trim().is_empty() && s.trim() == *s && s.len() <= 4096)
-                    .ok_or_else(|| err("timestamp kind must be a non-blank unpadded string"))?
+                    .filter(|s| {
+                        !s.trim().is_empty()
+                            && s.trim() == *s
+                            && s.len() <= 4096
+                            && !s.chars().any(|c| c.is_control())
+                    })
+                    .ok_or_else(|| {
+                        err("timestamp kind must be a non-blank unpadded string, no control chars")
+                    })?
                     .to_string();
                 let epoch = a[2]
                     .as_i64()
@@ -997,8 +1071,30 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "doc_nodes_total": r.doc_nodes_total, "samples": samples}),
             )
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            bounded(op)
+        ))),
     }
+}
+
+/// Closed input schema (wave86: schemas were open, optionals undeclared).
+fn graph_schema(extra: &[(&str, serde_json::Value)], required_extra: &[&str]) -> Value {
+    let mut props = serde_json::json!({
+        "n": {"type": "integer", "minimum": 0, "maximum": 1000000},
+        "edges": {"type": "array", "maxItems": 1000000},
+        "node_types": {"type": "array", "maxItems": 1000000},
+        "node_ids": {"type": "array", "maxItems": 1000000},
+        "type_names": {"type": "array", "maxItems": 256},
+        "sample_cap": {"type": "integer", "minimum": 0, "maximum": 10000}
+    });
+    for (k, v) in extra {
+        props[k] = v.clone();
+    }
+    let mut required = vec!["n", "edges"];
+    required.extend_from_slice(required_extra);
+    serde_json::json!({"type": "object", "additionalProperties": false,
+        "required": required, "properties": props})
 }
 
 pub fn manifest() -> OrganelleManifest {
@@ -1012,7 +1108,7 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "triangle".to_string(),
                 description: "A13 triangle motif count + samples (VF2 monotone)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["n","edges"]}),
+                input_schema: graph_schema(&[], &[]),
                 mutation_class: None,
                 required_capability: None,
             },
@@ -1020,14 +1116,14 @@ pub fn manifest() -> OrganelleManifest {
                 op: "common_neighbor".to_string(),
                 description: "A13 doc-folder-doc wedge, combinatorial exact + VF2 cross-check"
                     .to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["n","edges"]}),
+                input_schema: graph_schema(&[], &[]),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "star3".to_string(),
                 description: "A13 star-3 exact count + VF2 samples".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["n","edges"]}),
+                input_schema: graph_schema(&[], &[]),
                 mutation_class: None,
                 required_capability: None,
             },
@@ -1035,21 +1131,27 @@ pub fn manifest() -> OrganelleManifest {
                 op: "broker_star3".to_string(),
                 description: "A13 broker star-3 (non-adjacent leaves), VF2 count/lower bound"
                     .to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["n","edges"]}),
+                input_schema: graph_schema(&[], &[]),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "path_through_hub".to_string(),
                 description: "A13 A-H-B paths with deg(H)>=100, exact + VF2 samples".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["n","edges"]}),
+                input_schema: graph_schema(&[], &[]),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "broker_stats".to_string(),
                 description: "A13 broker fraction for top hubs; top_n optional".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["n","edges"]}),
+                input_schema: graph_schema(
+                    &[(
+                        "top_n",
+                        serde_json::json!({"type":"integer","minimum":0,"maximum":10000}),
+                    )],
+                    &[],
+                ),
                 mutation_class: None,
                 required_capability: None,
             },
@@ -1057,7 +1159,13 @@ pub fn manifest() -> OrganelleManifest {
                 op: "time_window".to_string(),
                 description: "A13 doc-folder-doc co-occurrence within 24h from supplied timestamps"
                     .to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["n","edges","timestamps"]}),
+                input_schema: graph_schema(
+                    &[(
+                        "timestamps",
+                        serde_json::json!({"type":"array","maxItems":100000}),
+                    )],
+                    &["timestamps"],
+                ),
                 mutation_class: None,
                 required_capability: None,
             },

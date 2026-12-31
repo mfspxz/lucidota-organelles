@@ -415,8 +415,14 @@ impl SpecIndex {
     pub fn new() -> Self {
         Self::default()
     }
-    pub fn insert(&mut self, spec: WorkflowSpecV2) {
+    /// Insert a spec; returns false (keeping the first) on duplicate id
+    /// (wave86: duplicates silently overwrote the earlier spec).
+    pub fn insert(&mut self, spec: WorkflowSpecV2) -> bool {
+        if self.specs.contains_key(&spec.id) {
+            return false;
+        }
         self.specs.insert(spec.id.clone(), spec);
+        true
     }
     pub fn get(&self, id: &str) -> Option<&WorkflowSpecV2> {
         self.specs.get(id)
@@ -606,6 +612,16 @@ impl WorkflowSpecV2 {
     /// subworkflow node whose child is in `index` — the child's graph
     /// digest (a parent is a different spec when its child changes).
     pub fn graph_digest(&self, index: Option<&SpecIndex>) -> ContentDigest {
+        let mut visiting = std::collections::HashSet::new();
+        visiting.insert(self.id.clone());
+        self.graph_digest_inner(index, &mut visiting)
+    }
+
+    fn graph_digest_inner(
+        &self,
+        index: Option<&SpecIndex>,
+        visiting: &mut std::collections::HashSet<String>,
+    ) -> ContentDigest {
         let mut scrubbed = self.clone();
         scrubbed.doc.clear();
         fn scrub_node(n: &mut Node) {
@@ -633,7 +649,18 @@ impl WorkflowSpecV2 {
             refs.dedup();
             for r in refs {
                 if let Some(child) = index.get(r) {
-                    payload.extend_from_slice(child.graph_digest(Some(index)).as_bytes());
+                    // wave86: subworkflow cycles recursed to stack overflow
+                    // in the direct API (validate caught them elsewhere).
+                    // A back-edge contributes a fixed cycle marker instead.
+                    if visiting.insert(r.to_string()) {
+                        payload.extend_from_slice(
+                            child.graph_digest_inner(Some(index), visiting).as_bytes(),
+                        );
+                        visiting.remove(r);
+                    } else {
+                        payload.extend_from_slice(b"luci2ota.subworkflow-cycle");
+                        payload.extend_from_slice(r.as_bytes());
+                    }
                 }
             }
         }

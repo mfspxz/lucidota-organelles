@@ -13,13 +13,25 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
+/// Bounded caller-string echo for errors (wave86: unbounded echo).
+fn bounded(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push_str("...");
+    }
+    out
+}
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err(format!("unknown field {}", bounded(k))));
         }
     }
     Ok(())
@@ -55,7 +67,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "normalized_levenshtein": normalized_levenshtein(a, b)}),
             )
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            bounded(op)
+        ))),
     }
 }
 
@@ -66,7 +81,7 @@ pub fn manifest() -> OrganelleManifest {
         version: "1.0.0".to_string(), description: "Reference string similarity organelle: Jaro-Winkler + normalized Levenshtein (inventory A20/A21)".to_string(),
         contracts: vec![
             Contract { op: "similarity".to_string(), description: "jaro_winkler, jaro, normalized_levenshtein in [0,1]".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["a", "b"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"string","maxLength":4096},"b":{"type":"string","maxLength":4096}}}),
                 mutation_class: None, required_capability: None }
         ],
         authority: Authority { mutation_class: MutationClass::ReadOnly,

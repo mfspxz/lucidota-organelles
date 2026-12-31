@@ -19,6 +19,59 @@ use std::sync::Arc;
 fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
+/// Bounded caller-string echo for errors (wave86).
+fn bounded(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push_str("...");
+    }
+    out
+}
+/// wave86: unknown top-level fields were silently ignored on every op.
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {}", bounded(k))));
+        }
+    }
+    Ok(())
+}
+/// Borrowed size estimate with early exit (wave86: rows were serialized
+/// whole to measure them, drafts cloned before the count cap, and the
+/// total across rows was unbudgeted: 4096 x 64KiB).
+fn value_size(v: &Value, budget: &mut usize) -> bool {
+    // Returns false when the budget is exceeded.
+    let cost = match v {
+        Value::Null | Value::Bool(_) | Value::Number(_) => 8,
+        Value::String(s) => s.len() + 2,
+        Value::Array(a) => {
+            for x in a {
+                if !value_size(x, budget) {
+                    return false;
+                }
+            }
+            2
+        }
+        Value::Object(o) => {
+            for (k, x) in o {
+                *budget = budget.saturating_sub(k.len() + 3);
+                if *budget == 0 || !value_size(x, budget) {
+                    return false;
+                }
+            }
+            2
+        }
+    };
+    *budget = budget.saturating_sub(cost);
+    *budget > 0
+}
 static SEQ: AtomicU64 = AtomicU64::new(0);
 fn compat_str(c: Compat) -> &'static str {
     match c {
@@ -46,22 +99,26 @@ fn with_index<T>(
         .as_array()
         .ok_or_else(|| err("registry_rows array required"))?;
     // Present-but-mistyped draft_rows silently became empty (wave32).
-    let drafts = match input.get("draft_rows") {
-        None => Vec::new(),
+    let drafts: &[Value] = match input.get("draft_rows") {
+        None => &[],
         Some(v) => v
             .as_array()
-            .cloned()
+            .map(|a| a.as_slice())
             .ok_or_else(|| err("draft_rows array required"))?,
     };
-    if registry
-        .iter()
-        .chain(drafts.iter())
-        .any(|r| r.to_string().len() > 65_536)
-    {
-        return Err(err("row capped at 64KiB"));
-    }
     if registry.len() > 4096 || drafts.len() > 4096 {
         return Err(err("rows capped at 4096 each"));
+    }
+    // Per-row cap and total budget, borrowed scan before materializing.
+    let mut total_budget = 8 * 1024 * 1024usize;
+    for r in registry.iter().chain(drafts.iter()) {
+        let mut row_budget = 65_536usize;
+        if !value_size(r, &mut row_budget) {
+            return Err(err("row capped at 64KiB"));
+        }
+        if !value_size(r, &mut total_budget) {
+            return Err(err("rows total capped at 8MiB"));
+        }
     }
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("ci-index-{}-{n}", std::process::id()));
@@ -76,7 +133,7 @@ fn with_index<T>(
         };
         std::fs::write(dir.join("registry.jsonl"), to_jsonl(registry))
             .map_err(|e| err(e.to_string()))?;
-        std::fs::write(dir.join("drafts.jsonl"), to_jsonl(&drafts))
+        std::fs::write(dir.join("drafts.jsonl"), to_jsonl(drafts))
             .map_err(|e| err(e.to_string()))?;
         let index =
             build_index(&dir.join("registry.jsonl"), &dir.join("drafts.jsonl")).map_err(err)?;
@@ -135,6 +192,7 @@ fn hits_json(index: &Index, q: &Query) -> Value {
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "can_feed" => {
+            check_fields(input, &["producer", "consumer"])?;
             let producer = parse_type(input, "producer")?;
             let consumer = parse_type(input, "consumer")?;
             Ok(
@@ -143,6 +201,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             )
         }
         "tokenize" => {
+            check_fields(input, &["text"])?;
             let text = input["text"].as_str().ok_or_else(|| err("text required"))?;
             if text.len() > 262_144 {
                 return Err(err("text capped at 256KiB"));
@@ -150,6 +209,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(json!({"tokens": tokenize(text)}))
         }
         "index_query" => {
+            check_fields(
+                input,
+                &[
+                    "registry_rows",
+                    "draft_rows",
+                    "problem_class",
+                    "required_output",
+                    "available_inputs",
+                ],
+            )?;
             let q = query_of(input)?;
             with_index(input, |index, _dir| {
                 let dump = canonical_dump(index);
@@ -162,6 +231,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             })
         }
         "sqlite_roundtrip" => {
+            check_fields(input, &["registry_rows", "draft_rows", "tag"])?;
             let tag = match input.get("tag") {
                 None => String::new(),
                 Some(v) => v
@@ -185,14 +255,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     "tag": tag, "tag_candidates": candidates}))
             })
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            bounded(op)
+        ))),
     }
 }
-fn contract(op: &str, d: &str) -> Contract {
+fn contract(op: &str, d: &str, input_schema: Value) -> Contract {
     Contract {
         op: op.into(),
         description: d.into(),
-        input_schema: json!({"type":"object"}),
+        input_schema,
         mutation_class: Some(MutationClass::ReadOnly),
         required_capability: None,
     }
@@ -200,10 +273,15 @@ fn contract(op: &str, d: &str) -> Contract {
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest { schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "router-capindex".to_string(), codon: "ci".to_string(), version: "0.1.0".to_string(),
         description: "router-capindex typed capability index: can_feed compatibility, tokenize, index build+retrieve and SQLite round-trip over caller-supplied rows in temp dir (registry row 182)".to_string(),
-        contracts: vec![contract("can_feed","typed compatibility: producer type -> consumer type (Exact/Compatible/NeedsCheck/Unknown/Incompatible)"),
-            contract("tokenize","deterministic lowercase tokenization with camelCase splitting"),
-            contract("index_query","build index from registry_rows+draft_rows, retrieve by problem_class/required_output/available_inputs, coverage + canonical dump size"),
-            contract("sqlite_roundtrip","build index, write SQLite, reload, canonical dump equality + tag candidates via SQL index")],
+        contracts: vec![
+            contract("can_feed","typed compatibility: producer type -> consumer type (Exact/Compatible/NeedsCheck/Unknown/Incompatible)",
+                json!({"type":"object","additionalProperties":false,"required":["producer","consumer"],"properties":{"producer":{"type":"string","maxLength":1024},"consumer":{"type":"string","maxLength":1024}}})),
+            contract("tokenize","deterministic lowercase tokenization with camelCase splitting",
+                json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":262144}}})),
+            contract("index_query","build index from registry_rows+draft_rows, retrieve by problem_class/required_output/available_inputs, coverage + canonical dump size",
+                json!({"type":"object","additionalProperties":false,"required":["registry_rows","required_output"],"properties":{"registry_rows":{"type":"array","maxItems":4096},"draft_rows":{"type":"array","maxItems":4096},"problem_class":{"type":"string","maxLength":128},"required_output":{"type":"string","maxLength":1024},"available_inputs":{"type":"array","maxItems":64}}})),
+            contract("sqlite_roundtrip","build index, write SQLite, reload, canonical dump equality + tag candidates via SQL index",
+                json!({"type":"object","additionalProperties":false,"required":["registry_rows"],"properties":{"registry_rows":{"type":"array","maxItems":4096},"draft_rows":{"type":"array","maxItems":4096},"tag":{"type":"string","maxLength":128}}}))],
         authority: Authority { mutation_class: MutationClass::ReadOnly, declared_valence: Valence::Candidate, required_capability: None, granted_capabilities: vec![] },
         transports: Transport::all().to_vec(),
         receipt_policy: ReceiptPolicy { content_addressed: true, algorithm: RECEIPT_ALGORITHM.to_string(), chain: true } }

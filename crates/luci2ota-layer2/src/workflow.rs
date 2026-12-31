@@ -147,6 +147,8 @@ pub enum WorkflowError {
     },
     #[error("workflow `{0}` contains a ModelProposal step with no subsequent VerificationCheck")]
     UnverifiedModelProposal(String),
+    #[error("workflow/step id `{0}` is blank, padded, oversized, or contains control characters")]
+    InvalidId(String),
     #[error("workflow `{workflow}` contains duplicate step id `{step_id}`")]
     DuplicateStepId { workflow: String, step_id: String },
     #[error(
@@ -263,11 +265,15 @@ impl WorkflowSpec {
         if self.steps.is_empty() || self.id.trim().is_empty() {
             return Err(WorkflowError::EmptyWorkflow(self.id.clone()));
         }
-        if self.steps.iter().any(|s| s.id.trim().is_empty()) {
-            return Err(WorkflowError::DuplicateStepId {
-                workflow: self.id.clone(),
-                step_id: String::new(),
-            });
+        // wave86: padded/control/oversized workflow and step ids accepted.
+        let valid_id = |s: &str| {
+            !s.is_empty() && s.trim() == s && s.len() <= 4096 && !s.chars().any(|c| c.is_control())
+        };
+        if !valid_id(&self.id) {
+            return Err(WorkflowError::InvalidId(self.id.chars().take(64).collect()));
+        }
+        if let Some(s) = self.steps.iter().find(|s| !valid_id(&s.id)) {
+            return Err(WorkflowError::InvalidId(s.id.chars().take(64).collect()));
         }
 
         // Step ids must be unique.

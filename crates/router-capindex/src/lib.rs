@@ -466,6 +466,7 @@ pub const CAUTIONS: &[(&str, &str, &str)] = &[
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RegistryRow {
     id: String,
     name: Option<String>,
@@ -477,6 +478,7 @@ struct RegistryRow {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DraftRow {
     id: String,
     contract: Option<String>,
@@ -484,14 +486,18 @@ struct DraftRow {
 
 /// Split a drafted contract into its ` | `-separated sections, keyed by the
 /// section header before the first ':'.
-fn contract_sections(contract: &str) -> BTreeMap<String, String> {
+fn contract_sections(contract: &str) -> Result<BTreeMap<String, String>, String> {
     let mut map = BTreeMap::new();
     for part in contract.split(" | ") {
         if let Some((k, v)) = part.split_once(':') {
-            map.insert(k.trim().to_string(), v.trim().to_string());
+            let key = k.trim().to_string();
+            // wave86: duplicate section headers silently overwrote.
+            if map.insert(key.clone(), v.trim().to_string()).is_some() {
+                return Err(format!("duplicate contract section: {}", bounded(&key)));
+            }
         }
     }
-    map
+    Ok(map)
 }
 
 fn split_clauses(section: &str) -> Vec<String> {
@@ -526,6 +532,23 @@ fn read_jsonl<T: for<'de> Deserialize<'de>>(path: &std::path::Path) -> Result<Ve
 /// contract field does not erase a stated contract (writer/reader invariant:
 /// recovery must never silently destroy valid evidence). Duplicate rows are
 /// counted in coverage, never hidden.
+/// Bounded caller-string echo for errors (wave86).
+fn bounded(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push_str("...");
+    }
+    out
+}
+fn valid_row_id(id: &str) -> bool {
+    // wave86: padded/control-char ids were accepted as identities.
+    !id.is_empty() && id.trim() == id && id.len() <= 512 && !id.chars().any(|c| c.is_control())
+}
+
 pub fn build_index(
     registry_path: &std::path::Path,
     drafts_path: &std::path::Path,
@@ -536,14 +559,14 @@ pub fn build_index(
     // contract (was: Typed with unknown I/O); duplicate drafts keep the
     // last NON-EMPTY contract, mirroring the registry chain (wave32).
     for row in &reg_rows {
-        if row.id.trim().is_empty() || row.id.len() > 512 {
-            return Err(format!("invalid registry id: {:?}", row.id));
+        if !valid_row_id(&row.id) {
+            return Err(format!("invalid registry id: {}", bounded(&row.id)));
         }
     }
     let mut drafts: BTreeMap<String, String> = BTreeMap::new();
     for d in draft_rows {
-        if d.id.trim().is_empty() || d.id.len() > 512 {
-            return Err(format!("invalid draft id: {:?}", d.id));
+        if !valid_row_id(&d.id) {
+            return Err(format!("invalid draft id: {}", bounded(&d.id)));
         }
         if let Some(c) = d.contract {
             if !c.trim().is_empty() {
@@ -567,6 +590,14 @@ pub fn build_index(
         by_id.insert(row.id.clone(), row);
     }
 
+    // wave86: drafts for ids absent from the registry were silently
+    // ignored (ghost contracts).
+    for id in drafts.keys() {
+        if !by_id.contains_key(id) {
+            return Err(format!("draft for unknown registry id: {}", bounded(id)));
+        }
+    }
+
     let mut coverage = Coverage {
         registry_rows: raw_rows,
         duplicate_rows: raw_rows - by_id.len(),
@@ -578,7 +609,7 @@ pub fn build_index(
         let draft = drafts.get(id);
         let (kind, io_known, inputs, outputs, failures, failures_known) = match draft {
             Some(contract) => {
-                let secs = contract_sections(contract);
+                let secs = contract_sections(contract)?;
                 let inputs = secs
                     .get("INPUTS")
                     .map(|s| extract_types(s, "INPUTS"))
@@ -1108,26 +1139,34 @@ pub fn retrieve(index: &Index, q: &Query) -> Vec<Hit> {
         // required or annotated, unlike the output side (wave32).
         let mut via_check = via_check;
         if in_grade == Compat::NeedsCheck {
+            // wave86: EVERY input needing a check must be dischargeable;
+            // previously one found check masked another input with none.
             let mut found: Option<String> = None;
+            let mut all_discharged = true;
             for p in &cap.inputs {
                 if let TypeExpr::Verified(t) = &p.ty {
                     if q.available_inputs
                         .iter()
                         .any(|a| can_feed(a, &p.ty) == Compat::NeedsCheck)
                     {
-                        if let Some(chk) = index.checks_for(t).first() {
-                            found = Some(chk.id.clone());
+                        match index.checks_for(t).first() {
+                            Some(chk) => {
+                                if found.is_none() {
+                                    found = Some(chk.id.clone());
+                                }
+                            }
+                            None => all_discharged = false,
                         }
                     }
                 }
             }
-            match found {
-                Some(id) => {
+            match (all_discharged, found) {
+                (true, Some(id)) => {
                     if via_check.is_none() {
                         via_check = Some(id);
                     }
                 }
-                None => continue,
+                _ => continue,
             }
         }
         hits.push(Hit {
@@ -1162,6 +1201,7 @@ fn dump_escape(s: &str) -> String {
     s.replace('\\', "\\\\")
         .replace('|', "\\|")
         .replace('\n', "\\n")
+        .replace('\r', "\\r")
         .replace(',', "\\,")
 }
 
@@ -1183,32 +1223,51 @@ pub fn canonical_dump(index: &Index) -> String {
         };
         // Canonical form: port and tag lists are sorted here so the dump
         // does not depend on extraction order vs storage order.
-        let mut ins: Vec<String> = cap
-            .inputs
-            .iter()
-            .map(|p| dump_escape(&p.ty.to_string()))
-            .collect();
-        let mut outs: Vec<String> = cap
-            .outputs
-            .iter()
-            .map(|p| dump_escape(&p.ty.to_string()))
-            .collect();
+        // wave86: dump omitted/reduced provider, transport, provenance,
+        // failure text, cautions text, contract and limitations, so
+        // distinct indexes produced identical dumps.
+        let port = |p: &TypedPort| {
+            format!(
+                "{}:{}",
+                dump_escape(&p.ty.to_string()),
+                dump_escape(&p.provenance)
+            )
+        };
+        let mut ins: Vec<String> = cap.inputs.iter().map(port).collect();
+        let mut outs: Vec<String> = cap.outputs.iter().map(port).collect();
         let mut tags: Vec<String> = cap.problem_classes.iter().map(|t| dump_escape(t)).collect();
         ins.sort();
         outs.sort();
         tags.sort();
+        let opt = |o: &Option<String>| match o {
+            None => "-".to_string(),
+            Some(s) => format!("+{}", dump_escape(s)),
+        };
         out.push_str(&format!(
-            "{}|{}|{}|{}|io={}|in={}|out={}|tags={}|failures={}|cautions={}\n",
+            "{}|{}|{}|{}|{}|{}|io={}|in={}|out={}|tags={}|failures_known={}|failures={}|cautions={}|contract={}|limitations={}\n",
             dump_escape(&cap.id),
             kind,
             dump_escape(&cap.state),
             dump_escape(&cap.name),
+            dump_escape(&cap.provider),
+            dump_escape(&cap.transport),
             cap.io_known as u8,
             ins.join(","),
             outs.join(","),
             tags.join(","),
-            cap.failure_conditions.len(),
-            cap.cautions.len()
+            cap.failure_conditions_known as u8,
+            cap.failure_conditions
+                .iter()
+                .map(|s| dump_escape(s))
+                .collect::<Vec<_>>()
+                .join(","),
+            cap.cautions
+                .iter()
+                .map(|s| dump_escape(s))
+                .collect::<Vec<_>>()
+                .join(","),
+            opt(&cap.registry_contract),
+            opt(&cap.limitations)
         ));
     }
     out

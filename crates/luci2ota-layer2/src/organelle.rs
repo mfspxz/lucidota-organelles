@@ -19,6 +19,79 @@ use crate::workflow2::WorkflowSpecV2;
 fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
+/// Bounded caller-string echo for errors (wave86).
+fn bounded(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push_str("...");
+    }
+    out
+}
+/// wave86: unknown top-level fields were silently ignored on every op;
+/// total input size was unbudgeted and cloned whole before any cap.
+fn check_input(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field {}", bounded(k))));
+        }
+    }
+    fn size(v: &Value, budget: &mut usize, depth: usize) -> bool {
+        if depth > 128 {
+            return false;
+        }
+        let cost = match v {
+            Value::Null | Value::Bool(_) | Value::Number(_) => 8,
+            Value::String(s) => s.len() + 2,
+            Value::Array(a) => {
+                for x in a {
+                    if !size(x, budget, depth + 1) {
+                        return false;
+                    }
+                }
+                2
+            }
+            Value::Object(o) => {
+                for (k, x) in o {
+                    *budget = budget.saturating_sub(k.len() + 3);
+                    if *budget == 0 || !size(x, budget, depth + 1) {
+                        return false;
+                    }
+                }
+                2
+            }
+        };
+        *budget = budget.saturating_sub(cost);
+        *budget > 0
+    }
+    let mut budget = 4 * 1024 * 1024usize;
+    if !size(input, &mut budget, 0) {
+        return Err(err("input total size capped at 4MiB / depth 128"));
+    }
+    Ok(())
+}
+/// Count nodes including loop bodies, early-exit past the cap (wave86:
+/// only top-level nodes counted toward 1024).
+fn count_nodes(nodes: &[crate::workflow2::Node], budget: &mut usize) -> bool {
+    for n in nodes {
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        if let Some(l) = &n.loop_spec {
+            if !count_nodes(&l.body, budget) {
+                return false;
+            }
+        }
+    }
+    true
+}
 fn de<T: serde::de::DeserializeOwned>(v: &Value, k: &str) -> Result<T, OrganelleError> {
     serde_json::from_value(
         v.get(k)
@@ -38,15 +111,18 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         // Row 171: v2 typed-port graph validation (doctrine cap).
         "workflow2_validate" => {
+            check_input(input, &["spec"])?;
             let spec: WorkflowSpecV2 = de(input, "spec")?;
-            if spec.nodes.len() > 1024 {
-                return Err(err("spec nodes capped at 1024"));
+            let mut node_budget = 1024usize;
+            if !count_nodes(&spec.nodes, &mut node_budget) {
+                return Err(err("spec nodes (incl. loop bodies) capped at 1024"));
             }
             let record = spec.validate().map_err(|e| err(e.to_string()))?;
             Ok(serde_json::to_value(record).map_err(|e| err(e.to_string()))?)
         }
         // Row 172: v1 validation record under doctrine-default policy.
         "workflow1_validate" => {
+            check_input(input, &["spec"])?;
             let spec: WorkflowSpec = de(input, "spec")?;
             if spec.steps.len() > 1024 {
                 return Err(err("spec steps capped at 1024"));
@@ -56,6 +132,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         // Row 172: v1 (+x-louisiana extension) -> v2 conversion.
         "workflow_convert" => {
+            check_input(input, &["spec", "proposal_token_budget"])?;
             let spec = input.get("spec").ok_or_else(|| err("spec required"))?;
             let budget = match input.get("proposal_token_budget") {
                 None => 0,
@@ -78,6 +155,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         // Row 173: ontology compile + exact membership checks.
         "ontology_compile" => {
+            check_input(input, &["preset", "check_terms"])?;
             let compiled =
                 CompiledOntology::compile(&preset(input)?).map_err(|e| err(e.to_string()))?;
             // Non-string check_terms were silently dropped and >256
@@ -112,6 +190,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         // Row 174: provenance graph build + contradiction scan.
         "provenance_graph" => {
+            check_input(input, &["preset", "nodes", "edges"])?;
             let ontology =
                 CompiledOntology::compile(&preset(input)?).map_err(|e| err(e.to_string()))?;
             let nodes: Vec<KnowledgeNode> = de(input, "nodes")?;
@@ -142,15 +221,18 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "contradictions": contradictions,
             }))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            bounded(op)
+        ))),
     }
 }
 
-fn contract(op: &str, description: &str) -> Contract {
+fn contract(op: &str, description: &str, input_schema: Value) -> Contract {
     Contract {
         op: op.to_string(),
         description: description.to_string(),
-        input_schema: json!({"type": "object"}),
+        input_schema,
         mutation_class: Some(MutationClass::ReadOnly),
         required_capability: None,
     }
@@ -164,11 +246,16 @@ pub fn manifest() -> OrganelleManifest {
         version: "0.1.0".to_string(),
         description: "luci2ota layer2: workflow v1/v2 validation + conversion, ontology compile, provenance graph (registry rows 171-174)".to_string(),
         contracts: vec![
-            contract("workflow2_validate", "validate a v2 typed-port workflow spec, return validation record"),
-            contract("workflow1_validate", "validate a v1 workflow spec under doctrine-default 95/5 policy"),
-            contract("workflow_convert", "convert v1 spec + x-louisiana extension to v2 with report"),
-            contract("ontology_compile", "compile ontology preset (basic10/go50+d25+c25/custom) + exact term checks"),
-            contract("provenance_graph", "build provenance graph from nodes/edges, scan contradictions"),
+            contract("workflow2_validate", "validate a v2 typed-port workflow spec, return validation record",
+                json!({"type":"object","additionalProperties":false,"required":["spec"],"properties":{"spec":{"type":"object"}}})),
+            contract("workflow1_validate", "validate a v1 workflow spec under doctrine-default 95/5 policy",
+                json!({"type":"object","additionalProperties":false,"required":["spec"],"properties":{"spec":{"type":"object"}}})),
+            contract("workflow_convert", "convert v1 spec + x-louisiana extension to v2 with report",
+                json!({"type":"object","additionalProperties":false,"required":["spec"],"properties":{"spec":{"type":"object"},"proposal_token_budget":{"type":"integer","minimum":0}}})),
+            contract("ontology_compile", "compile ontology preset (basic10/go50+d25+c25/custom) + exact term checks",
+                json!({"type":"object","additionalProperties":false,"required":[],"properties":{"preset":{"type":"object"},"check_terms":{"type":"array","maxItems":256}}})),
+            contract("provenance_graph", "build provenance graph from nodes/edges, scan contradictions",
+                json!({"type":"object","additionalProperties":false,"required":["nodes"],"properties":{"preset":{"type":"object"},"nodes":{"type":"array","maxItems":1024},"edges":{"type":"array","maxItems":4096}}})),
         ],
         authority: Authority {
             mutation_class: MutationClass::ReadOnly,
