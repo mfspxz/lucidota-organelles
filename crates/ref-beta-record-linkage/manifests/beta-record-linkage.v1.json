@@ -1,1 +1,134 @@
-{"schema_version":"1","name":"beta-record-linkage","codon":"sa","version":"1.0.0","description":"Sadinle beta record linkage conjugate core: Beta posterior/predictive/credible interval, beta-binomial marginal, m/u field evidence","contracts":[{"op":"posterior","description":"Beta-Bernoulli conjugate posterior with credible interval and predictive","input_schema":{"type":"object","required":["alpha","beta","matches","nonmatches"]}},{"op":"evidence","description":"Field m/u likelihood ratio against beta prior predictive + beta-binomial batch marginal","input_schema":{"type":"object","required":["alpha","beta","fields"]}}],"authority":{"mutation_class":"read_only","declared_valence":"proven","required_capability":null,"granted_capabilities":[]},"transports":["native","unix_socket","mcp","rest"],"receipt_policy":{"content_addressed":true,"algorithm":"sha256","chain":true}}
+{
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
+  "codon": "sa",
+  "contracts": [
+    {
+      "description": "Beta-Bernoulli conjugate posterior with credible interval and predictive",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "alpha": {
+            "minimum": 0,
+            "type": "number"
+          },
+          "beta": {
+            "minimum": 0,
+            "type": "number"
+          },
+          "level": {
+            "default": 0.95,
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "matches": {
+            "maximum": 9007199254740992,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "nonmatches": {
+            "maximum": 9007199254740992,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "alpha",
+          "beta",
+          "matches",
+          "nonmatches"
+        ],
+        "type": "object"
+      },
+      "op": "posterior"
+    },
+    {
+      "description": "Field m/u likelihood ratio against beta prior predictive + beta-binomial batch marginal",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "alpha": {
+            "minimum": 0,
+            "type": "number"
+          },
+          "batch_matches": {
+            "maximum": 9007199254740992,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "beta": {
+            "minimum": 0,
+            "type": "number"
+          },
+          "fields": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "agree": {
+                  "type": "boolean"
+                },
+                "m": {
+                  "maximum": 1,
+                  "minimum": 0,
+                  "type": "number"
+                },
+                "name": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "u": {
+                  "maximum": 1,
+                  "minimum": 0,
+                  "type": "number"
+                }
+              },
+              "required": [
+                "name",
+                "m",
+                "u",
+                "agree"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "trials": {
+            "maximum": 9007199254740992,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "alpha",
+          "beta",
+          "fields"
+        ],
+        "type": "object"
+      },
+      "op": "evidence"
+    }
+  ],
+  "description": "Sadinle beta record linkage conjugate core: Beta posterior/predictive/credible interval, beta-binomial marginal, m/u field evidence",
+  "name": "beta-record-linkage",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
+  },
+  "schema_version": "1",
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "version": "1.0.0"
+}

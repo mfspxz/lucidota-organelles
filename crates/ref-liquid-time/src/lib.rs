@@ -28,13 +28,26 @@ fn exact_f64(v: &Value) -> Option<f64> {
     v.as_f64()
 }
 
+fn echo(s: &str) -> String {
+    s.chars().take(64).map(|c| {
+        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
+    }).collect()
+}
+/// Wave107: canonical identity (non-blank unpadded, <=4096 chars, no
+/// control/invisible/bidi lookalikes).
+#[allow(dead_code)]
+fn canonical(s: &str) -> bool {
+    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+}
+
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
         .ok_or_else(|| err("object input required"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -173,6 +186,57 @@ fn gate(input: &Value, x: &[f64], inp: &[f64]) -> Result<Vec<f64>, OrganelleErro
     }
     Ok(out)
 }
+fn decompose(x: f64) -> (f64, i32) {
+    let bits = x.to_bits();
+    let field = ((bits >> 52) & 0x7ff) as i32;
+    if field == 0 {
+        let (m, e) = decompose(x * 18446744073709551616.0);
+        return (m, e - 64);
+    }
+    let m = f64::from_bits((bits & !(0x7ffu64 << 52)) | (1023u64 << 52));
+    (m, field - 1023)
+}
+fn compose(mut m: f64, mut e: i32) -> f64 {
+    while e > 0 {
+        let step = e.min(512);
+        m *= 2f64.powi(step);
+        e -= step;
+        if !m.is_finite() {
+            return m;
+        }
+    }
+    while e < 0 {
+        let step = (-e).min(512);
+        m /= 2f64.powi(step);
+        e += step;
+        if m == 0.0 {
+            return m;
+        }
+    }
+    m
+}
+/// a*b/c in exponent space (Wave107: dt/tau overflow made xi=0 NaN).
+fn scaled_mul_div(a: f64, b: f64, c: f64) -> f64 {
+    if a == 0.0 || b == 0.0 {
+        return 0.0;
+    }
+    let (ma, ea) = decompose(a);
+    let (mb, eb) = decompose(b);
+    let (mc, ec) = decompose(c);
+    compose(ma * mb / mc, ea + eb - ec)
+}
+/// tau/(1+tau*f) without overflow (Wave107: tau*f=inf gave term 0
+/// instead of ~1/f; f=0 gives tau exactly).
+fn tau_term(tau: f64, f: f64) -> f64 {
+    if f == 0.0 {
+        tau
+    } else if tau * f <= 1.0 {
+        tau / (1.0 + tau * f)
+    } else {
+        let inv_f = 1.0 / f;
+        inv_f / (1.0 + inv_f / tau)
+    }
+}
 fn step(input: &Value, x: &[f64], inp: &[f64], dt: f64) -> Result<(Vec<f64>, f64), OrganelleError> {
     let tau = num(input, "tau")?;
     let a = f64_list(&input["A"])?;
@@ -186,24 +250,30 @@ fn step(input: &Value, x: &[f64], inp: &[f64], dt: f64) -> Result<(Vec<f64>, f64
         return Err(err("A must be [hidden]"));
     }
     let f = gate(input, x, inp)?;
-    // Rearranged + scaled: xi*(1-dt*(1/tau+f)) + dt*f*ai, summed with
-    // scaling so cancelling terms that overflow the bracket stay finite.
+    // Wave107: xi*(1-dt*f) - xi*dt/tau + dt*f*ai with the decay term in
+    // exponent space and a scaled three-term sum; dt/tau overflow with
+    // xi=0 previously produced NaN for a finite result.
     let x_new: Vec<f64> = x
         .iter()
         .zip(&f)
         .zip(&a)
         .map(|((xi, fi), ai)| {
-            let t1 = xi * (1.0 - dt * (1.0 / tau + fi));
-            let t2 = dt * fi * ai;
-            let m = t1.abs().max(t2.abs());
+            let terms = [
+                xi * (1.0 - dt * fi),
+                -scaled_mul_div(*xi, dt, tau),
+                dt * fi * ai,
+            ];
+            let m = terms.iter().fold(0.0f64, |acc, t| acc.max(t.abs()));
             if m == 0.0 || !m.is_finite() {
-                t1 + t2
+                terms.iter().sum()
             } else {
-                m * (t1 / m + t2 / m)
+                m * terms.iter().map(|t| t / m).sum::<f64>()
             }
         })
         .collect();
-    let tau_sys = f.iter().map(|fi| tau / (1.0 + tau * fi)).sum::<f64>() / f.len() as f64;
+    // Divide each term before summing: the mean of huge terms overflowed.
+    let n = f.len() as f64;
+    let tau_sys = f.iter().map(|fi| tau_term(tau, *fi) / n).sum::<f64>();
     if x_new.iter().any(|v| !v.is_finite()) || !tau_sys.is_finite() {
         return Err(err("step produced non-finite output"));
     }
@@ -296,7 +366,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "numpy default_rng init not ported; supply explicit W/b/tau/A",
             ))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -313,28 +386,28 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "sigmoid".to_string(),
                 description: "Stable sigmoid".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["x"],"additionalProperties":false,"properties":{"x":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","required":["x"],"additionalProperties":false,"properties":{"x":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "f".to_string(),
                 description: "Gate f = sigmoid(W[x;I]+b)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["x","I","W","b"],"additionalProperties":false,"properties":{"x":{"type":"array"},"I":{"type":"array"},"W":{"type":"array"},"b":{"type":"array"}}}),
+                input_schema: serde_json::json!({"type":"object","required":["x","I","W","b"],"additionalProperties":false,"properties":{"x":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}},"I":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}},"W":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}}},"b":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "step".to_string(),
                 description: "One Euler LTC step".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["x","I","W","b","tau","A"],"additionalProperties":false,"properties":{"x":{"type":"array"},"I":{"type":"array"},"W":{"type":"array"},"b":{"type":"array"},"tau":{"type":"number"},"A":{"type":"array"},"dt":{"type":"number"}}}),
+                input_schema: serde_json::json!({"type":"object","required":["x","I","W","b","tau","A"],"additionalProperties":false,"properties":{"x":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}},"I":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}},"W":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}}},"b":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}},"tau":{"type":"number","minimum":0},"A":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}},"dt":{"type":"number","minimum":0,"default":0.1}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "forward".to_string(),
                 description: "LTC over input sequence".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["I_seq","W","b","tau","A"],"additionalProperties":false,"properties":{"I_seq":{"type":"array"},"W":{"type":"array"},"b":{"type":"array"},"tau":{"type":"number"},"A":{"type":"array"},"dt":{"type":"number"},"x0":{"type":"array"},"x":{"type":"array"},"I":{"type":"array"}}}),
+                input_schema: serde_json::json!({"type":"object","required":["I_seq","W","b","tau","A"],"additionalProperties":false,"properties":{"I_seq":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}}},"W":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}}},"b":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}},"tau":{"type":"number","minimum":0},"A":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}},"dt":{"type":"number","minimum":0,"default":0.1},"x0":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}},"x":{"type":"array","maxItems":100000,"items":{"type":"number"}},"I":{"type":"array","maxItems":100000,"items":{"type":"number"}}}}),
                 mutation_class: None,
                 required_capability: None,
             },

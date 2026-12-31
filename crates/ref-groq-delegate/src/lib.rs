@@ -174,13 +174,26 @@ fn check_depth(v: &Value) -> Result<(), OrganelleError> {
     }
     Ok(())
 }
+
+fn echo(s: &str) -> String {
+    s.chars().take(64).map(|c| {
+        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
+    }).collect()
+}
+/// Wave107: canonical identity (non-blank unpadded, <=4096 chars, no
+/// control/invisible/bidi lookalikes).
+fn canonical(s: &str) -> bool {
+    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+}
+
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
         .ok_or_else(|| err("object input required"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -216,12 +229,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     for f in a {
                         let f = f
                             .as_str()
-                            .filter(|f| {
-                                !f.trim().is_empty()
-                                    && f.trim() == *f
-                                    && f.chars().count() <= 4096
-                                    && !f.chars().any(|c| c.is_control() || c == ',')
-                            })
+                            .filter(|f| canonical(f) && !f.contains(','))
                             .ok_or_else(|| err("files must be non-blank and unpadded"))?;
                         if !seen.insert(f.to_string()) {
                             return Err(err("files must not contain duplicates"));
@@ -235,11 +243,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 return Err(err("files exceeds 1000000 char cap"));
             }
             let kind = text_of(input, "kind")?;
-            if kind.trim().is_empty()
-                || kind.trim() != kind
-                || kind.chars().count() > 4096
-                || kind.chars().any(|c| c.is_control())
-            {
+            if !canonical(&kind) {
                 return Err(err("kind must be non-blank"));
             }
             let task = text_of(input, "task")?;
@@ -328,6 +332,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .filter(|s| !s.trim().is_empty())
                     .map(|s| s.trim().to_string());
             }
+            // Wave107: receipt path is an identity echoed to callers;
+            // it was unbounded with bidi/control intact.
+            if let Some(p) = &sub {
+                if !canonical(p) {
+                    return Err(err("receipt path must be canonical and <=4096 chars"));
+                }
+            }
             // Subreceipt file content caller-supplied; merge {**data, **sd}.
             // Merge whenever supplied: dropping it when stdout carried no
             // receipt path silently lost caller data.
@@ -342,7 +353,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             Ok(serde_json::json!({"subreceipt_path": sub, "data": data}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -351,7 +365,7 @@ pub fn manifest() -> OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "groq-delegate".to_string(), codon: "dg".to_string(),
         version: "1.0.0".to_string(), description: "Reference Groq goal delegate prompt/receipt kernel (scripts/groq_goal_delegate.py port)".to_string(),
-        contracts: vec![Contract { op: "prompt".to_string(), description: "Bounded worker prompt construction".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"task":{"type":"string","maxLength":1000000},"kind":{"type":"string","maxLength":4096},"ontology":{},"files":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}}},"required":["task", "kind", "ontology"]}), mutation_class: None, required_capability: None },
+        contracts: vec![Contract { op: "prompt".to_string(), description: "Bounded worker prompt construction".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"task":{"type":"string","minLength":1,"maxLength":1000000},"kind":{"type":"string","minLength":1,"maxLength":4096},"ontology":{},"files":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}}},"required":["task", "kind", "ontology"]}), mutation_class: None, required_capability: None },
 Contract { op: "sha".to_string(), description: "sha256 hex of text".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"text":{"type":"string","maxLength":1000000}},"required":["text"]}), mutation_class: None, required_capability: None },
 Contract { op: "parse_result".to_string(), description: "model_runner_result stdout/subreceipt parsing".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"stdout":{"type":"string","maxLength":1000000},"subreceipt":{"type":"object"}},"required":["stdout"]}), mutation_class: None, required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly,

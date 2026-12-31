@@ -262,8 +262,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             windows.sort();
             windows.dedup();
-            if k as u128 * windows.len() as u128 > 10_000_000 {
-                return Err(err("work cap: k * shingles exceeds 10000000"));
+            // Wave107: work is bytes hashed, not shingle count: one
+            // 50k-char shingle at k=4096 hashed ~200MB under the old cap.
+            let shingle_bytes: usize = windows
+                .iter()
+                .map(|w| w.iter().map(|s| s.len()).sum::<usize>() + w.len().saturating_sub(1))
+                .sum();
+            if k as u128 * shingle_bytes as u128 > 10_000_000 {
+                return Err(err("work cap: k * shingle bytes exceeds 10000000"));
             }
             let shingles: Vec<String> = windows.iter().map(|w| w.join(" ")).collect();
             let sig: Vec<String> = if shingles.is_empty() {
@@ -315,6 +321,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if input["values"].as_array().map(|a| a.len()).unwrap_or(0) > 100_000 {
                 return Err(err("values exceeds 100000 entries"));
             }
+            if input["values"].as_array().is_some_and(|a| a.is_empty()) {
+                return Err(err("values must be non-empty"));
+            }
             let values = f64_list(&input["values"])?;
             let mut parts = Vec::with_capacity(values.len());
             let mut total_chars = 2usize;
@@ -324,6 +333,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     return Err(err("quantized value overflow: non-finite quotient"));
                 }
                 let part = format!("{:.8}", if q == 0.0 { 0.0 } else { q });
+                // Wave107: tiny negatives rounded to -0.00000000.
+                let part = if part == "-0.00000000" {
+                    "0.00000000".to_string()
+                } else {
+                    part
+                };
                 total_chars += part.len() + 1;
                 if total_chars > 1_000_000 {
                     return Err(err("vector_literal exceeds 1000000 chars"));
@@ -348,7 +363,7 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "minhash".to_string(),
                 description: "MinHash signature of normalized text (width-5 shingles)".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":1000000},"k":{"type":"integer","minimum":1,"maximum":4096}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":1000000},"k":{"type":"integer","minimum":1,"maximum":4096,"default":64}}}),
                 mutation_class: None,
                 required_capability: None,
             },
@@ -362,7 +377,7 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "vector_literal".to_string(),
                 description: "CKDOG vector literal from supplied quantized embedding".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["values"],"properties":{"values":{"type":"array","maxItems":100000,"items":{"type":"number"}},"int16_max":{"type":"number","minimum":0}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["values"],"properties":{"values":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}},"int16_max":{"type":"number","minimum":0,"default":32767}}}),
                 mutation_class: None,
                 required_capability: None,
             },

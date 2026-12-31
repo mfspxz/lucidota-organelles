@@ -22,6 +22,19 @@ fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
 
+#[allow(dead_code)]
+fn echo(s: &str) -> String {
+    s.chars().take(64).map(|c| {
+        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
+    }).collect()
+}
+/// Wave107: canonical identity (non-blank unpadded, <=4096 chars, no
+/// control/invisible/bidi lookalikes).
+fn canonical(s: &str) -> bool {
+    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+}
+
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let o = input
         .as_object()
@@ -140,7 +153,71 @@ pub fn beta_cdf(x: f64, a: f64, b: f64) -> f64 {
         1.0 - bt * betacf(b, a, 1.0 - x) / b
     }
 }
+/// Inverse standard normal CDF (Acklam rational approximation).
+fn normsinv(p: f64) -> f64 {
+    const A: [f64; 6] = [
+        -3.969683028665376e+01,
+        2.209460984245205e+02,
+        -2.759285984469534e+02,
+        1.383_577_518_672_69e2,
+        -3.066479806614716e+01,
+        2.506628277459239e+00,
+    ];
+    const B: [f64; 5] = [
+        -5.447609879822406e+01,
+        1.615858368580409e+02,
+        -1.556989798598866e+02,
+        6.680131188771972e+01,
+        -1.328068155288572e+01,
+    ];
+    const C: [f64; 6] = [
+        -7.784894002430293e-03,
+        -3.223964580411365e-01,
+        -2.400758277161838e+00,
+        -2.549732539343734e+00,
+        4.374664141464968e+00,
+        2.938163982698783e+00,
+    ];
+    const D: [f64; 4] = [
+        7.784695709041462e-03,
+        3.224671290700398e-01,
+        2.445134137142996e+00,
+        3.754408661907416e+00,
+    ];
+    let plow = 0.02425;
+    if p < plow {
+        let q = (-2.0 * p.ln()).sqrt();
+        (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
+            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
+    } else if p <= 1.0 - plow {
+        let q = p - 0.5;
+        let r = q * q;
+        (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5]) * q
+            / (((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0)
+    } else {
+        let q = (-2.0 * (1.0 - p).ln()).sqrt();
+        -(((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
+            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
+    }
+}
 pub fn beta_quantile(p: f64, a: f64, b: f64) -> f64 {
+    // Wave107: for large a,b the continued-fraction CDF suffers
+    // catastrophic lgamma cancellation (Beta(1e12,1e12) lower CI bound
+    // landed above the mean). Cornish-Fisher expansion about the mean
+    // is accurate to O(1/a) there.
+    if a >= 1000.0 && b >= 1000.0 && p > 0.0 && p < 1.0 {
+        let s = a + b;
+        let mean = a / s;
+        let var = a * b / (s * s * (s + 1.0));
+        let sd = var.sqrt();
+        let skew = 2.0 * (b - a) * (s + 1.0).sqrt() / ((s + 2.0) * (a * b).sqrt());
+        let kurt = 6.0 * ((a - b) * (a - b) * (s + 1.0) - a * b * (s + 2.0))
+            / (a * b * (s + 2.0) * (s + 3.0));
+        let z = normsinv(p);
+        let w = z + skew * (z * z - 1.0) / 6.0 + kurt * (z * z * z - 3.0 * z) / 24.0
+            - skew * skew * (2.0 * z * z * z - 5.0 * z) / 36.0;
+        return (mean + sd * w).clamp(0.0, 1.0);
+    }
     let (mut lo, mut hi) = (0.0f64, 1.0f64);
     for _ in 0..200 {
         let mid = 0.5 * (lo + hi);
@@ -218,6 +295,15 @@ pub fn evidence(input: &Value) -> Result<Value, OrganelleError> {
     if fields.is_empty() || fields.len() > 100_000 {
         return Err(err("fields: 1..=100000 required"));
     }
+    // Wave107: total name text budget on borrowed strings, before
+    // cloning names into the seen set / output rows.
+    let total_name_bytes: usize = fields
+        .iter()
+        .map(|f| f["name"].as_str().map_or(0, |n| n.len()))
+        .sum();
+    if total_name_bytes > 10_000_000 {
+        return Err(err("fields: total name text exceeds 10000000 bytes"));
+    }
     let mut log_lr = 0.0f64;
     let mut rows = Vec::with_capacity(fields.len());
     let mut seen = std::collections::HashSet::new();
@@ -226,12 +312,7 @@ pub fn evidence(input: &Value) -> Result<Value, OrganelleError> {
         let name = f["name"]
             .as_str()
             .ok_or_else(|| err("fields[].name: string required"))?;
-        if name.is_empty()
-            || name.trim() != name
-            || name.chars().count() > 4096
-            || name.chars().any(|c| c.is_control())
-            || !seen.insert(name.to_string())
-        {
+        if !canonical(name) || !seen.insert(name.to_string()) {
             return Err(err("fields[].name: non-blank, unpadded, unique required"));
         }
         let m = prob(&f["m"], "fields[].m")?;
@@ -297,8 +378,8 @@ pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "beta-record-linkage".to_string(), codon: "sa".to_string(),
         version: "1.0.0".to_string(), description: "Sadinle beta record linkage conjugate core: Beta posterior/predictive/credible interval, beta-binomial marginal, m/u field evidence".to_string(),
-        contracts: vec![Contract { op: "posterior".to_string(), description: "Beta-Bernoulli conjugate posterior with credible interval and predictive".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["alpha","beta","matches","nonmatches"],"properties":{"alpha":{"type":"number","minimum":0},"beta":{"type":"number","minimum":0},"matches":{"type":"integer","minimum":0,"maximum":9007199254740992u64},"nonmatches":{"type":"integer","minimum":0,"maximum":9007199254740992u64},"level":{"type":"number","minimum":0,"maximum":1}}}), mutation_class: None, required_capability: None },
-            Contract { op: "evidence".to_string(), description: "Field m/u likelihood ratio against beta prior predictive + beta-binomial batch marginal".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["alpha","beta","fields"],"properties":{"alpha":{"type":"number","minimum":0},"beta":{"type":"number","minimum":0},"fields":{"type":"array","minItems":1,"maxItems":100000},"trials":{"type":"integer","minimum":0,"maximum":9007199254740992u64},"batch_matches":{"type":"integer","minimum":0,"maximum":9007199254740992u64}}}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "posterior".to_string(), description: "Beta-Bernoulli conjugate posterior with credible interval and predictive".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["alpha","beta","matches","nonmatches"],"properties":{"alpha":{"type":"number","minimum":0},"beta":{"type":"number","minimum":0},"matches":{"type":"integer","minimum":0,"maximum":9007199254740992u64},"nonmatches":{"type":"integer","minimum":0,"maximum":9007199254740992u64},"level":{"type":"number","minimum":0,"maximum":1,"default":0.95}}}), mutation_class: None, required_capability: None },
+            Contract { op: "evidence".to_string(), description: "Field m/u likelihood ratio against beta prior predictive + beta-binomial batch marginal".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["alpha","beta","fields"],"properties":{"alpha":{"type":"number","minimum":0},"beta":{"type":"number","minimum":0},"fields":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["name","m","u","agree"],"properties":{"name":{"type":"string","minLength":1,"maxLength":4096},"m":{"type":"number","minimum":0,"maximum":1},"u":{"type":"number","minimum":0,"maximum":1},"agree":{"type":"boolean"}}}},"trials":{"type":"integer","minimum":0,"maximum":9007199254740992u64},"batch_matches":{"type":"integer","minimum":0,"maximum":9007199254740992u64}}}), mutation_class: None, required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly, declared_valence: Valence::Proven, required_capability: None, granted_capabilities: vec![] },
         transports: Transport::all().to_vec(),
         receipt_policy: ReceiptPolicy { content_addressed: true, algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },

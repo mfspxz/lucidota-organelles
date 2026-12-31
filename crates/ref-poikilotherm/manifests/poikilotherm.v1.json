@@ -1,56 +1,147 @@
 {
-  "schema_version": "1",
-  "name": "poikilotherm",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "pk",
-  "version": "1.0.0",
-  "description": "Reference Schoolfield poikilotherm organelle (ALGOS poikilotherm_schoolfield.py port)",
   "contracts": [
     {
-      "op": "rate",
       "description": "Developmental rate at temp_k",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "delta_h_activation": {
+            "default": 12000,
+            "type": "number"
+          },
+          "delta_h_high": {
+            "default": 65000,
+            "type": "number"
+          },
+          "delta_h_low": {
+            "default": -45000,
+            "type": "number"
+          },
+          "r_cal": {
+            "default": 1.987,
+            "minimum": 0,
+            "type": "number"
+          },
+          "rho_25": {
+            "default": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "t_high": {
+            "default": 307.15,
+            "minimum": 0,
+            "type": "number"
+          },
+          "t_low": {
+            "default": 283.15,
+            "minimum": 0,
+            "type": "number"
+          },
+          "temp_k": {
+            "minimum": 0,
+            "type": "number"
+          }
+        },
         "required": [
           "temp_k"
         ],
         "type": "object"
-      }
+      },
+      "op": "rate"
     },
     {
-      "op": "activity",
       "description": "Normalized activity gate 0..1",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "delta_h_activation": {
+            "default": 12000,
+            "type": "number"
+          },
+          "delta_h_high": {
+            "default": 65000,
+            "type": "number"
+          },
+          "delta_h_low": {
+            "default": -45000,
+            "type": "number"
+          },
+          "high_c": {
+            "default": 40,
+            "minimum": -273.15,
+            "type": "number"
+          },
+          "low_c": {
+            "default": 5,
+            "minimum": -273.15,
+            "type": "number"
+          },
+          "r_cal": {
+            "default": 1.987,
+            "minimum": 0,
+            "type": "number"
+          },
+          "rho_25": {
+            "default": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "samples": {
+            "default": 141,
+            "maximum": 1000000,
+            "minimum": 2,
+            "type": "integer"
+          },
+          "temp_c": {
+            "minimum": -273.15,
+            "type": "number"
+          }
+        },
         "required": [
           "temp_c"
         ],
         "type": "object"
-      }
+      },
+      "op": "activity"
     },
     {
-      "op": "c_to_k",
       "description": "Celsius to Kelvin",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "celsius": {
+            "minimum": -273.15,
+            "type": "number"
+          }
+        },
         "required": [
           "celsius"
         ],
         "type": "object"
-      }
+      },
+      "op": "c_to_k"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference Schoolfield poikilotherm organelle (ALGOS poikilotherm_schoolfield.py port)",
+  "name": "poikilotherm",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

@@ -59,12 +59,25 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     Ok((a[0], a[1]))
 }
 
+fn echo(s: &str) -> String {
+    s.chars().take(64).map(|c| {
+        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
+    }).collect()
+}
+/// Wave107: canonical identity (non-blank unpadded, <=4096 chars, no
+/// control/invisible/bidi lookalikes).
+#[allow(dead_code)]
+fn canonical(s: &str) -> bool {
+    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+}
+
 fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
         .ok_or_else(|| err("object input required"))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
-        return Err(err(format!("unknown field {k}")));
+        return Err(err(format!("unknown field {}", echo(k))));
     }
     Ok(())
 }
@@ -180,8 +193,19 @@ fn rate(temp_k: f64, input: &Value, activity: bool) -> Result<f64, OrganelleErro
     };
     let c = scaled_mul_div(dhh, diff_c, r);
     let numerator = rho * (temp_k / K25) * a.exp();
-    let rate = numerator / (1.0 + b.exp() + c.exp());
-    if rate.is_finite() && rate >= 0.0 {
+    let denominator = 1.0 + b.exp() + c.exp();
+    let rate = numerator / denominator;
+    // Wave107: direct path only when no factor overflowed/underflowed
+    // out of range; exp(b)=inf previously returned exactly 0 for a
+    // finite ~e^-91 ratio, and exp(a)=0 hid a finite ratio likewise.
+    if rate.is_finite()
+        && rate >= 0.0
+        && numerator.is_finite()
+        && denominator.is_finite()
+        && a >= -700.0
+        && b <= 700.0
+        && c <= 700.0
+    {
         return Ok(if rate == 0.0 { 0.0 } else { rate });
     }
     // Log-domain fallback: overflowing exp() factors can still have a
@@ -217,7 +241,14 @@ fn rate(temp_k: f64, input: &Value, activity: bool) -> Result<f64, OrganelleErro
         let shift = 60 - ea.max(eb).max(ec).max(0);
         let a_s = scaled_mul_div_shift(dha, diff_a, r, shift);
         let b_s = if t_low == 0.0 {
-            b
+            // Wave107: b=+inf (dhl>0 at absolute zero) must enter the
+            // rescaled comparison as a dominant finite exponent, not
+            // inf (which made m_s=inf and the correction NaN).
+            if b == f64::INFINITY {
+                compose(1.0, 60)
+            } else {
+                b
+            }
         } else {
             scaled_mul_div_shift(dhl, diff_b, r, shift)
         };
@@ -334,7 +365,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 else { (r / max_rate).clamp(0.0, 1.0) },
                 "rate": r, "max_rate": max_rate}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -351,21 +385,21 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "rate".to_string(),
                 description: "Developmental rate at temp_k".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"temp_k":{"type":"number","minimum":0},"rho_25":{"type":"number","minimum":0},"delta_h_activation":{"type":"number"},"t_low":{"type":"number","minimum":0},"t_high":{"type":"number","minimum":0},"delta_h_low":{"type":"number"},"delta_h_high":{"type":"number"},"r_cal":{"type":"number","minimum":0}},"required":["temp_k"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"temp_k":{"type":"number","minimum":0},"rho_25":{"type":"number","minimum":0,"default":1},"delta_h_activation":{"type":"number","default":12000},"t_low":{"type":"number","minimum":0,"default":283.15},"t_high":{"type":"number","minimum":0,"default":307.15},"delta_h_low":{"type":"number","default":-45000},"delta_h_high":{"type":"number","default":65000},"r_cal":{"type":"number","minimum":0,"default":1.987}},"required":["temp_k"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "activity".to_string(),
                 description: "Normalized activity gate 0..1".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"temp_c":{"type":"number"},"low_c":{"type":"number"},"high_c":{"type":"number"},"samples":{"type":"integer","minimum":2,"maximum":1000000},"rho_25":{"type":"number","minimum":0},"delta_h_activation":{"type":"number"},"delta_h_low":{"type":"number"},"delta_h_high":{"type":"number"},"r_cal":{"type":"number","minimum":0}},"required":["temp_c"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"temp_c":{"type":"number","minimum":-273.15},"low_c":{"type":"number","minimum":-273.15,"default":5},"high_c":{"type":"number","minimum":-273.15,"default":40},"samples":{"type":"integer","minimum":2,"maximum":1000000,"default":141},"rho_25":{"type":"number","minimum":0,"default":1},"delta_h_activation":{"type":"number","default":12000},"delta_h_low":{"type":"number","default":-45000},"delta_h_high":{"type":"number","default":65000},"r_cal":{"type":"number","minimum":0,"default":1.987}},"required":["temp_c"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "c_to_k".to_string(),
                 description: "Celsius to Kelvin".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"celsius":{"type":"number"}},"required":["celsius"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"celsius":{"type":"number","minimum":-273.15}},"required":["celsius"]}),
                 mutation_class: None,
                 required_capability: None,
             },

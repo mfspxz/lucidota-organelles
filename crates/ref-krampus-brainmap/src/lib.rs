@@ -14,22 +14,31 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
+fn echo(s: &str) -> String {
+    s.chars().take(64).map(|c| {
+        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
+    }).collect()
+}
+/// Wave107: canonical identity (non-blank unpadded, <=4096 chars, no
+/// control/invisible/bidi lookalikes).
+fn canonical(s: &str) -> bool {
+    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+}
+
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
         .ok_or_else(|| err("object input required"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
 }
 fn ident(s: &str) -> bool {
-    !s.trim().is_empty()
-        && s.trim() == s
-        && s.chars().count() <= 4096
-        && !s.chars().any(|c| c.is_control())
+    canonical(s)
 }
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
@@ -245,6 +254,21 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if total_keys > 100_000 {
                 return Err(err("features exceeds 100000 cap"));
             }
+            // Wave107: total key text budget on borrowed keys, before
+            // merging/cloning any section.
+            let total_key_bytes: usize =
+                ["operator", "psyche", "resilience", "rainmaker", "telemetry"]
+                    .iter()
+                    .map(|key| {
+                        input
+                            .get(key)
+                            .and_then(|s| s.as_object())
+                            .map_or(0, |o| o.keys().map(|k| k.len()).sum::<usize>())
+                    })
+                    .sum();
+            if total_key_bytes > 10_000_000 {
+                return Err(err("total feature key text exceeds 10000000 bytes"));
+            }
             let mut out = serde_json::Map::new();
             let mut present = 0;
             for key in ["operator", "psyche", "resilience", "rainmaker", "telemetry"] {
@@ -325,7 +349,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             Ok(serde_json::json!({"x": x + 0.0, "y": y + 0.0, "z": z + 0.0}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -342,21 +369,21 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "full_features".to_string(),
                 description: "Merge supplied extractor feature dicts in order".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":[],"additionalProperties":false,"properties":{"operator":{"type":"object"},"psyche":{"type":"object"},"resilience":{"type":"object"},"rainmaker":{"type":"object"},"telemetry":{"type":"object"}}}),
+                input_schema: serde_json::json!({"type":"object","required":[],"additionalProperties":false,"properties":{"operator":{"type":"object","additionalProperties":{"type":"number","minimum":0}},"psyche":{"type":"object","additionalProperties":{"type":"number","minimum":0}},"resilience":{"type":"object","additionalProperties":{"type":"number","minimum":0}},"rainmaker":{"type":"object","additionalProperties":{"type":"number","minimum":0}},"telemetry":{"type":"object","additionalProperties":{"type":"number","minimum":0}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "master_vector".to_string(),
                 description: "20+ dim master vector from feature dict".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":[],"additionalProperties":false,"properties":{"features":{"type":"object"},"text":{"type":"string","maxLength":1000000}}}),
+                input_schema: serde_json::json!({"type":"object","required":[],"additionalProperties":false,"properties":{"features":{"type":"object","additionalProperties":{"type":"number","minimum":0}},"text":{"type":"string","maxLength":1000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "brain_xyz".to_string(),
                 description: "3-axis projection of master vector".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["master"],"additionalProperties":false,"properties":{"master":{"type":"object"}}}),
+                input_schema: serde_json::json!({"type":"object","required":["master"],"additionalProperties":false,"properties":{"master":{"type":"object","additionalProperties":{"type":"number","minimum":0}}}}),
                 mutation_class: None,
                 required_capability: None,
             },

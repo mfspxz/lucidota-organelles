@@ -1,56 +1,92 @@
 {
-  "schema_version": "1",
-  "name": "korpus-text",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "kt",
-  "version": "1.0.0",
-  "description": "Reference KORPUS text math organelle (ALGOS korpus_text.py port)",
   "contracts": [
     {
-      "op": "minhash",
       "description": "MinHash signature of normalized text (width-5 shingles)",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "k": {
+            "default": 64,
+            "maximum": 4096,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "text": {
+            "maxLength": 1000000,
+            "type": "string"
+          }
+        },
         "required": [
           "text"
         ],
         "type": "object"
-      }
+      },
+      "op": "minhash"
     },
     {
-      "op": "entropy",
       "description": "Shannon entropy (bits) of text chars, first 10000",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "maxLength": 1000000,
+            "type": "string"
+          }
+        },
         "required": [
           "text"
         ],
         "type": "object"
-      }
+      },
+      "op": "entropy"
     },
     {
-      "op": "vector_literal",
       "description": "CKDOG vector literal from supplied quantized embedding",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "int16_max": {
+            "default": 32767,
+            "minimum": 0,
+            "type": "number"
+          },
+          "values": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
         "required": [
           "values"
         ],
         "type": "object"
-      }
+      },
+      "op": "vector_literal"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference KORPUS text math organelle (ALGOS korpus_text.py port)",
+  "name": "korpus-text",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }
