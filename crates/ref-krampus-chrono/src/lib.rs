@@ -14,23 +14,30 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 #[allow(dead_code)]
+fn exact_f64(v: &Value) -> Option<f64> {
+    // Integers beyond 2^53 round silently through as_f64; compare magnitude first.
+    if let Some(u) = v.as_u64() {
+        if u > 9_007_199_254_740_992 {
+            return None;
+        }
+    }
+    if let Some(i) = v.as_i64() {
+        if i < -9_007_199_254_740_992 {
+            return None;
+        }
+    }
+    v.as_f64().filter(|f| f.is_finite())
+}
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
         .ok_or_else(|| err("number array required"))?
         .iter()
-        .map(|x| {
-            x.as_f64()
-                .filter(|f| f.is_finite())
-                .ok_or_else(|| err("finite numbers required"))
-        })
+        .map(|x| exact_f64(x).ok_or_else(|| err("finite numbers required")))
         .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
-        .as_f64()
-        .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+    exact_f64(&input[key]).ok_or_else(|| err(format!("{key} required (finite number)")))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -221,7 +228,7 @@ fn parse_loose(raw: &str) -> Option<f64> {
     }
     // fromisoformat subset: YYYY-MM-DD[THH:MM[:SS[.frac]]][offset]
     let cap = regex::Regex::new(
-        r"^(\d{4})-(\d{1,2})-(\d{1,2})(?:T(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?)?(Z|[+-]\d{2}:?\d{2})?$")
+        r"^((?:20|19)\d{2})-(\d{1,2})-(\d{1,2})(?:T(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?)?(Z|[+-]\d{2}:?\d{2})?$")
         .unwrap().captures(&cleaned)?;
     let (y, mo, d) = (
         cap[1].parse::<i64>().ok()?,
@@ -463,7 +470,7 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err("unknown field"));
         }
     }
     Ok(())
@@ -510,9 +517,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "candidates" | "file_date" => {
             check_fields(input, &["path", "text", "mtime", "birthtime"])?;
             let path = text_of(input, "path")?;
-            if path.len() > 4096 {
-                return Err(err("path too long"));
+            if path.len() > 4096 || path.chars().any(|ch| ch.is_control()) {
+                return Err(err("path too long or contains controls"));
             }
+            let mtime = opt_os_time(input, "mtime")?;
+            let birthtime = opt_os_time(input, "birthtime")?;
             let text = match input.get("text") {
                 None => "",
                 Some(v) => v.as_str().ok_or_else(|| err("text must be a string"))?,
@@ -520,12 +529,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if text.chars().count() > 1_000_000 {
                 return Err(err("text too long"));
             }
-            let cands = candidates(
-                &path,
-                text,
-                opt_os_time(input, "mtime")?,
-                opt_os_time(input, "birthtime")?,
-            );
+            let cands = candidates(&path, text, mtime, birthtime);
             if op == "candidates" {
                 return Ok(serde_json::json!({"candidates":
                     cands.iter().map(cand_json).collect::<Vec<_>>()}));
@@ -549,12 +553,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "circadian" => {
             check_fields(input, &["timestamps", "bins", "sigma"])?;
+            let bins = opt_bins(input)?;
+            let sigma = num_or(input, "sigma", 1.35)?;
             let ts = f64_list(&input["timestamps"])?;
             if ts.len() > 100_000 {
                 return Err(err("timestamps too long"));
             }
-            let bins = opt_bins(input)?;
-            let sigma = num_or(input, "sigma", 1.35)?;
             Ok(serde_json::json!({"curve": circadian(&ts, bins, sigma)?}))
         }
         "circadian_match" => {
@@ -618,7 +622,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "dead_mask_a": dead_a, "dead_mask_b": dead_b,
                 "pearson_r": corr, "dead_zone_overlap": overlap, "score": score}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found("unknown op")),
     }
 }
 
@@ -635,35 +639,35 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "parse".to_string(),
                 description: "Parse loose datetime to UTC epoch/iso".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["raw"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["raw"],"properties":{"raw":{"type":"string","maxLength":4096}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "candidates".to_string(),
                 description: "Date candidates from path+text (OS times supplied)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["path"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["path"],"properties":{"path":{"type":"string","maxLength":4096},"text":{"type":"string","maxLength":1000000},"mtime":{"type":"number"},"birthtime":{"type":"number"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "file_date".to_string(),
                 description: "Best date candidate by priority then earliest".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["path"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["path"],"properties":{"path":{"type":"string","maxLength":4096},"text":{"type":"string","maxLength":1000000},"mtime":{"type":"number"},"birthtime":{"type":"number"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "circadian".to_string(),
                 description: "Normalized circadian activity curve".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["timestamps"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["timestamps"],"properties":{"timestamps":{"type":"array","maxItems":100000},"bins":{"type":"integer","minimum":0,"maximum":100000},"sigma":{"type":"number"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "circadian_match".to_string(),
                 description: "Circadian match metrics".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["a_times", "b_times"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a_times","b_times"],"properties":{"a_times":{"type":"array","maxItems":100000},"b_times":{"type":"array","maxItems":100000},"bins":{"type":"integer","minimum":0,"maximum":100000},"dead_quantile":{"type":"number"}}}),
                 mutation_class: None,
                 required_capability: None,
             },

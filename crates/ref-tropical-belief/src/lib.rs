@@ -19,7 +19,7 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err("unknown field"));
         }
     }
     Ok(())
@@ -32,7 +32,12 @@ fn nz(v: f64) -> f64 {
     }
 }
 fn clean_name(name: &str) -> Result<(), OrganelleError> {
-    if name.is_empty() || name.trim() != name || name.contains('|') {
+    if name.is_empty()
+        || name.trim() != name
+        || name.contains('|')
+        || name.len() > 4096
+        || name.chars().any(|ch| ch.is_control())
+    {
         return Err(err("node names must be non-blank, unpadded, without '|'"));
     }
     Ok(())
@@ -51,23 +56,30 @@ fn check_prob_list(vals: &[f64], key: &str) -> Result<(), OrganelleError> {
     Ok(())
 }
 #[allow(dead_code)]
+fn exact_f64(v: &Value) -> Option<f64> {
+    // Integers beyond 2^53 round silently through as_f64; compare magnitude first.
+    if let Some(u) = v.as_u64() {
+        if u > 9_007_199_254_740_992 {
+            return None;
+        }
+    }
+    if let Some(i) = v.as_i64() {
+        if i < -9_007_199_254_740_992 {
+            return None;
+        }
+    }
+    v.as_f64().filter(|f| f.is_finite())
+}
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
         .ok_or_else(|| err("number array required"))?
         .iter()
-        .map(|x| {
-            x.as_f64()
-                .filter(|f| f.is_finite())
-                .ok_or_else(|| err("finite numbers required"))
-        })
+        .map(|x| exact_f64(x).ok_or_else(|| err("finite numbers required")))
         .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
-        .as_f64()
-        .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+    exact_f64(&input[key]).ok_or_else(|| err(format!("{key} required (finite number)")))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -158,7 +170,7 @@ fn f64_list_inf(v: &Value) -> Result<Vec<f64>, OrganelleError> {
             if x.is_null() {
                 Ok(f64::NEG_INFINITY)
             } else {
-                x.as_f64().ok_or_else(|| err("number/null required"))
+                exact_f64(x).ok_or_else(|| err("number/null required"))
             }
         })
         .collect()
@@ -338,6 +350,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             if coeffs.len().saturating_mul(xs.len()) > 1_000_000 {
                 return Err(err("coeffs*x work exceeds 1000000"));
+            }
+            if a.len()
+                .saturating_mul(a[0].len())
+                .saturating_mul(b[0].len())
+                > 33_554_432
+            {
+                return Err(err("t_matmul work exceeds budget"));
             }
             let poly: Vec<f64> = xs
                 .iter()
@@ -630,7 +649,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "node_scores": node_scores, "entropy": nz(entropy),
                 "expected_cost": nz(expected_cost)}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found("unknown op")),
     }
 }
 
@@ -646,42 +665,42 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "t_ops".to_string(),
                 description: "t_add/t_mul/t_matmul/t_polyval (null=-inf)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["A", "B"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["A","B","coeffs","x"],"properties":{"A":{"type":"array","maxItems":512},"B":{"type":"array","maxItems":512},"coeffs":{"type":"array","maxItems":100000},"x":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "tree_metrics".to_string(),
                 description: "Adjacency, edge lengths, distances".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["nodes", "edges", "root"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["nodes","edges","root"],"properties":{"nodes":{"type":"object"},"edges":{"type":"array","maxItems":100000},"root":{"type":"string","maxLength":4096},"node_order":{"type":"array","maxItems":512}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "bayes".to_string(),
                 description: "Marginal/update/entropy/log_to_prob".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["prior", "likelihood", "false_positive", "log_vals"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["prior","likelihood","false_positive","log_vals"],"properties":{"prior":{"type":"array","maxItems":100000},"likelihood":{"type":"array","maxItems":100000},"false_positive":{"type":"number"},"log_vals":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "tropical_bayes_log".to_string(),
                 description: "Tropical Bayes update in log space".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["prior_log", "likelihood_log", "false_pos_log"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["prior_log","likelihood_log","false_pos_log"],"properties":{"prior_log":{"type":"array","maxItems":100000},"likelihood_log":{"type":"array","maxItems":100000},"false_pos_log":{}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "propagation".to_string(),
                 description: "Tropical tree propagation".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["nodes", "edges", "root", "init_log_belief"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["nodes","edges","root","init_log_belief"],"properties":{"nodes":{"type":"object"},"edges":{"type":"array","maxItems":100000},"root":{"type":"string","maxLength":4096},"node_order":{"type":"array","maxItems":512},"init_log_belief":{"type":"object"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "hybrid_score".to_string(),
                 description: "Hybrid decision score".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["nodes", "edges", "root", "prior", "likelihood", "false_positive"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["nodes","edges","root","prior","likelihood","false_positive"],"properties":{"nodes":{"type":"object"},"edges":{"type":"array","maxItems":100000},"root":{"type":"string","maxLength":4096},"node_order":{"type":"array","maxItems":512},"prior":{"type":"array","maxItems":100000},"likelihood":{"type":"array","maxItems":100000},"false_positive":{"type":"number"}}}),
                 mutation_class: None,
                 required_capability: None,
             },

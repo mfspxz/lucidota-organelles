@@ -530,7 +530,7 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err("unknown field"));
         }
     }
     Ok(())
@@ -540,7 +540,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "lookup" => {
             check_fields(input, &["symbol"])?;
             let sym = text_of(input, "symbol")?;
-            if sym.trim().is_empty() || sym.trim() != sym || sym.len() > 4096 {
+            if sym.trim().is_empty()
+                || sym.trim() != sym
+                || sym.len() > 4096
+                || sym.chars().any(|ch| ch.is_control())
+            {
                 return Err(err("symbol must be non-empty, unpadded, <=4096 bytes"));
             }
             let mut idx = 0usize;
@@ -559,13 +563,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "block" => {
             check_fields(input, &["name"])?;
             let name = text_of(input, "name")?;
-            if name.trim().is_empty() || name.trim() != name || name.len() > 4096 {
+            if name.trim().is_empty()
+                || name.trim() != name
+                || name.len() > 4096
+                || name.chars().any(|ch| ch.is_control())
+            {
                 return Err(err("name must be non-empty, unpadded, <=4096 bytes"));
             }
             match BLOCKS.iter().find(|(n, _)| *n == name) {
                 Some((_, syms)) => Ok(serde_json::json!({"name": name,
                     "symbols": syms, "count": syms.len()})),
-                None => Err(err(format!("unknown block {name}"))),
+                None => Err(err("unknown block")),
             }
         }
         "symbols" => {
@@ -596,7 +604,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     serde_json::json!({"name": n, "count": s.len()}))
                     .collect::<Vec<_>>() }))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found("unknown op")),
     }
 }
 
@@ -605,10 +613,10 @@ pub fn manifest() -> OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "ontology-414".to_string(), codon: "o4".to_string(),
         version: "1.0.0".to_string(), description: "Reference 414 Primitive Cries ontology table (kernel/global_ontology.py port; distinct from GO-50)".to_string(),
-        contracts: vec![Contract { op: "lookup".to_string(), description: "Symbol -> 1-based index and block".to_string(), input_schema: serde_json::json!({"type":"object","required":["symbol"]}), mutation_class: None, required_capability: None },
-Contract { op: "block".to_string(), description: "Block -> symbols".to_string(), input_schema: serde_json::json!({"type":"object","required":["name"]}), mutation_class: None, required_capability: None },
-Contract { op: "symbols".to_string(), description: "Symbol slice by offset/limit".to_string(), input_schema: serde_json::json!({"type":"object","required":[]}), mutation_class: None, required_capability: None },
-Contract { op: "count".to_string(), description: "Symbol and block counts".to_string(), input_schema: serde_json::json!({"type":"object","required":[]}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "lookup".to_string(), description: "Symbol -> 1-based index and block".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["symbol"],"properties":{"symbol":{"type":"string","maxLength":4096}}}), mutation_class: None, required_capability: None },
+Contract { op: "block".to_string(), description: "Block -> symbols".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["name"],"properties":{"name":{"type":"string","maxLength":4096}}}), mutation_class: None, required_capability: None },
+Contract { op: "symbols".to_string(), description: "Symbol slice by offset/limit".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":0,"maximum":414}}}), mutation_class: None, required_capability: None },
+Contract { op: "count".to_string(), description: "Symbol and block counts".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{}}), mutation_class: None, required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly,
             declared_valence: Valence::Proven, required_capability: None,
             granted_capabilities: vec![] },

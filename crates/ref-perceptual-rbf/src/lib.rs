@@ -14,23 +14,30 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 #[allow(dead_code)]
+fn exact_f64(v: &Value) -> Option<f64> {
+    // Integers beyond 2^53 round silently through as_f64; compare magnitude first.
+    if let Some(u) = v.as_u64() {
+        if u > 9_007_199_254_740_992 {
+            return None;
+        }
+    }
+    if let Some(i) = v.as_i64() {
+        if i < -9_007_199_254_740_992 {
+            return None;
+        }
+    }
+    v.as_f64().filter(|f| f.is_finite())
+}
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
         .ok_or_else(|| err("number array required"))?
         .iter()
-        .map(|x| {
-            x.as_f64()
-                .filter(|f| f.is_finite())
-                .ok_or_else(|| err("finite numbers required"))
-        })
+        .map(|x| exact_f64(x).ok_or_else(|| err("finite numbers required")))
         .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
-        .as_f64()
-        .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+    exact_f64(&input[key]).ok_or_else(|| err(format!("{key} required (finite number)")))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -117,7 +124,7 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input object required"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err("unknown field"));
         }
     }
     Ok(())
@@ -265,6 +272,7 @@ fn solve_linear(a: &[Vec<f64>], b: &[f64]) -> Result<Vec<f64>, OrganelleError> {
             r
         })
         .collect();
+    let scale = a.iter().flatten().fold(0.0f64, |acc, v| acc.max(v.abs()));
     for col in 0..n {
         let pivot = (col..n)
             .max_by(|&r1, &r2| {
@@ -274,7 +282,7 @@ fn solve_linear(a: &[Vec<f64>], b: &[f64]) -> Result<Vec<f64>, OrganelleError> {
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
             .unwrap();
-        if m[pivot][col].abs() < 1e-12 {
+        if m[pivot][col].abs() <= scale * 1e-12 {
             return Err(err("singular matrix in hybrid surrogate"));
         }
         m.swap(col, pivot);
@@ -396,7 +404,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             "ridge",
         ],
         "cluster_hashes" => &["items", "max_distance"],
-        _ => return Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => return Err(OrganelleError::not_found("unknown op")),
     };
     check_fields(input, allowed)?;
     let ee = param(input, "epsilon_e", 1.0)?;
@@ -424,8 +432,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 None => String::new(),
                 Some(v) => v
                     .as_str()
+                    .filter(|s| s.len() <= 4096 && !s.chars().any(|ch| ch.is_control()))
                     .map(String::from)
-                    .ok_or_else(|| err("mime must be a string"))?,
+                    .ok_or_else(|| err("mime must be a string <=4096 without controls"))?,
             };
             let (signal, noise) = signal_scores(
                 size,
@@ -541,7 +550,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "hashes": hashes.iter().map(|v| v.to_string())
                     .collect::<Vec<_>>()}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found("unknown op")),
     }
 }
 
@@ -558,56 +567,56 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "signal_scores".to_string(),
                 description: "Signal/noise scores".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["size"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{"size":{"type":"integer","minimum":0},"data":{"type":"string","maxLength":1000000},"status_code":{"type":"integer","minimum":0,"maximum":999},"mime":{"type":"string","maxLength":4096},"keyword_hits":{"type":"integer","minimum":0},"structural_links":{"type":"integer","minimum":0}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "phash".to_string(),
                 description: "Perceptual hash of values".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["values"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["values"],"properties":{"values":{"type":"array","maxItems":64}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "hamming".to_string(),
                 description: "Hamming distance".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["a", "b"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{},"b":{}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "kernel".to_string(),
                 description: "Combined euclidean+hamming kernel".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["xs", "hs"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["xs","hs"],"properties":{"xs":{"type":"array","maxItems":512},"hs":{"type":"array","maxItems":512},"epsilon_e":{"type":"number"},"epsilon_h":{"type":"number"},"bits":{"type":"integer","minimum":1,"maximum":128}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "solve_linear".to_string(),
                 description: "Gauss-Jordan solve".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["A", "b"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["A","b"],"properties":{"A":{"type":"array","maxItems":512},"b":{"type":"array","maxItems":512}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "fit_predict".to_string(),
                 description: "Fit hybrid surrogate + predict".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["points", "values", "x", "h"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["points","values","x"],"properties":{"points":{"type":"array","maxItems":512},"values":{"type":"array","maxItems":512},"x":{"type":"array","maxItems":64},"h":{},"epsilon_e":{"type":"number"},"epsilon_h":{"type":"number"},"ridge":{"type":"number"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "decide".to_string(),
                 description: "hybrid_decide burst/standby/recover".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["size", "observations"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{"size":{"type":"integer","minimum":0},"data":{"type":"string","maxLength":1000000},"status_code":{"type":"integer","minimum":0,"maximum":999},"mime":{"type":"string","maxLength":4096},"keyword_hits":{"type":"integer","minimum":0},"structural_links":{"type":"integer","minimum":0},"epsilon_e":{"type":"number"},"epsilon_h":{"type":"number"},"ridge":{"type":"number"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "cluster_hashes".to_string(),
                 description: "Cluster byte items by phash".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["items"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["items"],"properties":{"items":{"type":"array","maxItems":100000},"max_distance":{"type":"integer","minimum":0,"maximum":128}}}),
                 mutation_class: None,
                 required_capability: None,
             },

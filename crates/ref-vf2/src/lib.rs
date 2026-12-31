@@ -15,14 +15,16 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err("unknown field"));
         }
     }
     Ok(())
 }
 fn clean_id(s: &str) -> Result<(), OrganelleError> {
-    if s.is_empty() || s.trim() != s {
-        return Err(err("ids/names must be non-blank and unpadded"));
+    if s.is_empty() || s.trim() != s || s.len() > 4096 || s.chars().any(|ch| ch.is_control()) {
+        return Err(err(
+            "ids/names must be non-blank, unpadded, <=4096, no controls",
+        ));
     }
     Ok(())
 }
@@ -67,11 +69,11 @@ impl Graph {
         self.nodes.len()
     }
     pub fn und_degree(&self, v: usize) -> usize {
-        self.und_simple[v].len()
+        self.und_simple.get(v).map_or(0, |a| a.len())
     }
     pub fn type_name(&self, v: usize) -> &str {
         self.type_names
-            .get(self.nodes[v].type_id as usize)
+            .get(self.nodes.get(v).map_or(usize::MAX, |n| n.type_id as usize))
             .map(|s| s.as_str())
             .unwrap_or("?")
     }
@@ -288,6 +290,16 @@ pub struct MatchResult {
 /// Count/enumerate matches of `pattern` in `g`, up to `cap` matches.
 pub fn vf2_match(g: &Graph, pattern: &Pattern, cap: usize, sample_cap: usize) -> MatchResult {
     let pn = pattern.nodes.len();
+    if cap == 0
+        || pattern.edges.iter().any(|&(a, b, _)| a >= pn || b >= pn)
+        || pattern.non_edges.iter().any(|&(a, b)| a >= pn || b >= pn)
+    {
+        return MatchResult {
+            count: 0,
+            truncated: cap == 0,
+            samples: Vec::new(),
+        };
+    }
     // Static visit order: degree desc, then #constraints desc, then id.
     let mut order: Vec<usize> = (0..pn).collect();
     order.sort_by(|&a, &b| {
@@ -517,6 +529,22 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     "sample_cap",
                 ],
             )?;
+            let cap = match input.get("cap") {
+                None => 100_000usize,
+                Some(v) => v
+                    .as_u64()
+                    .filter(|n| (1..=1_000_000).contains(n))
+                    .ok_or_else(|| err("cap must be an integer in [1,1000000]"))?
+                    as usize,
+            };
+            let sample_cap = match input.get("sample_cap") {
+                None => 10usize,
+                Some(v) => v
+                    .as_u64()
+                    .filter(|n| *n <= 10_000)
+                    .ok_or_else(|| err("sample_cap must be an integer in [0,10000]"))?
+                    as usize,
+            };
             let g = graph_from_input(input)?;
             let pat = &input["pattern"];
             check_fields(pat, &["nodes", "edges", "non_edges", "monotone"])?;
@@ -633,28 +661,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 non_edges: pat_non.into_iter().map(|(a, b, _)| (a, b)).collect(),
                 monotone,
             };
-            let cap = match input.get("cap") {
-                None => 100_000usize,
-                Some(v) => v
-                    .as_u64()
-                    .filter(|n| (1..=1_000_000).contains(n))
-                    .ok_or_else(|| err("cap must be an integer in [1,1000000]"))?
-                    as usize,
-            };
-            let sample_cap = match input.get("sample_cap") {
-                None => 10usize,
-                Some(v) => v
-                    .as_u64()
-                    .filter(|n| *n <= 10_000)
-                    .ok_or_else(|| err("sample_cap must be an integer in [0,10000]"))?
-                    as usize,
-            };
             let r = vf2_match(&g, &pattern, cap, sample_cap);
             Ok(
                 serde_json::json!({"count": r.count, "truncated": r.truncated, "samples": r.samples}),
             )
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found("unknown op")),
     }
 }
 
@@ -669,7 +681,7 @@ pub fn manifest() -> OrganelleManifest {
             op: "match".to_string(),
             description: "VF2 typed subgraph match count+samples; cap/sample_cap optional"
                 .to_string(),
-            input_schema: serde_json::json!({"type":"object","required":["n","edges","pattern"]}),
+            input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n","edges","pattern"],"properties":{"n":{"type":"integer","minimum":0,"maximum":100000},"edges":{"type":"array","maxItems":1000000},"node_types":{"type":"array","maxItems":100000},"node_ids":{"type":"array","maxItems":100000},"type_names":{"type":"array","maxItems":100000},"pattern":{"type":"object"},"cap":{"type":"integer","minimum":1,"maximum":1000000},"sample_cap":{"type":"integer","minimum":0,"maximum":10000}}}),
             mutation_class: None,
             required_capability: None,
         }],

@@ -19,7 +19,7 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err("unknown field"));
         }
     }
     Ok(())
@@ -38,23 +38,30 @@ fn check_text(text: &str) -> Result<(), OrganelleError> {
     Ok(())
 }
 #[allow(dead_code)]
+fn exact_f64(v: &Value) -> Option<f64> {
+    // Integers beyond 2^53 round silently through as_f64; compare magnitude first.
+    if let Some(u) = v.as_u64() {
+        if u > 9_007_199_254_740_992 {
+            return None;
+        }
+    }
+    if let Some(i) = v.as_i64() {
+        if i < -9_007_199_254_740_992 {
+            return None;
+        }
+    }
+    v.as_f64().filter(|f| f.is_finite())
+}
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
         .ok_or_else(|| err("number array required"))?
         .iter()
-        .map(|x| {
-            x.as_f64()
-                .filter(|f| f.is_finite())
-                .ok_or_else(|| err("finite numbers required"))
-        })
+        .map(|x| exact_f64(x).ok_or_else(|| err("finite numbers required")))
         .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
-        .as_f64()
-        .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+    exact_f64(&input[key]).ok_or_else(|| err(format!("{key} required (finite number)")))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -246,7 +253,14 @@ fn opt_prob(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleErro
 }
 fn req_nonblank<'a>(input: &'a Value, key: &str) -> Result<&'a str, OrganelleError> {
     match input.get(key).and_then(|v| v.as_str()) {
-        Some(s) if !s.is_empty() && s.trim() == s => Ok(s),
+        Some(s)
+            if !s.is_empty()
+                && s.trim() == s
+                && s.len() <= 4096
+                && !s.chars().any(|ch| ch.is_control()) =>
+        {
+            Ok(s)
+        }
         _ => Err(err(format!("{key} required (non-blank string)"))),
     }
 }
@@ -257,9 +271,16 @@ fn damper_params(input: &Value) -> Result<(f64, f64), OrganelleError> {
     ))
 }
 fn extract_features(text: &str) -> Vec<(String, usize)> {
+    static RES: std::sync::OnceLock<Vec<regex::Regex>> = std::sync::OnceLock::new();
+    let res = RES.get_or_init(|| {
+        FEATURE_REGEXES
+            .iter()
+            .map(|(_, p)| regex::Regex::new(p).unwrap())
+            .collect()
+    });
     let mut out = Vec::new();
-    for (name, pat) in FEATURE_REGEXES {
-        let count = regex::Regex::new(pat).unwrap().find_iter(text).count();
+    for ((name, _), re) in FEATURE_REGEXES.iter().zip(res) {
+        let count = re.find_iter(text).count();
         if count > 0 {
             out.push((name.to_string(), count));
         }
@@ -341,11 +362,26 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "weights" => {
             check_fields(input, &["classifications"])?;
-            let classes = str_list(&input["classifications"])?;
-            if classes.len() > 100_000 {
-                return Err(err("classifications exceeds 100000"));
+            let raw_classes = input["classifications"]
+                .as_array()
+                .ok_or_else(|| err("string array required"))?;
+            if raw_classes.len() > 100_000
+                || raw_classes
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .map(|s| s.len())
+                    .sum::<usize>()
+                    > 1_000_000
+            {
+                return Err(err("classifications exceeds count/total-char budget"));
             }
-            if classes.iter().any(|c| c.is_empty() || c.trim() != c) {
+            let classes = str_list(&input["classifications"])?;
+            if classes.iter().any(|c| {
+                c.is_empty()
+                    || c.trim() != c
+                    || c.len() > 4096
+                    || c.chars().any(|ch| ch.is_control())
+            }) {
                 return Err(err("classifications must be non-blank unpadded strings"));
             }
             let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
@@ -427,7 +463,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     }
                     let mut seen = std::collections::HashSet::new();
                     for id in &ids {
-                        if id.is_empty() || id.trim() != id || !seen.insert(id.clone()) {
+                        if id.is_empty()
+                            || id.trim() != id
+                            || id.len() > 4096
+                            || id.chars().any(|ch| ch.is_control())
+                            || !seen.insert(id.clone())
+                        {
                             return Err(err("evidence_ids must be unique non-blank strings"));
                         }
                     }
@@ -454,12 +495,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 return Err(err("evidence classification missing from class_weights"));
             }
             for (k, v) in weights_obj {
-                if k.is_empty() || k.trim() != k {
+                if k.is_empty()
+                    || k.trim() != k
+                    || k.len() > 4096
+                    || k.chars().any(|ch| ch.is_control())
+                {
                     return Err(err("class_weights keys must be non-blank unpadded"));
                 }
                 let w = v
                     .as_f64()
-                    .ok_or_else(|| err(format!("class_weights.{k} must be a number in [0,1]")))?;
+                    .ok_or_else(|| err("class_weights value must be a number in [0,1]"))?;
                 prob(w, "class_weights value")?;
             }
             let (lam, alpha) = damper_params(input)?;
@@ -499,6 +544,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .clone();
             if evs.is_empty() || evs.len() > 10_000 {
                 return Err(err("evidences must have 1..=10000 entries"));
+            }
+            if evs
+                .iter()
+                .filter_map(|e| e["text"].as_str())
+                .map(|s| s.len())
+                .sum::<usize>()
+                > 1_000_000
+            {
+                return Err(err("evidences total text exceeds 1000000 chars"));
             }
             if input.get("seed").is_some() && input.get("raw_likelihoods").is_some() {
                 return Err(err("seed and raw_likelihoods are mutually exclusive"));
@@ -606,7 +660,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"id": hypothesis_id,
                 "prior": nz(prior), "posterior": nz(posterior), "evidence_ids": ids}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found("unknown op")),
     }
 }
 
@@ -623,42 +677,42 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "features".to_string(),
                 description: "Regex feature-family counts + entropies".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["text"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":1000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "weights".to_string(),
                 description: "Classification weights".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["classifications"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["classifications"],"properties":{"classifications":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "pruning".to_string(),
                 description: "Decreasing pruning probability".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["t"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["t"],"properties":{"t":{"type":"number"},"lam":{"type":"number"},"alpha":{"type":"number"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "hybrid_likelihood".to_string(),
                 description: "Entropy-damped likelihood".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["raw_likelihood", "t"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["raw_likelihood","t"],"properties":{"raw_likelihood":{"type":"number"},"t":{"type":"number"},"classification_weight":{"type":"number"},"entropy_factor":{"type":"number"},"lam":{"type":"number"},"alpha":{"type":"number"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "update".to_string(),
                 description: "Bayesian update with damped likelihood".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["hypothesis", "evidence", "raw_likelihood", "t", "class_weights"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["hypothesis","evidence","raw_likelihood","t","class_weights"],"properties":{"hypothesis":{"type":"object"},"evidence":{"type":"object"},"raw_likelihood":{"type":"number"},"t":{"type":"number"},"class_weights":{"type":"object"},"lam":{"type":"number"},"alpha":{"type":"number"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "sequence".to_string(),
                 description: "Process evidence sequence (int seed)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["evidences", "hypothesis_id"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["evidences","hypothesis_id"],"properties":{"evidences":{"type":"array","maxItems":10000},"hypothesis_id":{"type":"string","maxLength":4096},"prior":{"type":"number"},"lam":{"type":"number"},"alpha":{"type":"number"},"raw_likelihoods":{"type":"array","maxItems":10000},"seed":{"type":"integer"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
