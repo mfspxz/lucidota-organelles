@@ -13,6 +13,13 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave101: bounded/masked error echo.
+fn echo(s: &str) -> String {
+    s.chars().take(64).map(|c| {
+        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
+    }).collect()
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -62,10 +69,40 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("object input required"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
+}
+/// Wave101: canonical identity (non-blank, unpadded, <=4096 chars, no
+/// control/invisible/bidi characters minting lookalikes).
+fn canonical_id(s: &str) -> bool {
+    !s.is_empty() && s.trim() == s && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+}
+/// Wave101: iterative passthrough size accounting with early cap exit
+/// (strings/keys/numbers; structure counted per node).
+fn value_size_capped(v: &Value, cap: usize) -> Option<usize> {
+    let mut total = 0usize;
+    let mut stack: Vec<&Value> = vec![v];
+    while let Some(x) = stack.pop() {
+        total = total.saturating_add(1);
+        match x {
+            Value::String(s) => total = total.saturating_add(s.len()),
+            Value::Array(a) => stack.extend(a.iter()),
+            Value::Object(o) => {
+                for (k, val) in o {
+                    total = total.saturating_add(k.len());
+                    stack.push(val);
+                }
+            }
+            _ => {}
+        }
+        if total > cap {
+            return None;
+        }
+    }
+    Some(total)
 }
 fn cap_len(len: usize, what: &str) -> Result<(), OrganelleError> {
     if len > 100_000 {
@@ -76,9 +113,8 @@ fn cap_len(len: usize, what: &str) -> Result<(), OrganelleError> {
 fn key_name(input: &Value) -> Result<String, OrganelleError> {
     match input.get("key") {
         None => Ok("type".to_string()),
-        Some(Value::String(s)) if !s.trim().is_empty() && s.trim() == s && s.len() <= 4096 => {
-            Ok(s.clone())
-        }
+        // Wave101: invisible/bidi key names minted lookalikes.
+        Some(Value::String(s)) if canonical_id(s) => Ok(s.clone()),
         Some(_) => Err(err("key must be a non-empty unpadded string")),
     }
 }
@@ -88,7 +124,7 @@ fn key_of(e: &Value, key: &str) -> Result<String, OrganelleError> {
     }
     e[key]
         .as_str()
-        .filter(|s| !s.trim().is_empty() && s.trim() == *s && s.len() <= 4096)
+        .filter(|s| canonical_id(s))
         .map(String::from)
         .ok_or_else(|| err(format!("event {key} required (non-blank unpadded string)")))
 }
@@ -105,6 +141,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .as_array()
                 .ok_or_else(|| err("events array required"))?;
             cap_len(raw_events.len(), "events")?;
+            // Wave101: events pass through preserved but were cloned
+            // whole with no total size budget. Budget before cloning.
+            let mut total_size = 0usize;
+            for e in raw_events {
+                let size = value_size_capped(e, 10_000_000)
+                    .ok_or_else(|| err("events total size budget exceeded (10000000 bytes)"))?;
+                total_size = total_size.saturating_add(size);
+                if total_size > 10_000_000 {
+                    return Err(err("events total size budget exceeded (10000000 bytes)"));
+                }
+            }
             for e in raw_events {
                 if !e.is_object() {
                     return Err(err("event objects required"));
@@ -203,7 +250,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .map(|c| serde_json::json!({"pattern": c.0, "support": c.1}))
                 .collect::<Vec<_>>()}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -219,21 +269,21 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "sessionize".to_string(),
                 description: "Split events into sessions by time gap".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["events"],"properties":{"events":{"type":"array","items":{"type":"object"},"maxItems":100000},"gap_seconds":{"type":"number","minimum":0}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["events"],"properties":{"events":{"type":"array","items":{"type":"object","required":["t"],"properties":{"t":{"type":"number"}}},"maxItems":100000},"gap_seconds":{"type":"number","minimum":0}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "bursts".to_string(),
                 description: "Burst z-scores per key value".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["events"],"properties":{"events":{"type":"array","items":{"type":"object"},"maxItems":100000},"key":{"type":"string","maxLength":4096}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["events"],"properties":{"events":{"type":"array","items":{"type":"object"},"maxItems":100000},"key":{"type":"string","minLength":1,"maxLength":4096}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "motifs".to_string(),
                 description: "Session pattern support mining".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["sessions"],"properties":{"sessions":{"type":"array","items":{"type":"array","items":{"type":"object"}},"maxItems":100000},"key":{"type":"string","maxLength":4096},"min_support":{"type":"integer","minimum":1}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["sessions"],"properties":{"sessions":{"type":"array","items":{"type":"array","items":{"type":"object"},"maxItems":100000},"maxItems":100000},"key":{"type":"string","minLength":1,"maxLength":4096},"min_support":{"type":"integer","minimum":1}}}),
                 mutation_class: None,
                 required_capability: None,
             },

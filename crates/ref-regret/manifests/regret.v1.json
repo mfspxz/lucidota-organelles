@@ -1,46 +1,162 @@
 {
- "authority": {
-  "declared_valence": "proven",
-  "granted_capabilities": [],
-  "mutation_class": "read_only",
-  "required_capability": null
- },
- "codon": "rg",
- "contracts": [
-  {
-   "description": "Softmax weights over EV-cost-risk+counterfactual",
-   "input_schema": {
-    "required": [
-     "actions"
-    ],
-    "type": "object"
-   },
-   "op": "strategy"
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
   },
-  {
-   "description": "Actions ranked by EV-cost-risk desc, id asc on ties",
-   "input_schema": {
-    "required": [
-     "actions"
-    ],
-    "type": "object"
-   },
-   "op": "rank"
-  }
- ],
- "description": "Reference regret-weighted strategy organelle (ALGOS regret_engine.py port)",
- "name": "regret",
- "receipt_policy": {
-  "algorithm": "sha256",
-  "chain": true,
-  "content_addressed": true
- },
- "schema_version": "1",
- "transports": [
-  "native",
-  "unix_socket",
-  "mcp",
-  "rest"
- ],
- "version": "1.0.0"
+  "codon": "rg",
+  "contracts": [
+    {
+      "description": "Softmax weights over EV-cost-risk+counterfactual",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "actions": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "cost": {
+                  "type": "number"
+                },
+                "expected_value": {
+                  "type": "number"
+                },
+                "id": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "risk": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "id",
+                "expected_value"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "counterfactuals": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "action_id": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "outcome_value": {
+                  "type": "number"
+                },
+                "probability": {
+                  "maximum": 1,
+                  "minimum": 0,
+                  "type": "number"
+                }
+              },
+              "required": [
+                "action_id",
+                "outcome_value"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
+        "required": [
+          "actions"
+        ],
+        "type": "object"
+      },
+      "op": "strategy"
+    },
+    {
+      "description": "Actions ranked by EV-cost-risk desc, id asc on ties",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "actions": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "cost": {
+                  "type": "number"
+                },
+                "expected_value": {
+                  "type": "number"
+                },
+                "id": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "risk": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "id",
+                "expected_value"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "counterfactuals": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "action_id": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "outcome_value": {
+                  "type": "number"
+                },
+                "probability": {
+                  "maximum": 1,
+                  "minimum": 0,
+                  "type": "number"
+                }
+              },
+              "required": [
+                "action_id",
+                "outcome_value"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
+        "required": [
+          "actions"
+        ],
+        "type": "object"
+      },
+      "op": "rank"
+    }
+  ],
+  "description": "Reference regret-weighted strategy organelle (ALGOS regret_engine.py port)",
+  "name": "regret",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
+  },
+  "schema_version": "1",
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "version": "1.0.0"
 }

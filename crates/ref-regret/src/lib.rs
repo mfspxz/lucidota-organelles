@@ -13,6 +13,13 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave101: bounded/masked error echo.
+fn echo(s: &str) -> String {
+    s.chars().take(64).map(|c| {
+        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
+    }).collect()
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -61,11 +68,17 @@ fn check_fields(v: &Value, allowed: &[&str], what: &str) -> Result<(), Organelle
         .as_object()
         .ok_or_else(|| err(format!("{what} object required")))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
-        return Err(err(format!("unknown field {k} in {what}")));
+        return Err(err(format!("unknown field {} in {what}", echo(k))));
     }
     Ok(())
 }
 
+/// Wave101: canonical identity (non-blank, unpadded, <=4096 chars, no
+/// control/invisible/bidi characters minting lookalikes).
+fn canonical_id(s: &str) -> bool {
+    !s.is_empty() && s.trim() == s && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+}
 pub struct Action {
     pub id: String,
     pub value: f64,
@@ -77,17 +90,29 @@ fn actions(input: &Value) -> Result<Vec<Action>, OrganelleError> {
     if raw.len() > 100_000 {
         return Err(err("actions exceeds 100000"));
     }
+    // Wave101: ids are cloned into actions/seen-set/output; total
+    // id text was unbounded. Budget before cloning.
+    let id_bytes: usize = raw
+        .iter()
+        .filter_map(|a| a["id"].as_str())
+        .map(|s| s.len())
+        .sum();
+    if id_bytes > 10_000_000 {
+        return Err(err("action id text budget exceeded (10000000 bytes)"));
+    }
     let mut seen = std::collections::HashSet::new();
     raw.iter()
         .map(|a| {
             check_fields(a, &["id", "expected_value", "cost", "risk"], "action")?;
+            // Wave101: invisible/bidi/unbounded ids evaded duplicate
+            // detection beside the plain id.
             let id = a["id"]
                 .as_str()
-                .filter(|s| !s.trim().is_empty() && s.trim() == *s)
-                .ok_or_else(|| err("action id required (non-empty, unpadded string)"))?
+                .filter(|s| canonical_id(s))
+                .ok_or_else(|| err("action id required (canonical identity string)"))?
                 .to_string();
             if !seen.insert(id.clone()) {
-                return Err(err(format!("duplicate action id {id}")));
+                return Err(err(format!("duplicate action id {}", echo(&id))));
             }
             let value =
                 num(a, "expected_value")? - num_or(a, "cost", 0.0)? - num_or(a, "risk", 0.0)?;
@@ -122,10 +147,13 @@ fn counterfactuals(
             )?;
             let id = c["action_id"]
                 .as_str()
-                .filter(|s| !s.trim().is_empty() && s.trim() == *s)
+                .filter(|s| canonical_id(s))
                 .ok_or_else(|| err("counterfactual action_id required"))?;
             if !act_ids.contains(id) {
-                return Err(err(format!("counterfactual for unknown action {id}")));
+                return Err(err(format!(
+                    "counterfactual for unknown action {}",
+                    echo(id)
+                )));
             }
             let probability = num_or(c, "probability", 1.0)?;
             if !(0.0..=1.0).contains(&probability) {
@@ -136,7 +164,10 @@ fn counterfactuals(
                 return Err(err("counterfactual contribution is not finite"));
             }
             if cf.insert(id.to_string(), contribution).is_some() {
-                return Err(err(format!("duplicate counterfactual for action {id}")));
+                return Err(err(format!(
+                    "duplicate counterfactual for action {}",
+                    echo(id)
+                )));
             }
         }
     }
@@ -206,7 +237,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .map(|a| serde_json::json!({"id": a.id, "score": a.value}))
                 .collect::<Vec<_>>()}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -222,14 +256,14 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "strategy".to_string(),
                 description: "Softmax weights over EV-cost-risk+counterfactual".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["actions"],"properties":{"actions":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["id","expected_value"],"properties":{"id":{"type":"string"},"expected_value":{"type":"number"},"cost":{"type":"number"},"risk":{"type":"number"}}}},"counterfactuals":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["action_id","outcome_value"],"properties":{"action_id":{"type":"string"},"outcome_value":{"type":"number"},"probability":{"type":"number","minimum":0,"maximum":1}}}}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["actions"],"properties":{"actions":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["id","expected_value"],"properties":{"id":{"type":"string","minLength":1,"maxLength":4096},"expected_value":{"type":"number"},"cost":{"type":"number"},"risk":{"type":"number"}}}},"counterfactuals":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["action_id","outcome_value"],"properties":{"action_id":{"type":"string","minLength":1,"maxLength":4096},"outcome_value":{"type":"number"},"probability":{"type":"number","minimum":0,"maximum":1}}}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "rank".to_string(),
                 description: "Actions ranked by EV-cost-risk desc, id asc on ties".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["actions"],"properties":{"actions":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["id","expected_value"],"properties":{"id":{"type":"string"},"expected_value":{"type":"number"},"cost":{"type":"number"},"risk":{"type":"number"}}}},"counterfactuals":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["action_id","outcome_value"],"properties":{"action_id":{"type":"string"},"outcome_value":{"type":"number"},"probability":{"type":"number","minimum":0,"maximum":1}}}}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["actions"],"properties":{"actions":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["id","expected_value"],"properties":{"id":{"type":"string","minLength":1,"maxLength":4096},"expected_value":{"type":"number"},"cost":{"type":"number"},"risk":{"type":"number"}}}},"counterfactuals":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["action_id","outcome_value"],"properties":{"action_id":{"type":"string","minLength":1,"maxLength":4096},"outcome_value":{"type":"number"},"probability":{"type":"number","minimum":0,"maximum":1}}}}}}),
                 mutation_class: None,
                 required_capability: None,
             },

@@ -13,6 +13,13 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave101: bounded/masked error echo.
+fn echo(s: &str) -> String {
+    s.chars().take(64).map(|c| {
+        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
+    }).collect()
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -102,7 +109,8 @@ fn dance_params(input: &Value) -> Result<(f64, f64, f64), OrganelleError> {
 fn dance(delta: f64, base: f64, gain: f64, limit: f64) -> f64 {
     // gain*delta overflow is +inf, which clamps to limit: saturation,
     // not a null. delta/base/gain are finite, so no NaN can arise.
-    (base + gain * delta).clamp(0.0, limit)
+    // +0.0 normalises a -0.0 result (base/gain*delta both -0).
+    (base + gain * delta).clamp(0.0, limit) + 0.0
 }
 
 fn mul3(a: f64, b: f64, c: f64) -> f64 {
@@ -150,7 +158,7 @@ fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .as_object()
         .ok_or_else(|| err("object input required"))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
-        return Err(err(format!("unknown field {k}")));
+        return Err(err(format!("unknown field {}", echo(k))));
     }
     Ok(())
 }
@@ -168,6 +176,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let beta = nonneg(num_or(input, "beta", 1.0)?, "beta")?;
             let dt = nonneg(num_or(input, "dt", 1.0)?, "dt")?;
             let store0 = nonneg(num(input, "store")?, "store")?;
+            // Wave101: both flow caps before converting either; a
+            // mistyped inflow element masked the outflow cap error.
+            for key in ["inflow", "outflow"] {
+                if input[key].as_array().map(|a| a.len()).unwrap_or(0) > 1_000_000 {
+                    return Err(err(format!("{key} exceeds 1000000 entries")));
+                }
+            }
             let inflow = flows(input, "inflow")?;
             let outflow = flows(input, "outflow")?;
             let direct = alpha * inflow.iter().sum::<f64>() - beta * outflow.iter().sum::<f64>();
@@ -202,7 +217,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"dance_duration":
             dance(num(input, "delta_store")?, base, gain, limit)}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 

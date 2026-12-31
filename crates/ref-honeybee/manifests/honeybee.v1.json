@@ -1,48 +1,113 @@
 {
-  "schema_version": "1",
-  "name": "honeybee",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "hb",
-  "version": "1.0.0",
-  "description": "Reference honeybee store organelle (ALGOS honeybee_store.py port)",
   "contracts": [
     {
-      "op": "update",
       "description": "Common-store update + dance duration (labelled composition)",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "alpha": {
+            "minimum": 0,
+            "type": "number"
+          },
+          "base": {
+            "minimum": 0,
+            "type": "number"
+          },
+          "beta": {
+            "minimum": 0,
+            "type": "number"
+          },
+          "dt": {
+            "minimum": 0,
+            "type": "number"
+          },
+          "gain": {
+            "minimum": 0,
+            "type": "number"
+          },
+          "inflow": {
+            "items": {
+              "minimum": 0,
+              "type": "number"
+            },
+            "maxItems": 1000000,
+            "type": "array"
+          },
+          "limit": {
+            "minimum": 0,
+            "type": "number"
+          },
+          "outflow": {
+            "items": {
+              "minimum": 0,
+              "type": "number"
+            },
+            "maxItems": 1000000,
+            "type": "array"
+          },
+          "store": {
+            "minimum": 0,
+            "type": "number"
+          }
+        },
         "required": [
           "store",
           "inflow",
           "outflow"
         ],
         "type": "object"
-      }
+      },
+      "op": "update"
     },
     {
-      "op": "dance",
       "description": "Dance duration from store delta",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "base": {
+            "minimum": 0,
+            "type": "number"
+          },
+          "delta_store": {
+            "type": "number"
+          },
+          "gain": {
+            "minimum": 0,
+            "type": "number"
+          },
+          "limit": {
+            "minimum": 0,
+            "type": "number"
+          }
+        },
         "required": [
           "delta_store"
         ],
         "type": "object"
-      }
+      },
+      "op": "dance"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference honeybee store organelle (ALGOS honeybee_store.py port)",
+  "name": "honeybee",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

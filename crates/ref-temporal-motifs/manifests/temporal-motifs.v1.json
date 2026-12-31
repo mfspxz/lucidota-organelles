@@ -1,56 +1,116 @@
 {
-  "schema_version": "1",
-  "name": "temporal-motifs",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "tm",
-  "version": "1.0.0",
-  "description": "Reference temporal motifs organelle (ALGOS temporal_motifs.py port)",
   "contracts": [
     {
-      "op": "sessionize",
       "description": "Split events into sessions by time gap",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "events": {
+            "items": {
+              "properties": {
+                "t": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "t"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "gap_seconds": {
+            "minimum": 0,
+            "type": "number"
+          }
+        },
         "required": [
           "events"
         ],
         "type": "object"
-      }
+      },
+      "op": "sessionize"
     },
     {
-      "op": "bursts",
       "description": "Burst z-scores per key value",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "events": {
+            "items": {
+              "type": "object"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "key": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
         "required": [
           "events"
         ],
         "type": "object"
-      }
+      },
+      "op": "bursts"
     },
     {
-      "op": "motifs",
       "description": "Session pattern support mining",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "key": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "min_support": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "sessions": {
+            "items": {
+              "items": {
+                "type": "object"
+              },
+              "maxItems": 100000,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
           "sessions"
         ],
         "type": "object"
-      }
+      },
+      "op": "motifs"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference temporal motifs organelle (ALGOS temporal_motifs.py port)",
+  "name": "temporal-motifs",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

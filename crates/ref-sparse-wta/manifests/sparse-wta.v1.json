@@ -1,59 +1,109 @@
 {
- "authority": {
-  "declared_valence": "proven",
-  "granted_capabilities": [],
-  "mutation_class": "read_only",
-  "required_capability": null
- },
- "codon": "sw",
- "contracts": [
-  {
-   "description": "Hash-expand values into m dims (sha256 salt:i:r, 3 rounds)",
-   "input_schema": {
-    "required": [
-     "values",
-     "m"
-    ],
-    "type": "object"
-   },
-   "op": "expand"
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
   },
-  {
-   "description": "1/0 mask of the k largest values (ties by index)",
-   "input_schema": {
-    "required": [
-     "values",
-     "k"
-    ],
-    "type": "object"
-   },
-   "op": "top_k_mask"
+  "codon": "sw",
+  "contracts": [
+    {
+      "description": "Hash-expand values into m dims (sha256 salt:i:r, 3 rounds)",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "m": {
+            "maximum": 10000000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "salt": {
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "values": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 1000000,
+            "type": "array"
+          }
+        },
+        "required": [
+          "values",
+          "m"
+        ],
+        "type": "object"
+      },
+      "op": "expand"
+    },
+    {
+      "description": "1/0 mask of the k largest values (ties by index)",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "k": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "values": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 1000000,
+            "type": "array"
+          }
+        },
+        "required": [
+          "values",
+          "k"
+        ],
+        "type": "object"
+      },
+      "op": "top_k_mask"
+    },
+    {
+      "description": "Hamming distance of two equal-length vectors",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "a": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 1000000,
+            "type": "array"
+          },
+          "b": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 1000000,
+            "type": "array"
+          }
+        },
+        "required": [
+          "a",
+          "b"
+        ],
+        "type": "object"
+      },
+      "op": "hamming"
+    }
+  ],
+  "description": "Reference sparse winner-take-all organelle (ALGOS sparse_wta.py port)",
+  "name": "sparse-wta",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
-  {
-   "description": "Hamming distance of two equal-length vectors",
-   "input_schema": {
-    "required": [
-     "a",
-     "b"
-    ],
-    "type": "object"
-   },
-   "op": "hamming"
-  }
- ],
- "description": "Reference sparse winner-take-all organelle (ALGOS sparse_wta.py port)",
- "name": "sparse-wta",
- "receipt_policy": {
-  "algorithm": "sha256",
-  "chain": true,
-  "content_addressed": true
- },
- "schema_version": "1",
- "transports": [
-  "native",
-  "unix_socket",
-  "mcp",
-  "rest"
- ],
- "version": "1.0.0"
+  "schema_version": "1",
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "version": "1.0.0"
 }

@@ -13,6 +13,13 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave101: bounded/masked error echo.
+fn echo(s: &str) -> String {
+    s.chars().take(64).map(|c| {
+        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
+    }).collect()
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -61,7 +68,7 @@ fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .as_object()
         .ok_or_else(|| err("object input required"))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
-        return Err(err(format!("unknown field {k}")));
+        return Err(err(format!("unknown field {}", echo(k))));
     }
     Ok(())
 }
@@ -72,6 +79,11 @@ pub fn expand(values: &[f64], m: usize, salt: &str) -> Result<Vec<f64>, Organell
     }
     if values.len() > 1_000_000 {
         return Err(err("values out of range"));
+    }
+    // Wave101: salt is re-formatted/re-hashed per value per round;
+    // values and salt were capped separately, their product was not.
+    if values.len().saturating_mul(salt.len()) > 10_000_000 {
+        return Err(err("salt work budget exceeded (10000000 value-bytes)"));
     }
     let mut out = vec![0.0f64; m];
     for (i, v) in values.iter().enumerate() {
@@ -151,11 +163,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let b = input["b"]
                 .as_array()
                 .ok_or_else(|| err("b array required"))?;
+            // Wave101: cap before length mismatch; mismatch masked it.
+            if a.len() > 1_000_000 || b.len() > 1_000_000 {
+                return Err(err("vectors out of range"));
+            }
             if a.len() != b.len() {
                 return Err(err("vectors must be same length"));
-            }
-            if a.len() > 1_000_000 {
-                return Err(err("vectors out of range"));
             }
             // Numeric comparison: 1 and 1.0 are the same value;
             // non-numeric elements are rejected, not compared as
@@ -200,7 +213,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .count();
             Ok(serde_json::json!({"hamming": d}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 

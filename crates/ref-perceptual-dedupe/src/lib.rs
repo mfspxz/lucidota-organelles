@@ -13,6 +13,13 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave101: bounded/masked error echo.
+fn echo(s: &str) -> String {
+    s.chars().take(64).map(|c| {
+        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
+    }).collect()
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -105,12 +112,18 @@ pub fn compute_phash(values: &[f64]) -> u64 {
     bits
 }
 
+/// Wave101: canonical identity (non-blank, unpadded, <=4096 chars, no
+/// control/invisible/bidi characters minting lookalikes).
+fn canonical_id(s: &str) -> bool {
+    !s.is_empty() && s.trim() == s && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+}
 fn check_fields(v: &Value, allowed: &[&str], what: &str) -> Result<(), OrganelleError> {
     let obj = v
         .as_object()
         .ok_or_else(|| err(format!("{what} object required")))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
-        return Err(err(format!("unknown field {k} in {what}")));
+        return Err(err(format!("unknown field {} in {what}", echo(k))));
     }
     Ok(())
 }
@@ -119,10 +132,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "dhash" => {
             check_fields(input, &["values"], "input")?;
-            let values = f64_list(&input["values"])?;
-            if values.len() > 100_000 {
+            // Wave101: cap before conversion; a mistyped element past
+            // the cap masked the cap error.
+            if input["values"].as_array().map(|a| a.len()).unwrap_or(0) > 100_000 {
                 return Err(err("values exceeds 100000"));
             }
+            let values = f64_list(&input["values"])?;
             if values.len() < 2 {
                 return Err(err("dhash requires at least 2 values"));
             }
@@ -131,8 +146,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "phash" => {
             check_fields(input, &["values"], "input")?;
+            // Wave101: cap before conversion (as dhash).
+            if input["values"].as_array().map(|a| a.len()).unwrap_or(0) > 64 {
+                return Err(err("phash requires 1..=64 values"));
+            }
             let values = f64_list(&input["values"])?;
-            if values.is_empty() || values.len() > 64 {
+            if values.is_empty() {
                 return Err(err("phash requires 1..=64 values"));
             }
             Ok(serde_json::json!({"hash": compute_phash(&values)}))
@@ -163,8 +182,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if hashes.len() > 100_000 {
                 return Err(err("hashes exceeds 100000"));
             }
-            if hashes.keys().any(|k| k.trim().is_empty() || k.trim() != k) {
-                return Err(err("hash names must be non-empty and unpadded"));
+            // Wave101: invisible/bidi/unbounded names clustered
+            // beside the plain name.
+            if hashes.keys().any(|k| !canonical_id(k)) {
+                return Err(err("hash names must be canonical identities"));
             }
             let get = |k: &str| {
                 hashes[k]
@@ -198,7 +219,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"clusters": clusters,
                 "n_clusters": clusters.len(), "n_hashes": hashes.len()}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -235,7 +259,7 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "cluster".to_string(),
                 description: "Greedy cluster names by phash distance to cluster head".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["hashes"],"properties":{"hashes":{"type":"object"},"max_distance":{"type":"integer","minimum":0,"maximum":64}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["hashes"],"properties":{"hashes":{"type":"object","additionalProperties":{"type":"integer","minimum":0}},"max_distance":{"type":"integer","minimum":0,"maximum":64}}}),
                 mutation_class: None,
                 required_capability: None,
             },

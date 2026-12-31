@@ -1,67 +1,115 @@
 {
- "authority": {
-  "declared_valence": "proven",
-  "granted_capabilities": [],
-  "mutation_class": "read_only",
-  "required_capability": null
- },
- "codon": "pd",
- "contracts": [
-  {
-   "description": "Difference hash bits of a value series",
-   "input_schema": {
-    "required": [
-     "values"
-    ],
-    "type": "object"
-   },
-   "op": "dhash"
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
   },
-  {
-   "description": "Average hash bits (first 64 values)",
-   "input_schema": {
-    "required": [
-     "values"
-    ],
-    "type": "object"
-   },
-   "op": "phash"
+  "codon": "pd",
+  "contracts": [
+    {
+      "description": "Difference hash bits of a value series",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "values": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "minItems": 2,
+            "type": "array"
+          }
+        },
+        "required": [
+          "values"
+        ],
+        "type": "object"
+      },
+      "op": "dhash"
+    },
+    {
+      "description": "Average hash bits (first 64 values)",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "values": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 64,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "values"
+        ],
+        "type": "object"
+      },
+      "op": "phash"
+    },
+    {
+      "description": "Bit-count hamming distance of two hashes",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "a": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "b": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "a",
+          "b"
+        ],
+        "type": "object"
+      },
+      "op": "hamming"
+    },
+    {
+      "description": "Greedy cluster names by phash distance to cluster head",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "hashes": {
+            "additionalProperties": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "object"
+          },
+          "max_distance": {
+            "maximum": 64,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "hashes"
+        ],
+        "type": "object"
+      },
+      "op": "cluster"
+    }
+  ],
+  "description": "Reference perceptual hash dedupe organelle (ALGOS perceptual_dedupe.py port)",
+  "name": "perceptual-dedupe",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
-  {
-   "description": "Bit-count hamming distance of two hashes",
-   "input_schema": {
-    "required": [
-     "a",
-     "b"
-    ],
-    "type": "object"
-   },
-   "op": "hamming"
-  },
-  {
-   "description": "Greedy cluster names by phash distance to cluster head",
-   "input_schema": {
-    "required": [
-     "hashes"
-    ],
-    "type": "object"
-   },
-   "op": "cluster"
-  }
- ],
- "description": "Reference perceptual hash dedupe organelle (ALGOS perceptual_dedupe.py port)",
- "name": "perceptual-dedupe",
- "receipt_policy": {
-  "algorithm": "sha256",
-  "chain": true,
-  "content_addressed": true
- },
- "schema_version": "1",
- "transports": [
-  "native",
-  "unix_socket",
-  "mcp",
-  "rest"
- ],
- "version": "1.0.0"
+  "schema_version": "1",
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "version": "1.0.0"
 }

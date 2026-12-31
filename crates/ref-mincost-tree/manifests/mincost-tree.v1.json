@@ -1,49 +1,105 @@
 {
- "authority": {
-  "declared_valence": "proven",
-  "granted_capabilities": [],
-  "mutation_class": "read_only",
-  "required_capability": null
- },
- "codon": "mt",
- "contracts": [
-  {
-   "description": "Euclidean length between two points",
-   "input_schema": {
-    "required": [
-     "a",
-     "b"
-    ],
-    "type": "object"
-   },
-   "op": "length"
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
   },
-  {
-   "description": "Material length + path_weight * root-path lengths (DFS)",
-   "input_schema": {
-    "required": [
-     "nodes",
-     "edges",
-     "root"
-    ],
-    "type": "object"
-   },
-   "op": "tree_cost"
-  }
- ],
- "description": "Reference minimum-cost tree scoring organelle (ALGOS minimum_cost_tree.py port)",
- "name": "mincost-tree",
- "receipt_policy": {
-  "algorithm": "sha256",
-  "chain": true,
-  "content_addressed": true
- },
- "schema_version": "1",
- "transports": [
-  "native",
-  "unix_socket",
-  "mcp",
-  "rest"
- ],
- "version": "1.0.0"
+  "codon": "mt",
+  "contracts": [
+    {
+      "description": "Euclidean length between two points",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "a": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 2,
+            "minItems": 2,
+            "type": "array"
+          },
+          "b": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 2,
+            "minItems": 2,
+            "type": "array"
+          }
+        },
+        "required": [
+          "a",
+          "b"
+        ],
+        "type": "object"
+      },
+      "op": "length"
+    },
+    {
+      "description": "Material length + path_weight * root-path lengths (DFS)",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "edges": {
+            "items": {
+              "items": {
+                "maxLength": 4096,
+                "minLength": 1,
+                "type": "string"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "nodes": {
+            "additionalProperties": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "type": "object"
+          },
+          "path_weight": {
+            "minimum": 0,
+            "type": "number"
+          },
+          "root": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "nodes",
+          "edges",
+          "root"
+        ],
+        "type": "object"
+      },
+      "op": "tree_cost"
+    }
+  ],
+  "description": "Reference minimum-cost tree scoring organelle (ALGOS minimum_cost_tree.py port)",
+  "name": "mincost-tree",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
+  },
+  "schema_version": "1",
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "version": "1.0.0"
 }

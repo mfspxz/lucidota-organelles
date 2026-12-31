@@ -13,6 +13,13 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave101: bounded/masked error echo.
+fn echo(s: &str) -> String {
+    s.chars().take(64).map(|c| {
+        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
+    }).collect()
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -68,11 +75,17 @@ fn check_fields(v: &Value, allowed: &[&str], what: &str) -> Result<(), Organelle
         .as_object()
         .ok_or_else(|| err(format!("{what} object required")))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
-        return Err(err(format!("unknown field {k} in {what}")));
+        return Err(err(format!("unknown field {} in {what}", echo(k))));
     }
     Ok(())
 }
 
+/// Wave101: canonical identity (non-blank, unpadded, <=4096 chars, no
+/// control/invisible/bidi characters minting lookalikes).
+fn canonical_id(s: &str) -> bool {
+    !s.is_empty() && s.trim() == s && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+}
 pub fn length(a: (f64, f64), b: (f64, f64)) -> f64 {
     (a.0 - b.0).hypot(a.1 - b.1)
 }
@@ -106,14 +119,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if nodes_obj.len() > 100_000 {
                 return Err(err("nodes exceeds 100000"));
             }
-            if nodes_obj.is_empty()
-                || nodes_obj
-                    .keys()
-                    .any(|k| k.trim().is_empty() || k.trim() != k.as_str())
-            {
-                return Err(err(
-                    "nodes must be non-empty with non-empty, unpadded names",
-                ));
+            // Wave101: invisible/bidi/unbounded names minted lookalike
+            // nodes beside the plain name (padded already refused).
+            if nodes_obj.is_empty() || nodes_obj.keys().any(|k| !canonical_id(k)) {
+                return Err(err("nodes must be non-empty with canonical names"));
+            }
+            // Wave101: names are cloned into the node map, adjacency,
+            // seen-set, distances and output; total text was unbounded.
+            if nodes_obj.keys().map(|k| k.len()).sum::<usize>() > 10_000_000 {
+                return Err(err("node name text budget exceeded (10000000 bytes)"));
             }
             let mut nodes: std::collections::HashMap<String, (f64, f64)> =
                 std::collections::HashMap::new();
@@ -202,7 +216,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "distances": dist.iter().map(|(k, d)| (k.clone(), *d))
                     .collect::<std::collections::HashMap<_, _>>()}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -226,7 +243,7 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "tree_cost".to_string(),
                 description: "Material length + path_weight * root-path lengths (DFS)".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["nodes","edges","root"],"properties":{"nodes":{"type":"object"},"edges":{"type":"array","items":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":2}},"root":{"type":"string"},"path_weight":{"type":"number","minimum":0}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["nodes","edges","root"],"properties":{"nodes":{"type":"object","additionalProperties":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2}},"edges":{"type":"array","maxItems":100000,"items":{"type":"array","items":{"type":"string","minLength":1,"maxLength":4096},"minItems":2,"maxItems":2}},"root":{"type":"string","minLength":1,"maxLength":4096},"path_weight":{"type":"number","minimum":0}}}),
                 mutation_class: None,
                 required_capability: None,
             },
