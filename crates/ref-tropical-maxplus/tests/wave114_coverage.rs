@@ -124,7 +124,7 @@ fn polyval_overflow_cancel_wave114() {
     let v = handle_op(
         "t_ops",
         &json!({"A":[[0]],"B":[[0]],
-        "coeffs":[0,0,-1e308],"x":[6e307]}),
+        "coeffs":[-1e308,-1e308,-1e308],"x":[6e307]}),
     )
     .unwrap();
     assert!(
