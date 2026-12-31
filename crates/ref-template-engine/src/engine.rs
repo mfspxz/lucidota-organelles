@@ -240,7 +240,7 @@ pub enum Node {
     },
     MacroDef {
         name: String,
-        params: Vec<String>,
+        params: Vec<(String, Option<Expr>)>,
         body: Vec<Node>,
     },
     FromImport {
@@ -392,14 +392,54 @@ fn lex_expr(src: &str) -> Result<Vec<ETok>, String> {
 pub struct ExprParser {
     toks: Vec<ETok>,
     pos: usize,
+    depth: usize,
+}
+
+/// Wave94: error echoes carried whole tags/names (up to the 1MB
+/// template) with control/bidi verbatim.
+pub fn bounded_echo(s: &str) -> String {
+    s.chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+            {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+pub fn valid_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && s.len() <= 128
 }
 
 impl ExprParser {
     pub fn new(src: &str) -> Result<Self, String> {
+        let toks = lex_expr(src)?;
+        // Wave94: unbounded expression size meant unbounded parse/eval/
+        // drop recursion (stack-overflow abort, not an error).
+        if toks.len() > 4096 {
+            return Err("expression too large".into());
+        }
         Ok(ExprParser {
-            toks: lex_expr(src)?,
+            toks,
             pos: 0,
+            depth: 0,
         })
+    }
+    fn enter(&mut self) -> Result<(), String> {
+        self.depth += 1;
+        if self.depth > 128 {
+            return Err("expression nesting too deep".into());
+        }
+        Ok(())
     }
     fn peek(&self) -> Option<&ETok> {
         self.toks.get(self.pos)
@@ -447,7 +487,10 @@ impl ExprParser {
         if self.eat_ident("if") {
             let cond = self.parse_or()?;
             let els = if self.eat_ident("else") {
-                Some(Box::new(self.parse_ternary()?))
+                self.enter()?;
+                let e = self.parse_ternary();
+                self.depth -= 1;
+                Some(Box::new(e?))
             } else {
                 None
             };
@@ -458,7 +501,12 @@ impl ExprParser {
 
     fn parse_or(&mut self) -> Result<Expr, String> {
         let mut lhs = self.parse_and()?;
+        let mut chain = 0usize;
         while self.eat_ident("or") {
+            chain += 1;
+            if chain > 256 {
+                return Err("expression chain too long".into());
+            }
             let rhs = self.parse_and()?;
             lhs = Expr::BinOp(Box::new(lhs), BinOp::Or, Box::new(rhs));
         }
@@ -467,7 +515,12 @@ impl ExprParser {
 
     fn parse_and(&mut self) -> Result<Expr, String> {
         let mut lhs = self.parse_not()?;
+        let mut chain = 0usize;
         while self.eat_ident("and") {
+            chain += 1;
+            if chain > 256 {
+                return Err("expression chain too long".into());
+            }
             let rhs = self.parse_not()?;
             lhs = Expr::BinOp(Box::new(lhs), BinOp::And, Box::new(rhs));
         }
@@ -476,15 +529,22 @@ impl ExprParser {
 
     fn parse_not(&mut self) -> Result<Expr, String> {
         if self.eat_ident("not") {
-            let inner = self.parse_not()?;
-            return Ok(Expr::Unary(UnOp::Not, Box::new(inner)));
+            self.enter()?;
+            let inner = self.parse_not();
+            self.depth -= 1;
+            return Ok(Expr::Unary(UnOp::Not, Box::new(inner?)));
         }
         self.parse_comparison()
     }
 
     fn parse_comparison(&mut self) -> Result<Expr, String> {
         let mut lhs = self.parse_additive()?;
+        let mut chain = 0usize;
         loop {
+            chain += 1;
+            if chain > 257 {
+                return Err("expression chain too long".into());
+            }
             // `is [not] defined`
             if matches!(self.peek(), Some(ETok::Ident(s)) if s == "is") {
                 self.pos += 1;
@@ -526,7 +586,12 @@ impl ExprParser {
 
     fn parse_additive(&mut self) -> Result<Expr, String> {
         let mut lhs = self.parse_mult()?;
+        let mut chain = 0usize;
         loop {
+            chain += 1;
+            if chain > 257 {
+                return Err("expression chain too long".into());
+            }
             let op = match self.peek() {
                 Some(ETok::Punct('+')) => BinOp::Add,
                 Some(ETok::Punct('-')) => BinOp::Sub,
@@ -542,7 +607,12 @@ impl ExprParser {
 
     fn parse_mult(&mut self) -> Result<Expr, String> {
         let mut lhs = self.parse_unary()?;
+        let mut chain = 0usize;
         loop {
+            chain += 1;
+            if chain > 257 {
+                return Err("expression chain too long".into());
+            }
             let op = match self.peek() {
                 Some(ETok::Punct('*')) => BinOp::Mul,
                 Some(ETok::Punct('/')) => BinOp::Div,
@@ -559,8 +629,10 @@ impl ExprParser {
 
     fn parse_unary(&mut self) -> Result<Expr, String> {
         if self.eat_punct('-') {
-            let inner = self.parse_unary()?;
-            return Ok(Expr::Unary(UnOp::Neg, Box::new(inner)));
+            self.enter()?;
+            let inner = self.parse_unary();
+            self.depth -= 1;
+            return Ok(Expr::Unary(UnOp::Neg, Box::new(inner?)));
         }
         self.parse_postfix()
     }
@@ -598,7 +670,12 @@ impl ExprParser {
 
     fn parse_postfix(&mut self) -> Result<Expr, String> {
         let mut expr = self.parse_primary()?;
+        let mut chain = 0usize;
         loop {
+            chain += 1;
+            if chain > 257 {
+                return Err("expression chain too long".into());
+            }
             if self.eat_punct('.') {
                 match self.next() {
                     Some(ETok::Ident(name)) => {
@@ -677,42 +754,59 @@ impl ExprParser {
                 _ => Ok(Expr::Name(name)),
             },
             Some(ETok::Punct('(')) => {
-                let e = self.parse_expr()?;
+                self.enter()?;
+                let e = self.parse_expr();
+                self.depth -= 1;
+                let e = e?;
                 self.expect_punct(')')?;
                 Ok(e)
             }
             Some(ETok::Punct('[')) => {
-                let mut items = Vec::new();
-                if self.eat_punct(']') {
-                    return Ok(Expr::ListLit(items));
-                }
-                loop {
-                    items.push(self.parse_expr()?);
-                    if self.eat_punct(',') {
-                        continue;
-                    }
-                    self.expect_punct(']')?;
-                    return Ok(Expr::ListLit(items));
-                }
+                self.enter()?;
+                let r = self.parse_list_lit();
+                self.depth -= 1;
+                r
             }
             Some(ETok::Punct('{')) => {
-                let mut pairs = Vec::new();
-                if self.eat_punct('}') {
-                    return Ok(Expr::DictLit(pairs));
-                }
-                loop {
-                    let k = self.parse_expr()?;
-                    self.expect_punct(':')?;
-                    let v = self.parse_expr()?;
-                    pairs.push((k, v));
-                    if self.eat_punct(',') {
-                        continue;
-                    }
-                    self.expect_punct('}')?;
-                    return Ok(Expr::DictLit(pairs));
-                }
+                self.enter()?;
+                let r = self.parse_dict_lit();
+                self.depth -= 1;
+                r
             }
             other => Err(format!("unexpected token {:?}", other)),
+        }
+    }
+
+    fn parse_list_lit(&mut self) -> Result<Expr, String> {
+        let mut items = Vec::new();
+        if self.eat_punct(']') {
+            return Ok(Expr::ListLit(items));
+        }
+        loop {
+            items.push(self.parse_expr()?);
+            if self.eat_punct(',') {
+                continue;
+            }
+            self.expect_punct(']')?;
+            return Ok(Expr::ListLit(items));
+        }
+    }
+
+    fn parse_dict_lit(&mut self) -> Result<Expr, String> {
+        let mut pairs = Vec::new();
+        if self.eat_punct('}') {
+            return Ok(Expr::DictLit(pairs));
+        }
+        loop {
+            let k = self.parse_expr()?;
+            self.expect_punct(':')?;
+            let v = self.parse_expr()?;
+            pairs.push((k, v));
+            if self.eat_punct(',') {
+                continue;
+            }
+            self.expect_punct('}')?;
+            return Ok(Expr::DictLit(pairs));
         }
     }
 }
@@ -724,7 +818,7 @@ impl ExprParser {
 pub fn parse_template(src: &str) -> Result<Vec<Node>, String> {
     let toks = lex(src);
     let mut pos = 0usize;
-    let (nodes, stop) = parse_block(&toks, &mut pos, &[])?;
+    let (nodes, stop) = parse_block(&toks, &mut pos, &[], 0)?;
     if stop.is_some() {
         return Err("unexpected closing tag at top level".into());
     }
@@ -741,7 +835,13 @@ fn parse_block(
     toks: &[Tok],
     pos: &mut usize,
     stops: &[&str],
+    depth: usize,
 ) -> Result<(Vec<Node>, Option<String>), String> {
+    // Wave94: nested blocks recursed without bound (stack-overflow
+    // abort on a crafted template, not an error).
+    if depth > 128 {
+        return Err("template nesting too deep".into());
+    }
     let mut nodes = Vec::new();
     while *pos < toks.len() {
         match &toks[*pos] {
@@ -758,7 +858,10 @@ fn parse_block(
                 let mut p = ExprParser::new(src)?;
                 let e = p.parse_expr()?;
                 if !p.at_end() {
-                    return Err(format!("trailing tokens in output tag: {}", src));
+                    return Err(format!(
+                        "trailing tokens in output tag: {}",
+                        bounded_echo(src)
+                    ));
                 }
                 nodes.push(Node::Output(e));
                 *pos += 1;
@@ -774,8 +877,12 @@ fn parse_block(
                         let cond_src = src.trim_start()[2..].to_string();
                         let mut p = ExprParser::new(&cond_src)?;
                         let cond = p.parse_expr()?;
+                        if !p.at_end() {
+                            return Err("trailing tokens in if tag".into());
+                        }
                         let mut branches = Vec::new();
-                        let (body, mut stop) = parse_block(toks, pos, &["elif", "else", "endif"])?;
+                        let (body, mut stop) =
+                            parse_block(toks, pos, &["elif", "else", "endif"], depth + 1)?;
                         branches.push((cond, body));
                         let mut else_body = None;
                         loop {
@@ -786,14 +893,24 @@ fn parse_block(
                                     let cs = s.trim_start()[4..].to_string();
                                     let mut p = ExprParser::new(&cs)?;
                                     let c = p.parse_expr()?;
-                                    let (b, st) =
-                                        parse_block(toks, pos, &["elif", "else", "endif"])?;
+                                    if !p.at_end() {
+                                        return Err("trailing tokens in elif tag".into());
+                                    }
+                                    let (b, st) = parse_block(
+                                        toks,
+                                        pos,
+                                        &["elif", "else", "endif"],
+                                        depth + 1,
+                                    )?;
                                     branches.push((c, b));
                                     stop = st;
                                 }
                                 Some("else") => {
+                                    if stop.as_deref().map(str::trim) != Some("else") {
+                                        return Err("trailing tokens in else tag".into());
+                                    }
                                     *pos += 1;
-                                    let (b, st) = parse_block(toks, pos, &["endif"])?;
+                                    let (b, st) = parse_block(toks, pos, &["endif"], depth + 1)?;
                                     else_body = Some(b);
                                     stop = st;
                                     break;
@@ -804,6 +921,9 @@ fn parse_block(
                         }
                         if stop.as_deref().map(tag_head) != Some("endif") {
                             return Err("if without endif".into());
+                        }
+                        if stop.as_deref().map(str::trim) != Some("endif") {
+                            return Err("trailing tokens in endif tag".into());
                         }
                         *pos += 1;
                         nodes.push(Node::If {
@@ -819,15 +939,30 @@ fn parse_block(
                             .split(',')
                             .map(|s| s.trim().to_string())
                             .collect();
+                        if targets.iter().any(|x| !valid_ident(x))
+                            || targets
+                                .iter()
+                                .collect::<std::collections::HashSet<_>>()
+                                .len()
+                                != targets.len()
+                        {
+                            return Err("for targets must be unique identifiers".into());
+                        }
                         // in_idx is the space before " in " (4 chars total).
                         let mut p = ExprParser::new(&rest[in_idx + 4..])?;
                         let iter = p.parse_expr()?;
                         if !p.at_end() {
-                            return Err(format!("trailing tokens in for tag: {}", rest));
+                            return Err(format!(
+                                "trailing tokens in for tag: {}",
+                                bounded_echo(&rest)
+                            ));
                         }
-                        let (body, stop) = parse_block(toks, pos, &["endfor"])?;
+                        let (body, stop) = parse_block(toks, pos, &["endfor"], depth + 1)?;
                         if stop.is_none() {
                             return Err("for without endfor".into());
+                        }
+                        if stop.as_deref().map(str::trim) != Some("endfor") {
+                            return Err("trailing tokens in endfor tag".into());
                         }
                         *pos += 1;
                         nodes.push(Node::For {
@@ -843,13 +978,24 @@ fn parse_block(
                         let lhs = rest[..eq].trim();
                         let mut p = ExprParser::new(&rest[eq + 1..])?;
                         let expr = p.parse_expr()?;
+                        if !p.at_end() {
+                            return Err("trailing tokens in set tag".into());
+                        }
                         if let Some(dot) = lhs.find('.') {
+                            if !valid_ident(lhs[..dot].trim())
+                                || !valid_ident(lhs[dot + 1..].trim())
+                            {
+                                return Err("set target must be identifier[.identifier]".into());
+                            }
                             nodes.push(Node::Set {
                                 name: lhs[..dot].trim().to_string(),
                                 attr: Some(lhs[dot + 1..].trim().to_string()),
                                 expr,
                             });
                         } else {
+                            if !valid_ident(lhs) {
+                                return Err("set target must be an identifier".into());
+                            }
                             nodes.push(Node::Set {
                                 name: lhs.to_string(),
                                 attr: None,
@@ -861,15 +1007,44 @@ fn parse_block(
                         let rest = src.trim_start()[5..].trim().to_string();
                         let open = rest.find('(').ok_or("macro without parens")?;
                         let name = rest[..open].trim().to_string();
+                        if !valid_ident(&name) {
+                            return Err("macro name must be an identifier".into());
+                        }
                         let close = rest.rfind(')').ok_or("macro without close paren")?;
-                        let params: Vec<String> = rest[open + 1..close]
-                            .split(',')
-                            .map(|s| s.trim().split('=').next().unwrap_or("").trim().to_string())
-                            .filter(|s| !s.is_empty())
-                            .collect();
-                        let (body, stop) = parse_block(toks, pos, &["endmacro"])?;
+                        if !rest[close + 1..].trim().is_empty() {
+                            return Err("trailing tokens in macro tag".into());
+                        }
+                        // Wave94: parameter defaults were silently
+                        // discarded (missing arg rendered Undefined);
+                        // duplicate params silently last-won.
+                        let mut params: Vec<(String, Option<Expr>)> = Vec::new();
+                        for part in split_top_level_commas(&rest[open + 1..close]) {
+                            let part = part.trim();
+                            if part.is_empty() {
+                                continue;
+                            }
+                            let (pname, default) = match part.split_once('=') {
+                                Some((n, d)) if !d.starts_with('=') => {
+                                    let mut p = ExprParser::new(d.trim())?;
+                                    let e = p.parse_expr()?;
+                                    if !p.at_end() {
+                                        return Err("trailing tokens in macro default".into());
+                                    }
+                                    (n.trim().to_string(), Some(e))
+                                }
+                                _ => (part.to_string(), None),
+                            };
+                            if !valid_ident(&pname) || params.iter().any(|(n, _)| n == &pname) {
+                                return Err("macro params must be unique identifiers".into());
+                            }
+                            params.push((pname, default));
+                        }
+                        let (body, stop) = parse_block(toks, pos, &["endmacro"], depth + 1)?;
                         if stop.is_none() {
                             return Err("macro without endmacro".into());
+                        }
+                        if stop.as_deref().map(str::trim) != Some("endmacro") {
+                            return Err("trailing tokens in endmacro tag".into());
                         }
                         *pos += 1;
                         nodes.push(Node::MacroDef { name, params, body });
@@ -887,14 +1062,53 @@ fn parse_block(
                             .map(|s| s.trim().to_string())
                             .filter(|s| !s.is_empty())
                             .collect();
+                        if names.is_empty()
+                            || names.iter().any(|x| !valid_ident(x))
+                            || names.iter().collect::<std::collections::HashSet<_>>().len()
+                                != names.len()
+                        {
+                            return Err("import names must be unique identifiers".into());
+                        }
                         nodes.push(Node::FromImport { path, names });
                     }
-                    other => return Err(format!("unsupported tag: {}", other)),
+                    other => return Err(format!("unsupported tag: {}", bounded_echo(other))),
                 }
             }
         }
     }
     Ok((nodes, None))
+}
+
+fn split_top_level_commas(s: &str) -> Vec<String> {
+    let b = s.as_bytes();
+    let mut depth = 0i32;
+    let mut i = 0;
+    let mut start = 0;
+    let mut out = Vec::new();
+    while i < b.len() {
+        match b[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'\'' | b'"' => {
+                let q = b[i];
+                i += 1;
+                while i < b.len() && b[i] != q {
+                    if b[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
+            b',' if depth == 0 => {
+                out.push(s[start..i].to_string());
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out.push(s[start..].to_string());
+    out
 }
 
 /// Finds the top-level ` in ` separator of a for-tag (not inside brackets
@@ -952,4 +1166,4 @@ fn find_assign_eq(s: &str) -> Result<usize, String> {
     Err("set tag without '='".into())
 }
 
-pub type MacroTable = HashMap<String, (Vec<String>, Vec<Node>)>;
+pub type MacroTable = HashMap<String, (Vec<(String, Option<Expr>)>, Vec<Node>)>;

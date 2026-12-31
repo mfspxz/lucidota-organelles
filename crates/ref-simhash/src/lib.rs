@@ -14,6 +14,24 @@ use std::sync::Arc;
 fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
+
+/// Wave94: error echoes were unbounded and carried control/bidi/format
+/// characters verbatim (log/terminal spoofing, megabyte error strings).
+fn echo(s: &str) -> String {
+    s.chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+            {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
 use sha2::{Digest, Sha256};
 fn feature_hash(token: &str) -> u64 {
     let h = Sha256::digest(token.as_bytes());
@@ -28,13 +46,21 @@ pub fn fingerprint(features: &[(String, f64)]) -> Result<Value, OrganelleError> 
     for (tok, w) in features {
         // Wave61: padded/blank/control tokens were hashed as distinct
         // identities while case was folded.
+        // Wave94: cap is chars, not bytes (multibyte tokens were
+        // refused early), and invisible/format/bidi characters minted
+        // lookalike token identities.
         if tok.is_empty()
-            || tok.len() > 256
+            || tok.chars().count() > 256
             || tok.trim() != tok.as_str()
-            || tok.chars().any(|c| c.is_control())
+            || tok.chars().any(|c| {
+                c.is_control()
+                    || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}'
+                        | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                        | '\u{2060}'..='\u{2064}' | '\u{feff}')
+            })
         {
             return Err(err(
-                "fingerprint: token 1..=256 bytes, unpadded, no controls",
+                "fingerprint: token 1..=256 chars, unpadded, no controls/invisibles",
             ));
         }
         if !w.is_finite() || *w == 0.0 || w.abs() > 1_000_000.0 {
@@ -83,13 +109,18 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     let allowed: &[&str] = match op {
         "fingerprint" => &["features"],
         "distance" => &["a", "b"],
-        _ => return Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => {
+            return Err(OrganelleError::not_found(format!(
+                "unknown op {}",
+                echo(op)
+            )))
+        }
     };
     let obj = input
         .as_object()
         .ok_or_else(|| err("input: object required"))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
-        return Err(err(format!("unknown field {k}")));
+        return Err(err(format!("unknown field {}", echo(k))));
     }
     match op {
         "fingerprint" => {
@@ -108,7 +139,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                             .keys()
                             .find(|k| !["token", "weight"].contains(&k.as_str()))
                         {
-                            return Err(err(format!("unknown field features[].{k}")));
+                            return Err(err(format!("unknown field features[].{}", echo(k))));
                         }
                         f.push((
                             x["token"]

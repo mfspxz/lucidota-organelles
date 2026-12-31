@@ -15,6 +15,24 @@ use std::sync::Arc;
 fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
+
+/// Wave94: error echoes were unbounded and carried control/bidi/format
+/// characters verbatim (log/terminal spoofing, megabyte error strings).
+fn echo(s: &str) -> String {
+    s.chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+            {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
 use std::collections::BTreeMap;
 type Mass = BTreeMap<Vec<String>, f64>;
 fn parse_source(v: &Value, frame: &[String]) -> Result<Mass, OrganelleError> {
@@ -27,6 +45,12 @@ fn parse_source(v: &Value, frame: &[String]) -> Result<Mass, OrganelleError> {
     let mut m: Mass = BTreeMap::new();
     let mut sum = 0f64;
     for (k, val) in obj {
+        // Wave94: subset keys were unbounded (split/clone/sort of an
+        // arbitrary-length key, echoed whole on error). A subset of a
+        // <=64 frame needs at most 64 parts.
+        if k.len() > 16384 || k.matches(',').count() >= 64 {
+            return Err(err(format!("subset key too large: {}", echo(k))));
+        }
         let mass = val
             .as_f64()
             .filter(|x| x.is_finite() && *x >= 0.0)
@@ -39,10 +63,10 @@ fn parse_source(v: &Value, frame: &[String]) -> Result<Mass, OrganelleError> {
             let before = s.len();
             s.dedup();
             if s.len() != before {
-                return Err(err(format!("duplicate hypothesis in subset {k}")));
+                return Err(err(format!("duplicate hypothesis in subset {}", echo(k))));
             }
             if s.iter().any(|x| !frame.contains(x)) {
-                return Err(err(format!("unknown hypothesis in subset {k}")));
+                return Err(err(format!("unknown hypothesis in subset {}", echo(k))));
             }
             s
         };
@@ -52,7 +76,7 @@ fn parse_source(v: &Value, frame: &[String]) -> Result<Mass, OrganelleError> {
         // Wave61: duplicate canonical focal elements ("A" + " A ",
         // "theta" + "", "A,B" + "B,A") were silently merged by summing.
         if m.contains_key(&subset) {
-            return Err(err(format!("duplicate focal element {k}")));
+            return Err(err(format!("duplicate focal element {}", echo(k))));
         }
         m.insert(subset, mass);
         sum += mass;
@@ -77,13 +101,18 @@ pub fn combine(frame: &[String], sources: &[Value]) -> Result<Value, OrganelleEr
     if f.len() != frame.len()
         || f.iter().any(|x| {
             x.is_empty()
-                || x.len() > 64
+                || x.chars().count() > 64
                 || x.contains(',')
                 || x == "theta"
                 // Wave61: padded/control names were distinct hypotheses
                 // subset keys (trimmed) could never address.
                 || x.trim() != x.as_str()
-                || x.chars().any(|c| c.is_control())
+                || x.chars().any(|c| {
+                    c.is_control()
+                        || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}'
+                            | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                            | '\u{2060}'..='\u{2064}' | '\u{feff}')
+                })
         })
     {
         return Err(err(
@@ -118,7 +147,14 @@ pub fn combine(frame: &[String], sources: &[Value]) -> Result<Value, OrganelleEr
             )));
         }
         conflicts.push(k);
-        acc = next.into_iter().map(|(s, m)| (s, m / (1.0 - k))).collect();
+        // Wave94: divide by the actual non-conflict mass sum, not
+        // (1 - k) by cancellation: near total conflict (K = 1-4e-12)
+        // masses summed to 1.000022 instead of 1.
+        let denom: f64 = next.values().sum();
+        if denom <= 0.0 || !denom.is_finite() {
+            return Err(err("total conflict: no non-conflict mass"));
+        }
+        acc = next.into_iter().map(|(s, m)| (s, m / denom)).collect();
     }
     let masses: serde_json::Map<String, Value> = acc
         .iter()
@@ -156,7 +192,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     // Wave61: unknown op masked by input-shape errors; unknown fields
     // silently ignored.
     if op != "combine" {
-        return Err(OrganelleError::not_found(format!("unknown op {op}")));
+        return Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        )));
     }
     let obj = input
         .as_object()
@@ -165,7 +204,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         .keys()
         .find(|k| !["frame", "sources"].contains(&k.as_str()))
     {
-        return Err(err(format!("unknown field {k}")));
+        return Err(err(format!("unknown field {}", echo(k))));
     }
     match op {
         "combine" => {
@@ -192,7 +231,7 @@ pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "dempster-shafer".to_string(), codon: "ds".to_string(),
         version: "1.0.0".to_string(), description: "Dempster-Shafer belief combination with conflict, belief/plausibility, pignistic probabilities".to_string(),
-        contracts: vec![Contract { op: "combine".to_string(), description: "combine mass functions over a hypothesis frame".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["frame","sources"],"properties":{"frame":{"type":"array","minItems":2,"maxItems":64,"items":{"type":"string"}},"sources":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object"}}}}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "combine".to_string(), description: "combine mass functions over a hypothesis frame".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["frame","sources"],"properties":{"frame":{"type":"array","minItems":2,"maxItems":64,"items":{"type":"string","minLength":1,"maxLength":64}},"sources":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","additionalProperties":{"type":"number","minimum":0}}}}}), mutation_class: None, required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly, declared_valence: Valence::Proven, required_capability: None, granted_capabilities: vec![] },
         transports: Transport::all().to_vec(),
         receipt_policy: ReceiptPolicy { content_addressed: true, algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },

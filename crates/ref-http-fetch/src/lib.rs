@@ -13,6 +13,23 @@ use organelle_manifest::{
 use serde_json::Value;
 use std::sync::Arc;
 
+/// Wave94: error echoes were unbounded with control/bidi verbatim.
+fn echo(s: &str) -> String {
+    s.chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+            {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
@@ -26,7 +43,7 @@ fn manifest() -> OrganelleManifest {
             input_schema: serde_json::json!({
                 "type": "object", "required": ["url"], "additionalProperties": false,
                 "properties": {
-                    "url": {"type": "string", "minLength": 8},
+                    "url": {"type": "string", "minLength": 8, "maxLength": 4096},
                     "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 30000},
                     "max_bytes": {"type": "integer", "minimum": 1, "maximum": 10000000}
                 }
@@ -68,45 +85,68 @@ fn normalize_url(u: &str) -> Option<String> {
     if authority.is_empty() || authority.contains('@') {
         return None;
     }
+    // Wave94: authority validation aligned with the transport
+    // (ref-common) and egress layers, which disagreed: leading-zero
+    // IPv4/port, underscore/hyphen-edge/overlong labels and malformed
+    // IPv6 passed here and egress, then died in the transport; a
+    // trailing-dot FQDN (same host egress approves) died there too.
+    // Canonical form: lowercase host, single trailing dot stripped,
+    // IPv6 compressed.
     let valid_port = |s: &str| {
         !s.is_empty()
+            && !(s.len() > 1 && s.starts_with('0'))
             && s.chars().all(|c| c.is_ascii_digit())
             && s.parse::<u32>().is_ok_and(|p| (1..=65535).contains(&p))
     };
-    if let Some(inner) = authority.strip_prefix('[') {
+    let canonical_authority = if let Some(inner) = authority.strip_prefix('[') {
         let close = inner.find(']')?;
-        let host = &inner[..close];
-        if host.is_empty()
-            || !host
-                .chars()
-                .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
-        {
-            return None;
-        }
+        let addr: std::net::Ipv6Addr = inner[..close].parse().ok()?;
         let after = &inner[close + 1..];
-        if !after.is_empty() && !after.strip_prefix(':').is_some_and(valid_port) {
-            return None;
+        if after.is_empty() {
+            format!("[{addr}]")
+        } else {
+            let port = after.strip_prefix(':').filter(|p| valid_port(p))?;
+            format!("[{addr}]:{port}")
         }
     } else {
-        let host = match authority.rfind(':') {
+        let (host, port) = match authority.rfind(':') {
             Some(i) => {
                 if !valid_port(&authority[i + 1..]) {
                     return None;
                 }
-                &authority[..i]
+                (&authority[..i], Some(&authority[i + 1..]))
             }
-            None => authority,
+            None => (authority, None),
         };
-        if host.is_empty()
-            || host.starts_with('.')
-            || host.contains("..")
-            || !host
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.' || c == '_')
-        {
+        let host = host.strip_suffix('.').unwrap_or(host);
+        if host.is_empty() || host.len() > 253 {
             return None;
         }
-    }
+        let labels: Vec<&str> = host.split('.').collect();
+        let bad_label = labels.iter().any(|l| {
+            l.is_empty()
+                || l.len() > 63
+                || l.starts_with('-')
+                || l.ends_with('-')
+                || !l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        });
+        let ipv4ish = labels
+            .iter()
+            .all(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_digit()));
+        let bad_ipv4 = ipv4ish
+            && (labels.len() != 4
+                || labels.iter().any(|l| {
+                    (l.len() > 1 && l.starts_with('0'))
+                        || l.parse::<u32>().map_or(true, |n| n > 255)
+                }));
+        if bad_label || bad_ipv4 {
+            return None;
+        }
+        match port {
+            Some(port) => format!("{}:{port}", host.to_ascii_lowercase()),
+            None => host.to_ascii_lowercase(),
+        }
+    };
     let tail = if tail.is_empty() {
         "/".to_string()
     } else if tail.starts_with(['?', '#']) {
@@ -114,7 +154,7 @@ fn normalize_url(u: &str) -> Option<String> {
     } else {
         tail.to_string()
     };
-    Some(format!("http://{authority}{tail}"))
+    Some(format!("http://{canonical_authority}{tail}"))
 }
 
 pub struct HttpFetch {
@@ -140,7 +180,10 @@ impl Organelle for HttpFetch {
         input: Value,
     ) -> Result<Value, OrganelleError> {
         if op != "fetch" {
-            return Err(OrganelleError::not_found(format!("unknown op {op}")));
+            return Err(OrganelleError::not_found(format!(
+                "unknown op {}",
+                echo(op)
+            )));
         }
         // Wave29: missing/mistyped url became "" and unbounded
         // timeout_ms/max_bytes were passed through (schema bounds were
@@ -152,21 +195,18 @@ impl Organelle for HttpFetch {
         // and query/fragment-only URLs were refused, integral-float
         // bounds were refused though the schema admits them, and lossy
         // UTF-8 body conversion was silent.
-        if let Some(obj) = input.as_object() {
-            if let Some(k) = obj
-                .keys()
-                .find(|k| !["url", "timeout_ms", "max_bytes"].contains(&k.as_str()))
-            {
-                return Err(OrganelleError::failed(format!("unknown field {k}")));
-            }
-        }
-        let url = input["url"].as_str().and_then(normalize_url);
-        let Some(url) = url else {
-            return Err(OrganelleError::failed(
-                "url required: http:// string 8..=4096 chars, valid authority, no whitespace/controls/backslash",
-            ));
+        // Wave94: non-object input was reported as a url error.
+        let Some(obj) = input.as_object() else {
+            return Err(OrganelleError::failed("input: object required"));
         };
-        let url = url.as_str();
+        if let Some(k) = obj
+            .keys()
+            .find(|k| !["url", "timeout_ms", "max_bytes"].contains(&k.as_str()))
+        {
+            return Err(OrganelleError::failed(format!("unknown field {}", echo(k))));
+        }
+        // Wave94: mistyped scalars were masked by url errors; validate
+        // the bounded scalars before the url.
         let bounded = |k: &str, default: u64, max: u64| -> Result<u64, OrganelleError> {
             match input.get(k) {
                 None => Ok(default),
@@ -184,6 +224,13 @@ impl Organelle for HttpFetch {
         };
         let timeout_ms = bounded("timeout_ms", 5000, 30_000)?;
         let max_bytes = bounded("max_bytes", 262_144, 10_000_000)? as usize;
+        let url = input["url"].as_str().and_then(normalize_url);
+        let Some(url) = url else {
+            return Err(OrganelleError::failed(
+                "url required: http:// string 8..=4096 chars, valid authority, no whitespace/controls/backslash",
+            ));
+        };
+        let url = url.as_str();
         // P1 lane 3: the host's egress allowlist is the policy. No policy
         // (default deny) or a non-allowlisted host -> denied, no socket.
         host.approve_egress(url)?;

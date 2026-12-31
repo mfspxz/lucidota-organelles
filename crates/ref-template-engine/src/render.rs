@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use crate::engine::{parse_template, BinOp, Expr, MacroTable, Node, UnOp};
+use crate::engine::{bounded_echo, parse_template, BinOp, Expr, MacroTable, Node, UnOp};
 use crate::value::Value;
 
 pub struct Renderer {
@@ -15,11 +15,12 @@ pub struct Renderer {
 }
 
 type Frame = HashMap<String, Value>;
+type MacroBinding = (String, Vec<(String, Option<Expr>)>, Vec<Node>);
 
 struct Ctx {
     frames: Vec<Frame>,
     /// Macro bindings visible at the current point: name -> (home template, def)
-    macros: HashMap<String, (String, Vec<String>, Vec<Node>)>,
+    macros: HashMap<String, MacroBinding>,
     /// Wave60: work budget — rendered-output cap alone left nested
     /// empty loops and macro call chains unbounded (CPU/stack).
     steps: u64,
@@ -106,7 +107,11 @@ impl Renderer {
                     .insert(name.clone(), (params.clone(), body.clone()))
                     .is_some()
                 {
-                    return Err(format!("duplicate macro {name} in {rel_path}"));
+                    return Err(format!(
+                        "duplicate macro {} in {}",
+                        bounded_echo(name),
+                        bounded_echo(rel_path)
+                    ));
                 }
             }
         }
@@ -124,7 +129,7 @@ impl Renderer {
             Value::Map(pairs) => {
                 for (k, v) in pairs {
                     if frame.insert(k.clone(), v).is_some() {
-                        return Err(format!("duplicate context key {k}"));
+                        return Err(format!("duplicate context key {}", bounded_echo(&k)));
                     }
                 }
             }
@@ -273,7 +278,11 @@ impl Renderer {
                                 }
                             }
                             if !found {
-                                return Err(format!("set {}.{}: no such namespace", name, attr));
+                                return Err(format!(
+                                    "set {}.{}: no such namespace",
+                                    bounded_echo(name),
+                                    bounded_echo(attr)
+                                ));
                             }
                         }
                     }
@@ -286,7 +295,11 @@ impl Renderer {
                             ctx.macros
                                 .insert(name.clone(), (path.clone(), params.clone(), body.clone()));
                         } else {
-                            return Err(format!("macro {} not found in {}", name, path));
+                            return Err(format!(
+                                "macro {} not found in {}",
+                                bounded_echo(name),
+                                bounded_echo(path)
+                            ));
                         }
                     }
                 }
@@ -305,6 +318,7 @@ impl Renderer {
     }
 
     fn eval(&mut self, expr: &Expr, ctx: &mut Ctx) -> Result<Value, String> {
+        ctx.step()?;
         match expr {
             Expr::Lit(v) => Ok(v.clone()),
             Expr::Name(n) => Ok(self.lookup(ctx, n)),
@@ -395,8 +409,14 @@ impl Renderer {
                 // namespace(...) builtin
                 if let Expr::Name(n) = &**callee {
                     if n == "namespace" {
-                        let mut pairs = Vec::new();
+                        if !args.is_empty() {
+                            return Err("namespace() takes keyword arguments only".into());
+                        }
+                        let mut pairs: Vec<(String, Value)> = Vec::new();
                         for (k, v) in kwargs {
+                            if pairs.iter().any(|(pk, _)| pk == k) {
+                                return Err(format!("duplicate namespace key {}", bounded_echo(k)));
+                            }
                             pairs.push((k.clone(), self.eval(v, ctx)?));
                         }
                         return Ok(Value::Map(pairs));
@@ -409,12 +429,51 @@ impl Renderer {
                             return Err(format!("macro call depth exceeds {MAX_MACRO_DEPTH}"));
                         }
                         ctx.step()?;
+                        // Wave94: extra positional and unknown/duplicate
+                        // keyword arguments were silently dropped.
+                        if args.len() > params.len() {
+                            return Err(format!(
+                                "macro {} takes {} arguments, got {}",
+                                bounded_echo(n),
+                                params.len(),
+                                args.len()
+                            ));
+                        }
+                        for (k, _) in kwargs {
+                            let pos = params.iter().position(|(p, _)| p == k);
+                            match pos {
+                                None => {
+                                    return Err(format!(
+                                        "macro {} has no parameter {}",
+                                        bounded_echo(n),
+                                        bounded_echo(k)
+                                    ))
+                                }
+                                Some(i) if i < args.len() => {
+                                    return Err(format!(
+                                        "macro {} argument {} given twice",
+                                        bounded_echo(n),
+                                        bounded_echo(k)
+                                    ))
+                                }
+                                _ => {}
+                            }
+                            if kwargs.iter().filter(|(kk, _)| kk == k).count() > 1 {
+                                return Err(format!(
+                                    "macro {} argument {} given twice",
+                                    bounded_echo(n),
+                                    bounded_echo(k)
+                                ));
+                            }
+                        }
                         let mut frame = Frame::new();
-                        for (i, p) in params.iter().enumerate() {
+                        for (i, (p, default)) in params.iter().enumerate() {
                             let val = if i < args.len() {
                                 self.eval(&args[i], ctx)?
                             } else if let Some((_, kv)) = kwargs.iter().find(|(k, _)| k == p) {
                                 self.eval(kv, ctx)?
+                            } else if let Some(d) = default {
+                                self.eval(d, ctx)?
                             } else {
                                 Value::Undefined
                             };
@@ -462,7 +521,13 @@ impl Renderer {
             BinOp::Concat => {
                 let lv = self.eval(l, ctx)?;
                 let rv = self.eval(r, ctx)?;
-                Ok(Value::Str(format!("{}{}", lv.render(), rv.render())))
+                // Wave94: ~ concatenation was uncapped (string + was
+                // capped); set-doubling reached gigabytes in-budget.
+                let (a, b) = (lv.render(), rv.render());
+                if a.len() + b.len() > 1_000_000 {
+                    return Err("string concatenation exceeds 1000000 bytes".into());
+                }
+                Ok(Value::Str(format!("{a}{b}")))
             }
             BinOp::Eq | BinOp::Ne => {
                 let lv = self.eval(l, ctx)?;
@@ -574,9 +639,40 @@ fn slice_of(base: &Value, lo: Option<i64>, hi: Option<i64>) -> Value {
     }
 }
 
+/// Wave94: exact integer/float comparison. Through f64,
+/// 9007199254740993 == 9007199254740992.0 and i64::MAX == i64::MAX-1.
+fn cmp_int_float(i: i64, f: f64) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering::*;
+    if f.is_nan() {
+        return None;
+    }
+    if f >= 9_223_372_036_854_775_808.0 {
+        return Some(Less);
+    }
+    if f < -9_223_372_036_854_775_808.0 {
+        return Some(Greater);
+    }
+    let trunc = f.trunc();
+    match i.cmp(&(trunc as i64)) {
+        Equal => {
+            let frac = f - trunc;
+            if frac > 0.0 {
+                Some(Less)
+            } else if frac < 0.0 {
+                Some(Greater)
+            } else {
+                Some(Equal)
+            }
+        }
+        other => Some(other),
+    }
+}
+
 pub fn values_equal(a: &Value, b: &Value) -> bool {
     match (a, b) {
-        (Value::Int(x), Value::Float(y)) | (Value::Float(y), Value::Int(x)) => (*x as f64) == *y,
+        (Value::Int(x), Value::Float(y)) | (Value::Float(y), Value::Int(x)) => {
+            cmp_int_float(*x, *y) == Some(std::cmp::Ordering::Equal)
+        }
         (Value::Undefined, Value::Undefined) => true,
         (Value::Undefined, _) | (_, Value::Undefined) => false,
         _ => a == b,
@@ -584,12 +680,13 @@ pub fn values_equal(a: &Value, b: &Value) -> bool {
 }
 
 fn compare(a: &Value, b: &Value, op: BinOp) -> bool {
-    let ord = match (a.as_f64(), b.as_f64()) {
-        (Some(x), Some(y)) => x.partial_cmp(&y),
-        _ => match (a, b) {
-            (Value::Str(x), Value::Str(y)) => Some(x.cmp(y)),
-            _ => None,
-        },
+    let ord = match (a, b) {
+        (Value::Int(x), Value::Int(y)) => Some(x.cmp(y)),
+        (Value::Int(x), Value::Float(y)) => cmp_int_float(*x, *y),
+        (Value::Float(x), Value::Int(y)) => cmp_int_float(*y, *x).map(|o| o.reverse()),
+        (Value::Float(x), Value::Float(y)) => x.partial_cmp(y),
+        (Value::Str(x), Value::Str(y)) => Some(x.cmp(y)),
+        _ => None,
     };
     matches!(
         (ord, op),
@@ -670,7 +767,16 @@ fn arith(a: &Value, b: &Value, op: BinOp) -> Result<Value, String> {
                 BinOp::Mul => x * y,
                 BinOp::Div => x / y,
                 BinOp::FloorDiv => (x / y).floor(),
-                BinOp::Mod => x % y,
+                // Python modulo takes the divisor's sign (int path
+                // already did; float path used Rust's remainder).
+                BinOp::Mod => {
+                    let r = x % y;
+                    if r != 0.0 && ((r < 0.0) != (y < 0.0)) {
+                        r + y
+                    } else {
+                        r
+                    }
+                }
                 _ => unreachable!(),
             };
             if !r.is_finite() {
@@ -680,6 +786,32 @@ fn arith(a: &Value, b: &Value, op: BinOp) -> Result<Value, String> {
         }
     }
 }
+const MAX_STRING_BYTES: usize = 1_000_000;
+
+fn capped(s: String) -> Result<Value, String> {
+    if s.len() > MAX_STRING_BYTES {
+        Err("string result exceeds 1000000 bytes".into())
+    } else {
+        Ok(Value::Str(s))
+    }
+}
+
+fn capped_replace(base: &str, old: &str, new: &str) -> Result<Value, String> {
+    // Wave94: replace expansion was unbounded (10k occurrences x 1k
+    // replacement). Estimate before allocating.
+    let occurrences = if old.is_empty() {
+        base.chars().count() + 1
+    } else {
+        base.matches(old).count()
+    };
+    let result_len =
+        base.len() as i128 + occurrences as i128 * (new.len() as i128 - old.len() as i128);
+    if result_len > MAX_STRING_BYTES as i128 {
+        return Err("string result exceeds 1000000 bytes".into());
+    }
+    Ok(Value::Str(base.replace(old, new)))
+}
+
 fn apply_filter(base: &Value, name: &str, args: &[Value]) -> Result<Value, String> {
     match name {
         "length" => Ok(Value::Int(match base {
@@ -691,24 +823,27 @@ fn apply_filter(base: &Value, name: &str, args: &[Value]) -> Result<Value, Strin
         "join" => {
             let sep = args.first().map(|v| v.render()).unwrap_or_default();
             match base {
-                Value::List(items) => Ok(Value::Str(
-                    items
-                        .iter()
-                        .map(|v| v.render())
-                        .collect::<Vec<_>>()
-                        .join(&sep),
-                )),
+                Value::List(items) => {
+                    // Wave94: join expansion was unbounded.
+                    let parts: Vec<String> = items.iter().map(|v| v.render()).collect();
+                    let total: usize = parts.iter().map(|p| p.len()).sum::<usize>()
+                        + sep.len() * parts.len().saturating_sub(1);
+                    if total > MAX_STRING_BYTES {
+                        return Err("string result exceeds 1000000 bytes".into());
+                    }
+                    Ok(Value::Str(parts.join(&sep)))
+                }
                 _ => Ok(Value::Str(String::new())),
             }
         }
         "replace" => {
             let old = args.first().map(|v| v.render()).unwrap_or_default();
             let new = args.get(1).map(|v| v.render()).unwrap_or_default();
-            Ok(Value::Str(base.render().replace(&old, &new)))
+            capped_replace(&base.render(), &old, &new)
         }
-        "upper" => Ok(Value::Str(base.render().to_uppercase())),
-        "lower" => Ok(Value::Str(base.render().to_lowercase())),
-        "title" => Ok(Value::Str(py_title(&base.render()))),
+        "upper" => capped(base.render().to_uppercase()),
+        "lower" => capped(base.render().to_lowercase()),
+        "title" => capped(py_title(&base.render())),
         "trim" => Ok(Value::Str(base.render().trim().to_string())),
         "default" => {
             if matches!(base, Value::Undefined) {
@@ -717,7 +852,7 @@ fn apply_filter(base: &Value, name: &str, args: &[Value]) -> Result<Value, Strin
                 Ok(base.clone())
             }
         }
-        other => Err(format!("unsupported filter: {}", other)),
+        other => Err(format!("unsupported filter: {}", bounded_echo(other))),
     }
 }
 
@@ -750,12 +885,12 @@ fn apply_method(base: &Value, name: &str, args: &[Value]) -> Result<Value, Strin
         "replace" => {
             let old = args.first().map(|v| v.render()).unwrap_or_default();
             let new = args.get(1).map(|v| v.render()).unwrap_or_default();
-            Ok(Value::Str(base.render().replace(&old, &new)))
+            capped_replace(&base.render(), &old, &new)
         }
         "strip" => Ok(Value::Str(base.render().trim().to_string())),
-        "upper" => Ok(Value::Str(base.render().to_uppercase())),
-        "lower" => Ok(Value::Str(base.render().to_lowercase())),
-        other => Err(format!("unsupported method: {}", other)),
+        "upper" => capped(base.render().to_uppercase()),
+        "lower" => capped(base.render().to_lowercase()),
+        other => Err(format!("unsupported method: {}", bounded_echo(other))),
     }
 }
 

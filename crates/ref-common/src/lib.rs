@@ -270,6 +270,18 @@ fn do_request(
         break (status, headers, content_length, chunked);
     };
 
+    // Wave94: 101/204/304 carry no body regardless of Content-Length;
+    // counting the declared length flagged truncation (and waited for
+    // bytes that never come on a kept-alive connection).
+    if matches!(status, 101 | 204 | 304) {
+        return Ok(HttpResponse {
+            status,
+            headers,
+            body: Vec::new(),
+            truncated: false,
+        });
+    }
+
     // Wave56: body reads overshot Content-Length (one read could
     // deliver more), short bodies were not flagged truncated,
     // chunked bodies returned framing garbage, and max_bytes =

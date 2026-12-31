@@ -16,6 +16,24 @@ fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
 
+/// Wave94: error echoes were unbounded and carried control/bidi/format
+/// characters verbatim (log/terminal spoofing, megabyte error strings).
+fn echo(s: &str) -> String {
+    s.chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+            {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 pub fn expected() -> [f64; 9] {
     let mut e = [0.0; 9];
     for d in 1..=9 {
@@ -68,7 +86,8 @@ fn analyze_counts(counts: [usize; 9], total: usize) -> Result<Value, OrganelleEr
         "close_conformity"
     } else if mad <= 0.012 {
         "acceptable_conformity"
-    } else if mad <= 0.014 {
+    } else if mad <= 0.015 {
+        // Nigrini marginal ceiling (was 0.014)
         "marginal_conformity"
     } else {
         "nonconformity"
@@ -86,13 +105,18 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     let allowed: &[&str] = match op {
         "analyze" => &["numbers"],
         "expected" => &[],
-        _ => return Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => {
+            return Err(OrganelleError::not_found(format!(
+                "unknown op {}",
+                echo(op)
+            )))
+        }
     };
     let obj = input
         .as_object()
         .ok_or_else(|| err("input: object required"))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
-        return Err(err(format!("unknown field {k}")));
+        return Err(err(format!("unknown field {}", echo(k))));
     }
     match op {
         "analyze" => {
@@ -146,7 +170,7 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "expected".to_string(),
                 description: "Benford expected distribution P(d)=log10(1+1/d)".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{}}),
                 mutation_class: None,
                 required_capability: None,
             },

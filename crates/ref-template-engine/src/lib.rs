@@ -146,7 +146,10 @@ mod organelle_impl {
                         .keys()
                         .find(|k| !matches!(k.as_str(), "templates_dir" | "template" | "context"))
                     {
-                        return Err(OrganelleError::failed(format!("unknown field {k}")));
+                        return Err(OrganelleError::failed(format!(
+                            "unknown field {}",
+                            crate::engine::bounded_echo(k)
+                        )));
                     }
                     // Wave29: missing/mistyped fields silently defaulted
                     // to ""/null and rendered against the cwd.
@@ -197,6 +200,14 @@ mod organelle_impl {
                                 }
                                 _ => bytes += 8,
                             }
+                            // Wave94: bytes were only checked at node
+                            // start, so a single huge final string
+                            // bypassed the bound entirely.
+                            if bytes > 4_000_000 {
+                                return Err(OrganelleError::failed(
+                                    "context exceeds depth/node/byte bounds",
+                                ));
+                            }
                         }
                         Ok(())
                     }
@@ -208,7 +219,10 @@ mod organelle_impl {
                         .map_err(OrganelleError::failed)?;
                     Ok(serde_json::json!({"rendered": rendered}))
                 }
-                _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+                _ => Err(OrganelleError::not_found(format!(
+                    "unknown op {}",
+                    crate::engine::bounded_echo(op)
+                ))),
             }
         }
     }
