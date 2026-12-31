@@ -113,14 +113,62 @@ fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
 }
 
 fn sigmoid(x: f64) -> f64 {
-    1.0 / (1.0 + (-x).exp())
+    // Stable both tails (Wave108): p(1-p) hessian was 0 at margin=40
+    // because p rounded to exactly 1.
+    let e = (-x.abs()).exp();
+    if x >= 0.0 {
+        1.0 / (1.0 + e)
+    } else {
+        e / (1.0 + e)
+    }
+}
+fn hess(x: f64) -> f64 {
+    let e = (-x.abs()).exp();
+    e / ((1.0 + e) * (1.0 + e))
+}
+fn decompose(x: f64) -> (f64, i32) {
+    let bits = x.to_bits();
+    let field = ((bits >> 52) & 0x7ff) as i32;
+    if field == 0 {
+        let (m, e) = decompose(x * 18446744073709551616.0);
+        return (m, e - 64);
+    }
+    let m = f64::from_bits((bits & !(0x7ffu64 << 52)) | (1023u64 << 52));
+    (m, field - 1023)
+}
+fn compose(mut m: f64, mut e: i32) -> f64 {
+    while e > 0 {
+        let step = e.min(512);
+        m *= 2f64.powi(step);
+        e -= step;
+        if !m.is_finite() {
+            return m;
+        }
+    }
+    while e < 0 {
+        let step = (-e).min(512);
+        m /= 2f64.powi(step);
+        e += step;
+        if m == 0.0 {
+            return m;
+        }
+    }
+    m
+}
+fn scale_pow2(x: f64, e: i32) -> f64 {
+    if x == 0.0 {
+        return 0.0;
+    }
+    let (m, ex) = decompose(x);
+    compose(m, ex + e)
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "sigmoid" => {
             check_fields(input, &["margin"])?;
             if input["margin"].is_array() {
-                Ok(serde_json::json!({"p": f64_list(&input["margin"])?
+                let margins = f64_list(&input["margin"])?;
+                Ok(serde_json::json!({"p": margins
                     .iter().map(|m| sigmoid(*m)).collect::<Vec<_>>()}))
             } else {
                 Ok(serde_json::json!({"p": sigmoid(num(input, "margin")?)}))
@@ -139,8 +187,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             let p: Vec<f64> = m.iter().map(|x| sigmoid(*x)).collect();
             Ok(serde_json::json!({
-                "grad": p.iter().zip(&y).map(|(pi, yi)| pi - yi).collect::<Vec<_>>(),
-                "hess": p.iter().map(|pi| pi * (1.0 - pi)).collect::<Vec<_>>() }))
+                "grad": p.iter().zip(&y).map(|(pi, yi)| nz(pi - yi)).collect::<Vec<_>>(),
+                "hess": m.iter().map(|x| nz(hess(*x))).collect::<Vec<_>>() }))
         }
         "leaf_weight" => {
             check_fields(input, &["gradient_sum", "hessian_sum", "reg_lambda"])?;
@@ -191,17 +239,63 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     "hessians, reg_lambda, gamma must be >= 0 with positive denominators",
                 ));
             }
-            // Scaled by max |gradient|: gain is homogeneous of degree 1
-            // when gradients, hessians and lambda all scale together, so
-            // gl*gl overflow no longer rejects a finite true gain.
-            let m = gl.abs().max(gr.abs());
-            let gain = if m == 0.0 {
-                -gamma
+            // Terms in log space (Wave108: scaling by gradient alone left
+            // hl+lam overflowing to inf for hessians ~1e308, zeroing a
+            // finite tiny gain; scaled squares underflowed the same way).
+            fn log_sum_pos(terms: &[f64]) -> f64 {
+                let top = terms.iter().cloned().fold(0.0f64, f64::max);
+                if top == 0.0 {
+                    return f64::NEG_INFINITY;
+                }
+                top.ln() + terms.iter().map(|t| t / top).sum::<f64>().ln()
+            }
+            let mut terms: Vec<(f64, f64)> = Vec::new();
+            if gl != 0.0 {
+                terms.push((0.5, 2.0 * gl.abs().ln() - log_sum_pos(&[hl, lam])));
+            }
+            if gr != 0.0 {
+                terms.push((0.5, 2.0 * gr.abs().ln() - log_sum_pos(&[hr, lam])));
+            }
+            let gsum = 2.0 * (0.5 * gl + 0.5 * gr);
+            if gsum != 0.0 {
+                terms.push((-0.5, 2.0 * gsum.abs().ln() - log_sum_pos(&[hl, hr, lam])));
+            }
+            // Direct exponent-scaled arithmetic when scaled squares do
+            // not underflow (exact cancellation preserved); log terms
+            // only for the underflow regime, where log cancellation
+            // error is acceptable relative to the tiny gain.
+            let m = gl.abs().max(gr.abs()).max(hl).max(hr).max(lam);
+            let direct = if m == 0.0 {
+                Some(-gamma)
             } else {
-                let (gl, gr, hl, hr, lam) = (gl / m, gr / m, hl / m, hr / m, lam / m);
-                let parent = (gl + gr) * (gl + gr) / (hl + hr + lam);
-                let children = gl * gl / (hl + lam) + gr * gr / (hr + lam);
-                m * 0.5 * (children - parent) - gamma
+                let e = decompose(m).1;
+                let (sgl, sgr, shl, shr, slam) = (
+                    scale_pow2(gl, -e),
+                    scale_pow2(gr, -e),
+                    scale_pow2(hl, -e),
+                    scale_pow2(hr, -e),
+                    scale_pow2(lam, -e),
+                );
+                let sgsum = sgl + sgr;
+                let underflow = [sgl, sgr, sgsum]
+                    .iter()
+                    .any(|v| *v != 0.0 && v.abs() < 1e-150);
+                if underflow {
+                    None
+                } else {
+                    let parent = sgsum * sgsum / (shl + shr + slam);
+                    let children = sgl * sgl / (shl + slam) + sgr * sgr / (shr + slam);
+                    Some(scale_pow2(0.5 * (children - parent), e) - gamma)
+                }
+            };
+            let gain = match direct {
+                Some(g) => g,
+                None if terms.is_empty() => -gamma,
+                None => {
+                    let top = terms.iter().map(|t| t.1).fold(f64::NEG_INFINITY, f64::max);
+                    let s: f64 = terms.iter().map(|&(c, l)| c * (l - top).exp()).sum();
+                    s * top.exp() - gamma
+                }
             };
             if !gain.is_finite() {
                 return Err(err("split gain not finite"));
@@ -276,7 +370,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                             !s.is_empty()
                                 && s.trim() == *s
                                 && s.chars().count() <= 4096
-                                && !s.chars().any(|c| c.is_control())
+                                && !s.chars()
+                                    .any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
                         })
                         .map(String::from)
                         .ok_or_else(|| {
@@ -287,7 +382,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 }
             };
             let objective = if num_class > 2 {
-                get_s("objective", "multi:softprob")?
+                // Wave108: any string was accepted/echoed as objective.
+                let o = get_s("objective", "multi:softprob")?;
+                if o != "multi:softprob" && o != "multi:softmax" {
+                    return Err(err(
+                        "multiclass objective must be multi:softprob or multi:softmax",
+                    ));
+                }
+                o
             } else {
                 let o = get_s("objective", "binary:logistic")?;
                 if o != "binary:logistic" {
@@ -324,12 +426,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let mut out = serde_json::json!({
                 "objective": objective,
                 "n_estimators": n_estimators,
-                "learning_rate": learning_rate,
+                "learning_rate": nz(learning_rate),
                 "max_depth": max_depth,
-                "subsample": subsample,
-                "colsample_bytree": colsample,
-                "reg_lambda": reg_lambda,
-                "min_child_weight": min_child,
+                "subsample": nz(subsample),
+                "colsample_bytree": nz(colsample),
+                "reg_lambda": nz(reg_lambda),
+                "min_child_weight": nz(min_child),
                 "random_state": random_state,
                 "n_jobs": n_jobs,
                 "eval_metric": get_s("eval_metric", "mlogloss")?,
@@ -369,21 +471,21 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "leaf_weight".to_string(),
                 description: "Optimal leaf weight".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["gradient_sum","hessian_sum"],"properties":{"gradient_sum":{"type":"number"},"hessian_sum":{"type":"number","minimum":0},"reg_lambda":{"type":"number","minimum":0}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["gradient_sum","hessian_sum"],"properties":{"gradient_sum":{"type":"number"},"hessian_sum":{"type":"number","minimum":0},"reg_lambda":{"type":"number","minimum":0,"default":1.0}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "split_gain".to_string(),
                 description: "Split gain".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["left_gradient","left_hessian","right_gradient","right_hessian"],"properties":{"left_gradient":{"type":"number"},"left_hessian":{"type":"number","minimum":0},"right_gradient":{"type":"number"},"right_hessian":{"type":"number","minimum":0},"reg_lambda":{"type":"number","minimum":0},"gamma":{"type":"number","minimum":0}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["left_gradient","left_hessian","right_gradient","right_hessian"],"properties":{"left_gradient":{"type":"number"},"left_hessian":{"type":"number","minimum":0},"right_gradient":{"type":"number"},"right_hessian":{"type":"number","minimum":0},"reg_lambda":{"type":"number","minimum":0,"default":1.0},"gamma":{"type":"number","minimum":0,"default":0.0}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "config_kwargs".to_string(),
                 description: "XGBClassifier kwargs from config (composition)".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["num_class"],"properties":{"num_class":{"type":"integer","minimum":2,"maximum":100000},"config":{"type":"object"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["num_class"],"properties":{"num_class":{"type":"integer","minimum":2,"maximum":100000},"config":{"type":"object","additionalProperties":false,"properties":{"objective":{"type":"string","minLength":1,"maxLength":4096},"n_estimators":{"type":"integer","minimum":1,"maximum":1000000,"default":96},"learning_rate":{"type":"number","minimum":0,"maximum":1,"default":0.08},"max_depth":{"type":"integer","minimum":0,"maximum":1000,"default":5},"subsample":{"type":"number","minimum":0,"maximum":1,"default":0.85},"colsample_bytree":{"type":"number","minimum":0,"maximum":1,"default":0.85},"reg_lambda":{"type":"number","minimum":0,"default":1.0},"min_child_weight":{"type":"number","minimum":0,"default":1.0},"random_state":{"type":"integer","minimum":0,"default":414},"n_jobs":{"type":"integer","minimum":-1,"maximum":100000,"default":-1},"eval_metric":{"type":"string","minLength":1,"maxLength":4096,"default":"mlogloss"},"tree_method":{"type":"string","minLength":1,"maxLength":4096,"default":"hist"}}}}}),
                 mutation_class: None,
                 required_capability: None,
             },

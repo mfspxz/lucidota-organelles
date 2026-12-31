@@ -130,7 +130,10 @@ fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
 #[allow(dead_code)]
 fn matvec(w: &[Vec<f64>], x: &[f64]) -> Vec<f64> {
     w.iter()
-        .map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum())
+        .map(|row| {
+            let pairs: Vec<(f64, f64)> = row.iter().zip(x).map(|(a, b)| (*a, *b)).collect();
+            scaled_product_sum(&pairs)
+        })
         .collect()
 }
 #[allow(dead_code)]
@@ -158,6 +161,81 @@ fn norm(a: &[f64]) -> f64 {
     dot(a, a).sqrt()
 }
 
+fn decompose(x: f64) -> (f64, i32) {
+    let bits = x.to_bits();
+    let field = ((bits >> 52) & 0x7ff) as i32;
+    if field == 0 {
+        let (m, e) = decompose(x * 18446744073709551616.0);
+        return (m, e - 64);
+    }
+    let m = f64::from_bits((bits & !(0x7ffu64 << 52)) | (1023u64 << 52));
+    (m, field - 1023)
+}
+fn compose(mut m: f64, mut e: i32) -> f64 {
+    while e > 0 {
+        let step = e.min(512);
+        m *= 2f64.powi(step);
+        e -= step;
+        if !m.is_finite() {
+            return m;
+        }
+    }
+    while e < 0 {
+        let step = (-e).min(512);
+        m /= 2f64.powi(step);
+        e += step;
+        if m == 0.0 {
+            return m;
+        }
+    }
+    m
+}
+/// Sum of products a*b in exponent space (Wave108: matvec terms that
+/// overflow individually but cancel to a finite sum gave NaN).
+fn scaled_product_sum(pairs: &[(f64, f64)]) -> f64 {
+    let mut terms: Vec<(f64, i32)> = Vec::new();
+    for &(a, b) in pairs {
+        if a == 0.0 || b == 0.0 {
+            continue;
+        }
+        let (ma, ea) = decompose(a);
+        let (mb, eb) = decompose(b);
+        terms.push((ma * mb, ea + eb));
+    }
+    if terms.is_empty() {
+        return 0.0;
+    }
+    let top = terms.iter().map(|t| t.1).max().unwrap();
+    let sum: f64 = terms.iter().map(|&(m, e)| compose(m, e - top)).sum();
+    compose(sum, top)
+}
+/// ln Gamma(z) for z > 0 (Wave108: Gamma(alpha) itself overflows for
+/// alpha >~ 171 although decay/ssm results stay finite).
+fn log_gamma(z: f64) -> f64 {
+    const C: [f64; 9] = [
+        0.999_999_999_999_809_9,
+        676.5203681218851,
+        -1259.1392167224028,
+        771.323_428_777_653_1,
+        -176.615_029_162_140_6,
+        12.507343278686905,
+        -0.13857109526572012,
+        9.984_369_578_019_572e-6,
+        1.5056327351493116e-7,
+    ];
+    if z < 0.5 {
+        return std::f64::consts::PI.ln()
+            - (std::f64::consts::PI * z).sin().abs().ln()
+            - log_gamma(1.0 - z);
+    }
+    let zz = z - 1.0;
+    let mut x = C[0];
+    for (i, c) in C.iter().enumerate().skip(1) {
+        x += c / (zz + i as f64);
+    }
+    let t = zz + 7.5;
+    0.5 * (2.0 * std::f64::consts::PI).ln() + (zz + 0.5) * t.ln() - t + x.abs().ln()
+}
 fn gamma_lanczos(z0: f64) -> f64 {
     const C: [f64; 9] = [
         0.999_999_999_999_809_9,
@@ -185,21 +263,30 @@ fn gamma_lanczos(z0: f64) -> f64 {
         * (0.5 * (2.0 * std::f64::consts::PI).ln() + (z + 0.5) * t.ln() - t + x.abs().ln()).exp()
 }
 fn decay(t: &[f64], alpha: f64, scale: f64) -> Vec<f64> {
-    let g = gamma_lanczos(alpha);
+    // Gamma(alpha) > 0 for alpha > 0; log-domain throughout so alpha
+    // beyond the Gamma overflow point (~171) still decays correctly.
     t.iter()
         .map(|&x| {
             if scale == 0.0 {
                 0.0
             } else if x == 0.0 {
                 if alpha == 1.0 {
-                    scale / g
+                    scale * (-log_gamma(alpha)).exp()
                 } else {
                     0.0
                 }
             } else {
-                scale.signum()
-                    * (scale.abs().ln() + (alpha - 1.0) * x.ln() - g.abs().ln()).exp()
-                    * g.signum()
+                let exponent = if alpha > 1000.0 {
+                    // Stirling, regrouped so alpha*ln(alpha) never forms:
+                    // E = a(ln x - ln a + 1) - ln x + .5 ln a - .5 ln(2pi)
+                    scale.abs().ln() + alpha * (x.ln() - alpha.ln() + 1.0) - x.ln()
+                        + 0.5 * alpha.ln()
+                        - 0.5 * (2.0 * std::f64::consts::PI).ln()
+                        - 1.0 / (12.0 * alpha)
+                } else {
+                    scale.abs().ln() + (alpha - 1.0) * x.ln() - log_gamma(alpha)
+                };
+                scale.signum() * exponent.exp()
             }
         })
         .collect()
@@ -238,13 +325,46 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let prefactor = 1.0 / gamma_lanczos(1.0 - alpha);
             let mut result = vec![0.0; f.len()];
             for k in 1..f.len() {
-                let mut acc = 0.0;
+                // Terms in log space, summed relative to the largest:
+                // f[j+1]/dt - f[j]/dt overflowed to inf-inf for constant
+                // huge f, and (gap)^-alpha overflowed although times dt
+                // the term is moderate (Wave108).
+                let mut terms: Vec<(f64, f64)> = Vec::new();
                 for j in 0..k {
                     let dt = t[j + 1] - t[j];
-                    let f_prime = f[j + 1] / dt - f[j] / dt;
+                    let f_prime = if dt.abs() >= f64::MIN_POSITIVE {
+                        (0.5 * f[j + 1] - 0.5 * f[j]) / (0.5 * dt)
+                    } else {
+                        (f[j + 1] - f[j]) / dt
+                    };
+                    if f_prime == 0.0 {
+                        continue;
+                    }
                     let t_mid = 0.5 * t[j] + 0.5 * t[j + 1];
-                    acc += f_prime * ((t[k] - t_mid).powf(-alpha) * dt);
+                    let mut gap = t[k] - t_mid;
+                    if gap <= 0.0 {
+                        gap = 0.5 * dt;
+                    }
+                    if gap <= 0.0 || !f_prime.is_finite() {
+                        terms.push((f_prime.signum(), f64::INFINITY));
+                        continue;
+                    }
+                    terms.push((
+                        f_prime.signum(),
+                        f_prime.abs().ln() + dt.ln() - alpha * gap.ln(),
+                    ));
                 }
+                let acc = if terms.is_empty() {
+                    0.0
+                } else {
+                    let top = terms.iter().map(|t| t.1).fold(f64::NEG_INFINITY, f64::max);
+                    if !top.is_finite() {
+                        f64::INFINITY
+                    } else {
+                        let s: f64 = terms.iter().map(|&(sgn, l)| sgn * (l - top).exp()).sum();
+                        s * top.exp()
+                    }
+                };
                 result[k] = prefactor * acc;
             }
             if result.iter().any(|v| !v.is_finite()) {
@@ -257,8 +377,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let scale = num_or(input, "scale", 1.0)?;
             let alpha = num(input, "alpha")?;
             let t = f64_list(&input["t"])?;
-            if t.is_empty() || alpha <= 0.0 || !gamma_lanczos(alpha).is_finite() {
-                return Err(err("decay requires non-empty t and finite-gamma alpha > 0"));
+            if t.is_empty() || alpha <= 0.0 {
+                return Err(err("decay requires non-empty t and alpha > 0"));
             }
             if t.iter().any(|&x| x < 0.0 || (x == 0.0 && alpha < 1.0)) {
                 return Err(err("decay t must be >= 0 (and > 0 when alpha < 1)"));
@@ -278,8 +398,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let a = matrix(&input["A"])?;
             let b = matrix(&input["B"])?;
             let c = matrix(&input["C"])?;
-            if alpha <= 0.0 || !gamma_lanczos(alpha).is_finite() || dt <= 0.0 {
-                return Err(err("ssm_step requires alpha > 0 (finite gamma) and dt > 0"));
+            if alpha <= 0.0 || dt <= 0.0 {
+                return Err(err("ssm_step requires alpha > 0 and dt > 0"));
             }
             if x.is_empty() || b.is_empty() || b.iter().any(|r| r.len() != x.len()) {
                 return Err(err("B rows must match non-empty x"));
@@ -300,25 +420,30 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let h_new = if hist.is_empty() {
                 bx.clone()
             } else {
-                let logw: Vec<f64> = (0..hist.len())
+                // Weights relative to the dominant offset, in log space:
+                // (len-k)*dt overflowed to inf for huge dt, zeroing the
+                // older entries (Wave108). dt cancels in the ratios.
+                let base = if alpha > 1.0 { hist.len() as f64 } else { 1.0 };
+                let mut w: Vec<f64> = (0..hist.len())
                     .map(|k| {
-                        let offset = (hist.len() - k) as f64 * dt;
-                        (alpha - 1.0) * offset.ln()
+                        let ratio = (hist.len() - k) as f64 / base;
+                        (-(alpha - 1.0).abs() * ratio.ln().abs()).exp()
                     })
                     .collect();
-                let mx = logw.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-                let mut w: Vec<f64> = logw.iter().map(|v| (v - mx).exp()).collect();
                 let s: f64 = w.iter().sum();
                 for v in w.iter_mut() {
                     *v /= s;
                 }
                 let dim = bx.len();
+                let cands: Vec<Vec<f64>> = hist.iter().map(|hk| matvec(&a, hk)).collect();
                 let mut h = vec![0.0; dim];
-                for (k, hk) in hist.iter().enumerate() {
-                    let cand = matvec(&a, hk);
-                    for i in 0..dim {
-                        h[i] += w[k] * (cand[i] + bx[i]);
+                for i in 0..dim {
+                    let mut pairs: Vec<(f64, f64)> = Vec::new();
+                    for k in 0..hist.len() {
+                        pairs.push((w[k], cands[k][i]));
+                        pairs.push((w[k], bx[i]));
                     }
+                    h[i] = scaled_product_sum(&pairs);
                 }
                 h
             };
@@ -353,21 +478,21 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "derivative".to_string(),
                 description: "Caputo derivative at each t".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["f","t","alpha"],"properties":{"f":{"type":"array","maxItems":100000},"t":{"type":"array","maxItems":100000},"alpha":{"type":"number","minimum":0,"maximum":1}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["f","t","alpha"],"properties":{"f":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}},"t":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}},"alpha":{"type":"number","minimum":0,"maximum":1}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "decay".to_string(),
                 description: "Power-law decay t^(alpha-1)/Gamma(alpha)".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["t","alpha"],"properties":{"t":{"type":"array","maxItems":100000},"alpha":{"type":"number","minimum":0},"scale":{"type":"number"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["t","alpha"],"properties":{"t":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number","minimum":0}},"alpha":{"type":"number","minimum":0},"scale":{"type":"number","default":1.0}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "ssm_step".to_string(),
                 description: "Fractional SSM step over history".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["h_history","x","alpha","A","B","C"],"properties":{"h_history":{"type":"array"},"x":{"type":"array","maxItems":100000},"alpha":{"type":"number","minimum":0},"A":{"type":"array"},"B":{"type":"array"},"C":{"type":"array"},"dt":{"type":"number","minimum":0}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["h_history","x","alpha","A","B","C"],"properties":{"h_history":{"type":"array","items":{"type":"array","items":{"type":"number"}}},"x":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}},"alpha":{"type":"number","minimum":0},"A":{"type":"array","items":{"type":"array","items":{"type":"number"}}},"B":{"type":"array","minItems":1,"items":{"type":"array","items":{"type":"number"}}},"C":{"type":"array","minItems":1,"items":{"type":"array","items":{"type":"number"}}},"dt":{"type":"number","minimum":0,"default":0.1}}}),
                 mutation_class: None,
                 required_capability: None,
             },

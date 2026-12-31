@@ -1,46 +1,112 @@
 {
-  "schema_version": "1",
-  "name": "xgboost",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "xg",
-  "version": "1.0.0",
-  "description": "Reference XGBoost objective organelle (ALGOS xgboost_objective.py port)",
   "contracts": [
     {
-      "op": "sigmoid",
       "description": "Sigmoid of margin(s)",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "margin": {}
+        },
         "required": [
           "margin"
         ],
         "type": "object"
-      }
+      },
+      "op": "sigmoid"
     },
     {
-      "op": "grad_hess",
       "description": "Binary logistic gradient/hessian",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "margin": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "y_true": {
+            "items": {
+              "maximum": 1,
+              "minimum": 0,
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
           "y_true",
           "margin"
         ],
         "type": "object"
-      }
+      },
+      "op": "grad_hess"
     },
     {
-      "op": "leaf_weight",
       "description": "Optimal leaf weight",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "gradient_sum": {
+            "type": "number"
+          },
+          "hessian_sum": {
+            "minimum": 0,
+            "type": "number"
+          },
+          "reg_lambda": {
+            "default": 1.0,
+            "minimum": 0,
+            "type": "number"
+          }
+        },
         "required": [
           "gradient_sum",
           "hessian_sum"
         ],
         "type": "object"
-      }
+      },
+      "op": "leaf_weight"
     },
     {
-      "op": "split_gain",
       "description": "Split gain",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "gamma": {
+            "default": 0.0,
+            "minimum": 0,
+            "type": "number"
+          },
+          "left_gradient": {
+            "type": "number"
+          },
+          "left_hessian": {
+            "minimum": 0,
+            "type": "number"
+          },
+          "reg_lambda": {
+            "default": 1.0,
+            "minimum": 0,
+            "type": "number"
+          },
+          "right_gradient": {
+            "type": "number"
+          },
+          "right_hessian": {
+            "minimum": 0,
+            "type": "number"
+          }
+        },
         "required": [
           "left_gradient",
           "left_hessian",
@@ -48,34 +114,115 @@
           "right_hessian"
         ],
         "type": "object"
-      }
+      },
+      "op": "split_gain"
     },
     {
-      "op": "config_kwargs",
       "description": "XGBClassifier kwargs from config (composition)",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "config": {
+            "additionalProperties": false,
+            "properties": {
+              "colsample_bytree": {
+                "default": 0.85,
+                "maximum": 1,
+                "minimum": 0,
+                "type": "number"
+              },
+              "eval_metric": {
+                "default": "mlogloss",
+                "maxLength": 4096,
+                "minLength": 1,
+                "type": "string"
+              },
+              "learning_rate": {
+                "default": 0.08,
+                "maximum": 1,
+                "minimum": 0,
+                "type": "number"
+              },
+              "max_depth": {
+                "default": 5,
+                "maximum": 1000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "min_child_weight": {
+                "default": 1.0,
+                "minimum": 0,
+                "type": "number"
+              },
+              "n_estimators": {
+                "default": 96,
+                "maximum": 1000000,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "n_jobs": {
+                "default": -1,
+                "maximum": 100000,
+                "minimum": -1,
+                "type": "integer"
+              },
+              "objective": {
+                "maxLength": 4096,
+                "minLength": 1,
+                "type": "string"
+              },
+              "random_state": {
+                "default": 414,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "reg_lambda": {
+                "default": 1.0,
+                "minimum": 0,
+                "type": "number"
+              },
+              "subsample": {
+                "default": 0.85,
+                "maximum": 1,
+                "minimum": 0,
+                "type": "number"
+              },
+              "tree_method": {
+                "default": "hist",
+                "maxLength": 4096,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "num_class": {
+            "maximum": 100000,
+            "minimum": 2,
+            "type": "integer"
+          }
+        },
         "required": [
           "num_class"
         ],
         "type": "object"
-      }
+      },
+      "op": "config_kwargs"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference XGBoost objective organelle (ALGOS xgboost_objective.py port)",
+  "name": "xgboost",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

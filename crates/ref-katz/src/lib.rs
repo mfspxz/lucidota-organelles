@@ -35,24 +35,32 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     }
     Ok(())
 }
-fn node(v: &Value, what: &str) -> Result<String, OrganelleError> {
+fn node_str<'a>(v: &'a Value, what: &str) -> Result<&'a str, OrganelleError> {
     let s = v
         .as_str()
         .ok_or_else(|| err(format!("{what}: string required")))?;
+    // Canonical identity (Wave108): bidi/invisible lookalikes were
+    // distinct node identities.
     if s.is_empty()
         || s.trim() != s
         || s.chars().count() > 4096
-        || s.chars().any(|c| c.is_control())
+        || s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
     {
         return Err(err(format!(
-            "{what}: non-blank, unpadded, <=4096 chars, no control characters required"
+            "{what}: non-blank, unpadded, <=4096 chars, no control/invisible/bidi characters required"
         )));
     }
-    Ok(s.to_string())
+    Ok(s)
+}
+fn node(v: &Value, what: &str) -> Result<String, OrganelleError> {
+    Ok(node_str(v, what)?.to_string())
 }
 struct Graph {
     nodes: Vec<String>,
+    /// Weights scaled by wmax (Wave108: A x overflowed for w ~ 1e308
+    /// although sigma_max/rho are finite); sigma/rho rescale by wmax.
     edges: Vec<(usize, usize, f64)>,
+    wmax: f64,
 }
 fn parse_graph(input: &Value) -> Result<Graph, OrganelleError> {
     let edges = input["edges"]
@@ -61,6 +69,16 @@ fn parse_graph(input: &Value) -> Result<Graph, OrganelleError> {
     if edges.is_empty() || edges.len() > 100_000 {
         return Err(err("edges: 1..=100000 required"));
     }
+    // Total node-text budget on borrowed strings (Wave108): per-name
+    // 4096 cap with 100k edges cloned ~800MB into map keys.
+    let mut total_text = 0usize;
+    let mut budget = |s: &str| -> Result<(), OrganelleError> {
+        total_text = total_text.saturating_add(s.len());
+        if total_text > 10_000_000 {
+            return Err(err("node text exceeds 10000000 total bytes"));
+        }
+        Ok(())
+    };
     let mut set: BTreeSet<String> = BTreeSet::new();
     if let Some(ns) = input.get("nodes") {
         let ns = ns.as_array().ok_or_else(|| err("nodes: array required"))?;
@@ -68,6 +86,7 @@ fn parse_graph(input: &Value) -> Result<Graph, OrganelleError> {
             return Err(err("nodes: <=100000 required"));
         }
         for n in ns {
+            budget(node_str(n, "nodes[]")?)?;
             if !set.insert(node(n, "nodes[]")?) {
                 return Err(err("nodes[]: duplicates not allowed"));
             }
@@ -76,6 +95,8 @@ fn parse_graph(input: &Value) -> Result<Graph, OrganelleError> {
     let mut wmap: BTreeMap<(String, String), f64> = BTreeMap::new();
     for e in edges {
         check_fields(e, &["from", "to", "weight"])?;
+        budget(node_str(&e["from"], "edges[].from")?)?;
+        budget(node_str(&e["to"], "edges[].to")?)?;
         let f = node(&e["from"], "edges[].from")?;
         let t = node(&e["to"], "edges[].to")?;
         if f == t {
@@ -109,11 +130,12 @@ fn parse_graph(input: &Value) -> Result<Graph, OrganelleError> {
         .enumerate()
         .map(|(i, n)| (n.clone(), i))
         .collect();
+    let wmax = wmap.values().cloned().fold(0.0f64, f64::max);
     let edges = wmap
         .iter()
-        .map(|((f, t), w)| (idx[f], idx[t], *w))
+        .map(|((f, t), w)| (idx[f], idx[t], *w / wmax))
         .collect();
-    Ok(Graph { nodes, edges })
+    Ok(Graph { nodes, edges, wmax })
 }
 fn exact(v: &Value) -> Option<f64> {
     if let Some(u) = v.as_u64() {
@@ -213,27 +235,29 @@ pub fn centrality(input: &Value) -> Result<Value, OrganelleError> {
     let beta = positive(input, "beta", 1.0)?;
     validate_nodes_shape(input)?;
     let g = parse_graph(input)?;
-    let (sigma, _, _) = sigma_max(&g);
-    if !sigma.is_finite() {
-        return Err(err("sigma_max non-finite"));
-    }
-    if alpha * sigma >= 1.0 {
+    let (sigma_scaled, _, _) = sigma_max(&g);
+    let sigma = (g.wmax * sigma_scaled).min(f64::MAX);
+    // Admission in scaled space: alpha*sigma itself can overflow/underflow.
+    let alpha_w = alpha * g.wmax;
+    let alpha_sigma = alpha_w * sigma_scaled;
+    if !alpha_sigma.is_finite() || alpha_sigma >= 1.0 {
         return Err(err(format!(
-            "alpha={alpha} rejected: alpha*sigma_max(A)={:.6} >= 1 (sufficient bound; \
-             series may still converge for alpha < 1/rho(A), rho <= sigma_max={sigma:.6})",
-            alpha * sigma
+            "alpha={alpha} rejected: alpha*sigma_max(A)={alpha_sigma:.6} >= 1 (sufficient bound; \
+             series may still converge for alpha < 1/rho(A), rho <= sigma_max={sigma:.6})"
         )));
     }
     let n = g.nodes.len();
-    let mut x = vec![beta; n];
+    // Solve z = alpha A^T z + 1, x = beta z (Wave108: A^T x overflowed
+    // for beta ~ 1e308 although alpha makes the increment moderate).
+    let mut z = vec![1.0; n];
     let (mut iter, mut residual, mut rel_residual) = (0usize, f64::INFINITY, f64::INFINITY);
     while iter < 100000 {
         iter += 1;
-        let atx = apply_at(&g, &x);
-        let next: Vec<f64> = atx.iter().map(|v| alpha * v + beta).collect();
+        let atz = apply_at(&g, &z);
+        let next: Vec<f64> = atz.iter().map(|v| alpha_w * v + 1.0).collect();
         residual = next
             .iter()
-            .zip(&x)
+            .zip(&z)
             .map(|(a, b)| (a - b).abs())
             .fold(0.0, f64::max);
         let scale = next.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
@@ -242,11 +266,13 @@ pub fn centrality(input: &Value) -> Result<Value, OrganelleError> {
         } else {
             residual
         };
-        x = next;
+        z = next;
         if rel_residual < 1e-13 {
             break;
         }
     }
+    let x: Vec<f64> = z.iter().map(|v| beta * v).collect();
+    let residual = (residual * beta).min(f64::MAX);
     if x.iter().any(|v| !v.is_finite()) || !residual.is_finite() {
         return Err(err("centrality result non-finite"));
     }
@@ -265,7 +291,7 @@ pub fn centrality(input: &Value) -> Result<Value, OrganelleError> {
     });
     Ok(
         serde_json::json!({"alpha": alpha, "beta": beta, "sigma_max": sigma,
-        "alpha_sigma": alpha * sigma, "iterations": iter, "residual": residual,
+        "alpha_sigma": alpha_sigma, "iterations": iter, "residual": residual,
         "converged": rel_residual < 1e-12, "centrality": rows,
         "note": "full infinite series x=beta*sum alpha^l (A^T)^l 1, not truncated Katz-3"}),
     )
@@ -298,14 +324,24 @@ pub fn spectral_radius(input: &Value) -> Result<Value, OrganelleError> {
         }
         rho = ny;
     }
-    let (sigma, _, _) = sigma_max(&g);
+    let (sigma_scaled, _, _) = sigma_max(&g);
+    let rho = rho * g.wmax;
+    let sigma = sigma_scaled * g.wmax;
     if !rho.is_finite() || !sigma.is_finite() {
         return Err(err("spectral result non-finite"));
     }
+    // 1/sigma overflowed to inf (serialized null) for tiny sigma; cap at
+    // f64::MAX, still a sufficient bound there (Wave108).
+    let alpha_max = if sigma_scaled > 0.0 {
+        let v = (1.0 / sigma_scaled) / g.wmax;
+        serde_json::json!(if v.is_finite() { v } else { f64::MAX })
+    } else {
+        Value::Null
+    };
     Ok(
         serde_json::json!({"spectral_radius": rho, "converged": converged,
         "iterations": iter, "sigma_max": sigma,
-        "alpha_max_sufficient": if sigma > 0.0 { serde_json::json!(1.0 / sigma) } else { Value::Null },
+        "alpha_max_sufficient": alpha_max,
         "note": "rho by power iteration; converged=false means periodic/complex dominant spectrum, value is an estimate, sigma_max bound still valid"}),
     )
 }
@@ -320,8 +356,8 @@ pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "katz".to_string(), codon: "kz".to_string(),
         version: "1.0.0".to_string(), description: "Katz centrality full infinite series (fail-closed alpha*sigma_max bound) + spectral radius estimate".to_string(),
-        contracts: vec![Contract { op: "centrality".to_string(), description: "Katz x = alpha A^T x + beta, all walks attenuated, residual reported".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["edges"],"properties":{"edges":{"type":"array","minItems":1,"maxItems":100000},"nodes":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}},"alpha":{"type":"number","minimum":0},"beta":{"type":"number","minimum":0}}}), mutation_class: None, required_capability: None },
-            Contract { op: "spectral_radius".to_string(), description: "rho(A) by power iteration with converged flag, plus sigma_max sufficient alpha bound".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["edges"],"properties":{"edges":{"type":"array","minItems":1,"maxItems":100000},"nodes":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}},"alpha":{"type":"number","minimum":0},"beta":{"type":"number","minimum":0}}}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "centrality".to_string(), description: "Katz x = alpha A^T x + beta, all walks attenuated, residual reported".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["edges"],"properties":{"edges":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["from","to"],"properties":{"from":{"type":"string","minLength":1,"maxLength":4096},"to":{"type":"string","minLength":1,"maxLength":4096},"weight":{"type":"number","minimum":0,"default":1.0}}}},"nodes":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"alpha":{"type":"number","minimum":0,"default":0.1},"beta":{"type":"number","minimum":0,"default":1.0}}}), mutation_class: None, required_capability: None },
+            Contract { op: "spectral_radius".to_string(), description: "rho(A) by power iteration with converged flag, plus sigma_max sufficient alpha bound".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["edges"],"properties":{"edges":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["from","to"],"properties":{"from":{"type":"string","minLength":1,"maxLength":4096},"to":{"type":"string","minLength":1,"maxLength":4096},"weight":{"type":"number","minimum":0,"default":1.0}}}},"nodes":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"alpha":{"type":"number","minimum":0,"default":0.1},"beta":{"type":"number","minimum":0,"default":1.0}}}), mutation_class: None, required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly, declared_valence: Valence::Proven, required_capability: None, granted_capabilities: vec![] },
         transports: Transport::all().to_vec(),
         receipt_policy: ReceiptPolicy { content_addressed: true, algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },

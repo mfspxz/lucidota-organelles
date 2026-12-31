@@ -1,82 +1,230 @@
 {
-  "schema_version": "1",
-  "name": "rbf-surrogate",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "rb",
-  "version": "1.0.0",
-  "description": "Reference RBF surrogate organelle (ALGOS rbf_surrogate.py port)",
   "contracts": [
     {
-      "op": "gaussian",
       "description": "Gaussian kernel",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "epsilon": {
+            "default": 1.0,
+            "minimum": 0,
+            "type": "number"
+          },
+          "r": {
+            "minimum": 0,
+            "type": "number"
+          }
+        },
         "required": [
           "r"
         ],
         "type": "object"
-      }
+      },
+      "op": "gaussian"
     },
     {
-      "op": "euclidean",
       "description": "Euclidean distance",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "a": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "b": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
         "required": [
           "a",
           "b"
         ],
         "type": "object"
-      }
+      },
+      "op": "euclidean"
     },
     {
-      "op": "solve_linear",
       "description": "Gauss-Jordan with partial pivot",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "a": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "b": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
         "required": [
           "a",
           "b"
         ],
         "type": "object"
-      }
+      },
+      "op": "solve_linear"
     },
     {
-      "op": "fit_predict",
       "description": "Fit surrogate, predict points (composition)",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "epsilon": {
+            "default": 1.0,
+            "minimum": 0,
+            "type": "number"
+          },
+          "points": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "queries": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "ridge": {
+            "default": 1e-09,
+            "minimum": 0,
+            "type": "number"
+          },
+          "values": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
         "required": [
           "points",
           "values",
           "queries"
         ],
         "type": "object"
-      }
+      },
+      "op": "fit_predict"
     },
     {
-      "op": "grid_search",
       "description": "Best candidate by surrogate prediction",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "candidates": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "epsilon": {
+            "default": 1.0,
+            "minimum": 0,
+            "type": "number"
+          },
+          "minimize": {
+            "default": true,
+            "type": "boolean"
+          },
+          "points": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "ridge": {
+            "default": 1e-09,
+            "minimum": 0,
+            "type": "number"
+          },
+          "values": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
         "required": [
           "points",
           "values",
           "candidates"
         ],
         "type": "object"
-      }
+      },
+      "op": "grid_search"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference RBF surrogate organelle (ALGOS rbf_surrogate.py port)",
+  "name": "rbf-surrogate",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

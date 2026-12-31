@@ -1,86 +1,188 @@
 {
-  "schema_version": "1",
-  "name": "lens-router",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "tr",
-  "version": "1.0.0",
-  "description": "Reference ternary lens router organelle (ALGOS ternary_lens_router.py port)",
   "contracts": [
     {
-      "op": "payload_hash",
       "description": "SHA256 of canonical payload",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "context": {
+            "type": "object"
+          },
+          "normalized_intent": {
+            "maxLength": 1000000,
+            "minLength": 0,
+            "type": "string"
+          },
+          "raw_command": {
+            "maxLength": 1000000,
+            "minLength": 0,
+            "type": "string"
+          }
+        },
         "required": [
           "raw_command",
           "normalized_intent",
           "context"
         ],
         "type": "object"
-      }
+      },
+      "op": "payload_hash"
     },
     {
-      "op": "primitive_id",
       "description": "Stable primitive id 0..24",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "context": {
+            "type": "object"
+          },
+          "normalized_intent": {
+            "maxLength": 1000000,
+            "minLength": 0,
+            "type": "string"
+          },
+          "raw_command": {
+            "maxLength": 1000000,
+            "minLength": 0,
+            "type": "string"
+          }
+        },
         "required": [
           "raw_command",
           "normalized_intent",
           "context"
         ],
         "type": "object"
-      }
+      },
+      "op": "primitive_id"
     },
     {
-      "op": "ternary_vector",
       "description": "Ternary vector from digest",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "context": {
+            "type": "object"
+          },
+          "dims": {
+            "default": 12,
+            "maximum": 32,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "normalized_intent": {
+            "maxLength": 1000000,
+            "minLength": 0,
+            "type": "string"
+          },
+          "raw_command": {
+            "maxLength": 1000000,
+            "minLength": 0,
+            "type": "string"
+          }
+        },
         "required": [
           "raw_command",
           "normalized_intent",
           "context"
         ],
         "type": "object"
-      }
+      },
+      "op": "ternary_vector"
     },
     {
-      "op": "confidence",
       "description": "Confidence bps",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "context": {
+            "type": "object"
+          },
+          "normalized_intent": {
+            "maxLength": 1000000,
+            "minLength": 0,
+            "type": "string"
+          },
+          "raw_command": {
+            "maxLength": 1000000,
+            "minLength": 0,
+            "type": "string"
+          }
+        },
         "required": [
           "raw_command",
           "normalized_intent",
           "context"
         ],
         "type": "object"
-      }
+      },
+      "op": "confidence"
     },
     {
-      "op": "route_stub",
       "description": "Stub route output (composition)",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "context": {
+            "type": "object"
+          },
+          "created_at": {
+            "default": "",
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "db_check": {},
+          "dims": {
+            "default": 12,
+            "maximum": 32,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "dry_run": {
+            "default": false,
+            "type": "boolean"
+          },
+          "normalized_intent": {
+            "maxLength": 1000000,
+            "minLength": 0,
+            "type": "string"
+          },
+          "raw_command": {
+            "maxLength": 1000000,
+            "minLength": 0,
+            "type": "string"
+          }
+        },
         "required": [
           "raw_command",
           "normalized_intent",
           "context"
         ],
         "type": "object"
-      }
+      },
+      "op": "route_stub"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference ternary lens router organelle (ALGOS ternary_lens_router.py port)",
+  "name": "lens-router",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

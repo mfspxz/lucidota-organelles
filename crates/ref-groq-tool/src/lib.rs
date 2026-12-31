@@ -97,9 +97,13 @@ fn padded(s: &str) -> bool {
     s.trim() != s
 }
 fn identity(s: &str, what: &str) -> Result<(), OrganelleError> {
-    if s.chars().count() > 4096 || s.chars().any(|c| c.is_control()) {
+    // Canonical identity (Wave108): bidi/invisible lookalikes passed as
+    // model identities and were echoed into errors/payloads.
+    if s.chars().count() > 4096
+        || s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+    {
         return Err(err(format!(
-            "{what} must be <=4096 chars, no control characters"
+            "{what} must be <=4096 chars, no control/invisible/bidi characters"
         )));
     }
     Ok(())
@@ -210,18 +214,30 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .find(|(k, _)| *k == route)
                 .map(|(_, v)| *v)
                 .ok_or_else(|| err("unknown route"))?;
-            if input["active"].as_array().map(|a| a.len()).unwrap_or(0) > 100_000 {
+            let active_arr = input["active"]
+                .as_array()
+                .ok_or_else(|| err("string array required"))?;
+            if active_arr.len() > 100_000 {
                 return Err(err("active exceeds 100000 entries"));
             }
-            let active = str_list(&input["active"])?;
-            if active.iter().any(|a| a.trim().is_empty() || padded(a)) {
-                return Err(err("active entries must be non-blank and unpadded"));
-            }
-            for a in &active {
+            // Borrowed validation with a total-text budget (Wave108):
+            // str_list cloned up to 100k x 4096 chars before any check.
+            let mut active: Vec<&str> = Vec::with_capacity(active_arr.len());
+            let mut total_text = 0usize;
+            for v in active_arr {
+                let a = v.as_str().ok_or_else(|| err("string array required"))?;
+                if a.trim().is_empty() || padded(a) {
+                    return Err(err("active entries must be non-blank and unpadded"));
+                }
                 identity(a, "active entries")?;
+                total_text = total_text.saturating_add(a.len());
+                if total_text > 10_000_000 {
+                    return Err(err("active exceeds 10000000 total bytes"));
+                }
+                active.push(a);
             }
             if let Some(over) = over_owned.as_deref() {
-                if !active.iter().any(|a| a == over) {
+                if !active.contains(&over) {
                     return Ok(serde_json::json!({"ok": false, "error":
                         format!("--model '{over}' is not active on Groq right now")}));
                 }
@@ -232,7 +248,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 return Ok(serde_json::json!({"ok": true, "model": over, "chain": chain}));
             }
             for cand in chain {
-                if !active.iter().any(|a| a == cand) {
+                if !active.contains(cand) {
                     continue;
                 }
                 if !allow_preview && PREVIEW.contains(cand) {
@@ -243,9 +259,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // bounded echo: full list only when small (pinned format),
             // otherwise a counted summary
             let listing = if active.len() <= 16 {
+                // Bounded echo (Wave108): 16 x 4096 chars verbatim before.
                 active
                     .iter()
-                    .map(|a| format!("'{a}'"))
+                    .map(|a| {
+                        let t: String = a.chars().take(64).collect();
+                        if t.len() < a.len() {
+                            format!("'{t}...'")
+                        } else {
+                            format!("'{t}'")
+                        }
+                    })
                     .collect::<Vec<_>>()
                     .join(", ")
             } else {
@@ -358,14 +382,14 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "select".to_string(),
                 description: "select_model route chain walk".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["route","active"],"properties":{"route":{"type":"string","maxLength":4096},"active":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}},"allow_preview":{"type":"boolean"},"model_override":{"type":"string","maxLength":4096}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["route","active"],"properties":{"route":{"type":"string","minLength":1,"maxLength":4096},"active":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"allow_preview":{"type":"boolean","default":true},"model_override":{"type":"string","minLength":1,"maxLength":4096}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "payload".to_string(),
                 description: "Chat payload construction".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["model","prompt","system"],"properties":{"model":{"type":"string","maxLength":4096},"system":{"type":"string","maxLength":1000000},"prompt":{"type":"string","maxLength":1000000},"max_tokens":{"type":"integer","minimum":1,"maximum":1000000},"temperature":{"type":"number","minimum":0,"maximum":2},"json_mode":{"type":"boolean"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["model","prompt","system"],"properties":{"model":{"type":"string","minLength":1,"maxLength":4096},"system":{"type":"string","maxLength":1000000},"prompt":{"type":"string","maxLength":1000000},"max_tokens":{"type":"integer","minimum":1,"maximum":1000000,"default":2048},"temperature":{"type":"number","minimum":0,"maximum":2,"default":0.2},"json_mode":{"type":"boolean","default":false}}}),
                 mutation_class: None,
                 required_capability: None,
             },
@@ -379,7 +403,7 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "retry_sleep".to_string(),
                 description: "Exponential retry sleep 2^attempt".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["attempt"],"properties":{"attempt":{"type":"integer","minimum":0},"retries":{"type":"integer","minimum":0}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["attempt"],"properties":{"attempt":{"type":"integer","minimum":0},"retries":{"type":"integer","minimum":0,"default":0}}}),
                 mutation_class: None,
                 required_capability: None,
             },

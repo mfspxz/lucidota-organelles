@@ -1,47 +1,156 @@
 {
-  "schema_version": "1",
-  "name": "caputo",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "cp",
-  "version": "1.0.0",
-  "description": "Reference Caputo fractional organelle (ALGOS caputo_fractional.py port)",
   "contracts": [
     {
-      "op": "gamma",
       "description": "Lanczos Gamma(z)",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "z": {
+            "type": "number"
+          }
+        },
         "required": [
           "z"
         ],
         "type": "object"
-      }
+      },
+      "op": "gamma"
     },
     {
-      "op": "derivative",
       "description": "Caputo derivative at each t",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "alpha": {
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "f": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "t": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
         "required": [
           "f",
           "t",
           "alpha"
         ],
         "type": "object"
-      }
+      },
+      "op": "derivative"
     },
     {
-      "op": "decay",
       "description": "Power-law decay t^(alpha-1)/Gamma(alpha)",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "alpha": {
+            "minimum": 0,
+            "type": "number"
+          },
+          "scale": {
+            "default": 1.0,
+            "type": "number"
+          },
+          "t": {
+            "items": {
+              "minimum": 0,
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
         "required": [
           "t",
           "alpha"
         ],
         "type": "object"
-      }
+      },
+      "op": "decay"
     },
     {
-      "op": "ssm_step",
       "description": "Fractional SSM step over history",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "A": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "type": "array"
+            },
+            "type": "array"
+          },
+          "B": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "type": "array"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "C": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "type": "array"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "alpha": {
+            "minimum": 0,
+            "type": "number"
+          },
+          "dt": {
+            "default": 0.1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "h_history": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "type": "array"
+            },
+            "type": "array"
+          },
+          "x": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
         "required": [
           "h_history",
           "x",
@@ -51,24 +160,23 @@
           "C"
         ],
         "type": "object"
-      }
+      },
+      "op": "ssm_step"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference Caputo fractional organelle (ALGOS caputo_fractional.py port)",
+  "name": "caputo",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

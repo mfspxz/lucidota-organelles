@@ -1,67 +1,139 @@
 {
-  "schema_version": "1",
-  "name": "groq-tool",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "gt",
-  "version": "1.0.0",
-  "description": "Reference Groq route-based model delegation kernel (scripts/groq_tool.py port)",
   "contracts": [
     {
-      "op": "select",
       "description": "select_model route chain walk",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "active": {
+            "items": {
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "allow_preview": {
+            "default": true,
+            "type": "boolean"
+          },
+          "model_override": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "route": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
         "required": [
           "route",
           "active"
         ],
         "type": "object"
-      }
+      },
+      "op": "select"
     },
     {
-      "op": "payload",
       "description": "Chat payload construction",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "json_mode": {
+            "default": false,
+            "type": "boolean"
+          },
+          "max_tokens": {
+            "default": 2048,
+            "maximum": 1000000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "model": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "prompt": {
+            "maxLength": 1000000,
+            "type": "string"
+          },
+          "system": {
+            "maxLength": 1000000,
+            "type": "string"
+          },
+          "temperature": {
+            "default": 0.2,
+            "maximum": 2,
+            "minimum": 0,
+            "type": "number"
+          }
+        },
         "required": [
           "model",
           "prompt",
           "system"
         ],
         "type": "object"
-      }
+      },
+      "op": "payload"
     },
     {
-      "op": "routes",
       "description": "Route chains and system prompts",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {},
         "required": [],
         "type": "object"
-      }
+      },
+      "op": "routes"
     },
     {
-      "op": "retry_sleep",
       "description": "Exponential retry sleep 2^attempt",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "attempt": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "retries": {
+            "default": 0,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
         "required": [
           "attempt"
         ],
         "type": "object"
-      }
+      },
+      "op": "retry_sleep"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference Groq route-based model delegation kernel (scripts/groq_tool.py port)",
+  "name": "groq-tool",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

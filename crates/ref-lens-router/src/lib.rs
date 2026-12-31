@@ -39,16 +39,20 @@ fn validate_value(v: &Value) -> Result<(), OrganelleError> {
         }
         match cur {
             Value::String(s) => {
-                total_chars = total_chars.saturating_add(s.len());
-                if s.len() > 1_000_000 || total_chars > 1_000_000 {
+                // Chars, not bytes: schema maxLength counts chars, and
+                // multibyte text under the char cap was rejected (Wave108).
+                let n = s.chars().count();
+                total_chars = total_chars.saturating_add(n);
+                if n > 1_000_000 || total_chars > 1_000_000 {
                     return Err(err("value exceeds 1000000 total chars"));
                 }
             }
             Value::Array(a) => stack.extend(a.iter().map(|x| (x, depth + 1))),
             Value::Object(o) => {
                 for (k, x) in o {
-                    total_chars = total_chars.saturating_add(k.len());
-                    if k.len() > 1_000_000 || total_chars > 1_000_000 {
+                    let n = k.chars().count();
+                    total_chars = total_chars.saturating_add(n);
+                    if n > 1_000_000 || total_chars > 1_000_000 {
                         return Err(err("value exceeds 1000000 total chars"));
                     }
                     stack.push((x, depth + 1));
@@ -161,6 +165,32 @@ fn py_json_str(s: &str) -> String {
     out.push('"');
     out
 }
+/// CPython float repr as used by json.dumps (Wave108: serde Number
+/// printed 1e20/1e-5 where Python prints 1e+20/1e-05, so payload hashes
+/// diverged from the Python original for exponent-range floats).
+fn py_float(x: f64) -> String {
+    if x == 0.0 {
+        return if x.is_sign_negative() {
+            "-0.0".into()
+        } else {
+            "0.0".into()
+        };
+    }
+    let ax = x.abs();
+    if (1e-4..1e16).contains(&ax) {
+        let s = format!("{x}");
+        if s.contains('.') || s.contains('e') {
+            s
+        } else {
+            format!("{s}.0")
+        }
+    } else {
+        let s = format!("{x:e}");
+        let (mant, exp) = s.split_once('e').unwrap();
+        let exp: i32 = exp.parse().unwrap();
+        format!("{mant}e{exp:+03}")
+    }
+}
 #[allow(dead_code)]
 fn py_json(v: &Value, compact: bool) -> String {
     // CPython json.dumps(sort_keys=True): compact=separators=(",", ":"),
@@ -169,7 +199,13 @@ fn py_json(v: &Value, compact: bool) -> String {
     match v {
         Value::Null => "null".into(),
         Value::Bool(b) => b.to_string(),
-        Value::Number(n) => n.to_string(),
+        Value::Number(n) => {
+            if n.is_i64() || n.is_u64() {
+                n.to_string()
+            } else {
+                py_float(n.as_f64().unwrap())
+            }
+        }
         Value::String(s) => py_json_str(s),
         Value::Array(a) => format!(
             "[{}]",
@@ -225,7 +261,10 @@ fn validate_input(input: &Value) -> Result<(), OrganelleError> {
     if let Some(v) = input.get("created_at") {
         let ok = v
             .as_str()
-            .map(|s| s.chars().count() <= 4096 && !s.chars().any(|c| c.is_control()))
+            .map(|s| {
+                s.chars().count() <= 4096
+                    && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+            })
             .unwrap_or(false);
         if !ok {
             return Err(err(
@@ -234,9 +273,15 @@ fn validate_input(input: &Value) -> Result<(), OrganelleError> {
         }
     }
     for key in ["raw_command", "normalized_intent"] {
+        // NUL rejected: the ternary digest joins raw\0intent\0context, so
+        // embedded NULs made distinct pairs hash identically (Wave108).
         match input.get(key).and_then(|v| v.as_str()) {
-            Some(s) if s.len() <= 1_000_000 => {}
-            _ => return Err(err(format!("{key} required (string <=1000000 chars)"))),
+            Some(s) if s.chars().count() <= 1_000_000 && !s.contains('\u{0}') => {}
+            _ => {
+                return Err(err(format!(
+                    "{key} required (string <=1000000 chars, no NUL)"
+                )))
+            }
         }
     }
     validate_value(&input["context"])?;
@@ -344,35 +389,35 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "payload_hash".to_string(),
                 description: "SHA256 of canonical payload".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["raw_command","normalized_intent","context"],"properties":{"raw_command":{"type":"string","maxLength":1000000},"normalized_intent":{"type":"string","maxLength":1000000},"context":{"type":"object"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["raw_command","normalized_intent","context"],"properties":{"raw_command":{"type":"string","minLength":0,"maxLength":1000000},"normalized_intent":{"type":"string","minLength":0,"maxLength":1000000},"context":{"type":"object"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "primitive_id".to_string(),
                 description: "Stable primitive id 0..24".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["raw_command","normalized_intent","context"],"properties":{"raw_command":{"type":"string","maxLength":1000000},"normalized_intent":{"type":"string","maxLength":1000000},"context":{"type":"object"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["raw_command","normalized_intent","context"],"properties":{"raw_command":{"type":"string","minLength":0,"maxLength":1000000},"normalized_intent":{"type":"string","minLength":0,"maxLength":1000000},"context":{"type":"object"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "ternary_vector".to_string(),
                 description: "Ternary vector from digest".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["raw_command","normalized_intent","context"],"properties":{"raw_command":{"type":"string","maxLength":1000000},"normalized_intent":{"type":"string","maxLength":1000000},"context":{"type":"object"},"dims":{"type":"integer","minimum":1,"maximum":32}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["raw_command","normalized_intent","context"],"properties":{"raw_command":{"type":"string","minLength":0,"maxLength":1000000},"normalized_intent":{"type":"string","minLength":0,"maxLength":1000000},"context":{"type":"object"},"dims":{"type":"integer","minimum":1,"maximum":32,"default":12}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "confidence".to_string(),
                 description: "Confidence bps".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["raw_command","normalized_intent","context"],"properties":{"raw_command":{"type":"string","maxLength":1000000},"normalized_intent":{"type":"string","maxLength":1000000},"context":{"type":"object"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["raw_command","normalized_intent","context"],"properties":{"raw_command":{"type":"string","minLength":0,"maxLength":1000000},"normalized_intent":{"type":"string","minLength":0,"maxLength":1000000},"context":{"type":"object"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "route_stub".to_string(),
                 description: "Stub route output (composition)".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["raw_command","normalized_intent","context"],"properties":{"raw_command":{"type":"string","maxLength":1000000},"normalized_intent":{"type":"string","maxLength":1000000},"context":{"type":"object"},"dims":{"type":"integer","minimum":1,"maximum":32},"dry_run":{"type":"boolean"},"created_at":{"type":"string","maxLength":4096},"db_check":{}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["raw_command","normalized_intent","context"],"properties":{"raw_command":{"type":"string","minLength":0,"maxLength":1000000},"normalized_intent":{"type":"string","minLength":0,"maxLength":1000000},"context":{"type":"object"},"dims":{"type":"integer","minimum":1,"maximum":32,"default":12},"dry_run":{"type":"boolean","default":false},"created_at":{"type":"string","maxLength":4096,"default":""},"db_check":{}}}),
                 mutation_class: None,
                 required_capability: None,
             },

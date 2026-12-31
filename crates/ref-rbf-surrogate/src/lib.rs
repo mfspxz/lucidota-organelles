@@ -121,6 +121,34 @@ fn norm0(x: f64) -> f64 {
 fn gaussian(r: f64, eps: f64) -> f64 {
     (-((eps * r) * (eps * r))).exp()
 }
+/// Kernel between points (Wave108): euclidean overflow (diff inf for
+/// opposite-extreme coordinates) rejected fits whose kernel is exactly
+/// 0; fall back to log-distance in that case.
+fn gaussian_between(a: &[f64], b: &[f64], eps: f64) -> Result<f64, OrganelleError> {
+    if a.is_empty() || a.len() != b.len() {
+        return Err(err("vectors must be non-empty with same dimension"));
+    }
+    match euclidean(a, b) {
+        Ok(r) => Ok(gaussian(r, eps)),
+        Err(_) => {
+            let diffs: Vec<f64> = a.iter().zip(b).map(|(x, y)| 0.5 * x - 0.5 * y).collect();
+            let m = diffs.iter().map(|d| d.abs()).fold(0.0, f64::max);
+            if m == 0.0 {
+                return Ok(1.0);
+            }
+            let sumsq: f64 = diffs.iter().map(|d| (d / m) * (d / m)).sum();
+            // ln r where r = 2*m*sqrt(sumsq)
+            let ln_eps_r = eps.ln() + std::f64::consts::LN_2 + m.ln() + 0.5 * sumsq.ln();
+            if ln_eps_r > 3.31 {
+                Ok(0.0)
+            } else if ln_eps_r < -20.0 {
+                Ok(1.0)
+            } else {
+                Ok((-(2.0 * ln_eps_r).exp()).exp())
+            }
+        }
+    }
+}
 fn euclidean(a: &[f64], b: &[f64]) -> Result<f64, OrganelleError> {
     if a.is_empty() || a.len() != b.len() {
         return Err(err("vectors must be non-empty with same dimension"));
@@ -149,20 +177,20 @@ fn solve_linear(a: &[Vec<f64>], b: &[f64]) -> Result<Vec<f64>, OrganelleError> {
             "solve_linear requires a non-empty square matrix matching b",
         ));
     }
-    let scale = a
-        .iter()
-        .flat_map(|r| r.iter())
-        .map(|x| x.abs())
-        .fold(0.0f64, f64::max);
-    let mut m: Vec<Vec<f64>> = a
-        .iter()
-        .zip(b)
-        .map(|(row, rhs)| {
-            let mut r = row.clone();
-            r.push(*rhs);
-            r
-        })
-        .collect();
+    // Row equilibration (Wave108): the global-scale singularity test
+    // rejected diag(1e308, 1e-308), perfectly conditioned after row
+    // scaling; a zero row is singular outright.
+    let mut m: Vec<Vec<f64>> = Vec::with_capacity(n);
+    for (row, rhs) in a.iter().zip(b) {
+        let row_scale = row.iter().map(|x| x.abs()).fold(0.0f64, f64::max);
+        if row_scale == 0.0 {
+            return Err(err("singular surrogate system"));
+        }
+        let mut r: Vec<f64> = row.iter().map(|x| x / row_scale).collect();
+        r.push(rhs / row_scale);
+        m.push(r);
+    }
+    let scale = 1.0;
     for col in 0..n {
         // Python max(range(col,n), key=abs): first maximum wins.
         let mut pivot = col;
@@ -209,10 +237,17 @@ fn fit(input: &Value) -> Result<Fit, OrganelleError> {
     if ridge < 0.0 {
         return Err(err("ridge must be non-negative"));
     }
-    // solve work cap decided from shape before building the O(n^2) kernel
+    // Work caps decided from shape before building the O(n^2) kernel:
+    // solve O(n^3) and kernel construction O(n^2*d) (Wave108: only n^3
+    // was counted, so wide points blew past the cap).
     if let Some(pts) = input["points"].as_array() {
-        if (pts.len() as u128).pow(3) > 10_000_000 {
-            return Err(err("solve_linear: work cap exceeded"));
+        let total_elems: u128 = pts
+            .iter()
+            .map(|r| r.as_array().map(|a| a.len() as u128).unwrap_or(0))
+            .sum();
+        if (pts.len() as u128).pow(3) > 10_000_000 || (pts.len() as u128) * total_elems > 10_000_000
+        {
+            return Err(err("fit: work cap exceeded"));
         }
     }
     let centers = matrix(&input["points"])?;
@@ -230,7 +265,7 @@ fn fit(input: &Value) -> Result<Fit, OrganelleError> {
     for (i, a) in centers.iter().enumerate() {
         let mut row = Vec::new();
         for (j, b) in centers.iter().enumerate() {
-            row.push(gaussian(euclidean(a, b)?, eps) + if i == j { ridge } else { 0.0 });
+            row.push(gaussian_between(a, b, eps)? + if i == j { ridge } else { 0.0 });
         }
         k.push(row);
     }
@@ -239,7 +274,7 @@ fn fit(input: &Value) -> Result<Fit, OrganelleError> {
 fn predict(centers: &[Vec<f64>], w: &[f64], eps: f64, x: &[f64]) -> Result<f64, OrganelleError> {
     let mut s = 0.0;
     for (wi, c) in w.iter().zip(centers) {
-        s += wi * gaussian(euclidean(x, c)?, eps);
+        s += wi * gaussian_between(x, c, eps)?;
     }
     Ok(s)
 }
@@ -341,6 +376,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 }
             }
             let (point, value) = best.unwrap();
+            let point: Vec<f64> = point.iter().map(|v| norm0(*v)).collect();
             Ok(serde_json::json!({"point": point, "value": value, "weights": w}))
         }
         _ => Err(OrganelleError::not_found("unknown op")),
@@ -358,35 +394,35 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "gaussian".to_string(),
                 description: "Gaussian kernel".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["r"],"properties":{"r":{"type":"number","minimum":0},"epsilon":{"type":"number","minimum":0}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["r"],"properties":{"r":{"type":"number","minimum":0},"epsilon":{"type":"number","minimum":0,"default":1.0}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "euclidean".to_string(),
                 description: "Euclidean distance".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"array","maxItems":100000,"items":{"type":"number"}},"b":{"type":"array","maxItems":100000,"items":{"type":"number"}}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}},"b":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "solve_linear".to_string(),
                 description: "Gauss-Jordan with partial pivot".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"array","maxItems":100000},"b":{"type":"array","maxItems":100000,"items":{"type":"number"}}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"items":{"type":"number"}}},"b":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "fit_predict".to_string(),
                 description: "Fit surrogate, predict points (composition)".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["points","values","queries"],"properties":{"points":{"type":"array","maxItems":100000},"values":{"type":"array","maxItems":100000,"items":{"type":"number"}},"queries":{"type":"array","maxItems":100000},"epsilon":{"type":"number","minimum":0},"ridge":{"type":"number","minimum":0}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["points","values","queries"],"properties":{"points":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"items":{"type":"number"}}},"values":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}},"queries":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"items":{"type":"number"}}},"epsilon":{"type":"number","minimum":0,"default":1.0},"ridge":{"type":"number","minimum":0,"default":1e-9}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "grid_search".to_string(),
                 description: "Best candidate by surrogate prediction".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["points","values","candidates"],"properties":{"points":{"type":"array","maxItems":100000},"values":{"type":"array","maxItems":100000,"items":{"type":"number"}},"candidates":{"type":"array","maxItems":100000},"epsilon":{"type":"number","minimum":0},"ridge":{"type":"number","minimum":0},"minimize":{"type":"boolean"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["points","values","candidates"],"properties":{"points":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"items":{"type":"number"}}},"values":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}},"candidates":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"items":{"type":"number"}}},"epsilon":{"type":"number","minimum":0,"default":1.0},"ridge":{"type":"number","minimum":0,"default":1e-9},"minimize":{"type":"boolean","default":true}}}),
                 mutation_class: None,
                 required_capability: None,
             },

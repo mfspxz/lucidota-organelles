@@ -1,1 +1,150 @@
-{"schema_version":"1","name":"katz","codon":"kz","version":"1.0.0","description":"Katz centrality full infinite series (fail-closed alpha*sigma_max bound) + spectral radius estimate","contracts":[{"op":"centrality","description":"Katz x = alpha A^T x + beta, all walks attenuated, residual reported","input_schema":{"type":"object","required":["edges"]}},{"op":"spectral_radius","description":"rho(A) by power iteration with converged flag, plus sigma_max sufficient alpha bound","input_schema":{"type":"object","required":["edges"]}}],"authority":{"mutation_class":"read_only","declared_valence":"proven","required_capability":null,"granted_capabilities":[]},"transports":["native","unix_socket","mcp","rest"],"receipt_policy":{"content_addressed":true,"algorithm":"sha256","chain":true}}
+{
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
+  "codon": "kz",
+  "contracts": [
+    {
+      "description": "Katz x = alpha A^T x + beta, all walks attenuated, residual reported",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "alpha": {
+            "default": 0.1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "beta": {
+            "default": 1.0,
+            "minimum": 0,
+            "type": "number"
+          },
+          "edges": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "from": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "to": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "weight": {
+                  "default": 1.0,
+                  "minimum": 0,
+                  "type": "number"
+                }
+              },
+              "required": [
+                "from",
+                "to"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "nodes": {
+            "items": {
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
+        "required": [
+          "edges"
+        ],
+        "type": "object"
+      },
+      "op": "centrality"
+    },
+    {
+      "description": "rho(A) by power iteration with converged flag, plus sigma_max sufficient alpha bound",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "alpha": {
+            "default": 0.1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "beta": {
+            "default": 1.0,
+            "minimum": 0,
+            "type": "number"
+          },
+          "edges": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "from": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "to": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "weight": {
+                  "default": 1.0,
+                  "minimum": 0,
+                  "type": "number"
+                }
+              },
+              "required": [
+                "from",
+                "to"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "nodes": {
+            "items": {
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
+        "required": [
+          "edges"
+        ],
+        "type": "object"
+      },
+      "op": "spectral_radius"
+    }
+  ],
+  "description": "Katz centrality full infinite series (fail-closed alpha*sigma_max bound) + spectral radius estimate",
+  "name": "katz",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
+  },
+  "schema_version": "1",
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "version": "1.0.0"
+}
