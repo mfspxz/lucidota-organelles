@@ -175,7 +175,21 @@ fn sha256_json(v: &Value) -> String {
     sha256_hex(py_json(v, true).as_bytes())
 }
 fn check_identity(s: &str, what: &str) -> Result<(), OrganelleError> {
-    if s.chars().count() > 4096 || s.chars().any(|c| c.is_control()) {
+    if s.chars().count() > 4096
+        || s.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\u{00ad}'
+                        | '\u{061c}'
+                        | '\u{180e}'
+                        | '\u{200b}'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{feff}'
+                )
+        })
+    {
         return Err(err(format!(
             "{what} exceeds 4096 chars or contains controls"
         )));
@@ -261,7 +275,9 @@ fn int_or(input: &Value, key: &str, default: i64, lo: i64, hi: i64) -> Result<i6
 }
 fn source_ref_of(input: &Value) -> Result<Value, OrganelleError> {
     match input.get("source_ref") {
-        None | Some(Value::Null) => Ok(Value::Null),
+        // null / absent / {} are one empty source; canonicalize so
+        // source/event ids do not differ by spelling.
+        None | Some(Value::Null) => Ok(serde_json::json!({})),
         Some(v) if v.is_object() => {
             check_passthrough(v, "source_ref")?;
             Ok(v.clone())
@@ -296,11 +312,13 @@ fn chunks_of(input: &Value) -> Result<Vec<ChunkIn>, OrganelleError> {
         }
     }
     let mut seen = std::collections::HashSet::new();
+    let mut seen_index = std::collections::HashSet::new();
     let mut out = Vec::with_capacity(arr.len());
     for c in arr {
         if !c.is_object() {
             return Err(err("chunks entries must be objects"));
         }
+        check_fields(c, &["chunk_id", "text", "chunk_index"])?;
         let id = c["chunk_id"]
             .as_str()
             .filter(|x| !x.trim().is_empty() && x.trim() == *x)
@@ -316,10 +334,16 @@ fn chunks_of(input: &Value) -> Result<Vec<ChunkIn>, OrganelleError> {
         }
         let index = match c.get("chunk_index") {
             None => 0,
-            Some(v) => v
-                .as_i64()
-                .filter(|n| *n >= 0)
-                .ok_or_else(|| err("chunk_index must be a non-negative integer"))?,
+            Some(v) => {
+                let n = v
+                    .as_i64()
+                    .filter(|n| *n >= 0)
+                    .ok_or_else(|| err("chunk_index must be a non-negative integer"))?;
+                if !seen_index.insert(n) {
+                    return Err(err("chunk_index values must be unique"));
+                }
+                n
+            }
         };
         out.push(ChunkIn {
             id: id.to_string(),
@@ -419,10 +443,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if overlap >= max_tokens {
                 return Err(err("overlap_tokens must be >=0 and < max_tokens"));
             }
-            let source_ref = match source_ref_of(input)? {
-                Value::Null => serde_json::json!({}),
-                v => v,
-            };
+            let source_ref = source_ref_of(input)?;
             let text = text_capped(input)?;
             let toks = tokenize(&text);
             if toks.len() > max_tokens as usize {
@@ -633,28 +654,28 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "chunk".to_string(),
                 description: "Chunk text by tokens with sha256 ids".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":1000000},"max_tokens":{"type":"integer","minimum":1},"overlap_tokens":{"type":"integer","minimum":0},"source_ref":{}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":1000000},"max_tokens":{"type":"integer","minimum":1,"maximum":1000000,"default":500},"overlap_tokens":{"type":"integer","minimum":0,"maximum":1000000,"default":0},"source_ref":{}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "ontology_hits".to_string(),
                 description: "GO term hits in text".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":1000000},"terms":{"type":"array","maxItems":10000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":1000000},"terms":{"type":"array","items":{"type":"string","minLength":1,"maxLength":4096},"maxItems":10000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "learning_vector".to_string(),
                 description: "Build learning vector from chunks".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["chunks"],"properties":{"chunks":{"type":"array","maxItems":100000},"source_ref":{},"terms":{"type":"array","maxItems":10000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["chunks"],"properties":{"chunks":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["chunk_id","text"],"properties":{"chunk_id":{"type":"string","minLength":1,"maxLength":4096},"text":{"type":"string","maxLength":1000000},"chunk_index":{"type":"integer","minimum":0}}},"maxItems":100000},"source_ref":{},"terms":{"type":"array","items":{"type":"string","minLength":1,"maxLength":4096},"maxItems":10000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "lora_rows".to_string(),
                 description: "LoRA rows from chunks".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["chunks"],"properties":{"chunks":{"type":"array","maxItems":100000},"source_ref":{},"limit":{"type":"integer","minimum":0},"terms":{"type":"array","maxItems":10000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["chunks"],"properties":{"chunks":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["chunk_id","text"],"properties":{"chunk_id":{"type":"string","minLength":1,"maxLength":4096},"text":{"type":"string","maxLength":1000000},"chunk_index":{"type":"integer","minimum":0}}},"maxItems":100000},"source_ref":{},"limit":{"type":"integer","minimum":0,"maximum":100000,"default":256},"terms":{"type":"array","items":{"type":"string","minLength":1,"maxLength":4096},"maxItems":10000}}}),
                 mutation_class: None,
                 required_capability: None,
             },

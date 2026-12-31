@@ -1,80 +1,216 @@
 {
-  "schema_version": "1",
-  "name": "ga-ttt",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "gr",
-  "version": "1.0.0",
-  "description": "Reference GA-TTT rotor organelle (ALGOS ga_ttt_rotor.py port)",
   "contracts": [
     {
-      "op": "product",
       "description": "Geometric/outer product + reverse",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "a": {
+            "additionalProperties": false,
+            "properties": {
+              "components": {
+                "maxItems": 4096,
+                "type": "array"
+              },
+              "n": {
+                "maximum": 64,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "n",
+              "components"
+            ],
+            "type": "object"
+          },
+          "b": {
+            "additionalProperties": false,
+            "properties": {
+              "components": {
+                "maxItems": 4096,
+                "type": "array"
+              },
+              "n": {
+                "maximum": 64,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "n",
+              "components"
+            ],
+            "type": "object"
+          }
+        },
         "required": [
           "a",
           "b"
         ],
         "type": "object"
-      }
+      },
+      "op": "product"
     },
     {
-      "op": "apply_rotor",
       "description": "Rotor sandwich on vector",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "R": {
+            "additionalProperties": false,
+            "properties": {
+              "components": {
+                "maxItems": 4096,
+                "type": "array"
+              },
+              "n": {
+                "maximum": 64,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "n",
+              "components"
+            ],
+            "type": "object"
+          },
+          "x": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 64,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
         "required": [
           "R",
           "x"
         ],
         "type": "object"
-      }
+      },
+      "op": "apply_rotor"
     },
     {
-      "op": "forward",
       "description": "One hybrid TTT-GA step",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "R": {
+            "type": "object"
+          },
+          "W": {
+            "maxItems": 512,
+            "type": "array"
+          },
+          "eta_r": {
+            "default": 0.001,
+            "minimum": 0,
+            "type": "number"
+          },
+          "eta_w": {
+            "default": 0.01,
+            "minimum": 0,
+            "type": "number"
+          },
+          "x": {
+            "maxItems": 512,
+            "type": "array"
+          }
+        },
         "required": [
           "W",
           "R",
           "x"
         ],
         "type": "object"
-      }
+      },
+      "op": "forward"
     },
     {
-      "op": "hybrid",
       "description": "Sequence hybrid with supplied W0/R0",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "R0": {
+            "type": "object"
+          },
+          "W0": {
+            "maxItems": 512,
+            "type": "array"
+          },
+          "eta_r": {
+            "default": 0.001,
+            "minimum": 0,
+            "type": "number"
+          },
+          "eta_w": {
+            "default": 0.01,
+            "minimum": 0,
+            "type": "number"
+          },
+          "gpu_total_mb": {
+            "default": 4096,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "x_seq": {
+            "maxItems": 10000,
+            "type": "array"
+          }
+        },
         "required": [
           "x_seq",
           "W0",
           "R0"
         ],
         "type": "object"
-      }
+      },
+      "op": "hybrid"
     },
     {
-      "op": "residency",
       "description": "Dual-engine residency decision",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "gpu_total_mb": {
+            "default": 4096,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "include_gpu": {
+            "default": true,
+            "type": "boolean"
+          }
+        },
         "required": [],
         "type": "object"
-      }
+      },
+      "op": "residency"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference GA-TTT rotor organelle (ALGOS ga_ttt_rotor.py port)",
+  "name": "ga-ttt",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

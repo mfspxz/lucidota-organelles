@@ -42,9 +42,23 @@ fn clean(s: &str, what: &str) -> Result<(), OrganelleError> {
     if s.trim().is_empty() || s.trim() != s {
         return Err(err(format!("{what} must be non-blank and unpadded")));
     }
-    if s.chars().count() > 4096 || s.chars().any(|c| c.is_control()) {
+    if s.chars().count() > 4096
+        || s.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\u{00ad}'
+                        | '\u{061c}'
+                        | '\u{180e}'
+                        | '\u{200b}'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{feff}'
+                )
+        })
+    {
         return Err(err(format!(
-            "{what} exceeds 4096 chars or contains controls"
+            "{what} exceeds 4096 chars or contains controls/invisibles"
         )));
     }
     Ok(())
@@ -243,6 +257,10 @@ fn sheaf_of(input: &Value) -> Result<Sheaf, OrganelleError> {
         if !seen_nodes.insert(n.clone()) {
             return Err(err("duplicate node"));
         }
+    }
+    // node_dims is schema-required; missing meant a vacuous empty sheaf.
+    if input.get("node_dims").is_none() {
+        return Err(err("node_dims required"));
     }
     if let Some(nd) = input.get("node_dims") {
         let obj = nd
@@ -540,8 +558,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             let mut all_nodes: Vec<String> = adj.keys().cloned().collect();
             all_nodes.sort();
-            let mut seen = std::collections::HashSet::new();
-            let mut edge_list: Vec<(String, String)> = Vec::new();
+            // Adjacency must be symmetric with unique neighbours;
+            // duplicates and one-way edges were silently unioned.
+            let mut directed = std::collections::HashSet::new();
             for u in &all_nodes {
                 for v in str_list(&adj[u])? {
                     clean(&v, "node")?;
@@ -551,6 +570,20 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     if !adj.contains_key(&v) {
                         return Err(err("adj neighbor missing from adj"));
                     }
+                    if !directed.insert((u.clone(), v.clone())) {
+                        return Err(err("duplicate adj neighbour"));
+                    }
+                }
+            }
+            for (u, v) in &directed {
+                if !directed.contains(&(v.clone(), u.clone())) {
+                    return Err(err("adj must be symmetric"));
+                }
+            }
+            let mut seen = std::collections::HashSet::new();
+            let mut edge_list: Vec<(String, String)> = Vec::new();
+            for u in &all_nodes {
+                for v in str_list(&adj[u])? {
                     let key = if u < &v {
                         (u.clone(), v.clone())
                     } else {
@@ -611,28 +644,28 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "coboundary".to_string(),
                 description: "Coboundary operator delta".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["node_dims", "edges", "restrictions"],"properties":{"nodes":{"type":"array","maxItems":100000},"node_dims":{"type":"object"},"edges":{"type":"array","maxItems":100000},"restrictions":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["node_dims", "edges", "restrictions"],"properties":{"nodes":{"type":"array","items":{"type":"string","minLength":1,"maxLength":4096},"maxItems":100000},"node_dims":{"type":"object","additionalProperties":{"type":"integer","minimum":0,"maximum":100000}},"edges":{"type":"array","items":{"type":"array","items":{"type":"string","maxLength":4096},"minItems":2,"maxItems":2},"maxItems":100000},"restrictions":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["edge","src_map","dst_map"],"properties":{"edge":{"type":"array","items":{"type":"string","maxLength":4096},"minItems":2,"maxItems":2},"src_map":{"type":"array"},"dst_map":{"type":"array"}}},"maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "residual".to_string(),
                 description: "Consistency residual delta@s".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["node_dims", "edges", "restrictions"],"properties":{"nodes":{"type":"array","maxItems":100000},"node_dims":{"type":"object"},"edges":{"type":"array","maxItems":100000},"restrictions":{"type":"array","maxItems":100000},"sections":{"type":"object"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["node_dims", "edges", "restrictions"],"properties":{"nodes":{"type":"array","items":{"type":"string","minLength":1,"maxLength":4096},"maxItems":100000},"node_dims":{"type":"object","additionalProperties":{"type":"integer","minimum":0,"maximum":100000}},"edges":{"type":"array","items":{"type":"array","items":{"type":"string","maxLength":4096},"minItems":2,"maxItems":2},"maxItems":100000},"restrictions":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["edge","src_map","dst_map"],"properties":{"edge":{"type":"array","items":{"type":"string","maxLength":4096},"minItems":2,"maxItems":2},"src_map":{"type":"array"},"dst_map":{"type":"array"}}},"maxItems":100000},"sections":{"type":"object","additionalProperties":{"type":"array","items":{"type":"number"}}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "inconsistency".to_string(),
                 description: "Global inconsistency + inconsistent edges".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["node_dims", "edges", "restrictions"],"properties":{"nodes":{"type":"array","maxItems":100000},"node_dims":{"type":"object"},"edges":{"type":"array","maxItems":100000},"restrictions":{"type":"array","maxItems":100000},"sections":{"type":"object"},"tol":{"type":"number","minimum":0}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["node_dims", "edges", "restrictions"],"properties":{"nodes":{"type":"array","items":{"type":"string","minLength":1,"maxLength":4096},"maxItems":100000},"node_dims":{"type":"object","additionalProperties":{"type":"integer","minimum":0,"maximum":100000}},"edges":{"type":"array","items":{"type":"array","items":{"type":"string","maxLength":4096},"minItems":2,"maxItems":2},"maxItems":100000},"restrictions":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["edge","src_map","dst_map"],"properties":{"edge":{"type":"array","items":{"type":"string","maxLength":4096},"minItems":2,"maxItems":2},"src_map":{"type":"array"},"dst_map":{"type":"array"}}},"maxItems":100000},"sections":{"type":"object","additionalProperties":{"type":"array","items":{"type":"number"}}},"tol":{"type":"number","minimum":0,"default":1e-9}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "identity".to_string(),
                 description: "Identity sheaf from adjacency".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["adj", "dim"],"properties":{"adj":{"type":"object"},"dim":{"type":"integer","minimum":0,"maximum":1024}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["adj", "dim"],"properties":{"adj":{"type":"object","additionalProperties":{"type":"array","items":{"type":"string","maxLength":4096}}},"dim":{"type":"integer","minimum":0,"maximum":1024}}}),
                 mutation_class: None,
                 required_capability: None,
             },

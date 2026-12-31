@@ -1,78 +1,205 @@
 {
-  "schema_version": "1",
-  "name": "indy-vector",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "iv",
-  "version": "1.0.0",
-  "description": "Reference INDY learning vector organelle (ALGOS indy_learning_vector.py port)",
   "contracts": [
     {
-      "op": "tokenize",
       "description": "Whitespace tokens with char spans",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "maxLength": 1000000,
+            "type": "string"
+          }
+        },
         "required": [
           "text"
         ],
         "type": "object"
-      }
+      },
+      "op": "tokenize"
     },
     {
-      "op": "chunk",
       "description": "Chunk text by tokens with sha256 ids",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "max_tokens": {
+            "default": 500,
+            "maximum": 1000000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "overlap_tokens": {
+            "default": 0,
+            "maximum": 1000000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source_ref": {},
+          "text": {
+            "maxLength": 1000000,
+            "type": "string"
+          }
+        },
         "required": [
           "text"
         ],
         "type": "object"
-      }
+      },
+      "op": "chunk"
     },
     {
-      "op": "ontology_hits",
       "description": "GO term hits in text",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "terms": {
+            "items": {
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 10000,
+            "type": "array"
+          },
+          "text": {
+            "maxLength": 1000000,
+            "type": "string"
+          }
+        },
         "required": [
           "text"
         ],
         "type": "object"
-      }
+      },
+      "op": "ontology_hits"
     },
     {
-      "op": "learning_vector",
       "description": "Build learning vector from chunks",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "chunks": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "chunk_id": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "chunk_index": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "text": {
+                  "maxLength": 1000000,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "chunk_id",
+                "text"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "source_ref": {},
+          "terms": {
+            "items": {
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 10000,
+            "type": "array"
+          }
+        },
         "required": [
-          "chunks",
-          "source_ref"
+          "chunks"
         ],
         "type": "object"
-      }
+      },
+      "op": "learning_vector"
     },
     {
-      "op": "lora_rows",
       "description": "LoRA rows from chunks",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "chunks": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "chunk_id": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "chunk_index": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "text": {
+                  "maxLength": 1000000,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "chunk_id",
+                "text"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "limit": {
+            "default": 256,
+            "maximum": 100000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source_ref": {},
+          "terms": {
+            "items": {
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 10000,
+            "type": "array"
+          }
+        },
         "required": [
-          "chunks",
-          "source_ref"
+          "chunks"
         ],
         "type": "object"
-      }
+      },
+      "op": "lora_rows"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference INDY learning vector organelle (ALGOS indy_learning_vector.py port)",
+  "name": "indy-vector",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

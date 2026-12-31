@@ -1,113 +1,306 @@
 {
-  "schema_version": "1",
-  "name": "perceptual-rbf",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "pb",
-  "version": "1.0.0",
-  "description": "Reference perceptual RBF kernel organelle (ALGOS perceptual_rbf_kernel.py port)",
   "contracts": [
     {
-      "op": "signal_scores",
       "description": "Signal/noise scores",
       "input_schema": {
-        "required": [
-          "size"
-        ],
+        "additionalProperties": false,
+        "properties": {
+          "data": {
+            "maxLength": 1000000,
+            "type": "string"
+          },
+          "keyword_hits": {
+            "maximum": 1000000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mime": {
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "size": {
+            "maximum": 1000000000000000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "status_code": {
+            "maximum": 999,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "structural_links": {
+            "maximum": 1000000,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [],
         "type": "object"
-      }
+      },
+      "op": "signal_scores"
     },
     {
-      "op": "phash",
       "description": "Perceptual hash of values",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "values": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 64,
+            "type": "array"
+          }
+        },
         "required": [
           "values"
         ],
         "type": "object"
-      }
+      },
+      "op": "phash"
     },
     {
-      "op": "hamming",
       "description": "Hamming distance",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "a": {},
+          "b": {}
+        },
         "required": [
           "a",
           "b"
         ],
         "type": "object"
-      }
+      },
+      "op": "hamming"
     },
     {
-      "op": "kernel",
       "description": "Combined euclidean+hamming kernel",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "bits": {
+            "default": 64,
+            "maximum": 128,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "epsilon_e": {
+            "default": 1.0,
+            "minimum": 0,
+            "type": "number"
+          },
+          "epsilon_h": {
+            "default": 1.0,
+            "minimum": 0,
+            "type": "number"
+          },
+          "hs": {
+            "maxItems": 512,
+            "type": "array"
+          },
+          "xs": {
+            "maxItems": 512,
+            "type": "array"
+          }
+        },
         "required": [
           "xs",
           "hs"
         ],
         "type": "object"
-      }
+      },
+      "op": "kernel"
     },
     {
-      "op": "solve_linear",
       "description": "Gauss-Jordan solve",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "A": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 512,
+              "type": "array"
+            },
+            "maxItems": 512,
+            "type": "array"
+          },
+          "b": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 512,
+            "type": "array"
+          }
+        },
         "required": [
           "A",
           "b"
         ],
         "type": "object"
-      }
+      },
+      "op": "solve_linear"
     },
     {
-      "op": "fit_predict",
       "description": "Fit hybrid surrogate + predict",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "epsilon_e": {
+            "default": 1.0,
+            "minimum": 0,
+            "type": "number"
+          },
+          "epsilon_h": {
+            "default": 1.0,
+            "minimum": 0,
+            "type": "number"
+          },
+          "h": {},
+          "points": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 64,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 512,
+            "type": "array"
+          },
+          "ridge": {
+            "default": 1e-09,
+            "minimum": 0,
+            "type": "number"
+          },
+          "values": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 512,
+            "type": "array"
+          },
+          "x": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 64,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
         "required": [
           "points",
           "values",
-          "x",
-          "h"
+          "x"
         ],
         "type": "object"
-      }
+      },
+      "op": "fit_predict"
     },
     {
-      "op": "decide",
       "description": "hybrid_decide burst/standby/recover",
       "input_schema": {
-        "required": [
-          "size",
-          "observations"
-        ],
+        "additionalProperties": false,
+        "properties": {
+          "data": {
+            "maxLength": 1000000,
+            "type": "string"
+          },
+          "epsilon_e": {
+            "default": 1.0,
+            "minimum": 0,
+            "type": "number"
+          },
+          "epsilon_h": {
+            "default": 1.0,
+            "minimum": 0,
+            "type": "number"
+          },
+          "keyword_hits": {
+            "maximum": 1000000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mime": {
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "ridge": {
+            "default": 1e-09,
+            "minimum": 0,
+            "type": "number"
+          },
+          "size": {
+            "maximum": 1000000000000000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "status_code": {
+            "maximum": 999,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "structural_links": {
+            "maximum": 1000000,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [],
         "type": "object"
-      }
+      },
+      "op": "decide"
     },
     {
-      "op": "cluster_hashes",
       "description": "Cluster byte items by phash",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "max_distance": {
+            "default": 4,
+            "maximum": 128,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
         "required": [
           "items"
         ],
         "type": "object"
-      }
+      },
+      "op": "cluster_hashes"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference perceptual RBF kernel organelle (ALGOS perceptual_rbf_kernel.py port)",
+  "name": "perceptual-rbf",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

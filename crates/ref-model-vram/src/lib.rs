@@ -96,7 +96,21 @@ fn clean_str(s: &str) -> bool {
     !s.trim().is_empty() && s.trim() == s
 }
 fn identity_ok(s: &str) -> bool {
-    clean_str(s) && s.chars().count() <= 4096 && !s.chars().any(|c| c.is_control())
+    clean_str(s)
+        && s.chars().count() <= 4096
+        && !s.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\u{00ad}'
+                        | '\u{061c}'
+                        | '\u{180e}'
+                        | '\u{200b}'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{feff}'
+                )
+        })
 }
 const MAX_MB: i64 = 1_000_000_000_000;
 fn pint(v: &Value, d: i64) -> Result<i64, OrganelleError> {
@@ -531,6 +545,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 None => None,
                 Some(v) => Some(pint(v, 0)?),
             };
+            if gpu_total > 0 && gpu_free.is_some_and(|f| f > gpu_total) {
+                return Err(err("gpu_free_mb exceeds gpu_total_mb"));
+            }
             let eff = if gpu_total > 0 {
                 budget.min(gpu_total)
             } else {
@@ -588,9 +605,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             if emb_req {
                 slots.push(serde_json::json!({
-                    "action": if emb_mb <= max_res {
+                    // Flashing beside resident slots: fitting max_res
+                    // alone overbooked VRAM already in use.
+                    "action": if emb_mb > max_res {
+                        "reject_slot"
+                    } else if emb_mb > remaining {
+                        "defer_embedding"
+                    } else {
                         "flash_embedding_then_evict"
-                    } else { "reject_slot" },
+                    },
                     "artifact_id": embedding_model
                         .unwrap_or_else(|| "embedding-mini".to_string()),
                     "artifact_kind": "embedding_model", "estimated_mb": emb_mb}));
@@ -636,28 +659,28 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "plan".to_string(),
                 description: "VRAM slot plan allow/defer/reject (GPU caller-supplied)".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["payload"],"properties":{"payload":{"type":"object"},"state":{"type":"object"},"manifests":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["payload"],"properties":{"payload":{"type":"object"},"state":{"type":"object"},"manifests":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["adapter_id"],"properties":{"adapter_id":{"type":"string","minLength":1,"maxLength":4096},"expected_vram_mb":{},"hot_swap_ready":{"type":"boolean"},"adapter_gguf_paths":{"type":"array","items":{"type":"string","minLength":1,"maxLength":4096}},"source_sha256":{"type":"string","minLength":1,"maxLength":4096}}},"maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "dual_engine".to_string(),
                 description: "Dual-engine residency envelope".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["payload"],"properties":{"payload":{"type":"object"},"state":{"type":"object"},"manifests":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["payload"],"properties":{"payload":{"type":"object"},"state":{"type":"object"},"manifests":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["adapter_id"],"properties":{"adapter_id":{"type":"string","minLength":1,"maxLength":4096},"expected_vram_mb":{},"hot_swap_ready":{"type":"boolean"},"adapter_gguf_paths":{"type":"array","items":{"type":"string","minLength":1,"maxLength":4096}},"source_sha256":{"type":"string","minLength":1,"maxLength":4096}}},"maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "select_adapters".to_string(),
                 description: "Select adapters from caller-supplied manifests".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["payload", "manifests"],"properties":{"payload":{"type":"object"},"state":{"type":"object"},"manifests":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["payload", "manifests"],"properties":{"payload":{"type":"object"},"state":{"type":"object"},"manifests":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["adapter_id"],"properties":{"adapter_id":{"type":"string","minLength":1,"maxLength":4096},"expected_vram_mb":{},"hot_swap_ready":{"type":"boolean"},"adapter_gguf_paths":{"type":"array","items":{"type":"string","minLength":1,"maxLength":4096}},"source_sha256":{"type":"string","minLength":1,"maxLength":4096}}},"maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "token_ceiling".to_string(),
                 description: "LoRA context token ceiling".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["payload"],"properties":{"payload":{"type":"object"},"state":{"type":"object"},"manifests":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["payload"],"properties":{"payload":{"type":"object"},"state":{"type":"object"},"manifests":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["adapter_id"],"properties":{"adapter_id":{"type":"string","minLength":1,"maxLength":4096},"expected_vram_mb":{},"hot_swap_ready":{"type":"boolean"},"adapter_gguf_paths":{"type":"array","items":{"type":"string","minLength":1,"maxLength":4096}},"source_sha256":{"type":"string","minLength":1,"maxLength":4096}}},"maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },

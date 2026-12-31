@@ -1,77 +1,178 @@
 {
-  "schema_version": "1",
-  "name": "krampus-chrono",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "kh",
-  "version": "1.0.0",
-  "description": "Reference Krampus chrono date extraction organelle (ALGOS krampus_chrono.py port)",
   "contracts": [
     {
-      "op": "parse",
       "description": "Parse loose datetime to UTC epoch/iso",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "raw": {
+            "maxLength": 4096,
+            "type": "string"
+          }
+        },
         "required": [
           "raw"
         ],
         "type": "object"
-      }
+      },
+      "op": "parse"
     },
     {
-      "op": "candidates",
       "description": "Date candidates from path+text (OS times supplied)",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "birthtime": {
+            "maximum": 253402300800,
+            "minimum": 0,
+            "type": "number"
+          },
+          "mtime": {
+            "maximum": 253402300800,
+            "minimum": 0,
+            "type": "number"
+          },
+          "path": {
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "text": {
+            "maxLength": 1000000,
+            "type": "string"
+          }
+        },
         "required": [
           "path"
         ],
         "type": "object"
-      }
+      },
+      "op": "candidates"
     },
     {
-      "op": "file_date",
       "description": "Best date candidate by priority then earliest",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "birthtime": {
+            "maximum": 253402300800,
+            "minimum": 0,
+            "type": "number"
+          },
+          "mtime": {
+            "maximum": 253402300800,
+            "minimum": 0,
+            "type": "number"
+          },
+          "path": {
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "text": {
+            "maxLength": 1000000,
+            "type": "string"
+          }
+        },
         "required": [
           "path"
         ],
         "type": "object"
-      }
+      },
+      "op": "file_date"
     },
     {
-      "op": "circadian",
       "description": "Normalized circadian activity curve",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "bins": {
+            "default": 48,
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "sigma": {
+            "default": 1.35,
+            "minimum": 0,
+            "type": "number"
+          },
+          "timestamps": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
           "timestamps"
         ],
         "type": "object"
-      }
+      },
+      "op": "circadian"
     },
     {
-      "op": "circadian_match",
       "description": "Circadian match metrics",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "a_times": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "b_times": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "bins": {
+            "default": 48,
+            "maximum": 100000,
+            "minimum": 2,
+            "type": "integer"
+          },
+          "dead_quantile": {
+            "default": 0.3,
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          }
+        },
         "required": [
           "a_times",
           "b_times"
         ],
         "type": "object"
-      }
+      },
+      "op": "circadian_match"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference Krampus chrono date extraction organelle (ALGOS krampus_chrono.py port)",
+  "name": "krampus-chrono",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

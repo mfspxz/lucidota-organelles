@@ -179,13 +179,30 @@ fn parse_loose(raw: &str) -> Option<f64> {
     if text.is_empty() {
         return None;
     }
-    if let Some(c) = month_name_re().captures(&text) {
+    // Anchored: parse is whole-string; embedded month dates are for
+    // candidates() text search, which passes the matched substring.
+    // Ordinal suffix must agree with the day (Jan 5st is not a date).
+    let month_full = regex::Regex::new(
+        r"(?i)^(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+([0-3]?\d)(st|nd|rd|th)?,?\s+((?:20|19)\d{2})$",
+    )
+    .unwrap();
+    if let Some(c) = month_full.captures(&text) {
+        let day: i64 = c[2].parse().unwrap_or(0);
+        let want = match day {
+            1 | 21 | 31 => "st",
+            2 | 22 => "nd",
+            3 | 23 => "rd",
+            _ => "th",
+        };
+        if c.get(3).is_some_and(|s| s.as_str().to_lowercase() != want) {
+            return None;
+        }
         let months = [
             "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
         ];
         let mname = c[1].to_lowercase();
         let m = months.iter().position(|&x| x == &mname[..3])? as i64 + 1;
-        let (y, d) = (c[3].parse::<i64>().ok()?, c[2].parse::<i64>().ok()?);
+        let (y, d) = (c[4].parse::<i64>().ok()?, c[2].parse::<i64>().ok()?);
         if !valid_date(y, m, d) {
             return None;
         }
@@ -258,6 +275,10 @@ fn parse_loose(raw: &str) -> Option<f64> {
         .unwrap_or(0.0);
     let mut epoch =
         days_from_civil(y, mo, d) as f64 * 86400.0 + (hh * 3600 + mm * 60 + ss) as f64 + frac;
+    if cap.get(8).is_some() && cap.get(4).is_none() {
+        // Offset/Z on a date-only value is not an instant.
+        return None;
+    }
     if let Some(off) = cap.get(8) {
         let o = off.as_str();
         if o != "Z" {
@@ -517,8 +538,23 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "candidates" | "file_date" => {
             check_fields(input, &["path", "text", "mtime", "birthtime"])?;
             let path = text_of(input, "path")?;
-            if path.len() > 4096 || path.chars().any(|ch| ch.is_control()) {
-                return Err(err("path too long or contains controls"));
+            if path.len() > 4096
+                || path.chars().any(|ch| {
+                    ch.is_control()
+                        || matches!(
+                            ch,
+                            '\u{00ad}'
+                                | '\u{061c}'
+                                | '\u{180e}'
+                                | '\u{200b}'
+                                | '\u{200e}'
+                                | '\u{200f}'
+                                | '\u{202a}'
+                                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
+                        )
+                })
+            {
+                return Err(err("path too long or contains controls/invisibles"));
             }
             let mtime = opt_os_time(input, "mtime")?;
             let birthtime = opt_os_time(input, "birthtime")?;
@@ -564,6 +600,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "circadian_match" => {
             check_fields(input, &["a_times", "b_times", "bins", "dead_quantile"])?;
             let bins = opt_bins(input)?;
+            if bins < 2 {
+                return Err(err("bins must be >= 2 for circadian_match"));
+            }
             let dq = num_or(input, "dead_quantile", 0.30)?;
             if !(0.0..=1.0).contains(&dq) {
                 return Err(err("dead_quantile must be in [0, 1]"));
@@ -646,28 +685,28 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "candidates".to_string(),
                 description: "Date candidates from path+text (OS times supplied)".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["path"],"properties":{"path":{"type":"string","maxLength":4096},"text":{"type":"string","maxLength":1000000},"mtime":{"type":"number"},"birthtime":{"type":"number"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["path"],"properties":{"path":{"type":"string","maxLength":4096},"text":{"type":"string","maxLength":1000000},"mtime":{"type":"number","minimum":0,"maximum":253402300800i64},"birthtime":{"type":"number","minimum":0,"maximum":253402300800i64}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "file_date".to_string(),
                 description: "Best date candidate by priority then earliest".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["path"],"properties":{"path":{"type":"string","maxLength":4096},"text":{"type":"string","maxLength":1000000},"mtime":{"type":"number"},"birthtime":{"type":"number"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["path"],"properties":{"path":{"type":"string","maxLength":4096},"text":{"type":"string","maxLength":1000000},"mtime":{"type":"number","minimum":0,"maximum":253402300800i64},"birthtime":{"type":"number","minimum":0,"maximum":253402300800i64}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "circadian".to_string(),
                 description: "Normalized circadian activity curve".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["timestamps"],"properties":{"timestamps":{"type":"array","maxItems":100000},"bins":{"type":"integer","minimum":0,"maximum":100000},"sigma":{"type":"number"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["timestamps"],"properties":{"timestamps":{"type":"array","items":{"type":"number"},"maxItems":100000},"bins":{"type":"integer","minimum":1,"maximum":100000,"default":48},"sigma":{"type":"number","minimum":0,"default":1.35}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "circadian_match".to_string(),
                 description: "Circadian match metrics".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a_times","b_times"],"properties":{"a_times":{"type":"array","maxItems":100000},"b_times":{"type":"array","maxItems":100000},"bins":{"type":"integer","minimum":0,"maximum":100000},"dead_quantile":{"type":"number"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a_times","b_times"],"properties":{"a_times":{"type":"array","items":{"type":"number"},"minItems":1,"maxItems":100000},"b_times":{"type":"array","items":{"type":"number"},"minItems":1,"maxItems":100000},"bins":{"type":"integer","minimum":2,"maximum":100000,"default":48},"dead_quantile":{"type":"number","minimum":0,"maximum":1,"default":0.3}}}),
                 mutation_class: None,
                 required_capability: None,
             },

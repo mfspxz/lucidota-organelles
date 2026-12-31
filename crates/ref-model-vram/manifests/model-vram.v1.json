@@ -1,67 +1,243 @@
 {
-  "schema_version": "1",
-  "name": "model-vram",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "vm",
-  "version": "1.0.0",
-  "description": "Reference model VRAM LoRA preemption planner kernels (model_vram_scheduler.py port)",
   "contracts": [
     {
-      "op": "plan",
       "description": "VRAM slot plan allow/defer/reject (GPU caller-supplied)",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "manifests": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "adapter_gguf_paths": {
+                  "items": {
+                    "maxLength": 4096,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "adapter_id": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "expected_vram_mb": {},
+                "hot_swap_ready": {
+                  "type": "boolean"
+                },
+                "source_sha256": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "adapter_id"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "payload": {
+            "type": "object"
+          },
+          "state": {
+            "type": "object"
+          }
+        },
         "required": [
           "payload"
         ],
         "type": "object"
-      }
+      },
+      "op": "plan"
     },
     {
-      "op": "dual_engine",
       "description": "Dual-engine residency envelope",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "manifests": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "adapter_gguf_paths": {
+                  "items": {
+                    "maxLength": 4096,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "adapter_id": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "expected_vram_mb": {},
+                "hot_swap_ready": {
+                  "type": "boolean"
+                },
+                "source_sha256": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "adapter_id"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "payload": {
+            "type": "object"
+          },
+          "state": {
+            "type": "object"
+          }
+        },
         "required": [
           "payload"
         ],
         "type": "object"
-      }
+      },
+      "op": "dual_engine"
     },
     {
-      "op": "select_adapters",
       "description": "Select adapters from caller-supplied manifests",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "manifests": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "adapter_gguf_paths": {
+                  "items": {
+                    "maxLength": 4096,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "adapter_id": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "expected_vram_mb": {},
+                "hot_swap_ready": {
+                  "type": "boolean"
+                },
+                "source_sha256": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "adapter_id"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "payload": {
+            "type": "object"
+          },
+          "state": {
+            "type": "object"
+          }
+        },
         "required": [
           "payload",
           "manifests"
         ],
         "type": "object"
-      }
+      },
+      "op": "select_adapters"
     },
     {
-      "op": "token_ceiling",
       "description": "LoRA context token ceiling",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "manifests": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "adapter_gguf_paths": {
+                  "items": {
+                    "maxLength": 4096,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "adapter_id": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "expected_vram_mb": {},
+                "hot_swap_ready": {
+                  "type": "boolean"
+                },
+                "source_sha256": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "adapter_id"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "payload": {
+            "type": "object"
+          },
+          "state": {
+            "type": "object"
+          }
+        },
         "required": [
           "payload"
         ],
         "type": "object"
-      }
+      },
+      "op": "token_ceiling"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference model VRAM LoRA preemption planner kernels (model_vram_scheduler.py port)",
+  "name": "model-vram",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

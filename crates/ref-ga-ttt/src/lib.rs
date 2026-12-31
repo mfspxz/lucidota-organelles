@@ -117,8 +117,26 @@ fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
 }
 #[allow(dead_code)]
 fn matvec(w: &[Vec<f64>], x: &[f64]) -> Vec<f64> {
+    // Scaled dot: products can overflow individually while the true
+    // sum cancels to finite (1e308*2 + 1e308*(-2) = 0, not NaN).
     w.iter()
-        .map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum())
+        .map(|row| {
+            let direct: f64 = row.iter().zip(x).map(|(a, b)| a * b).sum();
+            if direct.is_finite() {
+                return direct;
+            }
+            let ma = row.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            let mb = x.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            if ma == 0.0 || mb == 0.0 {
+                return direct;
+            }
+            let scaled: f64 = row.iter().zip(x).map(|(a, b)| (a / ma) * (b / mb)).sum();
+            if scaled == 0.0 {
+                0.0
+            } else {
+                scaled * ma * mb
+            }
+        })
         .collect()
 }
 #[allow(dead_code)]
@@ -209,9 +227,9 @@ fn mv_parse(v: &Value) -> Result<(Mv, i64), OrganelleError> {
             return Err(err("blade indices must be strictly increasing in [0, n)"));
         }
         let coef = exact_f64(&pair[1]).ok_or_else(|| err("coef finite number"))?;
-        if coef.abs() > 1e-15 {
-            terms.entry(blade).or_default().push(coef);
-        }
+        // Sum duplicates before the clean threshold: many tiny coefs
+        // can total above it (single tiny still dropped by mv_clean).
+        terms.entry(blade).or_default().push(coef);
     }
     // Scaled duplicate sum: cancellation can keep the total finite even
     // when partial sums overflow.
@@ -393,7 +411,13 @@ fn forward(w: &[Vec<f64>], r: &Mv, x: &[f64], eta_w: f64, eta_r: f64) -> (Vec<Ve
             vec_mv(&x_rot, d_out as i64),
         )
     };
-    let biv = mv_outer(&x_mv, &res_mv);
+    // Project the bivector onto Cl(len(x)): residual components beyond
+    // the rotor dimension otherwise emit blades with index >= n in an
+    // n-dimensional rotor (its own parser rejects them).
+    let biv: Mv = mv_outer(&x_mv, &res_mv)
+        .into_iter()
+        .filter(|(blade, _)| blade.iter().all(|i| (*i as usize) < x_rot.len()))
+        .collect();
     let mut r_new = mv_add(r, &mv_neg(&mv_scale(&mv_mul(&biv, r), eta_r)));
     let norm_sq = mv_scalar(&mv_mul(&r_new, &mv_reverse(&r_new)));
     if norm_sq.is_finite() && norm_sq > 0.0 {
@@ -584,35 +608,35 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "product".to_string(),
                 description: "Geometric/outer product + reverse".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a", "b"],"properties":{"a":{"type":"object"},"b":{"type":"object"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a", "b"],"properties":{"a":{"type":"object","additionalProperties":false,"required":["n","components"],"properties":{"n":{"type":"integer","minimum":0,"maximum":64},"components":{"type":"array","maxItems":4096}}},"b":{"type":"object","additionalProperties":false,"required":["n","components"],"properties":{"n":{"type":"integer","minimum":0,"maximum":64},"components":{"type":"array","maxItems":4096}}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "apply_rotor".to_string(),
                 description: "Rotor sandwich on vector".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["R", "x"],"properties":{"R":{"type":"object"},"x":{"type":"array","maxItems":64}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["R", "x"],"properties":{"R":{"type":"object","additionalProperties":false,"required":["n","components"],"properties":{"n":{"type":"integer","minimum":0,"maximum":64},"components":{"type":"array","maxItems":4096}}},"x":{"type":"array","items":{"type":"number"},"minItems":1,"maxItems":64}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "forward".to_string(),
                 description: "One hybrid TTT-GA step".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["W", "R", "x"],"properties":{"W":{"type":"array","maxItems":512},"R":{"type":"object"},"x":{"type":"array","maxItems":512},"eta_w":{"type":"number","minimum":0},"eta_r":{"type":"number","minimum":0}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["W", "R", "x"],"properties":{"W":{"type":"array","maxItems":512},"R":{"type":"object"},"x":{"type":"array","maxItems":512},"eta_w":{"type":"number","minimum":0,"default":0.01},"eta_r":{"type":"number","minimum":0,"default":0.001}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "hybrid".to_string(),
                 description: "Sequence hybrid with supplied W0/R0".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x_seq", "W0", "R0"],"properties":{"x_seq":{"type":"array","maxItems":10000},"W0":{"type":"array","maxItems":512},"R0":{"type":"object"},"eta_w":{"type":"number","minimum":0},"eta_r":{"type":"number","minimum":0},"gpu_total_mb":{"type":"integer","minimum":0}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x_seq", "W0", "R0"],"properties":{"x_seq":{"type":"array","maxItems":10000},"W0":{"type":"array","maxItems":512},"R0":{"type":"object"},"eta_w":{"type":"number","minimum":0,"default":0.01},"eta_r":{"type":"number","minimum":0,"default":0.001},"gpu_total_mb":{"type":"integer","minimum":0,"default":4096}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "residency".to_string(),
                 description: "Dual-engine residency decision".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{"gpu_total_mb":{"type":"integer","minimum":0},"include_gpu":{"type":"boolean"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{"gpu_total_mb":{"type":"integer","minimum":0,"default":4096},"include_gpu":{"type":"boolean","default":true}}}),
                 mutation_class: None,
                 required_capability: None,
             },

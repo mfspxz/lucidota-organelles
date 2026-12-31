@@ -1,75 +1,303 @@
 {
-  "schema_version": "1",
-  "name": "sheaf-cohomology",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "sc",
-  "version": "1.0.0",
-  "description": "Reference sheaf cohomology organelle (ALGOS sheaf_cohomology.py port)",
   "contracts": [
     {
-      "op": "coboundary",
       "description": "Coboundary operator delta",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "edges": {
+            "items": {
+              "items": {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "node_dims": {
+            "additionalProperties": {
+              "maximum": 100000,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "object"
+          },
+          "nodes": {
+            "items": {
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "restrictions": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "dst_map": {
+                  "type": "array"
+                },
+                "edge": {
+                  "items": {
+                    "maxLength": 4096,
+                    "type": "string"
+                  },
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "type": "array"
+                },
+                "src_map": {
+                  "type": "array"
+                }
+              },
+              "required": [
+                "edge",
+                "src_map",
+                "dst_map"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
           "node_dims",
           "edges",
           "restrictions"
         ],
         "type": "object"
-      }
+      },
+      "op": "coboundary"
     },
     {
-      "op": "residual",
       "description": "Consistency residual delta@s",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "edges": {
+            "items": {
+              "items": {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "node_dims": {
+            "additionalProperties": {
+              "maximum": 100000,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "object"
+          },
+          "nodes": {
+            "items": {
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "restrictions": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "dst_map": {
+                  "type": "array"
+                },
+                "edge": {
+                  "items": {
+                    "maxLength": 4096,
+                    "type": "string"
+                  },
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "type": "array"
+                },
+                "src_map": {
+                  "type": "array"
+                }
+              },
+              "required": [
+                "edge",
+                "src_map",
+                "dst_map"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "sections": {
+            "additionalProperties": {
+              "items": {
+                "type": "number"
+              },
+              "type": "array"
+            },
+            "type": "object"
+          }
+        },
         "required": [
           "node_dims",
           "edges",
-          "restrictions",
-          "sections"
+          "restrictions"
         ],
         "type": "object"
-      }
+      },
+      "op": "residual"
     },
     {
-      "op": "inconsistency",
       "description": "Global inconsistency + inconsistent edges",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "edges": {
+            "items": {
+              "items": {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "node_dims": {
+            "additionalProperties": {
+              "maximum": 100000,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "object"
+          },
+          "nodes": {
+            "items": {
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "restrictions": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "dst_map": {
+                  "type": "array"
+                },
+                "edge": {
+                  "items": {
+                    "maxLength": 4096,
+                    "type": "string"
+                  },
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "type": "array"
+                },
+                "src_map": {
+                  "type": "array"
+                }
+              },
+              "required": [
+                "edge",
+                "src_map",
+                "dst_map"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "sections": {
+            "additionalProperties": {
+              "items": {
+                "type": "number"
+              },
+              "type": "array"
+            },
+            "type": "object"
+          },
+          "tol": {
+            "default": 1e-09,
+            "minimum": 0,
+            "type": "number"
+          }
+        },
         "required": [
           "node_dims",
           "edges",
-          "restrictions",
-          "sections"
+          "restrictions"
         ],
         "type": "object"
-      }
+      },
+      "op": "inconsistency"
     },
     {
-      "op": "identity",
       "description": "Identity sheaf from adjacency",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "adj": {
+            "additionalProperties": {
+              "items": {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "type": "object"
+          },
+          "dim": {
+            "maximum": 1024,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
         "required": [
           "adj",
           "dim"
         ],
         "type": "object"
-      }
+      },
+      "op": "identity"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference sheaf cohomology organelle (ALGOS sheaf_cohomology.py port)",
+  "name": "sheaf-cohomology",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

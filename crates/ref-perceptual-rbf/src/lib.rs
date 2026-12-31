@@ -151,6 +151,25 @@ fn opt_int(
             .ok_or_else(|| err(format!("{key} must be an integer in [{lo}, {hi}]"))),
     }
 }
+fn canonical_identity(s: &str) -> bool {
+    // Bidi/invisible lookalikes passed controls-only identity checks.
+    !s.trim().is_empty()
+        && s.trim() == s
+        && s.chars().count() <= 4096
+        && !s.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\u{00ad}'
+                        | '\u{061c}'
+                        | '\u{180e}'
+                        | '\u{200b}'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{feff}'
+                )
+        })
+}
 fn signal_scores(
     size: i64,
     status: Option<i64>,
@@ -224,6 +243,12 @@ fn euclidean(a: &[f64], b: &[f64]) -> Result<f64, OrganelleError> {
     }
     Ok(d)
 }
+fn rbf_exponent(ee: f64, eu: f64, eh: f64, ham: f64) -> f64 {
+    // (sqrt(ee)*eu)^2: ee*eu underflows for subnormal ee at huge eu
+    // although the true exponent is enormous (kernel must be 0).
+    let t = ee.sqrt() * eu;
+    -(t * t) - eh * ham * ham
+}
 fn kernel(
     xs: &[Vec<f64>],
     hs: &[u128],
@@ -248,8 +273,7 @@ fn kernel(
                 .map(|(j, xj)| {
                     let eu = euclidean_raw(xi, xj)?;
                     let ham = (hs[i] ^ hs[j]).count_ones() as f64 / bits;
-                    let te = if ee == 0.0 { 0.0 } else { ee * eu * eu };
-                    Ok((-te - eh * ham * ham).exp())
+                    Ok(rbf_exponent(ee, eu, eh, ham).exp())
                 })
                 .collect()
         })
@@ -272,7 +296,18 @@ fn solve_linear(a: &[Vec<f64>], b: &[f64]) -> Result<Vec<f64>, OrganelleError> {
             r
         })
         .collect();
-    let scale = a.iter().flatten().fold(0.0f64, |acc, v| acc.max(v.abs()));
+    // Row equilibration: a global-scale pivot threshold called the
+    // well-conditioned diag(1, 1e-13) singular. Scale each row (incl.
+    // b) by its max |A| entry first; singular rows stay singular.
+    for row in m.iter_mut() {
+        let rs = row[..n].iter().fold(0.0f64, |acc, v| acc.max(v.abs()));
+        if rs > 0.0 {
+            for v in row.iter_mut() {
+                *v /= rs;
+            }
+        }
+    }
+    let scale = 1.0;
     for col in 0..n {
         let pivot = (col..n)
             .max_by(|&r1, &r2| {
@@ -348,8 +383,7 @@ fn predict(
     for i in 0..w.len() {
         let eu = euclidean_raw(x, &centers[i])?;
         let ham = (h ^ hs[i]).count_ones() as f64 / 64.0;
-        let te = if ee == 0.0 { 0.0 } else { ee * eu * eu };
-        s += w[i] * (-te - eh * ham * ham).exp();
+        s += w[i] * rbf_exponent(ee, eu, eh, ham).exp();
     }
     Ok(s)
 }
@@ -432,9 +466,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 None => String::new(),
                 Some(v) => v
                     .as_str()
-                    .filter(|s| s.len() <= 4096 && !s.chars().any(|ch| ch.is_control()))
+                    .filter(|s| s.is_empty() || canonical_identity(s))
                     .map(String::from)
-                    .ok_or_else(|| err("mime must be a string <=4096 without controls"))?,
+                    .ok_or_else(|| err("mime must be a canonical identity string"))?,
             };
             let (signal, noise) = signal_scores(
                 size,
@@ -485,7 +519,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .iter()
                 .map(u128_of)
                 .collect::<Result<_, _>>()?;
-            let bits = opt_int(input, "bits", 64, 1, 128)? as f64;
+            let bits = opt_int(input, "bits", 64, 1, 128)?;
+            if bits < 128 && hs.iter().any(|h| *h >= (1u128 << bits)) {
+                return Err(err("hs wider than declared bits"));
+            }
+            let bits = bits as f64;
             Ok(serde_json::json!({"kernel": kernel(&matrix(&input["xs"])?,
                 &hs, ee, eh, bits)?}))
         }
@@ -567,14 +605,14 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "signal_scores".to_string(),
                 description: "Signal/noise scores".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{"size":{"type":"integer","minimum":0},"data":{"type":"string","maxLength":1000000},"status_code":{"type":"integer","minimum":0,"maximum":999},"mime":{"type":"string","maxLength":4096},"keyword_hits":{"type":"integer","minimum":0},"structural_links":{"type":"integer","minimum":0}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{"size":{"type":"integer","minimum":0,"maximum":1000000000000000i64},"data":{"type":"string","maxLength":1000000},"status_code":{"type":"integer","minimum":0,"maximum":999},"mime":{"type":"string","maxLength":4096},"keyword_hits":{"type":"integer","minimum":0,"maximum":1000000},"structural_links":{"type":"integer","minimum":0,"maximum":1000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "phash".to_string(),
                 description: "Perceptual hash of values".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["values"],"properties":{"values":{"type":"array","maxItems":64}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["values"],"properties":{"values":{"type":"array","items":{"type":"number"},"maxItems":64}}}),
                 mutation_class: None,
                 required_capability: None,
             },
@@ -588,35 +626,35 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "kernel".to_string(),
                 description: "Combined euclidean+hamming kernel".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["xs","hs"],"properties":{"xs":{"type":"array","maxItems":512},"hs":{"type":"array","maxItems":512},"epsilon_e":{"type":"number"},"epsilon_h":{"type":"number"},"bits":{"type":"integer","minimum":1,"maximum":128}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["xs","hs"],"properties":{"xs":{"type":"array","maxItems":512},"hs":{"type":"array","maxItems":512},"epsilon_e":{"type":"number","minimum":0,"default":1.0},"epsilon_h":{"type":"number","minimum":0,"default":1.0},"bits":{"type":"integer","minimum":1,"maximum":128,"default":64}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "solve_linear".to_string(),
                 description: "Gauss-Jordan solve".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["A","b"],"properties":{"A":{"type":"array","maxItems":512},"b":{"type":"array","maxItems":512}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["A","b"],"properties":{"A":{"type":"array","items":{"type":"array","items":{"type":"number"},"maxItems":512},"maxItems":512},"b":{"type":"array","items":{"type":"number"},"maxItems":512}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "fit_predict".to_string(),
                 description: "Fit hybrid surrogate + predict".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["points","values","x"],"properties":{"points":{"type":"array","maxItems":512},"values":{"type":"array","maxItems":512},"x":{"type":"array","maxItems":64},"h":{},"epsilon_e":{"type":"number"},"epsilon_h":{"type":"number"},"ridge":{"type":"number"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["points","values","x"],"properties":{"points":{"type":"array","items":{"type":"array","items":{"type":"number"},"minItems":1,"maxItems":64},"maxItems":512},"values":{"type":"array","items":{"type":"number"},"maxItems":512},"x":{"type":"array","items":{"type":"number"},"minItems":1,"maxItems":64},"h":{},"epsilon_e":{"type":"number","minimum":0,"default":1.0},"epsilon_h":{"type":"number","minimum":0,"default":1.0},"ridge":{"type":"number","minimum":0,"default":1e-9}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "decide".to_string(),
                 description: "hybrid_decide burst/standby/recover".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{"size":{"type":"integer","minimum":0},"data":{"type":"string","maxLength":1000000},"status_code":{"type":"integer","minimum":0,"maximum":999},"mime":{"type":"string","maxLength":4096},"keyword_hits":{"type":"integer","minimum":0},"structural_links":{"type":"integer","minimum":0},"epsilon_e":{"type":"number"},"epsilon_h":{"type":"number"},"ridge":{"type":"number"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{"size":{"type":"integer","minimum":0,"maximum":1000000000000000i64},"data":{"type":"string","maxLength":1000000},"status_code":{"type":"integer","minimum":0,"maximum":999},"mime":{"type":"string","maxLength":4096},"keyword_hits":{"type":"integer","minimum":0,"maximum":1000000},"structural_links":{"type":"integer","minimum":0,"maximum":1000000},"epsilon_e":{"type":"number","minimum":0,"default":1.0},"epsilon_h":{"type":"number","minimum":0,"default":1.0},"ridge":{"type":"number","minimum":0,"default":1e-9}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "cluster_hashes".to_string(),
                 description: "Cluster byte items by phash".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["items"],"properties":{"items":{"type":"array","maxItems":100000},"max_distance":{"type":"integer","minimum":0,"maximum":128}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["items"],"properties":{"items":{"type":"array","maxItems":100000},"max_distance":{"type":"integer","minimum":0,"maximum":128,"default":4}}}),
                 mutation_class: None,
                 required_capability: None,
             },
