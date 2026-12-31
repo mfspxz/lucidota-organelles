@@ -1,14 +1,37 @@
 {
-  "schema_version": "1",
-  "name": "physarum",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "ph",
-  "version": "1.0.0",
-  "description": "Reference physarum network organelle (ALGOS physarum_network.py port)",
   "contracts": [
     {
-      "op": "flux",
       "description": "Flux from conductance/length/pressure diff",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "conductance": {
+            "minimum": 0,
+            "type": "number"
+          },
+          "edge_length": {
+            "minimum": 0,
+            "type": "number"
+          },
+          "eps": {
+            "default": 1e-12,
+            "minimum": 0,
+            "type": "number"
+          },
+          "pressure_a": {
+            "type": "number"
+          },
+          "pressure_b": {
+            "type": "number"
+          }
+        },
         "required": [
           "conductance",
           "edge_length",
@@ -16,23 +39,85 @@
           "pressure_b"
         ],
         "type": "object"
-      }
+      },
+      "op": "flux"
     },
     {
-      "op": "update",
       "description": "Conductance update from |flux|",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "conductance": {
+            "minimum": 0,
+            "type": "number"
+          },
+          "decay": {
+            "default": 0.05,
+            "minimum": 0,
+            "type": "number"
+          },
+          "dt": {
+            "default": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "gain": {
+            "default": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "q": {
+            "type": "number"
+          }
+        },
         "required": [
           "conductance",
           "q"
         ],
         "type": "object"
-      }
+      },
+      "op": "update"
     },
     {
-      "op": "step",
       "description": "Flux + conductance update (labelled composition)",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "conductance": {
+            "minimum": 0,
+            "type": "number"
+          },
+          "decay": {
+            "default": 0.05,
+            "minimum": 0,
+            "type": "number"
+          },
+          "dt": {
+            "default": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "edge_length": {
+            "minimum": 0,
+            "type": "number"
+          },
+          "eps": {
+            "default": 1e-12,
+            "minimum": 0,
+            "type": "number"
+          },
+          "gain": {
+            "default": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "pressure_a": {
+            "type": "number"
+          },
+          "pressure_b": {
+            "type": "number"
+          }
+        },
         "required": [
           "conductance",
           "edge_length",
@@ -40,24 +125,23 @@
           "pressure_b"
         ],
         "type": "object"
-      }
+      },
+      "op": "step"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference physarum network organelle (ALGOS physarum_network.py port)",
+  "name": "physarum",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

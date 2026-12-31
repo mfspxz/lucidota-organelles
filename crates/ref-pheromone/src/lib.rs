@@ -13,6 +13,19 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave103: bounded/masked error echo.
+fn echo(s: &str) -> String {
+    s.chars().take(64).map(|c| {
+        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
+    }).collect()
+}
+#[allow(dead_code)]
+/// Wave103: canonical identity (<=4096 chars, no control/invisible/bidi).
+fn canonical(s: &str) -> bool {
+    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -43,7 +56,9 @@ fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
     exact_f64(&input[key]).ok_or_else(|| err(format!("{key} required (finite number)")))
 }
 fn identity(s: &str, what: &str) -> Result<(), OrganelleError> {
-    if s.trim().is_empty() || s.trim() != s || s.chars().count() > 4096 {
+    // Wave103: canonical identity; bidi/invisible lookalikes
+    // were distinct surfaces beside the plain name.
+    if !canonical(s) {
         return Err(err(format!(
             "{what} must be a non-blank unpadded string of at most 4096 chars"
         )));
@@ -132,7 +147,7 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("object input required"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -180,7 +195,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 if signal < 0.0 {
                     return Err(err("signal_value must be >= 0"));
                 }
-                let decayed = signal * 0.5f64.powf(hours / (half_seconds / 3600.0)) + 0.0;
+                // Wave103: 0.5^ratio underflows (subnormal/0) for
+                // large ratio while signal*0.5^ratio is still
+                // representable; log-domain fallback in that regime.
+                let ratio = hours / (half_seconds / 3600.0);
+                let factor = 0.5f64.powf(ratio);
+                let decayed = if factor < f64::MIN_POSITIVE && signal > 1.0 {
+                    (signal.ln() - ratio * std::f64::consts::LN_2).exp()
+                } else {
+                    signal * factor
+                } + 0.0;
                 if !decayed.is_finite() {
                     return Err(err("decayed_value overflowed to non-finite"));
                 }
@@ -245,7 +269,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "pheromone_uuid": pheromone_uuid,
                 "status": "PASS"}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 pub fn manifest() -> OrganelleManifest {
@@ -259,21 +286,21 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "clamp_limit".to_string(),
                 description: "Clamp row limit to [1, MAX_DB_ROWS=1000]".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"limit":{"type":"integer"}},"required":["limit"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"limit":{"type":"integer","minimum":-9223372036854775808i64,"maximum":9223372036854775807i64}},"required":["limit"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "decay".to_string(),
                 description: "Half-life decay of supplied signal rows".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"rows":{"type":"array","maxItems":100000,"items":{"type":"object"}},"limit":{"type":"integer"}},"required":["rows"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"rows":{"type":"array","maxItems":100000,"items":{"type":"object","properties":{"age_hours":{"type":"number","minimum":0},"half_life_seconds":{"type":"number","minimum":0},"signal_value":{"type":"number","minimum":0}}}},"limit":{"type":"integer","minimum":-9223372036854775808i64,"maximum":9223372036854775807i64}},"required":["rows"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "signal_report".to_string(),
                 description: "Signal report shape (DB write rejected)".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"surface_key":{"type":"string","maxLength":4096},"execute":{"type":"boolean"},"signal_kind":{"type":"string","maxLength":4096},"signal_value":{"type":"number","minimum":0},"pheromone_uuid":{"maxLength":4096}},"required":["surface_key"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"surface_key":{"type":"string","minLength":1,"maxLength":4096},"execute":{"type":"boolean"},"signal_kind":{"type":"string","minLength":1,"maxLength":4096},"signal_value":{"type":"number","minimum":0},"pheromone_uuid":{"minLength":1,"maxLength":4096}},"required":["surface_key"]}),
                 mutation_class: None,
                 required_capability: None,
             },

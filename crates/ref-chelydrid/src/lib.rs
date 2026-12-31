@@ -13,6 +13,19 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave103: bounded/masked error echo.
+fn echo(s: &str) -> String {
+    s.chars().take(64).map(|c| {
+        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
+    }).collect()
+}
+#[allow(dead_code)]
+/// Wave103: canonical identity (<=4096 chars, no control/invisible/bidi).
+fn canonical(s: &str) -> bool {
+    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -65,7 +78,7 @@ fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .as_object()
         .ok_or_else(|| err("object input required"))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
-        return Err(err(format!("unknown field {k}")));
+        return Err(err(format!("unknown field {}", echo(k))));
     }
     Ok(())
 }
@@ -100,11 +113,11 @@ fn compose(mut m: f64, mut e: i32) -> f64 {
     }
     m
 }
-/// Product of `num` divided by product of `den`, in exponent space so
-/// intermediate overflow/underflow cannot lose a finite result.
-fn scaled_prod_div(num: &[f64], den: &[f64]) -> f64 {
+/// Product of `num` divided by product of `den` as (mantissa,
+/// exponent), so differences of huge terms align before composing.
+fn scaled_term(num: &[f64], den: &[f64]) -> (f64, i32) {
     if num.contains(&0.0) {
-        return 0.0;
+        return (0.0, 0);
     }
     let (mut m, mut e) = (1.0f64, 0i32);
     for x in num {
@@ -117,7 +130,14 @@ fn scaled_prod_div(num: &[f64], den: &[f64]) -> f64 {
         m /= mx;
         e -= ex;
     }
-    compose(m, e)
+    (m, e)
+}
+/// Wave103: difference of two exponent-space terms; composing each
+/// first gave inf-inf=NaN when both overflowed but the difference
+/// is finite, and NaN.max(0.0) then silently zeroed velocity.
+fn scaled_diff(a: (f64, i32), b: (f64, i32)) -> f64 {
+    let e = a.1.max(b.1);
+    compose(a.0 * 2f64.powi(a.1 - e) - b.0 * 2f64.powi(b.1 - e), e)
 }
 
 pub fn integrate_strike(
@@ -149,8 +169,10 @@ pub fn integrate_strike(
         let increment = if direct.is_finite() {
             direct
         } else {
-            scaled_prod_div(&[*f, dt], &[m])
-                - scaled_prod_div(&[cd, rho, area, v, v.abs(), dt], &[2.0, m])
+            scaled_diff(
+                scaled_term(&[*f, dt], &[m]),
+                scaled_term(&[cd, rho, area, v, v.abs(), dt], &[2.0, m]),
+            )
         };
         v = (v + increment).max(0.0);
         x += v * dt;
@@ -194,6 +216,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let fluid_density = num_or(input, "fluid_density", 1000.0)?;
             let area = num_or(input, "area", 0.001)?;
             let v0 = num_or(input, "v0", 0.0)?;
+            // Wave103: dt/m_head before force element conversion;
+            // their type errors were masked by element errors.
+            let dt = num(input, "dt")?;
+            let m_head = num(input, "m_head")?;
             // Force cap before element conversion/cloning.
             if input["force_series"]
                 .as_array()
@@ -203,8 +229,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             let (v, x, peak) = integrate_strike(
                 &f64_list(&input["force_series"])?,
-                num(input, "dt")?,
-                num(input, "m_head")?,
+                dt,
+                m_head,
                 drag_cd,
                 fluid_density,
                 area,
@@ -244,7 +270,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             Ok(serde_json::json!({"score": score, "distance": x}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -260,7 +289,7 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "integrate".to_string(),
                 description: "Strike integration under quadratic drag".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"force_series":{"type":"array","maxItems":1000000,"items":{"type":"number"}},"dt":{"type":"number","minimum":0},"m_head":{"type":"number","minimum":0},"drag_cd":{"type":"number","minimum":0},"fluid_density":{"type":"number","minimum":0},"area":{"type":"number","minimum":0},"v0":{"type":"number","minimum":0}},"required":["force_series","dt","m_head"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"force_series":{"type":"array","maxItems":1000000,"items":{"type":"number"}},"dt":{"type":"number","minimum":0},"m_head":{"type":"number","minimum":0},"drag_cd":{"type":"number","minimum":0,"default":0.3},"fluid_density":{"type":"number","minimum":0,"default":1000},"area":{"type":"number","minimum":0,"default":0.001},"v0":{"type":"number","minimum":0,"default":0}},"required":["force_series","dt","m_head"]}),
                 mutation_class: None,
                 required_capability: None,
             },
@@ -274,7 +303,7 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "burst".to_string(),
                 description: "Burst admission score (composition of pulse+integrate)".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"work_value":{"type":"number"},"cost_drag":{"type":"number","minimum":0},"urgency_force":{"type":"number","minimum":0},"steps":{"type":"integer","minimum":1,"maximum":1000000}},"required":["work_value","cost_drag","urgency_force"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"work_value":{"type":"number"},"cost_drag":{"type":"number","minimum":0},"urgency_force":{"type":"number","minimum":0},"steps":{"type":"integer","minimum":1,"maximum":1000000,"default":12}},"required":["work_value","cost_drag","urgency_force"]}),
                 mutation_class: None,
                 required_capability: None,
             },

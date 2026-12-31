@@ -12,6 +12,19 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave103: bounded/masked error echo.
+fn echo(s: &str) -> String {
+    s.chars().take(64).map(|c| {
+        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
+    }).collect()
+}
+#[allow(dead_code)]
+/// Wave103: canonical identity (<=4096 chars, no control/invisible/bidi).
+fn canonical(s: &str) -> bool {
+    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -141,7 +154,7 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("object input required"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -160,6 +173,30 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .as_array()
                 .ok_or_else(|| err("models array required"))?;
             cap_len(models.len(), "models")?;
+            // Wave103: total entry-size budget (borrowed estimate,
+            // early-exit); id text alone was budgeted, whole
+            // entries with huge extra fields were not.
+            fn value_bytes(v: &Value, budget: &mut usize) -> bool {
+                let add = match v {
+                    Value::String(s) => s.len() + 2,
+                    Value::Array(a) => {
+                        return a.iter().all(|x| value_bytes(x, budget));
+                    }
+                    Value::Object(o) => {
+                        return o.iter().all(|(k, x)| {
+                            *budget = budget.saturating_sub(k.len() + 3);
+                            value_bytes(x, budget)
+                        });
+                    }
+                    _ => 24,
+                };
+                *budget = budget.saturating_sub(add);
+                *budget > 0
+            }
+            let mut budget = 10_000_000usize;
+            if !models.iter().all(|m| value_bytes(m, &mut budget)) {
+                return Err(err("models total size exceeds 10000000 budget"));
+            }
             // Wave14: entries without a non-empty string id used to be
             // silently dropped; duplicate ids silently collapsed.
             let mut ids: Vec<String> = Vec::new();
@@ -175,8 +212,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .ok_or_else(|| err("each model requires a non-blank string id"))?;
                 // Padded ids normalize by trimming (pinned); internal
                 // whitespace/control and unbounded length do not.
-                if id.len() > 4096 || id.chars().any(|c| c.is_whitespace() || c.is_control()) {
-                    return Err(err(format!("invalid model id {id}")));
+                // Wave103: canonical identity; invisible/bidi
+                // lookalike ids were distinct beside the plain id,
+                // and the echo was unbounded/unmasked.
+                if id.len() > 4096
+                    || id.chars().any(|c| c.is_whitespace() || c.is_control())
+                    || !canonical(id)
+                {
+                    return Err(err(format!("invalid model id {}", echo(id))));
                 }
                 // Known catalog fields, when present, must be well-typed
                 // instead of silently ignored beside a valid id.
@@ -192,9 +235,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         }
                     }
                     if let Some(v) = o.get("owned_by") {
-                        let ok = v.as_str().is_some_and(|s| {
-                            !s.trim().is_empty() && s.trim() == s && s.len() <= 4096
-                        });
+                        let ok = v.as_str().is_some_and(|s| s.len() <= 4096 && canonical(s));
                         if !ok {
                             return Err(err("model owned_by must be a non-blank unpadded string"));
                         }
@@ -205,7 +246,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     return Err(err("model ids exceed 1000000 total budget"));
                 }
                 if !seen.insert(id.to_string()) {
-                    return Err(err(format!("duplicate model id {id}")));
+                    return Err(err(format!("duplicate model id {}", echo(id))));
                 }
                 ids.push(id.to_string());
             }
@@ -255,7 +296,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "output_per_1m_usd": p.2, "speed_tps": p.3, "role": p.4}))
                 .collect::<Vec<_>>() }))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -271,7 +315,7 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "rank".to_string(),
                 description: "Rank known models by efficiency, guard-only last".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"models":{"type":"array","maxItems":100000,"items":{"type":"object"}}},"required":["models"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"models":{"type":"array","maxItems":100000,"items":{"type":"object","properties":{"id":{"type":"string","minLength":1,"maxLength":4096},"object":{"type":"string","enum":["model"]},"created":{"type":"integer","minimum":0},"owned_by":{"type":"string","minLength":1,"maxLength":4096}}}}},"required":["models"]}),
                 mutation_class: None,
                 required_capability: None,
             },

@@ -11,6 +11,19 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave103: bounded/masked error echo.
+fn echo(s: &str) -> String {
+    s.chars().take(64).map(|c| {
+        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
+    }).collect()
+}
+#[allow(dead_code)]
+/// Wave103: canonical identity (<=4096 chars, no control/invisible/bidi).
+fn canonical(s: &str) -> bool {
+    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -81,7 +94,7 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("object input required"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -96,7 +109,8 @@ fn canon_config(c: &str) -> Result<String, OrganelleError> {
     let t = c.trim();
     if t.is_empty() {
         return Err(err(format!(
-            "config is empty after trimming, cannot canonicalize: {c}"
+            "config is empty after trimming, cannot canonicalize: {}",
+            echo(c)
         )));
     }
     Ok(match serde_json::from_str::<Value>(t) {
@@ -142,7 +156,9 @@ fn nonblank_capped(input: &Value, key: &str) -> Result<String, OrganelleError> {
     // Identity strings (model/hash/chunk/rep) are bounded; padded values
     // still normalize by trimming (pinned semantics).
     let v = nonblank(input, key)?;
-    if v.len() > 4096 {
+    // Wave103: canonical identity; bidi/invisible lookalike
+    // hash/chunk/model/rep were distinct beside the plain name.
+    if v.len() > 4096 || !canonical(&v) {
         return Err(err(format!("{key} exceeds 4096 cap")));
     }
     Ok(v)
@@ -168,8 +184,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             )?;
             let mut map: std::collections::BTreeMap<String, Vec<String>> = Default::default();
             let mut seen_chunks = std::collections::HashSet::new();
+            // Wave103: total ref-text budget on borrowed strings
+            // before cloning into the map/output.
+            let mut total_text = 0usize;
             for r in input["refs"].as_array().ok_or_else(|| err("refs array"))? {
                 check_fields(r, &["content_sha256", "chunk_id"])?;
+                total_text += r["content_sha256"].as_str().map(|s| s.len()).unwrap_or(0)
+                    + r["chunk_id"].as_str().map(|s| s.len()).unwrap_or(0);
+                if total_text > 10_000_000 {
+                    return Err(err("refs total text exceeds 10000000 budget"));
+                }
                 let hash = nonblank_capped(r, "content_sha256")?;
                 let chunk = nonblank_capped(r, "chunk_id")?;
                 if !seen_chunks.insert(chunk.clone()) {
@@ -210,7 +234,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .iter()
                 .map(|m| m.trim().to_string())
                 .collect();
-            if members.iter().any(|m| m.len() > 4096) {
+            if members.iter().any(|m| m.len() > 4096 || !canonical(m)) {
                 return Err(err("members exceeds 4096 cap"));
             }
             // Rows clone config/model/hash/rep per member: budget the
@@ -267,7 +291,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
    "max_registry_attempts":3,"max_error_chars":500,"drain_batch_size":8,
    "busy_timeout_ms":30000,"max_sweep_passes":10}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -276,9 +303,9 @@ pub fn manifest() -> OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "p6-dedup".to_string(), codon: "p6".to_string(),
         version: "1.0.0".to_string(), description: "Reference P6 content-hash grouping fan-out near-empty filter (u1/u4/u6 A43 A45 A46 port)".to_string(),
-        contracts: vec![Contract { op: "canonical_key".to_string(), description: "Canonical model+config key".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"model":{"type":"string","maxLength":4096},"config":{"type":"string","maxLength":1000000}},"required":["model","config"]}), mutation_class: None, required_capability: None },
-Contract { op: "group_by_hash".to_string(), description: "Group chunk refs by content hash, rep=first sorted".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"refs":{"type":"array","maxItems":100000,"items":{"type":"object"}}},"required":["refs"]}), mutation_class: None, required_capability: None },
-Contract { op: "fan_out".to_string(), description: "Representative fan-out completion plan (DB caller-applied)".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"members":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}},"rep_chunk_id":{"type":"string","maxLength":4096},"content_sha256":{"type":"string","maxLength":4096},"model":{"type":"string","maxLength":4096},"config":{"type":"string","maxLength":1000000}},"required":["members","rep_chunk_id","content_sha256","model","config"]}), mutation_class: None, required_capability: None },
+        contracts: vec![Contract { op: "canonical_key".to_string(), description: "Canonical model+config key".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"model":{"type":"string","minLength":1,"maxLength":4096},"config":{"type":"string","minLength":1,"maxLength":1000000}},"required":["model","config"]}), mutation_class: None, required_capability: None },
+Contract { op: "group_by_hash".to_string(), description: "Group chunk refs by content hash, rep=first sorted".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"refs":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"properties":{"content_sha256":{"type":"string","minLength":1,"maxLength":4096},"chunk_id":{"type":"string","minLength":1,"maxLength":4096}},"required":["content_sha256","chunk_id"]}}},"required":["refs"]}), mutation_class: None, required_capability: None },
+Contract { op: "fan_out".to_string(), description: "Representative fan-out completion plan (DB caller-applied)".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"members":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"rep_chunk_id":{"type":"string","minLength":1,"maxLength":4096},"content_sha256":{"type":"string","minLength":1,"maxLength":4096},"model":{"type":"string","minLength":1,"maxLength":4096},"config":{"type":"string","minLength":1,"maxLength":1000000}},"required":["members","rep_chunk_id","content_sha256","model","config"]}), mutation_class: None, required_capability: None },
 Contract { op: "is_filtered".to_string(), description: "Near-empty filter whitespace/separators".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"text":{"type":"string","maxLength":1000000},"scope":{"type":"string","enum":["whitespace","separators"]}},"required":["text","scope"]}), mutation_class: None, required_capability: None },
 Contract { op: "constants".to_string(), description: "Lease/heartbeat/batch constants".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{},"required":[]}), mutation_class: None, required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly,

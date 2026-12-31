@@ -1,44 +1,78 @@
 {
-  "schema_version": "1",
-  "name": "model-pool",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "mp",
-  "version": "1.0.0",
-  "description": "Reference model pool organelle (ALGOS model_pool.py port)",
   "contracts": [
     {
-      "op": "tiers",
       "description": "Built-in ModelTier constants",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {},
         "required": [],
         "type": "object"
-      }
+      },
+      "op": "tiers"
     },
     {
-      "op": "simulate",
       "description": "Load/evict/is_loaded sequence, state in/out",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "actions": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "action": {
+                  "enum": [
+                    "is_loaded",
+                    "load",
+                    "load_with_eviction"
+                  ],
+                  "type": "string"
+                },
+                "model": {}
+              },
+              "required": [
+                "action",
+                "model"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "ram_ceiling_mb": {
+            "default": 6000,
+            "maximum": 1000000000,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
         "required": [
           "actions"
         ],
         "type": "object"
-      }
+      },
+      "op": "simulate"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference model pool organelle (ALGOS model_pool.py port)",
+  "name": "model-pool",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

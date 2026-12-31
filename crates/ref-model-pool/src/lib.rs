@@ -13,6 +13,19 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave103: bounded/masked error echo.
+fn echo(s: &str) -> String {
+    s.chars().take(64).map(|c| {
+        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
+    }).collect()
+}
+#[allow(dead_code)]
+/// Wave103: canonical identity (<=4096 chars, no control/invisible/bidi).
+fn canonical(s: &str) -> bool {
+    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -113,9 +126,9 @@ fn parse_tier(v: &Value) -> Result<Tier, OrganelleError> {
         .as_i64()
         .ok_or_else(|| err("ram_mb required (integer)"))?;
     let tier = text_of(v, "tier")?;
-    if name.trim().is_empty()
-        || name.trim() != name
-        || name.chars().count() > 4096
+    // Wave103: canonical identity; bidi/invisible lookalike
+    // names were distinct residents beside the plain name.
+    if !canonical(&name)
         || !(1..=1_000_000_000).contains(&ram_mb)
         || !matches!(tier.as_str(), "T1" | "T2" | "T3")
     {
@@ -132,7 +145,7 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("object input required"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -173,6 +186,22 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .as_array()
                 .ok_or_else(|| err("actions required"))?;
             cap_len(actions.len(), "actions")?;
+            // Wave103: total action-text budget on borrowed names
+            // before cloning into results/loaded.
+            let total_text: usize = actions
+                .iter()
+                .map(|a| {
+                    let model = &a["model"];
+                    model
+                        .as_str()
+                        .map(|s| s.len())
+                        .unwrap_or_else(|| model["name"].as_str().map(|s| s.len()).unwrap_or(0))
+                        + a["action"].as_str().map(|s| s.len()).unwrap_or(0)
+                })
+                .sum();
+            if total_text > 10_000_000 {
+                return Err(err("actions total text exceeds 10000000 budget"));
+            }
             for a in actions {
                 check_fields(a, &["action", "model"])?;
                 let act = a["action"]
@@ -253,7 +282,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "loaded": loaded.iter().map(tier_json).collect::<Vec<_>>(),
                 "results": results}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -275,7 +307,7 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "simulate".to_string(),
                 description: "Load/evict/is_loaded sequence, state in/out".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"ram_ceiling_mb":{"type":"integer","minimum":0,"maximum":1000000000},"actions":{"type":"array","maxItems":100000,"items":{"type":"object"}}},"required":["actions"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"ram_ceiling_mb":{"type":"integer","minimum":0,"maximum":1000000000,"default":6000},"actions":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"properties":{"action":{"type":"string","enum":["is_loaded","load","load_with_eviction"]},"model":{}},"required":["action","model"]}}},"required":["actions"]}),
                 mutation_class: None,
                 required_capability: None,
             },

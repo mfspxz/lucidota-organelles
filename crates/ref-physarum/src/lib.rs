@@ -13,6 +13,19 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave103: bounded/masked error echo.
+fn echo(s: &str) -> String {
+    s.chars().take(64).map(|c| {
+        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
+    }).collect()
+}
+#[allow(dead_code)]
+/// Wave103: canonical identity (<=4096 chars, no control/invisible/bidi).
+fn canonical(s: &str) -> bool {
+    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -64,7 +77,7 @@ fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .as_object()
         .ok_or_else(|| err("object input required"))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
-        return Err(err(format!("unknown field {k}")));
+        return Err(err(format!("unknown field {}", echo(k))));
     }
     Ok(())
 }
@@ -173,10 +186,33 @@ pub fn update_conductance(
     let decay_term = scaled_mul3(dt, decay, c);
     // Difference of terms first: c + gain - decay left-to-right can
     // overflow to inf even when the true result is finite.
-    let out = if gain_term >= decay_term {
-        c + (gain_term - decay_term)
+    // Wave103: each term can itself overflow to inf while their
+    // difference is finite (inf-inf=NaN); align exponents then.
+    let out = if gain_term.is_finite() && decay_term.is_finite() {
+        if gain_term >= decay_term {
+            c + (gain_term - decay_term)
+        } else {
+            (c - (decay_term - gain_term)).max(0.0)
+        }
     } else {
-        (c - (decay_term - gain_term)).max(0.0)
+        fn term(a: f64, b: f64, d: f64) -> (f64, i32) {
+            if a == 0.0 || b == 0.0 || d == 0.0 {
+                return (0.0, 0);
+            }
+            let (ma, ea) = decompose(a);
+            let (mb, eb) = decompose(b);
+            let (md, ed) = decompose(d);
+            (ma * mb * md, ea + eb + ed)
+        }
+        let (mg, eg) = term(dt, gain, q.abs());
+        let (md, ed) = term(dt, decay, c);
+        let e = eg.max(ed);
+        let diff = compose(mg * 2f64.powi(eg - e) - md * 2f64.powi(ed - e), e);
+        if diff >= 0.0 {
+            c + diff
+        } else {
+            (c + diff).max(0.0)
+        }
     };
     if out.is_finite() {
         Ok(if out == 0.0 { 0.0 } else { out })
@@ -198,6 +234,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 ],
             )?;
             let eps = num_or(input, "eps", 1e-12)?;
+            // Wave103: range errors before required-field/compute
+            // errors so they are not masked.
+            if eps <= 0.0 {
+                return Err(err("eps must be positive"));
+            }
             Ok(serde_json::json!({"flux": flux(num(input, "conductance")?,
             num(input, "edge_length")?, num(input, "pressure_a")?,
             num(input, "pressure_b")?, eps)?}))
@@ -207,6 +248,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let dt = num_or(input, "dt", 1.0)?;
             let gain = num_or(input, "gain", 1.0)?;
             let decay = num_or(input, "decay", 0.05)?;
+            if dt < 0.0 || gain < 0.0 || decay < 0.0 {
+                return Err(err("dt, gain and decay must be non-negative"));
+            }
             Ok(serde_json::json!({"conductance": update_conductance(
             num(input, "conductance")?, num(input, "q")?, dt, gain, decay)?}))
         }
@@ -228,6 +272,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let dt = num_or(input, "dt", 1.0)?;
             let gain = num_or(input, "gain", 1.0)?;
             let decay = num_or(input, "decay", 0.05)?;
+            if eps <= 0.0 {
+                return Err(err("eps must be positive"));
+            }
+            if dt < 0.0 || gain < 0.0 || decay < 0.0 {
+                return Err(err("dt, gain and decay must be non-negative"));
+            }
             let c = num(input, "conductance")?;
             let q = flux(
                 c,
@@ -241,7 +291,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 dt, gain, decay)?}),
             )
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -257,21 +310,21 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "flux".to_string(),
                 description: "Flux from conductance/length/pressure diff".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"conductance":{"type":"number","minimum":0},"edge_length":{"type":"number","minimum":0},"pressure_a":{"type":"number"},"pressure_b":{"type":"number"},"eps":{"type":"number","minimum":0}},"required":["conductance","edge_length","pressure_a","pressure_b"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"conductance":{"type":"number","minimum":0},"edge_length":{"type":"number","minimum":0},"pressure_a":{"type":"number"},"pressure_b":{"type":"number"},"eps":{"type":"number","minimum":0,"default":1e-12}},"required":["conductance","edge_length","pressure_a","pressure_b"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "update".to_string(),
                 description: "Conductance update from |flux|".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"conductance":{"type":"number","minimum":0},"q":{"type":"number"},"dt":{"type":"number","minimum":0},"gain":{"type":"number","minimum":0},"decay":{"type":"number","minimum":0}},"required":["conductance","q"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"conductance":{"type":"number","minimum":0},"q":{"type":"number"},"dt":{"type":"number","minimum":0,"default":1},"gain":{"type":"number","minimum":0,"default":1},"decay":{"type":"number","minimum":0,"default":0.05}},"required":["conductance","q"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "step".to_string(),
                 description: "Flux + conductance update (labelled composition)".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"conductance":{"type":"number","minimum":0},"edge_length":{"type":"number","minimum":0},"pressure_a":{"type":"number"},"pressure_b":{"type":"number"},"eps":{"type":"number","minimum":0},"dt":{"type":"number","minimum":0},"gain":{"type":"number","minimum":0},"decay":{"type":"number","minimum":0}},"required":["conductance","edge_length","pressure_a","pressure_b"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"conductance":{"type":"number","minimum":0},"edge_length":{"type":"number","minimum":0},"pressure_a":{"type":"number"},"pressure_b":{"type":"number"},"eps":{"type":"number","minimum":0,"default":1e-12},"dt":{"type":"number","minimum":0,"default":1},"gain":{"type":"number","minimum":0,"default":1},"decay":{"type":"number","minimum":0,"default":0.05}},"required":["conductance","edge_length","pressure_a","pressure_b"]}),
                 mutation_class: None,
                 required_capability: None,
             },

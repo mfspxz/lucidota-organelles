@@ -1,56 +1,117 @@
 {
-  "schema_version": "1",
-  "name": "pheromone",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "pm",
-  "version": "1.0.0",
-  "description": "Reference surface pheromone organelle (ALGOS pheromone.py port)",
   "contracts": [
     {
-      "op": "clamp_limit",
       "description": "Clamp row limit to [1, MAX_DB_ROWS=1000]",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "maximum": 9223372036854775807,
+            "minimum": -9223372036854775808,
+            "type": "integer"
+          }
+        },
         "required": [
           "limit"
         ],
         "type": "object"
-      }
+      },
+      "op": "clamp_limit"
     },
     {
-      "op": "decay",
       "description": "Half-life decay of supplied signal rows",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "maximum": 9223372036854775807,
+            "minimum": -9223372036854775808,
+            "type": "integer"
+          },
+          "rows": {
+            "items": {
+              "properties": {
+                "age_hours": {
+                  "minimum": 0,
+                  "type": "number"
+                },
+                "half_life_seconds": {
+                  "minimum": 0,
+                  "type": "number"
+                },
+                "signal_value": {
+                  "minimum": 0,
+                  "type": "number"
+                }
+              },
+              "type": "object"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
           "rows"
         ],
         "type": "object"
-      }
+      },
+      "op": "decay"
     },
     {
-      "op": "signal_report",
       "description": "Signal report shape (DB write rejected)",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "execute": {
+            "type": "boolean"
+          },
+          "pheromone_uuid": {
+            "maxLength": 4096,
+            "minLength": 1
+          },
+          "signal_kind": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "signal_value": {
+            "minimum": 0,
+            "type": "number"
+          },
+          "surface_key": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
         "required": [
           "surface_key"
         ],
         "type": "object"
-      }
+      },
+      "op": "signal_report"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference surface pheromone organelle (ALGOS pheromone.py port)",
+  "name": "pheromone",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }
