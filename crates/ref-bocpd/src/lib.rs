@@ -15,7 +15,7 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err("unknown field"));
         }
     }
     Ok(())
@@ -62,11 +62,12 @@ impl Graph {
         self.nodes.len()
     }
     pub fn und_degree(&self, v: usize) -> usize {
-        self.und_simple[v].len()
+        self.und_simple.get(v).map_or(0, |a| a.len())
     }
     pub fn type_name(&self, v: usize) -> &str {
-        self.type_names
-            .get(self.nodes[v].type_id as usize)
+        self.nodes
+            .get(v)
+            .and_then(|n| self.type_names.get(n.type_id as usize))
             .map(|s| s.as_str())
             .unwrap_or("?")
     }
@@ -161,8 +162,14 @@ fn series_from_input(input: &Value) -> Result<Vec<f64>, OrganelleError> {
     }
     a.iter()
         .map(|v| {
+            // Integer magnitude compared before conversion (>2^53 rounds).
+            let exact = match (v.as_i64(), v.as_u64()) {
+                (Some(i), _) => i.unsigned_abs() <= (1u64 << 53),
+                (None, Some(u)) => u <= (1u64 << 53),
+                _ => true,
+            };
             v.as_f64()
-                .filter(|x| x.is_finite())
+                .filter(|x| x.is_finite() && exact)
                 .ok_or_else(|| err("series must be finite numbers"))
         })
         .collect()
@@ -190,6 +197,17 @@ pub fn median(mut v: Vec<f64>) -> f64 {
 /// integers, so >50% of diffs can be identical and the diff MAD is 0 even
 /// though the series is noisy.
 pub fn robust_sigma(y: &[f64]) -> f64 {
+    let max_abs = y.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+    let diff_overflow = y.windows(2).any(|w| !(w[1] - w[0]).is_finite());
+    if max_abs > 0.0 && (diff_overflow || max_abs < 1e-100) {
+        // Scale-relative sigma: absolute 1e-12 floor / diff overflow
+        // otherwise destroys the estimate at extreme magnitudes.
+        let scaled: Vec<f64> = y.iter().map(|x| x / max_abs).collect();
+        return robust_sigma_inner(&scaled) * max_abs;
+    }
+    robust_sigma_inner(y)
+}
+fn robust_sigma_inner(y: &[f64]) -> f64 {
     if y.len() < 2 {
         return 1.0;
     }
@@ -304,10 +322,16 @@ impl Nig {
         // log Gamma((df+1)/2) - log Gamma(df/2) - 0.5*log(df*pi*var)
         //   - ((df+1)/2) * log(1 + z^2/df)
         let lgamma_half = |v: f64| ln_gamma(v);
+        let tail = if (z * z).is_finite() {
+            ((df + 1.0) / 2.0) * (1.0 + z * z / df).ln()
+        } else {
+            // z^2 overflowed; log(1+z^2/df) = 2 ln|z| - ln df asymptotically.
+            ((df + 1.0) / 2.0) * (2.0 * z.abs().ln() - df.ln())
+        };
         lgamma_half((df + 1.0) / 2.0)
             - lgamma_half(df / 2.0)
             - 0.5 * (df * std::f64::consts::PI * var).ln()
-            - ((df + 1.0) / 2.0) * (1.0 + z * z / df).ln()
+            - tail
     }
 
     /// Posterior update after observing x.
@@ -360,6 +384,34 @@ pub fn bocpd(y: &[f64], cfg: &BocpdConfig) -> (Vec<BocpdCandidate>, Vec<f64>) {
     if n < 2 {
         return (vec![], vec![]);
     }
+    // Direct-API config sanitization: invalid values fall back to defaults
+    // instead of producing NaN probabilities.
+    let d = BocpdConfig::default();
+    let cfg_owned = BocpdConfig {
+        lambda: if cfg.lambda.is_finite() && cfg.lambda > 1.0 {
+            cfg.lambda
+        } else {
+            d.lambda
+        },
+        cp_threshold: if cfg.cp_threshold.is_finite() {
+            cfg.cp_threshold.clamp(0.0, 1.0)
+        } else {
+            d.cp_threshold
+        },
+        min_gap: cfg.min_gap,
+        max_run: cfg.max_run.max(1),
+    };
+    let cfg = &cfg_owned;
+    // Probabilities are scale-invariant; rescale extreme magnitudes so
+    // sigma^2 / diffs neither overflow nor underflow to the absolute floor.
+    let max_abs = y.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+    let scaled;
+    let y: &[f64] = if max_abs > 0.0 && !(1e-100..=1e100).contains(&max_abs) {
+        scaled = y.iter().map(|x| x / max_abs).collect::<Vec<_>>();
+        &scaled
+    } else {
+        y
+    };
     let mu0 = median(y.to_vec());
     let sigma = robust_sigma(y);
     let sigma2 = sigma * sigma;
@@ -482,10 +534,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 input,
                 &["series", "lambda", "cp_threshold", "min_gap", "max_run"],
             )?;
-            let y = series_from_input(input)?;
-            if y.len() < 2 {
-                return Err(err("series must have at least 2 points"));
-            }
+            // Config first: mistyped options must not be masked by series.
             let d = BocpdConfig::default();
             let lambda = match input.get("lambda") {
                 None => d.lambda,
@@ -521,6 +570,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     n as usize
                 }
             };
+            let y = series_from_input(input)?;
+            if y.len() < 2 {
+                return Err(err("series must have at least 2 points"));
+            }
             if y.len().saturating_mul(max_run.min(y.len())) > 10_000_000 {
                 return Err(err("series*max_run work exceeds 10000000"));
             }
@@ -547,7 +600,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "cp_probs": cp_probs, "n": y.len()}),
             )
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found("unknown op")),
     }
 }
 
@@ -562,7 +615,7 @@ pub fn manifest() -> OrganelleManifest {
             op: "bocpd".to_string(),
             description: "Bayesian online changepoint candidates + P(r=0) series; config optional"
                 .to_string(),
-            input_schema: serde_json::json!({"type":"object","required":["series"]}),
+            input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["series"],"properties":{"series":{"type":"array","maxItems":1000000},"lambda":{"type":"number"},"cp_threshold":{"type":"number","minimum":0,"maximum":1},"min_gap":{"type":"integer","minimum":0},"max_run":{"type":"integer","minimum":1}}}),
             mutation_class: None,
             required_capability: None,
         }],

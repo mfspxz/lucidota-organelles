@@ -78,6 +78,9 @@ fn degenerate_series_and_extreme_values() {
     assert!(handle_op("bocpd", &json!({"series": []})).is_err());
     assert!(handle_op("bocpd", &json!({"series": [1.0]})).is_err());
     // Extreme alternating values produced NaN cp_probs serialized as null.
+    // Wave83: probabilities are scale-invariant, so scaled computation
+    // returns finite probabilities instead of rejecting (the old assertion
+    // encoded the intermediate-overflow defect).
     let y: Vec<_> = (0..20)
         .map(|i| {
             if i % 2 == 0 {
@@ -87,7 +90,12 @@ fn degenerate_series_and_extreme_values() {
             }
         })
         .collect();
-    assert!(handle_op("bocpd", &json!({"series": y})).is_err());
+    let out = handle_op("bocpd", &json!({"series": y})).unwrap();
+    assert!(out["cp_probs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|p| p.as_f64().is_some_and(|x| x.is_finite())));
     // Median of two huge values overflowed to inf.
     assert_eq!(median(vec![1e308, 1e308]), 1e308);
     assert!(robust_sigma(&[1e308, -1e308, 1e308, -1e308]).is_finite());

@@ -87,7 +87,7 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input object required"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err("unknown field"));
         }
     }
     Ok(())
@@ -95,12 +95,25 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
 fn clean_str(s: &str) -> bool {
     !s.trim().is_empty() && s.trim() == s
 }
+fn identity_ok(s: &str) -> bool {
+    clean_str(s) && s.chars().count() <= 4096 && !s.chars().any(|c| c.is_control())
+}
 const MAX_MB: i64 = 1_000_000_000_000;
 fn pint(v: &Value, d: i64) -> Result<i64, OrganelleError> {
     let _ = d;
     let n = match v.as_i64() {
         Some(n) => n,
-        None => match v.as_str().and_then(|t| t.trim().parse::<i64>().ok()) {
+        None => match v.as_str().and_then(|t| {
+            // Canonical integer string only: no padding, sign, or leading zeros.
+            if t.is_empty()
+                || !t.bytes().all(|b| b.is_ascii_digit())
+                || (t.len() > 1 && t.starts_with('0'))
+            {
+                None
+            } else {
+                t.parse::<i64>().ok()
+            }
+        }) {
             Some(n) => n,
             None => return Err(err("integer MB value required")),
         },
@@ -129,27 +142,48 @@ fn str_field(p: &Value, key: &str) -> Result<Option<String>, OrganelleError> {
         None => Ok(None),
         Some(v) => v
             .as_str()
-            .filter(|t| clean_str(t))
+            .filter(|t| identity_ok(t))
             .map(|t| Some(t.to_string()))
             .ok_or_else(|| err(format!("{key} must be a non-blank unpadded string"))),
     }
 }
 fn has_mtime(p: &Value, s: &Value) -> Result<bool, OrganelleError> {
     let mut found = false;
+    let (mut entries, mut chars) = (0usize, 0usize);
     for src in [p, s] {
         for k in ["tags", "tag", "labels"] {
             match src.get(k) {
                 None => {}
-                Some(Value::String(t)) => found |= t.contains("mtime_snapshot"),
+                Some(Value::String(t)) => {
+                    entries += 1;
+                    chars += t.chars().count();
+                    if t.chars().count() > 4096 || t.chars().any(|c| c.is_control()) {
+                        return Err(err(format!("{k} exceeds 4096 chars or contains controls")));
+                    }
+                    found |= t.contains("mtime_snapshot");
+                }
                 Some(Value::Array(a)) => {
+                    entries += a.len();
+                    if entries > 100_000 {
+                        return Err(err("tags exceed 100000 entries"));
+                    }
                     for x in a {
                         let t = x
                             .as_str()
                             .ok_or_else(|| err(format!("{k} must contain strings")))?;
+                        chars += t.chars().count();
+                        if t.chars().count() > 4096 || t.chars().any(|c| c.is_control()) {
+                            return Err(err(format!(
+                                "{k} exceeds 4096 chars or contains controls"
+                            )));
+                        }
                         found |= t.contains("mtime_snapshot");
                     }
                 }
                 Some(_) => return Err(err(format!("{k} must be a string or string array"))),
+            }
+            if chars > 1_000_000 {
+                return Err(err("tags exceed 1000000 total chars"));
             }
         }
     }
@@ -164,6 +198,7 @@ fn validate_manifests(manifests: &[Value]) -> Result<(), OrganelleError> {
     }
     let mut seen = std::collections::HashSet::new();
     let mut seen_sha = std::collections::HashSet::new();
+    let (mut total_chars, mut total_paths) = (0usize, 0usize);
     for m in manifests {
         let obj = m
             .as_object()
@@ -181,10 +216,11 @@ fn validate_manifests(manifests: &[Value]) -> Result<(), OrganelleError> {
         let id = obj
             .get("adapter_id")
             .and_then(|v| v.as_str())
-            .filter(|t| clean_str(t))
+            .filter(|t| identity_ok(t))
             .ok_or_else(|| err("each manifest requires a non-blank unpadded adapter_id"))?;
+        total_chars += id.chars().count();
         if !seen.insert(id.to_string()) {
-            return Err(err(format!("duplicate manifest adapter_id {id}")));
+            return Err(err("duplicate manifest adapter_id"));
         }
         if let Some(v) = obj.get("expected_vram_mb") {
             pint(v, 128)?;
@@ -200,9 +236,18 @@ fn validate_manifests(manifests: &[Value]) -> Result<(), OrganelleError> {
             if a.len() > 100_000 {
                 return Err(err("adapter_gguf_paths exceeds 100000"));
             }
+            total_paths += a.len();
+            if total_paths > 100_000 {
+                return Err(err("adapter_gguf_paths total exceeds 100000"));
+            }
+            for x in a {
+                if let Some(s) = x.as_str() {
+                    total_chars += s.chars().count();
+                }
+            }
             let mut seen_paths = std::collections::HashSet::new();
             if a.iter().any(|x| {
-                x.as_str().is_none_or(|t| !clean_str(t))
+                x.as_str().is_none_or(|t| !identity_ok(t))
                     || !seen_paths.insert(x.as_str().unwrap_or(""))
             }) {
                 return Err(err(
@@ -213,16 +258,32 @@ fn validate_manifests(manifests: &[Value]) -> Result<(), OrganelleError> {
         if let Some(v) = obj.get("source_sha256") {
             let sha = v
                 .as_str()
-                .filter(|t| clean_str(t))
+                .filter(|t| identity_ok(t))
                 .ok_or_else(|| err("source_sha256 must be a non-blank unpadded string"))?;
+            total_chars += sha.chars().count();
             if !seen_sha.insert(sha.to_string()) {
                 return Err(err("duplicate manifest source_sha256"));
             }
         }
+        if total_chars > 1_000_000 {
+            return Err(err("manifest identities exceed 1000000 total chars"));
+        }
     }
     Ok(())
 }
-fn select(p: &Value, s: &Value, manifests: &[Value]) -> Result<Vec<Value>, OrganelleError> {
+fn requested_ids(p: &Value) -> Result<Vec<String>, OrganelleError> {
+    // Borrowed entry cap before validating/cloning any requested id.
+    let mut entries = 0usize;
+    for k in ["adapter_ids", "lora_adapter_ids", "lora_adapters"] {
+        match p.get(k) {
+            Some(Value::Array(a)) => entries += a.len(),
+            Some(Value::String(t)) => entries += t.matches(',').count() + 1,
+            _ => {}
+        }
+    }
+    if entries > 100_000 {
+        return Err(err("requested adapters exceeds 100000"));
+    }
     let mut requested: Vec<String> = Vec::new();
     for k in ["adapter_id", "lora_adapter_id"] {
         if let Some(v) = str_field(p, k)? {
@@ -241,11 +302,14 @@ fn select(p: &Value, s: &Value, manifests: &[Value]) -> Result<Vec<Value>, Organ
                 if parts.is_empty() {
                     return Err(err(format!("{k} contains no adapter ids")));
                 }
+                if parts.iter().any(|x| !identity_ok(x)) {
+                    return Err(err(format!("{k} must contain non-blank unpadded strings")));
+                }
                 requested.extend(parts);
             }
             Some(Value::Array(a)) => {
                 for x in a {
-                    let id = x.as_str().filter(|t| clean_str(t)).ok_or_else(|| {
+                    let id = x.as_str().filter(|t| identity_ok(t)).ok_or_else(|| {
                         err(format!("{k} must contain non-blank unpadded strings"))
                     })?;
                     requested.push(id.to_string());
@@ -257,15 +321,28 @@ fn select(p: &Value, s: &Value, manifests: &[Value]) -> Result<Vec<Value>, Organ
     if requested.len() > 100_000 {
         return Err(err("requested adapters exceeds 100000"));
     }
+    if requested.iter().map(|x| x.chars().count()).sum::<usize>() > 1_000_000 {
+        return Err(err("requested adapters exceed 1000000 total chars"));
+    }
+    Ok(requested)
+}
+fn select(p: &Value, s: &Value, manifests: &[Value]) -> Result<Vec<Value>, OrganelleError> {
+    let requested = requested_ids(p)?;
+    // Indexed lookups: per-request linear scans were quadratic.
+    let by_id: std::collections::HashMap<&str, &Value> = manifests
+        .iter()
+        .filter_map(|m| m["adapter_id"].as_str().map(|id| (id, m)))
+        .collect();
     let mut seen = std::collections::HashSet::new();
     let mut selected = Vec::new();
+    let mut selected_ids = std::collections::HashSet::new();
     for id in requested {
         if seen.insert(id.clone()) {
+            selected_ids.insert(id.clone());
             selected.push(
-                manifests
-                    .iter()
-                    .find(|m| m["adapter_id"].as_str() == Some(&id))
-                    .cloned()
+                by_id
+                    .get(id.as_str())
+                    .map(|m| (*m).clone())
                     .unwrap_or_else(|| {
                         serde_json::json!(
                     {"adapter_id": id, "status": "requested_missing_manifest"})
@@ -281,7 +358,9 @@ fn select(p: &Value, s: &Value, manifests: &[Value]) -> Result<Vec<Value>, Organ
     if let Some(sha) = sha {
         for m in manifests {
             if m["source_sha256"].as_str() == Some(&sha)
-                && !selected.iter().any(|x| x["adapter_id"] == m["adapter_id"])
+                && m["adapter_id"]
+                    .as_str()
+                    .is_none_or(|id| !selected_ids.contains(id))
             {
                 selected.push(m.clone());
             }
@@ -289,12 +368,53 @@ fn select(p: &Value, s: &Value, manifests: &[Value]) -> Result<Vec<Value>, Organ
     }
     Ok(selected)
 }
+fn validate_payload_scalars(op: &str, p: &Value, s: &Value) -> Result<(), OrganelleError> {
+    // Payload/state scalars first: malformed manifests must not mask them.
+    match op {
+        "token_ceiling" => {
+            ceiling(p, s)?;
+        }
+        "select_adapters" => {
+            requested_ids(p)?;
+            str_field(s, "digest")?;
+            str_field(p, "source_sha256")?;
+            str_field(p, "sha256")?;
+        }
+        "dual_engine" => {
+            pint_field(p, "gpu_total_mb", 0)?;
+            pint_field(p, "budget_vram_mb", 4096)?;
+            ceiling(p, s)?;
+        }
+        _ => {
+            pint_field(p, "budget_vram_mb", 4096)?;
+            pint_field(p, "vram_reserve_mb", 768)?;
+            str_field(p, "model_id")?;
+            str_field(p, "base_model_id")?;
+            str_field(p, "embedding_model")?;
+            pint_field(p, "base_model_vram_mb", 1800)?;
+            pint_field(p, "embedding_model_vram_mb", 384)?;
+            bool_field(p, "embedding_requested")?;
+            bool_field(p, "dynamic_embedding")?;
+            bool_field(p, "embedding_flash")?;
+            pint_field(p, "gpu_total_mb", 0)?;
+            if let Some(v) = p.get("gpu_free_mb") {
+                pint(v, 0)?;
+            }
+            requested_ids(p)?;
+            str_field(s, "digest")?;
+            str_field(p, "source_sha256")?;
+            str_field(p, "sha256")?;
+            ceiling(p, s)?;
+        }
+    }
+    Ok(())
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     if !matches!(
         op,
         "plan" | "dual_engine" | "select_adapters" | "token_ceiling"
     ) {
-        return Err(OrganelleError::not_found(format!("unknown op {op}")));
+        return Err(OrganelleError::not_found("unknown op"));
     }
     check_fields(input, &["payload", "state", "manifests"])?;
     let p = input
@@ -307,19 +427,18 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         Some(v) if v.is_object() => v,
         Some(_) => return Err(err("state must be an object")),
     };
-    let manifests: Vec<Value> = match input.get("manifests") {
+    let empty_manifests: Vec<Value> = Vec::new();
+    let manifests: &[Value] = match input.get("manifests") {
         None => {
             if op == "select_adapters" {
                 return Err(err("manifests array required"));
             }
-            Vec::new()
+            &empty_manifests
         }
         Some(v) => v
             .as_array()
-            .cloned()
             .ok_or_else(|| err("manifests must be an array"))?,
     };
-    validate_manifests(&manifests)?;
     let (payload_fields, state_fields): (&[&str], &[&str]) = match op {
         "token_ceiling" => (&["tags", "tag", "labels"], &["tags", "tag", "labels"]),
         "select_adapters" => (
@@ -368,10 +487,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     };
     check_fields(p, payload_fields)?;
     check_fields(s, state_fields)?;
+    validate_payload_scalars(op, p, s)?;
+    validate_manifests(manifests)?;
     match op {
         "token_ceiling" => Ok(serde_json::json!({"ceiling": ceiling(p, s)?})),
         "select_adapters" => Ok(serde_json::json!(
-            {"adapters": select(p, s, &manifests)?})),
+            {"adapters": select(p, s, manifests)?})),
         "dual_engine" => {
             let gpu_total = pint_field(p, "gpu_total_mb", 0)?;
             let budget = pint_field(p, "budget_vram_mb", 4096)?.min(if gpu_total > 0 {
@@ -403,8 +524,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let base_mb = pint_field(p, "base_model_vram_mb", 1800)?;
             let emb_mb = pint_field(p, "embedding_model_vram_mb", 384)?;
             let emb_req = bool_field(p, "embedding_requested")?
-                || bool_field(p, "dynamic_embedding")?
-                || bool_field(p, "embedding_flash")?;
+                | bool_field(p, "dynamic_embedding")?
+                | bool_field(p, "embedding_flash")?;
             let gpu_total = pint_field(p, "gpu_total_mb", 0)?;
             let gpu_free = match p.get("gpu_free_mb") {
                 None => None,
@@ -437,7 +558,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "artifact_id": base_id, "artifact_kind": "base_model",
                 "estimated_mb": base_mb}));
             let mut remaining = (alloc - used).max(0);
-            for m in select(p, s, &manifests)? {
+            for m in select(p, s, manifests)? {
                 let id = m["adapter_id"]
                     .as_str()
                     .unwrap_or("unknown_adapter")
@@ -498,7 +619,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "headroom_after_attached_mb": max_res - used,
                 "slots": slots, "lora_context_token_ceiling": ceiling(p, s)?}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found("unknown op")),
     }
 }
 
@@ -515,28 +636,28 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "plan".to_string(),
                 description: "VRAM slot plan allow/defer/reject (GPU caller-supplied)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["payload"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["payload"],"properties":{"payload":{"type":"object"},"state":{"type":"object"},"manifests":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "dual_engine".to_string(),
                 description: "Dual-engine residency envelope".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["payload"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["payload"],"properties":{"payload":{"type":"object"},"state":{"type":"object"},"manifests":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "select_adapters".to_string(),
                 description: "Select adapters from caller-supplied manifests".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["payload", "manifests"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["payload", "manifests"],"properties":{"payload":{"type":"object"},"state":{"type":"object"},"manifests":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "token_ceiling".to_string(),
                 description: "LoRA context token ceiling".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["payload"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["payload"],"properties":{"payload":{"type":"object"},"state":{"type":"object"},"manifests":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },

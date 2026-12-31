@@ -81,7 +81,7 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input object required"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err("unknown field"));
         }
     }
     Ok(())
@@ -90,30 +90,56 @@ fn clean_str(s: &str) -> bool {
     !s.trim().is_empty() && s.trim() == s
 }
 
-fn depth_ok(v: &Value) -> bool {
+fn identity_ok(s: &str) -> bool {
+    clean_str(s) && s.chars().count() <= 4096 && !s.chars().any(|c| c.is_control())
+}
+fn check_passthrough(v: &Value, what: &str) -> Result<(), OrganelleError> {
+    // Borrowed iterative walk: total key+string chars, depth, node count.
     let mut stack = vec![(v, 0usize)];
+    let (mut chars, mut nodes) = (0usize, 0usize);
     while let Some((x, d)) = stack.pop() {
         if d > 100 {
-            return false;
+            return Err(err(format!("{what} nesting exceeds 100")));
+        }
+        nodes += 1;
+        if nodes > 100_000 {
+            return Err(err(format!("{what} exceeds 100000 nodes")));
         }
         match x {
+            Value::String(s) => chars += s.chars().count(),
             Value::Array(a) => stack.extend(a.iter().map(|y| (y, d + 1))),
-            Value::Object(o) => stack.extend(o.values().map(|y| (y, d + 1))),
+            Value::Object(o) => {
+                for (k, y) in o {
+                    chars += k.chars().count();
+                    stack.push((y, d + 1));
+                }
+            }
             _ => {}
         }
+        if chars > 1_000_000 {
+            return Err(err(format!("{what} exceeds 1000000 total chars")));
+        }
     }
-    true
+    Ok(())
 }
 fn check_str_array(v: &Value, key: &str) -> Result<(), OrganelleError> {
     let a = v
         .as_array()
         .ok_or_else(|| err(format!("{key} must be a string array")))?;
+    if a.len() > 100_000 {
+        return Err(err(format!("{key} exceeds 100000 entries")));
+    }
     let mut seen = std::collections::HashSet::new();
+    let mut total = 0usize;
     for x in a {
         let s = x
             .as_str()
-            .filter(|s| clean_str(s))
+            .filter(|s| identity_ok(s))
             .ok_or_else(|| err(format!("{key} must contain non-blank unpadded strings")))?;
+        total += s.chars().count();
+        if total > 1_000_000 {
+            return Err(err(format!("{key} exceeds 1000000 total chars")));
+        }
         if !seen.insert(s) {
             return Err(err(format!("{key} must be unique")));
         }
@@ -247,7 +273,7 @@ fn req_array<'a>(input: &'a Value, key: &str) -> Result<&'a Vec<Value>, Organell
 }
 fn req_nonempty(input: &Value, key: &str) -> Result<String, OrganelleError> {
     let s = text_of(input, key)?;
-    if !clean_str(&s) {
+    if !identity_ok(&s) {
         return Err(err(format!("{key} must be non-empty")));
     }
     Ok(s)
@@ -302,19 +328,26 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     }
                 }
             }
+            if results.len() > 100_000 {
+                return Err(err("records exceeds 100000"));
+            }
             Ok(serde_json::json!({"records":results}))
         }
         "chunk_records" => {
             check_fields(input, &["records", "chunk_size"])?;
-            let recs = req_array(input, "records")?.clone();
-            if recs.len() > 100_000 {
-                return Err(err("records exceeds 100000"));
-            }
+            // chunk_size first; borrowed records, caps before cloning.
             let size = input["chunk_size"]
                 .as_u64()
                 .filter(|n| *n >= 1)
                 .ok_or_else(|| err("chunk_size must be a positive integer"))?
                 as usize;
+            let recs = req_array(input, "records")?;
+            if recs.len() > 100_000 {
+                return Err(err("records exceeds 100000"));
+            }
+            for r in recs {
+                check_passthrough(r, "record")?;
+            }
             let chunks: Vec<Value> = recs
                 .chunks(size)
                 .map(|c| Value::Array(c.to_vec()))
@@ -326,36 +359,35 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 input,
                 &["records", "labels", "source_file", "source_sha", "now"],
             )?;
-            let records = req_array(input, "records")?.clone();
-            let labels = req_array(input, "labels")?.clone();
-            if records.len() > 100_000 || labels.len() > 100_000 {
-                return Err(err("records/labels exceeds 100000"));
-            }
+            // Source/now scalars first; borrowed records/labels after.
             req_nonempty(input, "source_file")?;
             req_nonempty(input, "source_sha")?;
             let now = match input.get("now") {
                 None => "".to_string(),
                 Some(v) => v
                     .as_str()
-                    .filter(|s| s.is_empty() || clean_str(s))
+                    .filter(|s| s.is_empty() || identity_ok(s))
                     .map(String::from)
                     .ok_or_else(|| err("now must be a non-blank unpadded string"))?,
             };
+            let records = req_array(input, "records")?;
+            let labels = req_array(input, "labels")?;
+            if records.len() > 100_000 || labels.len() > 100_000 {
+                return Err(err("records/labels exceeds 100000"));
+            }
             let mut map = std::collections::HashMap::new();
-            for lb in &labels {
+            for lb in labels {
                 if !lb.is_object() {
                     return Err(err("label must be an object"));
                 }
                 let rid = lb["id"]
                     .as_str()
                     .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| identity_ok(s))
                     .ok_or_else(|| err("label id must be a non-empty string"))?;
-                if !depth_ok(lb) {
-                    return Err(err("label nesting exceeds 100"));
-                }
+                check_passthrough(lb, "label")?;
                 if let Some(v) = lb.get("content_type") {
-                    if v.as_str().is_none_or(|s| !clean_str(s)) {
+                    if v.as_str().is_none_or(|s| !identity_ok(s)) {
                         return Err(err("content_type must be a non-blank unpadded string"));
                     }
                 }
@@ -366,7 +398,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     check_str_array(v, "claim_codes")?;
                 }
                 if let Some(v) = lb.get("outcome") {
-                    if v.as_str().is_none_or(|s| !clean_str(s)) {
+                    if v.as_str().is_none_or(|s| !identity_ok(s)) {
                         return Err(err("outcome must be a non-blank unpadded string"));
                     }
                 }
@@ -378,12 +410,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     let _ = q;
                 }
                 if let Some(v) = lb.get("created_at") {
-                    if v.as_str().is_none_or(|s| !clean_str(s)) {
+                    if v.as_str().is_none_or(|s| !identity_ok(s)) {
                         return Err(err("created_at must be a non-blank unpadded string"));
                     }
                 }
-                if map.insert(rid.clone(), lb.clone()).is_some() {
-                    return Err(err(format!("duplicate label id {rid}")));
+                if map.insert(rid.clone(), lb).is_some() {
+                    return Err(err("duplicate label id"));
                 }
             }
             let mut pairs = Vec::new();
@@ -392,14 +424,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 if !rec.is_object() {
                     return Err(err("record must be an object"));
                 }
-                if !depth_ok(rec) {
-                    return Err(err("record nesting exceeds 100"));
-                }
+                check_passthrough(rec, "record")?;
                 if let Some(v) = rec.get("claim_codes") {
                     check_str_array(v, "claim_codes")?;
                 }
                 if let Some(v) = rec.get("outcome") {
-                    if v.as_str().is_none_or(|s| !clean_str(s)) {
+                    if v.as_str().is_none_or(|s| !identity_ok(s)) {
                         return Err(err("outcome must be a non-blank unpadded string"));
                     }
                 }
@@ -423,7 +453,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     }
                 }
                 let rid = match &rec["id"] {
-                    Value::String(s) if clean_str(s) => s.clone(),
+                    Value::String(s) if identity_ok(s) => s.clone(),
                     Value::Number(n) => n.to_string(),
                     _ => {
                         return Err(err(
@@ -432,15 +462,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     }
                 };
                 if !seen_rids.insert(rid.clone()) {
-                    return Err(err(format!("duplicate record id {rid}")));
+                    return Err(err("duplicate record id"));
                 }
-                let lb = map
+                let null = Value::Null;
+                let lb: &Value = map
                     .get(&rid)
-                    .cloned()
-                    .or_else(|| map.get(&format!("r{}", idx + 1)).cloned())
-                    .or_else(|| map.get(&idx.to_string()).cloned())
-                    .or_else(|| labels.get(idx).cloned())
-                    .unwrap_or(Value::Null);
+                    .copied()
+                    .or_else(|| map.get(&format!("r{}", idx + 1)).copied())
+                    .or_else(|| map.get(&idx.to_string()).copied())
+                    .or_else(|| labels.get(idx))
+                    .unwrap_or(&null);
                 let mut messages = match rec.get("messages") {
                     None => Vec::new(),
                     Some(v) => {
@@ -500,7 +531,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 let hash_label = if lb.is_null() {
                     String::new()
                 } else {
-                    sha256_hex(py_json(&lb).as_bytes())
+                    sha256_hex(py_json(lb).as_bytes())
                 };
                 pairs.push(serde_json::json!({"id":rid,"source":input["source_file"],
     "content_type":lb["content_type"].as_str().unwrap_or("unknown"),
@@ -518,7 +549,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             Ok(serde_json::json!({"pairs":pairs}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found("unknown op")),
     }
 }
 pub fn manifest() -> OrganelleManifest {
@@ -532,21 +563,21 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "extract_json".to_string(),
                 description: "Extract JSON object from fenced/truncated text".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["text"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":1000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "extract_jsonl".to_string(),
                 description: "Extract JSONL objects or wrapped list".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["text"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":1000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "chunk_records".to_string(),
                 description: "Chunk records".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["records", "chunk_size"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["records", "chunk_size"],"properties":{"records":{"type":"array","maxItems":100000},"chunk_size":{"type":"integer","minimum":1}}}),
                 mutation_class: None,
                 required_capability: None,
             },
@@ -554,7 +585,7 @@ pub fn manifest() -> OrganelleManifest {
                 op: "merge_labels".to_string(),
                 description: "Merge labels with source records (timestamps caller-supplied)"
                     .to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["records", "labels", "source_file", "source_sha"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["records", "labels", "source_file", "source_sha"],"properties":{"records":{"type":"array","maxItems":100000},"labels":{"type":"array","maxItems":100000},"source_file":{"type":"string"},"source_sha":{"type":"string"},"now":{"type":"string"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
