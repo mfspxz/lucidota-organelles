@@ -13,6 +13,23 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave97: bounded/masked error echo.
+fn echo(s: &str) -> String {
+    s.chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+            {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -71,7 +88,7 @@ fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .as_object()
         .ok_or_else(|| err("object input required"))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
-        return Err(err(format!("unknown field {k}")));
+        return Err(err(format!("unknown field {}", echo(k))));
     }
     Ok(())
 }
@@ -117,7 +134,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 // Exact count, not an f64 approximation of it.
                 "audit_debt": ema}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 

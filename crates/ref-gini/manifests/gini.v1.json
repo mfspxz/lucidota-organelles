@@ -1,36 +1,47 @@
 {
- "authority": {
-  "declared_valence": "proven",
-  "granted_capabilities": [],
-  "mutation_class": "read_only",
-  "required_capability": null
- },
- "codon": "gi",
- "contracts": [
-  {
-   "description": "Gini inequality coefficient of non-negative values",
-   "input_schema": {
-    "required": [
-     "values"
+    "schema_version": "1",
+    "name": "gini",
+    "codon": "gi",
+    "version": "1.0.0",
+    "description": "Reference Gini coefficient organelle (ALGOS gini_coefficient.py port)",
+    "contracts": [
+        {
+            "op": "gini",
+            "description": "Gini inequality coefficient of non-negative values",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "values": {
+                        "items": {
+                            "minimum": 0,
+                            "type": "number"
+                        },
+                        "maxItems": 1000000,
+                        "type": "array"
+                    }
+                },
+                "required": [
+                    "values"
+                ],
+                "type": "object"
+            }
+        }
     ],
-    "type": "object"
-   },
-   "op": "gini"
-  }
- ],
- "description": "Reference Gini coefficient organelle (ALGOS gini_coefficient.py port)",
- "name": "gini",
- "receipt_policy": {
-  "algorithm": "sha256",
-  "chain": true,
-  "content_addressed": true
- },
- "schema_version": "1",
- "transports": [
-  "native",
-  "unix_socket",
-  "mcp",
-  "rest"
- ],
- "version": "1.0.0"
+    "authority": {
+        "mutation_class": "read_only",
+        "declared_valence": "proven",
+        "required_capability": null,
+        "granted_capabilities": []
+    },
+    "transports": [
+        "native",
+        "unix_socket",
+        "mcp",
+        "rest"
+    ],
+    "receipt_policy": {
+        "content_addressed": true,
+        "algorithm": "sha256",
+        "chain": true
+    }
 }

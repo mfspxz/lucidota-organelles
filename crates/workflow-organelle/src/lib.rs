@@ -269,8 +269,45 @@ fn valid_cap(c: &str) -> bool {
     n >= 2
 }
 
+/// Wave97: bounded/masked error echo; canonical identity check
+/// (padded/invisible/bidi identities minted lookalikes).
+fn echo(s: &str) -> String {
+    s.chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+            {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+fn canonical_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().count() <= 256
+        && s.trim() == s
+        && !s.chars().any(|c| {
+            c.is_control()
+                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+        })
+}
+
 fn valid_ratchet_path(p: &str) -> bool {
-    !p.is_empty() && !p.starts_with('/') && !p.split('/').any(|seg| seg == ".." || seg.is_empty())
+    // Wave97: backslash traversal, dot segments and invisible/format
+    // characters passed the old segment check.
+    !p.is_empty()
+        && p.chars().count() <= 1024
+        && !p.starts_with('/')
+        && !p.contains('\\')
+        && canonical_id(p)
+        && !p
+            .split('/')
+            .any(|seg| seg == ".." || seg == "." || seg.is_empty())
 }
 
 /// Domain-separated, length-prefixed canonical encoding -> receipt identity.
@@ -289,7 +326,15 @@ pub fn spec_receipt_id(spec: &WorkflowSpec) -> Digest32 {
         QuarantinePolicy::FailClosed => b"fail_closed" as &[u8],
         QuarantinePolicy::LeaseCheck => b"lease_check",
     });
-    push(spec.ratchet_out.as_deref().unwrap_or("").as_bytes());
+    // Wave97: None and Some("") hashed identically; discriminant first
+    // (receipt ids change vs pre-wave97 encoding, labelled).
+    match &spec.ratchet_out {
+        None => push(&[0]),
+        Some(p) => {
+            push(&[1]);
+            push(p.as_bytes());
+        }
+    }
     // Section counts: length-prefixing alone lets fields shift sections.
     let mut caps: Vec<&String> = spec.requires_caps.iter().collect();
     caps.sort();
@@ -337,8 +382,16 @@ fn validate_spec(spec: &WorkflowSpec) -> Result<(), CompileError> {
         return Err(CompileError::EmptyWorkflow);
     }
     Dial::new(spec.dial.acq, spec.dial.imp, spec.dial.dist)?;
-    if spec.id.trim().is_empty() {
+    if !canonical_id(&spec.id) {
         return Err(CompileError::BadCap("empty workflow id".into()));
+    }
+    {
+        let mut seen = BTreeSet::new();
+        for c in &spec.requires_caps {
+            if !seen.insert(c) {
+                return Err(CompileError::BadCap(format!("duplicate cap {}", echo(c))));
+            }
+        }
     }
     for c in &spec.requires_caps {
         if !valid_cap(c) {
@@ -358,8 +411,25 @@ fn validate_spec(spec: &WorkflowSpec) -> Result<(), CompileError> {
         if !ids.insert(s.id.clone()) {
             return Err(CompileError::DuplicateStep(s.id.clone()));
         }
-        if s.id.trim().is_empty() || s.organelle.trim().is_empty() {
+        if !canonical_id(&s.id) || !canonical_id(&s.organelle) {
             return Err(CompileError::BadCap("empty step id/organelle".into()));
+        }
+        {
+            let mut seen = BTreeSet::new();
+            for c in &s.requires_caps {
+                if !seen.insert(c) {
+                    return Err(CompileError::BadCap(format!("duplicate cap {}", echo(c))));
+                }
+            }
+            let mut seen_r = BTreeSet::new();
+            for r in &s.emits_receipts {
+                if !canonical_id(r) || !seen_r.insert(r) {
+                    return Err(CompileError::BadCap(format!(
+                        "bad receipt kind {}",
+                        echo(r)
+                    )));
+                }
+            }
         }
         if s.role == StepRole::Judge {
             return Err(CompileError::JudgeInsideGraph(s.id.clone()));
@@ -370,6 +440,14 @@ fn validate_spec(spec: &WorkflowSpec) -> Result<(), CompileError> {
             }
             if c == "cap.self.certify" {
                 return Err(CompileError::SelfCertify(s.id.clone()));
+            }
+        }
+    }
+    {
+        let mut seen_e = BTreeSet::new();
+        for e in &spec.edges {
+            if !seen_e.insert(e) {
+                return Err(CompileError::BadCap("duplicate edge".into()));
             }
         }
     }
@@ -386,6 +464,12 @@ fn validate_spec(spec: &WorkflowSpec) -> Result<(), CompileError> {
     for (_, b) in &spec.edges {
         *indeg.get_mut(b.as_str()).unwrap() += 1;
     }
+    // Wave97: adjacency list; rescanning all edges per popped node was
+    // O(V*E) and hung on a 150k-step chain.
+    let mut adj: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (a, b) in &spec.edges {
+        adj.entry(a.as_str()).or_default().push(b.as_str());
+    }
     let mut queue: Vec<&str> = indeg
         .iter()
         .filter(|&(_, &d)| d == 0)
@@ -394,12 +478,12 @@ fn validate_spec(spec: &WorkflowSpec) -> Result<(), CompileError> {
     let mut seen = 0usize;
     while let Some(n) = queue.pop() {
         seen += 1;
-        for (a, b) in &spec.edges {
-            if a == n {
-                let d = indeg.get_mut(b.as_str()).unwrap();
+        if let Some(next) = adj.get(n) {
+            for b in next {
+                let d = indeg.get_mut(b).unwrap();
                 *d -= 1;
                 if *d == 0 {
-                    queue.push(b.as_str());
+                    queue.push(b);
                 }
             }
         }
@@ -429,16 +513,10 @@ pub fn lower(spec: &WorkflowSpec) -> Result<Lowered, CompileError> {
                 zoom: s.zoom,
                 quarantine_policy: spec.quarantine_policy,
             });
-        for c in &s.requires_caps {
-            if !m.caps_required.contains(c) {
-                m.caps_required.push(c.clone());
-            }
-        }
-        for r in &s.emits_receipts {
-            if !m.receipt_kinds.contains(r) {
-                m.receipt_kinds.push(r.clone());
-            }
-        }
+        // Wave97: contains() dedup was quadratic in caps/kinds per
+        // organelle; set-extend then the sort below canonicalizes.
+        m.caps_required.extend(s.requires_caps.iter().cloned());
+        m.receipt_kinds.extend(s.emits_receipts.iter().cloned());
         m.inputs.push(Port {
             name: format!("{}.in", s.id),
             ty: "envelope".into(),
@@ -468,8 +546,11 @@ pub fn lower(spec: &WorkflowSpec) -> Result<Lowered, CompileError> {
     }
     for m in by_organelle.values_mut() {
         m.caps_provided.sort();
+        m.caps_provided.dedup();
         m.caps_required.sort();
+        m.caps_required.dedup();
         m.receipt_kinds.sort();
+        m.receipt_kinds.dedup();
     }
     Ok(Lowered {
         manifests: by_organelle.into_values().collect(),
@@ -569,10 +650,25 @@ impl RatchetCorpus {
         reproducer: Vec<u8>,
         receipt_hash: Digest32,
     ) -> Result<Digest32, CompileError> {
+        // Wave97: empty reproducer / blank attribution is not a case;
+        // re-add with conflicting attribution was silently dropped.
+        if reproducer.is_empty() {
+            return Err(CompileError::MissingGate("empty_reproducer"));
+        }
+        if reproducer.len() > 16 * 1024 * 1024 {
+            return Err(CompileError::MissingGate("reproducer_too_large"));
+        }
+        if !canonical_id(crate_name) || !canonical_id(vector) {
+            return Err(CompileError::MissingGate("corpus_attribution"));
+        }
         let case_id = sha256(&reproducer);
         let key = hex(&case_id);
         if let Some(existing) = self.cases.get(&key) {
-            if existing.reproducer != reproducer {
+            if existing.reproducer != reproducer
+                || existing.crate_name != crate_name
+                || existing.vector != vector
+                || existing.receipt_hash != receipt_hash
+            {
                 return Err(CompileError::DuplicateCaseConflict(key));
             }
             return Ok(case_id); // idempotent re-add
@@ -1198,7 +1294,7 @@ pub fn preset_by_id(id: &str) -> Result<&'static DialPresetV1, CompileError> {
     PRESETS_V1
         .iter()
         .find(|p| p.id == id)
-        .ok_or_else(|| CompileError::UnknownPreset(id.into()))
+        .ok_or_else(|| CompileError::UnknownPreset(echo(id)))
 }
 
 /// Observed run metrics fed to the evaluator. All counts, no vibes.
@@ -1254,12 +1350,13 @@ pub fn evaluate_preset(preset: &DialPresetV1, m: &RunMetrics) -> Evaluation {
             reasons.push(format!("cap {name} exceeded: {observed} > {limit}"));
         }
     }
-    let distill_pct = m
-        .distilled
-        .saturating_mul(100)
-        .checked_div(m.total_items)
-        .unwrap_or(0)
-        .min(100) as u8;
+    // Wave97: saturating_mul(100) overflowed before the divide, so
+    // distilled == total == u64::MAX scored 1%; exact u128 ratio.
+    let distill_pct = if m.total_items == 0 {
+        0
+    } else {
+        ((m.distilled as u128 * 100) / m.total_items as u128).min(100) as u8
+    };
     let f = &preset.floors;
     let mut floor_miss = false;
     if m.distilled > m.total_items {
@@ -2080,17 +2177,22 @@ pub const HARD_MAX_DEPTH: u32 = 4;
 pub const HARD_MAX_CALLS: u64 = 10_000;
 pub fn parse_presets_toml(text: &str) -> Result<Vec<PresetRow>, String> {
     let mut rows = Vec::new();
-    let mut cur: Option<(String, Zoom, Dial, u32, u64)> = None;
+    // Wave97: zoom presence tracked (missing zoom defaulted to L1);
+    // strict quoted strings and bracketed dial; bounded error echoes.
+    let mut cur: Option<(String, Zoom, Dial, u32, u64, bool)> = None;
     let mut seen_schema = false;
     let mut seen_q = false;
     let mut seen_f = false;
     let mut seen_keys: Vec<String> = Vec::new();
-    let flush = |cur: &mut Option<(String, Zoom, Dial, u32, u64)>,
+    let flush = |cur: &mut Option<(String, Zoom, Dial, u32, u64, bool)>,
                  rows: &mut Vec<PresetRow>|
      -> Result<(), String> {
-        if let Some((id, zoom, dial, md, mc)) = cur.take() {
+        if let Some((id, zoom, dial, md, mc, zoom_seen)) = cur.take() {
             if id.is_empty() {
                 return Err("preset id empty".into());
+            }
+            if !zoom_seen {
+                return Err("preset zoom missing".into());
             }
             if dial.acq as u16 + dial.imp as u16 + dial.dist as u16 != 100 {
                 return Err("dial missing or !=100".into());
@@ -2102,7 +2204,7 @@ pub fn parse_presets_toml(text: &str) -> Result<Vec<PresetRow>, String> {
                 return Err(format!("max_calls {mc} out of bounds"));
             }
             if rows.iter().any(|r: &PresetRow| r.id == id) {
-                return Err(format!("duplicate preset {id}"));
+                return Err(format!("duplicate preset {}", echo(&id)));
             }
             rows.push(PresetRow {
                 id,
@@ -2132,13 +2234,14 @@ pub fn parse_presets_toml(text: &str) -> Result<Vec<PresetRow>, String> {
                 },
                 0,
                 0,
+                false,
             ));
             continue;
         }
         let (k, v) = line.split_once('=').ok_or(format!("line {} no =", n + 1))?;
         let (k, v) = (k.trim(), v.trim());
         if seen_keys.iter().any(|x| x == k) {
-            return Err(format!("line {} duplicate key {k}", n + 1));
+            return Err(format!("line {} duplicate key {}", n + 1, echo(k)));
         }
         seen_keys.push(k.to_string());
         match (cur.is_some(), k) {
@@ -2161,22 +2264,29 @@ pub fn parse_presets_toml(text: &str) -> Result<Vec<PresetRow>, String> {
                 seen_f = true;
             }
             (true, "id") => {
-                cur.as_mut().unwrap().0 = v.trim_matches('"').to_string();
-                if !v.starts_with('"') {
-                    return Err("id must quoted".into());
-                }
+                let inner = v
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .filter(|s| !s.contains('"') && canonical_id(s))
+                    .ok_or("id must be a quoted canonical string")?;
+                cur.as_mut().unwrap().0 = inner.to_string();
             }
             (true, "zoom") => {
-                cur.as_mut().unwrap().1 = match v.trim_matches('"') {
-                    "L0_estate" => Zoom::L0Estate,
-                    "L1_organelle" => Zoom::L1Organelle,
-                    "L2_kernel" => Zoom::L2Kernel,
-                    _ => return Err(format!("bad zoom {v}")),
+                let c = cur.as_mut().unwrap();
+                c.5 = true;
+                c.1 = match v {
+                    "\"L0_estate\"" => Zoom::L0Estate,
+                    "\"L1_organelle\"" => Zoom::L1Organelle,
+                    "\"L2_kernel\"" => Zoom::L2Kernel,
+                    _ => return Err(format!("bad zoom {}", echo(v))),
                 };
             }
             (true, "dial") => {
-                let nums: Vec<u8> = v
-                    .trim_matches(|c| c == '[' || c == ']')
+                let inner = v
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .ok_or("dial must be [a,b,c]")?;
+                let nums: Vec<u8> = inner
                     .split(',')
                     .map(|s| s.trim().parse().map_err(|_| "bad dial".to_string()))
                     .collect::<Result<_, _>>()?;
@@ -2192,7 +2302,7 @@ pub fn parse_presets_toml(text: &str) -> Result<Vec<PresetRow>, String> {
             (true, "max_calls") => {
                 cur.as_mut().unwrap().4 = v.parse().map_err(|_| "bad max_calls".to_string())?;
             }
-            _ => return Err(format!("line {} unknown key {k}", n + 1)),
+            _ => return Err(format!("line {} unknown key {}", n + 1, echo(k))),
         }
     }
     flush(&mut cur, &mut rows)?;

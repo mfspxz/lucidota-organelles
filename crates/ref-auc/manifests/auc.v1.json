@@ -1,37 +1,56 @@
 {
-  "schema_version": "1",
-  "name": "auc",
-  "codon": "au",
-  "version": "1.0.0",
-  "description": "Reference Mann-Whitney AUC organelle (inventory A14)",
-  "contracts": [
-    {
-      "op": "auc",
-      "description": "Mann-Whitney AUC, average ranks for ties",
-      "input_schema": {
-        "required": [
-          "pos",
-          "neg"
-        ],
-        "type": "object"
-      }
+    "schema_version": "1",
+    "name": "auc",
+    "codon": "au",
+    "version": "1.0.0",
+    "description": "Reference Mann-Whitney AUC organelle (inventory A14)",
+    "contracts": [
+        {
+            "op": "auc",
+            "description": "Mann-Whitney AUC, average ranks for ties",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "neg": {
+                        "items": {
+                            "type": "number"
+                        },
+                        "maxItems": 1000000,
+                        "minItems": 1,
+                        "type": "array"
+                    },
+                    "pos": {
+                        "items": {
+                            "type": "number"
+                        },
+                        "maxItems": 1000000,
+                        "minItems": 1,
+                        "type": "array"
+                    }
+                },
+                "required": [
+                    "pos",
+                    "neg"
+                ],
+                "type": "object"
+            }
+        }
+    ],
+    "authority": {
+        "mutation_class": "read_only",
+        "declared_valence": "proven",
+        "required_capability": null,
+        "granted_capabilities": []
+    },
+    "transports": [
+        "native",
+        "unix_socket",
+        "mcp",
+        "rest"
+    ],
+    "receipt_policy": {
+        "content_addressed": true,
+        "algorithm": "sha256",
+        "chain": true
     }
-  ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
-  },
-  "transports": [
-    "native",
-    "unix_socket",
-    "mcp",
-    "rest"
-  ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
 }

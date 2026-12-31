@@ -1,38 +1,56 @@
 {
- "authority": {
-  "declared_valence": "proven",
-  "granted_capabilities": [],
-  "mutation_class": "read_only",
-  "required_capability": null
- },
- "codon": "dc",
- "contracts": [
-  {
-   "description": "Weekday 0=Sunday..6=Saturday for a Gregorian date",
-   "input_schema": {
-    "required": [
-     "year",
-     "month",
-     "day"
+    "schema_version": "1",
+    "name": "doomsday",
+    "codon": "dc",
+    "version": "1.0.0",
+    "description": "Reference calendar weekday organelle (ALGOS doomsday_calendar.py port)",
+    "contracts": [
+        {
+            "op": "weekday",
+            "description": "Weekday 0=Sunday..6=Saturday for a Gregorian date",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "day": {
+                        "maximum": 31,
+                        "minimum": 1,
+                        "type": "integer"
+                    },
+                    "month": {
+                        "maximum": 12,
+                        "minimum": 1,
+                        "type": "integer"
+                    },
+                    "year": {
+                        "maximum": 9999,
+                        "minimum": 1,
+                        "type": "integer"
+                    }
+                },
+                "required": [
+                    "year",
+                    "month",
+                    "day"
+                ],
+                "type": "object"
+            }
+        }
     ],
-    "type": "object"
-   },
-   "op": "weekday"
-  }
- ],
- "description": "Reference calendar weekday organelle (ALGOS doomsday_calendar.py port)",
- "name": "doomsday",
- "receipt_policy": {
-  "algorithm": "sha256",
-  "chain": true,
-  "content_addressed": true
- },
- "schema_version": "1",
- "transports": [
-  "native",
-  "unix_socket",
-  "mcp",
-  "rest"
- ],
- "version": "1.0.0"
+    "authority": {
+        "mutation_class": "read_only",
+        "declared_valence": "proven",
+        "required_capability": null,
+        "granted_capabilities": []
+    },
+    "transports": [
+        "native",
+        "unix_socket",
+        "mcp",
+        "rest"
+    ],
+    "receipt_policy": {
+        "content_addressed": true,
+        "algorithm": "sha256",
+        "chain": true
+    }
 }

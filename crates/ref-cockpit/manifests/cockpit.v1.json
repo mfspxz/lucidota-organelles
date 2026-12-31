@@ -1,40 +1,63 @@
 {
-  "schema_version": "1",
-  "name": "cockpit",
-  "codon": "ck",
-  "version": "1.0.0",
-  "description": "Reference cockpit metrics organelle (ALGOS cockpit_metrics.py port)",
-  "contracts": [
-    {
-      "op": "metrics",
-      "description": "Anti-slop ratio, cockpit honesty, audit debt (labelled composition)",
-      "input_schema": {
-        "required": [
-          "claims_with_evidence",
-          "total_claims_emitted",
-          "displayed_ok",
-          "unknown_displayed_as_ok",
-          "exports_missing_audit_step"
-        ],
-        "type": "object"
-      }
+    "schema_version": "1",
+    "name": "cockpit",
+    "codon": "ck",
+    "version": "1.0.0",
+    "description": "Reference cockpit metrics organelle (ALGOS cockpit_metrics.py port)",
+    "contracts": [
+        {
+            "op": "metrics",
+            "description": "Anti-slop ratio, cockpit honesty, audit debt (labelled composition)",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "claims_with_evidence": {
+                        "minimum": 0,
+                        "type": "integer"
+                    },
+                    "displayed_ok": {
+                        "minimum": 0,
+                        "type": "integer"
+                    },
+                    "exports_missing_audit_step": {
+                        "minimum": 0,
+                        "type": "integer"
+                    },
+                    "total_claims_emitted": {
+                        "minimum": 0,
+                        "type": "integer"
+                    },
+                    "unknown_displayed_as_ok": {
+                        "minimum": 0,
+                        "type": "integer"
+                    }
+                },
+                "required": [
+                    "claims_with_evidence",
+                    "total_claims_emitted",
+                    "displayed_ok",
+                    "unknown_displayed_as_ok",
+                    "exports_missing_audit_step"
+                ],
+                "type": "object"
+            }
+        }
+    ],
+    "authority": {
+        "mutation_class": "read_only",
+        "declared_valence": "proven",
+        "required_capability": null,
+        "granted_capabilities": []
+    },
+    "transports": [
+        "native",
+        "unix_socket",
+        "mcp",
+        "rest"
+    ],
+    "receipt_policy": {
+        "content_addressed": true,
+        "algorithm": "sha256",
+        "chain": true
     }
-  ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
-  },
-  "transports": [
-    "native",
-    "unix_socket",
-    "mcp",
-    "rest"
-  ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
 }
