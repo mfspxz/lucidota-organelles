@@ -164,8 +164,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 num(input, "n_params")?,
                 num(input, "n_samples")?,
             );
-            if np < 0.0 || ns < 1.0 {
-                return Err(err("n_params >= 0 and n_samples >= 1 required"));
+            // Wave111: parameter/sample counts are integers;
+            // fractional counts produced a BIC for a fractional model.
+            if np < 0.0 || ns < 1.0 || np.fract() != 0.0 || ns.fract() != 0.0 {
+                return Err(err(
+                    "n_params integer >= 0 and n_samples integer >= 1 required",
+                ));
             }
             let mut bic = -2.0 * ll + np * ns.ln();
             if !bic.is_finite() {
@@ -252,7 +256,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     "train_losses_per_n and n_values must have the same length",
                 ));
             }
-            let y: Vec<f64> = losses.iter().map(|l| l.max(1e-300).ln()).collect();
+            // Wave111: clamping losses to 1e-300 before ln flipped the
+            // slope sign for genuine sub-1e-300 losses (ln is finite
+            // for every positive f64).
+            let y: Vec<f64> = losses.iter().map(|l| l.ln()).collect();
             let x: Vec<f64> = ns.iter().map(|n| n.ln().ln()).collect();
             let xm = x.iter().sum::<f64>() / x.len() as f64;
             let ym = y.iter().sum::<f64>() / y.len() as f64;
@@ -400,6 +407,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 let mut sig = Vec::new();
                 for w in &layers {
                     let pre = matvec(w, &h);
+                    // Wave111: inf/NaN pre-activations were silently
+                    // counted as patterns (inf > 0, NaN > 0 false).
+                    if pre.iter().any(|v| !v.is_finite()) {
+                        return Err(err("activation not finite"));
+                    }
                     sig.extend(pre.iter().map(|v| i64::from(*v > 0.0)));
                     h = pre
                         .iter()
@@ -427,42 +439,42 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "bic".to_string(),
                 description: "Bayesian information criterion".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["log_likelihood","n_params","n_samples"],"properties":{"log_likelihood":{"type":"number"},"n_params":{"type":"number","minimum":0},"n_samples":{"type":"number","minimum":1}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["log_likelihood","n_params","n_samples"],"properties":{"log_likelihood":{"type":"number"},"n_params":{"type":"integer","minimum":0},"n_samples":{"type":"integer","minimum":1}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "waic".to_string(),
                 description: "WAIC estimate".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["log_likelihoods"],"properties":{"log_likelihoods":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["log_likelihoods"],"properties":{"log_likelihoods":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "estimate_rlct".to_string(),
                 description: "RLCT from losses vs n".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["losses","n_values"],"properties":{"losses":{"type":"array","maxItems":100000},"n_values":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["losses","n_values"],"properties":{"losses":{"type":"array","minItems":2,"maxItems":100000,"items":{"type":"number","minimum":0}},"n_values":{"type":"array","minItems":2,"maxItems":100000,"items":{"type":"number","minimum":std::f64::consts::E}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "free_energy".to_string(),
                 description: "Free energy asymptotic".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n","L0","lambda_rlct"],"properties":{"n":{"type":"number"},"L0":{"type":"number"},"lambda_rlct":{"type":"number","minimum":0},"m":{"type":"integer","minimum":1}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n","L0","lambda_rlct"],"properties":{"n":{"type":"number","minimum":1},"L0":{"type":"number"},"lambda_rlct":{"type":"number","minimum":0},"m":{"type":"integer","minimum":1,"default":1}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "grokking_threshold".to_string(),
                 description: "First n where generalize wins".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["lambda_memorize","lambda_generalize","n_train"],"properties":{"lambda_memorize":{"type":"number","minimum":0},"lambda_generalize":{"type":"number"},"n_train":{"type":"integer","minimum":2,"maximum":10000000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["lambda_memorize","lambda_generalize","n_train"],"properties":{"lambda_memorize":{"type":"number","minimum":0},"lambda_generalize":{"type":"number","minimum":0},"n_train":{"type":"integer","minimum":2,"maximum":10000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "activation_patterns".to_string(),
                 description: "Distinct ReLU patterns".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["W_layers","x_samples"],"properties":{"W_layers":{"type":"array"},"x_samples":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["W_layers","x_samples"],"properties":{"W_layers":{"type":"array","minItems":1,"items":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}}}},"x_samples":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}}}}}),
                 mutation_class: None,
                 required_capability: None,
             },

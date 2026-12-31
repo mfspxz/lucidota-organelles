@@ -39,6 +39,28 @@ fn exact(v: &Value) -> Option<f64> {
     }
     v.as_f64()
 }
+fn lookalike(c: char) -> bool {
+    // Wave111: bidi/invisible lookalikes were accepted as distinct
+    // identities (only C0 controls were rejected in places).
+    c.is_control()
+        || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+}
+fn canonical_url(target: &str) -> String {
+    // Wave111: scheme/host are case-insensitive; the same URL in two
+    // cases was extracted twice. Path/query case is preserved.
+    match target.split_once("://") {
+        Some((scheme, rest)) => {
+            let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+            format!(
+                "{}://{}{}",
+                scheme.to_ascii_lowercase(),
+                rest[..host_end].to_ascii_lowercase(),
+                &rest[host_end..]
+            )
+        }
+        None => target.to_string(),
+    }
+}
 fn nz(x: f64) -> f64 {
     if x == 0.0 {
         0.0
@@ -153,6 +175,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "links" => {
             let text = text_of(input, "text")?;
             let mut links = Vec::new();
+            let mut truncated = false;
             let mut seen = std::collections::HashSet::new();
             let mut seen_targets = std::collections::HashSet::new();
             // markdown [anchor](target). Next-']'/next-')' tables keep
@@ -172,7 +195,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let next_close = next_of(']');
             let next_paren = next_of(')');
             let mut i = 0;
-            while i < bytes.len() && links.len() < 10_000 {
+            while i < bytes.len() && !truncated {
                 if bytes[i] == '[' {
                     if let Some(close) = next_close[i] {
                         if close + 1 < bytes.len() && bytes[close + 1] == '(' {
@@ -183,21 +206,31 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                                     .collect::<String>()
                                     .trim()
                                     .to_string();
-                                if !target.is_empty() && !target.contains(char::is_whitespace) {
-                                    let kind = if target.to_lowercase().starts_with("http://")
-                                        || target.to_lowercase().starts_with("https://")
-                                    {
-                                        "url"
+                                if !target.is_empty()
+                                    && !target.contains(char::is_whitespace)
+                                    && !anchor.chars().any(lookalike)
+                                    && !target.chars().any(lookalike)
+                                {
+                                    let lower = target.to_ascii_lowercase();
+                                    let is_url = lower.starts_with("http://")
+                                        || lower.starts_with("https://");
+                                    let kind = if is_url { "url" } else { "markdown" };
+                                    let target = if is_url {
+                                        canonical_url(&target)
                                     } else {
-                                        "markdown"
+                                        target
                                     };
-                                    if seen.insert((
-                                        kind.to_string(),
-                                        target.clone(),
-                                        anchor.clone(),
-                                    )) {
-                                        seen_targets.insert(target.clone());
-                                        links.push(serde_json::json!({"link_kind":kind,"raw_target":target,"anchor_text":anchor,"source":"markdown_link"}));
+                                    let key = (kind.to_string(), target.clone(), anchor.clone());
+                                    if !seen.contains(&key) {
+                                        if links.len() >= 10_000 {
+                                            // Wave111: cap silently dropped
+                                            // further links; disclose it.
+                                            truncated = true;
+                                        } else {
+                                            seen.insert(key);
+                                            seen_targets.insert(target.clone());
+                                            links.push(serde_json::json!({"link_kind":kind,"raw_target":target,"anchor_text":anchor,"source":"markdown_link"}));
+                                        }
                                     }
                                 }
                                 i = end;
@@ -209,7 +242,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             // wikilinks [[target|anchor]]
             let mut rest = text.as_str();
-            while links.len() < 10_000 {
+            while !truncated {
                 let Some(s) = rest.find("[[") else { break };
                 let after = &rest[s + 2..];
                 if let Some(e) = after.find("]]") {
@@ -225,10 +258,19 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         }
                     };
                     if !target.is_empty()
-                        && seen.insert(("wikilink".into(), target.clone(), anchor.clone()))
+                        && !target.chars().any(lookalike)
+                        && !anchor.chars().any(lookalike)
                     {
-                        seen_targets.insert(target.clone());
-                        links.push(serde_json::json!({"link_kind":"wikilink","raw_target":target,"anchor_text":anchor,"source":"wikilink"}));
+                        let key = ("wikilink".to_string(), target.clone(), anchor.clone());
+                        if !seen.contains(&key) {
+                            if links.len() >= 10_000 {
+                                truncated = true;
+                            } else {
+                                seen.insert(key);
+                                seen_targets.insert(target.clone());
+                                links.push(serde_json::json!({"link_kind":"wikilink","raw_target":target,"anchor_text":anchor,"source":"wikilink"}));
+                            }
+                        }
                     }
                     rest = &after[e + 2..];
                 } else {
@@ -238,29 +280,37 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             for tok in
                 text.split(|c: char| c.is_whitespace() || matches!(c, '(' | '<' | '"' | '\''))
             {
-                if links.len() >= 10_000 {
+                if truncated {
                     break;
                 }
-                if tok.to_lowercase().starts_with("http://")
-                    || tok.to_lowercase().starts_with("https://")
-                {
-                    let target = tok
-                        .trim_end_matches(['.', ',', ';', ')', '"', '\'', '>'])
-                        .to_string();
+                let lower = tok.to_ascii_lowercase();
+                if lower.starts_with("http://") || lower.starts_with("https://") {
+                    let target =
+                        canonical_url(tok.trim_end_matches(['.', ',', ';', ')', '"', '\'', '>']));
                     let host = target.split("://").nth(1).unwrap_or("");
                     let already = seen_targets.contains(&target);
                     if !host.is_empty()
                         && !host.starts_with(['/', '.', '?', '#'])
+                        && !target.chars().any(lookalike)
                         && !already
-                        && seen.insert(("url".into(), target.clone(), target.clone()))
                     {
-                        seen_targets.insert(target.clone());
-                        links.push(serde_json::json!({"link_kind":"url","raw_target":target,
-      "anchor_text":target.chars().take(240).collect::<String>(),"source":"bare_url"}));
+                        let key = ("url".to_string(), target.clone(), target.clone());
+                        if !seen.contains(&key) {
+                            if links.len() >= 10_000 {
+                                truncated = true;
+                            } else {
+                                seen.insert(key);
+                                seen_targets.insert(target.clone());
+                                links.push(
+                                    serde_json::json!({"link_kind":"url","raw_target":target,
+      "anchor_text":target.chars().take(240).collect::<String>(),"source":"bare_url"}),
+                                );
+                            }
+                        }
                     }
                 }
             }
-            Ok(serde_json::json!({"links":links}))
+            Ok(serde_json::json!({"links":links,"truncated":truncated}))
         }
         "sticker_score" => {
             let v = num(input, "value")?;
@@ -283,7 +333,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if kind.trim() != kind.as_str() {
                 return Err(err("component_kind must be unpadded"));
             }
-            if kind.chars().count() > 4096 || kind.chars().any(|c| c.is_control()) {
+            if kind.chars().count() > 4096 || kind.chars().any(lookalike) {
                 return Err(err("component_kind exceeds 4096 chars or has controls"));
             }
             let f = input["features"]
@@ -417,14 +467,14 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "sticker_score".to_string(),
                 description: "Score value/full_scale to 0..10000".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["value","full_scale"],"properties":{"value":{"type":"number"},"full_scale":{"type":"number"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["value","full_scale"],"properties":{"value":{"type":"number"},"full_scale":{"type":"number","minimum":0}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "river_label".to_string(),
                 description: "Heuristic river label from features".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["features"],"properties":{"features":{"type":"object"},"component_kind":{"type":"string","maxLength":4096}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["features"],"properties":{"features":{"type":"object","additionalProperties":false,"properties":{"telemetry_manic_velocity":{"type":"number"},"telemetry_protocol_discipline":{"type":"number"},"telemetry_agent_symmetry_ratio":{"type":"number"},"telemetry_collaborative_terms":{"type":"number"},"telemetry_command_terms":{"type":"number"},"rainmaker_corporate_grit_tension":{"type":"number"},"rainmaker_countdown_density":{"type":"number"},"rainmaker_asset_structuring_weight":{"type":"number"},"resilience_resource_exhaustion_metric":{"type":"number"},"resilience_bureaucratic_weaponization_index":{"type":"number"},"resilience_swarm_orchestration_density":{"type":"number"},"goal_signal":{"type":"number"},"friction_signal":{"type":"number"},"identity_signal":{"type":"number"}}},"component_kind":{"type":"string","maxLength":4096,"default":""}}}),
                 mutation_class: None,
                 required_capability: None,
             },

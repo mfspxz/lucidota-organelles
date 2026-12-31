@@ -1,71 +1,202 @@
 {
-  "schema_version": "1",
-  "name": "clifford-voronoi",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "cl",
-  "version": "1.0.0",
-  "description": "Reference Clifford-algebra Voronoi organelle (ALGOS distilled/clifford_voronoi.py port)",
   "contracts": [
     {
-      "op": "product",
       "description": "Geometric/inner/outer product + reverse/grade",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "a": {
+            "additionalProperties": false,
+            "properties": {
+              "components": {
+                "items": {
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "type": "array"
+                },
+                "maxItems": 100000,
+                "type": "array"
+              },
+              "n": {
+                "maximum": 1024,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "n",
+              "components"
+            ],
+            "type": "object"
+          },
+          "b": {
+            "additionalProperties": false,
+            "properties": {
+              "components": {
+                "items": {
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "type": "array"
+                },
+                "maxItems": 100000,
+                "type": "array"
+              },
+              "n": {
+                "maximum": 1024,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "n",
+              "components"
+            ],
+            "type": "object"
+          },
+          "grade": {
+            "default": 1,
+            "maximum": 1024,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
         "required": [
           "a",
           "b"
         ],
         "type": "object"
-      }
+      },
+      "op": "product"
     },
     {
-      "op": "distance",
       "description": "MV Euclidean distance + nearest seed",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "point": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 2,
+            "minItems": 2,
+            "type": "array"
+          },
+          "seeds": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
         "required": [
           "point",
           "seeds"
         ],
         "type": "object"
-      }
+      },
+      "op": "distance"
     },
     {
-      "op": "partition",
       "description": "Voronoi partition by MV distance",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "points": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "seeds": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
         "required": [
           "points",
           "seeds"
         ],
         "type": "object"
-      }
+      },
+      "op": "partition"
     },
     {
-      "op": "rotate",
       "description": "Rotor rotate point toward target",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "angle": {
+            "type": "number"
+          },
+          "target": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 2,
+            "minItems": 2,
+            "type": "array"
+          },
+          "v": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 2,
+            "minItems": 2,
+            "type": "array"
+          }
+        },
         "required": [
           "v",
           "target",
           "angle"
         ],
         "type": "object"
-      }
+      },
+      "op": "rotate"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference Clifford-algebra Voronoi organelle (ALGOS distilled/clifford_voronoi.py port)",
+  "name": "clifford-voronoi",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

@@ -176,25 +176,59 @@ fn same_shape(a: &[Vec<f64>], b: &[Vec<f64>]) -> Result<(), OrganelleError> {
     }
     Ok(())
 }
-fn velocity(input: &Value, z: &[f64], t: f64) -> Result<Vec<f64>, OrganelleError> {
-    // v_fn supplied as affine params: v(z,t) = A z + c*t + d
+struct Velocity {
+    a: Vec<Vec<f64>>,
+    c: Option<Vec<f64>>,
+    d: Option<Vec<f64>>,
+}
+fn parse_velocity(input: &Value, dim: usize) -> Result<Velocity, OrganelleError> {
+    // Wave111: A/c/d were re-parsed from JSON on every solver step.
     let a = matrix(&input["A"])?;
-    if shape(&a, "A")? != (z.len(), z.len()) {
+    if shape(&a, "A")? != (dim, dim) {
         return Err(err("A must be square with dimension matching x0"));
     }
-    let mut v = matvec(&a, z);
+    let mut parsed = Velocity {
+        a,
+        c: None,
+        d: None,
+    };
     for key in ["c", "d"] {
         if input.get(key).is_some() {
             let w = f64_list(&input[key])?;
-            if w.len() != z.len() {
+            if w.len() != dim {
                 return Err(err(format!("{key} length must match x0")));
             }
-            for i in 0..v.len() {
-                v[i] += if key == "c" { w[i] * t } else { w[i] };
+            if key == "c" {
+                parsed.c = Some(w);
+            } else {
+                parsed.d = Some(w);
             }
         }
     }
-    Ok(v)
+    Ok(parsed)
+}
+fn velocity(p: &Velocity, z: &[f64], t: f64) -> Vec<f64> {
+    // v(z,t) = A z + c*t + d. Wave111: row products summed in input
+    // order rounded genuine tiny terms against a huge head term.
+    let mut v: Vec<f64> =
+        p.a.iter()
+            .map(|row| {
+                let mut terms: Vec<f64> = row.iter().zip(z).map(|(a, b)| a * b).collect();
+                terms.sort_by(|a, b| a.abs().partial_cmp(&b.abs()).unwrap());
+                terms.iter().sum()
+            })
+            .collect();
+    if let Some(w) = &p.c {
+        for i in 0..v.len() {
+            v[i] += w[i] * t;
+        }
+    }
+    if let Some(w) = &p.d {
+        for i in 0..v.len() {
+            v[i] += w[i];
+        }
+    }
+    v
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
@@ -264,7 +298,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 }
             }
             let n = diffs.len();
-            let s: f64 = diffs.iter().map(|d| d * d).sum();
+            // Wave111: squared terms summed in input order lost
+            // genuine tiny terms against a huge head term.
+            let mut squares: Vec<f64> = diffs.iter().map(|d| d * d).collect();
+            squares.sort_by(|a, b| a.abs().partial_cmp(&b.abs()).unwrap());
+            let s: f64 = squares.iter().sum();
             let direct = s / n as f64;
             let loss = if direct.is_finite() {
                 direct
@@ -275,8 +313,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 if scale == 0.0 || !scale.is_finite() {
                     direct
                 } else {
-                    let mean_scaled: f64 =
-                        diffs.iter().map(|d| (d / scale).powi(2)).sum::<f64>() / n as f64;
+                    let mut scaled: Vec<f64> = diffs.iter().map(|d| (d / scale).powi(2)).collect();
+                    scaled.sort_by(|a, b| a.abs().partial_cmp(&b.abs()).unwrap());
+                    let mean_scaled: f64 = scaled.iter().sum::<f64>() / n as f64;
                     (scale * mean_scaled.sqrt()).powi(2)
                 }
             };
@@ -313,17 +352,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if steps as u128 * (z.len() as u128).pow(2) > 10_000_000 {
                 return Err(err("work cap: steps * dim^2 exceeds 10000000"));
             }
-            velocity(input, &z, 0.0)?;
+            let vel = parse_velocity(input, z.len())?;
             let mut traj = vec![z.clone()];
             for k in 0..steps {
                 let t = k as f64 * dt;
                 if op == "euler" {
-                    let v = velocity(input, &z, t)?;
+                    let v = velocity(&vel, &z, t);
                     z = z.iter().zip(&v).map(|(zi, vi)| zi + dt * vi).collect();
                 } else {
-                    let k1 = velocity(input, &z, t)?;
+                    let k1 = velocity(&vel, &z, t);
                     let z2: Vec<f64> = z.iter().zip(&k1).map(|(zi, vi)| zi + dt * vi).collect();
-                    let k2 = velocity(input, &z2, t + dt)?;
+                    let k2 = velocity(&vel, &z2, t + dt);
                     z = z
                         .iter()
                         .zip(&k1)
@@ -352,6 +391,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             check_fields(input, &["trajectory"])?;
             let traj = matrix(&input["trajectory"])?;
             shape(&traj, "trajectory")?;
+            // Wave111: a single point has no segments/chord; 1.0 was
+            // reported vacuously.
+            if traj.len() < 2 {
+                return Err(err("trajectory must have at least two points"));
+            }
             // half-differences + max-scaled norms: raw diff/norm overflow
             // at 1e308 scale (inf/inf = NaN -> null before)
             let scaled_norm = |d: &[f64]| -> f64 {
@@ -400,42 +444,42 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "interpolant".to_string(),
                 description: "t*x1+(1-t)*x0 rows".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x0","x1","t"],"properties":{"x0":{"type":"array","maxItems":100000},"x1":{"type":"array","maxItems":100000},"t":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x0","x1","t"],"properties":{"x0":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}}},"x1":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}}},"t":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "target".to_string(),
                 description: "x1-x0".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x0","x1"],"properties":{"x0":{"type":"array","maxItems":100000},"x1":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x0","x1"],"properties":{"x0":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}}},"x1":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "loss".to_string(),
                 description: "Mean squared velocity error".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["v_pred","x0","x1"],"properties":{"v_pred":{"type":"array","maxItems":100000},"x0":{"type":"array","maxItems":100000},"x1":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["v_pred","x0","x1"],"properties":{"v_pred":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}}},"x0":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}}},"x1":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "euler".to_string(),
                 description: "Euler solve, affine v(z,t)=A z + c t + d".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x0","A"],"properties":{"x0":{"type":"array","maxItems":100000},"A":{"type":"array","maxItems":100000},"c":{"type":"array","maxItems":100000},"d":{"type":"array","maxItems":100000},"steps":{"type":"integer","minimum":1,"maximum":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x0","A"],"properties":{"x0":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}},"A":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}}},"c":{"type":"array","maxItems":100000,"items":{"type":"number"}},"d":{"type":"array","maxItems":100000,"items":{"type":"number"}},"steps":{"type":"integer","minimum":1,"maximum":100000,"default":10}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "midpoint".to_string(),
                 description: "Midpoint solve, affine v".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x0","A"],"properties":{"x0":{"type":"array","maxItems":100000},"A":{"type":"array","maxItems":100000},"c":{"type":"array","maxItems":100000},"d":{"type":"array","maxItems":100000},"steps":{"type":"integer","minimum":1,"maximum":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x0","A"],"properties":{"x0":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}},"A":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}}},"c":{"type":"array","maxItems":100000,"items":{"type":"number"}},"d":{"type":"array","maxItems":100000,"items":{"type":"number"}},"steps":{"type":"integer","minimum":1,"maximum":100000,"default":10}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "straightness".to_string(),
                 description: "Chord/arc straightness".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["trajectory"],"properties":{"trajectory":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["trajectory"],"properties":{"trajectory":{"type":"array","minItems":2,"maxItems":100000,"items":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}}}}}),
                 mutation_class: None,
                 required_capability: None,
             },

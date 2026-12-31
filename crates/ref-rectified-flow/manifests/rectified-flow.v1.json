@@ -1,101 +1,315 @@
 {
-  "schema_version": "1",
-  "name": "rectified-flow",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "fx",
-  "version": "1.0.0",
-  "description": "Reference rectified flow organelle (ALGOS rectified_flow.py port)",
   "contracts": [
     {
-      "op": "interpolant",
       "description": "t*x1+(1-t)*x0 rows",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "t": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "x0": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "x1": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
         "required": [
           "x0",
           "x1",
           "t"
         ],
         "type": "object"
-      }
+      },
+      "op": "interpolant"
     },
     {
-      "op": "target",
       "description": "x1-x0",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "x0": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "x1": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
         "required": [
           "x0",
           "x1"
         ],
         "type": "object"
-      }
+      },
+      "op": "target"
     },
     {
-      "op": "loss",
       "description": "Mean squared velocity error",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "v_pred": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "x0": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "x1": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
         "required": [
           "v_pred",
           "x0",
           "x1"
         ],
         "type": "object"
-      }
+      },
+      "op": "loss"
     },
     {
-      "op": "euler",
       "description": "Euler solve, affine v(z,t)=A z + c t + d",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "A": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "c": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "d": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "steps": {
+            "default": 10,
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "x0": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
         "required": [
           "x0",
           "A"
         ],
         "type": "object"
-      }
+      },
+      "op": "euler"
     },
     {
-      "op": "midpoint",
       "description": "Midpoint solve, affine v",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "A": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "c": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "d": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "steps": {
+            "default": 10,
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "x0": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
         "required": [
           "x0",
           "A"
         ],
         "type": "object"
-      }
+      },
+      "op": "midpoint"
     },
     {
-      "op": "straightness",
       "description": "Chord/arc straightness",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "trajectory": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 2,
+            "type": "array"
+          }
+        },
         "required": [
           "trajectory"
         ],
         "type": "object"
-      }
+      },
+      "op": "straightness"
     },
     {
-      "op": "sample_t",
       "description": "numpy RNG sample (rejected)",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {},
         "required": [],
         "type": "object"
-      }
+      },
+      "op": "sample_t"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference rectified flow organelle (ALGOS rectified_flow.py port)",
+  "name": "rectified-flow",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

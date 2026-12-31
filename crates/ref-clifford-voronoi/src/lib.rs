@@ -185,6 +185,9 @@ fn mv_parse(v: &Value) -> Result<(Mv, i64), OrganelleError> {
         return Err(err("mv.components exceeds 100000 entries"));
     }
     let mut m = Mv::new();
+    // Wave111: duplicate check consulted only kept components, so a
+    // tiny-coef first component let the same blade in twice.
+    let mut seen_blades = std::collections::BTreeSet::new();
     for pair in comps {
         let pair = pair
             .as_array()
@@ -206,7 +209,7 @@ fn mv_parse(v: &Value) -> Result<(Mv, i64), OrganelleError> {
         let coef = exact(&pair[1])
             .filter(|c| c.is_finite())
             .ok_or_else(|| err("coef must be a finite number"))?;
-        if m.contains_key(&blade) {
+        if !seen_blades.insert(blade.clone()) {
             return Err(err("duplicate blade in components"));
         }
         if coef.abs() > 1e-15 {
@@ -313,7 +316,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 None => 1,
                 Some(g) => g
                     .as_u64()
-                    .ok_or_else(|| err("grade must be a non-negative integer"))?
+                    .filter(|g| *g <= 1024)
+                    .ok_or_else(|| err("grade must be an integer in 0..=1024"))?
                     as usize,
             };
             let (a, na) = mv_parse(&input["a"])?;
@@ -383,11 +387,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .collect::<Result<_, _>>()?;
             let mut regions: Vec<Vec<Value>> = vec![Vec::new(); seeds.len()];
             for p in &points {
-                let mp = point_mv(*p);
+                // Wave111: raw diffs overflowed to inf for both seeds and
+                // tied to the first; half-differences preserve order.
                 let idx = seeds
                     .iter()
                     .enumerate()
-                    .map(|(i, s)| (i, mv_distance(&mp, s)))
+                    .map(|(i, s)| {
+                        let (sx, sy) = mv_point(s);
+                        (i, (p.0 / 2.0 - sx / 2.0).hypot(p.1 / 2.0 - sy / 2.0))
+                    })
                     .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap().then(a.0.cmp(&b.0)))
                     .unwrap()
                     .0;
@@ -396,10 +404,27 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"regions": regions}))
         }
         "rotate" => {
-            let v = point_mv(point(&input["v"])?);
-            let target = point_mv(point(&input["target"])?);
+            let vp = point(&input["v"])?;
+            let tp = point(&input["target"])?;
+            let v = point_mv(vp);
             let angle = num(input, "angle")?;
-            let plane = mv_grade(&mv_outer(&v, &target), 2);
+            // Wave111: outer(v, target) overflowed at 1e200 scale
+            // although the plane direction and rotated point are
+            // finite; normalize direction vectors first.
+            let vm = vp.0.abs().max(vp.1.abs());
+            let tm = tp.0.abs().max(tp.1.abs());
+            if vm == 0.0 || tm == 0.0 {
+                let (x, y) = mv_point(&v);
+                return Ok(serde_json::json!({"rotated": [x, y],
+                    "mv": mv_json(&v, 2)}));
+            }
+            let plane = mv_grade(
+                &mv_outer(
+                    &point_mv((vp.0 / vm, vp.1 / vm)),
+                    &point_mv((tp.0 / tm, tp.1 / tm)),
+                ),
+                2,
+            );
             mv_finite(&plane, "plane")?;
             if plane.is_empty() {
                 let (x, y) = mv_point(&v);
@@ -439,10 +464,12 @@ pub fn manifest() -> OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "clifford-voronoi".to_string(), codon: "cl".to_string(),
         version: "1.0.0".to_string(), description: "Reference Clifford-algebra Voronoi organelle (ALGOS distilled/clifford_voronoi.py port)".to_string(),
-        contracts: vec![Contract { op: "product".to_string(), description: "Geometric/inner/outer product + reverse/grade".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"object"},"b":{"type":"object"},"grade":{"type":"integer","minimum":0}}}), mutation_class: None, required_capability: None },
-Contract { op: "distance".to_string(), description: "MV Euclidean distance + nearest seed".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["point","seeds"],"properties":{"point":{"type":"array","maxItems":2},"seeds":{"type":"array","maxItems":100000}}}), mutation_class: None, required_capability: None },
-Contract { op: "partition".to_string(), description: "Voronoi partition by MV distance".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["points","seeds"],"properties":{"points":{"type":"array","maxItems":100000},"seeds":{"type":"array","maxItems":100000}}}), mutation_class: None, required_capability: None },
-Contract { op: "rotate".to_string(), description: "Rotor rotate point toward target".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["v","target","angle"],"properties":{"v":{"type":"array","maxItems":2},"target":{"type":"array","maxItems":2},"angle":{"type":"number"}}}), mutation_class: None, required_capability: None }],
+        contracts: vec![
+            Contract { op: "product".to_string(), description: "Geometric/inner/outer product + reverse/grade".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"object","additionalProperties":false,"required":["n","components"],"properties":{"n":{"type":"integer","minimum":1,"maximum":1024},"components":{"type":"array","maxItems":100000,"items":{"type":"array","minItems":2,"maxItems":2}}}},"b":{"type":"object","additionalProperties":false,"required":["n","components"],"properties":{"n":{"type":"integer","minimum":1,"maximum":1024},"components":{"type":"array","maxItems":100000,"items":{"type":"array","minItems":2,"maxItems":2}}}},"grade":{"type":"integer","minimum":0,"maximum":1024,"default":1}}}), mutation_class: None, required_capability: None },
+            Contract { op: "distance".to_string(), description: "MV Euclidean distance + nearest seed".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["point","seeds"],"properties":{"point":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}},"seeds":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}}}}}), mutation_class: None, required_capability: None },
+            Contract { op: "partition".to_string(), description: "Voronoi partition by MV distance".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["points","seeds"],"properties":{"points":{"type":"array","maxItems":100000,"items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}}},"seeds":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}}}}}), mutation_class: None, required_capability: None },
+            Contract { op: "rotate".to_string(), description: "Rotor rotate point toward target".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["v","target","angle"],"properties":{"v":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}},"target":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}},"angle":{"type":"number"}}}), mutation_class: None, required_capability: None },
+        ],
         authority: Authority { mutation_class: MutationClass::ReadOnly,
             declared_valence: Valence::Proven, required_capability: None,
             granted_capabilities: vec![] },

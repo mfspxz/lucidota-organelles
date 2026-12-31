@@ -80,12 +80,19 @@ fn overflow_rejected_not_null() {
     // Product coef overflow.
     let big = mv(json!([[[1], 1e308]]));
     assert!(handle_op("product", &json!({"a": big, "b": big})).is_err());
-    // Rotate huge vector: rotor products overflow.
-    assert!(handle_op(
+    // Rotate huge vector: wave111 normalized plane direction makes
+    // this finite (components ~(-0.29, 1.38)e308); the pre-existing
+    // assertion encoded the intermediate-overflow defect.
+    let out = handle_op(
         "rotate",
-        &json!({"v": [1e308, 1e308], "target": [0, 1], "angle": 1.0})
+        &json!({"v": [1e308, 1e308], "target": [0, 1], "angle": 1.0}),
     )
-    .is_err());
+    .unwrap();
+    assert!(out["rotated"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|x| x.as_f64().unwrap().is_finite()));
 }
 #[test]
 fn valid_semantics_preserved() {

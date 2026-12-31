@@ -84,10 +84,12 @@ fn shape_and_optional_first77() {
 }
 #[test]
 fn intermediate_overflow_finite77() {
-    // np*ln(ns) overflowed although bic = -2*ll + np*ln(ns) is finite
+    // np*ln(ns) overflowed although bic = -2*ll + np*ln(ns) is finite.
+    // Wave111: n_samples is an integer count; fixture changed from
+    // e^2 to 7, preserving the overflow/cancellation intent.
     let v = handle_op(
         "bic",
-        &json!({"log_likelihood":8.9e307,"n_params":1e308,"n_samples":7.38905609893065}),
+        &json!({"log_likelihood":8.9e307,"n_params":1e308,"n_samples":7}),
     )
     .unwrap();
     let bic = v["bic"].as_f64().unwrap();

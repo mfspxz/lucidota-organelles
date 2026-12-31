@@ -241,6 +241,23 @@ fn vec_i64(v: &Value) -> Result<Vec<i64>, OrganelleError> {
         .map(|x| x.as_i64().ok_or_else(|| err("vector ints required")))
         .collect()
 }
+fn bipolar_prescan(v: &Value) -> Result<(), OrganelleError> {
+    // Wave111: every vector was converted before any bipolar check, so
+    // a mistyped later vector masked a non-bipolar earlier one.
+    if let Some(a) = v.as_array() {
+        if a.is_empty() {
+            return Err(err("vector must not be empty"));
+        }
+        for x in a {
+            if let Some(n) = x.as_i64() {
+                if n != 1 && n != -1 {
+                    return Err(err("vector elements must be bipolar (+1/-1)"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
 fn bipolar(v: &[i64]) -> Result<(), OrganelleError> {
     if v.is_empty() {
         return Err(err("vector must not be empty"));
@@ -326,10 +343,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "random_vector" => {
             check_fields(input, &["seed", "dim"])?;
             let dim = dim_of(input)?;
-            let seed = input["seed"]
-                .as_i64()
-                .ok_or_else(|| err("seed required (int)"))?;
-            Ok(serde_json::json!({"vector": random_vector(dim, Some(seed as i128)), "dim": dim}))
+            // Wave111: Python int seeds are arbitrary precision; seeds
+            // above i64::MAX (valid u64 JSON integers) were rejected.
+            let seed: i128 = match input["seed"].as_i64() {
+                Some(s) => s as i128,
+                None => input["seed"]
+                    .as_u64()
+                    .map(|s| s as i128)
+                    .ok_or_else(|| err("seed required (int)"))?,
+            };
+            Ok(serde_json::json!({"vector": random_vector(dim, Some(seed)), "dim": dim}))
         }
         "symbol_vector" => {
             check_fields(input, &["symbol", "dim"])?;
@@ -340,7 +363,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if symbol.trim().is_empty()
                 || symbol.trim() != symbol
                 || symbol.chars().count() > 4096
-                || symbol.chars().any(|c| c.is_control())
+                || symbol.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
             {
                 return Err(err(
                     "symbol must be non-blank unpadded, <=4096 chars, no controls",
@@ -352,6 +375,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "bind" => {
             check_fields(input, &["a", "b"])?;
+            bipolar_prescan(&input["a"])?;
+            bipolar_prescan(&input["b"])?;
             let (a, b) = (vec_i64(&input["a"])?, vec_i64(&input["b"])?);
             bipolar(&a)?;
             bipolar(&b)?;
@@ -373,6 +398,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if work > 10_000_000 {
                 return Err(err("bundle work exceeds 10000000 elements"));
             }
+            for v in arr {
+                bipolar_prescan(v)?;
+            }
             let vecs: Vec<Vec<i64>> = arr.iter().map(vec_i64).collect::<Result<_, _>>()?;
             for v in &vecs {
                 bipolar(v)?;
@@ -389,6 +417,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "similarity" => {
             check_fields(input, &["a", "b"])?;
+            bipolar_prescan(&input["a"])?;
+            bipolar_prescan(&input["b"])?;
             let (a, b) = (vec_i64(&input["a"])?, vec_i64(&input["b"])?);
             bipolar(&a)?;
             bipolar(&b)?;
@@ -412,7 +442,7 @@ pub fn manifest() -> OrganelleManifest {
                 description:
                     "Bipolar random vector, CPython-Random-exact for int seed; dim optional"
                         .to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["seed"],"properties":{"seed":{"type":"integer"},"dim":{"type":"integer"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["seed"],"properties":{"seed":{"type":"integer"},"dim":{"type":"integer","minimum":1,"maximum":1000000,"default":10000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
@@ -420,35 +450,35 @@ pub fn manifest() -> OrganelleManifest {
                 op: "symbol_vector".to_string(),
                 description: "Deterministic symbol vector (sha256-seeded); dim optional"
                     .to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["symbol"],"properties":{"symbol":{"type":"string"},"dim":{"type":"integer"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["symbol"],"properties":{"symbol":{"type":"string","minLength":1,"maxLength":4096},"dim":{"type":"integer","minimum":1,"maximum":1000000,"default":10000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "bind".to_string(),
                 description: "Elementwise product of bipolar vectors".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"array","maxItems":100000},"b":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"integer","enum":[-1,1]}},"b":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"integer","enum":[-1,1]}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "bundle".to_string(),
                 description: "Majority bundle of bipolar vectors (ties -> +1)".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["vectors"],"properties":{"vectors":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["vectors"],"properties":{"vectors":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"integer","enum":[-1,1]}}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "permute".to_string(),
                 description: "Cyclic shift; shifts optional (default 1)".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["vector"],"properties":{"vector":{"type":"array","maxItems":100000},"shifts":{"type":"integer"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["vector"],"properties":{"vector":{"type":"array","maxItems":100000,"items":{"type":"integer"}},"shifts":{"type":"integer","default":1}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "similarity".to_string(),
                 description: "Cosine-equivalent bipolar similarity in [-1,1]".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"array","maxItems":100000},"b":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"integer","enum":[-1,1]}},"b":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"integer","enum":[-1,1]}}}}),
                 mutation_class: None,
                 required_capability: None,
             },

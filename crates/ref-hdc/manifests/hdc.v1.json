@@ -1,88 +1,202 @@
 {
- "authority": {
-  "declared_valence": "proven",
-  "granted_capabilities": [],
-  "mutation_class": "read_only",
-  "required_capability": null
- },
- "codon": "hd",
- "contracts": [
-  {
-   "description": "Bipolar random vector, CPython-Random-exact for int seed; dim optional",
-   "input_schema": {
-    "required": [
-     "seed"
-    ],
-    "type": "object"
-   },
-   "op": "random_vector"
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
   },
-  {
-   "description": "Deterministic symbol vector (sha256-seeded); dim optional",
-   "input_schema": {
-    "required": [
-     "symbol"
-    ],
-    "type": "object"
-   },
-   "op": "symbol_vector"
+  "codon": "hd",
+  "contracts": [
+    {
+      "description": "Bipolar random vector, CPython-Random-exact for int seed; dim optional",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "dim": {
+            "default": 10000,
+            "maximum": 1000000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "seed": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "seed"
+        ],
+        "type": "object"
+      },
+      "op": "random_vector"
+    },
+    {
+      "description": "Deterministic symbol vector (sha256-seeded); dim optional",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "dim": {
+            "default": 10000,
+            "maximum": 1000000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "symbol": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "symbol"
+        ],
+        "type": "object"
+      },
+      "op": "symbol_vector"
+    },
+    {
+      "description": "Elementwise product of bipolar vectors",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "a": {
+            "items": {
+              "enum": [
+                -1,
+                1
+              ],
+              "type": "integer"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "b": {
+            "items": {
+              "enum": [
+                -1,
+                1
+              ],
+              "type": "integer"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "a",
+          "b"
+        ],
+        "type": "object"
+      },
+      "op": "bind"
+    },
+    {
+      "description": "Majority bundle of bipolar vectors (ties -> +1)",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "vectors": {
+            "items": {
+              "items": {
+                "enum": [
+                  -1,
+                  1
+                ],
+                "type": "integer"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "vectors"
+        ],
+        "type": "object"
+      },
+      "op": "bundle"
+    },
+    {
+      "description": "Cyclic shift; shifts optional (default 1)",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "shifts": {
+            "default": 1,
+            "type": "integer"
+          },
+          "vector": {
+            "items": {
+              "type": "integer"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
+        "required": [
+          "vector"
+        ],
+        "type": "object"
+      },
+      "op": "permute"
+    },
+    {
+      "description": "Cosine-equivalent bipolar similarity in [-1,1]",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "a": {
+            "items": {
+              "enum": [
+                -1,
+                1
+              ],
+              "type": "integer"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "b": {
+            "items": {
+              "enum": [
+                -1,
+                1
+              ],
+              "type": "integer"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "a",
+          "b"
+        ],
+        "type": "object"
+      },
+      "op": "similarity"
+    }
+  ],
+  "description": "Reference hyperdimensional computing organelle (ALGOS hdc.py port)",
+  "name": "hdc",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
-  {
-   "description": "Elementwise product of bipolar vectors",
-   "input_schema": {
-    "required": [
-     "a",
-     "b"
-    ],
-    "type": "object"
-   },
-   "op": "bind"
-  },
-  {
-   "description": "Majority bundle of bipolar vectors (ties -> +1)",
-   "input_schema": {
-    "required": [
-     "vectors"
-    ],
-    "type": "object"
-   },
-   "op": "bundle"
-  },
-  {
-   "description": "Cyclic shift; shifts optional (default 1)",
-   "input_schema": {
-    "required": [
-     "vector"
-    ],
-    "type": "object"
-   },
-   "op": "permute"
-  },
-  {
-   "description": "Cosine-equivalent bipolar similarity in [-1,1]",
-   "input_schema": {
-    "required": [
-     "a",
-     "b"
-    ],
-    "type": "object"
-   },
-   "op": "similarity"
-  }
- ],
- "description": "Reference hyperdimensional computing organelle (ALGOS hdc.py port)",
- "name": "hdc",
- "receipt_policy": {
-  "algorithm": "sha256",
-  "chain": true,
-  "content_addressed": true
- },
- "schema_version": "1",
- "transports": [
-  "native",
-  "unix_socket",
-  "mcp",
-  "rest"
- ],
- "version": "1.0.0"
+  "schema_version": "1",
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "version": "1.0.0"
 }

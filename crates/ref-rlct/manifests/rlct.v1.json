@@ -1,94 +1,213 @@
 {
-  "schema_version": "1",
-  "name": "rlct",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "rl",
-  "version": "1.0.0",
-  "description": "Reference RLCT grokking organelle (ALGOS rlct_grokking.py port)",
   "contracts": [
     {
-      "op": "bic",
       "description": "Bayesian information criterion",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "log_likelihood": {
+            "type": "number"
+          },
+          "n_params": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "n_samples": {
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
         "required": [
           "log_likelihood",
           "n_params",
           "n_samples"
         ],
         "type": "object"
-      }
+      },
+      "op": "bic"
     },
     {
-      "op": "waic",
       "description": "WAIC estimate",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "log_likelihoods": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
         "required": [
           "log_likelihoods"
         ],
         "type": "object"
-      }
+      },
+      "op": "waic"
     },
     {
-      "op": "estimate_rlct",
       "description": "RLCT from losses vs n",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "losses": {
+            "items": {
+              "minimum": 0,
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "minItems": 2,
+            "type": "array"
+          },
+          "n_values": {
+            "items": {
+              "minimum": 2.718281828459045,
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "minItems": 2,
+            "type": "array"
+          }
+        },
         "required": [
           "losses",
           "n_values"
         ],
         "type": "object"
-      }
+      },
+      "op": "estimate_rlct"
     },
     {
-      "op": "free_energy",
       "description": "Free energy asymptotic",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "L0": {
+            "type": "number"
+          },
+          "lambda_rlct": {
+            "minimum": 0,
+            "type": "number"
+          },
+          "m": {
+            "default": 1,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "n": {
+            "minimum": 1,
+            "type": "number"
+          }
+        },
         "required": [
           "n",
           "L0",
           "lambda_rlct"
         ],
         "type": "object"
-      }
+      },
+      "op": "free_energy"
     },
     {
-      "op": "grokking_threshold",
       "description": "First n where generalize wins",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "lambda_generalize": {
+            "minimum": 0,
+            "type": "number"
+          },
+          "lambda_memorize": {
+            "minimum": 0,
+            "type": "number"
+          },
+          "n_train": {
+            "maximum": 10000000,
+            "minimum": 2,
+            "type": "integer"
+          }
+        },
         "required": [
           "lambda_memorize",
           "lambda_generalize",
           "n_train"
         ],
         "type": "object"
-      }
+      },
+      "op": "grokking_threshold"
     },
     {
-      "op": "activation_patterns",
       "description": "Distinct ReLU patterns",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "W_layers": {
+            "items": {
+              "items": {
+                "items": {
+                  "type": "number"
+                },
+                "maxItems": 100000,
+                "minItems": 1,
+                "type": "array"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "x_samples": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
         "required": [
           "W_layers",
           "x_samples"
         ],
         "type": "object"
-      }
+      },
+      "op": "activation_patterns"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference RLCT grokking organelle (ALGOS rlct_grokking.py port)",
+  "name": "rlct",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

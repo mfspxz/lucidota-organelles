@@ -161,7 +161,7 @@ fn ident_ok(s: &str) -> bool {
     !s.trim().is_empty()
         && !padded(s)
         && s.chars().count() <= 4096
-        && !s.chars().any(|c| (c as u32) < 32 || (c as u32) == 127)
+        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
 }
 fn nz(x: f64) -> f64 {
     if x == 0.0 {
@@ -343,20 +343,26 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 return Ok(serde_json::json!({"cost": 0.0}));
             }
             let w = caputo_weights(m.len(), alpha)?;
-            let mut total: f64 = w
+            // Wave111: terms summed in input order rounded genuine
+            // tiny terms against a huge head term; sum ascending.
+            let mut terms: Vec<f64> = w
                 .iter()
                 .zip(&m)
                 .zip(&p)
                 .map(|((wi, mi), pi)| wi * (mi + pi))
-                .sum();
+                .collect();
+            terms.sort_by(|a, b| a.abs().partial_cmp(&b.abs()).unwrap());
+            let mut total: f64 = terms.iter().sum();
             if !total.is_finite() {
                 // mi+pi overflowed although wi*(mi+pi) is finite.
-                total = w
+                let mut terms: Vec<f64> = w
                     .iter()
                     .zip(&m)
                     .zip(&p)
                     .map(|((wi, mi), pi)| wi * mi + wi * pi)
-                    .sum();
+                    .collect();
+                terms.sort_by(|a, b| a.abs().partial_cmp(&b.abs()).unwrap());
+                total = terms.iter().sum();
             }
             if !total.is_finite() {
                 return Err(err("cost not finite"));
@@ -419,13 +425,21 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     None => 0,
                     Some(w) => (i as i64 - w).max(0) as usize,
                 };
-                let mut accum = 0.0;
+                // Wave111: raw value differences overflowed although
+                // the weighted derivative is finite; half-differences
+                // (exact scaling) and ascending term order.
+                let mut terms: Vec<f64> = Vec::new();
                 for j in start..i {
                     let d1 = ((i - j) as f64).max(1e-12);
                     let d0 = ((i - j - 1) as f64).max(1e-12);
-                    accum += (d1.powf(-alpha) - d0.powf(-alpha)) * (values[j + 1] - values[j]);
+                    terms.push(
+                        (d1.powf(-alpha) - d0.powf(-alpha))
+                            * (values[j + 1] / 2.0 - values[j] / 2.0),
+                    );
                 }
-                let d = accum / (gamma_val * dt.powf(alpha));
+                terms.sort_by(|a, b| a.abs().partial_cmp(&b.abs()).unwrap());
+                let accum: f64 = terms.iter().sum();
+                let d = (accum / (gamma_val * dt.powf(alpha))) * 2.0;
                 if !d.is_finite() {
                     return Err(err("derivative not finite"));
                 }
@@ -442,11 +456,13 @@ pub fn manifest() -> OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "evolved-caputo-tree".to_string(), codon: "et".to_string(),
         version: "1.0.0".to_string(), description: "Reference evolved Caputo fractional tree organelle (ALGOS evolved gen1 hybrid caputo/min-cost-tree port)".to_string(),
-        contracts: vec![Contract { op: "gamma".to_string(), description: "Lanczos Gamma(z)".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["z"],"properties":{"z":{"type":"number"}}}), mutation_class: None, required_capability: None },
-Contract { op: "weights".to_string(), description: "Normalized Caputo kernel weights".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["num_steps","alpha"],"properties":{"num_steps":{"type":"integer","minimum":0,"maximum":100000},"alpha":{"type":"number"}}}), mutation_class: None, required_capability: None },
-Contract { op: "contributions".to_string(), description: "Incremental material/path contributions".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["nodes","edge_sequence","root"],"properties":{"nodes":{"type":"object"},"edge_sequence":{"type":"array","maxItems":10000},"root":{"type":"string","maxLength":4096},"path_weight":{"type":"number","minimum":0}}}), mutation_class: None, required_capability: None },
-Contract { op: "cost".to_string(), description: "Fractional tree cost".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["nodes","edge_sequence","root"],"properties":{"nodes":{"type":"object"},"edge_sequence":{"type":"array","maxItems":10000},"root":{"type":"string","maxLength":4096},"path_weight":{"type":"number","minimum":0},"alpha":{"type":"number"}}}), mutation_class: None, required_capability: None },
-Contract { op: "derivative".to_string(), description: "Discrete Caputo derivative".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["values","alpha"],"properties":{"values":{"type":"array","maxItems":10000},"alpha":{"type":"number"},"dt":{"type":"number"},"window_size":{"type":"integer","minimum":1}}}), mutation_class: None, required_capability: None }],
+        contracts: vec![
+            Contract { op: "gamma".to_string(), description: "Lanczos Gamma(z)".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["z"],"properties":{"z":{"type":"number"}}}), mutation_class: None, required_capability: None },
+            Contract { op: "weights".to_string(), description: "Normalized Caputo kernel weights".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["num_steps","alpha"],"properties":{"num_steps":{"type":"integer","minimum":0,"maximum":100000},"alpha":{"type":"number","minimum":0,"maximum":1}}}), mutation_class: None, required_capability: None },
+            Contract { op: "contributions".to_string(), description: "Incremental material/path contributions".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["nodes","edge_sequence","root"],"properties":{"nodes":{"type":"object","additionalProperties":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}}},"edge_sequence":{"type":"array","maxItems":10000,"items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"string","minLength":1,"maxLength":4096}}},"root":{"type":"string","minLength":1,"maxLength":4096},"path_weight":{"type":"number","minimum":0,"default":0.2}}}), mutation_class: None, required_capability: None },
+            Contract { op: "cost".to_string(), description: "Fractional tree cost".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["nodes","edge_sequence","root"],"properties":{"nodes":{"type":"object","additionalProperties":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}}},"edge_sequence":{"type":"array","maxItems":10000,"items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"string","minLength":1,"maxLength":4096}}},"root":{"type":"string","minLength":1,"maxLength":4096},"path_weight":{"type":"number","minimum":0,"default":0.2},"alpha":{"type":"number","minimum":0,"maximum":1,"default":0.5}}}), mutation_class: None, required_capability: None },
+            Contract { op: "derivative".to_string(), description: "Discrete Caputo derivative".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["values","alpha"],"properties":{"values":{"type":"array","maxItems":10000,"items":{"type":"number"}},"alpha":{"type":"number","minimum":0,"maximum":1},"dt":{"type":"number","minimum":0,"default":1},"window_size":{"type":"integer","minimum":1}}}), mutation_class: None, required_capability: None },
+        ],
         authority: Authority { mutation_class: MutationClass::ReadOnly,
             declared_valence: Valence::Proven, required_capability: None,
             granted_capabilities: vec![] },

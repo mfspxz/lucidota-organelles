@@ -1,77 +1,164 @@
 {
-  "schema_version": "1",
-  "name": "krampus-stickers",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "st",
-  "version": "1.0.0",
-  "description": "Reference krampus stickers text feature kernels (krampus_stickers.py port)",
   "contracts": [
     {
-      "op": "normalize",
       "description": "Whitespace normalize + token count",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "maxLength": 1000000,
+            "type": "string"
+          }
+        },
         "required": [
           "text"
         ],
         "type": "object"
-      }
+      },
+      "op": "normalize"
     },
     {
-      "op": "entropy",
       "description": "Shannon entropy over chars (first 10000)",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "maxLength": 1000000,
+            "type": "string"
+          }
+        },
         "required": [
           "text"
         ],
         "type": "object"
-      }
+      },
+      "op": "entropy"
     },
     {
-      "op": "links",
       "description": "Markdown/wikilink/bare-url extraction",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "maxLength": 1000000,
+            "type": "string"
+          }
+        },
         "required": [
           "text"
         ],
         "type": "object"
-      }
+      },
+      "op": "links"
     },
     {
-      "op": "sticker_score",
       "description": "Score value/full_scale to 0..10000",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "full_scale": {
+            "minimum": 0,
+            "type": "number"
+          },
+          "value": {
+            "type": "number"
+          }
+        },
         "required": [
           "value",
           "full_scale"
         ],
         "type": "object"
-      }
+      },
+      "op": "sticker_score"
     },
     {
-      "op": "river_label",
       "description": "Heuristic river label from features",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "component_kind": {
+            "default": "",
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "features": {
+            "additionalProperties": false,
+            "properties": {
+              "friction_signal": {
+                "type": "number"
+              },
+              "goal_signal": {
+                "type": "number"
+              },
+              "identity_signal": {
+                "type": "number"
+              },
+              "rainmaker_asset_structuring_weight": {
+                "type": "number"
+              },
+              "rainmaker_corporate_grit_tension": {
+                "type": "number"
+              },
+              "rainmaker_countdown_density": {
+                "type": "number"
+              },
+              "resilience_bureaucratic_weaponization_index": {
+                "type": "number"
+              },
+              "resilience_resource_exhaustion_metric": {
+                "type": "number"
+              },
+              "resilience_swarm_orchestration_density": {
+                "type": "number"
+              },
+              "telemetry_agent_symmetry_ratio": {
+                "type": "number"
+              },
+              "telemetry_collaborative_terms": {
+                "type": "number"
+              },
+              "telemetry_command_terms": {
+                "type": "number"
+              },
+              "telemetry_manic_velocity": {
+                "type": "number"
+              },
+              "telemetry_protocol_discipline": {
+                "type": "number"
+              }
+            },
+            "type": "object"
+          }
+        },
         "required": [
           "features"
         ],
         "type": "object"
-      }
+      },
+      "op": "river_label"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference krampus stickers text feature kernels (krampus_stickers.py port)",
+  "name": "krampus-stickers",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }
