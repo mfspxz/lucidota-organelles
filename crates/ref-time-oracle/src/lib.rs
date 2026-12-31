@@ -23,14 +23,14 @@ fn manifest() -> OrganelleManifest {
             Contract {
                 op: "now".to_string(),
                 description: "current UTC time".to_string(),
-                input_schema: serde_json::json!({"type": "object", "additionalProperties": false}),
+                input_schema: serde_json::json!({"type": "object", "additionalProperties": false, "properties": {}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "tick".to_string(),
                 description: "monotonic nanoseconds since organelle start".to_string(),
-                input_schema: serde_json::json!({"type": "object", "additionalProperties": false}),
+                input_schema: serde_json::json!({"type": "object", "additionalProperties": false, "properties": {}}),
                 mutation_class: None,
                 required_capability: None,
             },
@@ -48,6 +48,34 @@ fn manifest() -> OrganelleManifest {
             chain: true,
         },
     }
+}
+
+fn bounded(s: &str) -> String {
+    s.chars()
+        .take(64)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+
+/// ISO-8601 UTC for one captured instant (Wave88: `now` previously
+/// read the clock twice — utc_iso and unix_secs could straddle a
+/// second boundary and disagree).
+fn iso_from_unix(secs: u64, micros: u32) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let (h, mi, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    // Civil-from-days (Hinnant), epoch shifted to 0000-03-01.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{s:02}.{micros:06}Z")
 }
 
 pub struct TimeOracle {
@@ -82,19 +110,28 @@ impl Organelle for TimeOracle {
                 .ok_or_else(|| OrganelleError::failed("input must be an empty object"))?;
             if let Some(k) = obj.keys().next() {
                 return Err(OrganelleError::failed(format!(
-                    "unknown field \"{k}\" for op {op}"
+                    "unknown field \"{}\" for op {op}",
+                    bounded(k)
                 )));
             }
         }
         match op {
-            "now" => Ok(serde_json::json!({
-                "utc_iso": organelle_manifest::utc_now_iso(),
-                "unix_secs": organelle_manifest::unix_now(),
-            })),
+            "now" => {
+                let dur = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default();
+                Ok(serde_json::json!({
+                    "utc_iso": iso_from_unix(dur.as_secs(), dur.subsec_micros()),
+                    "unix_secs": dur.as_secs(),
+                }))
+            }
             "tick" => Ok(serde_json::json!({
                 "monotonic_nanos": self.start.elapsed().as_nanos() as u64,
             })),
-            _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+            _ => Err(OrganelleError::not_found(format!(
+                "unknown op {}",
+                bounded(op)
+            ))),
         }
     }
 }

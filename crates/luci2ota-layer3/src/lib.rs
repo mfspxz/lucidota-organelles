@@ -54,6 +54,45 @@ pub enum PolicyError {
 /// `DefaultDenyPolicy::default()` grants ZERO permissions. Hard security invariants
 /// (no operator private key access, no raw credentials, no raw shell, no Cold CAS
 /// mutation) fail closed in `validate()`.
+pub(crate) fn bounded(s: &str) -> String {
+    s.chars()
+        .take(64)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+pub(crate) fn canonical_id(v: &str) -> bool {
+    // Wave88: control chars beyond NUL (newline/ESC/DEL) were accepted
+    // in subjects, partitions, lease subjects and scopes.
+    !v.is_empty() && v.trim() == v && !v.chars().any(|c| c.is_control()) && v.len() <= 256
+}
+fn de_unique_partitions<'de, D>(d: D) -> Result<BTreeSet<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // Wave88: duplicate entries were silently deduped by BTreeSet.
+    let v = Vec::<String>::deserialize(d)?;
+    let set: BTreeSet<String> = v.iter().cloned().collect();
+    if set.len() != v.len() {
+        return Err(serde::de::Error::custom(
+            "duplicate readable_partitions entry",
+        ));
+    }
+    Ok(set)
+}
+fn de_unique_tools<'de, D>(d: D) -> Result<BTreeSet<AllowlistedMcpTool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Vec::<AllowlistedMcpTool>::deserialize(d)?;
+    let set: BTreeSet<AllowlistedMcpTool> = v.iter().copied().collect();
+    if set.len() != v.len() {
+        return Err(serde::de::Error::custom(
+            "duplicate allowlisted_tools entry",
+        ));
+    }
+    Ok(set)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DefaultDenyPolicy {
@@ -64,7 +103,9 @@ pub struct DefaultDenyPolicy {
     pub allow_operator_key_access: bool,
     pub allow_cas_mutation: bool,
     pub allow_network_egress: bool,
+    #[serde(deserialize_with = "de_unique_partitions")]
     pub readable_partitions: BTreeSet<String>,
+    #[serde(deserialize_with = "de_unique_tools")]
     pub allowlisted_tools: BTreeSet<AllowlistedMcpTool>,
     /// Deterministic WASMI instruction fuel budget per invocation (0 = execution denied).
     pub wasmi_fuel_limit: u64,
@@ -96,11 +137,16 @@ impl DefaultDenyPolicy {
     pub fn validate(&self) -> Result<(), PolicyError> {
         // Wave56: canonical identities — empty/padded/NUL subjects and
         // partitions (incl. a "*" wildcard partition) validated fine.
-        let canonical =
-            |v: &str| !v.is_empty() && v.trim() == v && !v.contains('\0') && v.len() <= 256;
+        let canonical = canonical_id;
+        if self.readable_partitions.len() > 1024 {
+            return Err(PolicyError::ForbiddenPrivilege {
+                subject: bounded(&self.subject),
+                reason: "readable_partitions exceeds 1024 entries".into(),
+            });
+        }
         if !canonical(&self.subject) {
             return Err(PolicyError::ForbiddenPrivilege {
-                subject: self.subject.clone(),
+                subject: bounded(&self.subject),
                 reason: "subject must be a non-empty canonical identity (<=256 bytes, unpadded)"
                     .into(),
             });
@@ -108,9 +154,10 @@ impl DefaultDenyPolicy {
         for partition in &self.readable_partitions {
             if !canonical(partition) || partition == "*" {
                 return Err(PolicyError::ForbiddenPrivilege {
-                    subject: self.subject.clone(),
+                    subject: bounded(&self.subject),
                     reason: format!(
-                        "readable partition {partition:?} is not a canonical partition name"
+                        "readable partition {:?} is not a canonical partition name",
+                        bounded(partition)
                     ),
                 });
             }
@@ -118,26 +165,26 @@ impl DefaultDenyPolicy {
         // Wave56: unbounded fuel defeats fuel metering.
         if self.wasmi_fuel_limit > 1_000_000_000_000 {
             return Err(PolicyError::ForbiddenPrivilege {
-                subject: self.subject.clone(),
+                subject: bounded(&self.subject),
                 reason: "wasmi_fuel_limit exceeds the metering cap".into(),
             });
         }
         if self.allow_cas_mutation {
             return Err(PolicyError::ForbiddenPrivilege {
-                subject: self.subject.clone(),
+                subject: bounded(&self.subject),
                 reason: "Cold CAS is strictly immutable".into(),
             });
         }
         if self.allow_raw_credentials {
             return Err(PolicyError::ForbiddenPrivilege {
-                subject: self.subject.clone(),
+                subject: bounded(&self.subject),
                 reason: "Principals must use scoped CapabilityLease tokens, never raw credentials"
                     .into(),
             });
         }
         if self.allow_raw_shell {
             return Err(PolicyError::ForbiddenPrivilege {
-                subject: self.subject.clone(),
+                subject: bounded(&self.subject),
                 reason: "Direct shell access is denied; expose allowlisted MCP tools or fuel-metered WASMI plugins".into(),
             });
         }
@@ -145,7 +192,7 @@ impl DefaultDenyPolicy {
         // service is not the operator either.
         if self.principal != PrincipalKind::Operator && self.allow_operator_key_access {
             return Err(PolicyError::ForbiddenPrivilege {
-                subject: self.subject.clone(),
+                subject: bounded(&self.subject),
                 reason: "Only the operator principal may hold Operator signing keys".into(),
             });
         }
@@ -230,8 +277,7 @@ impl CapabilityLeaseBroker {
     ) -> Result<(), PolicyError> {
         // Wave56: padded identities are non-canonical and refused,
         // even on a broker-minted lease.
-        let canonical =
-            |v: &str| !v.is_empty() && v.trim() == v && !v.contains('\0') && v.len() <= 256;
+        let canonical = canonical_id;
         if !canonical(&lease.subject)
             || !canonical(&lease.scope)
             || !canonical(&lease.lease_id)
@@ -239,7 +285,7 @@ impl CapabilityLeaseBroker {
             || self.revoked.contains(&lease.lease_id)
             || now_ms >= lease.expires_at_ms
         {
-            return Err(PolicyError::InvalidLease(lease.lease_id.clone()));
+            return Err(PolicyError::InvalidLease(bounded(&lease.lease_id)));
         }
         let expected = self.compute_mac(
             &lease.lease_id,
@@ -248,12 +294,12 @@ impl CapabilityLeaseBroker {
             lease.expires_at_ms,
         );
         if !expected.ct_eq(&lease.mac) {
-            return Err(PolicyError::InvalidLease(lease.lease_id.clone()));
+            return Err(PolicyError::InvalidLease(bounded(&lease.lease_id)));
         }
         if lease.scope != required_scope {
             return Err(PolicyError::ScopeDenied {
-                lease_id: lease.lease_id.clone(),
-                scope: required_scope.into(),
+                lease_id: bounded(&lease.lease_id),
+                scope: bounded(required_scope),
             });
         }
         Ok(())
@@ -319,7 +365,7 @@ pub fn approve_mutation(
             match gate.verify_done_against(state, obligations) {
                 Ok(()) => Ok(TernaryVerdict::Proven),
                 Err(_) => Err(PolicyError::MutationDenied {
-                    target: workflow_id.clone(),
+                    target: bounded(workflow_id),
                     verdict: TernaryVerdict::Unknown,
                 }),
             }
@@ -331,7 +377,7 @@ pub fn approve_mutation(
             })
         }
         other => Err(PolicyError::MutationDenied {
-            target: format!("{other:?}"),
+            target: bounded(&format!("{other:?}")),
             verdict: TernaryVerdict::Unknown,
         }),
     }

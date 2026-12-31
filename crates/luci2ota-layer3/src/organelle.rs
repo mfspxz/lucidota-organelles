@@ -13,25 +13,38 @@ use organelle_manifest::{
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-use crate::{AllowlistedMcpTool, DefaultDenyPolicy};
+use crate::{bounded, AllowlistedMcpTool, DefaultDenyPolicy};
 use luci2ota_core::PrincipalKind;
 
 fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field \"{}\"", bounded(k))));
+        }
+    }
+    Ok(())
+}
 fn policy(input: &Value) -> Result<DefaultDenyPolicy, OrganelleError> {
-    serde_json::from_value(
-        input
-            .get("policy")
-            .cloned()
-            .ok_or_else(|| err("policy required"))?,
-    )
-    .map_err(|e| err(format!("policy: {e}")))
+    let raw = input.get("policy").ok_or_else(|| err("policy required"))?;
+    // Shape-cap before cloning the whole policy value.
+    if let Some(parts) = raw.get("readable_partitions").and_then(|v| v.as_array()) {
+        if parts.len() > 1024 {
+            return Err(err("readable_partitions exceeds 1024 entries"));
+        }
+    }
+    serde_json::from_value(raw.clone()).map_err(|e| err(format!("policy: {e}")))
 }
 
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "policy_validate" => {
+            check_fields(input, &["policy"])?;
             let p = policy(input)?;
             match p.validate() {
                 Ok(()) => Ok(json!({"valid": true, "subject": p.subject})),
@@ -41,6 +54,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
         }
         "policy_permits" => {
+            check_fields(input, &["policy", "tool", "partition"])?;
             let p = policy(input)?;
             p.validate().map_err(|e| err(e.to_string()))?;
             let tool: Option<AllowlistedMcpTool> = match input.get("tool") {
@@ -49,13 +63,26 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 }
                 None => None,
             };
+            // Wave88: mistyped partition silently became null.
+            let partition = match input.get("partition") {
+                None => None,
+                Some(Value::String(s)) => Some(p.permits_partition(s)),
+                Some(_) => return Err(err("partition must be a string")),
+            };
             Ok(json!({
                 "permits_tool": tool.map(|t| p.permits_tool(t)),
-                "permits_partition": input["partition"].as_str().map(|x| p.permits_partition(x)),
+                "permits_partition": partition,
             }))
         }
         "deny_all" => {
-            let subject = input["subject"].as_str().unwrap_or("unassigned-agent");
+            check_fields(input, &["subject", "principal"])?;
+            // Wave88: mistyped subject silently became the default
+            // identity; absent subject keeps the documented default.
+            let subject = match input.get("subject") {
+                None => "unassigned-agent",
+                Some(Value::String(s)) => s.as_str(),
+                Some(_) => return Err(err("subject must be a string")),
+            };
             let principal: PrincipalKind = match input.get("principal") {
                 Some(v) => {
                     serde_json::from_value(v.clone()).map_err(|e| err(format!("principal: {e}")))?
@@ -63,17 +90,33 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 None => PrincipalKind::DelegatedAgent,
             };
             let p = DefaultDenyPolicy::deny_all(subject, principal);
+            p.validate().map_err(|e| err(e.to_string()))?;
             Ok(serde_json::to_value(p).map_err(|e| err(e.to_string()))?)
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            bounded(op)
+        ))),
     }
 }
 
 fn contract(op: &str, description: &str) -> Contract {
+    let input_schema = match op {
+        "policy_validate" => json!({"type":"object","required":["policy"],
+            "additionalProperties":false,"properties":{"policy":{"type":"object"}}}),
+        "policy_permits" => json!({"type":"object","required":["policy"],
+            "additionalProperties":false,"properties":{
+                "policy":{"type":"object"},
+                "tool":{"type":"string","maxLength":64},
+                "partition":{"type":"string","maxLength":256}}}),
+        _ => json!({"type":"object","additionalProperties":false,"properties":{
+            "subject":{"type":"string","minLength":1,"maxLength":256},
+            "principal":{"type":"string","maxLength":64}}}),
+    };
     Contract {
         op: op.to_string(),
         description: description.to_string(),
-        input_schema: json!({"type": "object"}),
+        input_schema,
         mutation_class: Some(MutationClass::ReadOnly),
         required_capability: None,
     }

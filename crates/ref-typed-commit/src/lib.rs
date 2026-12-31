@@ -104,11 +104,33 @@ pub fn commit_id_for(key: &str, value_hash: &str, parent: &str) -> String {
 /// (`commit` needs `key` + `value`, `parent` optional; `get`/`verify`
 /// need `commit_id`). The host's input-schema validation already
 /// enforces the per-op required fields before typed decode runs.
+fn present_value<'de, D>(d: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // Wave88: `value: null` is a present JSON value; plain
+    // Option<Value> decode collapsed it to absent and null could
+    // never be committed.
+    Value::deserialize(d).map(Some)
+}
+
+fn bounded(s: &str) -> String {
+    s.chars()
+        .take(64)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CommitInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present_value",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub value: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
@@ -191,9 +213,11 @@ fn base_manifest() -> OrganelleManifest {
                         .to_string(),
                 input_schema: serde_json::json!({
                     "type": "object", "required": ["key", "value"],
+                    "additionalProperties": false,
                     "properties": {
-                        "key": {"type": "string"},
-                        "parent": {"type": "string"}
+                        "key": {"type": "string", "minLength": 1, "maxLength": 4096},
+                        "value": {},
+                        "parent": {"type": "string", "maxLength": 64}
                     }
                 }),
                 mutation_class: Some(MutationClass::Write),
@@ -204,7 +228,8 @@ fn base_manifest() -> OrganelleManifest {
                 description: "retrieve a commit record by commit id".to_string(),
                 input_schema: serde_json::json!({
                     "type": "object", "required": ["commit_id"],
-                    "properties": {"commit_id": {"type": "string"}}
+                    "additionalProperties": false,
+                    "properties": {"commit_id": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}
                 }),
                 mutation_class: None,
                 required_capability: None,
@@ -215,7 +240,8 @@ fn base_manifest() -> OrganelleManifest {
                     .to_string(),
                 input_schema: serde_json::json!({
                     "type": "object", "required": ["commit_id"],
-                    "properties": {"commit_id": {"type": "string"}}
+                    "additionalProperties": false,
+                    "properties": {"commit_id": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}
                 }),
                 mutation_class: None,
                 required_capability: None,
@@ -258,7 +284,7 @@ pub fn manifest_v1() -> OrganelleManifestV1 {
                 input_type: "CommitInput".to_string(),
                 output_type: "CommitOutput::Commit".to_string(),
                 output_schema: serde_json::json!({
-                    "type": "object",
+                    "type": "object", "additionalProperties": false,
                     "required": ["commit_id", "key", "value_hash", "parent", "seq"],
                     "properties": {
                         "commit_id": {"type": "string"},
@@ -274,12 +300,13 @@ pub fn manifest_v1() -> OrganelleManifestV1 {
                 input_type: "CommitInput".to_string(),
                 output_type: "CommitOutput::Get".to_string(),
                 output_schema: serde_json::json!({
-                    "type": "object",
+                    "type": "object", "additionalProperties": false,
                     "required": ["found", "commit_id"],
                     "properties": {
                         "found": {"type": "boolean"},
                         "commit_id": {"type": "string"},
-                        "key": {"type": "string"}
+                        "key": {"type": "string"},
+                        "value": {}
                     }
                 }),
             },
@@ -288,7 +315,7 @@ pub fn manifest_v1() -> OrganelleManifestV1 {
                 input_type: "CommitInput".to_string(),
                 output_type: "CommitOutput::Verify".to_string(),
                 output_schema: serde_json::json!({
-                    "type": "object",
+                    "type": "object", "additionalProperties": false,
                     "required": ["found", "commit_id", "hash_matches", "parent_known"],
                     "properties": {
                         "found": {"type": "boolean"},
@@ -320,6 +347,49 @@ impl Default for TypedCommit {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn valid_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 4096
+        && key.trim() == key
+        && !key.chars().any(|c| c.is_control())
+}
+fn valid_commit_id(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+/// Iterative value budget (Wave88): canonical-byte estimate and depth
+/// are bounded before hashing/storage/cloning; recursion in the
+/// canonicalizer is never reached with an unbounded nest.
+fn check_value_budget(value: &Value) -> Result<(), TypedError> {
+    let mut stack: Vec<(&Value, usize)> = vec![(value, 0)];
+    let mut bytes: usize = 0;
+    while let Some((v, depth)) = stack.pop() {
+        if depth > 128 {
+            return Err(TypedError::validation("value nesting exceeds 128"));
+        }
+        bytes += 8;
+        match v {
+            Value::String(s) => bytes += s.len() + s.chars().filter(|c| c.is_control()).count() * 5,
+            Value::Array(a) => stack.extend(a.iter().map(|x| (x, depth + 1))),
+            Value::Object(m) => {
+                for (k, x) in m {
+                    bytes += k.len() + 4;
+                    stack.push((x, depth + 1));
+                }
+            }
+            _ => {}
+        }
+        if bytes > 1_000_000 {
+            return Err(TypedError::validation(
+                "value exceeds 1000000 canonical bytes",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn input_value(input: &CommitInput) -> Result<Value, TypedError> {
@@ -360,12 +430,21 @@ impl TypedOrganelle for TypedCommit {
         };
         match op {
             "commit" => {
+                if input.commit_id.is_some() {
+                    return Err(TypedError::validation("commit does not take commit_id"));
+                }
                 let key = input
                     .key
                     .ok_or_else(|| TypedError::validation("commit requires key"))?;
+                if !valid_key(&key) {
+                    return Err(TypedError::validation(
+                        "key must be non-empty, unpadded, control-free, <=4096 bytes",
+                    ));
+                }
                 let value = input
                     .value
                     .ok_or_else(|| TypedError::validation("commit requires value"))?;
+                check_value_budget(&value)?;
                 let value_hash = value_hash_for(&value)
                     .map_err(|e| TypedError::validation(format!("commit refused: {e}")))?;
                 let mut store = self.store.lock().unwrap();
@@ -373,7 +452,8 @@ impl TypedOrganelle for TypedCommit {
                     Some(p) => {
                         if !p.is_empty() && !store.by_id.contains_key(&p) {
                             return Err(TypedError::validation(format!(
-                                "unknown parent commit {p}"
+                                "unknown parent commit {}",
+                                bounded(&p)
                             )));
                         }
                         p
@@ -428,9 +508,17 @@ impl TypedOrganelle for TypedCommit {
                 })
             }
             "get" => {
+                if input.key.is_some() || input.value.is_some() || input.parent.is_some() {
+                    return Err(TypedError::validation("get takes only commit_id"));
+                }
                 let commit_id = input
                     .commit_id
                     .ok_or_else(|| TypedError::validation("get requires commit_id"))?;
+                if !valid_commit_id(&commit_id) {
+                    return Err(TypedError::validation(
+                        "commit_id must be 64 lowercase hex chars",
+                    ));
+                }
                 let store = self.store.lock().unwrap();
                 match store.by_id.get(&commit_id) {
                     Some(record) => Ok(TypedOutcome {
@@ -460,9 +548,17 @@ impl TypedOrganelle for TypedCommit {
                 }
             }
             "verify" => {
+                if input.key.is_some() || input.value.is_some() || input.parent.is_some() {
+                    return Err(TypedError::validation("verify takes only commit_id"));
+                }
                 let commit_id = input
                     .commit_id
                     .ok_or_else(|| TypedError::validation("verify requires commit_id"))?;
+                if !valid_commit_id(&commit_id) {
+                    return Err(TypedError::validation(
+                        "commit_id must be 64 lowercase hex chars",
+                    ));
+                }
                 let store = self.store.lock().unwrap();
                 match store.by_id.get(&commit_id) {
                     Some(record) => {
@@ -500,7 +596,7 @@ impl TypedOrganelle for TypedCommit {
                     }),
                 }
             }
-            _ => Err(TypedError::not_found(format!("unknown op {op}"))),
+            _ => Err(TypedError::not_found(format!("unknown op {}", bounded(op)))),
         }
     }
 }

@@ -45,11 +45,25 @@ use std::marker::PhantomData;
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PartyId(String);
 
+pub(crate) fn bounded(s: &str) -> String {
+    s.chars()
+        .take(64)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+pub const MAX_TABLE_ENTRIES: usize = 10_000;
+pub const MAX_MEMO_CHARS: usize = 100_000;
+
 impl PartyId {
     pub fn new(id: impl Into<String>) -> Result<PartyId, SplitError> {
         let id = id.into();
         if id.is_empty() {
             return Err(SplitError::EmptyPartyId);
+        }
+        // Wave88: padded/control/oversized identities were distinct
+        // parties (and unbounded error echoes).
+        if id.len() > 4096 || id.trim() != id || id.chars().any(|c| c.is_control()) {
+            return Err(SplitError::InvalidPartyId);
         }
         Ok(PartyId(id))
     }
@@ -83,6 +97,11 @@ impl SplitTable {
     pub fn new(entries: Vec<(PartyId, u64)>) -> Result<SplitTable, SplitError> {
         if entries.is_empty() {
             return Err(SplitError::EmptyTable);
+        }
+        if entries.len() > MAX_TABLE_ENTRIES {
+            return Err(SplitError::BadRecord(
+                "split table exceeds 10000 entries".into(),
+            ));
         }
         let mut seen = std::collections::HashSet::new();
         let mut total: u128 = 0;
@@ -170,6 +189,7 @@ impl RemainderRule {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SplitError {
     EmptyPartyId,
+    InvalidPartyId,
     EmptyTable,
     DuplicateParty(PartyId),
     ZeroTotalWeight,
@@ -189,11 +209,20 @@ impl fmt::Display for SplitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SplitError::EmptyPartyId => write!(f, "party id must not be empty"),
+            SplitError::InvalidPartyId => {
+                write!(f, "party id must be unpadded, control-free, <=4096 bytes")
+            }
             SplitError::EmptyTable => write!(f, "split table must not be empty"),
-            SplitError::DuplicateParty(p) => write!(f, "duplicate party in table: {p}"),
+            SplitError::DuplicateParty(p) => {
+                write!(f, "duplicate party in table: {}", bounded(p.as_str()))
+            }
             SplitError::ZeroTotalWeight => write!(f, "split table total weight is zero"),
             SplitError::RemainderPartyNotInTable(p) => {
-                write!(f, "remainder party not in split table: {p}")
+                write!(
+                    f,
+                    "remainder party not in split table: {}",
+                    bounded(p.as_str())
+                )
             }
             SplitError::RealEntryRefused => write!(
                 f,
@@ -385,10 +414,9 @@ impl<M: PayoutMode> SplitEntry<M> {
         }
         let recomputed = compute_split(self.gross_cents, &self.table, &self.rule)?;
         if recomputed != self.parts {
-            return Err(SplitError::EntryVerificationFailed(format!(
-                "parts {recomputed:?} != recorded {:?} (recomputed vs recorded)",
-                self.parts
-            )));
+            return Err(SplitError::EntryVerificationFailed(
+                "parts do not recompute from gross+table+rule".into(),
+            ));
         }
         let sum: u128 = self.parts.iter().map(|(_, c)| *c as u128).sum();
         if sum != self.gross_cents as u128 {
@@ -434,6 +462,12 @@ impl<M: PayoutMode> SplitLedger<M> {
         rule: RemainderRule,
         memo: Option<String>,
     ) -> Result<u64, SplitError> {
+        if memo
+            .as_ref()
+            .is_some_and(|m| m.chars().count() > MAX_MEMO_CHARS)
+        {
+            return Err(SplitError::BadRecord("memo exceeds 100000 chars".into()));
+        }
         let parts = compute_split(gross_cents, &table, &rule)?;
         let seq = self.entries.len() as u64;
         let entry = SplitEntry {
@@ -492,6 +526,7 @@ pub mod jsonl {
     use serde::{Deserialize, Serialize};
 
     #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
     pub struct RuleRecord {
         pub kind: String,
         pub tie_break: Option<String>,
@@ -499,6 +534,7 @@ pub mod jsonl {
     }
 
     #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
     pub struct EntryRecord {
         pub seq: u64,
         pub gross_cents: u64,
@@ -530,18 +566,30 @@ pub mod jsonl {
     pub fn rule_from_record(rec: &RuleRecord) -> Result<RemainderRule, SplitError> {
         match rec.kind.as_str() {
             "largest_remainder" => {
+                // Wave88: cross-field party was silently ignored.
+                if rec.party.is_some() {
+                    return Err(SplitError::BadRecord(
+                        "largest_remainder rule must not carry party".into(),
+                    ));
+                }
                 let tie_break = match rec.tie_break.as_deref() {
                     Some("earliest_in_table") => TieBreak::EarliestInTable,
                     Some("lowest_party_id") => TieBreak::LowestPartyId,
                     other => {
                         return Err(SplitError::BadRecord(format!(
-                            "unknown tie_break: {other:?}"
+                            "unknown tie_break: {}",
+                            bounded(other.unwrap_or("<missing>"))
                         )))
                     }
                 };
                 Ok(RemainderRule::LargestRemainder { tie_break })
             }
             "entire_remainder_to" => {
+                if rec.tie_break.is_some() {
+                    return Err(SplitError::BadRecord(
+                        "entire_remainder_to rule must not carry tie_break".into(),
+                    ));
+                }
                 let party = rec
                     .party
                     .as_deref()
@@ -550,7 +598,10 @@ pub mod jsonl {
                     party: PartyId::new(party)?,
                 })
             }
-            other => Err(SplitError::BadRecord(format!("unknown rule kind: {other}"))),
+            other => Err(SplitError::BadRecord(format!(
+                "unknown rule kind: {}",
+                bounded(other)
+            ))),
         }
     }
 
@@ -603,6 +654,13 @@ pub mod jsonl {
                     M::IS_SIMULATED
                 )));
             }
+            if rec
+                .memo
+                .as_ref()
+                .is_some_and(|m| m.chars().count() > MAX_MEMO_CHARS)
+            {
+                return Err(SplitError::BadRecord("memo exceeds 100000 chars".into()));
+            }
             let table = SplitTable::new(party_vec(&rec.table)?)?;
             let rule = rule_from_record(&rec.rule)?;
             let parts = party_vec(&rec.parts)?;
@@ -644,8 +702,17 @@ pub mod jsonl {
         /// recomputing exactly. Any failure refuses the whole load —
         /// a partially verified ledger is never returned.
         pub fn from_jsonl(text: &str) -> Result<SplitLedger<M>, SplitError> {
+            // Wave88: whole-text and per-line budgets before parsing.
+            if text.len() > 64_000_000 {
+                return Err(SplitError::BadRecord("jsonl exceeds 64000000 bytes".into()));
+            }
             let mut ledger = SplitLedger::new();
             for line in text.lines() {
+                if line.len() > 1_000_000 {
+                    return Err(SplitError::BadRecord(
+                        "jsonl line exceeds 1000000 bytes".into(),
+                    ));
+                }
                 if line.trim().is_empty() {
                     continue;
                 }
@@ -687,29 +754,30 @@ mod surface {
 
     fn manifest() -> OrganelleManifest {
         let split_input = json!({
-            "type": "object",
+            "type": "object", "additionalProperties": false,
             "required": ["gross_cents", "table", "rule"],
             "properties": {
                 "gross_cents": {"type": "integer", "minimum": 0},
                 "table": {
-                    "type": "array", "minItems": 1,
+                    "type": "array", "minItems": 1, "maxItems": 10000,
                     "items": {
                         "type": "object", "required": ["party", "weight"],
+                        "additionalProperties": false,
                         "properties": {
-                            "party": {"type": "string", "minLength": 1},
+                            "party": {"type": "string", "minLength": 1, "maxLength": 4096},
                             "weight": {"type": "integer", "minimum": 0}
                         }
                     }
                 },
                 "rule": {
-                    "type": "object", "required": ["kind"],
+                    "type": "object", "required": ["kind"], "additionalProperties": false,
                     "properties": {
                         "kind": {"enum": ["largest_remainder", "entire_remainder_to"]},
-                        "tie_break": {"enum": ["earliest_in_table", "lowest_party_id"]},
-                        "party": {"type": "string", "minLength": 1}
+                        "tie_break": {"enum": ["earliest_in_table", "lowest_party_id", null]},
+                        "party": {"maxLength": 4096}
                     }
                 },
-                "memo": {"type": "string"}
+                "memo": {"maxLength": 100000}
             }
         });
         OrganelleManifest {
@@ -730,8 +798,25 @@ mod surface {
                     op: "verify_entry".to_string(),
                     description: "verify a recorded split entry: flag must be simulated and parts must recompute exactly from gross+table+rule".to_string(),
                     input_schema: json!({
-                        "type": "object", "required": ["entry"],
-                        "properties": {"entry": {"type": "object"}}
+                        "type": "object", "required": ["entry"], "additionalProperties": false,
+                        "properties": {"entry": {
+                            "type": "object", "additionalProperties": false,
+                            "required": ["seq", "gross_cents", "table", "rule", "parts", "is_simulated"],
+                            "properties": {
+                                "seq": {"type": "integer", "minimum": 0},
+                                "gross_cents": {"type": "integer", "minimum": 0},
+                                "table": {"type": "array", "maxItems": 10000},
+                                "rule": {"type": "object", "additionalProperties": false,
+                                    "properties": {
+                                        "kind": {"type": "string"},
+                                        "tie_break": {},
+                                        "party": {}
+                                    }},
+                                "parts": {"type": "array", "maxItems": 10000},
+                                "memo": {"maxLength": 100000},
+                                "is_simulated": {"type": "boolean"}
+                            }
+                        }}
                     }),
                     mutation_class: Some(MutationClass::ReadOnly),
                     required_capability: None,
@@ -766,12 +851,34 @@ mod surface {
         OrganelleError::new("rejected", e.to_string())
     }
 
+    fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+        let obj = input
+            .as_object()
+            .ok_or_else(|| OrganelleError::new("rejected", "input must be an object"))?;
+        for k in obj.keys() {
+            if !allowed.contains(&k.as_str()) {
+                return Err(OrganelleError::new(
+                    "rejected",
+                    format!("unknown field \"{}\"", bounded(k)),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn parse_table(input: &Value) -> Result<SplitTable, OrganelleError> {
         let arr = input["table"]
             .as_array()
             .ok_or_else(|| OrganelleError::new("rejected", "table must be an array"))?;
+        if arr.len() > MAX_TABLE_ENTRIES {
+            return Err(OrganelleError::new(
+                "rejected",
+                "table exceeds 10000 entries",
+            ));
+        }
         let mut entries = Vec::with_capacity(arr.len());
         for item in arr {
+            check_fields(item, &["party", "weight"])?;
             let party = item["party"].as_str().ok_or_else(|| {
                 OrganelleError::new("rejected", "table entry party must be a string")
             })?;
@@ -803,12 +910,20 @@ mod surface {
         ) -> Result<Value, OrganelleError> {
             match op {
                 "split" => {
+                    check_fields(&input, &["gross_cents", "table", "rule", "memo"])?;
                     let gross = input["gross_cents"].as_u64().ok_or_else(|| {
                         OrganelleError::new("rejected", "gross_cents must be a u64")
                     })?;
                     let table = parse_table(&input)?;
                     let rule = parse_rule(&input)?;
-                    let memo = input["memo"].as_str().map(|s| s.to_string());
+                    // Wave88: mistyped memo was silently dropped.
+                    let memo = match input.get("memo") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::String(s)) => Some(s.clone()),
+                        Some(_) => {
+                            return Err(OrganelleError::new("rejected", "memo must be a string"))
+                        }
+                    };
                     let mut ledger = SplitLedger::<Simulated>::new();
                     let seq = ledger.append(gross, table, rule, memo).map_err(rejected)?;
                     let entry = &ledger.entries()[seq as usize];
@@ -821,6 +936,7 @@ mod surface {
                     }))
                 }
                 "verify_entry" => {
+                    check_fields(&input, &["entry"])?;
                     let rec: super::EntryRecord = serde_json::from_value(input["entry"].clone())
                         .map_err(|e| OrganelleError::new("rejected", format!("entry: {e}")))?;
                     let entry = SplitEntry::<Simulated>::from_record(rec).map_err(rejected)?;
@@ -832,7 +948,10 @@ mod surface {
                         "parts_sum": entry.parts().iter().map(|(_, c)| *c as u128).sum::<u128>() as u64,
                     }))
                 }
-                other => Err(OrganelleError::not_found(format!("unknown op {other}"))),
+                other => Err(OrganelleError::not_found(format!(
+                    "unknown op {}",
+                    bounded(other)
+                ))),
             }
         }
     }

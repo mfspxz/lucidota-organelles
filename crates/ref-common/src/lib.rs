@@ -29,6 +29,13 @@ impl std::fmt::Display for HttpError {
     }
 }
 
+fn bounded(s: &str) -> String {
+    s.chars()
+        .take(64)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+
 fn parse_url(url: &str) -> Result<(String, u16, String, String), HttpError> {
     // Wave56: whitespace/control bytes (CRLF request smuggling), userinfo,
     // empty hosts and port 0 were accepted; fragments were sent to the
@@ -52,6 +59,11 @@ fn parse_url(url: &str) -> Result<(String, u16, String, String), HttpError> {
         ));
     }
     let parse_port = |s: &str| -> Result<u16, HttpError> {
+        // Wave88: leading-zero ports are non-canonical (octal ambiguity
+        // in some resolvers/clients).
+        if s.len() > 1 && s.starts_with('0') {
+            return Err(HttpError("bad port".to_string()));
+        }
         let port: u16 = s.parse().map_err(|_| HttpError("bad port".to_string()))?;
         if port == 0 {
             return Err(HttpError("port 0 is not a destination".to_string()));
@@ -84,11 +96,24 @@ fn parse_url(url: &str) -> Result<(String, u16, String, String), HttpError> {
             Some(i) => (authority[..i].to_string(), parse_port(&authority[i + 1..])?),
             None => (authority.to_string(), 80),
         };
-        if host.is_empty()
-            || !host
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.' || c == '_')
-        {
+        // Wave88: empty labels, underscore labels, hyphen-edge labels,
+        // and leading-zero IPv4 octets were accepted.
+        let labels: Vec<&str> = host.split('.').collect();
+        let bad_label = labels.iter().any(|l| {
+            l.is_empty()
+                || l.len() > 63
+                || l.starts_with('-')
+                || l.ends_with('-')
+                || !l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        });
+        let ipv4ish = labels.iter().all(|l| l.chars().all(|c| c.is_ascii_digit()));
+        let bad_ipv4 = ipv4ish
+            && (labels.len() != 4
+                || labels.iter().any(|l| {
+                    (l.len() > 1 && l.starts_with('0'))
+                        || l.parse::<u32>().map_or(true, |n| n > 255)
+                }));
+        if host.is_empty() || host.len() > 253 || bad_label || bad_ipv4 {
             return Err(HttpError("bad host".to_string()));
         }
         (host, port)
@@ -138,90 +163,112 @@ fn do_request(
     }
 
     // Read headers first (bounded), then body up to max_bytes.
-    let mut head = Vec::with_capacity(8192);
-    let mut one = [0u8; 1];
-    loop {
-        if head.len() > 65536 {
-            return Err(HttpError("header too large".to_string()));
+    // Wave88: interim 1xx heads (100 Continue etc.) are skipped, not
+    // returned as the final response.
+    let mut interim = 0usize;
+    let (status, headers, content_length, chunked) = loop {
+        let mut head = Vec::with_capacity(8192);
+        let mut one = [0u8; 1];
+        loop {
+            if head.len() > 65536 {
+                return Err(HttpError("header too large".to_string()));
+            }
+            match stream.read(&mut one) {
+                Ok(0) => break,
+                Ok(_) => {
+                    head.push(one[0]);
+                    if head.len() >= 4 && &head[head.len() - 4..] == b"\r\n\r\n" {
+                        break;
+                    }
+                }
+                Err(e) => return Err(HttpError(format!("read head: {e}"))),
+            }
         }
-        match stream.read(&mut one) {
-            Ok(0) => break,
-            Ok(_) => {
-                head.push(one[0]);
-                if head.len() >= 4 && &head[head.len() - 4..] == b"\r\n\r\n" {
-                    break;
+        if head.len() < 4 || &head[head.len() - 4..] != b"\r\n\r\n" {
+            return Err(HttpError("incomplete response head".to_string()));
+        }
+        let head_str = String::from_utf8_lossy(&head);
+        let mut lines = head_str.lines();
+        let status_line = lines
+            .next()
+            .ok_or_else(|| HttpError("empty response".to_string()))?;
+        // Wave56: any protocol token and any numeric status were accepted.
+        let mut parts = status_line.split_whitespace();
+        let proto = parts.next().unwrap_or("");
+        if proto != "HTTP/1.0" && proto != "HTTP/1.1" {
+            return Err(HttpError(format!(
+                "bad status line: {}",
+                bounded(status_line)
+            )));
+        }
+        let status_str = parts.next().unwrap_or("");
+        let status: u16 = status_str
+            .parse()
+            .ok()
+            .filter(|_| status_str.len() == 3)
+            .filter(|s| (100..=599).contains(s))
+            .ok_or_else(|| HttpError(format!("bad status line: {}", bounded(status_line))))?;
+        let mut headers = Vec::new();
+        let mut content_length: Option<usize> = None;
+        let mut chunked = false;
+        for line in lines {
+            if line.is_empty() {
+                continue;
+            }
+            if headers.len() >= 512 {
+                return Err(HttpError("too many headers".to_string()));
+            }
+            // Wave56: malformed header lines were silently dropped;
+            // conflicting/invalid Content-Length was last-wins/ignored.
+            let (k, v) = line
+                .split_once(':')
+                .ok_or_else(|| HttpError(format!("malformed header line: {}", bounded(line))))?;
+            let k = k.trim().to_string();
+            let v = v.trim().to_string();
+            if k.is_empty()
+                || !k
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c))
+            {
+                return Err(HttpError(format!("malformed header name: {}", bounded(&k))));
+            }
+            if k.eq_ignore_ascii_case("content-length") {
+                let n: usize = v
+                    .parse()
+                    .map_err(|_| HttpError("bad content-length".to_string()))?;
+                match content_length {
+                    Some(prev) if prev != n => {
+                        return Err(HttpError("conflicting content-length".to_string()))
+                    }
+                    _ => content_length = Some(n),
                 }
             }
-            Err(e) => return Err(HttpError(format!("read head: {e}"))),
+            if k.eq_ignore_ascii_case("transfer-encoding") {
+                if v.eq_ignore_ascii_case("chunked") {
+                    chunked = true;
+                } else {
+                    return Err(HttpError(format!(
+                        "unsupported transfer-encoding: {}",
+                        bounded(&v)
+                    )));
+                }
+            }
+            headers.push((k, v));
         }
-    }
-    if head.len() < 4 || &head[head.len() - 4..] != b"\r\n\r\n" {
-        return Err(HttpError("incomplete response head".to_string()));
-    }
-    let head_str = String::from_utf8_lossy(&head);
-    let mut lines = head_str.lines();
-    let status_line = lines
-        .next()
-        .ok_or_else(|| HttpError("empty response".to_string()))?;
-    // Wave56: any protocol token and any numeric status were accepted.
-    let mut parts = status_line.split_whitespace();
-    let proto = parts.next().unwrap_or("");
-    if proto != "HTTP/1.0" && proto != "HTTP/1.1" {
-        return Err(HttpError(format!("bad status line: {status_line}")));
-    }
-    let status_str = parts.next().unwrap_or("");
-    let status: u16 = status_str
-        .parse()
-        .ok()
-        .filter(|_| status_str.len() == 3)
-        .filter(|s| (100..=599).contains(s))
-        .ok_or_else(|| HttpError(format!("bad status line: {status_line}")))?;
-    let mut headers = Vec::new();
-    let mut content_length: Option<usize> = None;
-    let mut chunked = false;
-    for line in lines {
-        if line.is_empty() {
+        if (100..200).contains(&status) && status != 101 {
+            interim += 1;
+            if interim > 8 {
+                return Err(HttpError("too many interim responses".to_string()));
+            }
             continue;
         }
-        // Wave56: malformed header lines were silently dropped;
-        // conflicting/invalid Content-Length was last-wins/ignored.
-        let (k, v) = line
-            .split_once(':')
-            .ok_or_else(|| HttpError(format!("malformed header line: {line}")))?;
-        let k = k.trim().to_string();
-        let v = v.trim().to_string();
-        if k.is_empty()
-            || !k
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c))
-        {
-            return Err(HttpError(format!("malformed header name: {k}")));
+        if chunked && content_length.is_some() {
+            return Err(HttpError(
+                "both transfer-encoding and content-length".to_string(),
+            ));
         }
-        if k.eq_ignore_ascii_case("content-length") {
-            let n: usize = v
-                .parse()
-                .map_err(|_| HttpError("bad content-length".to_string()))?;
-            match content_length {
-                Some(prev) if prev != n => {
-                    return Err(HttpError("conflicting content-length".to_string()))
-                }
-                _ => content_length = Some(n),
-            }
-        }
-        if k.eq_ignore_ascii_case("transfer-encoding") {
-            if v.eq_ignore_ascii_case("chunked") {
-                chunked = true;
-            } else {
-                return Err(HttpError(format!("unsupported transfer-encoding: {v}")));
-            }
-        }
-        headers.push((k, v));
-    }
-    if chunked && content_length.is_some() {
-        return Err(HttpError(
-            "both transfer-encoding and content-length".to_string(),
-        ));
-    }
+        break (status, headers, content_length, chunked);
+    };
 
     // Wave56: body reads overshot Content-Length (one read could
     // deliver more), short bodies were not flagged truncated,
@@ -380,7 +427,9 @@ fn decode_entities(s: &str) -> String {
     while let Some(i) = rest.find('&') {
         out.push_str(&rest[..i]);
         let tail = &rest[i..];
-        let Some(semi) = tail[..tail.len().min(12)].find(';') else {
+        // Wave88: the 12-byte window could split a multibyte char and
+        // panic; ';' is ASCII so its byte index is always a boundary.
+        let Some(semi) = tail.find(';').filter(|i| *i <= 11) else {
             out.push('&');
             rest = &tail[1..];
             continue;
@@ -412,7 +461,10 @@ fn decode_entities(s: &str) -> String {
                     .or_else(|| entity.strip_prefix("#X"))
                     .and_then(|h| u32::from_str_radix(h, 16).ok())
                     .or_else(|| entity.strip_prefix('#').and_then(|d| d.parse::<u32>().ok()));
-                num.and_then(char::from_u32).map(|c| c.to_string())
+                // NUL/control numeric entities are not decoded into text.
+                num.filter(|n| *n >= 0x20 && *n != 0x7f)
+                    .and_then(char::from_u32)
+                    .map(|c| c.to_string())
             }
         };
         match decoded {
@@ -488,7 +540,7 @@ fn strip_tags(html: &str) -> (String, Option<String>, Vec<String>) {
                     } else if !self_closing {
                         skip_depth += 1;
                     }
-                } else if tag_name == "title" {
+                } else if tag_name == "title" && skip_depth == 0 {
                     if closing {
                         in_title = false;
                         if title.is_none() {
@@ -498,7 +550,7 @@ fn strip_tags(html: &str) -> (String, Option<String>, Vec<String>) {
                         in_title = true;
                         title_buf.clear();
                     }
-                } else if tag_name == "a" && !closing {
+                } else if tag_name == "a" && !closing && skip_depth == 0 {
                     if let Some(href) = extract_attr(tag, "href") {
                         links.push(decode_entities(&href));
                     }

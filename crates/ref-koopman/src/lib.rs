@@ -417,6 +417,30 @@ fn dmd(
     if r == 0 {
         return Err(err("rank must be positive"));
     }
+    // Wave88: rescale jointly by max magnitude. Eigenvalues and K are
+    // scale-invariant; the Gram matrix neither overflows at 1e200 nor
+    // underflows past the absolute singular floor at 1e-16. Modes
+    // (phi) are scaled back below, preserving output semantics.
+    let scale = x
+        .iter()
+        .chain(xp.iter())
+        .flat_map(|row| row.iter())
+        .fold(0.0f64, |a, v| a.max(v.abs()));
+    let x_owned: Vec<Vec<f64>>;
+    let xp_owned: Vec<Vec<f64>>;
+    let (x, xp) = if scale > 0.0 && scale != 1.0 {
+        x_owned = x
+            .iter()
+            .map(|row| row.iter().map(|v| v / scale).collect())
+            .collect();
+        xp_owned = xp
+            .iter()
+            .map(|row| row.iter().map(|v| v / scale).collect())
+            .collect();
+        (&x_owned[..], &xp_owned[..])
+    } else {
+        (x, xp)
+    };
     // SVD of X via Gram eigendecomposition X X^T = U S^2 U^T.
     let gram = matmul(x, &transpose(x));
     let (evals, u_full) = jacobi_eig(&gram);
@@ -536,6 +560,12 @@ fn dmd(
                 .collect()
         })
         .collect();
+    // Modes scale with the data; K above was computed from the
+    // scaled modes (invariant, and its Gram cannot overflow).
+    let phi: Vec<Vec<Cx>> = phi
+        .iter()
+        .map(|row| row.iter().map(|c| (c.0 * scale, c.1 * scale)).collect())
+        .collect();
     Ok((eigenvalues, phi, k_approx, r))
 }
 fn cx_inverse(a: &[Vec<Cx>]) -> Result<Vec<Vec<Cx>>, OrganelleError> {
@@ -588,13 +618,19 @@ const MAX_ELEMENTS: usize = 100_000;
 const MAX_STEPS: usize = 10_000;
 const MAX_FORECAST_CELLS: usize = 200_000;
 
+fn bounded(s: &str) -> String {
+    s.chars()
+        .take(64)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
 fn check_fields(input: &Value, op: &str, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field \"{k}\" for op {op}")));
+            return Err(err(format!("unknown field \"{}\" for op {op}", bounded(k))));
         }
     }
     Ok(())
@@ -636,10 +672,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "lift" => {
             check_fields(input, op, &["x", "degree"])?;
-            let x = f64_list(&input["x"])?;
-            if x.is_empty() || x.len() > MAX_LIFT_DIM {
-                return Err(err("x must have 1..=512 entries"));
-            }
+            // Wave88: scalar config validated before the array so a
+            // malformed x cannot mask a mistyped degree.
             let degree = match input.get("degree") {
                 None => 2,
                 Some(v) => v
@@ -647,6 +681,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .filter(|d| *d >= 1)
                     .ok_or_else(|| err("degree must be a positive integer"))?,
             };
+            let x = f64_list(&input["x"])?;
+            if x.is_empty() || x.len() > MAX_LIFT_DIM {
+                return Err(err("x must have 1..=512 entries"));
+            }
             if degree == 1 {
                 return Ok(serde_json::json!({"lifted": x}));
             }
@@ -665,6 +703,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 } else { Value::Null }}))
         }
         "dmd" | "fit" => {
+            // Wave88: rank scalar first (see lift).
+            let rank = opt_usize(input, "rank", Some(10))?;
+            if rank == 0 {
+                return Err(err("rank must be positive"));
+            }
             let (x, xp, rank) = if op == "dmd" {
                 check_fields(input, op, &["X", "X_prime", "rank"])?;
                 let x = checked_matrix(&input["X"], "X")?;
@@ -675,7 +718,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 if x.len() > MAX_DIM {
                     return Err(err("X dimension exceeds 64"));
                 }
-                (x, xp, opt_usize(input, "rank", Some(10))?)
+                (x, xp, rank)
             } else {
                 check_fields(input, op, &["trajectory", "rank"])?;
                 let traj = checked_matrix(&input["trajectory"], "trajectory")?;
@@ -688,12 +731,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 (
                     transpose(&traj[..traj.len() - 1]),
                     transpose(&traj[1..]),
-                    opt_usize(input, "rank", Some(10))?,
+                    rank,
                 )
             };
-            if rank == 0 {
-                return Err(err("rank must be positive"));
-            }
             let (evals, phi, k, r) = dmd(&x, &xp, rank)?;
             let out = serde_json::json!({
                 "eigenvalues": evals.iter()
@@ -720,6 +760,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             } else {
                 check_fields(input, op, &["K", "trajectory"])?;
             }
+            // Wave88: steps scalar before K matrix (forecast only).
+            let steps_opt = if op == "forecast" {
+                let s = opt_usize(input, "steps", None)?;
+                if s > MAX_STEPS {
+                    return Err(err("steps exceeds forecast work caps"));
+                }
+                Some(s)
+            } else {
+                None
+            };
             let k = checked_matrix(&input["K"], "K")?;
             let dim = k.len();
             if dim > MAX_DIM || k.iter().any(|r| r.len() != dim) {
@@ -736,8 +786,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 Ok(out)
             };
             if op == "forecast" {
-                let steps = opt_usize(input, "steps", None)?;
-                if steps > MAX_STEPS || steps * dim > MAX_FORECAST_CELLS {
+                let steps = steps_opt.unwrap();
+                if steps * dim > MAX_FORECAST_CELLS {
                     return Err(err("steps exceeds forecast work caps"));
                 }
                 let x0 = f64_list(&input["x0"])?;
@@ -757,22 +807,39 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     return Err(err("trajectory exceeds reconstruction work caps"));
                 }
                 let pred = forecast(&traj[0], traj.len() - 1)?;
-                let mut acc = 0.0;
+                // Wave88: scale by max |diff| so squared terms neither
+                // overflow the accumulator nor lose a finite mean.
+                let mut max_diff = 0.0f64;
                 let mut count = 0usize;
                 for (p, a) in pred.iter().zip(&traj[1..]) {
                     for (pv, av) in p.iter().zip(a) {
-                        acc += (pv - av).powi(2);
+                        max_diff = max_diff.max((pv - av).abs());
                         count += 1;
                     }
                 }
-                let mse = acc / count as f64;
+                let mse = if max_diff == 0.0 {
+                    0.0
+                } else {
+                    let mut acc = 0.0;
+                    for (p, a) in pred.iter().zip(&traj[1..]) {
+                        for (pv, av) in p.iter().zip(a) {
+                            let d = (pv - av) / max_diff;
+                            acc += d * d;
+                        }
+                    }
+                    let root = max_diff * (acc / count as f64).sqrt();
+                    root * root
+                };
                 if !mse.is_finite() {
                     return Err(err("mse overflowed to a non-finite value"));
                 }
                 Ok(serde_json::json!({"mse": mse}))
             }
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            bounded(op)
+        ))),
     }
 }
 
@@ -787,35 +854,35 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "lift".to_string(),
                 description: "Polynomial observable lift degree 1/2".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["x"]}),
+                input_schema: serde_json::json!({"type":"object","required":["x"],"additionalProperties":false,"properties":{"x":{"type":"array","minItems":1,"maxItems":512,"items":{"type":"number"}},"degree":{"type":"integer","minimum":1}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "dmd".to_string(),
                 description: "DMD eigenvalues/modes/K approx (complex as [re,im])".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["X", "X_prime"]}),
+                input_schema: serde_json::json!({"type":"object","required":["X","X_prime"],"additionalProperties":false,"properties":{"X":{"type":"array","minItems":1,"maxItems":64},"X_prime":{"type":"array","minItems":1,"maxItems":64},"rank":{"type":"integer","minimum":1}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "fit".to_string(),
                 description: "Fit Koopman from trajectory".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["trajectory"]}),
+                input_schema: serde_json::json!({"type":"object","required":["trajectory"],"additionalProperties":false,"properties":{"trajectory":{"type":"array","minItems":2},"rank":{"type":"integer","minimum":1}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "forecast".to_string(),
                 description: "Forecast with supplied real K".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["x0", "K", "steps"]}),
+                input_schema: serde_json::json!({"type":"object","required":["x0","K","steps"],"additionalProperties":false,"properties":{"K":{"type":"array","minItems":1,"maxItems":64},"x0":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"number"}},"steps":{"type":"integer","minimum":0,"maximum":10000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "reconstruction".to_string(),
                 description: "Reconstruction MSE with supplied real K".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["trajectory", "K"]}),
+                input_schema: serde_json::json!({"type":"object","required":["trajectory","K"],"additionalProperties":false,"properties":{"K":{"type":"array","minItems":1,"maxItems":64},"trajectory":{"type":"array","minItems":2}}}),
                 mutation_class: None,
                 required_capability: None,
             },
