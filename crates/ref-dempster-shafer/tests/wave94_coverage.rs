@@ -83,6 +83,12 @@ fn error_echoes_bounded_and_subset_keys_capped() {
         "many-parts echo {} chars",
         e.message.len()
     );
+    // The cap itself, not just the bounded echo: a 1000-part key must be
+    // refused as too large before split/clone/sort (mutation spot check
+    // showed the echo bound alone masked a raised cap).
+    let many = vec!["A"; 1000].join(",");
+    let e = run(json!({"frame":["A","B"],"sources":[{many: 1.0}]})).unwrap_err();
+    assert!(e.message.contains("too large"), "{}", e.message);
 }
 
 #[test]
