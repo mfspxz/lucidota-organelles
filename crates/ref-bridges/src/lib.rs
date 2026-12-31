@@ -55,6 +55,15 @@ impl Graph {
     }
 }
 
+fn invisible(c: char) -> bool {
+    // Wave114: bidi/invisible lookalikes passed the controls-only check.
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
+                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
+        )
+}
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
@@ -114,7 +123,7 @@ fn graph_from_input(input: &Value, allow_seed: bool) -> Result<Graph, OrganelleE
         if t.trim().is_empty()
             || t.trim() != t
             || t.chars().count() > 4096
-            || t.chars().any(|c| c.is_control())
+            || t.chars().any(invisible)
         {
             return Err(err(format!(
                 "{what} entries must be non-blank unpadded, at most 4096 chars, no controls"
@@ -147,7 +156,14 @@ fn graph_from_input(input: &Value, allow_seed: bool) -> Result<Graph, OrganelleE
         }
     };
     let type_names: Vec<String> = match input.get("type_names") {
-        None => vec!["?".to_string()],
+        // Wave114: node_types beyond the absent default named "?"
+        // silently (same class as supplied-names overflow).
+        None => {
+            if types.iter().any(|t| *t != 0) {
+                return Err(err("node_types exceed type_names"));
+            }
+            vec!["?".to_string()]
+        }
         Some(v) => {
             let a = v
                 .as_array()
@@ -155,11 +171,17 @@ fn graph_from_input(input: &Value, allow_seed: bool) -> Result<Graph, OrganelleE
             if a.is_empty() || a.len() > 100_000 {
                 return Err(err("type_names must be 1..=100000 entries"));
             }
+            // Wave114: duplicate type names make distinct type ids
+            // indistinguishable (node_ids already require uniqueness).
+            let mut seen_names = std::collections::HashSet::new();
             for v in a {
                 let t = v
                     .as_str()
                     .ok_or_else(|| err("type_names entries must be non-blank unpadded strings"))?;
                 check_identity(t, "type_names")?;
+                if !seen_names.insert(t) {
+                    return Err(err("type_names must be unique"));
+                }
             }
             if types.iter().any(|t| (*t as usize) >= a.len()) {
                 return Err(err("node_types exceed type_names"));
@@ -338,6 +360,16 @@ pub fn undirected_pairs(g: &Graph) -> Vec<(u32, u32, u8)> {
 /// Edge ids disambiguate parallel traversals; the input must already be
 /// deduped to simple pairs.
 pub fn find_bridges_from_pairs(n: usize, pairs: &[(u32, u32, u8)]) -> Vec<(u32, u32)> {
+    // Wave114: adjacency was allocated for all n (usize::MAX panicked)
+    // although bridges depend only on pair endpoints.
+    let eff = pairs
+        .iter()
+        .filter(|&&(a, b, _)| (a as usize) < n && (b as usize) < n)
+        .map(|&(a, b, _)| (a.max(b) as usize) + 1)
+        .max()
+        .unwrap_or(0)
+        .min(n);
+    let n = eff;
     let mut adj: Vec<Vec<(u32, usize)>> = vec![Vec::new(); n];
     for (eid, &(a, b, _)) in pairs.iter().enumerate() {
         if (a as usize) >= n || (b as usize) >= n {
@@ -525,7 +557,7 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "bridges".to_string(),
                 description: "Exact bridges, iterative Tarjan lowlink, undirected".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n","edges"],"properties":{"n":{"type":"integer","minimum":0,"maximum":1000000},"edges":{"type":"array","maxItems":1000000},"node_types":{"type":"array"},"node_ids":{"type":"array"},"type_names":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n","edges"],"properties":{"n":{"type":"integer","minimum":0,"maximum":1000000},"edges":{"type":"array","maxItems":1000000,"items":{"type":"array","minItems":2,"maxItems":3,"items":{"type":"integer","minimum":0}}},"node_types":{"type":"array","maxItems":1000000,"items":{"type":"integer","minimum":0,"maximum":255}},"node_ids":{"type":"array","maxItems":1000000,"items":{"type":"string","maxLength":4096}},"type_names":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
@@ -533,7 +565,7 @@ pub fn manifest() -> OrganelleManifest {
                 op: "holdout".to_string(),
                 description: "Deterministic stratified 10% holdout by predicate; seed optional"
                     .to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n","edges"],"properties":{"n":{"type":"integer","minimum":0,"maximum":1000000},"edges":{"type":"array","maxItems":1000000},"node_types":{"type":"array"},"node_ids":{"type":"array"},"type_names":{"type":"array","maxItems":100000},"seed":{"type":"integer","minimum":0}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n","edges"],"properties":{"n":{"type":"integer","minimum":0,"maximum":1000000},"edges":{"type":"array","maxItems":1000000,"items":{"type":"array","minItems":2,"maxItems":3,"items":{"type":"integer","minimum":0}}},"node_types":{"type":"array","maxItems":1000000,"items":{"type":"integer","minimum":0,"maximum":255}},"node_ids":{"type":"array","maxItems":1000000,"items":{"type":"string","maxLength":4096}},"type_names":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}},"seed":{"type":"integer","minimum":0}}}),
                 mutation_class: None,
                 required_capability: None,
             },

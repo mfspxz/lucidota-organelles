@@ -1,48 +1,144 @@
 {
-  "schema_version": "1",
-  "name": "bridges",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "br",
-  "version": "1.0.0",
-  "description": "Reference bridges + stratified holdout organelle (inventory A08, A15)",
   "contracts": [
     {
-      "op": "bridges",
       "description": "Exact bridges, iterative Tarjan lowlink, undirected",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "edges": {
+            "items": {
+              "items": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "maxItems": 3,
+              "minItems": 2,
+              "type": "array"
+            },
+            "maxItems": 1000000,
+            "type": "array"
+          },
+          "n": {
+            "maximum": 1000000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "node_ids": {
+            "items": {
+              "maxLength": 4096,
+              "type": "string"
+            },
+            "maxItems": 1000000,
+            "type": "array"
+          },
+          "node_types": {
+            "items": {
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maxItems": 1000000,
+            "type": "array"
+          },
+          "type_names": {
+            "items": {
+              "maxLength": 4096,
+              "type": "string"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
           "n",
           "edges"
         ],
         "type": "object"
-      }
+      },
+      "op": "bridges"
     },
     {
-      "op": "holdout",
       "description": "Deterministic stratified 10% holdout by predicate; seed optional",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "edges": {
+            "items": {
+              "items": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "maxItems": 3,
+              "minItems": 2,
+              "type": "array"
+            },
+            "maxItems": 1000000,
+            "type": "array"
+          },
+          "n": {
+            "maximum": 1000000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "node_ids": {
+            "items": {
+              "maxLength": 4096,
+              "type": "string"
+            },
+            "maxItems": 1000000,
+            "type": "array"
+          },
+          "node_types": {
+            "items": {
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maxItems": 1000000,
+            "type": "array"
+          },
+          "seed": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type_names": {
+            "items": {
+              "maxLength": 4096,
+              "type": "string"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
           "n",
           "edges"
         ],
         "type": "object"
-      }
+      },
+      "op": "holdout"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference bridges + stratified holdout organelle (inventory A08, A15)",
+  "name": "bridges",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

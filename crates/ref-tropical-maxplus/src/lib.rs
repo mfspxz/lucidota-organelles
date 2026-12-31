@@ -273,6 +273,11 @@ fn network_eval(
         if w.iter().any(|r| r.len() != h.len()) {
             return Err(err("layer W rows must match input length"));
         }
+        // Wave114: an empty layer produced empty output, making
+        // verify_bound's all() vacuously true for any bound.
+        if w.is_empty() {
+            return Err(err("layer W must be non-empty"));
+        }
         h = w
             .iter()
             .zip(b)
@@ -372,7 +377,24 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     coeffs
                         .iter()
                         .enumerate()
-                        .map(|(i, c)| c + i as f64 * x)
+                        .map(|(i, c)| {
+                            // Wave114: 0 * -inf was NaN (constant term
+                            // dropped at x=null); i*x overflowed
+                            // although c + i*x is finite after
+                            // cancellation (halving fallback).
+                            if i == 0 {
+                                *c
+                            } else if *x == f64::NEG_INFINITY {
+                                f64::NEG_INFINITY
+                            } else {
+                                let t = c + i as f64 * x;
+                                if t.is_finite() || t == f64::NEG_INFINITY {
+                                    t
+                                } else {
+                                    (c / 2.0 + i as f64 * (x / 2.0)) * 2.0
+                                }
+                            }
+                        })
                         .fold(f64::NEG_INFINITY, f64::max)
                 })
                 .collect();
@@ -482,28 +504,28 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "t_ops".to_string(),
                 description: "t_add/t_mul/t_matmul/t_polyval (null=-inf)".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["A","B","coeffs","x"],"properties":{"A":{"type":"array","maxItems":100000},"B":{"type":"array","maxItems":100000},"coeffs":{"type":"array","maxItems":100000},"x":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["A","B","coeffs","x"],"properties":{"A":{"type":"array","maxItems":100000,"items":{"type":"array","maxItems":100000}},"B":{"type":"array","maxItems":100000,"items":{"type":"array","maxItems":100000}},"coeffs":{"type":"array","maxItems":100000},"x":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "network_eval".to_string(),
                 description: "Tropical ReLU network eval".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x","layers"],"properties":{"x":{"type":"array","maxItems":100000},"layers":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x","layers"],"properties":{"x":{"type":"array","maxItems":100000,"items":{"type":"number"}},"layers":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["W","b"],"properties":{"W":{"type":"array","maxItems":100000,"items":{"type":"array","maxItems":100000,"items":{"type":"number"}}},"b":{"type":"array","maxItems":100000,"items":{"type":"number"}}}}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "linear_regions".to_string(),
                 description: "Breakpoints of max of lines".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["W","b","x_range"],"properties":{"W":{"type":"array","maxItems":100000},"b":{"type":"array","maxItems":100000},"x_range":{"type":"array","maxItems":2}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["W","b","x_range"],"properties":{"W":{"type":"array","maxItems":100000,"items":{"type":"number"}},"b":{"type":"array","maxItems":100000,"items":{"type":"number"}},"x_range":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "verify_bound".to_string(),
                 description: "Output bound at candidates".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["layers","x_min","x_max","y_bound"],"properties":{"layers":{"type":"array","maxItems":100000},"x_min":{"type":"number"},"x_max":{"type":"number"},"y_bound":{"type":"number"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["layers","x_min","x_max","y_bound"],"properties":{"layers":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["W","b"],"properties":{"W":{"type":"array","maxItems":100000,"items":{"type":"array","maxItems":100000,"items":{"type":"number"}}},"b":{"type":"array","maxItems":100000,"items":{"type":"number"}}}}},"x_min":{"type":"number"},"x_max":{"type":"number"},"y_bound":{"type":"number"}}}),
                 mutation_class: None,
                 required_capability: None,
             },

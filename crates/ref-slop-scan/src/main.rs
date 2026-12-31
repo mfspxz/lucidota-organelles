@@ -8,10 +8,23 @@ fn main() -> ExitCode {
     while let Some(a) = it.next() {
         match a.as_str() {
             "--json" => json = true,
-            "--threshold" => threshold = it.next().and_then(|s| s.parse().ok()).unwrap_or(16),
+            // Wave114: missing/mistyped threshold silently defaulted
+            // to 16 and unknown flags were treated as paths.
+            "--threshold" => match it.next().and_then(|s| s.parse::<u32>().ok()) {
+                Some(n) => threshold = n,
+                None => {
+                    eprintln!("usage: slop-scan [--json] [--threshold N] <file>...");
+                    return ExitCode::from(2);
+                }
+            },
             "-h" | "--help" => {
                 println!("slop-scan [--json] [--threshold N] <file>...  exit 1 if any score >= threshold");
                 return ExitCode::SUCCESS;
+            }
+            "--" => paths.extend(it.by_ref().cloned()),
+            p if p.starts_with('-') && p.len() > 1 => {
+                eprintln!("unknown option: {p}");
+                return ExitCode::from(2);
             }
             p => paths.push(p.to_string()),
         }
@@ -29,7 +42,7 @@ fn main() -> ExitCode {
                 if json {
                     println!(
                         "{{\"file\":\"{}\",\"report\":{}}}",
-                        p.replace('"', "'"),
+                        ref_slop_scan::esc(p),
                         r.to_json()
                     );
                 } else {

@@ -162,6 +162,15 @@ fn blake2b(outlen: usize, data: &[u8]) -> Vec<u8> {
     out
 }
 
+fn invisible(c: char) -> bool {
+    // Wave114: bidi/invisible lookalikes passed the controls-only check.
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
+                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
+        )
+}
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
@@ -202,7 +211,7 @@ fn clean_id(id: &str) -> Result<String, OrganelleError> {
     if id.trim().is_empty()
         || id.trim() != id
         || id.chars().count() > 4096
-        || id.chars().any(|c| (c as u32) < 32 || (c as u32) == 127)
+        || id.chars().any(invisible)
     {
         return Err(err(
             "id must be non-blank unpadded, <= 4096 chars, no control characters",
@@ -244,19 +253,73 @@ fn normalize_url(raw: &str) -> String {
     if authority.is_empty() || authority.contains(char::is_whitespace) {
         return s.to_string();
     }
-    let authority = authority.to_lowercase();
-    // Default port dropped including leading-zero forms (:080/:0443),
-    // which previously canonicalized to a different identity.
-    let authority = match authority.rsplit_once(':') {
-        Some((host, port))
-            if !port.is_empty()
-                && port.bytes().all(|b| b.is_ascii_digit())
-                && ((scheme == "http" && port.parse::<u64>() == Ok(80))
-                    || (scheme == "https" && port.parse::<u64>() == Ok(443))) =>
-        {
-            host.to_string()
+    // Wave114: userinfo is case-sensitive; lowercasing the whole
+    // authority merged distinct credentials. Host lowercased only.
+    // Ports normalized (leading zeros stripped, default dropped,
+    // >65535 unparseable like the url crate).
+    let (userinfo, hostport) = match authority.rsplit_once('@') {
+        Some((u, h)) => (Some(u.to_string()), h),
+        None => (None, authority),
+    };
+    let hostport = hostport.to_lowercase();
+    let (host, port) = if hostport.starts_with('[') {
+        match hostport.find(']') {
+            Some(i) if hostport[i + 1..].starts_with(':') => (
+                hostport[..=i].to_string(),
+                Some(hostport[i + 2..].to_string()),
+            ),
+            _ => (hostport.clone(), None),
         }
-        _ => authority,
+    } else {
+        match hostport.rsplit_once(':') {
+            Some((h, p)) => (h.to_string(), Some(p.to_string())),
+            None => (hostport.clone(), None),
+        }
+    };
+    let authority = match port {
+        None => host,
+        Some(p) => {
+            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return s.to_string();
+            }
+            match p.parse::<u64>() {
+                Ok(n) if n <= 65535 => {
+                    if (scheme == "http" && n == 80) || (scheme == "https" && n == 443) {
+                        host
+                    } else {
+                        format!("{host}:{n}")
+                    }
+                }
+                _ => return s.to_string(),
+            }
+        }
+    };
+    let authority = match userinfo {
+        Some(u) => format!("{u}@{authority}"),
+        None => authority,
+    };
+    // Wave114: dot segments resolve (url crate semantics).
+    let path = {
+        let mut segs: Vec<&str> = Vec::new();
+        let mut trailing = false;
+        for seg in path.split('/').skip(1) {
+            match seg {
+                "." => trailing = true,
+                ".." => {
+                    segs.pop();
+                    trailing = true;
+                }
+                other => {
+                    segs.push(other);
+                    trailing = other.is_empty();
+                }
+            }
+        }
+        let mut p = format!("/{}", segs.join("/"));
+        if trailing && !p.ends_with('/') {
+            p.push('/');
+        }
+        p
     };
     const DROP: [&str; 10] = [
         "utm_source",
@@ -303,6 +366,9 @@ fn json_escape(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            // Wave114: serde emits \b/\f; \u0008/\u000c changed the id.
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
             c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
             c => out.push(c),
         }
@@ -356,7 +422,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 if t.trim().is_empty()
                     || t.trim() != t
                     || t.chars().count() > 4096
-                    || t.chars().any(|c| (c as u32) < 32 || (c as u32) == 127)
+                    || t.chars().any(invisible)
                 {
                     return Err(err(format!(
                         "{key} must be non-blank unpadded, <= 4096 chars, no control characters"
@@ -496,21 +562,21 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "item_id".to_string(),
                 description: "blake2b-512[:32] id over canonical item JSON".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["title","url","summary"],"properties":{"title":{"type":"string"},"url":{"type":"string"},"summary":{"type":"string"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["title","url","summary"],"properties":{"title":{"type":"string","maxLength":1000000},"url":{"type":"string","maxLength":1000000},"summary":{"type":"string","maxLength":1000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "normalize_url".to_string(),
                 description: "Canonical URL form".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["url"],"properties":{"url":{"type":"string"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["url"],"properties":{"url":{"type":"string","maxLength":1000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "triple_id".to_string(),
                 description: "sha256 id over canonical DedupKey JSON".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["subject","verb","object"],"properties":{"subject":{"type":"string"},"verb":{"type":"string"},"object":{"type":"string"},"valid_from":{"type":"integer"},"valid_to":{"type":"integer"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["subject","verb","object"],"properties":{"subject":{"type":"string","maxLength":4096},"verb":{"type":"string","maxLength":4096},"object":{"type":"string","maxLength":4096},"valid_from":{"type":"integer"},"valid_to":{"type":"integer"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
@@ -518,14 +584,14 @@ pub fn manifest() -> OrganelleManifest {
                 op: "load".to_string(),
                 description: "Parse persisted seen-set text (krx tolerate / triple fail-closed)"
                     .to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string"},"mode":{"type":"string"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":10000000},"mode":{"type":"string","enum":["krx","triple"],"default":"krx"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "check".to_string(),
                 description: "Check ids against seen-set, in order".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["ids"],"properties":{"seen":{"type":"array","maxItems":100000},"ids":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["ids"],"properties":{"seen":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}},"ids":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}}}}),
                 mutation_class: None,
                 required_capability: None,
             },

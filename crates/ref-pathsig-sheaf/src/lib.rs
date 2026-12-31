@@ -44,9 +44,23 @@ fn exact(v: &Value) -> Option<f64> {
 }
 
 fn scaled_dot(a: &[f64], b: &[f64]) -> f64 {
-    // Direct sum unchanged when finite; scaled fallback when terms
-    // overflow to inf + -inf although the dot itself is finite.
-    let direct: f64 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+    // Wave114: input-order summation lost small genuine terms between
+    // large cancelling ones (1e16 + 100x1 - 1e16 gave 0); Neumaier
+    // compensated summation. Scaled fallback when terms overflow to
+    // inf + -inf although the dot itself is finite.
+    let mut direct = 0.0f64;
+    let mut comp = 0.0f64;
+    for (x, y) in a.iter().zip(b) {
+        let term = x * y;
+        let t = direct + term;
+        if direct.abs() >= term.abs() {
+            comp += (direct - t) + term;
+        } else {
+            comp += (term - t) + direct;
+        }
+        direct = t;
+    }
+    let direct = direct + comp;
     if direct.is_finite() {
         return direct;
     }
@@ -371,6 +385,19 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let path = matrix(&input["path"])?;
             rectangular(&path, "path")?;
             check_path(&path)?;
+            // Wave114: check_path counted len*d*d; the transformed
+            // dimension is 2d, so one 3000-dim point allocated a
+            // 36M-entry level2 before shape validation.
+            let d = path.first().map_or(0, |r| r.len());
+            if path
+                .len()
+                .max(1)
+                .saturating_mul(2 * d)
+                .saturating_mul(2 * d)
+                > 10_000_000
+            {
+                return Err(err("transformed signature work exceeds cap"));
+            }
             let transformed = lead_lag(&path);
             let (sig0, mut sig1) = signature(&transformed);
             if sig1.iter().flatten().any(|x| !x.is_finite()) {
@@ -382,18 +409,32 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // np.outer(sig, section): rows = sig entries, cols = section;
             // addition broadcasts against map shape in source only when
             // shapes match; require exact shape here.
-            let add_outer = |map: &[Vec<f64>],
-                             v: &[f64]|
-             -> Result<Vec<Vec<f64>>, OrganelleError> {
-                if map.len() != v.len() || map.iter().any(|r| r.len() != section.len()) {
-                    return Err(err("outer update shape must match map shape"));
-                }
-                Ok(map
-                    .iter()
-                    .zip(v)
-                    .map(|(row, vi)| row.iter().zip(&section).map(|(x, q)| x + vi * q).collect())
-                    .collect())
-            };
+            let add_outer =
+                |map: &[Vec<f64>], v: &[f64]| -> Result<Vec<Vec<f64>>, OrganelleError> {
+                    if map.len() != v.len() || map.iter().any(|r| r.len() != section.len()) {
+                        return Err(err("outer update shape must match map shape"));
+                    }
+                    // Wave114: vi*q overflowed although x + vi*q is
+                    // finite after cancellation; halving fallback.
+                    let add_mul = |x: f64, vi: f64, q: f64| -> f64 {
+                        let p = vi * q;
+                        if p.is_finite() {
+                            x + p
+                        } else {
+                            (x / 2.0 + (vi / 2.0) * q) * 2.0
+                        }
+                    };
+                    Ok(map
+                        .iter()
+                        .zip(v)
+                        .map(|(row, vi)| {
+                            row.iter()
+                                .zip(&section)
+                                .map(|(x, q)| add_mul(*x, *vi, *q))
+                                .collect()
+                        })
+                        .collect())
+                };
             let new_src = add_outer(&src, &sig0)?;
             let new_dst = add_outer(&dst, &flat1)?;
             finite_mat(&new_src, "src_map")?;
@@ -468,42 +509,42 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "energy".to_string(),
                 description: "Dense-associative energy".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["xi","M"],"properties":{"xi":{"type":"array","maxItems":100000},"M":{"type":"array","maxItems":100000},"beta":{"type":"number"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["xi","M"],"properties":{"xi":{"type":"array","maxItems":100000,"items":{"type":"number"}},"M":{"type":"array","maxItems":100000,"items":{"type":"array","maxItems":100000,"items":{"type":"number"}}},"beta":{"type":"number","minimum":0,"default":1}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "lead_lag".to_string(),
                 description: "Lead-lag transform".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["path"],"properties":{"path":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["path"],"properties":{"path":{"type":"array","maxItems":100000,"items":{"type":"array","maxItems":100000,"items":{"type":"number"}}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "signature".to_string(),
                 description: "Level1/level2 signature (source broadcast semantics)".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["path"],"properties":{"path":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["path"],"properties":{"path":{"type":"array","maxItems":100000,"items":{"type":"array","maxItems":100000,"items":{"type":"number"}}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "hybrid_update".to_string(),
                 description: "Hybrid section update".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["section","M","path"],"properties":{"section":{"type":"array","maxItems":100000},"M":{"type":"array","maxItems":100000},"path":{"type":"array","maxItems":100000},"beta":{"type":"number"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["section","M","path"],"properties":{"section":{"type":"array","maxItems":100000,"items":{"type":"number"}},"M":{"type":"array","maxItems":100000,"items":{"type":"array","maxItems":100000,"items":{"type":"number"}}},"path":{"type":"array","maxItems":100000,"items":{"type":"array","maxItems":100000,"items":{"type":"number"}}},"beta":{"type":"number","minimum":0,"default":1}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "update_restriction".to_string(),
                 description: "Restriction map update".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["src_map","dst_map","section","path"],"properties":{"src_map":{"type":"array","maxItems":100000},"dst_map":{"type":"array","maxItems":100000},"section":{"type":"array","maxItems":100000},"path":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["src_map","dst_map","section","path"],"properties":{"src_map":{"type":"array","maxItems":100000,"items":{"type":"array","maxItems":100000,"items":{"type":"number"}}},"dst_map":{"type":"array","maxItems":100000,"items":{"type":"array","maxItems":100000,"items":{"type":"number"}}},"section":{"type":"array","maxItems":100000,"items":{"type":"number"}},"path":{"type":"array","maxItems":100000,"items":{"type":"array","maxItems":100000,"items":{"type":"number"}}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "validate_restriction".to_string(),
                 description: "Restriction dimension validation".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["node_dims","edge","src_map","dst_map"],"properties":{"node_dims":{"type":"array","maxItems":100000},"edge":{"type":"array","maxItems":2},"src_map":{"type":"array","maxItems":100000},"dst_map":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["node_dims","edge","src_map","dst_map"],"properties":{"node_dims":{"type":"array","maxItems":100000,"items":{"type":"integer","minimum":0}},"edge":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer","minimum":0}},"src_map":{"type":"array","maxItems":100000,"items":{"type":"array","maxItems":100000,"items":{"type":"number"}}},"dst_map":{"type":"array","maxItems":100000,"items":{"type":"array","maxItems":100000,"items":{"type":"number"}}}}}),
                 mutation_class: None,
                 required_capability: None,
             },

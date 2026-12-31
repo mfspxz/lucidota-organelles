@@ -10,6 +10,15 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+fn invisible(c: char) -> bool {
+    // Wave114: bidi/invisible lookalikes passed the controls-only check.
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
+                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
+        )
+}
 
 // ---- Graph shim: same fields/methods the ported code uses, built from
 // explicit (n, edges[, node_types, type_names, node_ids]) input. ----
@@ -334,6 +343,11 @@ pub fn confirmed_points(boundaries: &[Boundary]) -> Vec<usize> {
 
 /// Segment the series at confirmed changepoints.
 pub fn segments(y: &[f64], cps: &[usize]) -> Vec<Segment> {
+    // Wave114: unsorted/duplicate direct-API changepoints silently
+    // merged segments; sort and dedup first.
+    let mut cps: Vec<usize> = cps.to_vec();
+    cps.sort_unstable();
+    cps.dedup();
     let mut segs = Vec::new();
     let mut start = 0usize;
     for &cp in cps.iter().chain(std::iter::once(&y.len())) {
@@ -342,7 +356,20 @@ pub fn segments(y: &[f64], cps: &[usize]) -> Vec<Segment> {
             continue;
         }
         let slice = &y[start..cp];
-        let direct: f64 = slice.iter().sum();
+        // Wave114: input-order summation lost small genuine terms
+        // between large cancelling ones; Neumaier compensation.
+        let mut direct = 0.0f64;
+        let mut comp = 0.0f64;
+        for v in slice {
+            let t = direct + v;
+            if direct.abs() >= v.abs() {
+                comp += (direct - t) + v;
+            } else {
+                comp += (v - t) + direct;
+            }
+            direct = t;
+        }
+        let direct = direct + comp;
         // Partial sums can overflow although total/mean are finite
         // (cancellation); rescale by max magnitude only then, direct
         // sum unchanged when finite. Genuine overflow stays inf/NaN
@@ -437,7 +464,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 if name.trim().is_empty()
                     || name.trim() != name
                     || name.chars().count() > 4096
-                    || name.chars().any(|c| (c as u32) < 32 || (c as u32) == 127)
+                    || name.chars().any(invisible)
                 {
                     return Err(err(
                         "detector name must be non-blank unpadded, <= 4096 chars, no control characters",
@@ -524,7 +551,7 @@ pub fn manifest() -> OrganelleManifest {
         contracts: vec![Contract {
             op: "vote".to_string(),
             description: "Diameter-bounded ensemble vote; series optional for segments".to_string(),
-            input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["detectors"],"properties":{"detectors":{"type":"array","maxItems":100000},"tolerance":{"type":"integer"},"min_votes":{"type":"integer"},"series":{"type":"array","maxItems":1000000}}}),
+            input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["detectors"],"properties":{"detectors":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["detector","points"],"properties":{"detector":{"type":"string","maxLength":4096},"points":{"type":"array","maxItems":100000,"items":{"type":"integer","minimum":0,"maximum":1000000}}}}},"tolerance":{"type":"integer","minimum":0,"maximum":1000000,"default":7},"min_votes":{"type":"integer","minimum":1,"default":2},"series":{"type":"array","maxItems":1000000,"items":{"type":"number"}}}}),
             mutation_class: None,
             required_capability: None,
         }],

@@ -1,82 +1,157 @@
 {
-  "schema_version": "1",
-  "name": "seen-dedup",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "dx",
-  "version": "1.0.0",
-  "description": "Reference content-addressed seen-set dedup (krx-dedup A47 + TripleDedupStore A48)",
   "contracts": [
     {
-      "op": "item_id",
       "description": "blake2b-512[:32] id over canonical item JSON",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "summary": {
+            "maxLength": 1000000,
+            "type": "string"
+          },
+          "title": {
+            "maxLength": 1000000,
+            "type": "string"
+          },
+          "url": {
+            "maxLength": 1000000,
+            "type": "string"
+          }
+        },
         "required": [
           "title",
           "url",
           "summary"
         ],
         "type": "object"
-      }
+      },
+      "op": "item_id"
     },
     {
-      "op": "normalize_url",
       "description": "Canonical URL form",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "url": {
+            "maxLength": 1000000,
+            "type": "string"
+          }
+        },
         "required": [
           "url"
         ],
         "type": "object"
-      }
+      },
+      "op": "normalize_url"
     },
     {
-      "op": "triple_id",
       "description": "sha256 id over canonical DedupKey JSON",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "object": {
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "subject": {
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "valid_from": {
+            "type": "integer"
+          },
+          "valid_to": {
+            "type": "integer"
+          },
+          "verb": {
+            "maxLength": 4096,
+            "type": "string"
+          }
+        },
         "required": [
           "subject",
           "verb",
           "object"
         ],
         "type": "object"
-      }
+      },
+      "op": "triple_id"
     },
     {
-      "op": "load",
       "description": "Parse persisted seen-set text (krx tolerate / triple fail-closed)",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "mode": {
+            "default": "krx",
+            "enum": [
+              "krx",
+              "triple"
+            ],
+            "type": "string"
+          },
+          "text": {
+            "maxLength": 10000000,
+            "type": "string"
+          }
+        },
         "required": [
-          "text",
-          "mode"
+          "text"
         ],
         "type": "object"
-      }
+      },
+      "op": "load"
     },
     {
-      "op": "check",
       "description": "Check ids against seen-set, in order",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "ids": {
+            "items": {
+              "maxLength": 4096,
+              "type": "string"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "seen": {
+            "items": {
+              "maxLength": 4096,
+              "type": "string"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
-          "seen",
           "ids"
         ],
         "type": "object"
-      }
+      },
+      "op": "check"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference content-addressed seen-set dedup (krx-dedup A47 + TripleDedupStore A48)",
+  "name": "seen-dedup",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

@@ -1,48 +1,189 @@
 {
-  "schema_version": "1",
-  "name": "tropical-maxplus",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "tp",
-  "version": "1.0.0",
-  "description": "Reference tropical max-plus organelle (ALGOS tropical_maxplus.py port)",
   "contracts": [
     {
-      "op": "t_ops",
       "description": "t_add/t_mul/t_matmul/t_polyval (null=-inf)",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "A": {
+            "items": {
+              "maxItems": 100000,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "B": {
+            "items": {
+              "maxItems": 100000,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "coeffs": {
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "x": {
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
           "A",
-          "B"
+          "B",
+          "coeffs",
+          "x"
         ],
         "type": "object"
-      }
+      },
+      "op": "t_ops"
     },
     {
-      "op": "network_eval",
       "description": "Tropical ReLU network eval",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "layers": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "W": {
+                  "items": {
+                    "items": {
+                      "type": "number"
+                    },
+                    "maxItems": 100000,
+                    "type": "array"
+                  },
+                  "maxItems": 100000,
+                  "type": "array"
+                },
+                "b": {
+                  "items": {
+                    "type": "number"
+                  },
+                  "maxItems": 100000,
+                  "type": "array"
+                }
+              },
+              "required": [
+                "W",
+                "b"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "x": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
           "x",
           "layers"
         ],
         "type": "object"
-      }
+      },
+      "op": "network_eval"
     },
     {
-      "op": "linear_regions",
       "description": "Breakpoints of max of lines",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "W": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "b": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "x_range": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 2,
+            "minItems": 2,
+            "type": "array"
+          }
+        },
         "required": [
           "W",
           "b",
           "x_range"
         ],
         "type": "object"
-      }
+      },
+      "op": "linear_regions"
     },
     {
-      "op": "verify_bound",
       "description": "Output bound at candidates",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "layers": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "W": {
+                  "items": {
+                    "items": {
+                      "type": "number"
+                    },
+                    "maxItems": 100000,
+                    "type": "array"
+                  },
+                  "maxItems": 100000,
+                  "type": "array"
+                },
+                "b": {
+                  "items": {
+                    "type": "number"
+                  },
+                  "maxItems": 100000,
+                  "type": "array"
+                }
+              },
+              "required": [
+                "W",
+                "b"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "x_max": {
+            "type": "number"
+          },
+          "x_min": {
+            "type": "number"
+          },
+          "y_bound": {
+            "type": "number"
+          }
+        },
         "required": [
           "layers",
           "x_min",
@@ -50,24 +191,23 @@
           "y_bound"
         ],
         "type": "object"
-      }
+      },
+      "op": "verify_bound"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference tropical max-plus organelle (ALGOS tropical_maxplus.py port)",
+  "name": "tropical-maxplus",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

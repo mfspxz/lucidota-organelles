@@ -72,7 +72,7 @@ impl Report {
         s
     }
 }
-fn esc(s: &str) -> String {
+pub fn esc(s: &str) -> String {
     // Lossless JSON string escaping (control chars were replaced by
     // spaces, corrupting evidence and hiding tabs/CRs).
     let mut out = String::with_capacity(s.len());
@@ -208,31 +208,91 @@ fn img_missing_alt(l: &str) -> bool {
         if after < bytes.len()
             && (bytes[after].is_ascii_whitespace() || bytes[after] == b'/' || bytes[after] == b'>')
         {
-            let tag_end = l[start..].find('>').map_or(l.len(), |e| start + e);
-            let tag = &l[start..tag_end];
-            let tb = tag.as_bytes();
-            let mut has_alt = false;
-            let mut j = 0;
-            while let Some(p) = tag[j..].find("alt") {
-                let a = j + p;
-                let prev_ok = a > 0 && tb[a - 1].is_ascii_whitespace();
-                let rest = &tag[a + 3..];
-                let rest_trim = rest.trim_start();
-                if prev_ok
-                    && (rest_trim.starts_with('=')
-                        || rest_trim.is_empty()
-                        || rest_trim.starts_with('/'))
-                {
-                    has_alt = true;
-                    break;
-                }
-                j = a + 3;
-            }
+            let tag = &l[start..tag_end(l, start)];
+            let has_alt = attr_present(tag, "alt");
             if !has_alt {
                 return true;
             }
         }
         i = start + 4;
+    }
+    false
+}
+
+fn tag_end(l: &str, start: usize) -> usize {
+    // Wave114: a > inside a quoted attribute value does not end the tag.
+    let b = l.as_bytes();
+    let mut q: Option<u8> = None;
+    let mut i = start;
+    while i < b.len() {
+        match q {
+            Some(c) if b[i] == c => q = None,
+            Some(_) => {}
+            None if b[i] == b'"' || b[i] == b'\'' => q = Some(b[i]),
+            None if b[i] == b'>' => return i,
+            None => {}
+        }
+        i += 1;
+    }
+    l.len()
+}
+fn attr_present(tag: &str, name: &str) -> bool {
+    // Real attribute only: whitespace boundary, not inside a quoted
+    // value (title="x alt = y" is not an alt attribute).
+    let b = tag.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'"' || b[i] == b'\'' {
+            let q = b[i];
+            i += 1;
+            while i < b.len() && b[i] != q {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if tag[i..].starts_with(name) && i > 0 && b[i - 1].is_ascii_whitespace() {
+            let rest = tag[i + name.len()..].trim_start();
+            if rest.starts_with('=') || rest.is_empty() || rest.starts_with('/') {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+fn div_onclick(l: &str) -> bool {
+    // Wave114: <divx>, data-onclick, and onclick as text all fired.
+    let b = l.as_bytes();
+    let mut i = 0;
+    while let Some(pos) = l[i..].find("<div") {
+        let start = i + pos;
+        let after = start + 4;
+        if after < b.len()
+            && (b[after].is_ascii_whitespace() || b[after] == b'/' || b[after] == b'>')
+            && attr_present(&l[start..tag_end(l, start)], "onclick")
+        {
+            return true;
+        }
+        i = start + 4;
+    }
+    false
+}
+fn has_tag(l: &str, tag: &str) -> bool {
+    // Wave114: <htmlx>/<divx> are not html/div elements.
+    let needle = format!("<{tag}");
+    let b = l.as_bytes();
+    let mut i = 0;
+    while let Some(pos) = l[i..].find(&needle) {
+        let after = i + pos + needle.len();
+        if after >= b.len()
+            || b[after].is_ascii_whitespace()
+            || b[after] == b'/'
+            || b[after] == b'>'
+        {
+            return true;
+        }
+        i += pos + needle.len();
     }
     false
 }
@@ -369,7 +429,9 @@ pub fn scan(text: &str) -> Report {
             push(&mut f, "emoji-as-icon", Severity::Warn, n, line);
         }
         for b in BUZZ {
-            if l.contains(b) {
+            // Wave114: substring match fired inside longer words
+            // ("unseamlessly", "delve intox").
+            if contains_phrase(&l, b) {
                 push(&mut f, "buzzword-copy", Severity::Warn, n, line);
                 break;
             }
@@ -387,7 +449,7 @@ pub fn scan(text: &str) -> Report {
             has_alt_missing = true;
             push(&mut f, "img-missing-alt", Severity::Fail, n, line);
         }
-        if l.contains("<div") && l.contains("onclick") {
+        if div_onclick(&l) {
             push(&mut f, "div-onclick", Severity::Fail, n, line);
         }
         if outline_removed(&l) {
@@ -435,7 +497,7 @@ pub fn scan(text: &str) -> Report {
             &format!("{em_dash} em-dashes"),
         );
     }
-    let is_html = lower.contains("<html") || lower.contains("<div") || lower.contains("<section");
+    let is_html = has_tag(&lower, "html") || has_tag(&lower, "div") || has_tag(&lower, "section");
     if is_html && !has_focus {
         push(
             &mut f,
@@ -445,7 +507,7 @@ pub fn scan(text: &str) -> Report {
             "no :focus/focus-visible/focus:ring in document",
         );
     }
-    if is_html && !lower.contains("viewport") && lower.contains("<html") {
+    if is_html && !lower.contains("viewport") && has_tag(&lower, "html") {
         push(
             &mut f,
             "missing-viewport",
