@@ -12,6 +12,19 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave102: bounded/masked error echo.
+fn echo(s: &str) -> String {
+    s.chars().take(64).map(|c| {
+        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
+    }).collect()
+}
+#[allow(dead_code)]
+/// Wave102: canonical identity (<=4096 chars, no control/invisible/bidi).
+fn canonical(s: &str) -> bool {
+    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -89,7 +102,7 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("object input required"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -108,12 +121,22 @@ fn existing_env(input: &Value) -> Result<serde_json::Map<String, Value>, Organel
     if env.values().any(|v| !v.is_string()) {
         return Err(err("existing env values must be strings"));
     }
+    // Wave102: total text budget before cloning/echoing whole.
+    let total: usize = env
+        .iter()
+        .map(|(k, v)| k.len() + v.as_str().map(|s| s.len()).unwrap_or(0))
+        .sum();
+    if total > 10_000_000 {
+        return Err(err("existing total text exceeds 10000000 budget"));
+    }
     Ok(env.clone())
 }
 fn opt_nonempty_str(input: &Value, key: &str) -> Result<Option<String>, OrganelleError> {
     match input.get(key) {
         None => Ok(None),
-        Some(Value::String(s)) if !s.trim().is_empty() && s.trim() == s => Ok(Some(s.clone())),
+        // Wave102: canonical path identity; bidi/invisible lookalikes
+        // and unbounded paths passed into env_paths.
+        Some(Value::String(s)) if canonical(s) => Ok(Some(s.clone())),
         Some(_) => Err(err(format!("{key} must be a non-empty unpadded string"))),
     }
 }
@@ -133,12 +156,25 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "parse" => {
             check_fields(input, &["existing", "texts"])?;
             let mut env = existing_env(input)?;
-            let texts = str_list(&input["texts"])?;
+            // Wave102: count cap + total budget on borrowed texts
+            // before cloning; a mistyped element masked the cap and
+            // 100k x 1MB texts had no total bound.
+            let texts = input["texts"]
+                .as_array()
+                .ok_or_else(|| err("string array required"))?;
             cap_len(texts.len(), "texts")?;
-            for text in texts {
-                if text.len() > 1_000_000 {
+            let mut total = 0usize;
+            for t in texts {
+                let t = t.as_str().ok_or_else(|| err("string array required"))?;
+                if t.len() > 1_000_000 {
                     return Err(err("text exceeds 1000000 cap"));
                 }
+                total += t.len();
+                if total > 10_000_000 {
+                    return Err(err("texts total text exceeds 10000000 budget"));
+                }
+            }
+            for text in texts.iter().map(|t| t.as_str().unwrap()) {
                 for raw in text.lines() {
                     let line = raw.trim().trim_start_matches('\u{feff}').trim();
                     if line.is_empty() || line.starts_with('#') || !line.contains('=') {
@@ -206,7 +242,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             Ok(serde_json::json!({"env": Value::Object(env)}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -222,21 +261,21 @@ pub fn manifest() -> OrganelleManifest {
                 op: "parse".to_string(),
                 description: "Parse env-file texts with allowlist + setdefault semantics"
                     .to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["texts","existing"],"properties":{"existing":{"type":"object"},"texts":{"type":"array","items":{"type":"string","maxLength":1000000},"maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["texts","existing"],"properties":{"existing":{"type":"object","additionalProperties":{"type":"string"}},"texts":{"type":"array","items":{"type":"string","maxLength":1000000},"maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "paths".to_string(),
                 description: "Env file path resolution order".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{"home":{"type":"string"},"secret_env":{"type":"string"},"load_dotenv":{"type":"string"},"root":{"type":"string"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{"home":{"type":"string","minLength":1,"maxLength":4096},"secret_env":{"type":"string","minLength":1,"maxLength":4096},"load_dotenv":{"type":"string"},"root":{"type":"string","minLength":1,"maxLength":4096}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "key_file".to_string(),
                 description: "Explicit key-file setdefault (never /tmp implicit)".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["existing"],"properties":{"existing":{"type":"object"},"text":{"type":"string","maxLength":1000000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["existing"],"properties":{"existing":{"type":"object","additionalProperties":{"type":"string"}},"text":{"type":"string","minLength":1,"maxLength":1000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },

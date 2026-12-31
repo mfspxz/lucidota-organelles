@@ -11,6 +11,19 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave102: bounded/masked error echo.
+fn echo(s: &str) -> String {
+    s.chars().take(64).map(|c| {
+        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
+    }).collect()
+}
+#[allow(dead_code)]
+/// Wave102: canonical identity (<=4096 chars, no control/invisible/bidi).
+fn canonical(s: &str) -> bool {
+    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -81,7 +94,7 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("object input required"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -95,6 +108,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // partition -> {id: [attr_hash,...]} ; classes per diff.rs header.
             let (mut added, mut removed, mut changed, mut mult) =
                 (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            // Wave102: total name/attr text budget before cloning
+            // parts/ids/keys; entry cap alone allowed ~400MB text.
+            let mut total_text = 0usize;
             for side in [old, new] {
                 for (part, v) in side {
                     let ids = v
@@ -102,31 +118,31 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         .ok_or_else(|| err("partition must be an object of id -> [attr_hash]"))?;
                     // ':' would make "part:id" detail keys ambiguous
                     // (wave68); identities are length-capped too.
-                    if part.trim().is_empty()
-                        || part.trim() != part
-                        || part.contains(':')
-                        || part.len() > 4096
-                    {
+                    total_text += part.len();
+                    if !canonical(part) || part.contains(':') {
                         return Err(err(
                             "partition name must be non-blank, unpadded, colon-free",
                         ));
                     }
                     for (id, attrs) in ids {
-                        if id.trim().is_empty()
-                            || id.trim() != id
-                            || id.contains(':')
-                            || id.len() > 4096
-                        {
+                        total_text += id.len();
+                        if !canonical(id) || id.contains(':') {
                             return Err(err("id must be non-blank, unpadded, colon-free"));
                         }
                         let attrs = attrs
                             .as_array()
                             .ok_or_else(|| err("attr hashes must be an array of strings"))?;
-                        if attrs.iter().any(|a| {
-                            a.as_str().is_none_or(|t| {
-                                t.trim().is_empty() || t.trim() != t || t.len() > 4096
-                            })
-                        }) {
+                        total_text += attrs
+                            .iter()
+                            .map(|a| a.as_str().map(|t| t.len()).unwrap_or(0))
+                            .sum::<usize>();
+                        if total_text > 10_000_000 {
+                            return Err(err("diff total name text exceeds 10000000 budget"));
+                        }
+                        if attrs
+                            .iter()
+                            .any(|a| a.as_str().is_none_or(|t| !canonical(t)))
+                        {
                             return Err(err("attr hashes must be non-blank unpadded strings"));
                         }
                     }
@@ -224,7 +240,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .ok_or_else(|| err("identical required (bool)"))?;
             Ok(serde_json::json!({"exit_code": if identical { 0 } else { 2 }, "error_code": 1}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -241,7 +260,7 @@ pub fn manifest() -> OrganelleManifest {
                 description:
                     "Added/removed/changed/multiplicity diff of caller-supplied partitions"
                         .to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["old","new"],"properties":{"old":{"type":"object"},"new":{"type":"object"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["old","new"],"properties":{"old":{"type":"object","additionalProperties":{"type":"object","additionalProperties":{"type":"array","items":{"type":"string","minLength":1,"maxLength":4096}}}},"new":{"type":"object","additionalProperties":{"type":"object","additionalProperties":{"type":"array","items":{"type":"string","minLength":1,"maxLength":4096}}}}}}),
                 mutation_class: None,
                 required_capability: None,
             },

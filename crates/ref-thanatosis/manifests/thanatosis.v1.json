@@ -1,59 +1,115 @@
 {
-  "schema_version": "1",
-  "name": "thanatosis",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "tn",
-  "version": "1.0.0",
-  "description": "Reference thanatosis organelle (ALGOS thanatosis.py port)",
   "contracts": [
     {
-      "op": "acceptance",
       "description": "Annealing acceptance probability",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "delta_e": {
+            "type": "number"
+          },
+          "temperature": {
+            "minimum": 0,
+            "type": "number"
+          }
+        },
         "required": [
           "delta_e",
           "temperature"
         ],
         "type": "object"
-      }
+      },
+      "op": "acceptance"
     },
     {
-      "op": "cooling",
       "description": "Geometric cooling temperature",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "alpha": {
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "k": {
+            "maximum": 9223372036854775807,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "t0": {
+            "minimum": 0,
+            "type": "number"
+          }
+        },
         "required": [
           "k"
         ],
         "type": "object"
-      }
+      },
+      "op": "cooling"
     },
     {
-      "op": "decide",
       "description": "Dormancy decision with seeded draw",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "alpha": {
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "delta_e": {
+            "type": "number"
+          },
+          "dormancy_floor": {
+            "minimum": 0,
+            "type": "number"
+          },
+          "k": {
+            "maximum": 9223372036854775807,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "seed": {
+            "maximum": 9223372036854775807,
+            "minimum": -9223372036854775808,
+            "type": "integer"
+          },
+          "t0": {
+            "minimum": 0,
+            "type": "number"
+          }
+        },
         "required": [
           "delta_e",
           "k",
           "seed"
         ],
         "type": "object"
-      }
+      },
+      "op": "decide"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference thanatosis organelle (ALGOS thanatosis.py port)",
+  "name": "thanatosis",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

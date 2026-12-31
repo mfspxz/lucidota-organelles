@@ -13,6 +13,19 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave102: bounded/masked error echo.
+fn echo(s: &str) -> String {
+    s.chars().take(64).map(|c| {
+        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
+    }).collect()
+}
+#[allow(dead_code)]
+/// Wave102: canonical identity (<=4096 chars, no control/invisible/bidi).
+fn canonical(s: &str) -> bool {
+    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -149,7 +162,7 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("object input required"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -172,13 +185,24 @@ pub fn prune_probability(t: f64, lam: f64, alpha: f64) -> Result<f64, OrganelleE
     {
         return Err(err("t, lam, and alpha must be finite and non-negative"));
     }
-    let p = (lam * (-alpha * t).exp()).min(1.0);
+    // Wave102: exp(-alpha*t) underflows (subnormal/0) for large
+    // alpha*t while lam*exp(-alpha*t) is still representable;
+    // log-domain fallback only in that regime.
+    let e = (-alpha * t).exp();
+    let p = if e < f64::MIN_POSITIVE && lam > 1.0 {
+        (lam.ln() - alpha * t).exp().min(1.0)
+    } else {
+        (lam * e).min(1.0)
+    };
     Ok(if p == 0.0 { 0.0 } else { p })
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     // Wave14: unknown ops are rejected as unknown, not as missing t.
     if !matches!(op, "probability" | "prune_edges") {
-        return Err(OrganelleError::not_found(format!("unknown op {op}")));
+        return Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        )));
     }
     check_fields(
         input,
@@ -206,6 +230,29 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .as_array()
                 .ok_or_else(|| err("edges array required"))?;
             cap_len(edges.len(), "edges")?;
+            // Wave102: passthrough total-size budget before cloning
+            // kept edges into the output.
+            fn value_bytes(v: &Value, budget: &mut usize) -> bool {
+                let add = match v {
+                    Value::String(s) => s.len() + 2,
+                    Value::Array(a) => {
+                        return a.iter().all(|x| value_bytes(x, budget));
+                    }
+                    Value::Object(o) => {
+                        return o.iter().all(|(k, x)| {
+                            *budget = budget.saturating_sub(k.len() + 3);
+                            value_bytes(x, budget)
+                        });
+                    }
+                    _ => 24,
+                };
+                *budget = budget.saturating_sub(add);
+                *budget > 0
+            }
+            let mut budget = 10_000_000usize;
+            if !edges.iter().all(|e| value_bytes(e, &mut budget)) {
+                return Err(err("edges total size exceeds 10000000 budget"));
+            }
             let mut rng = PyRandom::new(seed as i128);
             let kept: Vec<Value> = edges
                 .iter()
@@ -215,7 +262,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"kept": kept, "probability": p,
                 "n_in": edges.len(), "n_kept": kept.len()}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -239,7 +289,7 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "prune_edges".to_string(),
                 description: "Keep edges where CPython Random(seed).random() >= p".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["edges","t","seed"],"properties":{"t":{"type":"number","minimum":0},"lam":{"type":"number","minimum":0},"alpha":{"type":"number","minimum":0},"edges":{"type":"array","maxItems":100000},"seed":{"type":"integer"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["edges","t","seed"],"properties":{"t":{"type":"number","minimum":0},"lam":{"type":"number","minimum":0},"alpha":{"type":"number","minimum":0},"edges":{"type":"array","maxItems":100000},"seed":{"type":"integer","minimum":-9223372036854775808i64,"maximum":9223372036854775807i64}}}),
                 mutation_class: None,
                 required_capability: None,
             },

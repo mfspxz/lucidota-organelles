@@ -1,47 +1,84 @@
 {
-  "schema_version": "1",
-  "name": "graph-diff",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "gx",
-  "version": "1.0.0",
-  "description": "Reference graph snapshot content-hash diff (diff.rs A42 port)",
   "contracts": [
     {
-      "op": "diff",
       "description": "Added/removed/changed/multiplicity diff of caller-supplied partitions",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "new": {
+            "additionalProperties": {
+              "additionalProperties": {
+                "items": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "type": "object"
+            },
+            "type": "object"
+          },
+          "old": {
+            "additionalProperties": {
+              "additionalProperties": {
+                "items": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "type": "object"
+            },
+            "type": "object"
+          }
+        },
         "required": [
           "old",
           "new"
         ],
         "type": "object"
-      }
+      },
+      "op": "diff"
     },
     {
-      "op": "exit_code",
       "description": "Diff exit code convention",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "identical": {
+            "type": "boolean"
+          }
+        },
         "required": [
           "identical"
         ],
         "type": "object"
-      }
+      },
+      "op": "exit_code"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference graph snapshot content-hash diff (diff.rs A42 port)",
+  "name": "graph-diff",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

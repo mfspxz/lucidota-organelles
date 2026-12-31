@@ -13,6 +13,19 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave102: bounded/masked error echo.
+fn echo(s: &str) -> String {
+    s.chars().take(64).map(|c| {
+        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
+    }).collect()
+}
+#[allow(dead_code)]
+/// Wave102: canonical identity (<=4096 chars, no control/invisible/bidi).
+fn canonical(s: &str) -> bool {
+    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -103,7 +116,7 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("object input required"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -120,6 +133,17 @@ fn allocate(input: &Value) -> Result<Value, OrganelleError> {
     let target = num_or(input, "deterministic_target_pct", 90.0)?;
     if let Some(g) = input.get("groups") {
         cap_len(g.as_array().map(|a| a.len()).unwrap_or(0), "groups")?;
+    }
+    // Wave102: total group-text budget on borrowed names before
+    // cloning into lanes/jzloads/output.
+    if let Some(g) = input.get("groups").and_then(|g| g.as_array()) {
+        let total: usize = g
+            .iter()
+            .map(|x| x.as_str().map(|s| s.len()).unwrap_or(0))
+            .sum();
+        if total > 10_000_000 {
+            return Err(err("groups total text exceeds 10000000 budget"));
+        }
     }
     let groups: Vec<String> = if input.get("groups").is_some() {
         str_list(&input["groups"])?
@@ -145,10 +169,8 @@ fn allocate(input: &Value) -> Result<Value, OrganelleError> {
     }
     // Padded names are distinct identities beside the trimmed name;
     // colon names make model_group:<name> edges ambiguous.
-    if groups
-        .iter()
-        .any(|g| g.trim() != g || g.contains(':') || g.len() > 4096)
-    {
+    // Wave102: invisible/bidi lookalikes were distinct lanes too.
+    if groups.iter().any(|g| !canonical(g) || g.contains(':')) {
         return Err(err(
             "group names must be unpadded, colon-free and within 4096 cap",
         ));
@@ -232,7 +254,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "token_savings_pct": pct((total - planned) / total * 100.0),
                 "per_group_llm_units": Value::Object(per) }))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -248,14 +273,14 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "allocate".to_string(),
                 description: "Deterministic/LLM workshare allocation".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"total_units":{"type":"number","minimum":0},"deterministic_target_pct":{"type":"number","minimum":0,"maximum":100},"groups":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}}},"required":["total_units"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"total_units":{"type":"number","minimum":0},"deterministic_target_pct":{"type":"number","minimum":0,"maximum":100},"groups":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}}},"required":["total_units"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "savings".to_string(),
                 description: "Token savings summary".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"total_units":{"type":"number","minimum":0},"deterministic_target_pct":{"type":"number","minimum":0,"maximum":100},"groups":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}}},"required":["total_units"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"total_units":{"type":"number","minimum":0},"deterministic_target_pct":{"type":"number","minimum":0,"maximum":100},"groups":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}}},"required":["total_units"]}),
                 mutation_class: None,
                 required_capability: None,
             },

@@ -1,58 +1,143 @@
 {
-  "schema_version": "1",
-  "name": "etl-flows",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "e6",
-  "version": "1.0.0",
-  "description": "Reference ETL stage guard harness verdict kernels (A61 A62 A63 port)",
   "contracts": [
     {
-      "op": "accounting",
       "description": "Stage accounting identity items_in=outcomes+unchanged",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "items_in": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "outcomes": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unchanged_skipped": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
         "required": [
           "items_in",
           "outcomes",
           "unchanged_skipped"
         ],
         "type": "object"
-      }
+      },
+      "op": "accounting"
     },
     {
-      "op": "guard_verdict",
       "description": "Guard verdict from check statuses",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "checks": {
+            "items": {
+              "properties": {
+                "id": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "name": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "status": {
+                  "enum": [
+                    "Passed",
+                    "Failed",
+                    "Unavailable",
+                    "Simulated",
+                    "Stub"
+                  ],
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
         "required": [
           "checks"
         ],
         "type": "object"
-      }
+      },
+      "op": "guard_verdict"
     },
     {
-      "op": "harness_verdict",
       "description": "Harness verdict from suite statuses+gating",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "suites": {
+            "items": {
+              "properties": {
+                "gating": {
+                  "type": "boolean"
+                },
+                "id": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "name": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "status": {
+                  "enum": [
+                    "Passed",
+                    "Failed",
+                    "Unavailable",
+                    "Simulated",
+                    "Stub",
+                    "Fabricated"
+                  ],
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
         "required": [
           "suites"
         ],
         "type": "object"
-      }
+      },
+      "op": "harness_verdict"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference ETL stage guard harness verdict kernels (A61 A62 A63 port)",
+  "name": "etl-flows",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

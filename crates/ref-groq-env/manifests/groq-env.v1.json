@@ -1,55 +1,107 @@
 {
-  "schema_version": "1",
-  "name": "groq-env",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "ge",
-  "version": "1.0.0",
-  "description": "Reference Groq env loader kernel (scripts/groq_env.py port)",
   "contracts": [
     {
-      "op": "parse",
       "description": "Parse env-file texts with allowlist + setdefault semantics",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "existing": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "texts": {
+            "items": {
+              "maxLength": 1000000,
+              "type": "string"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
           "texts",
           "existing"
         ],
         "type": "object"
-      }
+      },
+      "op": "parse"
     },
     {
-      "op": "paths",
       "description": "Env file path resolution order",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "home": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "load_dotenv": {
+            "type": "string"
+          },
+          "root": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "secret_env": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
         "required": [],
         "type": "object"
-      }
+      },
+      "op": "paths"
     },
     {
-      "op": "key_file",
       "description": "Explicit key-file setdefault (never /tmp implicit)",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "existing": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "text": {
+            "maxLength": 1000000,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
         "required": [
           "existing"
         ],
         "type": "object"
-      }
+      },
+      "op": "key_file"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference Groq env loader kernel (scripts/groq_env.py port)",
+  "name": "groq-env",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

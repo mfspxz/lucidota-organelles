@@ -13,6 +13,19 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave102: bounded/masked error echo.
+fn echo(s: &str) -> String {
+    s.chars().take(64).map(|c| {
+        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
+    }).collect()
+}
+#[allow(dead_code)]
+/// Wave102: canonical identity (<=4096 chars, no control/invisible/bidi).
+fn canonical(s: &str) -> bool {
+    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -162,12 +175,18 @@ pub fn cooling(k: i64, t0: f64, alpha: f64) -> Result<f64, OrganelleError> {
     // k as i32 truncates for k > i32::MAX (powi of a wrapped negative
     // exponent gave inf/JSON null); powf is exact enough there and
     // underflows to 0 for alpha < 1.
-    Ok(t0
-        * if k <= i32::MAX as i64 {
-            alpha.powi(k as i32)
-        } else {
-            alpha.powf(k as f64)
-        })
+    let factor = if k <= i32::MAX as i64 {
+        alpha.powi(k as i32)
+    } else {
+        alpha.powf(k as f64)
+    };
+    // Wave102: alpha^k underflows (subnormal/0) for large k while
+    // t0*alpha^k is still representable; log-domain fallback only
+    // in that regime.
+    if factor < f64::MIN_POSITIVE && t0 > 1.0 && alpha > 0.0 && alpha < 1.0 && k > 0 {
+        return Ok((t0.ln() + k as f64 * alpha.ln()).exp());
+    }
+    Ok(t0 * factor)
 }
 
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
@@ -176,7 +195,7 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("object input required"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -214,6 +233,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if dormancy_floor < 0.0 {
                 return Err(err("dormancy_floor must be >= 0"));
             }
+            // Wave102: seed before delta_e/cooling; invalid k/alpha
+            // masked a mistyped seed.
+            let seed = input["seed"]
+                .as_i64()
+                .ok_or_else(|| err("seed required (integer; Python str/None seeds rejected)"))?;
             let delta_e = num(input, "delta_e")?;
             let temp = cooling(
                 input["k"].as_i64().ok_or_else(|| err("k required"))?,
@@ -221,15 +245,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 alpha,
             )?;
             let p = acceptance(delta_e, temp);
-            let seed = input["seed"]
-                .as_i64()
-                .ok_or_else(|| err("seed required (integer; Python str/None seeds rejected)"))?;
             let draw = PyRandom::new(seed as i128).random();
             Ok(serde_json::json!({"accept": draw <= p, "probability": p,
                 "temperature": temp + 0.0,
                 "dormant": temp <= dormancy_floor && delta_e >= 0.0}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -251,14 +275,14 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "cooling".to_string(),
                 description: "Geometric cooling temperature".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"k":{"type":"integer","minimum":0},"t0":{"type":"number","minimum":0},"alpha":{"type":"number","minimum":0,"maximum":1}},"required":["k"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"k":{"type":"integer","minimum":0,"maximum":9223372036854775807i64},"t0":{"type":"number","minimum":0},"alpha":{"type":"number","minimum":0,"maximum":1}},"required":["k"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "decide".to_string(),
                 description: "Dormancy decision with seeded draw".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"delta_e":{"type":"number"},"k":{"type":"integer","minimum":0},"t0":{"type":"number","minimum":0},"alpha":{"type":"number","minimum":0,"maximum":1},"seed":{"type":"integer"},"dormancy_floor":{"type":"number","minimum":0}},"required":["delta_e","k","seed"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"delta_e":{"type":"number"},"k":{"type":"integer","minimum":0,"maximum":9223372036854775807i64},"t0":{"type":"number","minimum":0},"alpha":{"type":"number","minimum":0,"maximum":1},"seed":{"type":"integer","minimum":-9223372036854775808i64,"maximum":9223372036854775807i64},"dormancy_floor":{"type":"number","minimum":0}},"required":["delta_e","k","seed"]}),
                 mutation_class: None,
                 required_capability: None,
             },

@@ -11,6 +11,19 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave102: bounded/masked error echo.
+fn echo(s: &str) -> String {
+    s.chars().take(64).map(|c| {
+        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
+    }).collect()
+}
+#[allow(dead_code)]
+/// Wave102: canonical identity (<=4096 chars, no control/invisible/bidi).
+fn canonical(s: &str) -> bool {
+    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -81,7 +94,7 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("object input required"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -92,6 +105,9 @@ fn validate_elements(
     harness: bool,
 ) -> Result<(), OrganelleError> {
     let mut seen_ids = std::collections::HashSet::new();
+    // Wave102: total element-size budget; per-element cap alone
+    // allowed ~400MB cloned/echoed whole.
+    let mut total = 0usize;
     for c in elems {
         // Mistyped gating is checked before status so a bogus status
         // cannot mask it.
@@ -109,22 +125,27 @@ fn validate_elements(
         // id/name are identities echoed in verdicts when present.
         for key in ["id", "name"] {
             if let Some(v) = c.get(key) {
+                // Wave102: canonical identity; bidi lookalike ids
+                // evaded duplicate detection.
                 let s = v
                     .as_str()
-                    .filter(|s| !s.trim().is_empty() && s.trim() == *s && s.len() <= 4096)
+                    .filter(|s| canonical(s))
                     .ok_or_else(|| err(format!("{key} must be a non-blank unpadded string")))?;
                 if key == "id" && !seen_ids.insert(s.to_string()) {
-                    return Err(err(format!("duplicate id {s}")));
+                    return Err(err(format!("duplicate id {}", echo(s))));
                 }
             }
         }
         // Passthrough echo clones elements; bound each element's payload.
-        if serde_json::to_string(c)
+        let size = serde_json::to_string(c)
             .map(|s| s.len())
-            .unwrap_or(usize::MAX)
-            > 4096
-        {
+            .unwrap_or(usize::MAX);
+        if size > 4096 {
             return Err(err("check/suite element exceeds 4096 cap"));
+        }
+        total += size;
+        if total > 10_000_000 {
+            return Err(err("elements total size exceeds 10000000 budget"));
         }
     }
     Ok(())
@@ -156,13 +177,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 input["checks"].as_array().map(|a| a.len()).unwrap_or(0),
                 "checks",
             )?;
+            // Wave102: validate borrowed; clone only failed/gaps.
             let checks = input["checks"]
                 .as_array()
                 .filter(|a| !a.is_empty())
-                .ok_or_else(|| err("checks required (non-empty array)"))?
-                .clone();
+                .ok_or_else(|| err("checks required (non-empty array)"))?;
             validate_elements(
-                &checks,
+                checks,
                 &["Passed", "Failed", "Unavailable", "Simulated", "Stub"],
                 false,
             )?;
@@ -199,10 +220,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let suites = input["suites"]
                 .as_array()
                 .filter(|a| !a.is_empty())
-                .ok_or_else(|| err("suites required (non-empty array)"))?
-                .clone();
+                .ok_or_else(|| err("suites required (non-empty array)"))?;
             validate_elements(
-                &suites,
+                suites,
                 &[
                     "Passed",
                     "Failed",
@@ -239,7 +259,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             };
             Ok(serde_json::json!({"verdict":verdict,"gating_failures":gating,"gaps":gaps}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -262,14 +285,14 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "guard_verdict".to_string(),
                 description: "Guard verdict from check statuses".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"checks":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"object"}}},"required":["checks"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"checks":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"object","properties":{"status":{"type":"string","enum":["Passed","Failed","Unavailable","Simulated","Stub"]},"id":{"type":"string","minLength":1,"maxLength":4096},"name":{"type":"string","minLength":1,"maxLength":4096}}}}},"required":["checks"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "harness_verdict".to_string(),
                 description: "Harness verdict from suite statuses+gating".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"suites":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"object"}}},"required":["suites"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"suites":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"object","properties":{"status":{"type":"string","enum":["Passed","Failed","Unavailable","Simulated","Stub","Fabricated"]},"id":{"type":"string","minLength":1,"maxLength":4096},"name":{"type":"string","minLength":1,"maxLength":4096},"gating":{"type":"boolean"}}}}},"required":["suites"]}),
                 mutation_class: None,
                 required_capability: None,
             },
