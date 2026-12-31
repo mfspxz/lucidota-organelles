@@ -112,12 +112,16 @@ fn merge_gate_checks_claim_and_policy() {
             .unwrap();
         serde_json::to_value(&rec).unwrap()
     };
-    // Accept verdict with a FAILED policy still merged.
+    // Accept verdict with a FAILED policy still merged. (Wave96:
+    // draft/seal now refuse to construct such a token at all, so the
+    // gate is exercised with a forged token JSON.)
+    let mut forged = seal(&claim, true);
+    forged["policy"]["pass"] = json!(false);
     let e = call(
         &o,
         "workspace_merge",
         json!({"ws": "w1", "claim": serde_json::to_value(&claim).unwrap(),
-               "verdict_token": seal(&claim, false)}),
+               "verdict_token": forged}),
     )
     .unwrap_err();
     assert!(e.message.contains("policy"), "{}", e.message);

@@ -10,6 +10,67 @@
   {
    "description": "A10 CN/Adamic-Adar/resource-allocation for explicit pairs",
    "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "edges": {
+      "items": {
+       "items": {
+        "minimum": 0,
+        "type": "integer"
+       },
+       "maxItems": 3,
+       "minItems": 2,
+       "type": "array"
+      },
+      "maxItems": 1000000,
+      "type": "array"
+     },
+     "n": {
+      "maximum": 1000000,
+      "minimum": 0,
+      "type": "integer"
+     },
+     "node_ids": {
+      "items": {
+       "maxLength": 256,
+       "minLength": 1,
+       "type": "string"
+      },
+      "maxItems": 1000000,
+      "type": "array"
+     },
+     "node_types": {
+      "items": {
+       "maximum": 255,
+       "minimum": 0,
+       "type": "integer"
+      },
+      "maxItems": 1000000,
+      "type": "array"
+     },
+     "pairs": {
+      "items": {
+       "items": {
+        "minimum": 0,
+        "type": "integer"
+       },
+       "maxItems": 2,
+       "minItems": 2,
+       "type": "array"
+      },
+      "maxItems": 10000,
+      "type": "array"
+     },
+     "type_names": {
+      "items": {
+       "maxLength": 256,
+       "minLength": 1,
+       "type": "string"
+      },
+      "maxItems": 256,
+      "type": "array"
+     }
+    },
     "required": [
      "n",
      "edges",
@@ -22,6 +83,63 @@
   {
    "description": "A11 hub-capped 2-hop candidate generation; seed/sample_cap optional",
    "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "edges": {
+      "items": {
+       "items": {
+        "minimum": 0,
+        "type": "integer"
+       },
+       "maxItems": 3,
+       "minItems": 2,
+       "type": "array"
+      },
+      "maxItems": 1000000,
+      "type": "array"
+     },
+     "n": {
+      "maximum": 1000000,
+      "minimum": 0,
+      "type": "integer"
+     },
+     "node_ids": {
+      "items": {
+       "maxLength": 256,
+       "minLength": 1,
+       "type": "string"
+      },
+      "maxItems": 1000000,
+      "type": "array"
+     },
+     "node_types": {
+      "items": {
+       "maximum": 255,
+       "minimum": 0,
+       "type": "integer"
+      },
+      "maxItems": 1000000,
+      "type": "array"
+     },
+     "sample_cap": {
+      "maximum": 10000,
+      "minimum": 0,
+      "type": "integer"
+     },
+     "seed": {
+      "minimum": 0,
+      "type": "integer"
+     },
+     "type_names": {
+      "items": {
+       "maxLength": 256,
+       "minLength": 1,
+       "type": "string"
+      },
+      "maxItems": 256,
+      "type": "array"
+     }
+    },
     "required": [
      "n",
      "edges"
@@ -33,6 +151,58 @@
   {
    "description": "Stratified 10% holdout eval: AUC + precision@k per model; seed optional",
    "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "edges": {
+      "items": {
+       "items": {
+        "minimum": 0,
+        "type": "integer"
+       },
+       "maxItems": 3,
+       "minItems": 2,
+       "type": "array"
+      },
+      "maxItems": 1000000,
+      "type": "array"
+     },
+     "n": {
+      "maximum": 1000000,
+      "minimum": 0,
+      "type": "integer"
+     },
+     "node_ids": {
+      "items": {
+       "maxLength": 256,
+       "minLength": 1,
+       "type": "string"
+      },
+      "maxItems": 1000000,
+      "type": "array"
+     },
+     "node_types": {
+      "items": {
+       "maximum": 255,
+       "minimum": 0,
+       "type": "integer"
+      },
+      "maxItems": 1000000,
+      "type": "array"
+     },
+     "seed": {
+      "minimum": 0,
+      "type": "integer"
+     },
+     "type_names": {
+      "items": {
+       "maxLength": 256,
+       "minLength": 1,
+       "type": "string"
+      },
+      "maxItems": 256,
+      "type": "array"
+     }
+    },
     "required": [
      "n",
      "edges"
@@ -44,6 +214,68 @@
   {
    "description": "Top-200 per model PREDICTED_LINK hypotheses; seed/date/run_id optional",
    "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "date": {
+      "maxLength": 10,
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+      "type": "string"
+     },
+     "edges": {
+      "items": {
+       "items": {
+        "minimum": 0,
+        "type": "integer"
+       },
+       "maxItems": 3,
+       "minItems": 2,
+       "type": "array"
+      },
+      "maxItems": 1000000,
+      "type": "array"
+     },
+     "n": {
+      "maximum": 1000000,
+      "minimum": 0,
+      "type": "integer"
+     },
+     "node_ids": {
+      "items": {
+       "maxLength": 256,
+       "minLength": 1,
+       "type": "string"
+      },
+      "maxItems": 1000000,
+      "type": "array"
+     },
+     "node_types": {
+      "items": {
+       "maximum": 255,
+       "minimum": 0,
+       "type": "integer"
+      },
+      "maxItems": 1000000,
+      "type": "array"
+     },
+     "run_id": {
+      "maxLength": 64,
+      "minLength": 1,
+      "type": "string"
+     },
+     "seed": {
+      "minimum": 0,
+      "type": "integer"
+     },
+     "type_names": {
+      "items": {
+       "maxLength": 256,
+       "minLength": 1,
+       "type": "string"
+      },
+      "maxItems": 256,
+      "type": "array"
+     }
+    },
     "required": [
      "n",
      "edges"

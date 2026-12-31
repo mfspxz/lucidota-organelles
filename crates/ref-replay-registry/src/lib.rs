@@ -120,30 +120,50 @@ impl SealScope {
         purpose: &str,
         artifact_digest: &str,
     ) -> Result<Self, RegistryError> {
-        for (name, v) in [
-            ("domain", domain),
-            ("caller", caller),
-            ("purpose", purpose),
-            ("artifact_digest", artifact_digest),
-        ] {
-            if v.trim().is_empty() {
-                return Err(RegistryError::InvalidSeal(format!(
-                    "seal scope {name} must be non-empty"
-                )));
-            }
-        }
-        Ok(Self {
+        let scope = Self {
             domain: domain.to_string(),
             caller: caller.to_string(),
             purpose: purpose.to_string(),
             artifact_digest: artifact_digest.to_string(),
-        })
+        };
+        scope.validate()?;
+        Ok(scope)
+    }
+
+    /// Wave96: scope fields are identities — padded/invisible/control/
+    /// bidi lookalikes minted distinct scopes (replay bypass), length
+    /// was unbounded, and pub fields / deserialization bypassed new().
+    /// bound_key re-validates, so no construction path skips this.
+    pub fn validate(&self) -> Result<(), RegistryError> {
+        for (name, v) in [
+            ("domain", &self.domain),
+            ("caller", &self.caller),
+            ("purpose", &self.purpose),
+            ("artifact_digest", &self.artifact_digest),
+        ] {
+            if v.is_empty()
+                || v.len() > 256
+                || v.trim() != v.as_str()
+                || v.chars().any(|c| {
+                    c.is_control()
+                        || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}'
+                            | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                            | '\u{2060}'..='\u{2064}' | '\u{feff}')
+                })
+            {
+                return Err(RegistryError::InvalidSeal(format!(
+                    "seal scope {name} must be a canonical identity <=256 bytes"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// The bound registry key: sha256 over length-prefixed scope
     /// fields + the normalized seal (length prefixes make field
     /// boundaries unforgeable by concatenation).
     pub fn bound_key(&self, seal: &str) -> Result<String, RegistryError> {
+        self.validate()?;
         let seal = normalize_seal(seal)?;
         let mut h = Sha256::new();
         h.update(b"ref-replay-registry/seal-scope/1");
@@ -234,6 +254,27 @@ impl Retention {
             }
         }
         Ok(Self { ttl_ms, capacity })
+    }
+
+    /// Wave96: pub fields / deserialization bypass new(); the
+    /// registry re-validates at use so an invalid retention can
+    /// never saturate-everything or sweep-everything silently.
+    pub fn validate(&self) -> Result<(), RegistryError> {
+        if let Some(t) = self.ttl_ms {
+            if t <= 0 {
+                return Err(RegistryError::InvalidConfig(format!(
+                    "ttl_ms must be positive when stated, got {t}"
+                )));
+            }
+        }
+        if let Some(c) = self.capacity {
+            if c == 0 {
+                return Err(RegistryError::InvalidConfig(
+                    "capacity must be at least 1 when stated".to_string(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// No TTL, no capacity: registrations live until the store
@@ -403,9 +444,10 @@ impl<S: Store> Registry<S> {
     /// has not been swept is still a replay. [`Registry::sweep`]
     /// is the only eviction path.
     pub fn present(&mut self, seal: &str, now_ms: i64) -> Result<Verdict, RegistryError> {
+        self.retention.validate()?;
         let seal = normalize_seal(seal)?;
         if let Some(mut record) = self.store.get(&seal)? {
-            record.presentations += 1;
+            record.presentations = record.presentations.saturating_add(1);
             self.store.update(&record)?;
             return Ok(Verdict::Replay { record });
         }
@@ -432,7 +474,7 @@ impl<S: Store> Registry<S> {
                 "insert_if_absent reported an existing seal that get cannot find".to_string(),
             )
         })?;
-        record.presentations += 1;
+        record.presentations = record.presentations.saturating_add(1);
         self.store.update(&record)?;
         Ok(Verdict::Replay { record })
     }
@@ -477,6 +519,7 @@ impl<S: Store> Registry<S> {
     /// `(first_seen_ms, seal)`. A swept seal presented again
     /// registers as new.
     pub fn sweep(&mut self, now_ms: i64) -> Result<Vec<Registration>, RegistryError> {
+        self.retention.validate()?;
         let mut all = self.store.all()?;
         let mut evicted: Vec<Registration> = Vec::new();
         if let Some(ttl) = self.retention.ttl_ms {
@@ -588,14 +631,22 @@ pub use sqlite::SqliteStore;
 
 #[cfg(feature = "organelle")]
 fn manifest() -> OrganelleManifest {
+    // Wave96: schemas were open objects with unbounded strings.
     let obj = |required: &[&str], props: Vec<(String, serde_json::Value)>| {
         serde_json::json!({
             "type": "object",
+            "additionalProperties": false,
             "required": required,
             "properties": serde_json::Value::Object(props.into_iter().collect()),
         })
     };
     let prop = |name: &str, ty: &str| (name.to_string(), serde_json::json!({"type": ty}));
+    let prop_len = |name: &str, max: u64| {
+        (
+            name.to_string(),
+            serde_json::json!({"type": "string", "minLength": 1, "maxLength": max}),
+        )
+    };
     let write = Some(MutationClass::Write);
     let read = Some(MutationClass::ReadOnly);
     OrganelleManifest {
@@ -621,14 +672,14 @@ fn manifest() -> OrganelleManifest {
                 // (AM-12 forwarding guard refuses the call). The handler
                 // still accepts legacy `caller` on transports where the
                 // envelope is separate from the input object.
-                input_schema: obj(&["seal", "now_ms"], vec![prop("seal", "string"), prop("now_ms", "integer"), prop("domain", "string"), prop("scope_caller", "string"), prop("purpose", "string"), prop("artifact_digest", "string")]),
+                input_schema: obj(&["seal", "now_ms"], vec![("seal".to_string(), serde_json::json!({"type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-fA-F]{64}$"})), prop("now_ms", "integer"), prop_len("domain", 256), prop_len("scope_caller", 256), prop_len("purpose", 256), prop_len("artifact_digest", 256)]),
                 mutation_class: write,
                 required_capability: Some("replay.registry".to_string()),
             },
             Contract {
                 op: "check".to_string(),
                 description: "check {seal} -> the registration or null; registers nothing, counts nothing".to_string(),
-                input_schema: obj(&["seal"], vec![prop("seal", "string")]),
+                input_schema: obj(&["seal"], vec![("seal".to_string(), serde_json::json!({"type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-fA-F]{64}$"}))]),
                 mutation_class: read,
                 required_capability: None,
             },
@@ -642,7 +693,7 @@ fn manifest() -> OrganelleManifest {
             Contract {
                 op: "stats".to_string(),
                 description: "stats {} -> {count, ttl_ms, capacity}: how much the registry holds and the retention in force".to_string(),
-                input_schema: serde_json::json!({"type": "object"}),
+                input_schema: serde_json::json!({"type": "object", "additionalProperties": false, "properties": {}}),
                 mutation_class: read,
                 required_capability: None,
             },
@@ -694,6 +745,40 @@ fn rejected<T>(msg: impl Into<String>) -> Result<T, OrganelleError> {
     Err(OrganelleError::new("rejected", msg.into()))
 }
 
+/// Wave96: unknown/cross-op fields were ignored (a typo'd scope field
+/// fell back to a legacy unscoped presentation); unknown-op echo was
+/// unbounded with bidi.
+#[cfg(feature = "organelle")]
+fn echo(s: &str) -> String {
+    s.chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+            {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+#[cfg(feature = "organelle")]
+fn check_fields(input: &serde_json::Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| OrganelleError::new("rejected", "input: object required"))?;
+    if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(OrganelleError::new(
+            "rejected",
+            format!("unknown field {}", echo(k)),
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(feature = "organelle")]
 fn req_str(input: &serde_json::Value, field: &str) -> Result<String, OrganelleError> {
     match input[field].as_str() {
@@ -741,6 +826,18 @@ impl Organelle for ReplayRegistryOrganelle {
         }
         match op {
             "present" => {
+                check_fields(
+                    &input,
+                    &[
+                        "seal",
+                        "now_ms",
+                        "domain",
+                        "scope_caller",
+                        "caller",
+                        "purpose",
+                        "artifact_digest",
+                    ],
+                )?;
                 let seal = req_str(&input, "seal")?;
                 let now_ms = req_i64(&input, "now_ms")?;
                 // Row 18: any scope field present => all four required,
@@ -783,6 +880,7 @@ impl Organelle for ReplayRegistryOrganelle {
                 }
             }
             "check" => {
+                check_fields(&input, &["seal"])?;
                 let seal = req_str(&input, "seal")?;
                 match self.inner.check(&seal) {
                     Ok(Some(record)) => to_json(&record),
@@ -791,17 +889,21 @@ impl Organelle for ReplayRegistryOrganelle {
                 }
             }
             "sweep" => {
+                check_fields(&input, &["now_ms"])?;
                 let now_ms = req_i64(&input, "now_ms")?;
                 match self.inner.sweep(now_ms) {
                     Ok(evicted) => Ok(serde_json::json!({ "evicted": to_json(&evicted)? })),
                     Err(e) => fail(e),
                 }
             }
-            "stats" => match self.inner.stats() {
-                Ok(stats) => to_json(&stats),
-                Err(e) => fail(e),
-            },
-            other => rejected(format!("unknown op: {other}")),
+            "stats" => {
+                check_fields(&input, &[])?;
+                match self.inner.stats() {
+                    Ok(stats) => to_json(&stats),
+                    Err(e) => fail(e),
+                }
+            }
+            other => rejected(format!("unknown op: {}", echo(other))),
         }
     }
 }

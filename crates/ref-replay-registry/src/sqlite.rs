@@ -52,10 +52,18 @@ impl SqliteStore {
 
 fn row_to_registration(row: &rusqlite::Row<'_>) -> rusqlite::Result<Registration> {
     let presentations: i64 = row.get(2)?;
+    // Wave96: a negative stored count silently became a huge u64.
+    let presentations = u64::try_from(presentations).map_err(|_| {
+        rusqlite::Error::FromSqlConversionFailure(
+            2,
+            rusqlite::types::Type::Integer,
+            "negative presentations".into(),
+        )
+    })?;
     Ok(Registration {
         seal: row.get(0)?,
         first_seen_ms: row.get(1)?,
-        presentations: presentations as u64,
+        presentations,
     })
 }
 
@@ -84,7 +92,7 @@ impl Store for SqliteStore {
                 params![
                     record.seal,
                     record.first_seen_ms,
-                    record.presentations as i64
+                    i64::try_from(record.presentations).unwrap_or(i64::MAX)
                 ],
             )
             .map_err(|e| RegistryError::Store(format!("insert: {e}")))?;
@@ -98,7 +106,7 @@ impl Store for SqliteStore {
                 params![
                     record.seal,
                     record.first_seen_ms,
-                    record.presentations as i64
+                    i64::try_from(record.presentations).unwrap_or(i64::MAX)
                 ],
             )
             .map_err(|e| RegistryError::Store(format!("update: {e}")))?;

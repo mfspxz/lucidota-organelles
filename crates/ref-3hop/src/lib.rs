@@ -10,12 +10,29 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+/// Wave96: bounded/masked error echo; invisible/format identity check.
+fn echo(s: &str) -> String {
+    s.chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+fn is_invisible(c: char) -> bool {
+    matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+}
 fn check_fields(input: &Value, allowed: &[&str], what: &str) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
         .ok_or_else(|| err(format!("{what}: object required")))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
-        return Err(err(format!("unknown field {k}")));
+        return Err(err(format!("unknown field {}", echo(k))));
     }
     Ok(())
 }
@@ -219,12 +236,28 @@ fn generate_candidates_budgeted(
         }
         let nf = &imp_adj[fi];
         for &a in nf {
+            // Wave96: the a/b loops were uncounted — only the
+            // innermost nb.len() charged the budget, so a hub
+            // dependency's neighbour list was scanned per file for
+            // free (billions of iterations, budget never tripped).
+            work += 1;
+            if work > budget {
+                return Err(err(format!(
+                    "candidates: work budget exceeded ({budget} path iterations)"
+                )));
+            }
             let ai = a as usize;
             if ai >= node_types.len() || node_types[ai] != "dependency" {
                 continue;
             }
             let na = &imp_adj[ai];
             for &b in na {
+                work += 1;
+                if work > budget {
+                    return Err(err(format!(
+                        "candidates: work budget exceeded ({budget} path iterations)"
+                    )));
+                }
                 let bi = b as usize;
                 if bi >= node_types.len() || node_types[bi] != "file" {
                     continue;
@@ -337,8 +370,15 @@ fn three_hop_input(
         return Err(err("node_types length must equal n"));
     }
     let node_types = str_list(&input["node_types"])?;
-    if node_types.iter().any(|t| t.len() > 64) {
-        return Err(err("node_types[]: at most 64 bytes"));
+    // Wave96: invisible/padded/control type strings silently stopped
+    // matching "file"/"dependency", dropping candidates with no error.
+    if node_types.iter().any(|t| {
+        t.is_empty()
+            || t.len() > 64
+            || t.trim() != t.as_str()
+            || t.chars().any(|c| c.is_control() || is_invisible(c))
+    }) {
+        return Err(err("node_types[]: canonical type names, at most 64 bytes"));
     }
     if input["edges"].as_array().map(|a| a.len()).unwrap_or(0) > 1_000_000 {
         return Err(err("edges: at most 1000000"));
@@ -422,7 +462,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "candidates" => &["n", "edges", "node_types", "files", "top_k"],
         "evaluate" => &["n", "edges", "node_types", "files", "positives"],
         "distances" => &["n", "edges", "node_types", "src", "max_depth"],
-        _ => return Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => {
+            return Err(OrganelleError::not_found(format!(
+                "unknown op {}",
+                echo(op)
+            )))
+        }
     };
     check_fields(input, allowed, op)?;
     // Optionals validated before graph conversion/compute, so neither
@@ -548,7 +593,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"src": src, "max_depth": max_depth,
                 "distances": dist, "histogram": hist}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -565,7 +613,7 @@ pub fn manifest() -> OrganelleManifest {
                 description:
                     "A24-A28 3-hop candidates scored L3-norm/L3-RA/Katz-3/raw; top_k optional"
                         .to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n","edges","node_types"],"properties":{"n":{"type":"integer"},"edges":{"type":"array","maxItems":1000000},"node_types":{"type":"array","maxItems":1000000},"files":{"type":"array","maxItems":1000000},"top_k":{"type":"integer"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n","edges","node_types"],"properties":{"n":{"type":"integer","minimum":0,"maximum":1000000},"edges":{"type":"array","maxItems":1000000,"items":{"type":"array","minItems":2,"maxItems":3,"items":{"type":"integer","minimum":0}}},"node_types":{"type":"array","maxItems":1000000,"items":{"type":"string","minLength":1,"maxLength":64}},"files":{"type":"array","maxItems":1000000,"items":{"type":"integer","minimum":0}},"top_k":{"type":"integer","minimum":1,"maximum":10000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
@@ -573,7 +621,7 @@ pub fn manifest() -> OrganelleManifest {
                 op: "evaluate".to_string(),
                 description: "Precision/recall@k + AUC per 3-hop model vs supplied positives"
                     .to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n","edges","node_types","positives"],"properties":{"n":{"type":"integer"},"edges":{"type":"array","maxItems":1000000},"node_types":{"type":"array","maxItems":1000000},"files":{"type":"array","maxItems":1000000},"positives":{"type":"array","maxItems":1000000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n","edges","node_types","positives"],"properties":{"n":{"type":"integer","minimum":0,"maximum":1000000},"edges":{"type":"array","maxItems":1000000,"items":{"type":"array","minItems":2,"maxItems":3,"items":{"type":"integer","minimum":0}}},"node_types":{"type":"array","maxItems":1000000,"items":{"type":"string","minLength":1,"maxLength":64}},"files":{"type":"array","maxItems":1000000,"items":{"type":"integer","minimum":0}},"positives":{"type":"array","maxItems":1000000,"items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer","minimum":0}}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
@@ -581,7 +629,7 @@ pub fn manifest() -> OrganelleManifest {
                 op: "distances".to_string(),
                 description: "A28 BFS distances from src, max_depth optional (default 3)"
                     .to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n","edges","node_types","src"],"properties":{"n":{"type":"integer"},"edges":{"type":"array","maxItems":1000000},"node_types":{"type":"array","maxItems":1000000},"src":{"type":"integer"},"max_depth":{"type":"integer"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n","edges","node_types","src"],"properties":{"n":{"type":"integer","minimum":0,"maximum":1000000},"edges":{"type":"array","maxItems":1000000,"items":{"type":"array","minItems":2,"maxItems":3,"items":{"type":"integer","minimum":0}}},"node_types":{"type":"array","maxItems":1000000,"items":{"type":"string","minLength":1,"maxLength":64}},"src":{"type":"integer","minimum":0},"max_depth":{"type":"integer","minimum":0,"maximum":1000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },

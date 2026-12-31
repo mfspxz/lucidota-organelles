@@ -21,15 +21,34 @@ pub const MAX_WORK: u64 = 2_000_000; // trees * n scoring budget
 /// Wave62: total input cells cap; n x dim was unbounded for conversion
 /// (1e6 x 1024 admitted) under the separate n/dim caps.
 pub const MAX_CELLS: u64 = 1_000_000;
+/// Wave96: tree-build work budget (trees x subsample x dim x height).
+pub const MAX_BUILD_WORK: u64 = 100_000_000;
 fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
+}
+/// Wave96: bounded/masked error echo (unknown op/field echoed whole,
+/// with bidi/format characters, unbounded).
+fn echo(s: &str) -> String {
+    s.chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+            {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
 }
 fn check_fields(input: &Value, allowed: &[&str], what: &str) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
         .ok_or_else(|| err(format!("{what}: object required")))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
-        return Err(err(format!("unknown field {k}")));
+        return Err(err(format!("unknown field {}", echo(k))));
     }
     Ok(())
 }
@@ -156,6 +175,17 @@ pub fn parse_points(input: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
         }
         let mut r = Vec::with_capacity(dim);
         for v in row {
+            // Wave96: integer coordinates beyond 2^53 rounded silently
+            // as f64, collapsing distinct points.
+            if let Some(i) = v.as_i64() {
+                if i.unsigned_abs() > (1u64 << 53) {
+                    return Err(err("points[][]: integer beyond exact f64 range"));
+                }
+            } else if let Some(u) = v.as_u64() {
+                if u > (1u64 << 53) {
+                    return Err(err("points[][]: integer beyond exact f64 range"));
+                }
+            }
             let x = v
                 .as_f64()
                 .ok_or_else(|| err("points[][]: numeric required"))?;
@@ -213,6 +243,18 @@ pub fn score(input: &Value) -> Result<Value, OrganelleError> {
     if n as u64 * dim0 > MAX_CELLS {
         return Err(err("points: cells budget n*dim at most 1000000 exceeded"));
     }
+    // Wave96: trees*n was the only work budget, but tree building
+    // scans every dimension at every node: dim=1024 at the trees*n
+    // cap admitted ~10^10 operations.
+    let limit0 = (psi as f64).log2().ceil() as u64;
+    if trees
+        .saturating_mul(psi as u64)
+        .saturating_mul(dim0)
+        .saturating_mul(limit0.max(1))
+        > MAX_BUILD_WORK
+    {
+        return Err(err("trees*subsample*dim: build work budget exceeded"));
+    }
     let pts = parse_points(input)?;
     let limit = (psi as f64).log2().ceil() as usize;
     let mut rng = Rng(seed);
@@ -269,7 +311,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             Ok(serde_json::json!({"n": n, "c": c_factor(n)}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 pub fn manifest() -> OrganelleManifest {
@@ -284,14 +329,14 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "score".to_string(),
                 description: "Anomaly scores s=2^(-E[h]/c(psi)) for points".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["points"],"properties":{"points":{"type":"array"},"trees":{"type":"integer"},"subsample":{"type":"integer"},"seed":{"type":"integer"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["points"],"properties":{"points":{"type":"array","minItems":2,"maxItems":1000000,"items":{"type":"array","minItems":1,"maxItems":1024,"items":{"type":"number"}}},"trees":{"type":"integer","minimum":1,"maximum":10000},"subsample":{"type":"integer","minimum":2},"seed":{"type":"integer","minimum":1}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "c_factor".to_string(),
                 description: "c(n)=2H(n-1)-2(n-1)/n average BST path length".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n"],"properties":{"n":{"type":"integer"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n"],"properties":{"n":{"type":"integer","minimum":0,"maximum":10000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },

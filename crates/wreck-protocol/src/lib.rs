@@ -13,6 +13,25 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+/// Wave96: bounded/masked error echo (invalid ids/shas echoed whole,
+/// unbounded, with bidi/format characters).
+fn echo(s: &str) -> String {
+    s.chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+fn is_invisible(c: char) -> bool {
+    matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+}
+
 /// A git SHA (full 40-hex). Validated on construction and on
 /// deserialization (wave63: derived Deserialize accepted any string
 /// and did not normalize case, so trailers carried garbage base/head).
@@ -34,7 +53,7 @@ impl Sha {
         if s.len() == 40 && s.chars().all(|c| c.is_ascii_hexdigit()) {
             Ok(Sha(s.to_lowercase()))
         } else {
-            Err(format!("wreck-protocol: invalid sha {:?}", s))
+            Err(format!("wreck-protocol: invalid sha {:?}", echo(s)))
         }
     }
     pub fn as_str(&self) -> &str {
@@ -166,13 +185,18 @@ pub struct ChangeClaim {
 /// (wave63). `identity` also rejects leading/trailing whitespace, so
 /// padded spellings cannot become distinct identities.
 fn check_text(what: &str, s: &str, max: usize, identity: bool) -> Result<(), String> {
+    // Wave96: invisible/format/bidi lookalikes minted distinct
+    // identities, and invisible-only text passed as non-blank intent.
     if s.trim().is_empty()
         || s.len() > max
         || s.chars()
             .any(|c| c.is_control() && (identity || (c != '\n' && c != '\t')))
-        || (identity && s.trim() != s)
+        || s.chars().all(|c| c.is_whitespace() || is_invisible(c))
+        || (identity && (s.trim() != s || s.chars().any(is_invisible)))
+        || s.chars()
+            .any(|c| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
     {
-        return Err(format!("wreck-protocol: invalid {what} {:?}", s));
+        return Err(format!("wreck-protocol: invalid {what} {:?}", echo(s)));
     }
     Ok(())
 }
@@ -195,7 +219,7 @@ impl ChangeClaim {
         if ok {
             Ok(())
         } else {
-            Err(format!("wreck-protocol: invalid change_id {:?}", id))
+            Err(format!("wreck-protocol: invalid change_id {:?}", echo(id)))
         }
     }
 
@@ -252,13 +276,20 @@ impl ChangeClaim {
         {
             return Err("wreck-protocol: claim lists exceed 10000 entries".into());
         }
+        let mut scope_seen = std::collections::HashSet::new();
         for item in &self.scope {
-            let text = match item {
-                ScopeItem::File { path } => path,
-                ScopeItem::Symbol { name } => name,
-                ScopeItem::Contract { id } => id,
+            let (kind, text) = match item {
+                ScopeItem::File { path } => ("file", path),
+                ScopeItem::Symbol { name } => ("symbol", name),
+                ScopeItem::Contract { id } => ("contract", id),
             };
             check_text("scope item", text, 1024, false)?;
+            if !scope_seen.insert((kind, text.as_str())) {
+                return Err(format!(
+                    "wreck-protocol: duplicate scope item {:?}",
+                    echo(text)
+                ));
+            }
         }
         let mut ids = std::collections::HashSet::new();
         for c in &self.claims {
@@ -275,7 +306,10 @@ impl ChangeClaim {
                 _ => {}
             }
             if !ids.insert(c.id.as_str()) {
-                return Err(format!("wreck-protocol: duplicate claim id {:?}", c.id));
+                return Err(format!(
+                    "wreck-protocol: duplicate claim id {:?}",
+                    echo(&c.id)
+                ));
             }
         }
         let mut ids = std::collections::HashSet::new();
@@ -284,14 +318,17 @@ impl ChangeClaim {
             check_text("evidence reference", &e.reference, 1024, false)?;
             check_text("evidence digest", &e.digest, 256, true)?;
             if !ids.insert(e.id.as_str()) {
-                return Err(format!("wreck-protocol: duplicate evidence id {:?}", e.id));
+                return Err(format!(
+                    "wreck-protocol: duplicate evidence id {:?}",
+                    echo(&e.id)
+                ));
             }
         }
         let mut deps = std::collections::HashSet::new();
         for d in &self.dependencies {
             Self::validate_change_id(d)?;
             if d == &self.change_id || !deps.insert(d.as_str()) {
-                return Err(format!("wreck-protocol: invalid dependency {:?}", d));
+                return Err(format!("wreck-protocol: invalid dependency {:?}", echo(d)));
             }
         }
         Ok(())
@@ -362,7 +399,7 @@ pub struct MergeRecord {
 /// (raw blob reads) and *consumed* by the governor — never synthesized:
 /// the governor itself never reads blobs, so a Blob entry in a decision
 /// always came from the reader that fetched the bytes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProvenanceKind {
     Blob,
@@ -419,7 +456,7 @@ pub struct ConflictRef {
     pub detail: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConflictKind {
     Textual,
@@ -470,6 +507,71 @@ pub struct DecisionRecord {
     pub receipt: Map<String, Value>,
 }
 
+/// Wave96: real RFC3339 timestamp (calendar-valid, year >= 1).
+fn real_rfc3339(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() < 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return false;
+    }
+    let num = |r: std::ops::Range<usize>| s.get(r).and_then(|x| x.parse::<u32>().ok());
+    let (Some(y), Some(mo), Some(d), Some(h), Some(mi), Some(sec)) = (
+        num(0..4),
+        num(5..7),
+        num(8..10),
+        num(11..13),
+        num(14..16),
+        num(17..19),
+    ) else {
+        return false;
+    };
+    if y == 0 || !(1..=12).contains(&mo) || d == 0 || h > 23 || mi > 59 || sec > 59 {
+        return false;
+    }
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let dim = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ][(mo - 1) as usize];
+    if d > dim {
+        return false;
+    }
+    let mut rest = &s[19..];
+    if let Some(frac) = rest.strip_prefix('.') {
+        let digits = frac.bytes().take_while(|c| c.is_ascii_digit()).count();
+        if digits == 0 {
+            return false;
+        }
+        rest = &frac[digits..];
+    }
+    if rest == "Z" {
+        return true;
+    }
+    let rb = rest.as_bytes();
+    rb.len() == 6
+        && (rb[0] == b'+' || rb[0] == b'-')
+        && rb[3] == b':'
+        && rest[1..3].bytes().all(|c| c.is_ascii_digit())
+        && rest[4..6].bytes().all(|c| c.is_ascii_digit())
+        && rest[1..3].parse::<u32>().is_ok_and(|v| v <= 23)
+        && rest[4..6].parse::<u32>().is_ok_and(|v| v <= 59)
+}
+
 impl DecisionRecord {
     /// Build an unsealed decision (receipt empty). `seal` attaches the envelope.
     #[allow(clippy::too_many_arguments)] // builder-style ctor; fields are distinct
@@ -487,6 +589,13 @@ impl DecisionRecord {
     ) -> Result<Self, String> {
         // Vacuous/blank verdicts and identities are not sealed (wave63).
         ChangeClaim::validate_change_id(&change.change_id)?;
+        // Wave96: Accept over a failed policy sealed as "established".
+        if matches!(verdict, Verdict::Accept) && !policy.pass {
+            return Err("wreck-protocol: Accept verdict with failed policy".into());
+        }
+        if canon.len() > 10_000 || contracts.len() > 10_000 || conflicts.len() > 10_000 {
+            return Err("wreck-protocol: decision lists exceed 10000 entries".into());
+        }
         match &verdict {
             Verdict::Accept => {}
             Verdict::Reject { reason, rule } => {
@@ -500,18 +609,35 @@ impl DecisionRecord {
                 if by.is_empty() {
                     return Err("wreck-protocol: Blocked verdict with empty by".into());
                 }
+                let mut seen = std::collections::HashSet::new();
                 for b in by {
                     check_text("blocked by", b, 256, true)?;
+                    if b == &change.change_id || !seen.insert(b.as_str()) {
+                        return Err(format!("wreck-protocol: invalid blocked-by {:?}", echo(b)));
+                    }
                 }
             }
         }
         check_text("policy rule", &policy.rule, 256, false)?;
-        for entry in canon.iter().chain(contracts.iter()) {
-            check_text("canon/contract entry", entry, 256, true)?;
+        for list in [&canon, &contracts] {
+            let mut seen = std::collections::HashSet::new();
+            for entry in list {
+                check_text("canon/contract entry", entry, 256, true)?;
+                if !seen.insert(entry.as_str()) {
+                    return Err(format!(
+                        "wreck-protocol: duplicate canon/contract entry {:?}",
+                        echo(entry)
+                    ));
+                }
+            }
         }
+        let mut conflict_seen = std::collections::HashSet::new();
         for c in &conflicts {
             check_text("conflict with_change", &c.with_change, 256, true)?;
             check_text("conflict detail", &c.detail, 4096, false)?;
+            if !conflict_seen.insert((c.with_change.as_str(), c.kind, c.detail.as_str())) {
+                return Err("wreck-protocol: duplicate conflict".into());
+            }
         }
         check_text("parent_decision", parent_decision, 256, true)?;
         let mut rec = DecisionRecord {
@@ -540,6 +666,13 @@ impl DecisionRecord {
     /// merge is part of the decision: sealing a hash computed without it
     /// would leave the receipt lying about what was sealed.
     pub fn with_merge(mut self, merge_sha: Sha, port: &str) -> Result<Self, String> {
+        // Wave96: merge outcome only on Accept, never after sealing.
+        if !self.receipt.is_empty() {
+            return Err("wreck-protocol: decision already sealed".into());
+        }
+        if !matches!(self.verdict, Verdict::Accept) {
+            return Err("wreck-protocol: merge outcome on non-Accept verdict".into());
+        }
         check_text("merge port", port, 256, true)?;
         self.merge = Some(MergeRecord {
             merge_sha,
@@ -558,16 +691,25 @@ impl DecisionRecord {
     /// observations — deduping on (kind, id) alone would silently drop
     /// one side of every diff (cycle-19).
     pub fn with_provenance(mut self, entries: Vec<ProvenanceEntry>) -> Result<Self, String> {
+        // Wave96: never after sealing; count cap before the dedup
+        // (was unbounded and O(n^2)).
+        if !self.receipt.is_empty() {
+            return Err("wreck-protocol: decision already sealed".into());
+        }
+        if self.provenance.len() + entries.len() > 10_000 {
+            return Err("wreck-protocol: provenance exceeds 10000 entries".into());
+        }
         for e in &entries {
             check_text("provenance id", &e.id, 1024, false)?;
             check_text("provenance hash", &e.hash, 256, true)?;
         }
+        let mut seen: std::collections::HashSet<(ProvenanceKind, String, String)> = self
+            .provenance
+            .iter()
+            .map(|p| (p.kind, p.id.clone(), p.hash.clone()))
+            .collect();
         for e in entries {
-            if !self
-                .provenance
-                .iter()
-                .any(|p| p.kind == e.kind && p.id == e.id && p.hash == e.hash)
-            {
+            if seen.insert((e.kind, e.id.clone(), e.hash.clone())) {
                 self.provenance.push(e);
             }
         }
@@ -643,13 +785,82 @@ impl DecisionRecord {
     /// cover the CURRENT fields. A record mutated after hashing (the
     /// original complete_merge bug: seal-then-mutate the receipt payload)
     /// is refused here, before any envelope exists to invalidate.
+    /// Wave96: full record validation at seal time. Pub fields and
+    /// deserialization bypass draft(); seal() previously checked only
+    /// actor/ts/hash-freshness, so a garbage record sealed.
+    fn validate_decision(&self) -> Result<(), String> {
+        ChangeClaim::validate_change_id(&self.change_id)?;
+        if matches!(self.verdict, Verdict::Accept) && !self.policy.pass {
+            return Err("wreck-protocol: Accept verdict with failed policy".into());
+        }
+        match &self.verdict {
+            Verdict::Accept => {}
+            Verdict::Reject { reason, rule } => {
+                check_text("reject reason", reason, 4096, false)?;
+                check_text("reject rule", rule, 256, false)?;
+            }
+            Verdict::NeedsRebase { onto } => {
+                Sha::new(onto)?;
+            }
+            Verdict::Blocked { by } => {
+                if by.is_empty() {
+                    return Err("wreck-protocol: Blocked verdict with empty by".into());
+                }
+                let mut seen = std::collections::HashSet::new();
+                for b in by {
+                    check_text("blocked by", b, 256, true)?;
+                    if b == &self.change_id || !seen.insert(b.as_str()) {
+                        return Err("wreck-protocol: invalid blocked-by".into());
+                    }
+                }
+            }
+        }
+        check_text("policy rule", &self.policy.rule, 256, false)?;
+        if self.canon.len() > 10_000
+            || self.contracts.len() > 10_000
+            || self.conflicts.len() > 10_000
+            || self.provenance.len() > 10_000
+        {
+            return Err("wreck-protocol: decision lists exceed 10000 entries".into());
+        }
+        for list in [&self.canon, &self.contracts] {
+            let mut seen = std::collections::HashSet::new();
+            for entry in list {
+                check_text("canon/contract entry", entry, 256, true)?;
+                if !seen.insert(entry.as_str()) {
+                    return Err("wreck-protocol: duplicate canon/contract entry".into());
+                }
+            }
+        }
+        for c in &self.conflicts {
+            check_text("conflict with_change", &c.with_change, 256, true)?;
+            check_text("conflict detail", &c.detail, 4096, false)?;
+        }
+        check_text("parent_decision", &self.parent_decision, 256, true)?;
+        if let Some(m) = &self.merge {
+            if !matches!(self.verdict, Verdict::Accept) {
+                return Err("wreck-protocol: merge outcome on non-Accept verdict".into());
+            }
+            check_text("merge port", &m.port, 256, true)?;
+        }
+        for e in &self.provenance {
+            check_text("provenance id", &e.id, 1024, false)?;
+            check_text("provenance hash", &e.hash, 256, true)?;
+        }
+        Ok(())
+    }
+
     pub fn seal(&mut self, key: &[u8], actor: &str, ts: &str) -> Result<(), String> {
+        if !self.receipt.is_empty() {
+            return Err("wreck-protocol: decision already sealed".into());
+        }
+        self.validate_decision()?;
         check_text("seal actor", actor, 256, true)?;
         // Empty ts is the historical absent-field default of consumers
-        // (wreck-govern opt_ts); preserve it. A present ts must be
-        // canonical (wave63).
-        if !ts.is_empty() {
-            check_text("seal ts", ts, 256, true)?;
+        // (wreck-govern opt_ts); preserve it. A present ts must be a
+        // real RFC3339 timestamp (wave96: any text sealed before).
+        if !ts.is_empty() && !real_rfc3339(ts) {
+            return Err(format!("wreck-protocol: invalid seal ts {:?}", echo(ts)));
         }
         let fresh = self.compute_hash()?;
         if self.decision_hash.is_empty() {

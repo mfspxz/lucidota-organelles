@@ -10,12 +10,32 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+/// Wave96: bounded/masked error echo; invisible/format identity check.
+fn echo(s: &str) -> String {
+    s.chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+fn is_invisible(c: char) -> bool {
+    matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+}
+fn canonical_id(s: &str) -> bool {
+    !s.is_empty() && s.trim() == s && !s.chars().any(|c| c.is_control() || is_invisible(c))
+}
 fn check_fields(input: &Value, allowed: &[&str], what: &str) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
         .ok_or_else(|| err(format!("{what}: object required")))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
-        return Err(err(format!("unknown field {k}")));
+        return Err(err(format!("unknown field {}", echo(k))));
     }
     Ok(())
 }
@@ -144,14 +164,33 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
             if a.len() != n {
                 return Err(err("node_ids length must equal n"));
             }
-            a.iter()
+            // Wave96: total id text budget checked before cloning
+            // (256B x 1e6 ids admitted ~256MB), and ids must be unique
+            // canonical identities (duplicates/lookalikes made rows
+            // indistinguishable).
+            let mut total: usize = 0;
+            for v in a {
+                total += v.as_str().map_or(0, |s| s.len());
+                if total > 8 * 1024 * 1024 {
+                    return Err(err("node_ids: total id text budget 8MiB exceeded"));
+                }
+            }
+            let ids: Vec<String> = a
+                .iter()
                 .map(|v| {
                     v.as_str()
                         .filter(|s| s.len() <= 256)
                         .map(|s| s.to_string())
                         .ok_or_else(|| err("node_ids must be strings <=256 bytes"))
                 })
-                .collect::<Result<_, _>>()?
+                .collect::<Result<_, _>>()?;
+            let mut seen = std::collections::HashSet::new();
+            for id in &ids {
+                if !canonical_id(id) || !seen.insert(id.as_str()) {
+                    return Err(err("node_ids must be unique canonical ids"));
+                }
+            }
+            ids
         }
     };
     let type_names_supplied = input.get("type_names").is_some();
@@ -164,14 +203,24 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
             if a.len() > 256 {
                 return Err(err("type_names out of range"));
             }
-            a.iter()
+            let names: Vec<String> = a
+                .iter()
                 .map(|v| {
                     v.as_str()
                         .filter(|s| s.len() <= 256)
                         .map(|s| s.to_string())
                         .ok_or_else(|| err("type_names must be strings <=256 bytes"))
                 })
-                .collect::<Result<_, _>>()?
+                .collect::<Result<_, _>>()?;
+            // Wave96: duplicate/invisible/padded type names minted
+            // indistinguishable types.
+            let mut seen = std::collections::HashSet::new();
+            for name in &names {
+                if !canonical_id(name) || !seen.insert(name.as_str()) {
+                    return Err(err("type_names must be unique canonical names"));
+                }
+            }
+            names
         }
     };
     // A type_id beyond the supplied type_names silently resolved to
@@ -751,7 +800,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "gamma": r.gamma, "n_levels": r.n_levels}),
             )
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -766,7 +818,7 @@ pub fn manifest() -> OrganelleManifest {
             op: "leiden".to_string(),
             description: "Leiden RB-configuration communities, undirected; gamma/seed optional"
                 .to_string(),
-            input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n","edges"],"properties":{"n":{"type":"integer"},"edges":{"type":"array","maxItems":1000000},"node_types":{"type":"array"},"type_names":{"type":"array","maxItems":256},"node_ids":{"type":"array"},"gamma":{"type":"number"},"seed":{"type":"integer"}}}),
+            input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n","edges"],"properties":{"n":{"type":"integer","minimum":0,"maximum":1000000},"edges":{"type":"array","maxItems":1000000,"items":{"type":"array","minItems":2,"maxItems":3,"items":{"type":"integer","minimum":0}}},"node_types":{"type":"array","maxItems":1000000,"items":{"type":"integer","minimum":0,"maximum":255}},"type_names":{"type":"array","maxItems":256,"items":{"type":"string","minLength":1,"maxLength":256}},"node_ids":{"type":"array","maxItems":1000000,"items":{"type":"string","minLength":1,"maxLength":256}},"gamma":{"type":"number","minimum":0,"maximum":1000},"seed":{"type":"integer","minimum":0}}}),
             mutation_class: None,
             required_capability: None,
         }],

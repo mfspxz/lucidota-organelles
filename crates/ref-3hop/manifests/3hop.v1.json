@@ -10,6 +10,49 @@
   {
    "description": "A24-A28 3-hop candidates scored L3-norm/L3-RA/Katz-3/raw; top_k optional",
    "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "edges": {
+      "items": {
+       "items": {
+        "minimum": 0,
+        "type": "integer"
+       },
+       "maxItems": 3,
+       "minItems": 2,
+       "type": "array"
+      },
+      "maxItems": 1000000,
+      "type": "array"
+     },
+     "files": {
+      "items": {
+       "minimum": 0,
+       "type": "integer"
+      },
+      "maxItems": 1000000,
+      "type": "array"
+     },
+     "n": {
+      "maximum": 1000000,
+      "minimum": 0,
+      "type": "integer"
+     },
+     "node_types": {
+      "items": {
+       "maxLength": 64,
+       "minLength": 1,
+       "type": "string"
+      },
+      "maxItems": 1000000,
+      "type": "array"
+     },
+     "top_k": {
+      "maximum": 10000,
+      "minimum": 1,
+      "type": "integer"
+     }
+    },
     "required": [
      "n",
      "edges",
@@ -22,6 +65,57 @@
   {
    "description": "Precision/recall@k + AUC per 3-hop model vs supplied positives",
    "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "edges": {
+      "items": {
+       "items": {
+        "minimum": 0,
+        "type": "integer"
+       },
+       "maxItems": 3,
+       "minItems": 2,
+       "type": "array"
+      },
+      "maxItems": 1000000,
+      "type": "array"
+     },
+     "files": {
+      "items": {
+       "minimum": 0,
+       "type": "integer"
+      },
+      "maxItems": 1000000,
+      "type": "array"
+     },
+     "n": {
+      "maximum": 1000000,
+      "minimum": 0,
+      "type": "integer"
+     },
+     "node_types": {
+      "items": {
+       "maxLength": 64,
+       "minLength": 1,
+       "type": "string"
+      },
+      "maxItems": 1000000,
+      "type": "array"
+     },
+     "positives": {
+      "items": {
+       "items": {
+        "minimum": 0,
+        "type": "integer"
+       },
+       "maxItems": 2,
+       "minItems": 2,
+       "type": "array"
+      },
+      "maxItems": 1000000,
+      "type": "array"
+     }
+    },
     "required": [
      "n",
      "edges",
@@ -35,6 +129,45 @@
   {
    "description": "A28 BFS distances from src, max_depth optional (default 3)",
    "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "edges": {
+      "items": {
+       "items": {
+        "minimum": 0,
+        "type": "integer"
+       },
+       "maxItems": 3,
+       "minItems": 2,
+       "type": "array"
+      },
+      "maxItems": 1000000,
+      "type": "array"
+     },
+     "max_depth": {
+      "maximum": 1000000,
+      "minimum": 0,
+      "type": "integer"
+     },
+     "n": {
+      "maximum": 1000000,
+      "minimum": 0,
+      "type": "integer"
+     },
+     "node_types": {
+      "items": {
+       "maxLength": 64,
+       "minLength": 1,
+       "type": "string"
+      },
+      "maxItems": 1000000,
+      "type": "array"
+     },
+     "src": {
+      "minimum": 0,
+      "type": "integer"
+     }
+    },
     "required": [
      "n",
      "edges",

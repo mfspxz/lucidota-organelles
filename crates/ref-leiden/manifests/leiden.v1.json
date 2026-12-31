@@ -1,37 +1,94 @@
 {
-  "schema_version": "1",
-  "name": "leiden",
-  "codon": "ld",
-  "version": "1.0.0",
-  "description": "Reference Leiden community detection organelle (inventory A03)",
-  "contracts": [
-    {
-      "op": "leiden",
-      "description": "Leiden RB-configuration communities, undirected; gamma/seed optional",
-      "input_schema": {
-        "required": [
-          "n",
-          "edges"
-        ],
-        "type": "object"
-      }
-    }
-  ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
-  },
-  "transports": [
-    "native",
-    "unix_socket",
-    "mcp",
-    "rest"
-  ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
+ "authority": {
+  "declared_valence": "proven",
+  "granted_capabilities": [],
+  "mutation_class": "read_only",
+  "required_capability": null
+ },
+ "codon": "ld",
+ "contracts": [
+  {
+   "description": "Leiden RB-configuration communities, undirected; gamma/seed optional",
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "edges": {
+      "items": {
+       "items": {
+        "minimum": 0,
+        "type": "integer"
+       },
+       "maxItems": 3,
+       "minItems": 2,
+       "type": "array"
+      },
+      "maxItems": 1000000,
+      "type": "array"
+     },
+     "gamma": {
+      "maximum": 1000,
+      "minimum": 0,
+      "type": "number"
+     },
+     "n": {
+      "maximum": 1000000,
+      "minimum": 0,
+      "type": "integer"
+     },
+     "node_ids": {
+      "items": {
+       "maxLength": 256,
+       "minLength": 1,
+       "type": "string"
+      },
+      "maxItems": 1000000,
+      "type": "array"
+     },
+     "node_types": {
+      "items": {
+       "maximum": 255,
+       "minimum": 0,
+       "type": "integer"
+      },
+      "maxItems": 1000000,
+      "type": "array"
+     },
+     "seed": {
+      "minimum": 0,
+      "type": "integer"
+     },
+     "type_names": {
+      "items": {
+       "maxLength": 256,
+       "minLength": 1,
+       "type": "string"
+      },
+      "maxItems": 256,
+      "type": "array"
+     }
+    },
+    "required": [
+     "n",
+     "edges"
+    ],
+    "type": "object"
+   },
+   "op": "leiden"
   }
+ ],
+ "description": "Reference Leiden community detection organelle (inventory A03)",
+ "name": "leiden",
+ "receipt_policy": {
+  "algorithm": "sha256",
+  "chain": true,
+  "content_addressed": true
+ },
+ "schema_version": "1",
+ "transports": [
+  "native",
+  "unix_socket",
+  "mcp",
+  "rest"
+ ],
+ "version": "1.0.0"
 }

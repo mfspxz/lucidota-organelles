@@ -1,1 +1,83 @@
-{"schema_version":"1","name":"isolation-forest","codon":"if","version":"1.0.0","description":"Isolation Forest anomaly score (Liu, Ting & Zhou 2008), deterministic seeded","contracts":[{"op":"score","description":"Anomaly scores s=2^(-E[h]/c(psi)) for points","input_schema":{"type":"object","required":["points"]}},{"op":"c_factor","description":"c(n)=2H(n-1)-2(n-1)/n average BST path length","input_schema":{"type":"object","required":["n"]}}],"authority":{"mutation_class":"read_only","declared_valence":"proven","required_capability":null,"granted_capabilities":[]},"transports":["native","unix_socket","mcp","rest"],"receipt_policy":{"content_addressed":true,"algorithm":"sha256","chain":true}}
+{
+ "authority": {
+  "declared_valence": "proven",
+  "granted_capabilities": [],
+  "mutation_class": "read_only",
+  "required_capability": null
+ },
+ "codon": "if",
+ "contracts": [
+  {
+   "description": "Anomaly scores s=2^(-E[h]/c(psi)) for points",
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "points": {
+      "items": {
+       "items": {
+        "type": "number"
+       },
+       "maxItems": 1024,
+       "minItems": 1,
+       "type": "array"
+      },
+      "maxItems": 1000000,
+      "minItems": 2,
+      "type": "array"
+     },
+     "seed": {
+      "minimum": 1,
+      "type": "integer"
+     },
+     "subsample": {
+      "minimum": 2,
+      "type": "integer"
+     },
+     "trees": {
+      "maximum": 10000,
+      "minimum": 1,
+      "type": "integer"
+     }
+    },
+    "required": [
+     "points"
+    ],
+    "type": "object"
+   },
+   "op": "score"
+  },
+  {
+   "description": "c(n)=2H(n-1)-2(n-1)/n average BST path length",
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "n": {
+      "maximum": 10000000,
+      "minimum": 0,
+      "type": "integer"
+     }
+    },
+    "required": [
+     "n"
+    ],
+    "type": "object"
+   },
+   "op": "c_factor"
+  }
+ ],
+ "description": "Isolation Forest anomaly score (Liu, Ting & Zhou 2008), deterministic seeded",
+ "name": "isolation-forest",
+ "receipt_policy": {
+  "algorithm": "sha256",
+  "chain": true,
+  "content_addressed": true
+ },
+ "schema_version": "1",
+ "transports": [
+  "native",
+  "unix_socket",
+  "mcp",
+  "rest"
+ ],
+ "version": "1.0.0"
+}

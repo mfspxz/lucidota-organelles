@@ -981,7 +981,7 @@ mod tests {
                 "merge failed: boom".into(),
                 "MERGE-FAILED".into(),
                 vec![],
-                "ts",
+                "2026-10-08T22:00:00Z",
                 vec![],
             )
             .unwrap();
@@ -1017,7 +1017,7 @@ mod tests {
                 "nope".into(),
                 "EVIDENCE-01".into(),
                 vec![],
-                "ts",
+                "2026-10-08T22:00:00Z",
                 vec![],
             )
             .unwrap();
