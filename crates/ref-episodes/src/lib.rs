@@ -10,6 +10,22 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+fn bad_identity_char(c: char) -> bool {
+    // Wave109: type names rejected only C0/DEL control, so C1 and
+    // bidi/invisible lookalikes passed as distinct types.
+    c.is_control()
+        || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+}
+fn candidate_space(n_types: usize, max_len: usize) -> usize {
+    let mut total: usize = 0;
+    let mut level: usize = 1;
+    for _ in 0..max_len {
+        level = level.saturating_mul(n_types);
+        total = total.saturating_add(level);
+    }
+    total
+}
+
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
@@ -143,13 +159,29 @@ pub fn mine_episodes(
     // Direct-API guard: invalid config / type indices must not panic
     // (u32 presence-mask shift) or explode the candidate space.
     if events.is_empty()
+        || events.len() > 100_000
         || !(1..=3660).contains(&cfg.window_days)
         || cfg.min_support == 0
         || !(1..=10).contains(&cfg.max_len)
         || type_names.is_empty()
         || type_names.len() > 32
+        || candidate_space(type_names.len(), cfg.max_len) > 100_000
         || events.iter().any(|e| e.type_idx >= type_names.len())
     {
+        return (vec![], 0);
+    }
+    // Wave109: a huge day span allocated one window Vec per day.
+    let first_day = events
+        .iter()
+        .map(|e| e.epoch_secs.div_euclid(86_400))
+        .min()
+        .unwrap();
+    let last_day = events
+        .iter()
+        .map(|e| e.epoch_secs.div_euclid(86_400))
+        .max()
+        .unwrap();
+    if last_day - first_day > 36_600 {
         return (vec![], 0);
     }
     let mut sorted = events.to_vec();
@@ -237,6 +269,10 @@ pub fn mine_episodes(
 
 /// Count events per type (for the run manifest).
 pub fn type_counts(events: &[Event], n_types: usize) -> Vec<usize> {
+    // Wave109: unbounded n_types was an unbounded allocation.
+    if n_types > 100_000 {
+        return Vec::new();
+    }
     let mut counts = vec![0usize; n_types];
     for e in events {
         if e.type_idx < n_types {
@@ -287,8 +323,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 return Err(err("window_days must be 1..3660"));
             }
             let min_support = opt_i64("min_support", d.min_support as i64)?;
-            if min_support < 1 {
-                return Err(err("min_support must be >= 1"));
+            if !(1..=9_007_199_254_740_991).contains(&min_support) {
+                return Err(err("min_support must be 1..=2^53-1"));
             }
             let max_len = opt_i64("max_len", d.max_len as i64)?;
             if !(1..=10).contains(&max_len) {
@@ -309,7 +345,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                             !t.trim().is_empty()
                                 && *t == t.trim()
                                 && t.chars().count() <= 4096
-                                && !t.chars().any(|c| (c as u32) < 32 || (c as u32) == 127)
+                                && !t.chars().any(bad_identity_char)
                         })
                         .map(String::from)
                         .ok_or_else(|| err("type_names must be non-blank strings <=4096 chars, no control characters"))
@@ -369,6 +405,27 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     return Err(err("episode candidate space exceeds cap"));
                 }
             }
+            // Wave109: candidate-space and window-entry caps were
+            // separate, so candidates x window scans (and 4096-char type
+            // names cloned into every emitted episode) were unbounded
+            // products of two capped quantities.
+            let window_entries = events.len().saturating_mul(per_event);
+            let scan_work = cand_space
+                .saturating_mul(window_entries.saturating_add(span_days.max(0) as usize + 1));
+            if scan_work > 10_000_000 {
+                return Err(err("episode scan work exceeds cap"));
+            }
+            let max_name_chars = type_names
+                .iter()
+                .map(|t| t.chars().count())
+                .max()
+                .unwrap_or(0);
+            let output_chars = cand_space
+                .saturating_mul(max_len as usize)
+                .saturating_mul(max_name_chars);
+            if output_chars > 10_000_000 {
+                return Err(err("episode output size exceeds cap"));
+            }
             let cfg = EpisodeConfig {
                 window_days,
                 min_support: min_support as usize,
@@ -394,7 +451,7 @@ pub fn manifest() -> OrganelleManifest {
         contracts: vec![Contract {
             op: "mine".to_string(),
             description: "WINEPI episode mining over day windows; config optional".to_string(),
-            input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["events","type_names"],"properties":{"events":{"type":"array","maxItems":100000},"type_names":{"type":"array","maxItems":32,"items":{"type":"string","maxLength":4096}},"window_days":{"type":"integer","minimum":1,"maximum":3660},"min_support":{"type":"integer","minimum":1},"max_len":{"type":"integer","minimum":1,"maximum":10}}}),
+            input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["events","type_names"],"properties":{"events":{"type":"array","maxItems":100000,"items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer"}}},"type_names":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string","minLength":1,"maxLength":4096}},"window_days":{"type":"integer","minimum":1,"maximum":3660,"default":7},"min_support":{"type":"integer","minimum":1,"maximum":9007199254740991u64,"default":20},"max_len":{"type":"integer","minimum":1,"maximum":10,"default":3}}}),
             mutation_class: None,
             required_capability: None,
         }],

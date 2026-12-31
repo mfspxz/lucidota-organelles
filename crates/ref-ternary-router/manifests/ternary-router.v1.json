@@ -1,33 +1,120 @@
 {
-  "schema_version": "1",
-  "name": "ternary-router",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "tu",
-  "version": "1.0.0",
-  "description": "Reference FairyFuse ternary router organelle (ALGOS ternary_router.py port)",
   "contracts": [
     {
-      "op": "parse_context",
       "description": "Parse context JSON object string",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "maxLength": 1000000,
+            "type": "string"
+          }
+        },
         "required": [],
         "type": "object"
-      }
+      },
+      "op": "parse_context"
     },
     {
-      "op": "route_packet",
       "description": "Normalize packet + merge supplied backend route",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "packet": {
+            "additionalProperties": false,
+            "properties": {
+              "epistemic_flag": {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "intent": {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "normalized_intent": {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "ontology_terms": {
+                "items": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 100000,
+                "type": "array"
+              },
+              "payload": {
+                "type": "object"
+              },
+              "raw_command": {
+                "maxLength": 1000000,
+                "type": "string"
+              },
+              "source": {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "source_ref": {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "text": {
+                "maxLength": 1000000,
+                "type": "string"
+              },
+              "text_surface": {
+                "maxLength": 1000000,
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "route": {
+            "type": "object"
+          }
+        },
         "required": [
           "packet",
           "route"
         ],
         "type": "object"
-      }
+      },
+      "op": "route_packet"
     },
     {
-      "op": "heartbeat",
       "description": "Daemon heartbeat receipt shape",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "created_at": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "cycle": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "pid": {
+            "maximum": 9007199254740991,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "status": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
         "required": [
           "created_at",
           "cycle",
@@ -35,24 +122,23 @@
           "status"
         ],
         "type": "object"
-      }
+      },
+      "op": "heartbeat"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference FairyFuse ternary router organelle (ALGOS ternary_router.py port)",
+  "name": "ternary-router",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

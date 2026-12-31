@@ -30,7 +30,14 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     Ok(())
 }
 fn cap_str(s: &str, what: &str) -> Result<(), OrganelleError> {
-    if s.chars().count() > 4096 || s.chars().any(|c| c.is_control()) {
+    // Wave109: control-only check let bidi/invisible lookalikes rank as
+    // distinct nodes.
+    if s.chars().count() > 4096
+        || s.chars().any(|c| {
+            c.is_control()
+                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+        })
+    {
         return Err(err(format!(
             "{what} exceeds 4096 chars or contains control characters"
         )));
@@ -71,6 +78,39 @@ pub fn parse_graph(input: &Value) -> Result<Graph, OrganelleError> {
     }
     if raw.len() > 100_000 {
         return Err(err("edges: exceeds 100000 entries"));
+    }
+    // Wave109: per-id cap but no total; ids were cloned into pair/node
+    // sets before any budget decision (3000 x 2 x 4096 chars passed).
+    {
+        let mut total_chars = 0usize;
+        if let Some(ns) = input.get("nodes").and_then(|v| v.as_array()) {
+            for n in ns {
+                if let Some(n) = n.as_str() {
+                    total_chars = total_chars.saturating_add(n.chars().count());
+                }
+            }
+        }
+        for e in raw {
+            let ends: [Option<&str>; 2] = if let Some(a) = e.as_array() {
+                [
+                    a.first().and_then(|v| v.as_str()),
+                    a.get(1).and_then(|v| v.as_str()),
+                ]
+            } else if e.is_object() {
+                [e["from"].as_str(), e["to"].as_str()]
+            } else {
+                [None, None]
+            };
+            for end in ends.into_iter().flatten() {
+                total_chars = total_chars.saturating_add(end.chars().count());
+            }
+            if total_chars > 10_000_000 {
+                return Err(err("node id total chars exceeds 10000000"));
+            }
+        }
+        if total_chars > 10_000_000 {
+            return Err(err("node id total chars exceeds 10000000"));
+        }
     }
     let mut declared: Option<BTreeSet<String>> = None;
     if let Some(ns) = input.get("nodes") {
@@ -165,6 +205,28 @@ fn normalize(v: &mut [f64]) -> Result<(), OrganelleError> {
 }
 /// One HITS sweep: authority from hub, then hub from new authority.
 pub fn step(g: &Graph, hub: &[f64]) -> Result<(Vec<f64>, Vec<f64>), OrganelleError> {
+    // Wave109: direct Graph construction bypassed parse_graph caps/dedup:
+    // duplicate edges counted twice, duplicate/oversized node sets passed.
+    if g.nodes.len() > 100_000 || g.edges.len() > 100_000 {
+        return Err(err("graph exceeds 100000 nodes/edges"));
+    }
+    {
+        let mut seen = std::collections::HashSet::new();
+        for n in &g.nodes {
+            if n.trim().is_empty() || padded(n) {
+                return Err(err("nodes[]: non-blank unpadded id required"));
+            }
+            cap_str(n, "nodes[]")?;
+            if !seen.insert(n.as_str()) {
+                return Err(err("nodes[]: duplicate node id"));
+            }
+        }
+        let mut edges = g.edges.clone();
+        edges.sort_unstable();
+        if edges.windows(2).any(|w| w[0] == w[1]) {
+            return Err(err("edges[]: duplicate edge"));
+        }
+    }
     if hub.len() != g.nodes.len() {
         return Err(err("hub: length must match nodes"));
     }
@@ -313,14 +375,14 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "rank".to_string(),
                 description: "Converged hub/authority scores for a directed graph".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["edges"],"properties":{"edges":{"type":"array","minItems":1,"maxItems":100000},"nodes":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}},"tol":{"type":"number","minimum":0,"maximum":1},"max_iter":{"type":"integer","minimum":1,"maximum":1000000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["edges"],"properties":{"edges":{"type":"array","minItems":1,"maxItems":100000},"nodes":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"tol":{"type":"number","minimum":0,"maximum":1,"default":1e-12},"max_iter":{"type":"integer","minimum":1,"maximum":1000000,"default":1000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "step".to_string(),
                 description: "One HITS sweep from given hub weights".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["edges","hub"],"properties":{"edges":{"type":"array","minItems":1,"maxItems":100000},"nodes":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}},"hub":{"type":"object"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["edges","hub"],"properties":{"edges":{"type":"array","minItems":1,"maxItems":100000},"nodes":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"hub":{"type":"object","additionalProperties":{"type":"number","minimum":0}}}}),
                 mutation_class: None,
                 required_capability: None,
             },

@@ -1,56 +1,130 @@
 {
-  "schema_version": "1",
-  "name": "batch-launcher",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "bl",
-  "version": "1.0.0",
-  "description": "Reference Groq batch launcher plan/command kernel (scripts/groq_batch_launcher.py port)",
   "contracts": [
     {
-      "op": "plan",
       "description": "plan_launches worker selection",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "batches": {
+            "items": {
+              "type": "object"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "max_cloud_workers": {
+            "default": 24,
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
         "required": [
           "batches"
         ],
         "type": "object"
-      }
+      },
+      "op": "plan"
     },
     {
-      "op": "command",
       "description": "Delegate subprocess command for one batch",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "batch": {
+            "type": "object"
+          },
+          "execute": {
+            "default": false,
+            "type": "boolean"
+          },
+          "max_tokens": {
+            "default": 256,
+            "maximum": 1000000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "model": {
+            "default": "llama-3.1-8b-instant",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "python": {
+            "default": "python3",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
         "required": [
           "batch"
         ],
         "type": "object"
-      }
+      },
+      "op": "command"
     },
     {
-      "op": "parse_launch",
       "description": "Parse delegate stdout into launch record",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "batch_size": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "elapsed_ms": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "number"
+          },
+          "returncode": {
+            "default": 124,
+            "maximum": 1000000,
+            "minimum": -1000000,
+            "type": "integer"
+          },
+          "stderr": {
+            "maxLength": 1000000,
+            "type": "string"
+          },
+          "stdout": {
+            "maxLength": 1000000,
+            "type": "string"
+          },
+          "subreceipt": {
+            "type": "object"
+          }
+        },
         "required": [
           "stdout"
         ],
         "type": "object"
-      }
+      },
+      "op": "parse_launch"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference Groq batch launcher plan/command kernel (scripts/groq_batch_launcher.py port)",
+  "name": "batch-launcher",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

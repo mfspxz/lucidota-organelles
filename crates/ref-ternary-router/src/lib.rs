@@ -14,6 +14,77 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
+fn bad_identity_char(c: char) -> bool {
+    // Wave109: identity fields rejected control characters only, so
+    // bidi/invisible lookalikes passed as distinct intents/sources/terms.
+    c.is_control()
+        || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+}
+
+/// Strict JSON value: duplicate object keys are an error instead of
+/// silently keeping the last value (Wave109 parse_context).
+struct StrictValue(Value);
+impl<'de> serde::Deserialize<'de> for StrictValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = StrictValue;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("any JSON value without duplicate object keys")
+            }
+            fn visit_bool<E>(self, v: bool) -> Result<StrictValue, E> {
+                Ok(StrictValue(Value::Bool(v)))
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<StrictValue, E> {
+                Ok(StrictValue(serde_json::json!(v)))
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<StrictValue, E> {
+                Ok(StrictValue(serde_json::json!(v)))
+            }
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<StrictValue, E> {
+                serde_json::Number::from_f64(v)
+                    .map(|n| StrictValue(Value::Number(n)))
+                    .ok_or_else(|| E::custom("non-finite number"))
+            }
+            fn visit_str<E>(self, v: &str) -> Result<StrictValue, E> {
+                Ok(StrictValue(Value::String(v.to_string())))
+            }
+            fn visit_string<E>(self, v: String) -> Result<StrictValue, E> {
+                Ok(StrictValue(Value::String(v)))
+            }
+            fn visit_unit<E>(self) -> Result<StrictValue, E> {
+                Ok(StrictValue(Value::Null))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<StrictValue, A::Error> {
+                let mut out = Vec::new();
+                while let Some(v) = seq.next_element::<StrictValue>()? {
+                    out.push(v.0);
+                }
+                Ok(StrictValue(Value::Array(out)))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<StrictValue, A::Error> {
+                let mut out = serde_json::Map::new();
+                while let Some((k, v)) = map.next_entry::<String, StrictValue>()? {
+                    if out.insert(k.clone(), v.0).is_some() {
+                        return Err(serde::de::Error::custom(format!("duplicate key {k:?}")));
+                    }
+                }
+                Ok(StrictValue(Value::Object(out)))
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
@@ -155,7 +226,7 @@ fn packet_fields(packet: &Value) -> Result<(String, String, Value), OrganelleErr
             ]
             .contains(&k)
                 && !s.is_empty()
-                && (s.trim() != s || s.chars().count() > 4096 || s.chars().any(|c| c.is_control()))
+                && (s.trim() != s || s.chars().count() > 4096 || s.chars().any(bad_identity_char))
             {
                 return Err(err(format!(
                     "packet.{k} must be unpadded, <=4096 chars, no control characters"
@@ -189,6 +260,7 @@ fn packet_fields(packet: &Value) -> Result<(String, String, Value), OrganelleErr
                 return Err(err("packet.ontology_terms too large"));
             }
             let mut seen = std::collections::HashSet::new();
+            let mut total_chars = 0usize;
             for t in terms {
                 let t = t
                     .as_str()
@@ -196,9 +268,15 @@ fn packet_fields(packet: &Value) -> Result<(String, String, Value), OrganelleErr
                         !t.trim().is_empty()
                             && t.trim() == *t
                             && t.chars().count() <= 4096
-                            && !t.chars().any(|c| c.is_control())
+                            && !t.chars().any(bad_identity_char)
                     })
                     .ok_or_else(|| err("ontology_terms must be non-blank unpadded strings"))?;
+                // Wave109: per-term cap but no total; terms are cloned
+                // into backend_context (300 x 4096 chars passed).
+                total_chars += t.chars().count();
+                if total_chars > 1_000_000 {
+                    return Err(err("ontology_terms total chars exceeds 1000000"));
+                }
                 if !seen.insert(t) {
                     return Err(err("ontology_terms must be unique"));
                 }
@@ -294,11 +372,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     if t.chars().count() > 1_000_000 {
                         return Err(err("text too large"));
                     }
-                    let v: Value = serde_json::from_str(t)
+                    let v: Value = serde_json::from_str::<StrictValue>(t)
+                        .map(|v| v.0)
                         .map_err(|e| err(format!("context must be valid JSON: {e}")))?;
                     if !v.is_object() {
                         return Err(err("context must be a JSON object"));
                     }
+                    validate_budget(&v, "context")?;
                     Ok(serde_json::json!({"context": v}))
                 }
             }
@@ -339,20 +419,22 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 || status.trim() != status
                 || created_at.chars().count() > 4096
                 || status.chars().count() > 4096
-                || created_at.chars().any(|c| c.is_control())
-                || status.chars().any(|c| c.is_control())
+                || created_at.chars().any(bad_identity_char)
+                || status.chars().any(bad_identity_char)
             {
                 return Err(err(
                     "created_at and status must be non-blank unpadded <=4096 chars, no control characters",
                 ));
             }
+            // Wave109: >2^53 loses integer identity in JSON consumers.
             let cycle = input["cycle"]
                 .as_u64()
-                .ok_or_else(|| err("cycle required (non-negative integer)"))?;
+                .filter(|c| *c <= 9_007_199_254_740_991)
+                .ok_or_else(|| err("cycle required (non-negative integer <=2^53-1)"))?;
             let pid = input["pid"]
                 .as_u64()
-                .filter(|p| *p > 0)
-                .ok_or_else(|| err("pid required (positive integer)"))?;
+                .filter(|p| *p > 0 && *p <= 9_007_199_254_740_991)
+                .ok_or_else(|| err("pid required (positive integer <=2^53-1)"))?;
             Ok(serde_json::json!({
                 "schema": "lucidota.fairyfuse.ternary_router_heartbeat.v1",
                 "created_at": created_at,
@@ -383,14 +465,14 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "route_packet".to_string(),
                 description: "Normalize packet + merge supplied backend route".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["packet","route"],"properties":{"packet":{"type":"object"},"route":{"type":"object"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["packet","route"],"properties":{"packet":{"type":"object","additionalProperties":false,"properties":{"text_surface":{"type":"string","maxLength":1000000},"raw_command":{"type":"string","maxLength":1000000},"text":{"type":"string","maxLength":1000000},"normalized_intent":{"type":"string","maxLength":4096},"intent":{"type":"string","maxLength":4096},"source":{"type":"string","maxLength":4096},"source_ref":{"type":"string","maxLength":4096},"epistemic_flag":{"type":"string","maxLength":4096},"ontology_terms":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"payload":{"type":"object"}}},"route":{"type":"object"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "heartbeat".to_string(),
                 description: "Daemon heartbeat receipt shape".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["created_at","cycle","pid","status"],"properties":{"created_at":{"type":"string","maxLength":4096},"cycle":{"type":"integer","minimum":0},"pid":{"type":"integer","minimum":1},"status":{"type":"string","maxLength":4096}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["created_at","cycle","pid","status"],"properties":{"created_at":{"type":"string","minLength":1,"maxLength":4096},"cycle":{"type":"integer","minimum":0,"maximum":9007199254740991u64},"pid":{"type":"integer","minimum":1,"maximum":9007199254740991u64},"status":{"type":"string","minLength":1,"maxLength":4096}}}),
                 mutation_class: None,
                 required_capability: None,
             },

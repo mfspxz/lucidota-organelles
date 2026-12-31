@@ -190,15 +190,36 @@ fn check_counts(counts: &[f64], require_positive: bool) -> Result<(), OrganelleE
     }
     Ok(())
 }
+fn dd_sum(xs: &[f64]) -> (f64, f64) {
+    // Double-double (two-sum) accumulation: keeps the low word that
+    // plain f64 summation discards.
+    let (mut s, mut e) = (0.0f64, 0.0f64);
+    for &x in xs {
+        let t = s + x;
+        let bp = t - s;
+        e += (s - (t - bp)) + (x - bp);
+        s = t;
+    }
+    let hi = s + e;
+    (hi, e - (hi - s))
+}
 fn impurity(counts: &[f64]) -> f64 {
-    // Scaled by max count: sum-overflow safe.
+    // Scaled by max count: sum-overflow safe. Wave109: 1-sum(p^2)
+    // cancelled to exactly 0 for a dominant class ([1, 1e-16] -> 0
+    // instead of ~2e-16); (S^2-Q)/S^2 in double-double keeps it.
     let scale = counts.iter().copied().fold(0.0f64, f64::max);
     if scale == 0.0 {
         return 0.0;
     }
     let scaled: Vec<f64> = counts.iter().map(|c| c / scale).collect();
-    let total: f64 = scaled.iter().sum();
-    1.0 - scaled.iter().map(|c| (c / total).powi(2)).sum::<f64>()
+    let s = dd_sum(&scaled);
+    let squares: Vec<f64> = scaled.iter().map(|c| c * c).collect();
+    let q = dd_sum(&squares);
+    let q_err: f64 = scaled.iter().map(|c| c.mul_add(*c, -(c * c))).sum();
+    let s2_hi = s.0 * s.0;
+    let s2_err = s.0.mul_add(s.0, -s2_hi) + 2.0 * s.0 * s.1;
+    let numerator = (s2_hi - q.0) + (s2_err - q.1 - q_err);
+    (numerator / s2_hi).clamp(0.0, 1.0)
 }
 fn gain(parent: &[f64], left: &[f64], right: &[f64]) -> Result<f64, OrganelleError> {
     check_counts(parent, true)?;
@@ -208,7 +229,8 @@ fn gain(parent: &[f64], left: &[f64], right: &[f64]) -> Result<f64, OrganelleErr
         return Err(err("parent/left/right lengths must match"));
     }
     for i in 0..parent.len() {
-        let tol = 1e-9 * parent[i].abs().max(1.0);
+        // Wave109: max(parent,1) accepted children 900x a tiny parent.
+        let tol = 1e-9 * parent[i].abs();
         if (left[i] + right[i] - parent[i]).abs() > tol {
             return Err(err("left + right must partition parent"));
         }
@@ -221,7 +243,8 @@ fn gain(parent: &[f64], left: &[f64], right: &[f64]) -> Result<f64, OrganelleErr
         - (wsum(left) / n_parent) * impurity(left)
         - (wsum(right) / n_parent) * impurity(right);
     if g.is_finite() {
-        Ok(nz(g))
+        // Gain is mathematically >= 0; clamp cancellation dust.
+        Ok(nz(if g < 0.0 && g > -1e-12 { 0.0 } else { g }))
     } else {
         Err(err("gain not finite"))
     }
@@ -235,13 +258,23 @@ fn gains(input: &Value) -> Result<Vec<(String, f64)>, OrganelleError> {
     if splits.len() > 100_000 || splits.len().saturating_mul(parent.len()) > 10_000_000 {
         return Err(err("splits work exceeds cap"));
     }
+    // Wave109: per-attr cap but no total; attrs are cloned into the
+    // output map (3000 x 4096 chars passed).
+    if splits.keys().map(|k| k.chars().count()).sum::<usize>() > 10_000_000 {
+        return Err(err("split attribute total chars exceeds 10000000"));
+    }
     // JSON object iteration sorted-key (Python insertion order adaptation).
     let mut out = Vec::new();
     for (attr, pair) in splits {
         if attr.trim().is_empty() || attr.trim() != attr.as_str() {
             return Err(err("split attribute must be non-blank and unpadded"));
         }
-        if attr.chars().count() > 4096 || attr.chars().any(|c| c.is_control()) {
+        if attr.chars().count() > 4096
+            || attr.chars().any(|c| {
+                c.is_control()
+                    || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+            })
+        {
             return Err(err(
                 "split attribute exceeds 4096 chars or contains control characters",
             ));
@@ -321,16 +354,25 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if scale == 0.0 {
                 return Ok(serde_json::json!({"gini": 0.0}));
             }
-            // Scale-invariant: divide by max before summing (overflow safe).
-            let scaled: Vec<f64> = xs.iter().map(|x| x / scale).collect();
-            let sum: f64 = scaled.iter().sum();
-            let n = scaled.len() as f64;
-            let g: f64 = scaled
-                .iter()
-                .enumerate()
-                .map(|(i, x)| (2.0 * (i + 1) as f64 - n - 1.0) * x)
-                .sum::<f64>()
-                / (n * sum);
+            // Scale-invariant and centred on the median (coefficients
+            // sum to zero): Wave109 the uncentred numerator cancelled
+            // for near-equal values. Kahan summation throughout.
+            let n = xs.len() as f64;
+            let mid = xs[xs.len() / 2];
+            let kahan = |terms: &dyn Fn(usize, f64) -> f64| -> f64 {
+                let (mut sum, mut c) = (0.0f64, 0.0f64);
+                for (i, &x) in xs.iter().enumerate() {
+                    let y = terms(i, x) - c;
+                    let t = sum + y;
+                    c = (t - sum) - y;
+                    sum = t;
+                }
+                sum
+            };
+            let numerator = kahan(&|i, x| (2.0 * (i + 1) as f64 - n - 1.0) * ((x - mid) / scale));
+            let sum = kahan(&|_, x| x / scale);
+            let g = numerator / (n * sum);
+            let g = if g < 0.0 && g > -1e-12 { 0.0 } else { g };
             if !g.is_finite() {
                 return Err(err("gini not finite"));
             }
@@ -361,10 +403,18 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 return Err(err("0 < delta < 1 and tie in [0, 1] required"));
             }
             let parent = f64_list(&input["parent"])?;
+            // Wave109: single-class parent returned vacuous
+            // no_candidates here although score rejects it.
+            if parent.len() < 2 {
+                return Err(err("parent must have at least 2 classes"));
+            }
             let g = gains(input)?;
             if g.is_empty() {
+                // Wave109: epsilon was 0.0, falsely signalling certainty;
+                // report the actual Hoeffding bound.
                 return Ok(serde_json::json!({"should_split": false,
-                    "epsilon": 0.0, "gain_gap": 0.0,
+                    "epsilon": nz(hoeffding_bound(max_gain(&parent)?, delta, n)?),
+                    "gain_gap": 0.0,
                     "reason": "no_candidates", "chosen_attr": ""}));
             }
             let mut sorted = g.clone();
@@ -404,12 +454,12 @@ pub fn manifest() -> OrganelleManifest {
         version: "1.0.0".to_string(), description: "Reference evolved Hoeffding-Gini organelle (ALGOS evolved gen1 hybrid hoeffding-tree/gini port)".to_string(),
         contracts: vec![Contract { op: "bound".to_string(), description: "Hoeffding bound".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["r","delta","n"],"properties":{"r":{"type":"number","minimum":0},"delta":{"type":"number","minimum":0,"maximum":1},"n":{"type":"integer","minimum":1}}}), mutation_class: None, required_capability: None },
 Contract { op: "should_split".to_string(), description: "Hoeffding split test".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["best_gain","second_best_gain","r","delta","n"],"properties":{"best_gain":{"type":"number","minimum":0,"maximum":1},"second_best_gain":{"type":"number","minimum":0,"maximum":1},"r":{"type":"number","minimum":0},"delta":{"type":"number","minimum":0,"maximum":1},"n":{"type":"integer","minimum":1},"tie_threshold":{"type":"number","minimum":0,"maximum":1}}}), mutation_class: None, required_capability: None },
-Contract { op: "gini_coefficient".to_string(), description: "Gini inequality coefficient".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["values"],"properties":{"values":{"type":"array","maxItems":100000}}}), mutation_class: None, required_capability: None },
-Contract { op: "impurity".to_string(), description: "Gini impurity".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["counts"],"properties":{"counts":{"type":"array","maxItems":100000}}}), mutation_class: None, required_capability: None },
-Contract { op: "gain".to_string(), description: "Gini gain of split".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["parent","left","right"],"properties":{"parent":{"type":"array","maxItems":100000},"left":{"type":"array","maxItems":100000},"right":{"type":"array","maxItems":100000}}}), mutation_class: None, required_capability: None },
-Contract { op: "gains".to_string(), description: "Per-attribute Gini gains".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["parent","splits"],"properties":{"parent":{"type":"array","maxItems":100000},"splits":{"type":"object"}}}), mutation_class: None, required_capability: None },
-Contract { op: "hybrid".to_string(), description: "Hybrid split decision".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["parent","splits"],"properties":{"parent":{"type":"array","maxItems":100000},"splits":{"type":"object"},"delta":{"type":"number","minimum":0,"maximum":1},"n_samples":{"type":"integer","minimum":1},"tie_threshold":{"type":"number","minimum":0,"maximum":1}}}), mutation_class: None, required_capability: None },
-Contract { op: "score".to_string(), description: "Gain + epsilon score".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["parent","left","right"],"properties":{"parent":{"type":"array","maxItems":100000},"left":{"type":"array","maxItems":100000},"right":{"type":"array","maxItems":100000},"delta":{"type":"number","minimum":0,"maximum":1},"n_samples":{"type":"integer","minimum":1}}}), mutation_class: None, required_capability: None }],
+Contract { op: "gini_coefficient".to_string(), description: "Gini inequality coefficient".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["values"],"properties":{"values":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number","minimum":0}}}}), mutation_class: None, required_capability: None },
+Contract { op: "impurity".to_string(), description: "Gini impurity".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["counts"],"properties":{"counts":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number","minimum":0}}}}), mutation_class: None, required_capability: None },
+Contract { op: "gain".to_string(), description: "Gini gain of split".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["parent","left","right"],"properties":{"parent":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number","minimum":0}},"left":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number","minimum":0}},"right":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number","minimum":0}}}}), mutation_class: None, required_capability: None },
+Contract { op: "gains".to_string(), description: "Per-attribute Gini gains".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["parent","splits"],"properties":{"parent":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number","minimum":0}},"splits":{"type":"object","additionalProperties":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"array","maxItems":100000,"items":{"type":"number","minimum":0}}}}}}), mutation_class: None, required_capability: None },
+Contract { op: "hybrid".to_string(), description: "Hybrid split decision".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["parent","splits"],"properties":{"parent":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number","minimum":0}},"splits":{"type":"object","additionalProperties":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"array","maxItems":100000,"items":{"type":"number","minimum":0}}}},"delta":{"type":"number","minimum":0,"maximum":1,"default":1e-7},"n_samples":{"type":"integer","minimum":1,"default":1},"tie_threshold":{"type":"number","minimum":0,"maximum":1,"default":0.05}}}), mutation_class: None, required_capability: None },
+Contract { op: "score".to_string(), description: "Gain + epsilon score".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["parent","left","right"],"properties":{"parent":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number","minimum":0}},"left":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number","minimum":0}},"right":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number","minimum":0}},"delta":{"type":"number","minimum":0,"maximum":1,"default":1e-7},"n_samples":{"type":"integer","minimum":1,"default":1}}}), mutation_class: None, required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly,
             declared_valence: Valence::Proven, required_capability: None,
             granted_capabilities: vec![] },

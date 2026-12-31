@@ -1,26 +1,74 @@
 {
-  "schema_version": "1",
-  "name": "evolved-hoeffding-gini",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "eh",
-  "version": "1.0.0",
-  "description": "Reference evolved Hoeffding-Gini organelle (ALGOS evolved gen1 hybrid hoeffding-tree/gini port)",
   "contracts": [
     {
-      "op": "bound",
       "description": "Hoeffding bound",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "delta": {
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "n": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "r": {
+            "minimum": 0,
+            "type": "number"
+          }
+        },
         "required": [
           "r",
           "delta",
           "n"
         ],
         "type": "object"
-      }
+      },
+      "op": "bound"
     },
     {
-      "op": "should_split",
       "description": "Hoeffding split test",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "best_gain": {
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "delta": {
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "n": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "r": {
+            "minimum": 0,
+            "type": "number"
+          },
+          "second_best_gain": {
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "tie_threshold": {
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          }
+        },
         "required": [
           "best_gain",
           "second_best_gain",
@@ -29,90 +77,257 @@
           "n"
         ],
         "type": "object"
-      }
+      },
+      "op": "should_split"
     },
     {
-      "op": "gini_coefficient",
       "description": "Gini inequality coefficient",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "values": {
+            "items": {
+              "minimum": 0,
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
         "required": [
           "values"
         ],
         "type": "object"
-      }
+      },
+      "op": "gini_coefficient"
     },
     {
-      "op": "impurity",
       "description": "Gini impurity",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "counts": {
+            "items": {
+              "minimum": 0,
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
         "required": [
           "counts"
         ],
         "type": "object"
-      }
+      },
+      "op": "impurity"
     },
     {
-      "op": "gain",
       "description": "Gini gain of split",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "left": {
+            "items": {
+              "minimum": 0,
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "parent": {
+            "items": {
+              "minimum": 0,
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "right": {
+            "items": {
+              "minimum": 0,
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
         "required": [
           "parent",
           "left",
           "right"
         ],
         "type": "object"
-      }
+      },
+      "op": "gain"
     },
     {
-      "op": "gains",
       "description": "Per-attribute Gini gains",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "parent": {
+            "items": {
+              "minimum": 0,
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "splits": {
+            "additionalProperties": {
+              "items": {
+                "items": {
+                  "minimum": 0,
+                  "type": "number"
+                },
+                "maxItems": 100000,
+                "type": "array"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "type": "object"
+          }
+        },
         "required": [
           "parent",
           "splits"
         ],
         "type": "object"
-      }
+      },
+      "op": "gains"
     },
     {
-      "op": "hybrid",
       "description": "Hybrid split decision",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "delta": {
+            "default": 1e-07,
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "n_samples": {
+            "default": 1,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "parent": {
+            "items": {
+              "minimum": 0,
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "splits": {
+            "additionalProperties": {
+              "items": {
+                "items": {
+                  "minimum": 0,
+                  "type": "number"
+                },
+                "maxItems": 100000,
+                "type": "array"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "type": "object"
+          },
+          "tie_threshold": {
+            "default": 0.05,
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          }
+        },
         "required": [
           "parent",
           "splits"
         ],
         "type": "object"
-      }
+      },
+      "op": "hybrid"
     },
     {
-      "op": "score",
       "description": "Gain + epsilon score",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "delta": {
+            "default": 1e-07,
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "left": {
+            "items": {
+              "minimum": 0,
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "n_samples": {
+            "default": 1,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "parent": {
+            "items": {
+              "minimum": 0,
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "right": {
+            "items": {
+              "minimum": 0,
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
         "required": [
           "parent",
           "left",
           "right"
         ],
         "type": "object"
-      }
+      },
+      "op": "score"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference evolved Hoeffding-Gini organelle (ALGOS evolved gen1 hybrid hoeffding-tree/gini port)",
+  "name": "evolved-hoeffding-gini",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

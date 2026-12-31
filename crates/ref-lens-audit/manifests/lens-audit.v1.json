@@ -1,56 +1,273 @@
 {
-  "schema_version": "1",
-  "name": "lens-audit",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "ta",
-  "version": "1.0.0",
-  "description": "Reference ternary lens audit organelle (ALGOS ternary_lens_audit.py port)",
   "contracts": [
     {
-      "op": "enforce",
       "description": "Fast-path rule findings for a candidate",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "candidate": {
+            "additionalProperties": false,
+            "properties": {
+              "benchmark_evidence": {},
+              "benchmark_required": {
+                "type": "boolean"
+              },
+              "candidate_key": {
+                "maxLength": 4096,
+                "minLength": 1,
+                "type": "string"
+              },
+              "classification": {
+                "enum": [
+                  "usable_now",
+                  "research_only",
+                  "needs_conversion",
+                  "unsafe_for_fastpath",
+                  "unsupported"
+                ],
+                "type": "string"
+              },
+              "display_name": {
+                "maxLength": 4096,
+                "minLength": 1,
+                "type": "string"
+              },
+              "family": {
+                "maxLength": 4096,
+                "minLength": 1,
+                "type": "string"
+              },
+              "fast_path_compatible": {
+                "type": "boolean"
+              },
+              "license_id": {
+                "maxLength": 4096,
+                "minLength": 1,
+                "type": "string"
+              },
+              "notes": {
+                "maxLength": 1000000,
+                "type": "string"
+              },
+              "source_uri": {
+                "maxLength": 4096,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "candidate_key",
+              "classification"
+            ],
+            "type": "object"
+          }
+        },
         "required": [
           "candidate"
         ],
         "type": "object"
-      }
+      },
+      "op": "enforce"
     },
     {
-      "op": "validate_manifest",
       "description": "Validate vendor classifications",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "manifest": {
+            "additionalProperties": false,
+            "properties": {
+              "fast_path_contract": {},
+              "vendors": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "benchmark_evidence": {},
+                    "benchmark_required": {
+                      "type": "boolean"
+                    },
+                    "candidate_key": {
+                      "maxLength": 4096,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "classification": {
+                      "enum": [
+                        "usable_now",
+                        "research_only",
+                        "needs_conversion",
+                        "unsafe_for_fastpath",
+                        "unsupported"
+                      ],
+                      "type": "string"
+                    },
+                    "display_name": {
+                      "maxLength": 4096,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "family": {
+                      "maxLength": 4096,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "fast_path_compatible": {
+                      "type": "boolean"
+                    },
+                    "license_id": {
+                      "maxLength": 4096,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "notes": {
+                      "maxLength": 1000000,
+                      "type": "string"
+                    },
+                    "source_uri": {
+                      "maxLength": 4096,
+                      "minLength": 1,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "candidate_key",
+                    "classification"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 100000,
+                "type": "array"
+              }
+            },
+            "required": [
+              "vendors"
+            ],
+            "type": "object"
+          }
+        },
         "required": [
           "manifest"
         ],
         "type": "object"
-      }
+      },
+      "op": "validate_manifest"
     },
     {
-      "op": "report",
       "description": "Build audit report (hits supplied)",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "created_at": {
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "local_hits": {
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "manifest": {
+            "additionalProperties": false,
+            "properties": {
+              "fast_path_contract": {},
+              "vendors": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "benchmark_evidence": {},
+                    "benchmark_required": {
+                      "type": "boolean"
+                    },
+                    "candidate_key": {
+                      "maxLength": 4096,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "classification": {
+                      "enum": [
+                        "usable_now",
+                        "research_only",
+                        "needs_conversion",
+                        "unsafe_for_fastpath",
+                        "unsupported"
+                      ],
+                      "type": "string"
+                    },
+                    "display_name": {
+                      "maxLength": 4096,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "family": {
+                      "maxLength": 4096,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "fast_path_compatible": {
+                      "type": "boolean"
+                    },
+                    "license_id": {
+                      "maxLength": 4096,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "notes": {
+                      "maxLength": 1000000,
+                      "type": "string"
+                    },
+                    "source_uri": {
+                      "maxLength": 4096,
+                      "minLength": 1,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "candidate_key",
+                    "classification"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 100000,
+                "type": "array"
+              }
+            },
+            "required": [
+              "vendors"
+            ],
+            "type": "object"
+          },
+          "root": {
+            "maxLength": 4096,
+            "type": "string"
+          }
+        },
         "required": [
           "manifest"
         ],
         "type": "object"
-      }
+      },
+      "op": "report"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference ternary lens audit organelle (ALGOS ternary_lens_audit.py port)",
+  "name": "lens-audit",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

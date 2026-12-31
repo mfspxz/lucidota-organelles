@@ -161,6 +161,23 @@ fn py_json_sorted_compact(v: &Value) -> String {
     }
 }
 
+fn bad_identity_char(c: char) -> bool {
+    // Wave109: identity fields rejected control characters only, so
+    // bidi/invisible lookalikes passed as python/model/blocker identities.
+    c.is_control()
+        || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+}
+fn exact(v: &Value) -> Option<f64> {
+    // Integers beyond 2^53 lose identity through f64 consumers.
+    if let Some(u) = v.as_u64() {
+        return (u <= 9_007_199_254_740_991).then_some(u as f64);
+    }
+    if let Some(i) = v.as_i64() {
+        return (i.unsigned_abs() <= 9_007_199_254_740_991).then_some(i as f64);
+    }
+    v.as_f64()
+}
+
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let o = input
         .as_object()
@@ -187,12 +204,12 @@ fn check_batch(v: &Value) -> Result<(), OrganelleError> {
             Value::Array(a) => stack.extend(a.iter().map(|x| (x, depth + 1))),
             Value::Object(o) => {
                 for (k, x) in o {
-                    total_chars = total_chars.saturating_add(k.len());
+                    total_chars = total_chars.saturating_add(k.chars().count());
                     stack.push((x, depth + 1));
                 }
             }
             Value::String(s) => {
-                total_chars = total_chars.saturating_add(s.len());
+                total_chars = total_chars.saturating_add(s.chars().count());
             }
             _ => {}
         }
@@ -208,10 +225,15 @@ fn opt_str<'a>(input: &'a Value, key: &str, default: &'a str) -> Result<&'a str,
         Some(v) => v
             .as_str()
             .filter(|t| {
+                // Wave109: a leading '-' is parsed as a delegate flag
+                // (model="--execute"), embedded whitespace is not an
+                // identity, bidi/invisible lookalikes passed.
                 !t.is_empty()
                     && t.trim() == *t
+                    && !t.starts_with('-')
+                    && !t.chars().any(|c| c.is_whitespace())
                     && t.chars().count() <= 4096
-                    && !t.chars().any(|c| c.is_control())
+                    && !t.chars().any(bad_identity_char)
             })
             .ok_or_else(|| {
                 err(format!(
@@ -310,17 +332,23 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 None => "",
                 Some(v) => v.as_str().ok_or_else(|| err("stderr must be a string"))?,
             };
-            if stderr.len() > 1_000_000 {
+            if stderr.chars().count() > 1_000_000 {
                 return Err(err("stderr: <=1000000 chars required"));
             }
             let returncode = opt_int(input, "returncode", 124, -1_000_000, 1_000_000)?;
             if let Some(v) = input.get("elapsed_ms") {
-                if v.as_f64().filter(|f| f.is_finite() && *f >= 0.0).is_none() {
+                if exact(v)
+                    .filter(|f| f.is_finite() && *f >= 0.0 && *f <= 9_007_199_254_740_991.0)
+                    .is_none()
+                {
                     return Err(err("elapsed_ms must be a non-negative number"));
                 }
             }
             if let Some(v) = input.get("batch_size") {
-                if v.as_i64().filter(|n| *n >= 0).is_none() {
+                if v.as_i64()
+                    .filter(|n| *n >= 0 && *n <= 9_007_199_254_740_991)
+                    .is_none()
+                {
                     return Err(err("batch_size must be a non-negative integer"));
                 }
             }
@@ -346,7 +374,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                                         s.is_empty()
                                             || s.trim() != s
                                             || s.chars().count() > 4096
-                                            || s.chars().any(|c| c.is_control())
+                                            || s.chars().any(bad_identity_char)
                                     })
                                     .unwrap_or(true)
                             })
@@ -361,7 +389,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 }
             };
             let stdout = text_of(input, "stdout")?;
-            if stdout.len() > 1_000_000 {
+            if stdout.chars().count() > 1_000_000 {
                 return Err(err("stdout: <=1000000 chars required"));
             }
             let report_path = stdout
@@ -369,6 +397,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .find(|l| l.starts_with("REPORT_PATH="))
                 .map(|l| l.split_once('=').unwrap().1.trim().to_string())
                 .unwrap_or_default();
+            // Wave109: report_path was echoed unbounded, bidi/control intact.
+            if report_path.chars().count() > 4096 || report_path.chars().any(bad_identity_char) {
+                return Err(err(
+                    "report_path must be <=4096 chars, no control/invisible/bidi characters",
+                ));
+            }
             let mut blockers: Vec<Value> = Vec::new();
             let mut subreceipt = serde_json::json!({});
             if !report_path.is_empty() {
@@ -401,9 +435,9 @@ pub fn manifest() -> OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "batch-launcher".to_string(), codon: "bl".to_string(),
         version: "1.0.0".to_string(), description: "Reference Groq batch launcher plan/command kernel (scripts/groq_batch_launcher.py port)".to_string(),
-        contracts: vec![Contract { op: "plan".to_string(), description: "plan_launches worker selection".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["batches"],"properties":{"batches":{"type":"array","maxItems":100000},"max_cloud_workers":{"type":"integer","minimum":1,"maximum":100000}}}), mutation_class: None, required_capability: None },
-Contract { op: "command".to_string(), description: "Delegate subprocess command for one batch".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["batch"],"properties":{"batch":{"type":"object"},"python":{"type":"string","maxLength":4096},"model":{"type":"string","maxLength":4096},"max_tokens":{"type":"integer","minimum":1,"maximum":1000000},"execute":{"type":"boolean"}}}), mutation_class: None, required_capability: None },
-Contract { op: "parse_launch".to_string(), description: "Parse delegate stdout into launch record".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["stdout"],"properties":{"stdout":{"type":"string","maxLength":1000000},"stderr":{"type":"string","maxLength":1000000},"returncode":{"type":"integer","minimum":-1000000,"maximum":1000000},"elapsed_ms":{"type":"number","minimum":0},"batch_size":{"type":"integer","minimum":0},"subreceipt":{"type":"object"}}}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "plan".to_string(), description: "plan_launches worker selection".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["batches"],"properties":{"batches":{"type":"array","maxItems":100000,"items":{"type":"object"}},"max_cloud_workers":{"type":"integer","minimum":1,"maximum":100000,"default":24}}}), mutation_class: None, required_capability: None },
+Contract { op: "command".to_string(), description: "Delegate subprocess command for one batch".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["batch"],"properties":{"batch":{"type":"object"},"python":{"type":"string","minLength":1,"maxLength":4096,"default":"python3"},"model":{"type":"string","minLength":1,"maxLength":4096,"default":"llama-3.1-8b-instant"},"max_tokens":{"type":"integer","minimum":1,"maximum":1000000,"default":256},"execute":{"type":"boolean","default":false}}}), mutation_class: None, required_capability: None },
+Contract { op: "parse_launch".to_string(), description: "Parse delegate stdout into launch record".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["stdout"],"properties":{"stdout":{"type":"string","maxLength":1000000},"stderr":{"type":"string","maxLength":1000000},"returncode":{"type":"integer","minimum":-1000000,"maximum":1000000,"default":124},"elapsed_ms":{"type":"number","minimum":0,"maximum":9007199254740991u64},"batch_size":{"type":"integer","minimum":0,"maximum":9007199254740991u64},"subreceipt":{"type":"object"}}}), mutation_class: None, required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly,
             declared_valence: Valence::Proven, required_capability: None,
             granted_capabilities: vec![] },

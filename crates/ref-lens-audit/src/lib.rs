@@ -100,7 +100,13 @@ fn contains_ci(hay: &str, needle: &str) -> bool {
     hay.to_lowercase().contains(&needle.to_lowercase())
 }
 fn identity_ok(s: &str) -> bool {
-    s.chars().count() <= 4096 && !s.chars().any(|c| c.is_control())
+    // Wave109: control-only check let bidi/invisible lookalikes through
+    // as distinct candidate/family/license identities.
+    s.chars().count() <= 4096
+        && !s.chars().any(|c| {
+            c.is_control()
+                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+        })
 }
 /// Iterative passthrough budget: nodes/depth/total string+key chars.
 fn budget_ok(v: &Value) -> bool {
@@ -123,6 +129,33 @@ fn budget_ok(v: &Value) -> bool {
             _ => {}
         }
         if chars > 1_000_000 {
+            return false;
+        }
+    }
+    true
+}
+fn aggregate_ok(list: &[Value]) -> bool {
+    // Wave109: per-candidate caps but no aggregate; report clones every
+    // candidate's notes/evidence (20 x 600k-char notes passed).
+    let (mut nodes, mut chars) = (0usize, 0usize);
+    let mut stack: Vec<&Value> = list.iter().collect();
+    while let Some(cur) = stack.pop() {
+        nodes += 1;
+        if nodes > 1_000_000 {
+            return false;
+        }
+        match cur {
+            Value::String(s) => chars += s.chars().count(),
+            Value::Array(a) => stack.extend(a.iter()),
+            Value::Object(o) => {
+                for (k, x) in o {
+                    chars += k.chars().count();
+                    stack.push(x);
+                }
+            }
+            _ => {}
+        }
+        if chars > 10_000_000 {
             return false;
         }
     }
@@ -176,8 +209,23 @@ fn enforce(candidate: &Value) -> Result<Vec<String>, OrganelleError> {
             }
         }
     }
+    // Wave109: present-but-blank/padded family/display/license/source
+    // were distinct identities (empty license_id reported as "" not
+    // "unknown").
+    for key in ["family", "display_name", "license_id", "source_uri"] {
+        if let Some(v) = candidate.get(key) {
+            let t = v.as_str().unwrap_or("");
+            if t.trim().is_empty() || t.trim() != t {
+                return Err(err(format!("{key} must be non-blank and unpadded")));
+            }
+        }
+    }
     if let Some(v) = candidate.get("notes") {
-        if !v.is_string() || v.as_str().map(|s| s.len() > 1_000_000).unwrap_or(false) {
+        if !v.is_string()
+            || v.as_str()
+                .map(|s| s.chars().count() > 1_000_000)
+                .unwrap_or(false)
+        {
             return Err(err("notes must be a string <= 1000000 chars"));
         }
     }
@@ -214,7 +262,9 @@ fn enforce(candidate: &Value) -> Result<Vec<String>, OrganelleError> {
     let key = candidate["candidate_key"].as_str().unwrap_or("");
     let family = candidate["family"].as_str().unwrap_or("");
     let notes = candidate["notes"].as_str().unwrap_or("");
-    let kf = format!("{key} {family}");
+    // Wave109: scan covered key+family only; display_name evaded it.
+    let display = candidate["display_name"].as_str().unwrap_or("");
+    let kf = format!("{key} {family} {display}");
     // re standard.*lora|peft|qlora (case-insensitive, . excludes newline)
     let standard_lora = kf.to_lowercase().split('\n').any(|line| {
         line.find("standard")
@@ -227,12 +277,17 @@ fn enforce(candidate: &Value) -> Result<Vec<String>, OrganelleError> {
     {
         findings.push("STANDARD_LORA_RULE_VIOLATION: normal PEFT/QLoRA must be unsafe_for_fastpath unless benchmark proves hot-path safety".into());
     }
-    if (contains_ci(notes, "fp16") || contains_ci(notes, "fp32"))
+    let evidence_missing = !substantive(&candidate["benchmark_evidence"]);
+    // Wave109: fp-16/float16 spellings evaded the substring scan, and the
+    // finding fired even with substantive evidence present.
+    if ["fp16", "fp-16", "float16", "fp32", "fp-32", "float32"]
+        .iter()
+        .any(|p| contains_ci(notes, p))
         && candidate["fast_path_compatible"].as_bool().unwrap_or(false)
+        && evidence_missing
     {
         findings.push("FP_HOTPATH_CONFLICT: FP16/FP32 adapter note cannot be fast_path_compatible without benchmark evidence".into());
     }
-    let evidence_missing = !substantive(&candidate["benchmark_evidence"]);
     if candidate["fast_path_compatible"].as_bool().unwrap_or(false)
         && candidate["benchmark_required"].as_bool().unwrap_or(false)
         && evidence_missing
@@ -253,6 +308,19 @@ fn vendors(input: &Value) -> Result<&Vec<Value>, OrganelleError> {
         .ok_or_else(|| err("manifest.vendors array required"))?;
     if list.len() > 100_000 {
         return Err(err("manifest.vendors exceeds 100000 entries"));
+    }
+    if !aggregate_ok(list) {
+        return Err(err(
+            "manifest.vendors aggregate exceeds budget (1000000 nodes, 10000000 chars)",
+        ));
+    }
+    // Wave109: contract budget was checked in report but not validate.
+    if let Some(contract) = manifest.get("fast_path_contract") {
+        if !budget_ok(contract) {
+            return Err(err(
+                "fast_path_contract exceeds budget (100000 nodes, depth 100, 1000000 chars)",
+            ));
+        }
     }
     let mut seen = std::collections::HashSet::new();
     for c in list {
@@ -379,21 +447,21 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "enforce".to_string(),
                 description: "Fast-path rule findings for a candidate".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["candidate"],"properties":{"candidate":{"type":"object"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["candidate"],"properties":{"candidate":{"type":"object","additionalProperties":false,"required":["candidate_key","classification"],"properties":{"candidate_key":{"type":"string","minLength":1,"maxLength":4096},"family":{"type":"string","minLength":1,"maxLength":4096},"display_name":{"type":"string","minLength":1,"maxLength":4096},"license_id":{"type":"string","minLength":1,"maxLength":4096},"source_uri":{"type":"string","minLength":1,"maxLength":4096},"notes":{"type":"string","maxLength":1000000},"classification":{"type":"string","enum":["usable_now","research_only","needs_conversion","unsafe_for_fastpath","unsupported"]},"fast_path_compatible":{"type":"boolean"},"benchmark_required":{"type":"boolean"},"benchmark_evidence":{}}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "validate_manifest".to_string(),
                 description: "Validate vendor classifications".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["manifest"],"properties":{"manifest":{"type":"object"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["manifest"],"properties":{"manifest":{"type":"object","additionalProperties":false,"required":["vendors"],"properties":{"vendors":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["candidate_key","classification"],"properties":{"candidate_key":{"type":"string","minLength":1,"maxLength":4096},"family":{"type":"string","minLength":1,"maxLength":4096},"display_name":{"type":"string","minLength":1,"maxLength":4096},"license_id":{"type":"string","minLength":1,"maxLength":4096},"source_uri":{"type":"string","minLength":1,"maxLength":4096},"notes":{"type":"string","maxLength":1000000},"classification":{"type":"string","enum":["usable_now","research_only","needs_conversion","unsafe_for_fastpath","unsupported"]},"fast_path_compatible":{"type":"boolean"},"benchmark_required":{"type":"boolean"},"benchmark_evidence":{}}}},"fast_path_contract":{}}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "report".to_string(),
                 description: "Build audit report (hits supplied)".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["manifest"],"properties":{"manifest":{"type":"object"},"local_hits":{"type":"array","maxItems":100000},"root":{"type":"string","maxLength":4096},"created_at":{"type":"string","maxLength":4096}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["manifest"],"properties":{"manifest":{"type":"object","additionalProperties":false,"required":["vendors"],"properties":{"vendors":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["candidate_key","classification"],"properties":{"candidate_key":{"type":"string","minLength":1,"maxLength":4096},"family":{"type":"string","minLength":1,"maxLength":4096},"display_name":{"type":"string","minLength":1,"maxLength":4096},"license_id":{"type":"string","minLength":1,"maxLength":4096},"source_uri":{"type":"string","minLength":1,"maxLength":4096},"notes":{"type":"string","maxLength":1000000},"classification":{"type":"string","enum":["usable_now","research_only","needs_conversion","unsafe_for_fastpath","unsupported"]},"fast_path_compatible":{"type":"boolean"},"benchmark_required":{"type":"boolean"},"benchmark_evidence":{}}}},"fast_path_contract":{}}},"local_hits":{"type":"array","maxItems":100000},"root":{"type":"string","maxLength":4096},"created_at":{"type":"string","maxLength":4096}}}),
                 mutation_class: None,
                 required_capability: None,
             },
