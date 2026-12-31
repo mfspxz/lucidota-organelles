@@ -58,7 +58,50 @@ impl CanonStore {
         // would bypass the duplicate-id append-only rule (" R" != "R"),
         // padded supersedes/forbids would silently never match.
         fn canonical(s: &str) -> bool {
-            !s.is_empty() && s.len() <= 256 && s.trim() == s && !s.chars().any(|c| c.is_control())
+            // Wave89: invisible padding (BOM/ZWSP/word-joiner/soft
+            // hyphen) is not trim/control, yet makes a distinct id
+            // that bypasses the duplicate-id append-only rule.
+            !s.is_empty()
+                && s.len() <= 256
+                && s.trim() == s
+                && !s.chars().any(|c| {
+                    c.is_control() || matches!(c, '\u{feff}' | '\u{200b}' | '\u{2060}' | '\u{00ad}')
+                })
+        }
+        fn real_date(s: &str) -> bool {
+            // Wave89: `created` is a date, not any canonical string.
+            let b = s.as_bytes();
+            if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+                return false;
+            }
+            let num = |a: usize, z: usize| -> Option<u32> {
+                s[a..z]
+                    .parse()
+                    .ok()
+                    .filter(|_| s[a..z].bytes().all(|c| c.is_ascii_digit()))
+            };
+            let (Some(y), Some(m), Some(d)) = (num(0, 4), num(5, 7), num(8, 10)) else {
+                return false;
+            };
+            if y == 0 || !(1..=12).contains(&m) || d == 0 {
+                return false;
+            }
+            let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+            let dim = [
+                31,
+                if leap { 29 } else { 28 },
+                31,
+                30,
+                31,
+                30,
+                31,
+                31,
+                30,
+                31,
+                30,
+                31,
+            ];
+            d <= dim[(m - 1) as usize]
         }
         if !canonical(&rule.id) {
             return Err("wreck-canon: rule id must be canonical 1..=256 chars".into());
@@ -73,14 +116,35 @@ impl CanonStore {
                 return Err("wreck-canon: forbids_contract must be canonical".into());
             }
         }
-        if rule.statement.trim().is_empty() || rule.statement.len() > 100_000 {
-            return Err("wreck-canon: rule statement must be non-blank, <=100000 chars".into());
+        // Wave89: control chars in statement/authority flow into the
+        // policy reason (log/terminal injection); ordinary newlines
+        // in a statement stay valid.
+        if rule.statement.trim().is_empty()
+            || rule.statement.len() > 100_000
+            || rule
+                .statement
+                .chars()
+                .any(|c| c.is_control() && c != '\n' && c != '\t')
+        {
+            return Err(
+                "wreck-canon: rule statement must be non-blank, <=100000 chars, no controls".into(),
+            );
         }
-        if rule.authority.trim().is_empty() || rule.authority.len() > 100_000 {
-            return Err("wreck-canon: rule authority must be non-blank, <=100000 chars".into());
+        if rule.authority.trim().is_empty()
+            || rule.authority.len() > 100_000
+            || rule.authority.chars().any(|c| c.is_control())
+        {
+            return Err(
+                "wreck-canon: rule authority must be non-blank, <=100000 chars, no controls".into(),
+            );
         }
-        if !canonical(&rule.created) {
-            return Err("wreck-canon: rule created must be canonical 1..=256 chars".into());
+        if !canonical(&rule.created) || !real_date(&rule.created) {
+            return Err("wreck-canon: rule created must be a real YYYY-MM-DD date".into());
+        }
+        // Wave89: patterns without a forbidden contract were silently
+        // dropped by to_policy — the caller believed they applied.
+        if !rule.contract_file_patterns.is_empty() && rule.forbids_contract.is_none() {
+            return Err("wreck-canon: contract_file_patterns require forbids_contract".into());
         }
         let mut seen_patterns = std::collections::HashSet::new();
         if rule.contract_file_patterns.len() > 1000
@@ -88,11 +152,26 @@ impl CanonStore {
                 p.is_empty()
                     || p.len() > 4096
                     || p.trim() != p
-                    || p.chars().any(|c| c.is_control())
+                    || p.chars().any(|c| {
+                        c.is_control()
+                            || matches!(c, '\u{feff}' | '\u{200b}' | '\u{2060}' | '\u{00ad}')
+                    })
                     || !seen_patterns.insert(p.as_str())
             })
         {
             return Err("wreck-canon: contract_file_patterns must be <=1000 non-empty patterns <=4096 chars".into());
+        }
+        // Wave89: branching supersession (two successors of one rule)
+        // leaves two simultaneously active versions — ambiguous
+        // authority. History is a chain, not a fork.
+        if let Some(sup) = &rule.supersedes {
+            if self
+                .rules
+                .values()
+                .any(|r| r.supersedes.as_deref() == Some(sup.as_str()))
+            {
+                return Err(format!("wreck-canon: rule {sup:?} already has a successor"));
+            }
         }
         if self.rules.contains_key(&rule.id) {
             return Err(format!("wreck-canon: duplicate rule id {:?}", rule.id));

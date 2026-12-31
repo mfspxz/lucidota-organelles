@@ -21,9 +21,11 @@ fn manifest() -> OrganelleManifest {
         contracts: vec![Contract {
             op: "validate".to_string(),
             description: "validate value against schema".to_string(),
+            // Wave89: schema was open and `value` undeclared.
             input_schema: serde_json::json!({
                 "type": "object", "required": ["value", "schema"],
-                "properties": {"schema": {"type": "object"}}
+                "additionalProperties": false,
+                "properties": {"value": {}, "schema": {"type": "object"}}
             }),
             mutation_class: None,
             required_capability: None,
@@ -53,6 +55,31 @@ pub fn organelle() -> Arc<dyn Organelle> {
     })
 }
 
+/// Wave89: bounded/masked echo; error lists capped in count and size.
+fn bounded(s: &str) -> String {
+    s.chars()
+        .take(64)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+fn cap_errors(errs: Vec<String>) -> Vec<String> {
+    let total = errs.len();
+    let mut out: Vec<String> = errs
+        .into_iter()
+        .take(100)
+        .map(|e| {
+            e.chars()
+                .take(256)
+                .map(|c| if c.is_control() { '?' } else { c })
+                .collect()
+        })
+        .collect();
+    if total > 100 {
+        out.push(format!("... and {} more errors", total - 100));
+    }
+    out
+}
+
 impl Organelle for JsonValidate {
     fn manifest(&self) -> OrganelleManifest {
         self.manifest.clone()
@@ -66,7 +93,10 @@ impl Organelle for JsonValidate {
         input: Value,
     ) -> Result<Value, OrganelleError> {
         if op != "validate" {
-            return Err(OrganelleError::not_found(format!("unknown op {op}")));
+            return Err(OrganelleError::not_found(format!(
+                "unknown op {}",
+                bounded(op)
+            )));
         }
         // required fields must be present (explicit null value is present);
         // the host gate enforces this too, but direct handle must not
@@ -79,7 +109,7 @@ impl Organelle for JsonValidate {
         // Wave56: unknown top-level fields were silently ignored.
         if let Some(k) = obj.keys().find(|k| *k != "value" && *k != "schema") {
             return Ok(
-                serde_json::json!({"valid": false, "errors": [format!("unknown field \"{k}\"")]}),
+                serde_json::json!({"valid": false, "errors": [format!("unknown field \"{}\"", bounded(k))]}),
             );
         }
         if !obj.contains_key("value") || !obj.contains_key("schema") {
@@ -177,9 +207,11 @@ impl Organelle for JsonValidate {
                 }
             }
             if let Some(enm) = obj.get("enum").and_then(|v| v.as_array()) {
-                let norm: Vec<Value> = enm.iter().map(normalize_numbers).collect();
-                for i in 0..norm.len() {
-                    if norm[i + 1..].contains(&norm[i]) {
+                // Wave89: pairwise duplicate scan was O(n^2) — a
+                // 90k-entry enum took 78s. Hash the normalized form.
+                let mut seen = std::collections::HashSet::new();
+                for e in enm {
+                    if !seen.insert(normalize_numbers(e).to_string()) {
                         errs.push("duplicate enum entry".to_string());
                         break;
                     }
@@ -199,8 +231,22 @@ impl Organelle for JsonValidate {
                 schema_sanity(items, errs);
             }
             if let Some(ap) = obj.get("additionalProperties") {
-                if ap.is_object() {
-                    schema_sanity(ap, errs);
+                // Wave89: mistyped additionalProperties was silently
+                // unenforced, and the manifest probe does not recurse
+                // into its nested schema — validate both here.
+                match ap {
+                    Value::Bool(_) => {}
+                    Value::Object(_) => {
+                        for e in
+                            organelle_manifest::validate_schema_shape(ap, "additionalProperties")
+                        {
+                            errs.push(e.to_string());
+                        }
+                        schema_sanity(ap, errs);
+                    }
+                    _ => errs.push(
+                        "additionalProperties must be a boolean or schema object".to_string(),
+                    ),
                 }
             }
         }
@@ -233,13 +279,91 @@ impl Organelle for JsonValidate {
         }
         schema_sanity(schema, &mut schema_errs);
         if !schema_errs.is_empty() {
-            return Ok(serde_json::json!({"valid": false, "errors": schema_errs}));
+            return Ok(serde_json::json!({"valid": false, "errors": cap_errors(schema_errs)}));
+        }
+        // Wave89: minimum/maximum in the subset validator compare via
+        // f64, so an exact bound beyond 2^53 rounds and a value below
+        // the true minimum passes. Re-check bounds exactly (i128),
+        // adding an error only where the f64 check would have passed.
+        fn exact_i128(v: &Value) -> Option<i128> {
+            let n = v.as_number()?;
+            if let Some(i) = n.as_i64() {
+                return Some(i as i128);
+            }
+            if let Some(u) = n.as_u64() {
+                return Some(u as i128);
+            }
+            let f = n.as_f64()?;
+            if f.is_finite() && f.fract() == 0.0 && f.abs() < 1.7e38 {
+                Some(f as i128)
+            } else {
+                None
+            }
+        }
+        fn exact_bounds(schema: &Value, value: &Value, errs: &mut Vec<String>) {
+            let Some(obj) = schema.as_object() else {
+                return;
+            };
+            for (key, is_min) in [("minimum", true), ("maximum", false)] {
+                if let Some(bound) = obj.get(key) {
+                    if let (Some(b), Some(x)) = (exact_i128(bound), exact_i128(value)) {
+                        let violated = if is_min { x < b } else { x > b };
+                        let f64_passes = match (value.as_f64(), bound.as_f64()) {
+                            (Some(xf), Some(bf)) => {
+                                if is_min {
+                                    xf >= bf
+                                } else {
+                                    xf <= bf
+                                }
+                            }
+                            _ => false,
+                        };
+                        if violated && f64_passes {
+                            errs.push(format!(
+                                "value violates exact {key} bound (beyond f64 precision)"
+                            ));
+                        }
+                    }
+                }
+            }
+            if let (Some(props), Some(map)) = (
+                obj.get("properties").and_then(|v| v.as_object()),
+                value.as_object(),
+            ) {
+                for (k, sub) in props {
+                    if let Some(v) = map.get(k) {
+                        exact_bounds(sub, v, errs);
+                    }
+                }
+            }
+            if let (Some(ap), Some(map)) = (obj.get("additionalProperties"), value.as_object()) {
+                if ap.is_object() {
+                    let props = obj.get("properties").and_then(|v| v.as_object());
+                    for (k, v) in map {
+                        if !props.is_some_and(|p| p.contains_key(k)) {
+                            exact_bounds(ap, v, errs);
+                        }
+                    }
+                }
+            }
+            if let (Some(items), Some(arr)) = (obj.get("items"), value.as_array()) {
+                for v in arr {
+                    exact_bounds(items, v, errs);
+                }
+            }
         }
         let norm_schema = normalize_numbers(schema);
         let norm_value = normalize_numbers(&input["value"]);
-        match organelle_manifest::validate_input_against_schema(&norm_schema, &norm_value) {
-            Ok(()) => Ok(serde_json::json!({"valid": true, "errors": []})),
-            Err(errs) => Ok(serde_json::json!({"valid": false, "errors": errs})),
+        let mut errs =
+            match organelle_manifest::validate_input_against_schema(&norm_schema, &norm_value) {
+                Ok(()) => Vec::new(),
+                Err(errs) => errs,
+            };
+        exact_bounds(schema, &input["value"], &mut errs);
+        if errs.is_empty() {
+            Ok(serde_json::json!({"valid": true, "errors": []}))
+        } else {
+            Ok(serde_json::json!({"valid": false, "errors": cap_errors(errs)}))
         }
     }
 }

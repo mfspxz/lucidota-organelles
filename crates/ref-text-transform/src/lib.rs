@@ -25,8 +25,8 @@ fn manifest() -> OrganelleManifest {
                 "type": "object", "required": ["text", "mode"],
                 "additionalProperties": false,
                 "properties": {
-                    "text": {"type": "string"},
-                    "mode": {"enum": ["upper","lower","reverse","slug","words","lines","trim"]}
+                    "text": {"type": "string", "maxLength": 1000000},
+                    "mode": {"type": "string", "maxLength": 16, "enum": ["upper","lower","reverse","slug","words","lines","trim"]}
                 }
             }),
             mutation_class: None,
@@ -73,7 +73,9 @@ fn count_lines(s: &str) -> usize {
                 n += 1;
                 last_was_terminator = true;
             }
-            '\n' => {
+            // Wave89: Unicode line/paragraph separators and NEL are
+            // line terminators too, not ordinary characters.
+            '\n' | '\u{2028}' | '\u{2029}' | '\u{85}' => {
                 n += 1;
                 last_was_terminator = true;
             }
@@ -98,6 +100,15 @@ fn slug(s: &str) -> String {
         .join("-")
 }
 
+/// Wave89: error echoes are bounded/masked — an unknown op/field/mode
+/// must not reflect megabytes or terminal controls into logs/receipts.
+fn bounded(s: &str) -> String {
+    s.chars()
+        .take(64)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+
 impl Organelle for TextTransform {
     fn manifest(&self) -> OrganelleManifest {
         self.manifest.clone()
@@ -111,7 +122,10 @@ impl Organelle for TextTransform {
         input: Value,
     ) -> Result<Value, OrganelleError> {
         if op != "transform" {
-            return Err(OrganelleError::not_found(format!("unknown op {op}")));
+            return Err(OrganelleError::not_found(format!(
+                "unknown op {}",
+                bounded(op)
+            )));
         }
         // Wave56: unknown/typo'd fields (locale, grapheme, separator...)
         // were silently ignored; the caller believed they applied.
@@ -119,13 +133,29 @@ impl Organelle for TextTransform {
             for k in obj.keys() {
                 if k != "text" && k != "mode" {
                     return Err(OrganelleError::failed(format!(
-                        "unknown field \"{k}\" for op transform"
+                        "unknown field \"{}\" for op transform",
+                        bounded(k)
                     )));
                 }
             }
         }
         // Wave27: direct handle must not silently default missing/mistyped
         // required fields to "" (host schema gate is bypassable direct).
+        // Wave89: mode (scalar) is validated before the text size cap,
+        // so a mistyped/unknown mode is not masked by oversized text.
+        let mode = input
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| OrganelleError::failed("missing string field \"mode\""))?;
+        if !matches!(
+            mode,
+            "upper" | "lower" | "reverse" | "slug" | "words" | "lines" | "trim"
+        ) {
+            return Err(OrganelleError::failed(format!(
+                "unknown mode {}",
+                bounded(mode)
+            )));
+        }
         let text = input
             .get("text")
             .and_then(|v| v.as_str())
@@ -133,10 +163,6 @@ impl Organelle for TextTransform {
         if text.len() > 1_000_000 {
             return Err(OrganelleError::failed("text exceeds 1000000 bytes"));
         }
-        let mode = input
-            .get("mode")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| OrganelleError::failed("missing string field \"mode\""))?;
         let result = match mode {
             "upper" => Value::String(text.to_uppercase()),
             "lower" => Value::String(text.to_lowercase()),
@@ -150,11 +176,16 @@ impl Organelle for TextTransform {
                 })
                 .to_string(),
             ),
-            "words" => Value::from(text.split_whitespace().count() as u64),
+            // Wave89: BOM/ZWSP separate words, agreeing with trim.
+            "words" => Value::from(
+                text.split(|c: char| c.is_whitespace() || c == '\u{feff}' || c == '\u{200b}')
+                    .filter(|w| !w.is_empty())
+                    .count() as u64,
+            ),
             // Wave56: CR and CRLF are line terminators too
             // (str::lines splits on LF / CRLF only).
             "lines" => Value::from(count_lines(text) as u64),
-            _ => return Err(OrganelleError::failed(format!("unknown mode {mode}"))),
+            _ => unreachable!("mode validated above"),
         };
         Ok(serde_json::json!({"mode": mode, "result": result}))
     }

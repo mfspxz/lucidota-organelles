@@ -79,6 +79,7 @@ pub fn sign_verdict(
     role: KeyRole,
     verdict: &GateVerdict,
 ) -> Result<SignedVerdict, ComposeError> {
+    validate_verdict(verdict)?;
     let verdict_json =
         serde_json::to_string(verdict).map_err(|e| ComposeError::Serde(e.to_string()))?;
     if verdict_json.len() > MAX_VERDICT_JSON {
@@ -126,7 +127,7 @@ pub fn verify_signed_verdict(sv: &SignedVerdict) -> Result<GateVerdict, ComposeE
     let sig = Signature::from_bytes(&sig_bytes);
     vk.verify(sv.verdict_json.as_bytes(), &sig)
         .map_err(|_| ComposeError::SignatureInvalid)?;
-    serde_json::from_str(&sv.verdict_json).map_err(|e| ComposeError::Serde(e.to_string()))
+    parse_verdict_strict(&sv.verdict_json)
 }
 
 /// Build an `ExecutionContext` for pt-contracts whose
@@ -203,6 +204,53 @@ fn check_packet(
     Ok(())
 }
 
+/// Wave89: a verdict whose `admitted` contradicts its blockers, or
+/// with an unbounded blocker list, is not a gate record — refuse at
+/// mint and at verify, even under a valid signature.
+fn validate_verdict(v: &GateVerdict) -> Result<(), ComposeError> {
+    if v.admitted != v.blockers.is_empty() {
+        return Err(ComposeError::Serde(
+            "verdict admitted contradicts blockers".into(),
+        ));
+    }
+    if v.blockers.len() > 100 || v.blockers.iter().any(|b| b.len() > 4096) {
+        return Err(ComposeError::Serde(
+            "verdict blockers exceed budget (100 entries / 4096 chars)".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Wave89: signed verdict bytes must be the canonical serialization
+/// of exactly the GateVerdict fields — unknown fields, duplicate
+/// keys (serde last-wins), and non-canonical spacing/order refuse,
+/// even when the signature over those bytes is genuine.
+fn parse_verdict_strict(verdict_json: &str) -> Result<GateVerdict, ComposeError> {
+    let value: serde_json::Value =
+        serde_json::from_str(verdict_json).map_err(|e| ComposeError::Serde(e.to_string()))?;
+    let obj = value
+        .as_object()
+        .ok_or_else(|| ComposeError::Serde("verdict_json must be an object".into()))?;
+    let mut keys: Vec<&str> = obj.keys().map(|k| k.as_str()).collect();
+    keys.sort_unstable();
+    if keys != ["admitted", "blockers", "claim_class", "status_class"] {
+        return Err(ComposeError::Serde(
+            "verdict_json must have exactly the GateVerdict fields".into(),
+        ));
+    }
+    let verdict: GateVerdict =
+        serde_json::from_value(value).map_err(|e| ComposeError::Serde(e.to_string()))?;
+    let canonical =
+        serde_json::to_string(&verdict).map_err(|e| ComposeError::Serde(e.to_string()))?;
+    if canonical != verdict_json {
+        return Err(ComposeError::Serde(
+            "verdict_json is not canonical GateVerdict serialization".into(),
+        ));
+    }
+    validate_verdict(&verdict)?;
+    Ok(verdict)
+}
+
 /// Context a bound verdict is issued for. Every field is inside the
 /// signature; changing any of them invalidates it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -276,7 +324,9 @@ fn validate_binding(binding: &VerdictBinding) -> Result<(), ComposeError> {
         if value.trim().is_empty()
             || value.trim() != value
             || value.len() > 256
-            || value.chars().any(|c| c.is_control())
+            || value.chars().any(|c| {
+                c.is_control() || matches!(c, '\u{feff}' | '\u{200b}' | '\u{2060}' | '\u{00ad}')
+            })
         {
             return Err(ComposeError::Serde(format!(
                 "binding {field} must be canonical, 1..=256 chars"
@@ -297,6 +347,7 @@ pub fn sign_verdict_bound(
     binding: VerdictBinding,
     verdict: &GateVerdict,
 ) -> Result<SignedVerdictBound, ComposeError> {
+    validate_verdict(verdict)?;
     validate_binding(&binding)?;
     let verdict_json =
         serde_json::to_string(verdict).map_err(|e| ComposeError::Serde(e.to_string()))?;
@@ -349,7 +400,7 @@ pub fn verify_signed_verdict_bound(
         &sig,
     )
     .map_err(|_| ComposeError::SignatureInvalid)?;
-    serde_json::from_str(&sv.verdict_json).map_err(|e| ComposeError::Serde(e.to_string()))
+    parse_verdict_strict(&sv.verdict_json)
 }
 
 /// Authenticated bound verification (Wave 3 row 30): the enclosed

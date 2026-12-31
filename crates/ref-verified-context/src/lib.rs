@@ -67,7 +67,28 @@ mod organelle_impl {
                     "required": ["signed_verdict"],
                     "additionalProperties": false,
                     "properties": {
-                        "signed_verdict": {"type": "object"}
+                        "signed_verdict": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "binding": {
+                                    "type": "object", "additionalProperties": false,
+                                    "properties": {
+                                        "purpose": {"type": "string", "maxLength": 256},
+                                        "epoch": {"type": "integer", "minimum": 0},
+                                        "issued_at": {"type": "integer", "minimum": 0},
+                                        "expires_at": {"type": "integer", "minimum": 0},
+                                        "caller": {"type": "string", "maxLength": 256},
+                                        "operation": {"type": "string", "maxLength": 256},
+                                        "state_digest": {"type": "string", "maxLength": 64}
+                                    }
+                                },
+                                "verdict_json": {"type": "string", "maxLength": 1000000},
+                                "signer_role": {"enum": ["Master", "Personal", "Void"]},
+                                "signer_pubkey": {"type": "string", "maxLength": 64},
+                                "signature": {"type": "string", "maxLength": 128}
+                            }
+                        }
                     }
                 }),
                 mutation_class: None,
@@ -154,7 +175,13 @@ mod organelle_impl {
                             if k != "signed_verdict" {
                                 return Err(OrganelleError::new(
                                     "rejected",
-                                    format!("unknown field {k:?}"),
+                                    format!(
+                                        "unknown field {:?}",
+                                        k.chars()
+                                            .take(64)
+                                            .map(|c| if c.is_control() { '?' } else { c })
+                                            .collect::<String>()
+                                    ),
                                 ));
                             }
                         }
@@ -177,9 +204,48 @@ mod organelle_impl {
                             "error": "caller does not match host-enrolled binding caller"
                         }));
                     }
+                    // Wave89: packet budgeted before whole-value
+                    // clone/deserialize; deserialize echoes bounded.
+                    {
+                        let pkt = &input["signed_verdict"];
+                        let mut nodes = 0usize;
+                        let mut string_bytes = 0usize;
+                        let mut stack: Vec<(&Value, usize)> = vec![(pkt, 0)];
+                        while let Some((cur, depth)) = stack.pop() {
+                            nodes += 1;
+                            if nodes > 10_000 || depth > 32 {
+                                return Err(OrganelleError::failed(
+                                    "signed_verdict exceeds budget (10000 nodes / depth 32)",
+                                ));
+                            }
+                            match cur {
+                                Value::Array(a) => stack.extend(a.iter().map(|x| (x, depth + 1))),
+                                Value::Object(m) => {
+                                    for (k, x) in m {
+                                        string_bytes += k.len();
+                                        stack.push((x, depth + 1));
+                                    }
+                                }
+                                Value::String(s) => string_bytes += s.len(),
+                                _ => {}
+                            }
+                            if string_bytes > 1_100_000 {
+                                return Err(OrganelleError::failed(
+                                    "signed_verdict exceeds budget (1100000 string bytes)",
+                                ));
+                            }
+                        }
+                    }
                     let sv: super::SignedVerdictBound =
-                        serde_json::from_value(input["signed_verdict"].clone())
-                            .map_err(|e| OrganelleError::failed(e.to_string()))?;
+                        serde_json::from_value(input["signed_verdict"].clone()).map_err(|e| {
+                            OrganelleError::failed(
+                                e.to_string()
+                                    .chars()
+                                    .take(256)
+                                    .map(|c| if c.is_control() { '?' } else { c })
+                                    .collect::<String>(),
+                            )
+                        })?;
                     match trust.verify(&sv) {
                         Ok(verdict) => Ok(serde_json::json!({
                             "valid": true,
@@ -192,7 +258,13 @@ mod organelle_impl {
                         })),
                     }
                 }
-                _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+                _ => Err(OrganelleError::not_found(format!(
+                    "unknown op {}",
+                    op.chars()
+                        .take(64)
+                        .map(|c| if c.is_control() { '?' } else { c })
+                        .collect::<String>()
+                ))),
             }
         }
     }

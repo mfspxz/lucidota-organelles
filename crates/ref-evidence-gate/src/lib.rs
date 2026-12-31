@@ -35,14 +35,42 @@ pub fn gate_bound(
     status: &str,
     schema_recognized: bool,
 ) -> GateVerdict {
-    let mut v = gate(claim_text, status, schema_recognized);
+    // Wave89: oversized claim text is not fed whole to the regex
+    // lint, and the status echo in blockers is bounded/masked.
+    let claim_capped: String = claim_text.chars().take(100_001).collect();
+    let mut v = gate(&claim_capped, status, schema_recognized);
+    for b in &mut v.blockers {
+        if let Some(rest) = b.strip_prefix("unrecognized_status:") {
+            let echo: String = rest
+                .chars()
+                .take(64)
+                .map(|c| if c.is_control() { '?' } else { c })
+                .collect();
+            *b = format!("unrecognized_status:{echo}");
+        }
+    }
+    if claim_text.len() > 100_000 {
+        v.blockers.push("claim_too_large".into());
+    }
+    if status.len() > 256 {
+        v.blockers.push("status_too_large".into());
+    }
     for (name, value) in [
-        ("missing_claim_id", claim_id),
-        ("missing_scope", scope),
-        ("missing_schema_revision", schema_revision),
+        ("claim_id", claim_id),
+        ("scope", scope),
+        ("schema_revision", schema_revision),
     ] {
         if value.trim().is_empty() {
-            v.blockers.push(name.into());
+            v.blockers.push(format!("missing_{name}"));
+        } else if value.trim() != value
+            || value.len() > 4096
+            || value
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\u{feff}' | '\u{200b}' | '\u{2060}'))
+        {
+            // Wave89: padded/control/invisible/oversized binding
+            // identities would never match the enrolled binding.
+            v.blockers.push(format!("invalid_{name}"));
         }
     }
     v.admitted = v.blockers.is_empty();
@@ -137,12 +165,13 @@ mod organelle_impl {
                 input_schema: serde_json::json!({
                     "type": "object",
                     "required": ["claim", "status", "claim_id", "scope", "schema_revision"],
+                    "additionalProperties": false,
                     "properties": {
-                        "claim": {"type": "string"},
-                        "status": {"type": "string"},
-                        "claim_id": {"type": "string"},
-                        "scope": {"type": "string"},
-                        "schema_revision": {"type": "string"},
+                        "claim": {"type": "string", "maxLength": 100000},
+                        "status": {"type": "string", "maxLength": 256},
+                        "claim_id": {"type": "string", "maxLength": 4096},
+                        "scope": {"type": "string", "maxLength": 4096},
+                        "schema_revision": {"type": "string", "maxLength": 4096},
                         "schema_recognized": {"type": "boolean"}
                     }
                 }),
@@ -186,23 +215,65 @@ mod organelle_impl {
             op: &str,
             input: Value,
         ) -> Result<Value, OrganelleError> {
-            let s = |k: &str| input[k].as_str().unwrap_or("").to_string();
             match op {
                 "gate" => {
+                    // Wave89: unknown/mistyped/missing fields were
+                    // silently defaulted to ""/false (direct handle
+                    // bypasses the host schema gate).
+                    let obj = input
+                        .as_object()
+                        .ok_or_else(|| OrganelleError::failed("gate input must be an object"))?;
+                    for k in obj.keys() {
+                        if !matches!(
+                            k.as_str(),
+                            "claim"
+                                | "status"
+                                | "claim_id"
+                                | "scope"
+                                | "schema_revision"
+                                | "schema_recognized"
+                        ) {
+                            let echo: String = k
+                                .chars()
+                                .take(64)
+                                .map(|c| if c.is_control() { '?' } else { c })
+                                .collect();
+                            return Err(OrganelleError::failed(format!(
+                                "unknown field \"{echo}\" for op gate"
+                            )));
+                        }
+                    }
+                    let s = |k: &str| -> Result<String, OrganelleError> {
+                        input[k].as_str().map(|v| v.to_string()).ok_or_else(|| {
+                            OrganelleError::failed(format!("missing string field \"{k}\""))
+                        })
+                    };
+                    let schema_recognized = match input.get("schema_recognized") {
+                        None => false,
+                        Some(v) => v.as_bool().ok_or_else(|| {
+                            OrganelleError::failed("schema_recognized must be a boolean")
+                        })?,
+                    };
                     // Fail closed: absent schema_recognized is NOT
                     // recognized (was unwrap_or(true) — caller-asserted).
                     let verdict = super::gate_bound(
-                        &s("claim_id"),
-                        &s("scope"),
-                        &s("schema_revision"),
-                        &s("claim"),
-                        &s("status"),
-                        input["schema_recognized"].as_bool().unwrap_or(false),
+                        &s("claim_id")?,
+                        &s("scope")?,
+                        &s("schema_revision")?,
+                        &s("claim")?,
+                        &s("status")?,
+                        schema_recognized,
                     );
                     Ok(serde_json::to_value(&verdict)
                         .map_err(|e| OrganelleError::failed(e.to_string()))?)
                 }
-                _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+                _ => Err(OrganelleError::not_found(format!(
+                    "unknown op {}",
+                    op.chars()
+                        .take(64)
+                        .map(|c| if c.is_control() { '?' } else { c })
+                        .collect::<String>()
+                ))),
             }
         }
     }
