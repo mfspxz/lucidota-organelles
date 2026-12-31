@@ -31,17 +31,50 @@ fn str_in(v: &Value, key: &str) -> Result<String, OrganelleError> {
 }
 
 /// Wave28: name-like fields were unbounded and empty names accepted.
+/// Wave92: schema maxLength counts characters; handler counted bytes,
+/// rejecting schema-valid multibyte names/content.
 fn str_in_capped(v: &Value, key: &str, min: usize, max: usize) -> Result<String, OrganelleError> {
     let s = v
         .get(key)
         .and_then(|x| x.as_str())
         .ok_or_else(|| OrganelleError::failed(format!("missing string field {key:?}")))?;
-    if s.len() < min || s.len() > max {
+    let n = s.chars().count();
+    if n < min || n > max {
         return Err(failed(format!(
-            "field {key:?} length must be {min}..={max} bytes"
+            "field {key:?} length must be {min}..={max} chars"
         )));
     }
     Ok(s.to_string())
+}
+
+/// Wave92: format/bidi/separator chars are not char::is_control.
+fn is_format_char(c: char) -> bool {
+    matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+        | '\u{2028}' | '\u{2029}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+}
+/// Wave92: op/field/name echoes were unbounded with control/bidi.
+fn bounded(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_format_char(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('…');
+    }
+    out
+}
+fn canonical_text(s: &str, max: usize) -> bool {
+    !s.trim().is_empty()
+        && s.trim() == s
+        && s.chars().count() <= max
+        && !s.chars().any(|c| c.is_control() || is_format_char(c))
 }
 
 const MAX_FILES: usize = 1000;
@@ -77,7 +110,7 @@ fn valid_rel_path(path: &str) -> bool {
 /// non-blank, unpadded, no control chars. Internal spaces preserved.
 fn canonical_name(v: &Value, key: &str) -> Result<String, OrganelleError> {
     let s = str_in(v, key)?;
-    if s.trim() != s || s.trim().is_empty() || s.chars().any(char::is_control) {
+    if !canonical_text(&s, 256) {
         return Err(failed(format!("field {key:?} must be canonical")));
     }
     Ok(s)
@@ -90,7 +123,7 @@ fn check_fields(v: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| failed("input must be object".to_string()))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(failed(format!("unknown field {k:?}")));
+            return Err(failed(format!("unknown field {:?}", bounded(k))));
         }
     }
     Ok(())
@@ -99,11 +132,48 @@ fn check_fields(v: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
 fn valid_fork_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 256
-        && name != "."
-        && name != ".."
+        && name != "HEAD"
+        && !name.starts_with(['-', '.'])
+        && !name.ends_with('.')
+        && !name.contains("..")
+        && !name.ends_with(".lock")
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// Wave92: scope values were never validated (traversal paths, padded
+/// ids, duplicates reached the diff view / merge claim).
+fn validate_scope(scope: &[ScopeItem]) -> Result<(), OrganelleError> {
+    if scope.len() > 1000 {
+        return Err(failed("scope capped at 1000 items".to_string()));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for item in scope {
+        let (kind, value) = match item {
+            ScopeItem::File { path } => ("file", path),
+            ScopeItem::Symbol { name } => ("symbol", name),
+            ScopeItem::Contract { id } => ("contract", id),
+        };
+        let ok = if kind == "file" {
+            valid_rel_path(value)
+        } else {
+            canonical_text(value, 256)
+        };
+        if !ok {
+            return Err(failed(format!(
+                "scope {kind} value invalid: {:?}",
+                bounded(value)
+            )));
+        }
+        if !seen.insert((kind, value.clone())) {
+            return Err(failed(format!(
+                "scope duplicate {kind} {:?}",
+                bounded(value)
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn failed(s: String) -> OrganelleError {
@@ -115,7 +185,9 @@ fn contract(op: &str, description: &str, schema: Value) -> Contract {
         op: op.to_string(),
         description: description.to_string(),
         input_schema: schema,
-        mutation_class: None,
+        // Wave92: explicit ReadOnly; None inherited the Write
+        // authority and failed manifest validation (capability gate).
+        mutation_class: Some(MutationClass::ReadOnly),
         required_capability: None,
     }
 }
@@ -175,10 +247,11 @@ fn parse_files(v: &Value) -> Result<Vec<(String, String)>, OrganelleError> {
         let path = str_in_capped(f, "path", 1, 4096)?;
         let content = str_in_capped(f, "content", 0, MAX_FILE_BYTES)?;
         if !valid_rel_path(&path) {
-            return Err(failed(format!("invalid file path {path:?}")));
+            return Err(failed(format!("invalid file path {:?}", bounded(&path))));
         }
-        if !seen.insert(path.clone()) {
-            return Err(failed(format!("duplicate file path {path:?}")));
+        // Wave92: case-insensitive duplicates collide on checkout.
+        if !seen.insert(path.to_ascii_lowercase()) {
+            return Err(failed(format!("duplicate file path {:?}", bounded(&path))));
         }
         total += content.len();
         if total > MAX_TOTAL_FILE_BYTES {
@@ -214,7 +287,8 @@ fn manifest_base(
         description: description.to_string(),
         contracts,
         authority: Authority {
-            mutation_class: MutationClass::ReadOnly,
+            // Wave92: authority claimed ReadOnly over Write contracts.
+            mutation_class: MutationClass::Write,
             declared_valence: valence,
             required_capability: None,
             granted_capabilities: vec![],
@@ -364,6 +438,8 @@ pub struct PortsOrganelle {
     seal_key: Option<[u8; 32]>,
     /// decision_hashes of verdict tokens already consumed (single-use).
     consumed_verdicts: Mutex<std::collections::HashSet<String>>,
+    /// Wave92: distinct repos tracked for token custody (flood cap).
+    repos: Mutex<std::collections::HashSet<String>>,
 }
 
 /// Legacy constructor without a seal key: workspace_merge fails
@@ -375,6 +451,7 @@ pub fn ports_organelle() -> Arc<dyn Organelle> {
         custodian: TokenCustodian::new(EphemeralMinter, 3600, 300),
         seal_key: None,
         consumed_verdicts: Mutex::new(std::collections::HashSet::new()),
+        repos: Mutex::new(std::collections::HashSet::new()),
     })
 }
 
@@ -388,6 +465,7 @@ pub fn ports_organelle_with_key(key: [u8; 32]) -> Arc<dyn Organelle> {
         custodian: TokenCustodian::new(EphemeralMinter, 3600, 300),
         seal_key: Some(key),
         consumed_verdicts: Mutex::new(std::collections::HashSet::new()),
+        repos: Mutex::new(std::collections::HashSet::new()),
     })
 }
 
@@ -418,6 +496,27 @@ impl PortsOrganelle {
                 "workspace_merge denied: malformed verdict_token: {e}"
             ))
         })?;
+        // Wave92: Accept verdict with failed policy / conflicts, or a
+        // Rejected/Merged claim, still merged.
+        if !token.policy.pass {
+            return Err(failed(
+                "workspace_merge denied: verdict policy did not pass".to_string(),
+            ));
+        }
+        if !token.conflicts.is_empty() {
+            return Err(failed(
+                "workspace_merge denied: verdict carries conflicts".to_string(),
+            ));
+        }
+        if matches!(
+            claim.status,
+            wreck_protocol::ChangeStatus::Rejected | wreck_protocol::ChangeStatus::Merged
+        ) {
+            return Err(failed(format!(
+                "workspace_merge denied: claim status {:?} is terminal",
+                claim.status
+            )));
+        }
         if token.verdict != Verdict::Accept {
             return Err(failed(format!(
                 "workspace_merge denied: verdict is not Accept ({:?})",
@@ -462,7 +561,7 @@ impl PortsOrganelle {
         let mut consumed = self
             .consumed_verdicts
             .lock()
-            .map_err(|_| failed("verdict lock poisoned".to_string()))?;
+            .unwrap_or_else(|e| e.into_inner());
         if consumed.len() >= 100_000 && !consumed.contains(&token.decision_hash) {
             return Err(failed(
                 "workspace_merge denied: consumed-verdict registry full".to_string(),
@@ -480,14 +579,24 @@ impl PortsOrganelle {
     where
         F: FnOnce(&mut Workspace) -> Result<T, String>,
     {
-        let mut map = self
-            .workspaces
-            .lock()
-            .map_err(|_| failed("workspace lock poisoned".to_string()))?;
+        // Wave92: poisoned lock failed every later call forever.
+        let mut map = self.workspaces.lock().unwrap_or_else(|e| e.into_inner());
         let w = map
             .get_mut(ws)
-            .ok_or_else(|| failed(format!("unknown workspace {ws:?}")))?;
+            .ok_or_else(|| failed(format!("unknown workspace {:?}", bounded(ws))))?;
         f(w).map_err(failed)
+    }
+
+    /// Wave92: token custody maps grew without bound per distinct repo.
+    fn track_repo(&self, repo: &str) -> Result<(), OrganelleError> {
+        let mut repos = self.repos.lock().unwrap_or_else(|e| e.into_inner());
+        if !repos.contains(repo) {
+            if repos.len() >= 1024 {
+                return Err(failed("token repo cap reached (1024)".to_string()));
+            }
+            repos.insert(repo.to_string());
+        }
+        Ok(())
     }
 }
 
@@ -516,12 +625,12 @@ impl Organelle for PortsOrganelle {
                 // old TempDir = deleting the old workspace). Check under
                 // the lock and hold it across init so concurrent inits
                 // cannot both pass.
-                let mut map = self
-                    .workspaces
-                    .lock()
-                    .map_err(|_| failed("workspace lock poisoned".to_string()))?;
+                let mut map = self.workspaces.lock().unwrap_or_else(|e| e.into_inner());
                 if map.contains_key(&ws) {
-                    return Err(failed(format!("workspace {ws:?} already exists")));
+                    return Err(failed(format!(
+                        "workspace {:?} already exists",
+                        bounded(&ws)
+                    )));
                 }
                 if map.len() >= MAX_WORKSPACES {
                     return Err(failed(format!("workspace cap reached ({MAX_WORKSPACES})")));
@@ -593,6 +702,12 @@ impl Organelle for PortsOrganelle {
                 let scope: Vec<ScopeItem> = match input.get("scope") {
                     None => Vec::new(),
                     Some(v) => {
+                        // Wave92: count cap before cloning/parsing.
+                        if let Some(items) = v.as_array() {
+                            if items.len() > 1000 {
+                                return Err(failed("scope capped at 1000 items".to_string()));
+                            }
+                        }
                         // Wave59: unknown scope-item fields were
                         // silently ignored by serde.
                         if let Some(items) = v.as_array() {
@@ -609,9 +724,7 @@ impl Organelle for PortsOrganelle {
                         }
                         let parsed: Vec<ScopeItem> = serde_json::from_value(v.clone())
                             .map_err(|e| failed(format!("invalid scope: {e}")))?;
-                        if parsed.len() > 1000 {
-                            return Err(failed("scope capped at 1000 items".to_string()));
-                        }
+                        validate_scope(&parsed)?;
                         parsed
                     }
                 };
@@ -638,6 +751,29 @@ impl Organelle for PortsOrganelle {
                         .get("claim")
                         .ok_or_else(|| failed("missing claim".to_string()))?,
                 )?;
+                // Wave92: deserialized claim bypassed propose()
+                // validation (padded ids, traversal scope, unbounded
+                // claims/evidence/dependencies).
+                let claim_ok = ChangeClaim::validate_change_id(&claim.change_id).is_ok()
+                    && canonical_text(&claim.agent_id, 256)
+                    && canonical_text(&claim.task_id, 256)
+                    && !claim.intent.trim().is_empty()
+                    && claim.intent.chars().count() <= 4096
+                    && !claim
+                        .intent
+                        .chars()
+                        .any(|c| (c.is_control() && c != '\n' && c != '\t') || is_format_char(c))
+                    && claim.claims.len() <= 1000
+                    && claim.evidence.len() <= 1000
+                    && claim.dependencies.len() <= 1000
+                    && claim.dependencies.iter().all(|d| canonical_text(d, 256));
+                if !claim_ok {
+                    return Err(failed(
+                        "claim invalid: fields fail boundary validation".to_string(),
+                    ));
+                }
+                validate_scope(&claim.scope)
+                    .map_err(|e| failed(format!("claim invalid: {}", e.message)))?;
                 self.verify_verdict_token(&claim, &input)?;
                 self.ws_mut(&ws, |w| {
                     let port = LocalMergePort {
@@ -650,18 +786,19 @@ impl Organelle for PortsOrganelle {
             }
             "token_for" => {
                 check_fields(&input, &["repo"])?;
-                let t = self
-                    .custodian
-                    .token_for(&canonical_name(&input, "repo")?)
-                    .map_err(failed)?;
-                Ok(serde_json::json!({"token_prefix": &t[..8.min(t.len())], "len": t.len()}))
+                let repo = canonical_name(&input, "repo")?;
+                self.track_repo(&repo)?;
+                let t = self.custodian.token_for(&repo).map_err(failed)?;
+                // Wave92: first 8 chars of live token plaintext leaked.
+                Ok(serde_json::json!({"len": t.len()}))
             }
             "token_adjudicate" => {
                 check_fields(&input, &["repo", "presented"])?;
-                let a = self.custodian.adjudicate(
-                    &canonical_name(&input, "repo")?,
-                    &str_in_capped(&input, "presented", 0, 4096)?,
-                );
+                let repo = canonical_name(&input, "repo")?;
+                self.track_repo(&repo)?;
+                let a = self
+                    .custodian
+                    .adjudicate(&repo, &str_in_capped(&input, "presented", 0, 4096)?);
                 let s = match a {
                     Adjudication::Superseded => "superseded",
                     Adjudication::Current => "current",
@@ -670,12 +807,15 @@ impl Organelle for PortsOrganelle {
             }
             "token_revoke" => {
                 check_fields(&input, &["repo"])?;
-                self.custodian
-                    .revoke(&canonical_name(&input, "repo")?)
-                    .map_err(failed)?;
+                let repo = canonical_name(&input, "repo")?;
+                self.track_repo(&repo)?;
+                self.custodian.revoke(&repo).map_err(failed)?;
                 Ok(serde_json::json!({"revoked": true}))
             }
-            _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+            _ => Err(OrganelleError::not_found(format!(
+                "unknown op {}",
+                bounded(op)
+            ))),
         }
     }
 }

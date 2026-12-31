@@ -74,9 +74,32 @@ use std::sync::Arc;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodeError(pub String);
 
+/// Wave92: op/field echoes and pub-field DecodeError Display were
+/// unbounded with control/bidi chars.
+fn bounded(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                    | '\u{2028}' | '\u{2029}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+            {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('…');
+    }
+    out
+}
+
 impl fmt::Display for DecodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "gtfs-rt-decode: {}", self.0)
+        write!(f, "gtfs-rt-decode: {}", bounded(&self.0))
     }
 }
 
@@ -183,8 +206,18 @@ fn parse_fields(buf: &[u8]) -> Result<FieldMap, DecodeError> {
 /// The JS parses every occurrence even when only the first is
 /// used, so parse errors anywhere in the list propagate here too.
 fn subs(m: &FieldMap, n: u128) -> Result<Vec<FieldMap>, DecodeError> {
+    // Wave92: every occurrence was parsed without bound (duplicate
+    // submessages, alert routes/periods output amplification). Count
+    // before parsing. Entities use their own larger cap below.
     let mut out = Vec::new();
     if let Some(entries) = m.get(&n) {
+        let count = entries
+            .iter()
+            .filter(|e| matches!(e, Entry::Bytes(_)))
+            .count();
+        if count > 10_000 {
+            return Err(err("too many occurrences (cap 10000)"));
+        }
         for e in entries {
             if let Entry::Bytes(b) = e {
                 out.push(parse_fields(b)?);
@@ -316,8 +349,29 @@ fn parse_position(m: Option<&FieldMap>) -> Position {
 fn feed_ts(root: &FieldMap) -> Result<Option<f64>, DecodeError> {
     match sub(root, 1)? {
         None => Ok(None),
-        Some(header) => Ok(get_num(&header, 3)),
+        Some(header) => {
+            // Wave92: a DIFFERENTIAL feed decoded as a full snapshot.
+            match get_num(&header, 2) {
+                None | Some(0.0) => Ok(get_num(&header, 3)),
+                Some(1.0) => Err(err("differential feed is not a full snapshot")),
+                Some(_) => Err(err("unknown incrementality value")),
+            }
+        }
     }
+}
+
+/// Wave92: is_deleted entities were emitted as live records.
+fn is_deleted(ent: &FieldMap) -> bool {
+    matches!(get_num(ent, 2), Some(v) if v != 0.0)
+}
+
+/// Wave92: organelle capped payload at 8MiB; direct decode had no cap.
+const MAX_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
+fn check_payload(buf: &[u8]) -> Result<(), DecodeError> {
+    if buf.len() > MAX_PAYLOAD_BYTES {
+        return Err(err("payload exceeds 8MiB cap"));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -351,19 +405,35 @@ pub struct VehiclesFeed {
 /// full output struct; unbounded counts amplify input into output.
 const MAX_ENTITIES: usize = 100_000;
 fn entities(root: &FieldMap) -> Result<Vec<FieldMap>, DecodeError> {
-    let ents = subs(root, 2)?;
-    if ents.len() > MAX_ENTITIES {
-        return Err(err("too many entities (cap 100000)"));
+    // Wave92: cap counted after parsing every entity submessage.
+    let mut out = Vec::new();
+    if let Some(entries) = root.get(&2) {
+        let count = entries
+            .iter()
+            .filter(|e| matches!(e, Entry::Bytes(_)))
+            .count();
+        if count > MAX_ENTITIES {
+            return Err(err("too many entities (cap 100000)"));
+        }
+        for e in entries {
+            if let Entry::Bytes(b) = e {
+                out.push(parse_fields(b)?);
+            }
+        }
     }
-    Ok(ents)
+    Ok(out)
 }
 
 /// Transcription of the JS `decodeVehicles`.
 pub fn decode_vehicles(buf: &[u8]) -> Result<VehiclesFeed, DecodeError> {
+    check_payload(buf)?;
     let root = parse_fields(buf)?;
     let ts = feed_ts(&root)?;
     let mut vehicles = Vec::new();
     for ent in entities(&root)? {
+        if is_deleted(&ent) {
+            continue;
+        }
         let vp = match sub(&ent, 4)? {
             None => continue,
             Some(v) => v,
@@ -414,10 +484,14 @@ pub struct TripsFeed {
 
 /// Transcription of the JS `decodeTrips`.
 pub fn decode_trips(buf: &[u8]) -> Result<TripsFeed, DecodeError> {
+    check_payload(buf)?;
     let root = parse_fields(buf)?;
     let ts = feed_ts(&root)?;
     let mut trips = Vec::new();
     for ent in entities(&root)? {
+        if is_deleted(&ent) {
+            continue;
+        }
         let tu = match sub(&ent, 3)? {
             None => continue,
             Some(v) => v,
@@ -472,10 +546,14 @@ fn translated_text(m: Option<&FieldMap>) -> Result<Option<String>, DecodeError> 
 
 /// Transcription of the JS `decodeAlerts`.
 pub fn decode_alerts(buf: &[u8]) -> Result<AlertsFeed, DecodeError> {
+    check_payload(buf)?;
     let root = parse_fields(buf)?;
     let ts = feed_ts(&root)?;
     let mut alerts = Vec::new();
     for ent in entities(&root)? {
+        if is_deleted(&ent) {
+            continue;
+        }
         let al = match sub(&ent, 5)? {
             None => continue,
             Some(v) => v,
@@ -908,7 +986,10 @@ impl Organelle for GtfsRtDecode {
         // validation masks it as rejected; unknown fields were
         // silently ignored; payload size was unbounded.
         if !["decode_vehicles", "decode_trips", "decode_alerts"].contains(&op) {
-            return Err(OrganelleError::not_found(format!("unknown op {op}")));
+            return Err(OrganelleError::not_found(format!(
+                "unknown op {}",
+                bounded(op)
+            )));
         }
         let obj = input
             .as_object()
@@ -917,7 +998,7 @@ impl Organelle for GtfsRtDecode {
             if k != "bytes_hex" {
                 return Err(OrganelleError::new(
                     "rejected",
-                    format!("unknown field {k:?}"),
+                    format!("unknown field {:?}", bounded(k)),
                 ));
             }
         }
@@ -937,7 +1018,10 @@ impl Organelle for GtfsRtDecode {
             "decode_vehicles" => Ok(decode_vehicles(&buf).map_err(rejected)?.to_value()),
             "decode_trips" => Ok(decode_trips(&buf).map_err(rejected)?.to_value()),
             "decode_alerts" => Ok(decode_alerts(&buf).map_err(rejected)?.to_value()),
-            _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+            _ => Err(OrganelleError::not_found(format!(
+                "unknown op {}",
+                bounded(op)
+            ))),
         }
     }
 }

@@ -16,6 +16,24 @@ use crate::docforge::{compile_manual, CompiledManual};
 fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
+/// Wave92: op/field/format/id echoes were unbounded with control/bidi.
+fn bounded(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || crate::docforge::is_format_char(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('…');
+    }
+    out
+}
 fn compile(input: &Value) -> Result<CompiledManual, OrganelleError> {
     let markdown = input["markdown"]
         .as_str()
@@ -50,13 +68,20 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "search" => &["markdown", "title", "version", "query"],
         "render" => &["markdown", "title", "version", "format"],
         "set_diff" => &["before", "after"],
-        _ => return Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => {
+            return Err(OrganelleError::not_found(format!(
+                "unknown op {}",
+                bounded(op)
+            )))
+        }
     };
-    if let Some(obj) = input.as_object() {
-        for k in obj.keys() {
-            if !allowed.contains(&k.as_str()) {
-                return Err(err(format!("unknown field \"{k}\"")));
-            }
+    // Wave92: non-object input was masked as a missing-field error.
+    let obj = input
+        .as_object()
+        .ok_or_else(|| err("input must be object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(err(format!("unknown field \"{}\"", bounded(k))));
         }
     }
     match op {
@@ -77,7 +102,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let id = input["id"].as_str().ok_or_else(|| err("id required"))?;
             match m.lookup(id) {
                 Some(s) => Ok(serde_json::to_value(s).map_err(|e| err(e.to_string()))?),
-                None => Err(OrganelleError::not_found(format!("no section {id}"))),
+                None => Err(OrganelleError::not_found(format!(
+                    "no section {}",
+                    bounded(id)
+                ))),
             }
         }
         "search" => {
@@ -85,6 +113,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let query = input["query"]
                 .as_str()
                 .ok_or_else(|| err("query required"))?;
+            if query.chars().count() > 4096 {
+                return Err(err("query capped at 4096 chars"));
+            }
             let all = m.search(query);
             let total = all.len();
             let hits: Vec<Value> = all
@@ -105,7 +136,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "llms_txt" => m.render_llms_txt(),
                 "machine_graph_json" => m.render_machine_graph_json(),
                 "human_html" => m.render_human_html(),
-                other => return Err(err(format!("unknown format {other}"))),
+                other => return Err(err(format!("unknown format {}", bounded(other)))),
             };
             Ok(json!({"format": format, "body": body}))
         }
@@ -119,21 +150,41 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 }
                 // Non-string elements were silently dropped, corrupting
                 // the diff; reject them (wave28).
+                // Wave92: padded/invisible/control elements minted
+                // lookalike identities; no total budget (4096 x 4096).
+                let mut total = 0usize;
                 a.iter()
                     .map(|v| {
-                        v.as_str()
-                            .filter(|s| s.len() <= 4096)
-                            .map(str::to_string)
-                            .ok_or_else(|| {
-                                err(format!("{k} elements must be strings <=4096 bytes"))
-                            })
+                        let s = v.as_str().filter(|s| {
+                            !s.is_empty()
+                                && s.len() <= 4096
+                                && s.trim() == *s
+                                && !s
+                                    .chars()
+                                    .any(|c| c.is_control() || crate::docforge::is_format_char(c))
+                        });
+                        match s {
+                            Some(s) => {
+                                total += s.len();
+                                if total > 1_048_576 {
+                                    return Err(err(format!("{k} total capped at 1MiB")));
+                                }
+                                Ok(s.to_string())
+                            }
+                            None => Err(err(format!(
+                                "{k} elements must be canonical strings <=4096 bytes"
+                            ))),
+                        }
                     })
                     .collect()
             };
             let (added, removed) = crate::deterministic_set_diff(&strs("before")?, &strs("after")?);
             Ok(json!({"added": added, "removed": removed}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            bounded(op)
+        ))),
     }
 }
 

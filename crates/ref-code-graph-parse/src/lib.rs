@@ -132,14 +132,42 @@ pub enum ParseError {
     },
 }
 
+/// Wave92: echoes (op/field/path/message) were unbounded.
+fn bounded(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                    | '\u{2028}' | '\u{2029}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+            {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('…');
+    }
+    out
+}
+
 impl std::fmt::Display for ParseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ParseError::Config(m) => write!(f, "config: {m}"),
+            ParseError::Config(m) => write!(f, "config: {}", bounded(m)),
             ParseError::TooLarge { path, bytes, max } => {
-                write!(f, "{path}: {bytes} bytes exceeds max_file_bytes {max}")
+                write!(
+                    f,
+                    "{}: {bytes} bytes exceeds max_file_bytes {max}",
+                    bounded(path)
+                )
             }
-            ParseError::Syntax { path, message } => write!(f, "{path}: {message}"),
+            ParseError::Syntax { path, message } => {
+                write!(f, "{}: {}", bounded(path), bounded(message))
+            }
         }
     }
 }
@@ -211,47 +239,73 @@ struct FnSpan {
     end: u32,
 }
 
+fn item_start(attrs: &[syn::Attribute], vis: &syn::Visibility, fallback: u32) -> u32 {
+    // Wave92: attribute/visibility lines are part of the item; spans
+    // started at the fn token, so ranges there matched nothing.
+    let mut start = fallback;
+    for a in attrs {
+        start = start.min(a.span().start().line as u32);
+    }
+    if !matches!(vis, syn::Visibility::Inherited) {
+        start = start.min(vis.span().start().line as u32);
+    }
+    start
+}
+
 fn collect_fn_spans(items: &[syn::Item], out: &mut Vec<FnSpan>) {
-    for item in items {
-        match item {
-            syn::Item::Fn(f) => out.push(FnSpan {
-                name: f.sig.ident.to_string(),
-                start: f.sig.fn_token.span().start().line as u32,
-                end: f.block.span().end().line as u32,
-            }),
-            syn::Item::Mod(m) => {
-                if let Some((_, items)) = &m.content {
-                    collect_fn_spans(items, out);
-                }
-            }
-            syn::Item::Impl(imp) => {
-                for it in &imp.items {
-                    if let syn::ImplItem::Fn(m) = it {
-                        out.push(FnSpan {
-                            name: m.sig.ident.to_string(),
-                            start: m.sig.fn_token.span().start().line as u32,
-                            end: m.block.span().end().line as u32,
-                        });
+    // Iterative: deep module nesting recursed without bound.
+    let mut stack: Vec<&[syn::Item]> = vec![items];
+    while let Some(items) = stack.pop() {
+        for item in items {
+            match item {
+                syn::Item::Fn(f) => out.push(FnSpan {
+                    name: f.sig.ident.to_string(),
+                    start: item_start(&f.attrs, &f.vis, f.sig.fn_token.span().start().line as u32),
+                    end: f.block.span().end().line as u32,
+                }),
+                syn::Item::Mod(m) => {
+                    if let Some((_, items)) = &m.content {
+                        stack.push(items);
                     }
                 }
-            }
-            syn::Item::Trait(t) => {
-                for it in &t.items {
-                    if let syn::TraitItem::Fn(m) = it {
-                        let end = m
-                            .default
-                            .as_ref()
-                            .map(|b| b.span().end().line as u32)
-                            .unwrap_or_else(|| m.sig.fn_token.span().end().line as u32);
-                        out.push(FnSpan {
-                            name: m.sig.ident.to_string(),
-                            start: m.sig.fn_token.span().start().line as u32,
-                            end,
-                        });
+                syn::Item::Impl(imp) => {
+                    for it in &imp.items {
+                        if let syn::ImplItem::Fn(m) = it {
+                            out.push(FnSpan {
+                                name: m.sig.ident.to_string(),
+                                start: item_start(
+                                    &m.attrs,
+                                    &m.vis,
+                                    m.sig.fn_token.span().start().line as u32,
+                                ),
+                                end: m.block.span().end().line as u32,
+                            });
+                        }
                     }
                 }
+                syn::Item::Trait(t) => {
+                    for it in &t.items {
+                        if let syn::TraitItem::Fn(m) = it {
+                            // Wave92: default-body end was the fn token.
+                            let end = m
+                                .default
+                                .as_ref()
+                                .map(|b| b.span().end().line as u32)
+                                .unwrap_or_else(|| m.sig.span().end().line as u32);
+                            out.push(FnSpan {
+                                name: m.sig.ident.to_string(),
+                                start: item_start(
+                                    &m.attrs,
+                                    &syn::Visibility::Inherited,
+                                    m.sig.fn_token.span().start().line as u32,
+                                ),
+                                end,
+                            });
+                        }
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
 }
@@ -262,15 +316,34 @@ fn collect_fn_spans(items: &[syn::Item], out: &mut Vec<FnSpan>) {
 /// original (which matched free functions, impl methods and trait
 /// methods alike, all being `function_item`s in the Rust grammar).
 pub fn enclosing_functions(source: &str, ranges: &[(u32, u32)]) -> Vec<String> {
+    // Wave92: direct API had no source cap, inverted ranges matched
+    // spanning functions, and spans x ranges was quadratic.
+    if source.len() > MAX_FILE_BYTES {
+        return vec![];
+    }
     let file = match syn::parse_file(source) {
         Ok(f) => f,
         Err(_) => return vec![],
     };
     let mut spans = vec![];
     collect_fn_spans(&file.items, &mut spans);
+    let mut iv: Vec<(u32, u32)> = ranges.iter().copied().filter(|(a, b)| a <= b).collect();
+    iv.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(iv.len());
+    for (a, b) in iv {
+        match merged.last_mut() {
+            Some((_, last_b)) if a <= last_b.saturating_add(1) => {
+                *last_b = (*last_b).max(b);
+            }
+            _ => merged.push((a, b)),
+        }
+    }
     let mut out: Vec<String> = spans
         .iter()
-        .filter(|s| ranges.iter().any(|(a, b)| *a <= s.end && s.start <= *b))
+        .filter(|s| {
+            let i = merged.partition_point(|(a, _)| *a <= s.end);
+            i > 0 && s.start <= merged[i - 1].1
+        })
         .map(|s| s.name.clone())
         .collect();
     out.sort();
@@ -304,6 +377,7 @@ struct FnTypes {
 
 struct CallSite {
     caller_id: String,
+    module_path: String,
     /// Full path text for ExprCall; bare method name for method calls.
     callee_path: String,
     callee_name: String,
@@ -355,7 +429,12 @@ impl<'a> Collector<'a> {
             start_line: start,
             end_line: end,
         };
-        self.out.by_qualified.insert(qualified, id.clone());
+        // Wave92: by_qualified held every kind, so a struct overwrote
+        // a same-named fn (type/value namespaces) and calls resolved
+        // Proven to the struct node.
+        if kind == "function" || kind == "method" {
+            self.out.by_qualified.insert(qualified, id.clone());
+        }
         if kind == "function" || kind == "method" {
             self.out
                 .fn_by_name
@@ -402,6 +481,7 @@ impl<'a> Collector<'a> {
                     if self.cfg.has(Layer::CallGraph) {
                         let mut v = CallVisitor {
                             caller_id: id,
+                            module_path: self.module_path(),
                             file: self.file.path.clone(),
                             calls: vec![],
                         };
@@ -503,12 +583,27 @@ impl<'a> Collector<'a> {
                 }
                 syn::Item::Impl(imp) => {
                     let self_ty = type_text(&imp.self_ty);
-                    let owner = self_ty
-                        .split(['<', ' ', '&'])
-                        .next_back()
-                        .unwrap_or(&self_ty)
-                        .trim()
-                        .to_string();
+                    // Wave92: splitting type text made impl<T> Foo<T>
+                    // methods owned by ">" and colliding.
+                    fn owner_name(ty: &syn::Type) -> String {
+                        match ty {
+                            syn::Type::Path(p) => p
+                                .path
+                                .segments
+                                .last()
+                                .map(|seg| seg.ident.to_string())
+                                .unwrap_or_else(|| type_text(ty)),
+                            syn::Type::Reference(r) => owner_name(&r.elem),
+                            syn::Type::Paren(p) => owner_name(&p.elem),
+                            syn::Type::Group(g) => owner_name(&g.elem),
+                            syn::Type::Ptr(p) => owner_name(&p.elem),
+                            syn::Type::Tuple(t) => {
+                                t.elems.iter().map(owner_name).collect::<Vec<_>>().join("_")
+                            }
+                            other => type_text(other).replace(' ', ""),
+                        }
+                    }
+                    let owner = owner_name(&imp.self_ty);
                     let trait_path = imp.trait_.as_ref().map(|(_, p, _)| path_text(p));
                     for it in &imp.items {
                         if let syn::ImplItem::Fn(m) = it {
@@ -533,6 +628,7 @@ impl<'a> Collector<'a> {
                             if self.cfg.has(Layer::CallGraph) {
                                 let mut v = CallVisitor {
                                     caller_id: id,
+                                    module_path: self.module_path(),
                                     file: self.file.path.clone(),
                                     calls: vec![],
                                 };
@@ -592,6 +688,7 @@ fn flatten_use(tree: &syn::UseTree, prefix: String, out: &mut Vec<String>) {
 
 struct CallVisitor {
     caller_id: String,
+    module_path: String,
     file: String,
     calls: Vec<CallSite>,
 }
@@ -608,6 +705,7 @@ impl<'ast> syn::visit::Visit<'ast> for CallVisitor {
                 .unwrap_or_default();
             self.calls.push(CallSite {
                 caller_id: self.caller_id.clone(),
+                module_path: self.module_path.clone(),
                 callee_path: text,
                 callee_name: name,
                 is_method: false,
@@ -621,6 +719,7 @@ impl<'ast> syn::visit::Visit<'ast> for CallVisitor {
     fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
         self.calls.push(CallSite {
             caller_id: self.caller_id.clone(),
+            module_path: self.module_path.clone(),
             callee_path: node.method.to_string(),
             callee_name: node.method.to_string(),
             is_method: true,
@@ -656,12 +755,28 @@ pub fn parse_files(cfg: &ParseConfig, files: &[SourceFile]) -> Result<CodeGraph,
     if files.len() > MAX_FILES {
         return Err(ParseError::Config(format!("files must be <= {MAX_FILES}")));
     }
+    // Wave92: per-file cap only; aggregate source was unbounded and
+    // a syntax error masked it. Total checked before parsing.
+    let total_source: usize = files.iter().map(|f| f.source.len()).sum();
+    if total_source > 67_108_864 {
+        return Err(ParseError::Config(format!(
+            "total source {total_source} bytes exceeds total cap 67108864"
+        )));
+    }
     let mut seen_files: BTreeSet<(&str, &str)> = BTreeSet::new();
     for file in files {
-        for (what, v) in [("path", &file.path), ("crate_name", &file.crate_name)] {
-            if v.trim().is_empty() || v.trim() != v.as_str() || v.chars().any(char::is_control) {
+        for (what, v, max) in [
+            ("path", &file.path, 4096usize),
+            ("crate_name", &file.crate_name, 256usize),
+        ] {
+            if v.trim().is_empty()
+                || v.trim() != v.as_str()
+                || v.chars().count() > max
+                || v.chars().any(char::is_control)
+            {
                 return Err(ParseError::Config(format!(
-                    "file {what} must be canonical non-blank: {v:?}"
+                    "file {what} must be canonical non-blank <={max} chars: {:?}",
+                    bounded(v)
                 )));
             }
         }
@@ -759,6 +874,11 @@ pub fn parse_files(cfg: &ParseConfig, files: &[SourceFile]) -> Result<CodeGraph,
         }
     };
 
+    // Wave92: external-node existence was a linear scan per call.
+    let mut known_node_ids: std::collections::HashSet<String> = per_file
+        .iter()
+        .flat_map(|(_, fs)| fs.nodes.iter().map(|n| n.id.clone()))
+        .collect();
     for (idx, fs) in &per_file {
         let file = &files[*idx];
         all_nodes.extend(fs.nodes.iter().cloned());
@@ -827,10 +947,39 @@ pub fn parse_files(cfg: &ParseConfig, files: &[SourceFile]) -> Result<CodeGraph,
                 // with the crate prefix made explicit.
                 let mut resolved: Option<(String, State)> = None;
                 if !call.is_method {
-                    let candidates = [
+                    // Wave92: crate::/self::/super:: exact paths never
+                    // matched, degrading Proven to bare-name Claimed.
+                    let mut candidates = vec![
                         call.callee_path.clone(),
                         format!("{}::{}", file.crate_name, call.callee_path),
                     ];
+                    let mut rest = call.callee_path.as_str();
+                    let mut module: Vec<&str> = if call.module_path.is_empty() {
+                        vec![]
+                    } else {
+                        call.module_path.split("::").collect()
+                    };
+                    loop {
+                        if let Some(r) = rest.strip_prefix("crate::") {
+                            candidates.push(format!("{}::{r}", file.crate_name));
+                            break;
+                        } else if let Some(r) = rest.strip_prefix("self::") {
+                            rest = r;
+                        } else if let Some(r) = rest.strip_prefix("super::") {
+                            module.pop();
+                            rest = r;
+                        } else {
+                            break;
+                        }
+                    }
+                    if rest != call.callee_path {
+                        let prefix = if module.is_empty() {
+                            file.crate_name.clone()
+                        } else {
+                            format!("{}::{}", file.crate_name, module.join("::"))
+                        };
+                        candidates.push(format!("{prefix}::{rest}"));
+                    }
                     for cand in &candidates {
                         if let Some(id) = by_qualified.get(cand) {
                             resolved = Some((id.clone(), State::Proven));
@@ -865,7 +1014,7 @@ pub fn parse_files(cfg: &ParseConfig, files: &[SourceFile]) -> Result<CodeGraph,
                     None => {
                         // External / unresolved: declared external node.
                         let ext_id = node_id("external", &file.crate_name, "", &call.callee_name);
-                        if !all_nodes.iter().any(|n| n.id == ext_id) {
+                        if known_node_ids.insert(ext_id.clone()) {
                             all_nodes.push(SymbolNode {
                                 id: ext_id.clone(),
                                 kind: "external".to_string(),
@@ -963,9 +1112,9 @@ fn manifest() -> OrganelleManifest {
                                   "items": {"type": "object", "additionalProperties": false,
                                             "required": ["path", "crate_name", "source"],
                                             "properties": {
-                                                "path": {"type": "string", "minLength": 1},
-                                                "crate_name": {"type": "string", "minLength": 1},
-                                                "source": {"type": "string"}}}}
+                                                "path": {"type": "string", "minLength": 1, "maxLength": 4096},
+                                                "crate_name": {"type": "string", "minLength": 1, "maxLength": 256},
+                                                "source": {"type": "string", "maxLength": 16777216}}}}
                     }
                 }),
                 mutation_class: None,
@@ -1021,7 +1170,10 @@ impl Organelle for CodeGraphParse {
                 .ok_or_else(|| OrganelleError::failed("input must be object"))?;
             for k in obj.keys() {
                 if !allowed.contains(&k.as_str()) {
-                    return Err(OrganelleError::failed(format!("unknown field {k:?}")));
+                    return Err(OrganelleError::failed(format!(
+                        "unknown field {:?}",
+                        bounded(k)
+                    )));
                 }
             }
             Ok(())
@@ -1077,6 +1229,36 @@ impl Organelle for CodeGraphParse {
             }
             "parse" => {
                 check_fields(&["config", "files"])?;
+                // Wave92: whole files array cloned+deserialized before
+                // count/total caps; duplicate layers silently deduped.
+                if let Some(layers) = input["config"]["layers"].as_array() {
+                    let mut seen = std::collections::HashSet::new();
+                    for l in layers {
+                        if let Some(s) = l.as_str() {
+                            if !seen.insert(s) {
+                                return Err(OrganelleError::failed(format!(
+                                    "duplicate layer {:?}",
+                                    bounded(s)
+                                )));
+                            }
+                        }
+                    }
+                }
+                match input["files"].as_array() {
+                    Some(arr) if arr.len() > MAX_FILES => {
+                        return Err(OrganelleError::failed("files exceeds count cap 10000"));
+                    }
+                    Some(arr) => {
+                        let total: usize = arr
+                            .iter()
+                            .map(|f| f["source"].as_str().map_or(0, |s| s.len()))
+                            .sum();
+                        if total > 67_108_864 {
+                            return Err(OrganelleError::failed("files total source exceeds cap"));
+                        }
+                    }
+                    None => {}
+                }
                 let cfg: ParseConfig = serde_json::from_value(input["config"].clone())
                     .map_err(|e| OrganelleError::failed(format!("config: {e}")))?;
                 let cfg =
@@ -1089,7 +1271,10 @@ impl Organelle for CodeGraphParse {
                 serde_json::to_value(&graph)
                     .map_err(|e| OrganelleError::failed(format!("serialize: {e}")))
             }
-            _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+            _ => Err(OrganelleError::not_found(format!(
+                "unknown op {}",
+                bounded(op)
+            ))),
         }
     }
 }

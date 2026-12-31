@@ -95,6 +95,28 @@ fn vkey(v: &Value) -> String {
     canonical_json(v)
 }
 
+/// Wave92: echoes in violations/errors were unbounded.
+pub(crate) fn bounded(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                    | '\u{2028}' | '\u{2029}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+            {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('…');
+    }
+    out
+}
+
 fn table<'a>(ds: &'a Value, key: &str) -> &'a [Value] {
     match ds.get(key) {
         Some(Value::Array(a)) => a,
@@ -118,6 +140,9 @@ fn canonical_escape(s: &str) -> String {
         match ch {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
+            // Wave92: RFC 8785 short escapes for backspace/formfeed.
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000c}' => out.push_str("\\f"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
@@ -265,12 +290,19 @@ pub fn check_workorder_done_requires_proof(ds: &Value) -> Vec<String> {
     let mut violations = Vec::new();
     let mut proven: HashSet<String> = HashSet::new();
     for r in table(ds, "receipts") {
-        proven.insert(vkey(field(r, "subject_work_order").unwrap_or(&Value::Null)));
+        // Wave92: null subject "proved" a work order with no id.
+        if let Some(subject) = field(r, "subject_work_order").filter(|v| !v.is_null()) {
+            proven.insert(vkey(subject));
+        }
     }
     for e in table(ds, "evidence") {
-        proven.insert(vkey(
-            field(e, "supports_work_order").unwrap_or(&Value::Null),
-        ));
+        // Wave92: disproven evidence counted as proof of done.
+        if field(e, "verdict") == Some(&Value::String("disproven".into())) {
+            continue;
+        }
+        if let Some(subject) = field(e, "supports_work_order").filter(|v| !v.is_null()) {
+            proven.insert(vkey(subject));
+        }
     }
     for w in table(ds, "work_orders") {
         if field(w, "state") == Some(&Value::String("done".into()))
@@ -608,23 +640,30 @@ fn find_cycle(
     edges: &[(String, Vec<String>)],
     display: &HashMap<String, String>,
 ) -> Option<Vec<String>> {
+    // Wave92: linear find+clone per node was quadratic, and duplicate
+    // node records' edges beyond the first were never searched.
+    let mut succ_map: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (k, succs) in edges {
+        let entry = succ_map.entry(k.as_str()).or_default();
+        for succ in succs {
+            if !entry.contains(&succ.as_str()) {
+                entry.push(succ.as_str());
+            }
+        }
+    }
     const WHITE: u8 = 0;
     const GREY: u8 = 1;
     const BLACK: u8 = 2;
-    let mut colour: HashMap<String, u8> = edges.iter().map(|(k, _)| (k.clone(), WHITE)).collect();
+    let mut colour: HashMap<&str, u8> = succ_map.keys().map(|k| (*k, WHITE)).collect();
     for (root, _) in edges {
-        if colour[root] != WHITE {
+        if colour[root.as_str()] != WHITE {
             continue;
         }
-        let mut stack: Vec<(String, usize)> = vec![(root.clone(), 0)];
-        let mut path: Vec<String> = vec![root.clone()];
-        colour.insert(root.clone(), GREY);
-        while let Some((node, _)) = stack.last().cloned() {
-            let succs: Vec<String> = edges
-                .iter()
-                .find(|(k, _)| *k == node)
-                .map(|(_, v)| v.clone())
-                .unwrap_or_default();
+        let mut stack: Vec<(&str, usize)> = vec![(root.as_str(), 0)];
+        let mut path: Vec<&str> = vec![root.as_str()];
+        colour.insert(root.as_str(), GREY);
+        while let Some((node, _)) = stack.last().copied() {
+            let succs: &[&str] = succ_map.get(node).map(|v| v.as_slice()).unwrap_or(&[]);
             let mut advanced = false;
             loop {
                 let idx = stack.last().map(|(_, i)| *i).unwrap_or(0);
@@ -632,30 +671,30 @@ fn find_cycle(
                     break;
                 }
                 stack.last_mut().expect("stack non-empty").1 = idx + 1;
-                let nxt = &succs[idx];
+                let nxt = succs[idx];
                 if !colour.contains_key(nxt) {
                     continue; // dangling ref: not this check's problem
                 }
                 if colour[nxt] == GREY {
                     let start = path
                         .iter()
-                        .position(|p| p == nxt)
+                        .position(|p| *p == nxt)
                         .expect("grey node on path");
                     let mut cycle: Vec<String> =
-                        path[start..].iter().map(|k| display[k].clone()).collect();
+                        path[start..].iter().map(|k| display[*k].clone()).collect();
                     cycle.push(display[nxt].clone());
                     return Some(cycle);
                 }
                 if colour[nxt] == WHITE {
-                    colour.insert(nxt.clone(), GREY);
-                    stack.push((nxt.clone(), 0));
-                    path.push(nxt.clone());
+                    colour.insert(nxt, GREY);
+                    stack.push((nxt, 0));
+                    path.push(nxt);
                     advanced = true;
                     break;
                 }
             }
             if !advanced {
-                colour.insert(node.clone(), BLACK);
+                colour.insert(node, BLACK);
                 stack.pop();
                 path.pop();
             }
@@ -769,22 +808,47 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 }
 
 fn parse_dt(value: &Value) -> Option<Dt> {
+    // Wave92: separators were ignored, invalid dates/times/offsets
+    // (2026-02-31, +99:99, +0530 as 530h) parsed into instants, and
+    // every 'Z' anywhere was replaced.
     let s = match value {
-        Value::String(s) => s.clone(),
+        Value::String(s) => s.as_str(),
         _ => return None,
     };
-    let s = s.replace('Z', "+00:00");
     let bytes = s.as_bytes();
-    if bytes.len() < 19 {
+    if bytes.len() < 19
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !(bytes[10] == b'T' || bytes[10] == b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
         return None;
     }
-    let num = |a: usize, b: usize| -> Option<i64> { s.get(a..b)?.parse().ok() };
+    let num = |a: usize, b: usize| -> Option<i64> {
+        let part = s.get(a..b)?;
+        if !part.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        part.parse().ok()
+    };
     let year = num(0, 4)?;
     let month = num(5, 7)? as u32;
     let day = num(8, 10)? as u32;
     let hour = num(11, 13)? as u32;
     let min = num(14, 16)? as u32;
     let sec = num(17, 19)? as u32;
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if year < 1 || day < 1 || day > days_in_month || hour >= 24 || min >= 60 || sec >= 60 {
+        return None;
+    }
     let mut rest = &s[19..];
     let mut micros: u32 = 0;
     if let Some(r) = rest.strip_prefix('.') {
@@ -802,6 +866,8 @@ fn parse_dt(value: &Value) -> Option<Dt> {
     }
     let offset_secs: Option<i64> = if rest.is_empty() {
         None
+    } else if rest == "Z" {
+        Some(0)
     } else {
         let sign = match rest.as_bytes()[0] {
             b'+' => 1i64,
@@ -809,7 +875,14 @@ fn parse_dt(value: &Value) -> Option<Dt> {
             _ => return None,
         };
         let parts: Vec<&str> = rest[1..].split(':').collect();
-        let oh: i64 = parts.first()?.parse().ok()?;
+        if parts.len() > 3
+            || parts
+                .iter()
+                .any(|p| p.len() != 2 || !p.bytes().all(|c| c.is_ascii_digit()))
+        {
+            return None;
+        }
+        let oh: i64 = parts[0].parse().ok()?;
         let om: i64 = if parts.len() > 1 {
             parts[1].parse().ok()?
         } else {
@@ -820,6 +893,9 @@ fn parse_dt(value: &Value) -> Option<Dt> {
         } else {
             0
         };
+        if oh > 23 || om >= 60 || os >= 60 {
+            return None;
+        }
         Some(sign * (oh * 3600 + om * 60 + os))
     };
     let days = days_from_civil(year, month, day);
@@ -864,15 +940,41 @@ pub fn check_resource_overbooking(ds: &Value) -> Vec<String> {
     let mut violations = Vec::new();
     let mut schedules: HashMap<String, &Value> = HashMap::new();
     for s in table(ds, "schedules") {
-        schedules.insert(vkey(field(s, "id").unwrap_or(&Value::Null)), s);
+        // Wave92: duplicate ids silently overwrote.
+        let key = vkey(field(s, "id").unwrap_or(&Value::Null));
+        if schedules.insert(key, s).is_some() {
+            violations.push(format!(
+                "DATASET_MALFORMED: duplicate schedule id {}",
+                bounded(&py_str(field(s, "id").unwrap_or(&Value::Null)))
+            ));
+        }
     }
     let mut quantities: HashMap<String, Option<i64>> = HashMap::new();
     for r in table(ds, "resources") {
-        quantities.insert(
-            vkey(field(r, "id").unwrap_or(&Value::Null)),
-            field(r, "quantity").and_then(|q| q.as_i64()),
-        );
+        // Wave92: float/negative quantity silently skipped the check.
+        let quantity = match field(r, "quantity") {
+            None | Some(Value::Null) => None,
+            Some(q) => match q.as_i64().filter(|n| *n >= 0) {
+                Some(n) => Some(n),
+                None => {
+                    violations.push(format!(
+                        "RESOURCE_QUANTITY_MALFORMED: {} quantity={} must be a non-negative integer",
+                        bounded(&py_str(field(r, "id").unwrap_or(&Value::Null))),
+                        bounded(&py_repr(q))
+                    ));
+                    None
+                }
+            },
+        };
+        let key = vkey(field(r, "id").unwrap_or(&Value::Null));
+        if quantities.insert(key, quantity).is_some() {
+            violations.push(format!(
+                "DATASET_MALFORMED: duplicate resource id {}",
+                bounded(&py_str(field(r, "id").unwrap_or(&Value::Null)))
+            ));
+        }
     }
+    let mut malformed_windows: HashSet<String> = HashSet::new();
     // Insertion-ordered grouping, mirroring the Python dict.
     let mut by_resource: Vec<(String, Vec<(Dt, Dt, i64)>)> = Vec::new();
     for r in table(ds, "reservations") {
@@ -891,17 +993,37 @@ pub fn check_resource_overbooking(ds: &Value) -> Vec<String> {
             Some(s) => *s,
             None => continue, // window unknown from this dataset
         };
-        let start = match parse_dt(field(sched, "starts_at").unwrap_or(&Value::Null)) {
-            Some(d) => d,
-            None => continue,
+        let start = parse_dt(field(sched, "starts_at").unwrap_or(&Value::Null));
+        let end = parse_dt(field(sched, "ends_at").unwrap_or(&Value::Null));
+        let (start, end) = match (start, end) {
+            (Some(a), Some(b)) if b.epoch_micros > a.epoch_micros => (a, b),
+            _ => {
+                // Wave92: invalid/inverted windows silently ignored.
+                let sid = vkey(field(sched, "id").unwrap_or(&Value::Null));
+                if malformed_windows.insert(sid) {
+                    violations.push(format!(
+                        "SCHEDULE_WINDOW_MALFORMED: {} window is invalid or inverted",
+                        bounded(&py_str(field(sched, "id").unwrap_or(&Value::Null)))
+                    ));
+                }
+                continue;
+            }
         };
-        let end = match parse_dt(field(sched, "ends_at").unwrap_or(&Value::Null)) {
-            Some(d) => d,
-            None => continue,
-        };
+        // Wave92: negative party_size masked overbooking; mistyped
+        // party_size silently became 1.
         let size = match field(r, "party_size") {
-            Some(v) if py_truthy(v) => v.as_i64().unwrap_or(1),
-            _ => 1,
+            None | Some(Value::Null) => 1,
+            Some(v) => match v.as_i64().filter(|n| *n > 0) {
+                Some(n) => n,
+                None => {
+                    violations.push(format!(
+                        "RESERVATION_PARTY_SIZE_MALFORMED: {} party_size={} must be a positive integer",
+                        bounded(&py_str(field(r, "id").unwrap_or(&Value::Null))),
+                        bounded(&py_repr(v))
+                    ));
+                    continue;
+                }
+            },
         };
         match by_resource.iter_mut().find(|(k, _)| *k == tkey) {
             Some((_, wins)) => wins.push((start, end, size)),
@@ -920,10 +1042,14 @@ pub fn check_resource_overbooking(ds: &Value) -> Vec<String> {
             events.push((end.epoch_micros, 0, *size, end.clone()));
         }
         events.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
-        let mut running: i64 = 0;
+        let mut running: i128 = 0;
         for (_, kind, size, when) in &events {
-            running += if *kind == 1 { *size } else { -*size };
-            if *kind == 1 && running > quantity {
+            running += if *kind == 1 {
+                *size as i128
+            } else {
+                -(*size as i128)
+            };
+            if *kind == 1 && running > quantity as i128 {
                 violations.push(format!(
                     "RESOURCE_OVERBOOKED: {} has {} confirmed units at {} exceeding quantity {}",
                     py_str(&serde_json::from_str(resource_key).unwrap_or(Value::Null)),
@@ -1042,7 +1168,8 @@ fn issued_at_is_canonical(s: &str) -> bool {
                 2 => 28,
                 _ => 0,
             };
-            days > 0
+            year >= 1
+                && days > 0
                 && day >= 1
                 && day <= days
                 && num(11, 13) < 24
@@ -1051,9 +1178,17 @@ fn issued_at_is_canonical(s: &str) -> bool {
         }
 }
 
-fn hex_decode_lenient(s: &str) -> Option<Vec<u8>> {
-    let cleaned: String = s.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    hex::decode(cleaned).ok()
+fn hex_decode_strict(s: &str) -> Option<Vec<u8>> {
+    // Wave92: whitespace-padded/uppercase key hex was leniently
+    // accepted as key material; spec form is lowercase hex.
+    if !s.len().is_multiple_of(2)
+        || !s
+            .chars()
+            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+    {
+        return None;
+    }
+    hex::decode(s).ok()
 }
 
 fn ed25519_verify_strict(pub_bytes: &[u8], sig: &[u8], msg: &[u8]) -> bool {
@@ -1081,7 +1216,7 @@ pub fn check_receipt_signatures(ds: &Value) -> Vec<String> {
     if let Some(Value::Object(map)) = ds.get("receipt_keys") {
         for (issuer, pub_hex) in map {
             let decoded = match pub_hex {
-                Value::String(h) => hex_decode_lenient(h),
+                Value::String(h) => hex_decode_strict(h),
                 _ => None,
             };
             keys.push((issuer.clone(), decoded));
@@ -1094,6 +1229,20 @@ pub fn check_receipt_signatures(ds: &Value) -> Vec<String> {
         .iter()
         .filter(|r| matches!(r, Value::Object(o) if o.contains_key("signature")))
         .collect();
+    // Wave92: duplicate signed receipt ids collapsed in chain maps.
+    {
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        let mut reported: HashSet<String> = HashSet::new();
+        for r in &signed {
+            let key = vkey(field(r, "id").unwrap_or(&Value::Null));
+            if !seen_ids.insert(key.clone()) && reported.insert(key) {
+                violations.push(format!(
+                    "RECEIPT_DUPLICATE_ID: {} appears more than once",
+                    bounded(&py_str(field(r, "id").unwrap_or(&Value::Null)))
+                ));
+            }
+        }
+    }
 
     for r in &signed {
         let rid = py_str(field(r, "id").unwrap_or(&Value::Null));
@@ -1311,7 +1460,7 @@ fn dataset_shape_violations(ds: &Value) -> Vec<String> {
     // silently ignored, so the dataset validated clean unchecked.
     for key in obj.keys() {
         if key != "receipt_keys" && !DATASET_TABLES.contains(&key.as_str()) {
-            violations.push(format!("DATASET_MALFORMED: unknown table {key}"));
+            violations.push(format!("DATASET_MALFORMED: unknown table {}", bounded(key)));
         }
     }
     violations

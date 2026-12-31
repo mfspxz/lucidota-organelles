@@ -58,7 +58,24 @@ impl TernaryValence {
 
 // ── Core Types ───────────────────────────────────────────────────────────
 
+fn de_valence<'de, D>(d: D) -> Result<i8, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // Wave92: derived Deserialize accepted valence 99, outside -1/0/+1.
+    let v = i8::deserialize(d)?;
+    if (-1..=1).contains(&v) {
+        Ok(v)
+    } else {
+        Err(serde::de::Error::custom(
+            "default_valence must be -1, 0 or 1",
+        ))
+    }
+}
+use serde::Deserialize as _;
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OntologyTerm {
     pub term: String,
     pub definition: String,
@@ -66,6 +83,7 @@ pub struct OntologyTerm {
     pub parents: Vec<String>,
     pub term_type: TermType,
     /// Default ternary valence: -1 (Tainted), 0 (Candidate), or +1 (Proven).
+    #[serde(deserialize_with = "de_valence")]
     pub default_valence: i8,
 }
 
@@ -113,10 +131,97 @@ impl InMemoryOntology {
     }
 
     pub fn load_from_json(json_bytes: &[u8]) -> Result<Self, serde_json::Error> {
+        // Wave92: duplicates overwrote, ghost/self/cyclic parents and
+        // duplicate parents loaded, identities were uncanonical, and
+        // count/size were unbounded.
+        fn bad(msg: &str) -> serde_json::Error {
+            use serde::de::Error as _;
+            serde_json::Error::custom(msg.to_string())
+        }
+        fn format_char(c: char) -> bool {
+            matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                | '\u{2028}' | '\u{2029}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+        }
+        fn canonical(s: &str, max: usize) -> bool {
+            !s.trim().is_empty()
+                && s.trim() == s
+                && s.chars().count() <= max
+                && !s.chars().any(|c| c.is_control() || format_char(c))
+        }
+        if json_bytes.len() > 4_194_304 {
+            return Err(bad("ontology JSON capped at 4MiB"));
+        }
         let raw: Vec<OntologyTerm> = serde_json::from_slice(json_bytes)?;
+        if raw.len() > 10_000 {
+            return Err(bad("ontology capped at 10000 terms"));
+        }
         let mut o = Self::new();
         for t in raw {
-            o.terms.insert(t.term.clone(), t);
+            if !canonical(&t.term, 256) {
+                return Err(bad("term must be canonical, <=256 chars"));
+            }
+            if t.definition.trim().is_empty()
+                || t.definition.chars().count() > 4096
+                || t.definition
+                    .chars()
+                    .any(|c| c.is_control() || format_char(c))
+            {
+                return Err(bad(
+                    "definition must be non-blank, <=4096 chars, no control/format",
+                ));
+            }
+            if t.parents.len() > 64 {
+                return Err(bad("parents capped at 64"));
+            }
+            let mut seen_parents = std::collections::HashSet::new();
+            for parent in &t.parents {
+                if !canonical(parent, 256) || !seen_parents.insert(parent) {
+                    return Err(bad("parents must be canonical and unique"));
+                }
+            }
+            if o.terms.insert(t.term.clone(), t).is_some() {
+                return Err(bad("duplicate term"));
+            }
+        }
+        for t in o.terms.values() {
+            for parent in &t.parents {
+                if !o.terms.contains_key(parent) {
+                    return Err(bad("parent term does not exist"));
+                }
+            }
+        }
+        // Cycle check (iterative colouring DFS).
+        #[derive(Clone, Copy, PartialEq)]
+        enum Colour {
+            Grey,
+            Black,
+        }
+        let mut colour: HashMap<&str, Colour> = HashMap::new();
+        for start in o.terms.keys() {
+            if colour.contains_key(start.as_str()) {
+                continue;
+            }
+            let mut stack: Vec<(&str, bool)> = vec![(start.as_str(), false)];
+            while let Some((node, expanded)) = stack.pop() {
+                if expanded {
+                    colour.insert(node, Colour::Black);
+                    continue;
+                }
+                match colour.get(node) {
+                    Some(Colour::Black) => continue,
+                    Some(Colour::Grey) => return Err(bad("parent cycle")),
+                    None => {}
+                }
+                colour.insert(node, Colour::Grey);
+                stack.push((node, true));
+                for parent in &o.terms[node].parents {
+                    match colour.get(parent.as_str()) {
+                        Some(Colour::Grey) => return Err(bad("parent cycle")),
+                        Some(Colour::Black) => {}
+                        None => stack.push((parent.as_str(), false)),
+                    }
+                }
+            }
         }
         Ok(o)
     }
@@ -563,29 +668,40 @@ impl OntologyStore for InMemoryOntology {
     }
 
     fn by_type(&self, tt: TermType) -> Vec<&OntologyTerm> {
-        self.terms.values().filter(|t| t.term_type == tt).collect()
+        // Wave92: HashMap order leaked into listings; sort by term.
+        let mut out: Vec<&OntologyTerm> =
+            self.terms.values().filter(|t| t.term_type == tt).collect();
+        out.sort_by(|a, b| a.term.cmp(&b.term));
+        out
     }
 
     fn children(&self, parent: &str) -> Vec<&OntologyTerm> {
-        self.terms
+        let mut out: Vec<&OntologyTerm> = self
+            .terms
             .values()
-            .filter(|t| t.parents.contains(&parent.to_string()))
-            .collect()
+            .filter(|t| t.parents.iter().any(|p| p == parent))
+            .collect();
+        out.sort_by(|a, b| a.term.cmp(&b.term));
+        out
     }
 
     fn is_a(&self, child: &str, parent: &str) -> bool {
-        let mut stack = vec![child.to_string()];
+        // Wave92: reflexivity fired before existence (ghost is-a ghost).
+        if !self.terms.contains_key(child) || !self.terms.contains_key(parent) {
+            return false;
+        }
+        let mut stack = vec![child];
         let mut seen = std::collections::HashSet::new();
         while let Some(cur) = stack.pop() {
             if cur == parent {
                 return true;
             }
-            if !seen.insert(cur.clone()) {
+            if !seen.insert(cur) {
                 continue;
             }
-            if let Some(t) = self.terms.get(&cur) {
+            if let Some(t) = self.terms.get(cur) {
                 for p in &t.parents {
-                    stack.push(p.clone());
+                    stack.push(p.as_str());
                 }
             }
         }
@@ -593,7 +709,9 @@ impl OntologyStore for InMemoryOntology {
     }
 
     fn all_terms(&self) -> Vec<&OntologyTerm> {
-        self.terms.values().collect()
+        let mut out: Vec<&OntologyTerm> = self.terms.values().collect();
+        out.sort_by(|a, b| a.term.cmp(&b.term));
+        out
     }
 }
 

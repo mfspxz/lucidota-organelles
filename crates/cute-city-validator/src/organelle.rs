@@ -61,7 +61,7 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input must be object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k:?}")));
+            return Err(err(format!("unknown field {:?}", crate::bounded(k))));
         }
     }
     Ok(())
@@ -102,7 +102,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             check_input_bounds(r)?;
             Ok(serde_json::json!({"digest": crate::receipt_digest(r)}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            crate::bounded(op)
+        ))),
     }
 }
 

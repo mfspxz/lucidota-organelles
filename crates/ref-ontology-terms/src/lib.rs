@@ -40,7 +40,12 @@ mod organelle_impl {
     fn contract(op: &str, description: &str, required: &[&str]) -> Contract {
         let props: serde_json::Map<String, Value> = required
             .iter()
-            .map(|k| (k.to_string(), serde_json::json!({"type": "string"})))
+            .map(|k| {
+                (
+                    k.to_string(),
+                    serde_json::json!({"type": "string", "minLength": 1, "maxLength": 256}),
+                )
+            })
             .collect();
         Contract {
             op: op.to_string(),
@@ -48,9 +53,10 @@ mod organelle_impl {
             input_schema: serde_json::json!({
                 "type": "object",
                 "required": required,
+                "additionalProperties": false,
                 "properties": props
             }),
-            mutation_class: None,
+            mutation_class: Some(MutationClass::ReadOnly),
             required_capability: None,
         }
     }
@@ -77,7 +83,7 @@ mod organelle_impl {
             ],
             authority: Authority {
                 mutation_class: MutationClass::ReadOnly,
-                declared_valence: Valence::Proven,
+                declared_valence: Valence::Candidate, // legacy bootstrap set, not the GO-50 lock (wave92)
                 required_capability: None,
                 granted_capabilities: vec![],
             },
@@ -114,20 +120,78 @@ mod organelle_impl {
             op: &str,
             input: Value,
         ) -> Result<Value, OrganelleError> {
-            let s = |k: &str| input[k].as_str().unwrap_or("").to_string();
+            // Wave92: mistyped/missing fields silently became "" ->
+            // null/false; unknown fields ignored; op echo unbounded.
+            fn bounded(s: &str) -> String {
+                let mut out: String = s
+                    .chars()
+                    .take(64)
+                    .map(|c| {
+                        if c.is_control()
+                            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                                | '\u{2028}' | '\u{2029}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+                        {
+                            '?'
+                        } else {
+                            c
+                        }
+                    })
+                    .collect();
+                if s.chars().count() > 64 {
+                    out.push('…');
+                }
+                out
+            }
+            let allowed: &[&str] = match op {
+                "resolve" => &["term"],
+                "is_a" => &["child", "parent"],
+                "count" => &[],
+                _ => {
+                    return Err(OrganelleError::not_found(format!(
+                        "unknown op {}",
+                        bounded(op)
+                    )))
+                }
+            };
+            let obj = input
+                .as_object()
+                .ok_or_else(|| OrganelleError::new("rejected", "input must be object"))?;
+            for k in obj.keys() {
+                if !allowed.contains(&k.as_str()) {
+                    return Err(OrganelleError::new(
+                        "rejected",
+                        format!("unknown field \"{}\"", bounded(k)),
+                    ));
+                }
+            }
+            let s = |k: &str| -> Result<String, OrganelleError> {
+                let v = input[k].as_str().ok_or_else(|| {
+                    OrganelleError::new("rejected", format!("{k} must be a string"))
+                })?;
+                if v.is_empty()
+                    || v.chars().count() > 256
+                    || v.trim() != v
+                    || v.chars().any(char::is_control)
+                {
+                    return Err(OrganelleError::new(
+                        "rejected",
+                        format!("{k} must be canonical, 1..=256 chars"),
+                    ));
+                }
+                Ok(v.to_string())
+            };
             match op {
-                "resolve" => match self.store.resolve(&s("term")) {
+                "resolve" => match self.store.resolve(&s("term")?) {
                     Some(term) => Ok(serde_json::to_value(term)
                         .map_err(|e| OrganelleError::failed(e.to_string()))?),
                     None => Ok(Value::Null),
                 },
                 "is_a" => Ok(serde_json::json!({
-                    "is_a": self.store.is_a(&s("child"), &s("parent"))
+                    "is_a": self.store.is_a(&s("child")?, &s("parent")?)
                 })),
-                "count" => Ok(serde_json::json!({
+                _ => Ok(serde_json::json!({
                     "terms": self.store.all_terms().len()
                 })),
-                _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
             }
         }
     }

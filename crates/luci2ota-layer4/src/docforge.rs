@@ -55,6 +55,39 @@ const MAX_SECTION_DEPTH: usize = 6;
 /// Wave58: section count was unbounded within the markdown byte cap.
 pub const MAX_SECTIONS: usize = 10_000;
 
+/// Wave92: format/bidi/separator chars are not char::is_control but
+/// render as invisible identity padding in llms.txt/HTML.
+pub(crate) fn is_format_char(c: char) -> bool {
+    matches!(c,
+        '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2028}' | '\u{2029}'
+        | '\u{2060}'..='\u{2064}' | '\u{feff}')
+}
+
+/// Fence state: (marker byte, run length). Wave92: a ~~~ line inside a
+/// ``` fence (or ``` inside ````) closed it, leaking example headings.
+fn fence_marker(line: &str) -> Option<(u8, usize)> {
+    let t = line.trim_start();
+    let b = *t.as_bytes().first()?;
+    if b != b'`' && b != b'~' {
+        return None;
+    }
+    let n = t.bytes().take_while(|&x| x == b).count();
+    (n >= 3).then_some((b, n))
+}
+fn fence_toggle(state: &mut Option<(u8, usize)>, line: &str) -> bool {
+    match (*state, fence_marker(line)) {
+        (None, Some(m)) => {
+            *state = Some(m);
+            true
+        }
+        (Some((c, n)), Some((c2, n2))) if c == c2 && n2 >= n => {
+            *state = None;
+            true
+        }
+        _ => false,
+    }
+}
+
 fn valid_id_components(id: &str) -> bool {
     let parts: Vec<&str> = id.split('.').collect();
     !parts.is_empty()
@@ -84,7 +117,11 @@ pub fn compile_manual(
     // Wave28: empty/control-char title or version previously rendered
     // verbatim (llms.txt line injection); markdown was unbounded direct.
     for (name, v) in [("title", title), ("version", version)] {
-        if v.trim().is_empty() || v.len() > MAX_TITLE_BYTES || v.chars().any(char::is_control) {
+        if v.trim().is_empty()
+            || v.trim() != v
+            || v.chars().count() > MAX_TITLE_BYTES
+            || v.chars().any(|c| c.is_control() || is_format_char(c))
+        {
             return Err(DocError::InvalidInput(format!(
                 "{name} must be 1..={MAX_TITLE_BYTES} bytes, no control chars"
             )));
@@ -100,12 +137,11 @@ pub fn compile_manual(
 
     // Wave58: fenced code blocks are body text — example headings/xrefs
     // inside them must not become sections or dangling references.
-    let mut in_fence = false;
+    let mut fence: Option<(u8, usize)> = None;
     for line in markdown.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = !in_fence;
-        } else if !in_fence {
+        if fence_toggle(&mut fence, line) {
+            // fence delimiter line is body text
+        } else if fence.is_none() {
             if let Some((level, id, heading)) = parse_numbered_heading(line)? {
                 if let Some(prev) = current.take() {
                     raw_sections.push(prev);
@@ -189,7 +225,15 @@ pub fn compile_manual(
         sec.xrefs.sort_by_key(|id| id_key(id));
     }
 
-    let manual_digest = ContentDigest::hash_bytes(markdown.as_bytes());
+    // Wave92: digest bound only the markdown, so retitling/reversioning
+    // a manual kept its identity.
+    let mut digest_input = Vec::with_capacity(title.len() + version.len() + markdown.len() + 2);
+    digest_input.extend_from_slice(title.as_bytes());
+    digest_input.push(0);
+    digest_input.extend_from_slice(version.as_bytes());
+    digest_input.push(0);
+    digest_input.extend_from_slice(markdown.as_bytes());
+    let manual_digest = ContentDigest::hash_bytes(&digest_input);
     Ok(CompiledManual {
         title: title.to_string(),
         version: version.to_string(),
@@ -318,6 +362,15 @@ fn parse_numbered_heading(line: &str) -> Result<Option<(u8, String, String)>, Do
             "section {id} depth {depth} but {hashes} heading hashes"
         )));
     }
+    if after
+        .trim()
+        .chars()
+        .any(|c| is_format_char(c) || (c.is_control() && c != '\t'))
+    {
+        return Err(DocError::InvalidInput(format!(
+            "section {id} heading contains format/control chars"
+        )));
+    }
     if !after.starts_with(char::is_whitespace) || after.trim().is_empty() {
         return Err(DocError::InvalidInput(format!(
             "section {id} heading needs a title after whitespace"
@@ -333,15 +386,13 @@ fn parse_numbered_heading(line: &str) -> Result<Option<(u8, String, String)>, Do
 fn extract_xrefs(body: &str) -> Vec<String> {
     let mut out = BTreeSet::new();
     // Wave58: xrefs inside fenced code are examples, not references.
-    let mut in_fence = false;
+    let mut fence: Option<(u8, usize)> = None;
     let mut kept = String::new();
     for line in body.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = !in_fence;
+        if fence_toggle(&mut fence, line) {
             continue;
         }
-        if !in_fence {
+        if fence.is_none() {
             kept.push_str(line);
             kept.push('\n');
         }

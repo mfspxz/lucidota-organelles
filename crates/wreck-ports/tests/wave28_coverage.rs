@@ -180,7 +180,8 @@ fn token_ops_validate_and_roundtrip() {
     assert!(call(&h, &o, "token_revoke", json!({"repo":""})).is_err());
     let t = call(&h, &o, "token_for", json!({"repo":"r1"})).unwrap();
     assert!(t["len"].as_u64().unwrap() > 16);
-    assert_eq!(t["token_prefix"].as_str().unwrap().len(), 8);
+    // Wave92: token_prefix leaked live token plaintext; removed.
+    assert!(t.get("token_prefix").is_none());
     let adj = call(
         &h,
         &o,
