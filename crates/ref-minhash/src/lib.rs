@@ -10,6 +10,18 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
+/// Wave104: bounded/masked error echo.
+fn echo(s: &str) -> String {
+    s.chars().take(64).map(|c| {
+        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
+    }).collect()
+}
+/// Wave104: canonical identity (<=4096 chars, no control/invisible/bidi).
+fn canonical(s: &str) -> bool {
+    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+}
+
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
     v.as_array()
         .ok_or_else(|| err("string array required"))?
@@ -130,6 +142,12 @@ pub fn signature(tokens: &[String], k: usize) -> Result<Vec<u64>, OrganelleError
     if k.checked_mul(toks.len()).is_none_or(|n| n > 10_000_000) {
         return Err(err("signature work k*tokens exceeds 10000000 cap"));
     }
+    // Wave104: work counted tokens, not bytes hashed; long
+    // tokens multiplied the real hashing work unbounded.
+    let token_bytes: usize = toks.iter().map(|t| t.len()).sum();
+    if k.checked_mul(token_bytes).is_none_or(|n| n > 64_000_000) {
+        return Err(err("signature hash byte work exceeds 64000000 budget"));
+    }
     Ok((0..k as u32)
         .map(|i| toks.iter().map(|t| hash_seed_token(i, t)).min().unwrap())
         .collect())
@@ -148,6 +166,11 @@ pub fn shingles(text: &str, width: usize) -> Result<Vec<String>, OrganelleError>
         return Err(err("width must be positive"));
     }
     let words: Vec<&str> = text.split_whitespace().collect();
+    // Wave104: invisible/bidi lookalike words were distinct
+    // shingles beside the plain word.
+    if words.iter().any(|w| !canonical(w)) {
+        return Err(err("shingle words must be canonical identity"));
+    }
     let mut set: std::collections::HashSet<String> = std::collections::HashSet::new();
     if words.len() < width {
         if !words.is_empty() {
@@ -188,13 +211,12 @@ fn tokens_from(input: &Value, key: &str) -> Result<Vec<String>, OrganelleError> 
     let toks = str_list(&input[key])?;
     // Empty tokens are established valid input (filtered by signature());
     // whitespace-only or padded tokens are distinct identities, rejected.
-    if toks.iter().any(|t| {
-        !t.is_empty()
-            && (t.trim().is_empty()
-                || t.trim() != t
-                || t.chars().count() > 4096
-                || t.chars().any(|c| c.is_whitespace() || c.is_control()))
-    }) {
+    // Wave104: canonical identity; invisible/bidi lookalike
+    // tokens were distinct set members beside the plain token.
+    if toks
+        .iter()
+        .any(|t| !t.is_empty() && (!canonical(t) || t.chars().any(|c| c.is_whitespace())))
+    {
         return Err(err(
             "tokens must be non-blank, unpadded, <=4096 chars, no whitespace/control",
         ));
@@ -208,7 +230,7 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("object input required"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -272,7 +294,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let sh = shingles(text, width)?;
             Ok(serde_json::json!({"shingles": sh, "width": width}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -288,21 +313,21 @@ pub fn manifest() -> OrganelleManifest {
                 op: "signature".to_string(),
                 description: "MinHash signature of tokens (or text shingles); k/width optional"
                     .to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["tokens"],"additionalProperties":false,"properties":{"tokens":{},"width":{"type":"integer","minimum":1,"maximum":100000},"k":{"type":"integer","minimum":1,"maximum":100000}}}),
+                input_schema: serde_json::json!({"type":"object","required":["tokens"],"additionalProperties":false,"properties":{"tokens":{"maxItems":100000},"width":{"type":"integer","minimum":1,"maximum":100000,"default":5},"k":{"type":"integer","minimum":1,"maximum":100000,"default":128}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "similarity".to_string(),
                 description: "Estimated Jaccard from signatures or token/text sets a/b".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":[],"additionalProperties":false,"properties":{"a":{},"b":{},"sig_a":{"type":"array","maxItems":100000},"sig_b":{"type":"array","maxItems":100000},"width":{"type":"integer","minimum":1,"maximum":100000},"k":{"type":"integer","minimum":1,"maximum":100000}}}),
+                input_schema: serde_json::json!({"type":"object","required":[],"additionalProperties":false,"properties":{"a":{"maxItems":100000},"b":{"maxItems":100000},"sig_a":{"type":"array","maxItems":100000,"items":{"type":"integer","minimum":0}},"sig_b":{"type":"array","maxItems":100000,"items":{"type":"integer","minimum":0}},"width":{"type":"integer","minimum":1,"maximum":100000,"default":5},"k":{"type":"integer","minimum":1,"maximum":100000,"default":128}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "shingles".to_string(),
                 description: "Word shingles of text; width optional (default 5)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["text"],"additionalProperties":false,"properties":{"text":{"type":"string","maxLength":1000000},"width":{"type":"integer","minimum":1,"maximum":100000}}}),
+                input_schema: serde_json::json!({"type":"object","required":["text"],"additionalProperties":false,"properties":{"text":{"type":"string","maxLength":1000000},"width":{"type":"integer","minimum":1,"maximum":100000,"default":5}}}),
                 mutation_class: None,
                 required_capability: None,
             },

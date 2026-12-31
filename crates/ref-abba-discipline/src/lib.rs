@@ -11,6 +11,18 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave104: bounded/masked error echo.
+fn echo(s: &str) -> String {
+    s.chars().take(64).map(|c| {
+        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
+    }).collect()
+}
+/// Wave104: canonical identity (<=4096 chars, no control/invisible/bidi).
+fn canonical(s: &str) -> bool {
+    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -96,8 +108,10 @@ fn opt_string(input: &Value, key: &str) -> Result<Value, OrganelleError> {
                 return Err(err(format!("{key} exceeds 4096 char cap")));
             }
             // id/path are identities: padded forms must not alias.
-            if (key == "id" || key == "path" || key == "subject_id") && s.trim() != s {
-                return Err(err(format!("{key} must be unpadded")));
+            // Wave104: canonical identity; invisible/bidi
+            // lookalikes were distinct identities beside plain.
+            if (key == "id" || key == "path" || key == "subject_id") && !canonical(s) {
+                return Err(err(format!("{key} must be canonical identity")));
             }
             Ok(Value::String(s.clone()))
         }
@@ -112,7 +126,7 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("object input required"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -178,7 +192,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 None | Some(Value::Null) => 20usize,
                 Some(v) => v
                     .as_u64()
-                    .ok_or_else(|| err("expected_count must be a non-negative integer"))?
+                    .filter(|n| *n <= 100_000)
+                    .ok_or_else(|| err("expected_count must be an integer in 0..=100000"))?
                     as usize,
             };
             let rows = input["rows"].as_array().ok_or_else(|| err("rows array"))?;
@@ -186,6 +201,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let known: Vec<&str> = LENSES.iter().map(|(n, _)| *n).collect();
             let mut seen_paths = std::collections::HashSet::new();
             let mut errors = Vec::new();
+            // Wave104: total row-path text budget (borrowed).
+            let mut budget = 10_000_000usize;
             for r in rows {
                 check_fields(
                     r,
@@ -200,14 +217,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         "present_lenses",
                     ],
                 )?;
+                // Wave104: paths were silently trimmed, aliasing
+                // padded forms; canonical identity required.
                 let path = r["path"]
                     .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| err("row path required (string)"))?;
-                if path.chars().count() > 4096 {
-                    return Err(err("row path exceeds 4096 char cap"));
-                }
+                    .filter(|s| canonical(s))
+                    .ok_or_else(|| err("row path required (canonical string)"))?;
+                budget = budget
+                    .checked_sub(path.len())
+                    .ok_or_else(|| err("total row path text exceeds 10000000 budget"))?;
                 // Optional row fields, when present, are validated, not ignored.
                 opt_string(r, "subject_id")?;
                 opt_string(r, "title")?;
@@ -228,10 +246,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 let mut seen_lenses = std::collections::HashSet::new();
                 for lens in &missing {
                     if !known.contains(&lens.as_str()) {
-                        return Err(err(format!("unknown lens {lens}")));
+                        return Err(err(format!("unknown lens {}", echo(lens))));
                     }
                     if !seen_lenses.insert(lens.clone()) {
-                        return Err(err(format!("duplicate lens {lens}")));
+                        return Err(err(format!("duplicate lens {}", echo(lens))));
                     }
                 }
                 if let Some(present) = r.get("present_lenses") {
@@ -240,13 +258,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         let mut seen_present = std::collections::HashSet::new();
                         for lens in &present {
                             if !known.contains(&lens.as_str()) {
-                                return Err(err(format!("unknown lens {lens}")));
+                                return Err(err(format!("unknown lens {}", echo(lens))));
                             }
                             if !seen_present.insert(lens.clone()) {
-                                return Err(err(format!("duplicate lens {lens}")));
+                                return Err(err(format!("duplicate lens {}", echo(lens))));
                             }
                             if missing.contains(lens) {
-                                return Err(err(format!("lens {lens} both present and missing")));
+                                return Err(err(format!(
+                                    "lens {} both present and missing",
+                                    echo(lens)
+                                )));
                             }
                         }
                     }
@@ -273,7 +294,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
    "subject_rfc_count":rows.len(),"errors":errors}),
             )
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -289,14 +313,14 @@ pub fn manifest() -> OrganelleManifest {
                 op: "audit".to_string(),
                 description: "Audit one RFC text for five lenses + section + local label"
                     .to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"text":{"type":"string","maxLength":1000000},"id":{"maxLength":4096},"title":{"maxLength":4096},"path":{"maxLength":4096},"exists":{}},"required":["text"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"text":{"type":"string","maxLength":1000000},"id":{"type":"string","minLength":1,"maxLength":4096},"title":{"type":"string","minLength":1,"maxLength":4096},"path":{"type":"string","minLength":1,"maxLength":4096},"exists":{"type":"boolean"}},"required":["text"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "report".to_string(),
                 description: "Build discipline report from caller-supplied rows".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"rows":{"type":"array","maxItems":100000,"items":{"type":"object"}},"expected_count":{"type":"integer","minimum":0}},"required":["rows"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"rows":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"properties":{"path":{"type":"string","minLength":1,"maxLength":4096},"has_claim_discipline_section":{"type":"boolean"},"declares_abba3_5_local":{"type":"boolean"},"missing_lenses":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"present_lenses":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"subject_id":{"type":"string","minLength":1,"maxLength":4096},"title":{"type":"string","minLength":1,"maxLength":4096},"exists":{"type":"boolean"}},"required":["path","has_claim_discipline_section","declares_abba3_5_local","missing_lenses"]}},"expected_count":{"type":"integer","minimum":0,"maximum":100000,"default":20}},"required":["rows"]}),
                 mutation_class: None,
                 required_capability: None,
             },

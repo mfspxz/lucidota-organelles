@@ -12,6 +12,18 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
+/// Wave104: bounded/masked error echo.
+fn echo(s: &str) -> String {
+    s.chars().take(64).map(|c| {
+        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
+    }).collect()
+}
+/// Wave104: canonical identity (<=4096 chars, no control/invisible/bidi).
+fn canonical(s: &str) -> bool {
+    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+}
+
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
@@ -19,16 +31,15 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
             // Bounded message: never echo an unbounded field name.
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
 }
 fn ident(s: &str) -> bool {
-    !s.trim().is_empty()
-        && s.trim() == s
-        && s.chars().count() <= 4096
-        && !s.chars().any(|c| c.is_control())
+    // Wave104: canonical identity; invisible/bidi lookalikes
+    // were distinct keys/ids/predicates beside the plain form.
+    canonical(s)
 }
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
@@ -146,7 +157,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 }
                 pairs.push((k.into(), v.into()));
             }
-            pairs.sort();
+            // Wave104: canonical JSON key order is UTF-16
+            // code-unit order (RFC 8785), not byte order.
+            pairs.sort_by(|a, b| {
+                a.0.encode_utf16()
+                    .cmp(b.0.encode_utf16())
+                    .then_with(|| a.1.cmp(&b.1))
+            });
             let mut s = String::from("{");
             for (i, (k, v)) in pairs.iter().enumerate() {
                 if i > 0 {
@@ -200,6 +217,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             let mut ids = std::collections::HashSet::new();
             let mut entity = 0usize;
+            // Wave104: total identity-text budget on borrowed strings.
+            let mut budget = 10_000_000usize;
+            let mut spend = |n: usize| -> Result<(), OrganelleError> {
+                budget = budget
+                    .checked_sub(n)
+                    .ok_or_else(|| err("total identity text exceeds 10000000 budget"))?;
+                Ok(())
+            };
             for n in nodes {
                 if !n.is_object() {
                     return Err(err("node object required"));
@@ -208,6 +233,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .as_str()
                     .filter(|s| ident(s))
                     .ok_or_else(|| err("node id required (string)"))?;
+                spend(id.len())?;
                 if !ids.insert(id.to_string()) {
                     return Err(err("duplicate node id"));
                 }
@@ -244,6 +270,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .as_str()
                     .filter(|s| ident(s))
                     .ok_or_else(|| err("edge predicate required (string)"))?;
+                spend(subject.len() + object.len() + predicate.len())?;
                 match e.get("timestamp") {
                     None | Some(Value::Null) => {}
                     Some(Value::String(t)) if ident(t) => ts += 1,
@@ -266,7 +293,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
    "label":"views-not-layers; callgraph-implied only"}),
             )
         }
-        _ => Err(OrganelleError::not_found("unknown op")),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -281,28 +311,28 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "canonical_id".to_string(),
                 description: "Canonical sorted-key JSON sha256 id".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["pairs"],"additionalProperties":false,"properties":{"pairs":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","required":["pairs"],"additionalProperties":false,"properties":{"pairs":{"type":"array","maxItems":100000,"items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"string","maxLength":4096}}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "month_to_quarter".to_string(),
                 description: "YYYY-MM to YYYY-Qn".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["month"],"additionalProperties":false,"properties":{"month":{"type":"string","maxLength":7}}}),
+                input_schema: serde_json::json!({"type":"object","required":["month"],"additionalProperties":false,"properties":{"month":{"type":"string","minLength":7,"maxLength":7}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "month_range".to_string(),
                 description: "Inclusive month range".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["min","max"],"additionalProperties":false,"properties":{"min":{"type":"string","maxLength":7},"max":{"type":"string","maxLength":7}}}),
+                input_schema: serde_json::json!({"type":"object","required":["min","max"],"additionalProperties":false,"properties":{"min":{"type":"string","minLength":7,"maxLength":7},"max":{"type":"string","minLength":7,"maxLength":7}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "derive_stats".to_string(),
                 description: "Layer view counts from caller-supplied nodes/edges".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["nodes","edges"],"additionalProperties":false,"properties":{"nodes":{"type":"array","maxItems":100000},"edges":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","required":["nodes","edges"],"additionalProperties":false,"properties":{"nodes":{"type":"array","maxItems":100000,"items":{"type":"object","properties":{"id":{"type":"string","minLength":1,"maxLength":4096},"type":{"type":"string","minLength":1,"maxLength":4096}},"required":["id"]}},"edges":{"type":"array","maxItems":100000,"items":{"type":"object","properties":{"subject":{"type":"string","minLength":1,"maxLength":4096},"object":{"type":"string","minLength":1,"maxLength":4096},"predicate":{"type":"string","minLength":1,"maxLength":4096},"timestamp":{"type":"string","minLength":1,"maxLength":4096}},"required":["subject","object","predicate"]}}}}),
                 mutation_class: None,
                 required_capability: None,
             },

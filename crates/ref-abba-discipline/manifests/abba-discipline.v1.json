@@ -1,46 +1,138 @@
 {
-  "schema_version": "1",
-  "name": "abba-discipline",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "ab",
-  "version": "1.0.0",
-  "description": "Reference ABBA claim discipline checker kernels (U15 port)",
   "contracts": [
     {
-      "op": "audit",
       "description": "Audit one RFC text for five lenses + section + local label",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "exists": {
+            "type": "boolean"
+          },
+          "id": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "path": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "text": {
+            "maxLength": 1000000,
+            "type": "string"
+          },
+          "title": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
         "required": [
           "text"
         ],
         "type": "object"
-      }
+      },
+      "op": "audit"
     },
     {
-      "op": "report",
       "description": "Build discipline report from caller-supplied rows",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_count": {
+            "default": 20,
+            "maximum": 100000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rows": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "declares_abba3_5_local": {
+                  "type": "boolean"
+                },
+                "exists": {
+                  "type": "boolean"
+                },
+                "has_claim_discipline_section": {
+                  "type": "boolean"
+                },
+                "missing_lenses": {
+                  "items": {
+                    "maxLength": 4096,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "maxItems": 100000,
+                  "type": "array"
+                },
+                "path": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "present_lenses": {
+                  "items": {
+                    "maxLength": 4096,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "maxItems": 100000,
+                  "type": "array"
+                },
+                "subject_id": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "title": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path",
+                "has_claim_discipline_section",
+                "declares_abba3_5_local",
+                "missing_lenses"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
           "rows"
         ],
         "type": "object"
-      }
+      },
+      "op": "report"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference ABBA claim discipline checker kernels (U15 port)",
+  "name": "abba-discipline",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

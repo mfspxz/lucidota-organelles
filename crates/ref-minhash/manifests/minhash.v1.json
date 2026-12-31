@@ -1,57 +1,122 @@
 {
- "authority": {
-  "declared_valence": "proven",
-  "granted_capabilities": [],
-  "mutation_class": "read_only",
-  "required_capability": null
- },
- "codon": "mh",
- "contracts": [
-  {
-   "description": "MinHash signature of tokens (or text shingles); k/width optional",
-   "input_schema": {
-    "required": [
-     "tokens"
-    ],
-    "type": "object"
-   },
-   "op": "signature"
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
   },
-  {
-   "description": "Estimated Jaccard from signatures or token/text sets a/b",
-   "input_schema": {
-    "required": [
-     "a",
-     "b"
-    ],
-    "type": "object"
-   },
-   "op": "similarity"
+  "codon": "mh",
+  "contracts": [
+    {
+      "description": "MinHash signature of tokens (or text shingles); k/width optional",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "k": {
+            "default": 128,
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "tokens": {
+            "maxItems": 100000
+          },
+          "width": {
+            "default": 5,
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "tokens"
+        ],
+        "type": "object"
+      },
+      "op": "signature"
+    },
+    {
+      "description": "Estimated Jaccard from signatures or token/text sets a/b",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "a": {
+            "maxItems": 100000
+          },
+          "b": {
+            "maxItems": 100000
+          },
+          "k": {
+            "default": 128,
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "sig_a": {
+            "items": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "sig_b": {
+            "items": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "width": {
+            "default": 5,
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "op": "similarity"
+    },
+    {
+      "description": "Word shingles of text; width optional (default 5)",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "maxLength": 1000000,
+            "type": "string"
+          },
+          "width": {
+            "default": 5,
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      },
+      "op": "shingles"
+    }
+  ],
+  "description": "Reference MinHash organelle (ALGOS minhash.py port)",
+  "name": "minhash",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
-  {
-   "description": "Word shingles of text; width optional (default 5)",
-   "input_schema": {
-    "required": [
-     "text"
-    ],
-    "type": "object"
-   },
-   "op": "shingles"
-  }
- ],
- "description": "Reference MinHash organelle (ALGOS minhash.py port)",
- "name": "minhash",
- "receipt_policy": {
-  "algorithm": "sha256",
-  "chain": true,
-  "content_addressed": true
- },
- "schema_version": "1",
- "transports": [
-  "native",
-  "unix_socket",
-  "mcp",
-  "rest"
- ],
- "version": "1.0.0"
+  "schema_version": "1",
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "version": "1.0.0"
 }

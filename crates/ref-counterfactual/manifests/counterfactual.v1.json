@@ -1,61 +1,142 @@
 {
-  "schema_version": "1",
-  "name": "counterfactual",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "cf",
-  "version": "1.0.0",
-  "description": "Reference counterfactual effects organelle (ALGOS counterfactual_effects.py port)",
   "contracts": [
     {
-      "op": "estimate",
       "description": "Difference-in-means ATE + pstdev CI (effect_id uuid omitted)",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "confounders": {
+            "items": {
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "data": {
+            "additionalProperties": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "type": "array"
+            },
+            "type": "object"
+          },
+          "outcome": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "treatment": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
         "required": [
           "treatment",
           "outcome",
           "data"
         ],
         "type": "object"
-      }
+      },
+      "op": "estimate"
     },
     {
-      "op": "heterogeneous",
       "description": "Overall heterogeneous effect",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "confounders": {
+            "items": {
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "data": {
+            "additionalProperties": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "type": "array"
+            },
+            "type": "object"
+          },
+          "outcome": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "treatment": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
         "required": [
           "treatment",
           "outcome",
           "data"
         ],
         "type": "object"
-      }
+      },
+      "op": "heterogeneous"
     },
     {
-      "op": "refutation",
       "description": "Refutation suite verdicts",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "ate_estimate": {},
+          "methods": {
+            "items": {
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "refutation_passed": {
+            "type": "boolean"
+          }
+        },
         "required": [
           "ate_estimate",
           "refutation_passed"
         ],
         "type": "object"
-      }
+      },
+      "op": "refutation"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference counterfactual effects organelle (ALGOS counterfactual_effects.py port)",
+  "name": "counterfactual",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

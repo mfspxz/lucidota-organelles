@@ -12,6 +12,18 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave104: bounded/masked error echo.
+fn echo(s: &str) -> String {
+    s.chars().take(64).map(|c| {
+        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
+    }).collect()
+}
+/// Wave104: canonical identity (<=4096 chars, no control/invisible/bidi).
+fn canonical(s: &str) -> bool {
+    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -114,7 +126,7 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("object input required"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -140,14 +152,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .ok_or_else(|| err("rows array required"))?;
             cap_len(rows.len(), "rows")?;
             // Missing/non-string file/finding silently became "".
+            // Wave104: total row-text budget on borrowed strings.
+            let mut budget = 10_000_000usize;
             for r in rows {
                 // Row extra fields (severity/line/...) pass through untouched.
-                let file_ok = r["file"].as_str().is_some_and(|s| {
-                    !s.trim().is_empty()
-                        && s.trim() == s
-                        && s.chars().count() <= 4096
-                        && !s.chars().any(|c| c.is_control())
-                });
+                // Wave104: canonical identity; a bidi/invisible
+                // lookalike file evaded the NOISE filter.
+                let file_ok = r["file"].as_str().is_some_and(canonical);
                 let finding_ok = r["finding"].as_str().is_some_and(|s| !s.trim().is_empty());
                 if !r.is_object() || !file_ok || !finding_ok {
                     return Err(err(
@@ -155,6 +166,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     ));
                 }
                 cap_chars(r["finding"].as_str().unwrap_or(""), "finding")?;
+                let text_len = r["file"].as_str().map_or(0, str::len)
+                    + r["finding"].as_str().map_or(0, str::len);
+                budget = budget
+                    .checked_sub(text_len)
+                    .ok_or_else(|| err("total row text exceeds 10000000 budget"))?;
             }
             let real: Vec<&Value> = rows
                 .iter()
@@ -243,7 +259,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 None => Ok(serde_json::json!({"action": "retry", "sleep_secs": 3})),
             }
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -260,7 +279,7 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "digest".to_string(),
                 description: "Noise-filter findings and build digest".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"rows":{"type":"array","maxItems":100000,"items":{"type":"object"}}},"required":["rows"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"rows":{"type":"array","maxItems":100000,"items":{"type":"object","properties":{"file":{"type":"string","minLength":1,"maxLength":4096},"finding":{"type":"string","minLength":1,"maxLength":1000000}},"required":["file","finding"]}}},"required":["rows"]}),
                 mutation_class: None,
                 required_capability: None,
             },
@@ -281,7 +300,7 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "retry_policy".to_string(),
                 description: "429/403/503 retry sleep policy".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"attempt":{"type":"integer","minimum":0},"status":{}},"required":["attempt", "status"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"attempt":{"type":"integer","minimum":0},"status":{"minimum":100,"maximum":599}},"required":["attempt", "status"]}),
                 mutation_class: None,
                 required_capability: None,
             },

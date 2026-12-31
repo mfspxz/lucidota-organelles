@@ -1,68 +1,164 @@
 {
-  "schema_version": "1",
-  "name": "layer-view",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "lv",
-  "version": "1.0.0",
-  "description": "Reference layer view derivation kernels (derive.rs A41 port)",
   "contracts": [
     {
-      "op": "canonical_id",
       "description": "Canonical sorted-key JSON sha256 id",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "pairs": {
+            "items": {
+              "items": {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
           "pairs"
         ],
         "type": "object"
-      }
+      },
+      "op": "canonical_id"
     },
     {
-      "op": "month_to_quarter",
       "description": "YYYY-MM to YYYY-Qn",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "month": {
+            "maxLength": 7,
+            "minLength": 7,
+            "type": "string"
+          }
+        },
         "required": [
           "month"
         ],
         "type": "object"
-      }
+      },
+      "op": "month_to_quarter"
     },
     {
-      "op": "month_range",
       "description": "Inclusive month range",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "max": {
+            "maxLength": 7,
+            "minLength": 7,
+            "type": "string"
+          },
+          "min": {
+            "maxLength": 7,
+            "minLength": 7,
+            "type": "string"
+          }
+        },
         "required": [
           "min",
           "max"
         ],
         "type": "object"
-      }
+      },
+      "op": "month_range"
     },
     {
-      "op": "derive_stats",
       "description": "Layer view counts from caller-supplied nodes/edges",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "edges": {
+            "items": {
+              "properties": {
+                "object": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "predicate": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "subject": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "timestamp": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "subject",
+                "object",
+                "predicate"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "nodes": {
+            "items": {
+              "properties": {
+                "id": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "type": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
           "nodes",
           "edges"
         ],
         "type": "object"
-      }
+      },
+      "op": "derive_stats"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference layer view derivation kernels (derive.rs A41 port)",
+  "name": "layer-view",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

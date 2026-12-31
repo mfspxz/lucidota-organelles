@@ -1,89 +1,254 @@
 {
-  "schema_version": "1",
-  "name": "ttt-linear",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "tl",
-  "version": "1.0.0",
-  "description": "Reference TTT-linear organelle (ALGOS ttt_linear.py port)",
   "contracts": [
     {
-      "op": "loss",
       "description": "TTT reconstruction loss",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "W": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "eta": {
+            "default": 0.01,
+            "minimum": 0,
+            "type": "number"
+          },
+          "target": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "x": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
           "W",
           "x"
         ],
         "type": "object"
-      }
+      },
+      "op": "loss"
     },
     {
-      "op": "grad",
       "description": "TTT gradient",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "W": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "eta": {
+            "default": 0.01,
+            "minimum": 0,
+            "type": "number"
+          },
+          "target": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "x": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
           "W",
           "x"
         ],
         "type": "object"
-      }
+      },
+      "op": "grad"
     },
     {
-      "op": "step",
       "description": "One TTT weight update",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "W": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "eta": {
+            "default": 0.01,
+            "minimum": 0,
+            "type": "number"
+          },
+          "target": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "x": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
           "W",
           "x"
         ],
         "type": "object"
-      }
+      },
+      "op": "step"
     },
     {
-      "op": "forward",
       "description": "Update then project",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "W": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "eta": {
+            "default": 0.01,
+            "minimum": 0,
+            "type": "number"
+          },
+          "target": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "x": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
           "W",
           "x"
         ],
         "type": "object"
-      }
+      },
+      "op": "forward"
     },
     {
-      "op": "sequence",
       "description": "TTT over a sequence, explicit W0",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "W0": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "eta": {
+            "default": 0.01,
+            "minimum": 0,
+            "type": "number"
+          },
+          "x_seq": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
         "required": [
           "x_seq",
           "W0"
         ],
         "type": "object"
-      }
+      },
+      "op": "sequence"
     },
     {
-      "op": "init",
       "description": "numpy RNG init (rejected)",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {},
         "required": [],
         "type": "object"
-      }
+      },
+      "op": "init"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference TTT-linear organelle (ALGOS ttt_linear.py port)",
+  "name": "ttt-linear",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

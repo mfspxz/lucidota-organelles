@@ -14,13 +14,25 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
+/// Wave104: bounded/masked error echo.
+fn echo(s: &str) -> String {
+    s.chars().take(64).map(|c| {
+        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
+    }).collect()
+}
+/// Wave104: canonical identity (<=4096 chars, no control/invisible/bidi).
+fn canonical(s: &str) -> bool {
+    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+}
+
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
         .ok_or_else(|| err("object input required"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -40,7 +52,9 @@ fn exact_f64(v: &Value) -> Option<f64> {
     v.as_f64().filter(|f| f.is_finite())
 }
 fn identity_ok(s: &str) -> bool {
-    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
+    // Wave104: canonical identity; control/invisible/bidi
+    // lookalikes evaded collision checks and split identities.
+    canonical(s)
 }
 fn norm0(v: f64) -> f64 {
     if v == 0.0 {
@@ -120,11 +134,16 @@ fn confounders_shape(input: &Value) -> Result<Vec<String>, OrganelleError> {
             }
             let mut seen = std::collections::HashSet::new();
             let mut out: Vec<String> = Vec::new();
+            // Wave104: total identity-text budget (borrowed).
+            let mut budget = 10_000_000usize;
             for c in list {
                 let c = c
                     .as_str()
                     .filter(|c| identity_ok(c))
                     .ok_or_else(|| err("confounders must be non-blank strings"))?;
+                budget = budget
+                    .checked_sub(c.len())
+                    .ok_or_else(|| err("total confounder text exceeds 10000000 budget"))?;
                 if !seen.insert(c.to_string()) {
                     return Err(err("confounders must be unique"));
                 }
@@ -243,11 +262,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         .ok_or_else(|| err("methods must be a non-empty string array"))?;
                     let mut seen = std::collections::HashSet::new();
                     let mut out: Vec<String> = Vec::new();
+                    let mut budget = 10_000_000usize;
                     for m in list {
                         let m = m
                             .as_str()
                             .filter(|m| identity_ok(m))
                             .ok_or_else(|| err("methods must be non-blank strings"))?;
+                        budget = budget
+                            .checked_sub(m.len())
+                            .ok_or_else(|| err("total method text exceeds 10000000 budget"))?;
                         if !seen.insert(m.to_string()) {
                             return Err(err("methods must be unique"));
                         }
@@ -274,7 +297,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             Ok(Value::Object(out))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -292,21 +318,21 @@ pub fn manifest() -> OrganelleManifest {
                 op: "estimate".to_string(),
                 description: "Difference-in-means ATE + pstdev CI (effect_id uuid omitted)"
                     .to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"treatment":{"type":"string","maxLength":4096},"outcome":{"type":"string","maxLength":4096},"data":{"type":"object"},"confounders":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}}},"required":["treatment", "outcome", "data"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"treatment":{"type":"string","minLength":1,"maxLength":4096},"outcome":{"type":"string","minLength":1,"maxLength":4096},"data":{"type":"object","additionalProperties":{"type":"array","maxItems":100000,"items":{"type":"number"}}},"confounders":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}}},"required":["treatment", "outcome", "data"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "heterogeneous".to_string(),
                 description: "Overall heterogeneous effect".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"treatment":{"type":"string","maxLength":4096},"outcome":{"type":"string","maxLength":4096},"data":{"type":"object"},"confounders":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}}},"required":["treatment", "outcome", "data"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"treatment":{"type":"string","minLength":1,"maxLength":4096},"outcome":{"type":"string","minLength":1,"maxLength":4096},"data":{"type":"object","additionalProperties":{"type":"array","maxItems":100000,"items":{"type":"number"}}},"confounders":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}}},"required":["treatment", "outcome", "data"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "refutation".to_string(),
                 description: "Refutation suite verdicts".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"ate_estimate":{},"refutation_passed":{"type":"boolean"},"methods":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}}},"required":["ate_estimate", "refutation_passed"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"ate_estimate":{},"refutation_passed":{"type":"boolean"},"methods":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}}},"required":["ate_estimate", "refutation_passed"]}),
                 mutation_class: None,
                 required_capability: None,
             },

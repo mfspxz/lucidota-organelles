@@ -1,67 +1,123 @@
 {
-  "schema_version": "1",
-  "name": "patternalysis",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "pa",
-  "version": "1.0.0",
-  "description": "Reference Groq patternalysis lens/digest kernel (scripts/groq_patternalysis.py port)",
   "contracts": [
     {
-      "op": "digest",
       "description": "Noise-filter findings and build digest",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "rows": {
+            "items": {
+              "properties": {
+                "file": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "finding": {
+                  "maxLength": 1000000,
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "file",
+                "finding"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
           "rows"
         ],
         "type": "object"
-      }
+      },
+      "op": "digest"
     },
     {
-      "op": "lenses",
       "description": "The 20 analysis lenses",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {},
         "required": [],
         "type": "object"
-      }
+      },
+      "op": "lenses"
     },
     {
-      "op": "payload",
       "description": "Chat payload for one lens",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "digest": {
+            "maxLength": 1000000,
+            "type": "string"
+          },
+          "lens_index": {
+            "maximum": 19,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "real_count": {
+            "maximum": 100000,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
         "required": [
           "lens_index",
           "real_count",
           "digest"
         ],
         "type": "object"
-      }
+      },
+      "op": "payload"
     },
     {
-      "op": "retry_policy",
       "description": "429/403/503 retry sleep policy",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "attempt": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "status": {
+            "maximum": 599,
+            "minimum": 100
+          }
+        },
         "required": [
           "attempt",
           "status"
         ],
         "type": "object"
-      }
+      },
+      "op": "retry_policy"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference Groq patternalysis lens/digest kernel (scripts/groq_patternalysis.py port)",
+  "name": "patternalysis",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }
