@@ -1,62 +1,116 @@
 {
- "authority": {
-  "declared_valence": "proven",
-  "granted_capabilities": [],
-  "mutation_class": "read_only",
-  "required_capability": null
- },
- "codon": "by",
- "contracts": [
-  {
-   "description": "P(E) = likelihood*prior + false_positive*(1-prior)",
-   "input_schema": {
-    "required": [
-     "prior",
-     "likelihood",
-     "false_positive"
+    "authority": {
+        "declared_valence": "proven",
+        "granted_capabilities": [],
+        "mutation_class": "read_only",
+        "required_capability": null
+    },
+    "codon": "by",
+    "contracts": [
+        {
+            "description": "P(E) = likelihood*prior + false_positive*(1-prior)",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "false_positive": {
+                        "maximum": 1,
+                        "minimum": 0,
+                        "type": "number"
+                    },
+                    "likelihood": {
+                        "maximum": 1,
+                        "minimum": 0,
+                        "type": "number"
+                    },
+                    "prior": {
+                        "maximum": 1,
+                        "minimum": 0,
+                        "type": "number"
+                    }
+                },
+                "required": [
+                    "prior",
+                    "likelihood",
+                    "false_positive"
+                ],
+                "type": "object"
+            },
+            "op": "marginal"
+        },
+        {
+            "description": "Posterior = prior*likelihood/marginal",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "likelihood": {
+                        "maximum": 1,
+                        "minimum": 0,
+                        "type": "number"
+                    },
+                    "marginal": {
+                        "maximum": 1,
+                        "minimum": 0,
+                        "type": "number"
+                    },
+                    "prior": {
+                        "maximum": 1,
+                        "minimum": 0,
+                        "type": "number"
+                    }
+                },
+                "required": [
+                    "prior",
+                    "likelihood",
+                    "marginal"
+                ],
+                "type": "object"
+            },
+            "op": "update"
+        },
+        {
+            "description": "Composition: marginal then update in one call",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "false_positive": {
+                        "maximum": 1,
+                        "minimum": 0,
+                        "type": "number"
+                    },
+                    "likelihood": {
+                        "maximum": 1,
+                        "minimum": 0,
+                        "type": "number"
+                    },
+                    "prior": {
+                        "maximum": 1,
+                        "minimum": 0,
+                        "type": "number"
+                    }
+                },
+                "required": [
+                    "prior",
+                    "likelihood",
+                    "false_positive"
+                ],
+                "type": "object"
+            },
+            "op": "posterior"
+        }
     ],
-    "type": "object"
-   },
-   "op": "marginal"
-  },
-  {
-   "description": "Posterior = prior*likelihood/marginal",
-   "input_schema": {
-    "required": [
-     "prior",
-     "likelihood",
-     "marginal"
+    "description": "Reference Bayesian update organelle (ALGOS bayes_update.py port)",
+    "name": "bayes",
+    "receipt_policy": {
+        "algorithm": "sha256",
+        "chain": true,
+        "content_addressed": true
+    },
+    "schema_version": "1",
+    "transports": [
+        "native",
+        "unix_socket",
+        "mcp",
+        "rest"
     ],
-    "type": "object"
-   },
-   "op": "update"
-  },
-  {
-   "description": "Composition: marginal then update in one call",
-   "input_schema": {
-    "required": [
-     "prior",
-     "likelihood",
-     "false_positive"
-    ],
-    "type": "object"
-   },
-   "op": "posterior"
-  }
- ],
- "description": "Reference Bayesian update organelle (ALGOS bayes_update.py port)",
- "name": "bayes",
- "receipt_policy": {
-  "algorithm": "sha256",
-  "chain": true,
-  "content_addressed": true
- },
- "schema_version": "1",
- "transports": [
-  "native",
-  "unix_socket",
-  "mcp",
-  "rest"
- ],
- "version": "1.0.0"
+    "version": "1.0.0"
 }

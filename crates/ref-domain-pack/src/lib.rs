@@ -12,6 +12,23 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave98: bounded/masked error echo.
+fn echo(s: &str) -> String {
+    s.chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+            {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -53,7 +70,7 @@ fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .as_object()
         .ok_or_else(|| err("object input required"))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
-        return Err(err(format!("unknown field {k}")));
+        return Err(err(format!("unknown field {}", echo(k))));
     }
     Ok(())
 }
@@ -149,7 +166,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             Ok(serde_json::json!({"code": code, "bytes": code.len()}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -173,14 +193,14 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "payload".to_string(),
                 description: "Chat payload for a workorder prompt".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["prompt"],"properties":{"prompt":{"type":"string","maxLength":100000},"max_tokens":{"type":"integer","minimum":1,"maximum":1000000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["prompt"],"properties":{"prompt":{"type":"string","minLength":1,"maxLength":100000},"max_tokens":{"type":"integer","minimum":1,"maximum":1000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "strip_fences".to_string(),
                 description: "Strip markdown fences from model output".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["content"],"properties":{"content":{"type":"string","maxLength":1000000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["content"],"properties":{"content":{"type":"string","minLength":1,"maxLength":1000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },

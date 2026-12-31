@@ -13,6 +13,23 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave98: bounded/masked error echo.
+fn echo(s: &str) -> String {
+    s.chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+            {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -76,12 +93,27 @@ pub fn update_hypothesis(posterior_in: f64, lr: f64) -> Result<f64, OrganelleErr
         Err(err("posterior not finite"))
     }
 }
+/// Wave98: canonical identity — non-blank, unpadded, bounded, and no
+/// control/invisible/bidi characters (lookalikes evaded duplicate checks).
+fn identity(v: &Value) -> Option<&str> {
+    v.as_str().filter(|s| {
+        !s.trim().is_empty()
+            && s.trim() == *s
+            && s.chars().count() <= 4096
+            && !s.chars().any(|c| {
+                c.is_control()
+                    || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}'
+                        | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                        | '\u{2060}'..='\u{2064}' | '\u{feff}')
+            })
+    })
+}
 fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
         .ok_or_else(|| err("object input required"))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
-        return Err(err(format!("unknown field {k}")));
+        return Err(err(format!("unknown field {}", echo(k))));
     }
     Ok(())
 }
@@ -100,15 +132,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             )?;
             // Padded identities refused (wave65): " ev1 " evaded the
             // exact-string duplicate check and applied evidence twice.
-            let id = input["id"]
-                .as_str()
-                .filter(|s| !s.trim().is_empty() && s.trim() == *s)
-                .ok_or_else(|| err("id required (non-blank, unpadded)"))?;
+            let id = identity(&input["id"])
+                .ok_or_else(|| err("id required (canonical, <=4096 chars)"))?;
             let post = num(input, "posterior")?;
-            let ev = input["evidence_id"]
-                .as_str()
-                .filter(|s| !s.trim().is_empty() && s.trim() == *s)
-                .ok_or_else(|| err("evidence_id required (non-blank, unpadded)"))?;
+            let ev = identity(&input["evidence_id"])
+                .ok_or_else(|| err("evidence_id required (canonical, <=4096 chars)"))?;
             let lr = num(input, "likelihood_ratio")?;
             let mut ids: Vec<Value> = match input.get("evidence_ids") {
                 None => Vec::new(),
@@ -124,10 +152,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // (100001 ids took ~70s).
             let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
             for v in &ids {
-                let s = v
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty() && s.trim() == *s)
-                    .ok_or_else(|| err("evidence_ids must be non-blank unpadded strings"))?;
+                let s = identity(v).ok_or_else(|| err("evidence_ids must be canonical strings"))?;
                 if !seen.insert(s) {
                     return Err(err("evidence_ids must be unique"));
                 }
@@ -145,7 +170,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "claim-specific likelihood models must be supplied by caller",
             ))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -161,7 +189,7 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "update".to_string(),
                 description: "Odds-form posterior update appending evidence id".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["id","posterior","evidence_id","likelihood_ratio"],"properties":{"id":{"type":"string"},"posterior":{"type":"number","minimum":0,"maximum":1},"evidence_id":{"type":"string"},"likelihood_ratio":{"type":"number","minimum":0},"evidence_ids":{"type":"array","maxItems":100000,"items":{"type":"string"}}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["id","posterior","evidence_id","likelihood_ratio"],"properties":{"id":{"type":"string","minLength":1,"maxLength":4096},"posterior":{"type":"number","minimum":0,"maximum":1},"evidence_id":{"type":"string","minLength":1,"maxLength":4096},"likelihood_ratio":{"type":"number","minimum":0},"evidence_ids":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
@@ -169,7 +197,7 @@ pub fn manifest() -> OrganelleManifest {
                 op: "llr".to_string(),
                 description: "Claim-specific LLR: NotImplemented in source, always rejected"
                     .to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["claim_id"],"properties":{"claim_id":{"type":"string"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["claim_id"],"properties":{"claim_id":{"type":"string","minLength":1,"maxLength":4096}}}),
                 mutation_class: None,
                 required_capability: None,
             },

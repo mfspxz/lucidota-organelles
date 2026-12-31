@@ -1,54 +1,77 @@
 {
-  "schema_version": "1",
-  "name": "domain-pack",
-  "codon": "do",
-  "version": "1.0.0",
-  "description": "Reference Groq domain-pack dispatch table (scripts/groq_domain_pack_dispatch.py port)",
-  "contracts": [
-    {
-      "op": "workorders",
-      "description": "Dispatch table: name, prompt, out_file",
-      "input_schema": {
-        "required": [],
-        "type": "object"
-      }
+    "authority": {
+        "declared_valence": "proven",
+        "granted_capabilities": [],
+        "mutation_class": "read_only",
+        "required_capability": null
     },
-    {
-      "op": "payload",
-      "description": "Chat payload for a workorder prompt",
-      "input_schema": {
-        "required": [
-          "prompt"
-        ],
-        "type": "object"
-      }
+    "codon": "do",
+    "contracts": [
+        {
+            "description": "Dispatch table: name, prompt, out_file",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {},
+                "required": [],
+                "type": "object"
+            },
+            "op": "workorders"
+        },
+        {
+            "description": "Chat payload for a workorder prompt",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "max_tokens": {
+                        "maximum": 1000000,
+                        "minimum": 1,
+                        "type": "integer"
+                    },
+                    "prompt": {
+                        "maxLength": 100000,
+                        "minLength": 1,
+                        "type": "string"
+                    }
+                },
+                "required": [
+                    "prompt"
+                ],
+                "type": "object"
+            },
+            "op": "payload"
+        },
+        {
+            "description": "Strip markdown fences from model output",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "content": {
+                        "maxLength": 1000000,
+                        "minLength": 1,
+                        "type": "string"
+                    }
+                },
+                "required": [
+                    "content"
+                ],
+                "type": "object"
+            },
+            "op": "strip_fences"
+        }
+    ],
+    "description": "Reference Groq domain-pack dispatch table (scripts/groq_domain_pack_dispatch.py port)",
+    "name": "domain-pack",
+    "receipt_policy": {
+        "algorithm": "sha256",
+        "chain": true,
+        "content_addressed": true
     },
-    {
-      "op": "strip_fences",
-      "description": "Strip markdown fences from model output",
-      "input_schema": {
-        "required": [
-          "content"
-        ],
-        "type": "object"
-      }
-    }
-  ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
-  },
-  "transports": [
-    "native",
-    "unix_socket",
-    "mcp",
-    "rest"
-  ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+    "schema_version": "1",
+    "transports": [
+        "native",
+        "unix_socket",
+        "mcp",
+        "rest"
+    ],
+    "version": "1.0.0"
 }

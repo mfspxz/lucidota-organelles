@@ -13,6 +13,23 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave98: bounded/masked error echo.
+fn echo(s: &str) -> String {
+    s.chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+            {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -66,7 +83,7 @@ fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .as_object()
         .ok_or_else(|| err("object input required"))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
-        return Err(err(format!("unknown field {k}")));
+        return Err(err(format!("unknown field {}", echo(k))));
     }
     Ok(())
 }
@@ -138,7 +155,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "flatness_index": flatness, "righting_time_index": righting,
                 "recovery_priority": (righting / max_index).clamp(0.0, 1.0)}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -156,7 +176,7 @@ pub fn manifest() -> OrganelleManifest {
             description:
                 "Sphericity/flatness/righting-time/recovery-priority (labelled composition)"
                     .to_string(),
-            input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["length","width","height","mass"],"properties":{"length":{"type":"number"},"width":{"type":"number"},"height":{"type":"number"},"mass":{"type":"number"},"b":{"type":"number"},"k":{"type":"number"},"neck_lever":{"type":"number"},"max_index":{"type":"number"}}}),
+            input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["length","width","height","mass"],"properties":{"length":{"type":"number","minimum":0},"width":{"type":"number","minimum":0},"height":{"type":"number","minimum":0},"mass":{"type":"number","minimum":0},"b":{"type":"number","minimum":0},"k":{"type":"number","minimum":0},"neck_lever":{"type":"number","minimum":0},"max_index":{"type":"number","minimum":0}}}),
             mutation_class: None,
             required_capability: None,
         }],

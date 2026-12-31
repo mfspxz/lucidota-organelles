@@ -1,49 +1,88 @@
 {
-  "schema_version": "1",
-  "name": "bayes-claim",
-  "codon": "bc",
-  "version": "1.0.0",
-  "description": "Reference Bayes claim kernel organelle (ALGOS bayes_claim_kernel.py port)",
-  "contracts": [
-    {
-      "op": "update",
-      "description": "Odds-form posterior update appending evidence id",
-      "input_schema": {
-        "required": [
-          "id",
-          "posterior",
-          "evidence_id",
-          "likelihood_ratio"
-        ],
-        "type": "object"
-      }
+    "authority": {
+        "declared_valence": "proven",
+        "granted_capabilities": [],
+        "mutation_class": "read_only",
+        "required_capability": null
     },
-    {
-      "op": "llr",
-      "description": "Claim-specific LLR: NotImplemented in source, always rejected",
-      "input_schema": {
-        "required": [
-          "claim_id"
-        ],
-        "type": "object"
-      }
-    }
-  ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
-  },
-  "transports": [
-    "native",
-    "unix_socket",
-    "mcp",
-    "rest"
-  ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+    "codon": "bc",
+    "contracts": [
+        {
+            "description": "Odds-form posterior update appending evidence id",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "evidence_id": {
+                        "maxLength": 4096,
+                        "minLength": 1,
+                        "type": "string"
+                    },
+                    "evidence_ids": {
+                        "items": {
+                            "maxLength": 4096,
+                            "minLength": 1,
+                            "type": "string"
+                        },
+                        "maxItems": 100000,
+                        "type": "array"
+                    },
+                    "id": {
+                        "maxLength": 4096,
+                        "minLength": 1,
+                        "type": "string"
+                    },
+                    "likelihood_ratio": {
+                        "minimum": 0,
+                        "type": "number"
+                    },
+                    "posterior": {
+                        "maximum": 1,
+                        "minimum": 0,
+                        "type": "number"
+                    }
+                },
+                "required": [
+                    "id",
+                    "posterior",
+                    "evidence_id",
+                    "likelihood_ratio"
+                ],
+                "type": "object"
+            },
+            "op": "update"
+        },
+        {
+            "description": "Claim-specific LLR: NotImplemented in source, always rejected",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "claim_id": {
+                        "maxLength": 4096,
+                        "minLength": 1,
+                        "type": "string"
+                    }
+                },
+                "required": [
+                    "claim_id"
+                ],
+                "type": "object"
+            },
+            "op": "llr"
+        }
+    ],
+    "description": "Reference Bayes claim kernel organelle (ALGOS bayes_claim_kernel.py port)",
+    "name": "bayes-claim",
+    "receipt_policy": {
+        "algorithm": "sha256",
+        "chain": true,
+        "content_addressed": true
+    },
+    "schema_version": "1",
+    "transports": [
+        "native",
+        "unix_socket",
+        "mcp",
+        "rest"
+    ],
+    "version": "1.0.0"
 }
