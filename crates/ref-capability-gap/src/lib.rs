@@ -27,12 +27,30 @@ pub const MAX_ID_CHARS: usize = 256;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave95: error echoes were unbounded and carried control/bidi/format
+/// characters verbatim (log/terminal spoofing, megabyte error strings).
+fn echo(s: &str) -> String {
+    s.chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+            {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
 fn check_fields(input: &Value, allowed: &[&str], what: &str) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
         .ok_or_else(|| err(format!("{what}: object required")))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
-        return Err(err(format!("unknown field {k}")));
+        return Err(err(format!("unknown field {}", echo(k))));
     }
     Ok(())
 }
@@ -52,7 +70,11 @@ pub fn normalize_id(raw: &str) -> Result<String, OrganelleError> {
             // set hash ambiguous: {"a\nb"} vs {"a", "b"}.
             return Err(err("capability id: control characters rejected"));
         }
-        if matches!(c, '\u{00ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+        if matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2800}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0100}'..='\u{e01ef}' | '\u{e0020}'..='\u{e007f}')
         {
             // Wave62: invisible format chars made ids invisibly distinct.
             return Err(err("capability id: invisible format characters rejected"));
@@ -65,7 +87,13 @@ pub fn normalize_id(raw: &str) -> Result<String, OrganelleError> {
                 last_dash = true;
             }
         } else {
-            out.extend(c.to_lowercase());
+            // Wave95: final sigma ς is the word-final lowercase of Σ;
+            // fold it to σ so case variants of one word coincide.
+            if c == '\u{03c2}' {
+                out.push('\u{03c3}');
+            } else {
+                out.extend(c.to_lowercase());
+            }
             last_dash = false;
         }
     }
@@ -73,7 +101,10 @@ pub fn normalize_id(raw: &str) -> Result<String, OrganelleError> {
         out.pop();
     }
     if out.is_empty() {
-        return Err(err(format!("capability id normalizes to empty: {raw:?}")));
+        return Err(err(format!(
+            "capability id normalizes to empty: {}",
+            echo(raw)
+        )));
     }
     if out.chars().count() > MAX_ID_CHARS {
         return Err(err("capability id: at most 256 chars"));
@@ -87,6 +118,12 @@ fn id_list(v: &Value, key: &str) -> Result<Vec<String>, OrganelleError> {
         .ok_or_else(|| err(format!("{key}: array of id strings required")))?;
     if arr.len() > MAX_IDS {
         return Err(err(format!("{key}: at most {MAX_IDS} ids")));
+    }
+    // Wave95: per-id caps admitted ~160MB of raw text per list
+    // (10000 x 16KB); bound the total before normalizing any of it.
+    let total: usize = arr.iter().map(|x| x.as_str().map_or(0, |s| s.len())).sum();
+    if total > 4 * 1024 * 1024 {
+        return Err(err(format!("{key}: total id text at most 4MiB")));
     }
     arr.iter()
         .map(|x| {
@@ -188,7 +225,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .collect::<Vec<_>>(),
             }))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -200,8 +240,8 @@ pub fn manifest() -> OrganelleManifest {
         version: "1.0.0".to_string(),
         description: "Capability-gap detection: normalized missing-set calculation + frequency counting (open-sable.capability-gap-detection)".to_string(),
         contracts: vec![
-            Contract { op: "gap".to_string(), description: "missing = required - available over normalized ids, with coverage and set hashes".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["required","available"],"properties":{"required":{"type":"array","maxItems":10000},"available":{"type":"array","maxItems":10000}}}), mutation_class: None, required_capability: None },
-            Contract { op: "frequency".to_string(), description: "frequency counting over normalized ids, count-desc/id-asc deterministic ranking".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["items"],"properties":{"items":{"type":"array","maxItems":10000}}}), mutation_class: None, required_capability: None },
+            Contract { op: "gap".to_string(), description: "missing = required - available over normalized ids, with coverage and set hashes".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["required","available"],"properties":{"required":{"type":"array","maxItems":10000,"items":{"type":"string","maxLength":16384}},"available":{"type":"array","maxItems":10000,"items":{"type":"string","maxLength":16384}}}}), mutation_class: None, required_capability: None },
+            Contract { op: "frequency".to_string(), description: "frequency counting over normalized ids, count-desc/id-asc deterministic ranking".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["items"],"properties":{"items":{"type":"array","maxItems":10000,"items":{"type":"string","maxLength":16384}}}}), mutation_class: None, required_capability: None },
         ],
         authority: Authority {
             mutation_class: MutationClass::ReadOnly,

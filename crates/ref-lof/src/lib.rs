@@ -21,12 +21,30 @@ pub const MAX_WORK: u64 = 16_000_000;
 fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
+
+/// Wave95: error echoes were unbounded and carried control/bidi/format
+/// characters verbatim (log/terminal spoofing, megabyte error strings).
+fn echo(s: &str) -> String {
+    s.chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+            {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
 fn check_fields(input: &Value, allowed: &[&str], what: &str) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
         .ok_or_else(|| err(format!("{what}: object required")))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
-        return Err(err(format!("unknown field {k}")));
+        return Err(err(format!("unknown field {}", echo(k))));
     }
     Ok(())
 }
@@ -84,6 +102,16 @@ pub fn parse_points(input: &Value) -> Result<(Vec<Vec<f64>>, usize), OrganelleEr
         }
         let mut v = Vec::new();
         for c in coords {
+            // Wave95: integer coords beyond 2^53 collapse as f64.
+            if let Some(u) = c.as_u64() {
+                if u > (1u64 << 53) {
+                    return Err(err("points[][]: integer beyond exact f64 range"));
+                }
+            } else if let Some(s) = c.as_i64() {
+                if s.unsigned_abs() > (1u64 << 53) {
+                    return Err(err("points[][]: integer beyond exact f64 range"));
+                }
+            }
             let x = c
                 .as_f64()
                 .ok_or_else(|| err("points[][]: numeric required"))?;
@@ -175,18 +203,30 @@ pub fn compute(pts: &[Vec<f64>], k: usize) -> Result<Lof, OrganelleError> {
     }
     let mut lrd = vec![0.0; n];
     for i in 0..n {
-        let s: f64 = neighbors[i].iter().map(|&o| kdist[o].max(dist[i][o])).sum();
-        if s == 0.0 || !s.is_finite() {
+        // Wave95: reachability sum overflows at large scale while the
+        // mean (and lrd = 1/mean) is finite; sum scaled by the max.
+        let reach: Vec<f64> = neighbors[i]
+            .iter()
+            .map(|&o| kdist[o].max(dist[i][o]))
+            .collect();
+        let m = reach.iter().fold(0.0f64, |m, &x| m.max(x));
+        if m == 0.0 || !m.is_finite() {
             return Err(err("lrd undefined: zero/non-finite reachability sum"));
         }
-        lrd[i] = neighbors[i].len() as f64 / s;
+        let mean = m * (reach.iter().map(|&x| x / m).sum::<f64>() / reach.len() as f64);
+        lrd[i] = 1.0 / mean;
         if !lrd[i].is_finite() || lrd[i] == 0.0 {
             return Err(err("lrd outside f64 range"));
         }
     }
+    // Wave95: neighbor-lrd sum overflows at tiny scale while the mean
+    // ratio is finite; average scaled by the max neighbor lrd.
     let lof: Vec<f64> = (0..n)
         .map(|i| {
-            neighbors[i].iter().map(|&o| lrd[o]).sum::<f64>() / neighbors[i].len() as f64 / lrd[i]
+            let m = neighbors[i].iter().fold(0.0f64, |m, &o| m.max(lrd[o]));
+            let mean_ratio =
+                neighbors[i].iter().map(|&o| lrd[o] / m).sum::<f64>() / neighbors[i].len() as f64;
+            mean_ratio * (m / lrd[i])
         })
         .collect();
     if lof.iter().any(|x| !x.is_finite()) {
@@ -247,7 +287,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "k_distance": r.kdist[i], "k": k, "neighbors": nb}),
             )
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 pub fn manifest() -> OrganelleManifest {
@@ -261,14 +304,14 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "score".to_string(),
                 description: "LOF score for every point".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["points","k"],"properties":{"points":{"type":"array","maxItems":2000},"k":{"type":"integer"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["points","k"],"properties":{"points":{"type":"array","minItems":3,"maxItems":2000,"items":{"type":"array","minItems":1,"maxItems":1024,"items":{"type":"number"}}},"k":{"type":"integer","minimum":1}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "explain".to_string(),
                 description: "Neighbor/reachability breakdown for one point".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["points","k","index"],"properties":{"points":{"type":"array","maxItems":2000},"k":{"type":"integer"},"index":{"type":"integer"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["points","k","index"],"properties":{"points":{"type":"array","minItems":3,"maxItems":2000,"items":{"type":"array","minItems":1,"maxItems":1024,"items":{"type":"number"}}},"k":{"type":"integer","minimum":1},"index":{"type":"integer","minimum":0}}}),
                 mutation_class: None,
                 required_capability: None,
             },

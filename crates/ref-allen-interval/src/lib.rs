@@ -16,12 +16,30 @@ use std::sync::Arc;
 fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
+
+/// Wave95: error echoes were unbounded and carried control/bidi/format
+/// characters verbatim (log/terminal spoofing, megabyte error strings).
+fn echo(s: &str) -> String {
+    s.chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+            {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
 fn check_fields(input: &Value, allowed: &[&str], what: &str) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
         .ok_or_else(|| err(format!("{what}: object required")))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
-        return Err(err(format!("unknown field {k}")));
+        return Err(err(format!("unknown field {}", echo(k))));
     }
     Ok(())
 }
@@ -100,7 +118,11 @@ pub fn compose(r1: &str, r2: &str) -> Result<Vec<&'static str>, OrganelleError> 
         return Err(err("compose: relation name too long"));
     }
     if !RELATIONS.contains(&r1) || !RELATIONS.contains(&r2) {
-        return Err(err(format!("compose: unknown relation {r1}/{r2}")));
+        return Err(err(format!(
+            "compose: unknown relation {}/{}",
+            echo(r1),
+            echo(r2)
+        )));
     }
     let mut out = BTreeSet::new();
     // Every Allen order-type is realizable with endpoint ranks in 0..6.
@@ -184,7 +206,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .ok_or_else(|| err("second required"))?;
             Ok(serde_json::json!({"first":r1,"second":r2,"possible":compose(r1,r2)?}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 pub fn manifest() -> OrganelleManifest {
@@ -198,7 +223,7 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "relate".to_string(),
                 description: "Relation of interval a to interval b".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"array","minItems":2,"maxItems":2},"b":{"type":"array","minItems":2,"maxItems":2}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}},"b":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
@@ -207,7 +232,7 @@ pub fn manifest() -> OrganelleManifest {
                 description:
                     "Possible relations for first then second (exact order-type enumeration)"
                         .to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["first","second"],"properties":{"first":{"type":"string"},"second":{"type":"string"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["first","second"],"properties":{"first":{"type":"string","maxLength":64,"enum":RELATIONS},"second":{"type":"string","maxLength":64,"enum":RELATIONS}}}),
                 mutation_class: None,
                 required_capability: None,
             },

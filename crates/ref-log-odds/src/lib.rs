@@ -20,6 +20,28 @@ use std::sync::Arc;
 fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
+
+/// Wave95: error echoes were unbounded and carried control/bidi/format
+/// characters verbatim (log/terminal spoofing, megabyte error strings).
+fn echo(s: &str) -> String {
+    s.chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+            {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+fn is_invisible(c: char) -> bool {
+    matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+}
 fn prob(v: &Value, what: &str) -> Result<f64, OrganelleError> {
     let x = v
         .as_f64()
@@ -46,7 +68,7 @@ fn check_fields(input: &Value, allowed: &[&str], what: &str) -> Result<(), Organ
         .as_object()
         .ok_or_else(|| err(format!("{what}: object required")))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
-        return Err(err(format!("unknown field {k}")));
+        return Err(err(format!("unknown field {}", echo(k))));
     }
     Ok(())
 }
@@ -83,12 +105,12 @@ pub fn combine(input: &Value) -> Result<Value, OrganelleError> {
         if name.is_empty()
             || name.chars().count() > 256
             || name.trim() != name
-            || name.chars().any(|c| c.is_control())
+            || name.chars().any(|c| c.is_control() || is_invisible(c))
         {
             return Err(err("evidence[].name: 1..=256 chars, unpadded, no controls"));
         }
         if !seen_names.insert(name.to_string()) {
-            return Err(err(format!("duplicate evidence name {name}")));
+            return Err(err(format!("duplicate evidence name {}", echo(name))));
         }
         if e.get("likelihood_ratio").is_some() && e.get("observed").is_some() {
             return Err(err("evidence[]: observed only with sensitivity form"));
@@ -99,6 +121,14 @@ pub fn combine(input: &Value) -> Result<Value, OrganelleError> {
             return Err(err("evidence[]: exactly one of likelihood_ratio or sensitivity+false_positive_rate required"));
         }
         let lr = if has_lr {
+            // Wave95: integer LR beyond 2^53 rounds silently as f64.
+            if let Some(u) = e["likelihood_ratio"].as_u64() {
+                if u > (1u64 << 53) {
+                    return Err(err(
+                        "evidence[].likelihood_ratio: integer beyond exact f64 range",
+                    ));
+                }
+            }
             let x = e["likelihood_ratio"]
                 .as_f64()
                 .ok_or_else(|| err("evidence[].likelihood_ratio: numeric required"))?;
@@ -160,7 +190,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "combine" => combine(input),
         "convert" => convert(input),
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 pub fn manifest() -> OrganelleManifest {
@@ -177,14 +210,14 @@ pub fn manifest() -> OrganelleManifest {
                 op: "combine".to_string(),
                 description: "Posterior from prior + independent evidence likelihood ratios"
                     .to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["prior_prob","evidence"],"properties":{"prior_prob":{"type":"number"},"evidence":{"type":"array","minItems":1,"maxItems":10000,"items":{"type":"object"}}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["prior_prob","evidence"],"properties":{"prior_prob":{"type":"number","minimum":0,"maximum":1},"evidence":{"type":"array","minItems":1,"maxItems":10000,"items":{"type":"object","additionalProperties":false,"required":["name"],"properties":{"name":{"type":"string","minLength":1,"maxLength":256},"likelihood_ratio":{"type":"number"},"sensitivity":{"type":"number","minimum":0,"maximum":1},"false_positive_rate":{"type":"number","minimum":0,"maximum":1},"observed":{"type":"boolean"}}}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "convert".to_string(),
                 description: "Convert between probability, odds and log-odds".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"prob":{"type":"number"},"log_odds":{"type":"number"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"prob":{"type":"number","minimum":0,"maximum":1},"log_odds":{"type":"number"}}}),
                 mutation_class: None,
                 required_capability: None,
             },

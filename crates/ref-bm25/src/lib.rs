@@ -23,12 +23,34 @@ pub const MAX_QUERY_BYTES: usize = 100_000;
 fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
+
+/// Wave95: error echoes were unbounded and carried control/bidi/format
+/// characters verbatim (log/terminal spoofing, megabyte error strings).
+fn echo(s: &str) -> String {
+    s.chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+            {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+fn is_invisible(c: char) -> bool {
+    matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+}
 fn check_fields(input: &Value, allowed: &[&str], what: &str) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
         .ok_or_else(|| err(format!("{what}: object required")))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
-        return Err(err(format!("unknown field {k}")));
+        return Err(err(format!("unknown field {}", echo(k))));
     }
     Ok(())
 }
@@ -87,6 +109,12 @@ pub fn rank(
     if query.len() > MAX_QUERY_BYTES {
         return Err(err("rank: query at most 100000 bytes"));
     }
+    // Wave95: per-doc caps admitted 500MB of corpus text
+    // (5000 x 100KB); bound the total before tokenizing.
+    let total_text: usize = docs.iter().map(|(_, t)| t.len()).sum();
+    if total_text > 8 * 1024 * 1024 {
+        return Err(err("rank: total corpus text at most 8MiB"));
+    }
     let qterms: Vec<String> = {
         let mut seen = BTreeSet::new();
         tokenize(query)
@@ -111,10 +139,13 @@ pub fn rank(
         // bypassing the duplicate-id guard.
         if id.trim() != id.as_str()
             || id.is_empty()
-            || id.chars().any(|c| c.is_control())
+            || id.chars().any(|c| c.is_control() || is_invisible(c))
             || !ids.insert(id.clone())
         {
-            return Err(err(format!("rank: empty/duplicate/non-canonical id {id}")));
+            return Err(err(format!(
+                "rank: empty/duplicate/non-canonical id {}",
+                echo(id)
+            )));
         }
         let toks = tokenize(text);
         lens.push(toks.len());
@@ -132,39 +163,51 @@ pub fn rank(
     for t in &qterms {
         df_map.insert(t.as_str(), tf.iter().filter(|m| m.contains_key(t)).count());
     }
-    let mut results = Vec::new();
-    for (i, (id, _)) in docs.iter().enumerate() {
+    // Wave95: per-term rows were built for every document before
+    // truncating to top_k (5000 docs x 1000 terms of JSON for top_k=1);
+    // score first, build term rows only for retained results.
+    let contrib = |i: usize, t: &str| -> Result<(f64, usize, f64, f64), OrganelleError> {
+        let df = df_map[t];
+        let f = *tf[i].get(t).unwrap_or(&0) as f64;
+        let w = idf(docs.len(), df)?;
+        let c = if f == 0.0 {
+            0.0
+        } else {
+            w * f * (k1 + 1.0) / (f + k1 * (1.0 - b + b * lens[i] as f64 / avgdl))
+        };
+        if !c.is_finite() {
+            return Err(err("rank: non-finite contribution"));
+        }
+        Ok((f, df, w, c))
+    };
+    let mut scored: Vec<(usize, f64)> = Vec::with_capacity(docs.len());
+    for i in 0..docs.len() {
         let mut score = 0.0f64;
-        let mut terms = Vec::new();
         for t in &qterms {
-            let df = df_map[t.as_str()];
-            let f = *tf[i].get(t).unwrap_or(&0) as f64;
-            let w = idf(docs.len(), df)?;
-            let contrib = if f == 0.0 {
-                0.0
-            } else {
-                w * f * (k1 + 1.0) / (f + k1 * (1.0 - b + b * lens[i] as f64 / avgdl))
-            };
-            if !contrib.is_finite() {
-                return Err(err("rank: non-finite contribution"));
-            }
-            score += contrib;
-            terms.push(serde_json::json!({"term":t,"tf":f,"df":df,"idf":w,"contribution":contrib}));
+            score += contrib(i, t)?.3;
         }
         if !score.is_finite() {
             return Err(err("rank: non-finite score"));
         }
-        results.push(serde_json::json!({"id":id,"score":score,"doc_len":lens[i],"terms":terms}));
+        scored.push((i, score));
     }
-    results.sort_by(|a, c| {
-        c["score"]
-            .as_f64()
+    scored.sort_by(|a, c| {
+        c.1.partial_cmp(&a.1)
             .unwrap()
-            .partial_cmp(&a["score"].as_f64().unwrap())
-            .unwrap()
-            .then_with(|| a["id"].as_str().cmp(&c["id"].as_str()))
+            .then_with(|| docs[a.0].0.cmp(&docs[c.0].0))
     });
-    results.truncate(top_k);
+    scored.truncate(top_k);
+    let mut results = Vec::with_capacity(scored.len());
+    for (i, score) in scored {
+        let mut terms = Vec::with_capacity(qterms.len());
+        for t in &qterms {
+            let (f, df, w, c) = contrib(i, t)?;
+            terms.push(serde_json::json!({"term":t,"tf":f,"df":df,"idf":w,"contribution":c}));
+        }
+        results.push(
+            serde_json::json!({"id":docs[i].0,"score":score,"doc_len":lens[i],"terms":terms}),
+        );
+    }
     Ok(
         serde_json::json!({"query_terms":qterms,"doc_count":docs.len(),"avg_doc_len":avgdl,
         "k1":k1,"b":b,"results":results}),
@@ -224,7 +267,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let d = integral_u64(&input["doc_freq"], "doc_freq")? as usize;
             Ok(serde_json::json!({"doc_count":n,"doc_freq":d,"idf":idf(n,d)?}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 pub fn manifest() -> OrganelleManifest {
@@ -238,14 +284,14 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "rank".to_string(),
                 description: "Rank documents against a query by exact BM25".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["documents","query"],"properties":{"documents":{"type":"array","maxItems":5000},"query":{"type":"string"},"k1":{"type":"number"},"b":{"type":"number"},"top_k":{"type":"integer"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["documents","query"],"properties":{"documents":{"type":"array","minItems":1,"maxItems":5000,"items":{"type":"object","additionalProperties":false,"required":["id","text"],"properties":{"id":{"type":"string","minLength":1,"maxLength":256},"text":{"type":"string","maxLength":100000}}}},"query":{"type":"string","maxLength":100000},"k1":{"type":"number","minimum":0,"maximum":1000},"b":{"type":"number","minimum":0,"maximum":1},"top_k":{"type":"integer","minimum":1,"maximum":10000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "idf".to_string(),
                 description: "Non-negative Robertson IDF for doc_count/doc_freq".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["doc_count","doc_freq"],"properties":{"doc_count":{"type":"integer"},"doc_freq":{"type":"integer"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["doc_count","doc_freq"],"properties":{"doc_count":{"type":"integer","minimum":1},"doc_freq":{"type":"integer","minimum":0}}}),
                 mutation_class: None,
                 required_capability: None,
             },

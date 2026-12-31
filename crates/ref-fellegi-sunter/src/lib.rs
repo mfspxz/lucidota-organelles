@@ -20,12 +20,34 @@ use std::sync::Arc;
 fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
+
+/// Wave95: error echoes were unbounded and carried control/bidi/format
+/// characters verbatim (log/terminal spoofing, megabyte error strings).
+fn echo(s: &str) -> String {
+    s.chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+            {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+fn is_invisible(c: char) -> bool {
+    matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+}
 fn check_fields(input: &Value, allowed: &[&str], what: &str) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
         .ok_or_else(|| err(format!("{what}: object required")))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
-        return Err(err(format!("unknown field {k}")));
+        return Err(err(format!("unknown field {}", echo(k))));
     }
     Ok(())
 }
@@ -35,7 +57,10 @@ fn canonical_name(v: &Value, what: &str) -> Result<String, OrganelleError> {
         .ok_or_else(|| err(format!("{what}: string required")))?;
     // Wave62: padded/blank/control names were distinct identities that
     // bypassed duplicate guards; bound promised chars but counted bytes.
-    if name.trim() != name || name.is_empty() || name.chars().any(|c| c.is_control()) {
+    if name.trim() != name
+        || name.is_empty()
+        || name.chars().any(|c| c.is_control() || is_invisible(c))
+    {
         return Err(err(format!("{what}: canonical name required")));
     }
     if name.chars().count() > 256 {
@@ -74,10 +99,12 @@ pub fn weight(fields: &Value) -> Result<(f64, Vec<Value>), OrganelleError> {
         let agree = f["agree"]
             .as_bool()
             .ok_or_else(|| err("fields[].agree: boolean required"))?;
+        // Wave95: ratio over/underflowed f64 at extreme m/u while the
+        // log2 weight itself is finite; compute in the log domain.
         let w = if agree {
-            (m / u).log2()
+            m.log2() - u.log2()
         } else {
-            ((1.0 - m) / (1.0 - u)).log2()
+            (1.0 - m).log2() - (1.0 - u).log2()
         };
         if !w.is_finite() {
             return Err(err("fields[]: weight overflow (m/u ratio)"));
@@ -155,7 +182,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "score" => score(input),
         "classify" => classify(input),
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 pub fn manifest() -> OrganelleManifest {
@@ -173,7 +203,7 @@ pub fn manifest() -> OrganelleManifest {
                 description:
                     "Total weight, likelihood ratio and posterior match probability for one pair"
                         .to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["prior_match_prob","fields"],"properties":{"prior_match_prob":{"type":"number"},"fields":{"type":"array","minItems":1,"maxItems":1024,"items":{"type":"object"}}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["prior_match_prob","fields"],"properties":{"prior_match_prob":{"type":"number","minimum":0,"maximum":1},"fields":{"type":"array","minItems":1,"maxItems":1024,"items":{"type":"object","additionalProperties":false,"required":["name","m","u","agree"],"properties":{"name":{"type":"string","minLength":1,"maxLength":256},"m":{"type":"number","minimum":0,"maximum":1},"u":{"type":"number","minimum":0,"maximum":1},"agree":{"type":"boolean"}}}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
@@ -182,7 +212,7 @@ pub fn manifest() -> OrganelleManifest {
                 description:
                     "Match/possible/non-match classification of pairs by weight thresholds"
                         .to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["upper","lower","pairs"],"properties":{"upper":{"type":"number"},"lower":{"type":"number"},"pairs":{"type":"array","minItems":1,"maxItems":10000,"items":{"type":"object"}}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["upper","lower","pairs"],"properties":{"upper":{"type":"number"},"lower":{"type":"number"},"pairs":{"type":"array","minItems":1,"maxItems":10000,"items":{"type":"object","additionalProperties":false,"required":["id","fields"],"properties":{"id":{"type":"string","minLength":1,"maxLength":256},"fields":{"type":"array","minItems":1,"maxItems":1024,"items":{"type":"object","additionalProperties":false,"required":["name","m","u","agree"],"properties":{"name":{"type":"string","minLength":1,"maxLength":256},"m":{"type":"number","minimum":0,"maximum":1},"u":{"type":"number","minimum":0,"maximum":1},"agree":{"type":"boolean"}}}}}}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
