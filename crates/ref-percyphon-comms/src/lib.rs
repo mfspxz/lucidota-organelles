@@ -341,13 +341,40 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input object required"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err("unknown field"));
         }
     }
     Ok(())
 }
 fn clean_str(s: &str) -> bool {
     !s.trim().is_empty() && s.trim() == s
+}
+fn clean_identity(s: &str) -> bool {
+    clean_str(s) && s.chars().count() <= 4096 && !s.chars().any(|c| c.is_control())
+}
+// Borrowed total-size budget over a passthrough row (keys + string values,
+// iterative so nesting depth cannot recurse): extra fields are pinned
+// passthrough-ignored and slots only counted, but size was unbudgeted.
+fn row_budget(row: &Value) -> Result<(), OrganelleError> {
+    let mut total = 0usize;
+    let mut stack: Vec<&Value> = vec![row];
+    while let Some(v) = stack.pop() {
+        match v {
+            Value::String(t) => total = total.saturating_add(t.chars().count()),
+            Value::Array(a) => stack.extend(a.iter()),
+            Value::Object(o) => {
+                for (k, val) in o {
+                    total = total.saturating_add(k.chars().count());
+                    stack.push(val);
+                }
+            }
+            _ => {}
+        }
+        if total > 1_000_000 {
+            return Err(err("row total chars exceeds 1000000"));
+        }
+    }
+    Ok(())
 }
 
 fn check_text(text: &str) -> Result<(), OrganelleError> {
@@ -392,25 +419,45 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "classify" => {
             check_fields(input, &["text"])?;
-            let text = text_of(input, "text")?;
-            check_text(&text)?;
-            Ok(classify(&text))
+            let text = input["text"]
+                .as_str()
+                .ok_or_else(|| err("text required (string)"))?;
+            check_text(text)?;
+            Ok(classify(text))
         }
         "batch" => {
             check_fields(input, &["texts"])?;
-            let texts = str_list(&input["texts"])?;
-            if texts.len() > 100_000 {
+            // Borrowed shape caps before cloning/classifying any text.
+            let arr = input["texts"]
+                .as_array()
+                .ok_or_else(|| err("texts must be a string array"))?;
+            if arr.len() > 100_000 {
                 return Err(err("texts exceeds 100000"));
             }
-            if texts.iter().map(|t| t.chars().count()).sum::<usize>() > 1_000_000 {
+            let total: usize = arr
+                .iter()
+                .map(|t| t.as_str().map_or(0, |t| t.chars().count()))
+                .sum();
+            if total > 1_000_000 {
                 return Err(err("batch text exceeds 1000000 chars total"));
             }
-            Ok(serde_json::json!({"results":
-                texts.iter().map(|t| classify(t)).collect::<Vec<_>>()}))
+            let mut results = Vec::with_capacity(arr.len());
+            for t in arr {
+                let t = t
+                    .as_str()
+                    .ok_or_else(|| err("texts must be a string array"))?;
+                results.push(classify(t));
+            }
+            Ok(serde_json::json!({"results": results}))
         }
         "enrich" => {
             check_fields(input, &["row", "text"])?;
+            let text = input["text"]
+                .as_str()
+                .ok_or_else(|| err("text required (string)"))?;
+            check_text(text)?;
             let row = &input["row"];
+            row_budget(row)?;
             // Wave14: a missing/non-object row used to enrich to all-null
             // fields with slot_count 0. Require the copied fields present
             // and correctly typed; persona/alias may be explicit null.
@@ -419,7 +466,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 if obj
                     .get(k)
                     .and_then(|v| v.as_str())
-                    .is_none_or(|s| !clean_str(s))
+                    .is_none_or(|s| !clean_identity(s))
                 {
                     return Err(err(format!("row.{k} required (non-blank unpadded string)")));
                 }
@@ -427,7 +474,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             for k in ["persona", "alias"] {
                 match obj.get(k) {
                     Some(Value::Null) => {}
-                    Some(v) if v.as_str().is_some_and(clean_str) => {}
+                    Some(v) if v.as_str().is_some_and(clean_identity) => {}
                     _ => {
                         return Err(err(format!(
                             "row.{k} required (non-blank unpadded string or null)"
@@ -444,7 +491,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 }
             }
             match obj.get("seed") {
-                Some(v) if v.as_i64().is_some() || v.as_str().is_some_and(clean_str) => {}
+                Some(v) if v.as_i64().is_some() || v.as_str().is_some_and(clean_identity) => {}
                 _ => {
                     return Err(err(
                         "row.seed required (integer or non-blank unpadded string)",
@@ -456,8 +503,6 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 Some(_) => return Err(err("row.slots exceeds 100000")),
                 None => return Err(err("row.slots required (array)")),
             }
-            let text = text_of(input, "text")?;
-            check_text(&text)?;
             let snippet: String = text.chars().take(200).collect();
             Ok(serde_json::json!({
                 "vuuid": row["vuuid"], "name": row["name"],
@@ -466,12 +511,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "relevance_confidence_bps": row["relevance_confidence_bps"],
                 "seed": row["seed"], "authority": row["authority"],
                 "slot_count": row["slots"].as_array().map_or(0, |a| a.len()),
-                "comms_classification": classify(&text),
+                "comms_classification": classify(text),
                 "enriched_text_snippet": snippet,
                 "mutation_class": "read_only",
                 "schema": "lucidota.percyphon.comms_filter.v1"}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found("unknown op")),
     }
 }
 
@@ -488,21 +533,21 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "classify".to_string(),
                 description: "Classify comms pattern in text".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["text"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":1000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "batch".to_string(),
                 description: "Classify batch of texts".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["texts"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["texts"],"properties":{"texts":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "enrich".to_string(),
                 description: "Enrich supplied villager row with classification".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["row", "text"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["row","text"],"properties":{"row":{"type":"object"},"text":{"type":"string","maxLength":1000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },

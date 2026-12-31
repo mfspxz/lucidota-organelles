@@ -14,23 +14,28 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 #[allow(dead_code)]
+fn exact_f64(v: &Value) -> Option<f64> {
+    if let Some(i) = v.as_i64() {
+        if i.unsigned_abs() > (1u64 << 53) {
+            return None;
+        }
+    } else if let Some(u) = v.as_u64() {
+        if u > (1u64 << 53) {
+            return None;
+        }
+    }
+    v.as_f64().filter(|f| f.is_finite())
+}
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
         .ok_or_else(|| err("number array required"))?
         .iter()
-        .map(|x| {
-            x.as_f64()
-                .filter(|f| f.is_finite())
-                .ok_or_else(|| err("finite numbers required"))
-        })
+        .map(|x| exact_f64(x).ok_or_else(|| err("finite numbers required")))
         .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
-        .as_f64()
-        .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+    exact_f64(&input[key]).ok_or_else(|| err(format!("{key} required (finite number)")))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -119,10 +124,8 @@ fn cvec(v: &Value) -> Result<Vec<C>, OrganelleError> {
     }
     arr.iter()
         .map(|p| {
-            if let Some(x) = p.as_f64() {
-                if !x.is_finite() {
-                    return Err(err("finite numbers required"));
-                }
+            if p.is_number() {
+                let x = exact_f64(p).ok_or_else(|| err("finite numbers required"))?;
                 return Ok((x, 0.0));
             }
             let a = f64_list(p)?;
@@ -183,7 +186,18 @@ fn dft(x: &[C], inverse: bool) -> Vec<C> {
         })
         .collect()
 }
-fn bind(x: &[C], y: &[C]) -> Vec<C> {
+fn max_component(v: &[C]) -> f64 {
+    v.iter()
+        .map(|c| c.0.abs().max(c.1.abs()))
+        .fold(0.0f64, f64::max)
+}
+fn scaled(v: &[C], scale: f64) -> Vec<C> {
+    v.iter().map(|c| (c.0 / scale, c.1 / scale)).collect()
+}
+fn all_finite(v: &[C]) -> bool {
+    v.iter().all(|c| c.0.is_finite() && c.1.is_finite())
+}
+fn bind_direct(x: &[C], y: &[C]) -> Vec<C> {
     let (fx, fy) = (dft(x, false), dft(y, false));
     let prod: Vec<C> = fx
         .iter()
@@ -192,7 +206,22 @@ fn bind(x: &[C], y: &[C]) -> Vec<C> {
         .collect();
     dft(&prod, true)
 }
-fn frac_power(y: &[C], alpha: f64) -> Vec<C> {
+fn bind(x: &[C], y: &[C]) -> Vec<C> {
+    let direct = bind_direct(x, y);
+    if all_finite(&direct) {
+        return direct;
+    }
+    // Scaled fallback: DFT sums overflow under cancellation although the
+    // convolution is finite. Direct result unchanged when finite.
+    let (sx, sy) = (max_component(x), max_component(y));
+    if sx == 0.0 || sy == 0.0 {
+        return direct;
+    }
+    let r = bind_direct(&scaled(x, sx), &scaled(y, sy));
+    let (lo, hi) = if sx < sy { (sx, sy) } else { (sy, sx) };
+    r.iter().map(|c| (c.0 * lo * hi, c.1 * lo * hi)).collect()
+}
+fn frac_power_direct(y: &[C], alpha: f64) -> Vec<C> {
     let f = dft(y, false);
     let g: Vec<C> = f
         .iter()
@@ -203,6 +232,21 @@ fn frac_power(y: &[C], alpha: f64) -> Vec<C> {
         })
         .collect();
     dft(&g, true)
+}
+fn frac_power(y: &[C], alpha: f64) -> Vec<C> {
+    let direct = frac_power_direct(y, alpha);
+    if all_finite(&direct) {
+        return direct;
+    }
+    let sy = max_component(y);
+    if sy == 0.0 {
+        return direct;
+    }
+    // Magnitude is preserved by construction, so rescaling is exact-scale.
+    frac_power_direct(&scaled(y, sy), alpha)
+        .iter()
+        .map(|c| (c.0 * sy, c.1 * sy))
+        .collect()
 }
 fn similarity(x: &[C], y: &[C]) -> f64 {
     // Scaled norms: unscaled squares overflow at 1e308 (inf/inf = NaN)
@@ -306,20 +350,65 @@ fn cvec_list(v: &Value) -> Result<Vec<Vec<C>>, OrganelleError> {
     if arr.len() > 10_000 {
         return Err(err("hypervector list capped at 10000"));
     }
-    let out: Vec<Vec<C>> = arr.iter().map(cvec).collect::<Result<_, _>>()?;
-    if out.iter().map(|v| v.len()).sum::<usize>() > 1_000_000 {
+    // Borrowed shape budget before converting any vector.
+    let total: usize = arr
+        .iter()
+        .map(|v| v.as_array().map_or(0, |a| a.len()))
+        .sum();
+    if total > 1_000_000 {
         return Err(err("hypervector list elements capped at 1000000"));
     }
-    Ok(out)
+    arr.iter().map(cvec).collect()
 }
 
+fn unbind_direct(z: &[C], y: &[C]) -> Vec<C> {
+    let fy = dft(y, false);
+    let fz = dft(z, false);
+    let prod: Vec<C> = fz
+        .iter()
+        .zip(&fy)
+        .map(|(a, b)| {
+            // Scaled: b.0^2+b.1^2 overflows at 1e308, making the
+            // inverse 0 and the whole result silently zero.
+            let scale = b.0.abs().max(b.1.abs());
+            if scale == 0.0 {
+                return (0.0, 0.0);
+            }
+            let (bs0, bs1) = (b.0 / scale, b.1 / scale);
+            let denom = bs0 * bs0 + bs1 * bs1;
+            let inv = (bs0 / denom, -bs1 / denom);
+            let (a0, a1) = (a.0 / scale, a.1 / scale);
+            (a0 * inv.0 - a1 * inv.1, a0 * inv.1 + a1 * inv.0)
+        })
+        .collect();
+    dft(&prod, true)
+}
+fn unbind(z: &[C], y: &[C]) -> Vec<C> {
+    let direct = unbind_direct(z, y);
+    if all_finite(&direct) {
+        return direct;
+    }
+    // Scaled fallback: DFT sums overflow under cancellation although the
+    // correlation is finite; result scales by sz / sy.
+    let (sz, sy) = (max_component(z), max_component(y));
+    if sz == 0.0 || sy == 0.0 {
+        return direct;
+    }
+    let r = unbind_direct(&scaled(z, sz), &scaled(y, sy));
+    // Multiply/divide in the order that stays finite when one exists.
+    let a: Vec<C> = r.iter().map(|c| (c.0 * sz / sy, c.1 * sz / sy)).collect();
+    if all_finite(&a) {
+        return a;
+    }
+    r.iter().map(|c| (c.0 / sy * sz, c.1 / sy * sz)).collect()
+}
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err("unknown field"));
         }
     }
     Ok(())
@@ -339,49 +428,37 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let z = cvec(&input["Z"])?;
             let y = cvec(&input["Y"])?;
             same_dim(&z, &y)?;
-            let fy = dft(&y, false);
-            let fz = dft(&z, false);
-            let prod: Vec<C> = fz
-                .iter()
-                .zip(&fy)
-                .map(|(a, b)| {
-                    // Scaled: b.0^2+b.1^2 overflows at 1e308, making the
-                    // inverse 0 and the whole result silently zero.
-                    let scale = b.0.abs().max(b.1.abs());
-                    if scale == 0.0 {
-                        return (0.0, 0.0);
-                    }
-                    let (bs0, bs1) = (b.0 / scale, b.1 / scale);
-                    let denom = bs0 * bs0 + bs1 * bs1;
-                    let inv = (bs0 / denom, -bs1 / denom);
-                    let (a0, a1) = (a.0 / scale, a.1 / scale);
-                    (a0 * inv.0 - a1 * inv.1, a0 * inv.1 + a1 * inv.0)
-                })
-                .collect();
-            let r = dft(&prod, true);
+            let r = unbind(&z, &y);
             finite_vec(&r)?;
             Ok(serde_json::json!({"result": cjson(&r)}))
         }
         "fractional_power" => {
             check_fields(input, &["Y", "alpha"])?;
-            let r = frac_power(&cvec(&input["Y"])?, checked_alpha(input)?);
+            let alpha = checked_alpha(input)?;
+            let r = frac_power(&cvec(&input["Y"])?, alpha);
             finite_vec(&r)?;
             Ok(serde_json::json!({"result": cjson(&r)}))
         }
         "fractional_blend" => {
             check_fields(input, &["X", "Y", "alpha"])?;
+            let alpha = checked_alpha(input)?;
             let (x, y) = (cvec(&input["X"])?, cvec(&input["Y"])?);
             same_dim(&x, &y)?;
-            let r = bind(&x, &frac_power(&y, checked_alpha(input)?));
+            let r = bind(&x, &frac_power(&y, alpha));
             finite_vec(&r)?;
             Ok(serde_json::json!({"result": cjson(&r)}))
         }
         "bundle" => {
             check_fields(input, &["hvs", "weights"])?;
-            let w = if input.get("weights").is_some() {
-                Some(f64_list(&input["weights"])?)
-            } else {
-                None
+            let w = match input.get("weights") {
+                Some(v) => {
+                    // Borrowed length cap before converting weights.
+                    if v.as_array().is_some_and(|a| a.len() > 10_000) {
+                        return Err(err("weights capped at 10000"));
+                    }
+                    Some(f64_list(v)?)
+                }
+                None => None,
             };
             Ok(serde_json::json!({"result":
                 cjson(&bundle(&cvec_list(&input["hvs"])?, w)?)}))
@@ -449,7 +526,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "random_hv" => Err(err(
             "numpy default_rng hypervector not ported; supply explicit vectors/pos",
         )),
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found("unknown op")),
     }
 }
 
@@ -465,63 +542,63 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "bind".to_string(),
                 description: "Circular convolution bind (complex pairs)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["X", "Y"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["X","Y"],"properties":{"X":{"type":"array","maxItems":8192},"Y":{"type":"array","maxItems":8192}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "unbind".to_string(),
                 description: "Circular correlation unbind".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["Z", "Y"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["Z","Y"],"properties":{"Z":{"type":"array","maxItems":8192},"Y":{"type":"array","maxItems":8192}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "fractional_power".to_string(),
                 description: "Fractional power via FFT phase".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["Y", "alpha"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["Y","alpha"],"properties":{"Y":{"type":"array","maxItems":8192},"alpha":{"type":"number"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "bundle".to_string(),
                 description: "Weighted normalized bundle".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["hvs"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["hvs"],"properties":{"hvs":{"type":"array","maxItems":10000},"weights":{"type":"array","maxItems":10000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "similarity".to_string(),
                 description: "Cosine similarity (real part)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["X", "Y"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["X","Y"],"properties":{"X":{"type":"array","maxItems":8192},"Y":{"type":"array","maxItems":8192}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "cleanup".to_string(),
                 description: "Nearest codebook entry".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["query", "codebook"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["query","codebook"],"properties":{"query":{"type":"array","maxItems":8192},"codebook":{"type":"array","maxItems":10000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "encode_sequence".to_string(),
                 description: "Positional encode, supplied pos".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["items", "pos"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["items","pos"],"properties":{"items":{"type":"array","maxItems":10000},"pos":{"type":"array","maxItems":8192}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "fractional_blend".to_string(),
                 description: "bind(X, Y^alpha)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["X", "Y", "alpha"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["X","Y","alpha"],"properties":{"X":{"type":"array","maxItems":8192},"Y":{"type":"array","maxItems":8192},"alpha":{"type":"number"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "random_hv".to_string(),
                 description: "numpy RNG hypervector (rejected)".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":[]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{}}),
                 mutation_class: None,
                 required_capability: None,
             },

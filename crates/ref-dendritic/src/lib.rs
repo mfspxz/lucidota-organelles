@@ -26,11 +26,21 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
         .collect()
 }
 #[allow(dead_code)]
+fn exact_f64(v: &Value) -> Option<f64> {
+    // Integer magnitude compared before conversion: beyond 2^53 as_f64 rounds.
+    if let Some(i) = v.as_i64() {
+        if i.unsigned_abs() > (1u64 << 53) {
+            return None;
+        }
+    } else if let Some(u) = v.as_u64() {
+        if u > (1u64 << 53) {
+            return None;
+        }
+    }
+    v.as_f64().filter(|f| f.is_finite())
+}
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
-        .as_f64()
-        .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+    exact_f64(&input[key]).ok_or_else(|| err(format!("{key} required (finite number)")))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -161,7 +171,33 @@ fn step(
     let i_na = 120.0 * m.powi(3) * h * (v - 50.0);
     let i_k = 36.0 * n.powi(4) * (v - (-77.0));
     let i_l = g_l * (v - e_l);
-    let i_axial: f64 = adj.iter().map(|(vj, g)| g * (vj - v)).sum();
+    let i_axial_direct: f64 = adj.iter().map(|(vj, g)| g * (vj - v)).sum();
+    let i_axial = if i_axial_direct.is_finite() {
+        i_axial_direct
+    } else {
+        // Scaled fallback: partial sums overflow under cancellation
+        // although the total is finite. Halved diffs avoid diff overflow.
+        let g_max = adj.iter().map(|(_, g)| g.abs()).fold(0.0f64, f64::max);
+        let d_max = adj
+            .iter()
+            .map(|(vj, _)| (vj / 2.0 - v / 2.0).abs())
+            .fold(0.0f64, f64::max);
+        if g_max == 0.0 || d_max == 0.0 {
+            0.0
+        } else {
+            let scaled: f64 = adj
+                .iter()
+                .map(|(vj, g)| (g / g_max) * ((vj / 2.0 - v / 2.0) / d_max))
+                .sum();
+            // Multiply back smallest factor first.
+            let (lo, hi) = if g_max < d_max {
+                (g_max, d_max)
+            } else {
+                (d_max, g_max)
+            };
+            scaled * lo * hi * 2.0
+        }
+    };
     let dv = (-(i_na + i_k + i_l) + i_axial + i_syn) / c_m;
     (
         v + dt * dv,
@@ -179,7 +215,7 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err("unknown field"));
         }
     }
     Ok(())
@@ -200,14 +236,34 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     "V", "m", "h", "n", "g_Na", "g_K", "g_L", "E_Na", "E_K", "E_L",
                 ],
             )?;
+            // Optionals first: mistyped conductances/reversals were masked
+            // by malformed required gating values.
+            let (g_na, g_k, g_l) = (
+                nonneg_or(input, "g_Na", 120.0)?,
+                nonneg_or(input, "g_K", 36.0)?,
+                nonneg_or(input, "g_L", 0.3)?,
+            );
+            let (e_na, e_k, e_l) = (
+                num_or(input, "E_Na", 50.0)?,
+                num_or(input, "E_K", -77.0)?,
+                num_or(input, "E_L", -54.4)?,
+            );
             let v = num(input, "V")?;
+            // Factored fallback: (V - E) can overflow although the current
+            // is finite when the coefficient is tiny (or zero).
+            let current = |coeff: f64, e: f64| -> f64 {
+                let direct = coeff * (v - e);
+                if direct.is_finite() {
+                    direct
+                } else {
+                    coeff * (v / 2.0 - e / 2.0) * 2.0
+                }
+            };
             Ok(serde_json::json!({
-                "I_Na": nz(finite(nonneg_or(input, "g_Na", 120.0)? * unit(input, "m")?.powi(3)
-                    * unit(input, "h")? * (v - num_or(input, "E_Na", 50.0)?), "I_Na")?),
-                "I_K": nz(finite(nonneg_or(input, "g_K", 36.0)? * unit(input, "n")?.powi(4)
-                    * (v - num_or(input, "E_K", -77.0)?), "I_K")?),
-                "I_L": nz(finite(nonneg_or(input, "g_L", 0.3)?
-                    * (v - num_or(input, "E_L", -54.4)?), "I_L")?)}))
+                "I_Na": nz(finite(current(g_na * unit(input, "m")?.powi(3)
+                    * unit(input, "h")?, e_na), "I_Na")?),
+                "I_K": nz(finite(current(g_k * unit(input, "n")?.powi(4), e_k), "I_K")?),
+                "I_L": nz(finite(current(g_l, e_l), "I_L")?)}))
         }
         "gates" => {
             check_fields(input, &["V"])?;
@@ -224,6 +280,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 input,
                 &["V", "gating", "adj_V", "I_syn", "C_m", "dt", "g_L", "E_L"],
             )?;
+            let c_m = num_or(input, "C_m", 1.0)?;
+            if c_m <= 0.0 {
+                return Err(err("C_m must be > 0"));
+            }
+            let dt = num_or(input, "dt", 0.025)?;
+            if dt <= 0.0 {
+                return Err(err("dt must be > 0"));
+            }
+            let g_l = nonneg_or(input, "g_L", 0.3)?;
+            let e_l = num_or(input, "E_L", -65.0)?;
             if input["adj_V"].as_array().is_some_and(|a| a.len() > 100_000) {
                 return Err(err("adj_V capped at 100000"));
             }
@@ -236,27 +302,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         .as_array()
                         .filter(|a| a.len() == 2)
                         .ok_or_else(|| err("adj_V entries must be [V, g]"))?;
-                    let vj = pair[0]
-                        .as_f64()
-                        .filter(|f| f.is_finite())
-                        .ok_or_else(|| err("adj V"))?;
-                    let gj = pair[1]
-                        .as_f64()
-                        .filter(|f| f.is_finite() && *f >= 0.0)
+                    let vj = exact_f64(&pair[0]).ok_or_else(|| err("adj V"))?;
+                    let gj = exact_f64(&pair[1])
+                        .filter(|f| *f >= 0.0)
                         .ok_or_else(|| err("adj g must be finite >= 0"))?;
                     Ok((vj, gj))
                 })
                 .collect::<Result<_, OrganelleError>>()?;
             let gating = &input["gating"];
             check_fields(gating, &["m", "h", "n"])?;
-            let c_m = num_or(input, "C_m", 1.0)?;
-            if c_m <= 0.0 {
-                return Err(err("C_m must be > 0"));
-            }
-            let dt = num_or(input, "dt", 0.025)?;
-            if dt <= 0.0 {
-                return Err(err("dt must be > 0"));
-            }
             let (v_new, g) = step(
                 num(input, "V")?,
                 unit(gating, "m")?,
@@ -265,8 +319,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 &adj,
                 num(input, "I_syn")?,
                 c_m,
-                nonneg_or(input, "g_L", 0.3)?,
-                num_or(input, "E_L", -65.0)?,
+                g_l,
+                e_l,
                 dt,
             );
             Ok(serde_json::json!({"V_new": nz(finite(v_new, "V_new")?),
@@ -274,19 +328,6 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "simulate" => {
             check_fields(input, &["node_order", "adj", "V0", "I_syn", "dt", "T"])?;
-            let nodes = str_list(&input["node_order"])?;
-            if nodes.is_empty()
-                || nodes.len() > 100_000
-                || nodes.iter().any(|n| n.trim().is_empty() || n.trim() != n)
-            {
-                return Err(err(
-                    "node_order must be 1..=100000 non-blank unpadded names",
-                ));
-            }
-            let mut seen = std::collections::BTreeSet::new();
-            if nodes.iter().any(|n| !seen.insert(n.clone())) {
-                return Err(err("node_order entries must be unique"));
-            }
             let dt = num_or(input, "dt", 0.025)?;
             if dt <= 0.0 {
                 return Err(err("dt must be > 0"));
@@ -294,6 +335,40 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let total_t = num_or(input, "T", 100.0)?;
             if total_t < 0.0 {
                 return Err(err("T must be >= 0"));
+            }
+            // Borrowed identity budget before cloning node names.
+            let node_arr = input["node_order"]
+                .as_array()
+                .ok_or_else(|| err("node_order must be a string array"))?;
+            if node_arr.is_empty() || node_arr.len() > 100_000 {
+                return Err(err(
+                    "node_order must be 1..=100000 non-blank unpadded names",
+                ));
+            }
+            let mut total_chars = 0usize;
+            for x in node_arr {
+                let n = x
+                    .as_str()
+                    .ok_or_else(|| err("node_order must be 1..=100000 non-blank unpadded names"))?;
+                if n.trim().is_empty()
+                    || n.trim() != n
+                    || n.chars().count() > 4096
+                    || n.chars().any(|c| c.is_control())
+                {
+                    return Err(err(
+                        "node_order names must be non-blank unpadded, at most 4096 chars, no controls",
+                    ));
+                }
+                total_chars = total_chars.saturating_add(n.chars().count());
+                if total_chars > 1_000_000 {
+                    return Err(err("node_order total chars exceeds 1000000"));
+                }
+            }
+            let nodes = str_list(&input["node_order"])?;
+            let node_set: std::collections::HashSet<&str> =
+                nodes.iter().map(|n| n.as_str()).collect();
+            if node_set.len() != nodes.len() {
+                return Err(err("node_order entries must be unique"));
             }
             let steps_f = total_t / dt;
             if !steps_f.is_finite() || steps_f > 1_000_000.0 {
@@ -310,8 +385,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         .ok_or_else(|| err(format!("{key} must be an object")))?;
                     // Typo'd node keys were silently ignored (defaults used).
                     for k in o.keys() {
-                        if !nodes.iter().any(|n| n == k) {
-                            return Err(err(format!("{key} key {k} is not a node")));
+                        if !node_set.contains(k.as_str()) {
+                            return Err(err(format!("{key} key is not a node")));
                         }
                     }
                 }
@@ -338,20 +413,33 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         if nb == node {
                             return Err(err("adj self-loop rejected"));
                         }
-                        if !nodes.iter().any(|n| n == nb) {
-                            return Err(err(format!("unknown adj neighbour {nb}")));
+                        if !node_set.contains(nb) {
+                            return Err(err("unknown adj neighbour"));
                         }
                         if !seen_nb.insert(nb.to_string()) {
                             return Err(err("adj neighbours must be unique per node"));
                         }
-                        let gj = pair[1]
-                            .as_f64()
-                            .filter(|f| f.is_finite() && *f >= 0.0)
+                        let gj = exact_f64(&pair[1])
+                            .filter(|f| *f >= 0.0)
                             .ok_or_else(|| err("adj g must be finite >= 0"))?;
                         list.push((nb.to_string(), gj));
                     }
                 }
                 adj_map.insert(node.clone(), list);
+            }
+            let total_edges: usize = adj_map.values().map(|l| l.len()).sum();
+            if n_steps.saturating_mul(nodes.len().saturating_add(total_edges)) > 10_000_000 {
+                return Err(err("simulation work capped at 10000000"));
+            }
+            // Borrowed I_syn total-element budget before cloning series.
+            if let Some(o) = input["I_syn"].as_object() {
+                let total: usize = o
+                    .values()
+                    .map(|a| a.as_array().map_or(0, |a| a.len()))
+                    .sum();
+                if total > 1_000_000 {
+                    return Err(err("I_syn total elements capped at 1000000"));
+                }
             }
             let mut isyn_map: std::collections::BTreeMap<String, Vec<f64>> = Default::default();
             for node in &nodes {
@@ -364,11 +452,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         return Err(err("I_syn series capped at 1000000"));
                     }
                     for x in a {
-                        series.push(
-                            x.as_f64()
-                                .filter(|f| f.is_finite())
-                                .ok_or_else(|| err("I_syn values must be finite"))?,
-                        );
+                        series
+                            .push(exact_f64(x).ok_or_else(|| err("I_syn values must be finite"))?);
                     }
                 }
                 isyn_map.insert(node.clone(), series);
@@ -377,10 +462,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             for n in &nodes {
                 let v0 = match input["V0"].get(n) {
                     None => -65.0,
-                    Some(x) => x
-                        .as_f64()
-                        .filter(|f| f.is_finite())
-                        .ok_or_else(|| err("V0 values must be finite numbers"))?,
+                    Some(x) => {
+                        exact_f64(x).ok_or_else(|| err("V0 values must be finite numbers"))?
+                    }
                 };
                 v.insert(n.clone(), v0);
             }
@@ -451,7 +535,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             Ok(serde_json::json!({"adj": Value::Object(adj)}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found("unknown op")),
     }
 }
 
@@ -468,35 +552,35 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "currents".to_string(),
                 description: "Na/K/leak currents".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["V", "m", "h", "n"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["V","m","h","n"],"properties":{"V":{"type":"number"},"m":{"type":"number"},"h":{"type":"number"},"n":{"type":"number"},"g_Na":{"type":"number"},"g_K":{"type":"number"},"g_L":{"type":"number"},"E_Na":{"type":"number"},"E_K":{"type":"number"},"E_L":{"type":"number"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "gates".to_string(),
                 description: "Alpha/beta gate rates".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["V"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["V"],"properties":{"V":{"type":"number"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "step".to_string(),
                 description: "One compartment Euler step".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["V", "gating", "adj_V", "I_syn"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["V","gating","adj_V","I_syn"],"properties":{"V":{"type":"number"},"gating":{"type":"object"},"adj_V":{"type":"array","maxItems":100000},"I_syn":{"type":"number"},"C_m":{"type":"number"},"dt":{"type":"number"},"g_L":{"type":"number"},"E_L":{"type":"number"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "simulate".to_string(),
                 description: "Tree simulation traces".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["node_order", "adj", "V0", "I_syn"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["node_order"],"properties":{"node_order":{"type":"array","maxItems":100000},"adj":{"type":"object"},"V0":{"type":"object"},"I_syn":{"type":"object"},"dt":{"type":"number"},"T":{"type":"number"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "build_linear".to_string(),
                 description: "Linear dendrite adjacency".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["n_compartments"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n_compartments"],"properties":{"n_compartments":{"type":"integer","minimum":0,"maximum":100000},"g_axial":{"type":"number"}}}),
                 mutation_class: None,
                 required_capability: None,
             },

@@ -161,7 +161,7 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input object required"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err("unknown field"));
         }
     }
     Ok(())
@@ -358,16 +358,48 @@ fn check_text_cap(text: &str) -> Result<(), OrganelleError> {
     }
     Ok(())
 }
+fn check_identity(s: &str, what: &str) -> Result<(), OrganelleError> {
+    if !clean_str(s) || s.chars().count() > 4096 || s.chars().any(|c| c.is_control()) {
+        return Err(err(format!(
+            "{what} must be a non-blank unpadded string of at most 4096 chars, no controls"
+        )));
+    }
+    Ok(())
+}
+// Borrowed shape/total budget before cloning label strings.
+fn labels_borrowed(v: &Value, max_count: Option<usize>) -> Result<Vec<String>, OrganelleError> {
+    let a = v
+        .as_array()
+        .ok_or_else(|| err("labels must be a string array"))?;
+    if let Some(m) = max_count {
+        if a.len() > m {
+            return Err(err("labels exceeds 64"));
+        }
+    }
+    let mut total = 0usize;
+    for x in a {
+        let t = x
+            .as_str()
+            .ok_or_else(|| err("labels must be a string array"))?;
+        total = total.saturating_add(t.chars().count());
+        if total > 1_000_000 {
+            return Err(err("labels total chars exceeds 1000000"));
+        }
+    }
+    Ok(a.iter().map(|x| x.as_str().unwrap().to_string()).collect())
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "literal" => {
             check_fields(input, &["text", "labels", "case_sensitive"])?;
-            let labels = str_list(&input["labels"])?;
+            let case_sensitive = strict_bool(input, "case_sensitive", false)?;
+            let labels = labels_borrowed(&input["labels"], Some(MAX_LABELS))?;
             check_labels(&labels, false)?;
-            let text = text_of(input, "text")?;
-            check_text_cap(&text)?;
-            let spans =
-                literal_fallback(&text, &labels, strict_bool(input, "case_sensitive", false)?);
+            let text = input["text"]
+                .as_str()
+                .ok_or_else(|| err("text required (string)"))?;
+            check_text_cap(text)?;
+            let spans = literal_fallback(text, &labels, case_sensitive);
             if spans.len() > 4096 {
                 return Err(err("spans exceeds 4096"));
             }
@@ -375,16 +407,27 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "code_fallback" => {
             check_fields(input, &["text", "labels"])?;
-            let text = text_of(input, "text")?;
-            check_text_cap(&text)?;
-            let mut spans = code_fallback(&text);
-            if input.get("labels").is_some() {
-                let keep = str_list(&input["labels"])?;
-                check_labels(&keep, true)?;
-                if keep.iter().any(|k| !CODE_LABELS.contains(&k.as_str())) {
-                    return Err(err("labels must be known code labels"));
+            let keep = match input.get("labels") {
+                None => None,
+                Some(v) => {
+                    let keep = labels_borrowed(v, Some(MAX_LABELS))?;
+                    check_labels(&keep, true)?;
+                    if keep.iter().any(|k| !CODE_LABELS.contains(&k.as_str())) {
+                        return Err(err("labels must be known code labels"));
+                    }
+                    Some(keep)
                 }
+            };
+            let text = input["text"]
+                .as_str()
+                .ok_or_else(|| err("text required (string)"))?;
+            check_text_cap(text)?;
+            let mut spans = code_fallback(text);
+            if let Some(keep) = keep {
                 spans.retain(|s| keep.iter().any(|k| k == s["label"].as_str().unwrap_or("")));
+            }
+            if spans.len() > 4096 {
+                return Err(err("spans exceeds 4096"));
             }
             Ok(serde_json::json!({"spans": spans}))
         }
@@ -433,10 +476,32 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 return Err(err("GLiNER model backend is not in this organelle; \
                     fallback only (labelled)"));
             }
-            let (text, truncated) = cap_text(&text_of(input, "text")?);
+            let no_fallback = strict_bool(input, "no_fallback", false)?;
+            let availability = match input.get("availability") {
+                None => "ModuleNotFoundError: No module named 'gliner'".to_string(),
+                Some(v) => {
+                    let a = v
+                        .as_str()
+                        .ok_or_else(|| err("availability must be a non-blank unpadded string"))?;
+                    check_identity(a, "availability")?;
+                    a.to_string()
+                }
+            };
+            if let Some(g) = input.get("generated_at") {
+                if !g.is_null() {
+                    let t = g
+                        .as_str()
+                        .ok_or_else(|| err("generated_at must be a non-blank unpadded string"))?;
+                    check_identity(t, "generated_at")?;
+                }
+            }
+            let raw_text = input["text"]
+                .as_str()
+                .ok_or_else(|| err("text required (string)"))?;
+            let (text, truncated) = cap_text(raw_text);
             let mut labels = match input.get("labels") {
                 None => Vec::new(),
-                Some(_) => str_list(&input["labels"])?,
+                Some(v) => labels_borrowed(v, None)?,
             };
             if labels.is_empty() {
                 labels = DEFAULT_LABELS.iter().map(|s| s.to_string()).collect();
@@ -445,20 +510,6 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 check_label_items(&labels)?;
             }
             labels.truncate(MAX_LABELS);
-            let no_fallback = strict_bool(input, "no_fallback", false)?;
-            let availability = match input.get("availability") {
-                None => "ModuleNotFoundError: No module named 'gliner'".to_string(),
-                Some(v) => v
-                    .as_str()
-                    .filter(|a| clean_str(a))
-                    .map(String::from)
-                    .ok_or_else(|| err("availability must be a non-blank unpadded string"))?,
-            };
-            if let Some(g) = input.get("generated_at") {
-                if !g.is_null() && g.as_str().is_none_or(|t| !clean_str(t)) {
-                    return Err(err("generated_at must be a non-blank unpadded string"));
-                }
-            }
             let (spans, backend) = if no_fallback {
                 (Vec::new(), "gliner_missing_or_model_unspecified")
             } else {
@@ -481,7 +532,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "text_truncated": truncated,
                 "span_count": spans.len(), "spans": spans}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found("unknown op")),
     }
 }
 
@@ -490,10 +541,10 @@ pub fn manifest() -> OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "gliner-fallback".to_string(), codon: "gl".to_string(),
         version: "1.0.0".to_string(), description: "Reference GLiNER literal/code-entity fallback extractor (ALGOS gliner_zero_shot_extractor.py port; model backend supplied/rejected)".to_string(),
-        contracts: vec![Contract { op: "literal".to_string(), description: "Literal label matching with offset spans".to_string(), input_schema: serde_json::json!({"type":"object","required":["text", "labels"]}), mutation_class: None, required_capability: None },
-Contract { op: "code_fallback".to_string(), description: "Regex code-entity extraction".to_string(), input_schema: serde_json::json!({"type":"object","required":["text"]}), mutation_class: None, required_capability: None },
-Contract { op: "parse_labels".to_string(), description: "Parse comma labels or defaults".to_string(), input_schema: serde_json::json!({"type":"object","required":[]}), mutation_class: None, required_capability: None },
-Contract { op: "extract".to_string(), description: "Fallback extract envelope (no model)".to_string(), input_schema: serde_json::json!({"type":"object","required":["text"]}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "literal".to_string(), description: "Literal label matching with offset spans".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text","labels"],"properties":{"text":{"type":"string","maxLength":20000},"labels":{"type":"array","maxItems":64},"case_sensitive":{"type":"boolean"}}}), mutation_class: None, required_capability: None },
+Contract { op: "code_fallback".to_string(), description: "Regex code-entity extraction".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":20000},"labels":{"type":"array","maxItems":64}}}), mutation_class: None, required_capability: None },
+Contract { op: "parse_labels".to_string(), description: "Parse comma labels or defaults".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{"raw":{"type":"string","maxLength":100000}}}), mutation_class: None, required_capability: None },
+Contract { op: "extract".to_string(), description: "Fallback extract envelope (no model)".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string"},"labels":{"type":"array"},"model":{},"no_fallback":{"type":"boolean"},"availability":{"type":"string","maxLength":4096},"generated_at":{}}}), mutation_class: None, required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly,
             declared_valence: Valence::Proven, required_capability: None,
             granted_capabilities: vec![] },
