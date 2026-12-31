@@ -1,14 +1,73 @@
 {
-  "schema_version": "1",
-  "name": "state-space",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "sd",
-  "version": "1.0.0",
-  "description": "Reference state-space duality organelle (ALGOS state_space_duality.py port)",
   "contracts": [
     {
-      "op": "step",
       "description": "SSM step h,y",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "A": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "B": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "C": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "h": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "x": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
         "required": [
           "h",
           "x",
@@ -17,12 +76,75 @@
           "C"
         ],
         "type": "object"
-      }
+      },
+      "op": "step"
     },
     {
-      "op": "sequential",
       "description": "Sequential SSM outputs",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "A": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "B": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "C": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "h0": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "x_seq": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
         "required": [
           "x_seq",
           "A",
@@ -30,24 +152,145 @@
           "C"
         ],
         "type": "object"
-      }
+      },
+      "op": "sequential"
     },
     {
-      "op": "semiseparable",
       "description": "Semiseparable matrix M",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "A_seq": {
+            "items": {
+              "items": {
+                "items": {
+                  "type": "number"
+                },
+                "maxItems": 100000,
+                "minItems": 1,
+                "type": "array"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "B_seq": {
+            "items": {
+              "items": {
+                "items": {
+                  "type": "number"
+                },
+                "maxItems": 100000,
+                "minItems": 1,
+                "type": "array"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "C_seq": {
+            "items": {
+              "items": {
+                "items": {
+                  "type": "number"
+                },
+                "maxItems": 100000,
+                "minItems": 1,
+                "type": "array"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
           "A_seq",
           "B_seq",
           "C_seq"
         ],
         "type": "object"
-      }
+      },
+      "op": "semiseparable"
     },
     {
-      "op": "parallel",
       "description": "Parallel form M@x_seq",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "A_seq": {
+            "items": {
+              "items": {
+                "items": {
+                  "type": "number"
+                },
+                "maxItems": 100000,
+                "minItems": 1,
+                "type": "array"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "B_seq": {
+            "items": {
+              "items": {
+                "items": {
+                  "type": "number"
+                },
+                "maxItems": 100000,
+                "minItems": 1,
+                "type": "array"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "C_seq": {
+            "items": {
+              "items": {
+                "items": {
+                  "type": "number"
+                },
+                "maxItems": 100000,
+                "minItems": 1,
+                "type": "array"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "x_seq": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
         "required": [
           "x_seq",
           "A_seq",
@@ -55,12 +298,80 @@
           "C_seq"
         ],
         "type": "object"
-      }
+      },
+      "op": "parallel"
     },
     {
-      "op": "verify_duality",
       "description": "Sequential vs parallel, explicit matrices",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "A": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "B": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "C": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "h0": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "tol": {
+            "default": 1e-09,
+            "minimum": 0,
+            "type": "number"
+          },
+          "x_seq": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
         "required": [
           "x_seq",
           "A",
@@ -68,24 +379,23 @@
           "C"
         ],
         "type": "object"
-      }
+      },
+      "op": "verify_duality"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference state-space duality organelle (ALGOS state_space_duality.py port)",
+  "name": "state-space",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

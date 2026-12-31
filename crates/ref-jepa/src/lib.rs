@@ -78,10 +78,36 @@ fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
         .ok_or_else(|| err(format!("{key} required (string)")))
 }
 #[allow(dead_code)]
+fn scaled_dot(a: &[f64], b: &[f64]) -> f64 {
+    // Wave112: terms summed in input order lost small terms against a
+    // large head term (1e16 + 100x1 - 1e16 = 0); ascending order.
+    let mut terms: Vec<f64> = a.iter().zip(b).map(|(u, v)| u * v).collect();
+    terms.sort_by(|x, y| {
+        x.abs()
+            .partial_cmp(&y.abs())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let direct: f64 = terms.iter().sum();
+    if direct.is_finite() {
+        return direct;
+    }
+    // Term overflow (inf + -inf = NaN) losing a finite dot: rescale.
+    let ma = a.iter().map(|u| u.abs()).fold(0.0, f64::max);
+    let mb = b.iter().map(|v| v.abs()).fold(0.0, f64::max);
+    if ma == 0.0 || mb == 0.0 {
+        return direct;
+    }
+    let mut scaled: Vec<f64> = a.iter().zip(b).map(|(u, v)| (u / ma) * (v / mb)).collect();
+    scaled.sort_by(|x, y| {
+        x.abs()
+            .partial_cmp(&y.abs())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let s: f64 = scaled.iter().sum();
+    s * ma * mb
+}
 fn matvec(w: &[Vec<f64>], x: &[f64]) -> Vec<f64> {
-    w.iter()
-        .map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum())
-        .collect()
+    w.iter().map(|row| scaled_dot(row, x)).collect()
 }
 #[allow(dead_code)]
 fn matmul(a: &[Vec<f64>], b: &[Vec<f64>]) -> Vec<Vec<f64>> {
@@ -376,44 +402,82 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                             let mean_s = z.iter().map(|r| r[j] / mx).sum::<f64>() / batch;
                             let var_s =
                                 z.iter().map(|r| (r[j] / mx - mean_s).powi(2)).sum::<f64>() / batch;
-                            let std_s = (var_s + 0.0001 / (mx * mx)).sqrt();
-                            if std_s >= 1.0 / mx {
-                                0.0
-                            } else {
-                                1.0 - std_s * mx
-                            }
+                            // Wave112: 0.0001/mx^2 underflowed to 0,
+                            // reporting hinge 1 instead of 0.99 for a
+                            // constant huge column; hypot keeps epsilon.
+                            let std = (mx * var_s.sqrt()).hypot(0.01);
+                            (1.0 - std).max(0.0)
                         }
                     })
                     .sum::<f64>()
                     / d as f64
             };
             let cov_term = |z: &[Vec<f64>]| -> f64 {
-                let means: Vec<f64> = (0..d)
-                    .map(|j| z.iter().map(|r| r[j]).sum::<f64>() / batch)
+                // Wave112: column means overflowed for constant huge
+                // columns (mean=inf although cov=0); scale each column
+                // by its max, multiply the smaller scale back first.
+                let mxs: Vec<f64> = (0..d)
+                    .map(|j| z.iter().map(|r| r[j].abs()).fold(0.0, f64::max))
                     .collect();
-                let mut s = 0.0;
+                let scaled: Vec<Vec<f64>> = z
+                    .iter()
+                    .map(|r| {
+                        (0..d)
+                            .map(|j| if mxs[j] == 0.0 { 0.0 } else { r[j] / mxs[j] })
+                            .collect()
+                    })
+                    .collect();
+                let means: Vec<f64> = (0..d)
+                    .map(|j| scaled.iter().map(|r| r[j]).sum::<f64>() / batch)
+                    .collect();
+                let mut terms: Vec<f64> = Vec::new();
                 for i in 0..d {
                     for j in 0..d {
                         if i != j {
-                            let cov = z
+                            let cov_s = scaled
                                 .iter()
                                 .map(|r| (r[i] - means[i]) * (r[j] - means[j]))
                                 .sum::<f64>()
                                 / (batch - 1.0);
-                            s += cov * cov;
+                            let (lo, hi) = if mxs[i] <= mxs[j] {
+                                (mxs[i], mxs[j])
+                            } else {
+                                (mxs[j], mxs[i])
+                            };
+                            let cov = cov_s * lo * hi;
+                            terms.push(cov * cov);
                         }
                     }
                 }
-                s / d as f64
+                terms.sort_by(|a, b| {
+                    a.abs()
+                        .partial_cmp(&b.abs())
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                terms.iter().sum::<f64>() / d as f64
             };
             let var_loss = var_term(&z1) + var_term(&z2);
             let cov_loss = cov_term(&z1) + cov_term(&z2);
-            let loss = lambda_var * var_loss + lambda_cov * cov_loss;
-            if !var_loss.is_finite() || !cov_loss.is_finite() || !loss.is_finite() {
+            // Wave112: a zero lambda still computed its term, and
+            // 0 * inf = NaN rejected a finite weighted loss.
+            let loss = (if lambda_var == 0.0 {
+                0.0
+            } else {
+                lambda_var * var_loss
+            }) + (if lambda_cov == 0.0 {
+                0.0
+            } else {
+                lambda_cov * cov_loss
+            });
+            if (lambda_var > 0.0 && !var_loss.is_finite())
+                || (lambda_cov > 0.0 && !cov_loss.is_finite())
+                || !loss.is_finite()
+            {
                 return Err(err("vicreg loss not finite"));
             }
+            let shown = |v: f64| if v.is_finite() { nz(v) } else { 0.0 };
             Ok(serde_json::json!({"loss": nz(loss),
-                "var_loss": nz(var_loss), "cov_loss": nz(cov_loss)}))
+                "var_loss": shown(var_loss), "cov_loss": shown(cov_loss)}))
         }
         "init" => Err(err(
             "numpy default_rng init not ported; supply explicit W_enc/W_pred",
@@ -433,42 +497,42 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "encoder".to_string(),
                 description: "Normalized linear encoder".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x", "W_enc"],"properties":{"x":{"type":"array","maxItems":100000},"W_enc":{"type":"array","maxItems":100000},"b_enc":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x","W_enc"],"properties":{"x":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}},"W_enc":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}}},"b_enc":{"type":"array","maxItems":100000,"items":{"type":"number"}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "predictor".to_string(),
                 description: "Normalized predictor on [s_y; z]".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["s_y", "z", "W_pred"],"properties":{"s_y":{"type":"array","maxItems":100000},"z":{"type":"array","maxItems":100000},"W_pred":{"type":"array","maxItems":100000},"b_pred":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["s_y","z","W_pred"],"properties":{"s_y":{"type":"array","maxItems":100000,"items":{"type":"number"}},"z":{"type":"array","maxItems":100000,"items":{"type":"number"}},"W_pred":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}}},"b_pred":{"type":"array","maxItems":100000,"items":{"type":"number"}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "energy".to_string(),
                 description: "JEPA energy ||s_x - p_hat||^2".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x", "y", "z", "W_enc", "W_pred"],"properties":{"x":{"type":"array","maxItems":100000},"y":{"type":"array","maxItems":100000},"z":{"type":"array","maxItems":100000},"W_enc":{"type":"array","maxItems":100000},"b_enc":{"type":"array","maxItems":100000},"W_pred":{"type":"array","maxItems":100000},"b_pred":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x","y","z","W_enc","W_pred"],"properties":{"x":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}},"y":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}},"z":{"type":"array","maxItems":100000,"items":{"type":"number"}},"W_enc":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}}},"b_enc":{"type":"array","maxItems":100000,"items":{"type":"number"}},"W_pred":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}}},"b_pred":{"type":"array","maxItems":100000,"items":{"type":"number"}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "loss_batch".to_string(),
                 description: "Mean batch energy".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["X", "Y", "Z", "W_enc", "W_pred"],"properties":{"X":{"type":"array","maxItems":100000},"Y":{"type":"array","maxItems":100000},"Z":{"type":"array","maxItems":100000},"W_enc":{"type":"array","maxItems":100000},"b_enc":{"type":"array","maxItems":100000},"W_pred":{"type":"array","maxItems":100000},"b_pred":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["X","Y","Z","W_enc","W_pred"],"properties":{"X":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}}},"Y":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}}},"Z":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}}},"W_enc":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}}},"b_enc":{"type":"array","maxItems":100000,"items":{"type":"number"}},"W_pred":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}}},"b_pred":{"type":"array","maxItems":100000,"items":{"type":"number"}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "collapse_check".to_string(),
                 description: "Mean rep variance + collapsed flag".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["W_enc", "X_samples"],"properties":{"X_samples":{"type":"array","maxItems":100000},"W_enc":{"type":"array","maxItems":100000},"b_enc":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["W_enc","X_samples"],"properties":{"X_samples":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}}},"W_enc":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}}},"b_enc":{"type":"array","maxItems":100000,"items":{"type":"number"}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "vicreg".to_string(),
                 description: "VICReg variance+covariance regularizer".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["Z1", "Z2"],"properties":{"Z1":{"type":"array","maxItems":100000},"Z2":{"type":"array","maxItems":100000},"lambda_var":{"type":"number"},"lambda_cov":{"type":"number"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["Z1","Z2"],"properties":{"Z1":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}}},"Z2":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}}},"lambda_var":{"type":"number","minimum":0,"maximum":1000000,"default":25},"lambda_cov":{"type":"number","minimum":0,"maximum":1000000,"default":1}}}),
                 mutation_class: None,
                 required_capability: None,
             },

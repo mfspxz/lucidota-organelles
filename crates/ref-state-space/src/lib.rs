@@ -140,9 +140,16 @@ fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
         .map(String::from)
         .ok_or_else(|| err(format!("{key} required (string)")))
 }
-#[allow(dead_code)]
 fn scaled_dot(a: &[f64], b: &[f64]) -> f64 {
-    let direct: f64 = a.iter().zip(b).map(|(u, v)| u * v).sum();
+    // Wave112: terms summed in input order lost small terms against a
+    // large head term (1e16 + 100x1 - 1e16 = 0); ascending order.
+    let mut terms: Vec<f64> = a.iter().zip(b).map(|(u, v)| u * v).collect();
+    terms.sort_by(|x, y| {
+        x.abs()
+            .partial_cmp(&y.abs())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let direct: f64 = terms.iter().sum();
     if direct.is_finite() {
         return direct;
     }
@@ -152,7 +159,13 @@ fn scaled_dot(a: &[f64], b: &[f64]) -> f64 {
     if ma == 0.0 || mb == 0.0 {
         return direct;
     }
-    let s: f64 = a.iter().zip(b).map(|(u, v)| (u / ma) * (v / mb)).sum();
+    let mut scaled: Vec<f64> = a.iter().zip(b).map(|(u, v)| (u / ma) * (v / mb)).collect();
+    scaled.sort_by(|x, y| {
+        x.abs()
+            .partial_cmp(&y.abs())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let s: f64 = scaled.iter().sum();
     s * ma * mb
 }
 fn matvec(w: &[Vec<f64>], x: &[f64]) -> Vec<f64> {
@@ -192,6 +205,17 @@ fn seq3(v: &Value) -> Result<Vec<Vec<Vec<f64>>>, OrganelleError> {
         .ok_or_else(|| err("array of matrices required"))?;
     if a.len() > 100_000 {
         return Err(err("sequence exceeds 100000 entries"));
+    }
+    // Wave112: borrowed total cap before converting any matrix; seq3
+    // converted everything first, masking the cap with a dims error.
+    let total: usize = a
+        .iter()
+        .filter_map(|m| m.as_array())
+        .flat_map(|m| m.iter())
+        .map(|r| r.as_array().map_or(0, |row| row.len()))
+        .sum();
+    if total > 100_000 {
+        return Err(err("sequence exceeds 100000 elements"));
     }
     a.iter().map(matrix).collect()
 }
@@ -355,8 +379,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"M": nz_mat(&m)}))
         }
         "parallel" => {
-            // x_seq validated before the semiseparable work.
+            // Wave112: x_seq shape checked before the semiseparable
+            // work; a malformed A_seq masked the x_seq shape error.
             let x_seq = matrix(&input["x_seq"])?;
+            if let Some(a_seq) = input["A_seq"].as_array() {
+                if x_seq.len() != a_seq.len() || x_seq.iter().any(|x| x.len() != 1) {
+                    return Err(err("x_seq must have one scalar row per sequence step"));
+                }
+            }
             let m = semiseparable(
                 &seq3(&input["A_seq"])?,
                 &seq3(&input["B_seq"])?,
@@ -412,7 +442,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(
                 serde_json::json!({"Y_seq": nz_mat(&y_seq), "Y_par": nz_mat(&y_par),
                 "max_err": nz(max_err),
-                "passed": max_err < tol}),
+                "passed": max_err <= tol}),
             )
         }
         _ => unreachable!(),
@@ -431,35 +461,35 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "step".to_string(),
                 description: "SSM step h,y".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["h", "x", "A", "B", "C"],"properties":{"h":{"type":"array","maxItems":100000},"x":{"type":"array","maxItems":100000},"A":{"type":"array","maxItems":100000},"B":{"type":"array","maxItems":100000},"C":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["h","x","A","B","C"],"properties":{"h":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}},"x":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}},"A":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}}},"B":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}}},"C":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "sequential".to_string(),
                 description: "Sequential SSM outputs".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x_seq", "A", "B", "C"],"properties":{"x_seq":{"type":"array","maxItems":100000},"A":{"type":"array","maxItems":100000},"B":{"type":"array","maxItems":100000},"C":{"type":"array","maxItems":100000},"h0":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x_seq","A","B","C"],"properties":{"x_seq":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}}},"A":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}}},"B":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}}},"C":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}}},"h0":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "semiseparable".to_string(),
                 description: "Semiseparable matrix M".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["A_seq", "B_seq", "C_seq"],"properties":{"A_seq":{"type":"array","maxItems":100000},"B_seq":{"type":"array","maxItems":100000},"C_seq":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["A_seq","B_seq","C_seq"],"properties":{"A_seq":{"type":"array","maxItems":100000,"items":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}}}},"B_seq":{"type":"array","maxItems":100000,"items":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}}}},"C_seq":{"type":"array","maxItems":100000,"items":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}}}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "parallel".to_string(),
                 description: "Parallel form M@x_seq".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x_seq", "A_seq", "B_seq", "C_seq"],"properties":{"x_seq":{"type":"array","maxItems":100000},"A_seq":{"type":"array","maxItems":100000},"B_seq":{"type":"array","maxItems":100000},"C_seq":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x_seq","A_seq","B_seq","C_seq"],"properties":{"x_seq":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}}},"A_seq":{"type":"array","maxItems":100000,"items":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}}}},"B_seq":{"type":"array","maxItems":100000,"items":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}}}},"C_seq":{"type":"array","maxItems":100000,"items":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}}}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "verify_duality".to_string(),
                 description: "Sequential vs parallel, explicit matrices".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x_seq", "A", "B", "C"],"properties":{"x_seq":{"type":"array","maxItems":100000},"A":{"type":"array","maxItems":100000},"B":{"type":"array","maxItems":100000},"C":{"type":"array","maxItems":100000},"tol":{"type":"number"},"h0":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x_seq","A","B","C"],"properties":{"x_seq":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}}},"A":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}}},"B":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}}},"C":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}}},"tol":{"type":"number","minimum":0,"default":1e-09},"h0":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}}}}),
                 mutation_class: None,
                 required_capability: None,
             },

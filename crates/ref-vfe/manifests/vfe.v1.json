@@ -1,14 +1,30 @@
 {
-  "schema_version": "1",
-  "name": "vfe",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "ve",
-  "version": "1.0.0",
-  "description": "Reference variational free energy organelle (ALGOS variational_free_energy.py port)",
   "contracts": [
     {
-      "op": "kl",
       "description": "KL(q||p) Gaussian sum",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "mu_p": {
+            "description": "number or number array (broadcast to common length)"
+          },
+          "mu_q": {
+            "description": "number or number array (broadcast to common length)"
+          },
+          "sigma_p": {
+            "description": "number or number array (broadcast to common length)"
+          },
+          "sigma_q": {
+            "description": "number or number array (broadcast to common length)"
+          }
+        },
         "required": [
           "mu_q",
           "sigma_q",
@@ -16,12 +32,33 @@
           "sigma_p"
         ],
         "type": "object"
-      }
+      },
+      "op": "kl"
     },
     {
-      "op": "free_energy",
       "description": "KL + reconstruction",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "mu_p": {
+            "description": "number or number array (broadcast to common length)"
+          },
+          "mu_q": {
+            "description": "number or number array (broadcast to common length)"
+          },
+          "obs": {
+            "description": "number or number array (broadcast to common length)"
+          },
+          "sigma_obs": {
+            "description": "number or number array (broadcast to common length)"
+          },
+          "sigma_p": {
+            "description": "number or number array (broadcast to common length)"
+          },
+          "sigma_q": {
+            "description": "number or number array (broadcast to common length)"
+          }
+        },
         "required": [
           "mu_q",
           "sigma_q",
@@ -31,12 +68,41 @@
           "sigma_obs"
         ],
         "type": "object"
-      }
+      },
+      "op": "free_energy"
     },
     {
-      "op": "belief_update",
       "description": "Gradient belief update",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "A": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "eta": {
+            "default": 0.1,
+            "type": "number"
+          },
+          "mu_q": {
+            "description": "number or number array (broadcast to common length)"
+          },
+          "obs": {
+            "description": "number or number array (broadcast to common length)"
+          },
+          "sigma_obs": {
+            "description": "number or number array (broadcast to common length)"
+          }
+        },
         "required": [
           "mu_q",
           "obs",
@@ -44,12 +110,54 @@
           "sigma_obs"
         ],
         "type": "object"
-      }
+      },
+      "op": "belief_update"
     },
     {
-      "op": "active_inference",
       "description": "Belief+action step, supplied world obs",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "A": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "eta_action": {
+            "default": 0.05,
+            "type": "number"
+          },
+          "eta_belief": {
+            "default": 0.1,
+            "type": "number"
+          },
+          "mu_q": {
+            "description": "number or number array (broadcast to common length)"
+          },
+          "obs": {
+            "description": "number or number array (broadcast to common length)"
+          },
+          "obs_minus": {
+            "description": "number or number array (broadcast to common length)"
+          },
+          "obs_plus": {
+            "description": "number or number array (broadcast to common length)"
+          },
+          "sigma_obs": {
+            "description": "number or number array (broadcast to common length)"
+          },
+          "sigma_q": {
+            "description": "number or number array (broadcast to common length)"
+          }
+        },
         "required": [
           "mu_q",
           "sigma_q",
@@ -60,36 +168,73 @@
           "obs_minus"
         ],
         "type": "object"
-      }
+      },
+      "op": "active_inference"
     },
     {
-      "op": "precision_weighted",
       "description": "Precision-weighted errors",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "obs_list": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "precisions": {
+            "items": {
+              "minimum": 0,
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "predictions": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
         "required": [
           "predictions",
           "obs_list",
           "precisions"
         ],
         "type": "object"
-      }
+      },
+      "op": "precision_weighted"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference variational free energy organelle (ALGOS variational_free_energy.py port)",
+  "name": "vfe",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

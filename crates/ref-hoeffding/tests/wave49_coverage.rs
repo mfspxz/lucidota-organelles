@@ -45,7 +45,10 @@ fn overflow_not_null_and_negative_zero_normalized() {
     // genuine cases below stay rejected. Assertion adjusted.
     let v = handle_op("bound", &json!({"r":1e308,"n":100})).unwrap();
     assert!(v["epsilon"].as_f64().unwrap().is_finite());
-    assert!(handle_op("bound", &json!({"r":0.5,"delta":5e-324,"n":100})).is_err());
+    // Wave112: subnormal delta had a finite epsilon (-ln(delta));
+    // the old rejection encoded the ln(1/delta) overflow defect.
+    let v = handle_op("bound", &json!({"r":0.5,"delta":5e-324,"n":100})).unwrap();
+    assert!(v["epsilon"].as_f64().unwrap().is_finite());
     assert!(handle_op(
         "should_split",
         &json!({"best_gain":1e308,

@@ -86,15 +86,19 @@ pub fn hoeffding_bound(r: f64, delta: f64, n: usize) -> Result<f64, OrganelleErr
     if !r.is_finite() || r <= 0.0 || !(0.0 < delta && delta < 1.0) || n == 0 {
         return Err(err("r > 0, 0 < delta < 1, n > 0 required"));
     }
-    let direct = ((r * r * (1.0 / delta).ln()) / (2.0 * n as f64)).sqrt();
-    if direct.is_finite() {
+    // Wave112: ln(1/delta) overflowed for subnormal delta and lost
+    // ~40% near delta=1; -ln(delta) via ln_1p near 1 is exact at both.
+    let log_term = if delta > 0.5 {
+        -(delta - 1.0).ln_1p()
+    } else {
+        -delta.ln()
+    };
+    let direct = ((r * r * log_term) / (2.0 * n as f64)).sqrt();
+    if direct.is_finite() && direct > 0.0 {
         return finite(direct, "epsilon");
     }
-    // r^2 overflowed although epsilon itself is finite.
-    finite(
-        r * ((1.0 / delta).ln() / (2.0 * n as f64)).sqrt(),
-        "epsilon",
-    )
+    // r^2 overflowed/underflowed although epsilon itself is finite.
+    finite(r * (log_term / (2.0 * n as f64)).sqrt(), "epsilon")
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct SplitDecision {
@@ -210,10 +214,11 @@ pub fn should_split_hybrid(
         return Err(err("gains finite and tie_threshold >= 0 required"));
     }
     if gains.is_empty() {
-        hoeffding_bound(0.5, delta, n)?;
+        // Wave112: epsilon reported 0 although the bound is positive.
+        let epsilon = hoeffding_bound(0.5, delta, n)?;
         return Ok(SplitDecision {
             should_split: false,
-            epsilon: 0.0,
+            epsilon,
             gain_gap: 0.0,
             reason: "no_candidates".into(),
         });
@@ -223,6 +228,14 @@ pub fn should_split_hybrid(
     let best = sorted[0];
     let second = if sorted.len() > 1 { sorted[1] } else { 0.0 };
     should_split(best, second, 0.5, delta, n, tie_threshold)
+}
+fn parse_n(input: &Value) -> Result<usize, OrganelleError> {
+    // Wave112: n beyond 2^53 silently rounded through f64.
+    input["n"]
+        .as_u64()
+        .filter(|n| *n <= 9_007_199_254_740_992)
+        .map(|n| n as usize)
+        .ok_or_else(|| err("n must be an integer <= 9007199254740992"))
 }
 fn labels(v: &Value) -> Result<Vec<i64>, OrganelleError> {
     let a = v.as_array().ok_or_else(|| err("label array required"))?;
@@ -280,7 +293,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let r = exact(&input["r"])
                 .filter(|f| f.is_finite())
                 .ok_or_else(|| err("r required"))?;
-            let n = input["n"].as_u64().ok_or_else(|| err("n required"))? as usize;
+            let n = parse_n(input)?;
             Ok(
                 serde_json::json!({"epsilon": hoeffding_bound(r, delta, n)?, "r": nz(r), "delta": delta, "n": n}),
             )
@@ -291,7 +304,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .ok_or_else(|| err("best_gain required"))?;
             let second = opt_num("second_best_gain", 0.0)?;
             let r = opt_num("r", 0.5)?;
-            let n = input["n"].as_u64().ok_or_else(|| err("n required"))? as usize;
+            let n = parse_n(input)?;
             Ok(serde_json::to_value(should_split(best, second, r, delta, n, tie)?).unwrap())
         }
         "gini_coefficient" => Ok(serde_json::json!({
@@ -315,7 +328,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "hybrid" => {
             let gains = f64_list(&input["gains"])?;
-            let n = input["n"].as_u64().ok_or_else(|| err("n required"))? as usize;
+            let n = parse_n(input)?;
             Ok(serde_json::to_value(should_split_hybrid(&gains, delta, n, tie)?).unwrap())
         }
         "streaming" => {
@@ -358,7 +371,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     if fid.trim().is_empty() || fid.trim() != fid {
                         return Err(err("feature ids must be non-blank and unpadded"));
                     }
-                    if fid.chars().count() > 4096 || fid.chars().any(|c| c.is_control()) {
+                    // Wave112: lookalike feature identities accepted.
+                    if fid.chars().count() > 4096
+                        || fid.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+                    {
                         return Err(err("feature ids exceed 4096 chars or have controls"));
                     }
                     let bit = val
@@ -420,7 +436,7 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "bound".to_string(),
                 description: "Hoeffding epsilon for range r, delta, n".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["r","n"],"properties":{"r":{"type":"number"},"n":{"type":"integer"},"delta":{"type":"number"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["r","n"],"properties":{"r":{"type":"number","minimum":0},"n":{"type":"integer","minimum":1,"maximum":9007199254740992u64},"delta":{"type":"number","minimum":0,"maximum":1,"default":1e-07}}}),
                 mutation_class: None,
                 required_capability: None,
             },
@@ -428,35 +444,35 @@ pub fn manifest() -> OrganelleManifest {
                 op: "should_split".to_string(),
                 description: "Split decision from best/second gain; r/delta/tie optional"
                     .to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["best_gain","n"],"properties":{"best_gain":{"type":"number"},"second_best_gain":{"type":"number"},"r":{"type":"number"},"n":{"type":"integer"},"delta":{"type":"number"},"tie_threshold":{"type":"number"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["best_gain","n"],"properties":{"best_gain":{"type":"number"},"second_best_gain":{"type":"number","default":0},"r":{"type":"number","minimum":0,"default":0.5},"n":{"type":"integer","minimum":1,"maximum":9007199254740992u64},"delta":{"type":"number","minimum":0,"maximum":1,"default":1e-07},"tie_threshold":{"type":"number","minimum":0,"default":0.05}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "gini_coefficient".to_string(),
                 description: "Gini inequality coefficient of non-negative values".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["values"],"properties":{"values":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["values"],"properties":{"values":{"type":"array","maxItems":100000,"items":{"type":"number"}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "gini_impurity".to_string(),
                 description: "Gini impurity of label distribution".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["labels"],"properties":{"labels":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["labels"],"properties":{"labels":{"type":"array","maxItems":100000,"items":{"type":"integer"}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "gini_gain".to_string(),
                 description: "Gini impurity reduction of a split".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["parent","left","right"],"properties":{"parent":{"type":"array","maxItems":100000},"left":{"type":"array","maxItems":100000},"right":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["parent","left","right"],"properties":{"parent":{"type":"array","maxItems":100000,"items":{"type":"integer"}},"left":{"type":"array","maxItems":100000,"items":{"type":"integer"}},"right":{"type":"array","maxItems":100000,"items":{"type":"integer"}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "hybrid".to_string(),
                 description: "Hoeffding-Gini hybrid split over candidate gains (r=0.5)".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["gains","n"],"properties":{"gains":{"type":"array","maxItems":100000},"n":{"type":"integer"},"delta":{"type":"number"},"tie_threshold":{"type":"number"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["gains","n"],"properties":{"gains":{"type":"array","maxItems":100000,"items":{"type":"number"}},"n":{"type":"integer","minimum":1,"maximum":9007199254740992u64},"delta":{"type":"number","minimum":0,"maximum":1,"default":1e-07},"tie_threshold":{"type":"number","minimum":0,"default":0.05}}}),
                 mutation_class: None,
                 required_capability: None,
             },
@@ -464,7 +480,7 @@ pub fn manifest() -> OrganelleManifest {
                 op: "streaming".to_string(),
                 description: "StreamingNode: fold examples, evaluate binary-feature splits"
                     .to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["examples"],"properties":{"examples":{"type":"array","maxItems":100000},"delta":{"type":"number"},"tie_threshold":{"type":"number"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["examples"],"properties":{"examples":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["label"],"properties":{"label":{"type":"integer"},"features":{"type":"object","additionalProperties":{"type":"integer","enum":[0,1]}}}}},"delta":{"type":"number","minimum":0,"maximum":1,"default":1e-07},"tie_threshold":{"type":"number","minimum":0,"default":0.05}}}),
                 mutation_class: None,
                 required_capability: None,
             },

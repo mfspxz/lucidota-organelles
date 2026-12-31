@@ -1,71 +1,238 @@
 {
-  "schema_version": "1",
-  "name": "kan",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "ka",
-  "version": "1.0.0",
-  "description": "Reference KAN organelle (ALGOS kan.py port)",
   "contracts": [
     {
-      "op": "basis",
       "description": "B-spline basis (Cox-de Boor)",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "grid": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "minItems": 2,
+            "type": "array"
+          },
+          "k": {
+            "default": 3,
+            "maximum": 16,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "x": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
         "required": [
           "x",
           "grid"
         ],
         "type": "object"
-      }
+      },
+      "op": "basis"
     },
     {
-      "op": "layer",
       "description": "One KAN layer",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "grid": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "minItems": 2,
+            "type": "array"
+          },
+          "k": {
+            "default": 3,
+            "maximum": 16,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "spline_weights": {
+            "items": {
+              "items": {
+                "items": {
+                  "type": "number"
+                },
+                "maxItems": 100000,
+                "type": "array"
+              },
+              "maxItems": 100000,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "x": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
         "required": [
           "x",
           "spline_weights",
           "grid"
         ],
         "type": "object"
-      }
+      },
+      "op": "layer"
     },
     {
-      "op": "forward",
       "description": "Compose KAN layers",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "layers": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "grid": {
+                  "items": {
+                    "type": "number"
+                  },
+                  "maxItems": 100000,
+                  "minItems": 2,
+                  "type": "array"
+                },
+                "k": {
+                  "default": 3,
+                  "maximum": 16,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "spline_weights": {
+                  "items": {
+                    "items": {
+                      "items": {
+                        "type": "number"
+                      },
+                      "maxItems": 100000,
+                      "type": "array"
+                    },
+                    "maxItems": 100000,
+                    "type": "array"
+                  },
+                  "maxItems": 100000,
+                  "type": "array"
+                }
+              },
+              "required": [
+                "spline_weights",
+                "grid"
+              ],
+              "type": "object"
+            },
+            "maxItems": 1024,
+            "minItems": 1,
+            "type": "array"
+          },
+          "x": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
         "required": [
           "x",
           "layers"
         ],
         "type": "object"
-      }
+      },
+      "op": "forward"
     },
     {
-      "op": "init_layer",
       "description": "Zero-weight layer + uniform grid",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "grid_range": {
+            "default": [
+              -1,
+              1
+            ],
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 2,
+            "minItems": 2,
+            "type": "array"
+          },
+          "grid_size": {
+            "default": 5,
+            "maximum": 4096,
+            "minimum": 2,
+            "type": "integer"
+          },
+          "k": {
+            "default": 3,
+            "maximum": 16,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "n_in": {
+            "maximum": 4096,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "n_out": {
+            "maximum": 4096,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
         "required": [
           "n_in",
           "n_out"
         ],
         "type": "object"
-      }
+      },
+      "op": "init_layer"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference KAN organelle (ALGOS kan.py port)",
+  "name": "kan",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

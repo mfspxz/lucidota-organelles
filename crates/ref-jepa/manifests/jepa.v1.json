@@ -1,37 +1,172 @@
 {
-  "schema_version": "1",
-  "name": "jepa",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "je",
-  "version": "1.0.0",
-  "description": "Reference JEPA energy organelle (ALGOS jepa_energy.py port)",
   "contracts": [
     {
-      "op": "encoder",
       "description": "Normalized linear encoder",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "W_enc": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "b_enc": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "x": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
         "required": [
           "x",
           "W_enc"
         ],
         "type": "object"
-      }
+      },
+      "op": "encoder"
     },
     {
-      "op": "predictor",
       "description": "Normalized predictor on [s_y; z]",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "W_pred": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "b_pred": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "s_y": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "z": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
           "s_y",
           "z",
           "W_pred"
         ],
         "type": "object"
-      }
+      },
+      "op": "predictor"
     },
     {
-      "op": "energy",
       "description": "JEPA energy ||s_x - p_hat||^2",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "W_enc": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "W_pred": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "b_enc": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "b_pred": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "x": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "y": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "z": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
           "x",
           "y",
@@ -40,12 +175,94 @@
           "W_pred"
         ],
         "type": "object"
-      }
+      },
+      "op": "energy"
     },
     {
-      "op": "loss_batch",
       "description": "Mean batch energy",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "W_enc": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "W_pred": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "X": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "Y": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "Z": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "b_enc": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "b_pred": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
           "X",
           "Y",
@@ -54,54 +271,132 @@
           "W_pred"
         ],
         "type": "object"
-      }
+      },
+      "op": "loss_batch"
     },
     {
-      "op": "collapse_check",
       "description": "Mean rep variance + collapsed flag",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "W_enc": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "X_samples": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "b_enc": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
           "W_enc",
           "X_samples"
         ],
         "type": "object"
-      }
+      },
+      "op": "collapse_check"
     },
     {
-      "op": "vicreg",
       "description": "VICReg variance+covariance regularizer",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "Z1": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "Z2": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "lambda_cov": {
+            "default": 1,
+            "maximum": 1000000,
+            "minimum": 0,
+            "type": "number"
+          },
+          "lambda_var": {
+            "default": 25,
+            "maximum": 1000000,
+            "minimum": 0,
+            "type": "number"
+          }
+        },
         "required": [
           "Z1",
           "Z2"
         ],
         "type": "object"
-      }
+      },
+      "op": "vicreg"
     },
     {
-      "op": "init",
       "description": "numpy RNG init (rejected)",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {},
         "required": [],
         "type": "object"
-      }
+      },
+      "op": "init"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference JEPA energy organelle (ALGOS jepa_energy.py port)",
+  "name": "jepa",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

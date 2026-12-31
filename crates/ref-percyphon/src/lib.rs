@@ -113,7 +113,10 @@ fn clean(s: &str, what: &str) -> Result<(), OrganelleError> {
     if s.trim().is_empty() || s.trim() != s {
         return Err(err(format!("{what} must be non-blank and unpadded")));
     }
-    if s.chars().count() > 4096 || s.chars().any(|c| c.is_control()) {
+    // Wave112: bidi/invisible lookalikes accepted as distinct identities.
+    if s.chars().count() > 4096
+        || s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+    {
         return Err(err(format!("{what} exceeds 4096 chars or has controls")));
     }
     Ok(())
@@ -200,7 +203,8 @@ fn slot_name(seed: &str, idx: i64) -> (String, String, String) {
 fn ternary_state(seed: &str, idx: i64, base_offset: i64) -> i64 {
     let h = sha256_hex(&format!("{seed}:ternary:{idx}"));
     let spread = i64::from_str_radix(&h[0..2], 16).unwrap() % 3;
-    (base_offset + spread - 1).clamp(-1, 1)
+    // Wave112: saturated (wrath*100) as i64 overflowed base+spread-1.
+    (base_offset.clamp(-2, 2) + spread - 1).clamp(-1, 1)
 }
 fn coord128(data: &str) -> String {
     // xxhash absent in estate env: sha256 fallback, first 16 bytes BE.
@@ -272,6 +276,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     joined
                 }
             };
+            // Wave112: seed hashed once per slot with no work cap.
+            if (29 + fluid as usize).saturating_mul(seed.len()) > 50_000_000 {
+                return Err(err("scaffold work exceeds cap"));
+            }
             let mut slots = Vec::new();
             for idx in 1..30i64 {
                 slots.push(slot_json(
@@ -306,6 +314,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .filter(|s| s["slot_index"].as_i64().unwrap() >= 29).count(),
                 "source_count": if villagers.is_empty() { 5000 }
                     else { villagers.len().min(5000) },
+                // Wave112: >5000 villagers silently truncated.
+                "truncated": villagers.len() > 5000,
                 "uuid": uuid_from(&seed),
                 "name": slots[0]["name"],
                 "relevance_confidence_bps": relevance(&seed),
@@ -329,15 +339,20 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .collect();
             // Python sorted(reverse=True) is stable: ties keep input order.
             ranked.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
+            let truncated = ranked.len() > top_k;
             Ok(serde_json::json!({"ranked":
                 ranked.into_iter().take(top_k).map(|(_, s, _)| s)
-                    .collect::<Vec<_>>()}))
+                    .collect::<Vec<_>>(), "truncated": truncated}))
         }
         "expansion" => {
             let n = opt_count(input, "n", 8)?;
             let seed = text_of(input, "seed")?;
             clean(&seed, "seed")?;
-            if seed.len().saturating_mul(n as usize) > 10_000_000 {
+            // Wave112: cap ignored the ":expand:{i}" suffix per entry.
+            let total: usize = (0..n)
+                .map(|i| seed.len() + ":expand:".len() + i.to_string().len())
+                .sum();
+            if total > 10_000_000 {
                 return Err(err("expansion output exceeds 10000000 chars"));
             }
             Ok(serde_json::json!({"expansion":
@@ -368,6 +383,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if terms.is_empty() {
                 terms = vec!["lucidota-villager-baseline".into()];
             }
+            // Wave112: matrix villagers skipped clean(); lookalike and
+            // control identities entered the seed (padding trim pinned).
+            if terms
+                .iter()
+                .any(|t| t.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')))
+            {
+                return Err(err("villager identity has controls or lookalikes"));
+            }
+            let truncated = terms.len() > 5000;
             // Repeated-term seed length checked before building it
             // (one long term x 5000 columns was unbounded amplification).
             let seed_len: usize = (0..5000).map(|i| terms[i % terms.len()].len() + 1).sum();
@@ -415,7 +439,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({
                 "schema": "lucidota.percyphon.matrix.v1", "zero_vram": true,
                 "source": source, "seed": seed, "matrix_uuid": matrix_uuid,
-                "row_count": 129, "column_count": 5000,
+                "row_count": 129, "column_count": 5000, "truncated": truncated,
                 "authority": "procedural_scaffold_candidate_not_truth",
                 "boundary_rows": boundary}))
         }
@@ -435,35 +459,35 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "scaffold".to_string(),
                 description: "128-slot procedural scaffold (coord_128 as string)".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["villagers"],"properties":{"villagers":{"type":"array","maxItems":100000},"psyche_wrath_velocity":{"type":"number"},"psyche_forensic_shield_ratio":{"type":"number"},"fluid_slots":{"type":"integer"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["villagers"],"properties":{"villagers":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"psyche_wrath_velocity":{"type":"number","default":0},"psyche_forensic_shield_ratio":{"type":"number","default":0},"fluid_slots":{"type":"integer","minimum":0,"maximum":100000,"default":100}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "curator".to_string(),
                 description: "Rank seeds by relevance bps descending".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["seeds"],"properties":{"seeds":{"type":"array","maxItems":100000},"top_k":{"type":"integer"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["seeds"],"properties":{"seeds":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"top_k":{"type":"integer","minimum":0,"maximum":100000,"default":5000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "expansion".to_string(),
                 description: "Concept expansion seed strings".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["seed"],"properties":{"seed":{"type":"string"},"n":{"type":"integer"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["seed"],"properties":{"seed":{"type":"string","minLength":1,"maxLength":4096},"n":{"type":"integer","minimum":0,"maximum":100000,"default":8}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "relevance".to_string(),
                 description: "Relevance confidence bps of seed".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["seed"],"properties":{"seed":{"type":"string"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["seed"],"properties":{"seed":{"type":"string","minLength":1,"maxLength":4096}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "matrix_summary".to_string(),
                 description: "129x5000 matrix summary (uuid/counts/head cells)".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["villagers"],"properties":{"villagers":{"type":"array","maxItems":100000},"source":{"type":"string"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["villagers"],"properties":{"villagers":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":1000000}},"source":{"type":"string","minLength":1,"maxLength":4096,"default":"Runtime"}}}),
                 mutation_class: None,
                 required_capability: None,
             },

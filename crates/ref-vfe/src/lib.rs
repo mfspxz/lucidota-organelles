@@ -132,10 +132,45 @@ fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
         .ok_or_else(|| err(format!("{key} required (string)")))
 }
 #[allow(dead_code)]
+fn scaled_dot(a: &[f64], b: &[f64]) -> f64 {
+    // Wave112: terms summed in input order lost small terms against a
+    // large head term (1e16 + 100x1 - 1e16 = 0); ascending order.
+    let mut terms: Vec<f64> = a.iter().zip(b).map(|(u, v)| u * v).collect();
+    terms.sort_by(|x, y| {
+        x.abs()
+            .partial_cmp(&y.abs())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let direct: f64 = terms.iter().sum();
+    if direct.is_finite() {
+        return direct;
+    }
+    // Term overflow (inf + -inf = NaN) losing a finite dot: rescale.
+    let ma = a.iter().map(|u| u.abs()).fold(0.0, f64::max);
+    let mb = b.iter().map(|v| v.abs()).fold(0.0, f64::max);
+    if ma == 0.0 || mb == 0.0 {
+        return direct;
+    }
+    let mut scaled: Vec<f64> = a.iter().zip(b).map(|(u, v)| (u / ma) * (v / mb)).collect();
+    scaled.sort_by(|x, y| {
+        x.abs()
+            .partial_cmp(&y.abs())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let s: f64 = scaled.iter().sum();
+    s * ma * mb
+}
 fn matvec(w: &[Vec<f64>], x: &[f64]) -> Vec<f64> {
-    w.iter()
-        .map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum())
-        .collect()
+    w.iter().map(|row| scaled_dot(row, x)).collect()
+}
+fn ascending_sum(mut terms: Vec<f64>) -> f64 {
+    // Wave112: input-order summation lost small terms (2^55 + 100x1).
+    terms.sort_by(|a, b| {
+        a.abs()
+            .partial_cmp(&b.abs())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    terms.iter().sum()
 }
 #[allow(dead_code)]
 fn matmul(a: &[Vec<f64>], b: &[Vec<f64>]) -> Vec<Vec<f64>> {
@@ -189,30 +224,58 @@ fn kl(mu_q: &[f64], sigma_q: &[f64], mu_p: &[f64], sigma_p: &[f64]) -> Result<f6
     if sigma_q.iter().chain(sigma_p).any(|s| *s <= 0.0) {
         return Err(err("Standard deviations must be strictly positive."));
     }
-    let direct: f64 = (0..mu_q.len())
-        .map(|i| {
-            (sigma_p[i] / sigma_q[i]).ln()
-                + (sigma_q[i] * sigma_q[i] + (mu_q[i] - mu_p[i]).powi(2))
-                    / (2.0 * sigma_p[i] * sigma_p[i])
-                - 0.5
-        })
-        .sum();
+    let direct: f64 = ascending_sum(
+        (0..mu_q.len())
+            .map(|i| {
+                (sigma_p[i] / sigma_q[i]).ln()
+                    + (sigma_q[i] * sigma_q[i] + (mu_q[i] - mu_p[i]).powi(2))
+                        / (2.0 * sigma_p[i] * sigma_p[i])
+                    - 0.5
+            })
+            .collect(),
+    );
     if direct.is_finite() {
         return finite(direct, "kl");
     }
     // Scaled fallback: sigma^2 overflowed although KL is finite
     // (equal 1e308 sigmas). Direct formula unchanged when finite.
     finite(
-        (0..mu_q.len())
-            .map(|i| {
-                sigma_p[i].ln() - sigma_q[i].ln()
-                    + 0.5
-                        * ((sigma_q[i] / sigma_p[i]).powi(2)
-                            + (mu_q[i] / sigma_p[i] - mu_p[i] / sigma_p[i]).powi(2))
-                    - 0.5
-            })
-            .sum(),
+        ascending_sum(
+            (0..mu_q.len())
+                .map(|i| {
+                    sigma_p[i].ln() - sigma_q[i].ln()
+                        + 0.5
+                            * ((sigma_q[i] / sigma_p[i]).powi(2)
+                                + (mu_q[i] / sigma_p[i] - mu_p[i] / sigma_p[i]).powi(2))
+                        - 0.5
+                })
+                .collect(),
+        ),
         "kl",
+    )
+}
+fn recon(mu_q: &[f64], obs: &[f64], sigma_obs: &[f64]) -> f64 {
+    let direct: f64 = ascending_sum(
+        (0..obs.len())
+            .map(|i| {
+                0.5 * ((obs[i] - mu_q[i]).powi(2) / sigma_obs[i].powi(2))
+                    + 0.5 * (2.0 * std::f64::consts::PI * sigma_obs[i].powi(2)).ln()
+            })
+            .collect(),
+    );
+    if direct.is_finite() {
+        return direct;
+    }
+    // Scaled fallback: sigma_obs^2 overflowed/underflowed inside
+    // ln(2*pi*sigma^2) although the term is finite at both extremes.
+    ascending_sum(
+        (0..obs.len())
+            .map(|i| {
+                0.5 * (obs[i] / sigma_obs[i] - mu_q[i] / sigma_obs[i]).powi(2)
+                    + 0.5 * (2.0 * std::f64::consts::PI).ln()
+                    + sigma_obs[i].ln()
+            })
+            .collect(),
     )
 }
 fn free_energy(
@@ -226,27 +289,35 @@ fn free_energy(
     if sigma_obs.iter().any(|s| *s <= 0.0) {
         return Err(err("sigma_obs must be strictly positive."));
     }
-    let recon: f64 = (0..obs.len())
-        .map(|i| {
-            0.5 * ((obs[i] - mu_q[i]).powi(2) / sigma_obs[i].powi(2))
-                + 0.5 * (2.0 * std::f64::consts::PI * sigma_obs[i].powi(2)).ln()
-        })
-        .sum();
-    let recon = if recon.is_finite() {
-        recon
-    } else {
-        // Scaled fallback: sigma_obs^2 overflowed/underflowed inside
-        // ln(2*pi*sigma^2) although the term is finite at both
-        // extremes. Direct formula unchanged when finite.
-        (0..obs.len())
+    finite(
+        kl(mu_q, sigma_q, mu_p, sigma_p)? + recon(mu_q, obs, sigma_obs),
+        "free_energy",
+    )
+}
+fn free_energy_active(
+    mu_q: &[f64],
+    sigma_q: &[f64],
+    mu_p: &[f64],
+    obs: &[f64],
+    sigma_obs: &[f64],
+) -> Result<f64, OrganelleError> {
+    // Wave112: sigma_p = sigma_q*10 overflowed to inf for sigma_q near
+    // f64::MAX although KL with sigma_p=10*sigma_q is finite:
+    // ln(10) - 0.495 + ((mu_q-mu_p)/sigma_q)^2 / 200 per dimension.
+    if sigma_q.iter().any(|s| *s <= 0.0) {
+        return Err(err("Standard deviations must be strictly positive."));
+    }
+    if sigma_obs.iter().any(|s| *s <= 0.0) {
+        return Err(err("sigma_obs must be strictly positive."));
+    }
+    let kl_active = ascending_sum(
+        (0..mu_q.len())
             .map(|i| {
-                0.5 * (obs[i] / sigma_obs[i] - mu_q[i] / sigma_obs[i]).powi(2)
-                    + 0.5 * (2.0 * std::f64::consts::PI).ln()
-                    + sigma_obs[i].ln()
+                10.0f64.ln() - 0.495 + (mu_q[i] / sigma_q[i] - mu_p[i] / sigma_q[i]).powi(2) / 200.0
             })
-            .sum()
-    };
-    finite(kl(mu_q, sigma_q, mu_p, sigma_p)? + recon, "free_energy")
+            .collect(),
+    );
+    finite(kl_active + recon(mu_q, obs, sigma_obs), "free_energy")
 }
 fn belief_update(input: &Value, mu_q: &[f64], obs: &[f64]) -> Result<Vec<f64>, OrganelleError> {
     // Optional first: mistyped eta was masked by malformed A/shape.
@@ -274,18 +345,18 @@ fn belief_update(input: &Value, mu_q: &[f64], obs: &[f64]) -> Result<Vec<f64>, O
         .iter()
         .zip(&pred)
         .enumerate()
-        .map(|(i, (o, p))| (o - p) / sigma_obs[i.min(sigma_obs.len() - 1)].powi(2))
+        // Wave112: sigma_obs^2 under/overflowed; sequential quotient.
+        .map(|(i, (o, p))| {
+            let s = sigma_obs[i.min(sigma_obs.len() - 1)];
+            (o / s - p / s) / s
+        })
         .collect();
     // grad = -A^T (precision * pred_error); mu_new = mu - eta*grad
     let out: Vec<f64> = mu_q
         .iter()
         .enumerate()
         .map(|(j, mu)| {
-            let grad = -a
-                .iter()
-                .zip(&weighted)
-                .map(|(row, w)| row[j] * w)
-                .sum::<f64>();
+            let grad = -ascending_sum(a.iter().zip(&weighted).map(|(row, w)| row[j] * w).collect());
             mu - eta * grad
         })
         .collect();
@@ -351,8 +422,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // world_fn supplied as obs_plus=world_fn(+eps), obs_minus=world_fn(-eps)
             let c = broadcast(input, &["mu_q", "sigma_q", "obs", "sigma_obs"])?;
             let (mu_q, sigma_q, obs, sigma_obs) = (&c[0], &c[1], &c[2], &c[3]);
-            let sigma_p: Vec<f64> = sigma_q.iter().map(|s| s * 10.0).collect();
-            let f_current = free_energy(mu_q, sigma_q, mu_q, &sigma_p, obs, sigma_obs)?;
+            let f_current = free_energy_active(mu_q, sigma_q, mu_q, obs, sigma_obs)?;
             let mut sub = input.clone();
             sub["eta"] = serde_json::json!(eta_belief);
             let mu_new = belief_update(&sub, mu_q, obs)?;
@@ -368,22 +438,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .map(|i| v[i.min(v.len() - 1)])
                     .collect::<Vec<_>>()
             };
-            let f_plus = free_energy(
-                &mu_new,
-                sigma_q,
-                mu_q,
-                &sigma_p,
-                &expand(&obs_plus),
-                sigma_obs,
-            )?;
-            let f_minus = free_energy(
-                &mu_new,
-                sigma_q,
-                mu_q,
-                &sigma_p,
-                &expand(&obs_minus),
-                sigma_obs,
-            )?;
+            let f_plus = free_energy_active(&mu_new, sigma_q, mu_q, &expand(&obs_plus), sigma_obs)?;
+            let f_minus =
+                free_energy_active(&mu_new, sigma_q, mu_q, &expand(&obs_minus), sigma_obs)?;
             let df_da = (f_plus - f_minus) / (2.0 * 0.001);
             Ok(serde_json::json!({"mu_q_new": mu_new,
                 "action": finite(-eta_action * df_da, "action")?,
@@ -416,7 +473,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .map(|((p, o), prec)| {
                     p.iter()
                         .zip(o)
-                        .map(|(pi, oi)| finite(prec * (oi - pi), "errors"))
+                        .map(|(pi, oi)| {
+                            // Wave112: (oi-pi) overflowed before scaling.
+                            let diff = oi - pi;
+                            let v = if diff.is_finite() {
+                                prec * diff
+                            } else {
+                                (oi * 0.5 - pi * 0.5) * prec * 2.0
+                            };
+                            finite(v, "errors")
+                        })
                         .collect::<Result<_, _>>()
                 })
                 .collect::<Result<_, _>>()?;
@@ -439,35 +505,35 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "kl".to_string(),
                 description: "KL(q||p) Gaussian sum".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["mu_q","sigma_q","mu_p","sigma_p"],"properties":{"mu_q":{},"sigma_q":{},"mu_p":{},"sigma_p":{}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["mu_q","sigma_q","mu_p","sigma_p"],"properties":{"mu_q":{"description":"number or number array (broadcast to common length)"},"sigma_q":{"description":"number or number array (broadcast to common length)"},"mu_p":{"description":"number or number array (broadcast to common length)"},"sigma_p":{"description":"number or number array (broadcast to common length)"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "free_energy".to_string(),
                 description: "KL + reconstruction".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["mu_q","sigma_q","mu_p","sigma_p","obs","sigma_obs"],"properties":{"mu_q":{},"sigma_q":{},"mu_p":{},"sigma_p":{},"obs":{},"sigma_obs":{}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["mu_q","sigma_q","mu_p","sigma_p","obs","sigma_obs"],"properties":{"mu_q":{"description":"number or number array (broadcast to common length)"},"sigma_q":{"description":"number or number array (broadcast to common length)"},"mu_p":{"description":"number or number array (broadcast to common length)"},"sigma_p":{"description":"number or number array (broadcast to common length)"},"obs":{"description":"number or number array (broadcast to common length)"},"sigma_obs":{"description":"number or number array (broadcast to common length)"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "belief_update".to_string(),
                 description: "Gradient belief update".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["mu_q","obs","A","sigma_obs"],"properties":{"mu_q":{},"obs":{},"A":{"type":"array","maxItems":100000},"sigma_obs":{},"eta":{"type":"number"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["mu_q","obs","A","sigma_obs"],"properties":{"mu_q":{"description":"number or number array (broadcast to common length)"},"obs":{"description":"number or number array (broadcast to common length)"},"A":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}}},"sigma_obs":{"description":"number or number array (broadcast to common length)"},"eta":{"type":"number","default":0.1}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "active_inference".to_string(),
                 description: "Belief+action step, supplied world obs".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["mu_q","sigma_q","obs","A","sigma_obs","obs_plus","obs_minus"],"properties":{"mu_q":{},"sigma_q":{},"obs":{},"A":{"type":"array","maxItems":100000},"sigma_obs":{},"obs_plus":{},"obs_minus":{},"eta_belief":{"type":"number"},"eta_action":{"type":"number"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["mu_q","sigma_q","obs","A","sigma_obs","obs_plus","obs_minus"],"properties":{"mu_q":{"description":"number or number array (broadcast to common length)"},"sigma_q":{"description":"number or number array (broadcast to common length)"},"obs":{"description":"number or number array (broadcast to common length)"},"A":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}}},"sigma_obs":{"description":"number or number array (broadcast to common length)"},"obs_plus":{"description":"number or number array (broadcast to common length)"},"obs_minus":{"description":"number or number array (broadcast to common length)"},"eta_belief":{"type":"number","default":0.1},"eta_action":{"type":"number","default":0.05}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "precision_weighted".to_string(),
                 description: "Precision-weighted errors".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["predictions","obs_list","precisions"],"properties":{"predictions":{"type":"array","maxItems":100000},"obs_list":{"type":"array","maxItems":100000},"precisions":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["predictions","obs_list","precisions"],"properties":{"predictions":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}}},"obs_list":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}}},"precisions":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number","minimum":0}}}}),
                 mutation_class: None,
                 required_capability: None,
             },

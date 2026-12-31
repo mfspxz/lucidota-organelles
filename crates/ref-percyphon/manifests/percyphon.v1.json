@@ -1,76 +1,159 @@
 {
-  "schema_version": "1",
-  "name": "percyphon",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "py",
-  "version": "1.0.0",
-  "description": "Reference Percyphon procedural entity organelle (ALGOS percyphon.py port)",
   "contracts": [
     {
-      "op": "scaffold",
       "description": "128-slot procedural scaffold (coord_128 as string)",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "fluid_slots": {
+            "default": 100,
+            "maximum": 100000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "psyche_forensic_shield_ratio": {
+            "default": 0,
+            "type": "number"
+          },
+          "psyche_wrath_velocity": {
+            "default": 0,
+            "type": "number"
+          },
+          "villagers": {
+            "items": {
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
           "villagers"
         ],
         "type": "object"
-      }
+      },
+      "op": "scaffold"
     },
     {
-      "op": "curator",
       "description": "Rank seeds by relevance bps descending",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "seeds": {
+            "items": {
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "top_k": {
+            "default": 5000,
+            "maximum": 100000,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
         "required": [
           "seeds"
         ],
         "type": "object"
-      }
+      },
+      "op": "curator"
     },
     {
-      "op": "expansion",
       "description": "Concept expansion seed strings",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "n": {
+            "default": 8,
+            "maximum": 100000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "seed": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
         "required": [
           "seed"
         ],
         "type": "object"
-      }
+      },
+      "op": "expansion"
     },
     {
-      "op": "relevance",
       "description": "Relevance confidence bps of seed",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "seed": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
         "required": [
           "seed"
         ],
         "type": "object"
-      }
+      },
+      "op": "relevance"
     },
     {
-      "op": "matrix_summary",
       "description": "129x5000 matrix summary (uuid/counts/head cells)",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "source": {
+            "default": "Runtime",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "villagers": {
+            "items": {
+              "maxLength": 1000000,
+              "type": "string"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
           "villagers"
         ],
         "type": "object"
-      }
+      },
+      "op": "matrix_summary"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference Percyphon procedural entity organelle (ALGOS percyphon.py port)",
+  "name": "percyphon",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

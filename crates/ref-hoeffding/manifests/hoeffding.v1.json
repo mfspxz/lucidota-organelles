@@ -1,101 +1,260 @@
 {
- "authority": {
-  "declared_valence": "proven",
-  "granted_capabilities": [],
-  "mutation_class": "read_only",
-  "required_capability": null
- },
- "codon": "ho",
- "contracts": [
-  {
-   "description": "Hoeffding epsilon for range r, delta, n",
-   "input_schema": {
-    "required": [
-     "r",
-     "n"
-    ],
-    "type": "object"
-   },
-   "op": "bound"
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
   },
-  {
-   "description": "Split decision from best/second gain; r/delta/tie optional",
-   "input_schema": {
-    "required": [
-     "best_gain",
-     "n"
-    ],
-    "type": "object"
-   },
-   "op": "should_split"
+  "codon": "ho",
+  "contracts": [
+    {
+      "description": "Hoeffding epsilon for range r, delta, n",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "delta": {
+            "default": 1e-07,
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "n": {
+            "maximum": 9007199254740992,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "r": {
+            "minimum": 0,
+            "type": "number"
+          }
+        },
+        "required": [
+          "r",
+          "n"
+        ],
+        "type": "object"
+      },
+      "op": "bound"
+    },
+    {
+      "description": "Split decision from best/second gain; r/delta/tie optional",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "best_gain": {
+            "type": "number"
+          },
+          "delta": {
+            "default": 1e-07,
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "n": {
+            "maximum": 9007199254740992,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "r": {
+            "default": 0.5,
+            "minimum": 0,
+            "type": "number"
+          },
+          "second_best_gain": {
+            "default": 0,
+            "type": "number"
+          },
+          "tie_threshold": {
+            "default": 0.05,
+            "minimum": 0,
+            "type": "number"
+          }
+        },
+        "required": [
+          "best_gain",
+          "n"
+        ],
+        "type": "object"
+      },
+      "op": "should_split"
+    },
+    {
+      "description": "Gini inequality coefficient of non-negative values",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "values": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
+        "required": [
+          "values"
+        ],
+        "type": "object"
+      },
+      "op": "gini_coefficient"
+    },
+    {
+      "description": "Gini impurity of label distribution",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "labels": {
+            "items": {
+              "type": "integer"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
+        "required": [
+          "labels"
+        ],
+        "type": "object"
+      },
+      "op": "gini_impurity"
+    },
+    {
+      "description": "Gini impurity reduction of a split",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "left": {
+            "items": {
+              "type": "integer"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "parent": {
+            "items": {
+              "type": "integer"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "right": {
+            "items": {
+              "type": "integer"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
+        "required": [
+          "parent",
+          "left",
+          "right"
+        ],
+        "type": "object"
+      },
+      "op": "gini_gain"
+    },
+    {
+      "description": "Hoeffding-Gini hybrid split over candidate gains (r=0.5)",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "delta": {
+            "default": 1e-07,
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "gains": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "n": {
+            "maximum": 9007199254740992,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "tie_threshold": {
+            "default": 0.05,
+            "minimum": 0,
+            "type": "number"
+          }
+        },
+        "required": [
+          "gains",
+          "n"
+        ],
+        "type": "object"
+      },
+      "op": "hybrid"
+    },
+    {
+      "description": "StreamingNode: fold examples, evaluate binary-feature splits",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "delta": {
+            "default": 1e-07,
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "examples": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "features": {
+                  "additionalProperties": {
+                    "enum": [
+                      0,
+                      1
+                    ],
+                    "type": "integer"
+                  },
+                  "type": "object"
+                },
+                "label": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "label"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "tie_threshold": {
+            "default": 0.05,
+            "minimum": 0,
+            "type": "number"
+          }
+        },
+        "required": [
+          "examples"
+        ],
+        "type": "object"
+      },
+      "op": "streaming"
+    }
+  ],
+  "description": "Reference Hoeffding bound / Gini split organelle (ALGOS hoeffding port)",
+  "name": "hoeffding",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
-  {
-   "description": "Gini inequality coefficient of non-negative values",
-   "input_schema": {
-    "required": [
-     "values"
-    ],
-    "type": "object"
-   },
-   "op": "gini_coefficient"
-  },
-  {
-   "description": "Gini impurity of label distribution",
-   "input_schema": {
-    "required": [
-     "labels"
-    ],
-    "type": "object"
-   },
-   "op": "gini_impurity"
-  },
-  {
-   "description": "Gini impurity reduction of a split",
-   "input_schema": {
-    "required": [
-     "parent",
-     "left",
-     "right"
-    ],
-    "type": "object"
-   },
-   "op": "gini_gain"
-  },
-  {
-   "description": "Hoeffding-Gini hybrid split over candidate gains (r=0.5)",
-   "input_schema": {
-    "required": [
-     "gains",
-     "n"
-    ],
-    "type": "object"
-   },
-   "op": "hybrid"
-  },
-  {
-   "description": "StreamingNode: fold examples, evaluate binary-feature splits",
-   "input_schema": {
-    "required": [
-     "examples"
-    ],
-    "type": "object"
-   },
-   "op": "streaming"
-  }
- ],
- "description": "Reference Hoeffding bound / Gini split organelle (ALGOS hoeffding port)",
- "name": "hoeffding",
- "receipt_policy": {
-  "algorithm": "sha256",
-  "chain": true,
-  "content_addressed": true
- },
- "schema_version": "1",
- "transports": [
-  "native",
-  "unix_socket",
-  "mcp",
-  "rest"
- ],
- "version": "1.0.0"
+  "schema_version": "1",
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "version": "1.0.0"
 }

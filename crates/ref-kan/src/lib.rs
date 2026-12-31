@@ -107,16 +107,19 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 
 #[allow(dead_code)]
 fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
-    let m: Vec<Vec<f64>> = v
+    // Wave112: borrowed shape cap before converting any entry; a
+    // mistyped entry in an oversized matrix masked the cap error.
+    let rows = v
         .as_array()
-        .ok_or_else(|| err("matrix (array of number arrays) required"))?
+        .ok_or_else(|| err("matrix (array of number arrays) required"))?;
+    let total: usize = rows
         .iter()
-        .map(f64_list)
-        .collect::<Result<_, _>>()?;
-    if m.len() > 100_000 || m.iter().map(|r| r.len()).sum::<usize>() > 100_000 {
+        .map(|r| r.as_array().map_or(0, |a| a.len()))
+        .sum();
+    if rows.len() > 100_000 || total > 100_000 {
         return Err(err("matrix exceeds 100000 elements"));
     }
-    Ok(m)
+    rows.iter().map(f64_list).collect()
 }
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
@@ -275,6 +278,9 @@ fn layer(
             return Err(err("spline_weights exceeds 100000 elements"));
         }
     }
+    // Wave112: grid validated before weights conversion (masked grid
+    // errors); borrowed weights cap above still runs first.
+    check_grid_k(grid, k)?;
     // weights: (n_out, n_in, n_basis)
     let w: Vec<Vec<Vec<f64>>> = weights
         .as_array()
@@ -288,7 +294,6 @@ fn layer(
                 .collect::<Result<_, _>>()
         })
         .collect::<Result<_, _>>()?;
-    check_grid_k(grid, k)?;
     let n_out = w.len();
     let n_in = x.first().map_or(0, |r| r.len());
     if x.is_empty() || n_in == 0 || n_out == 0 {
@@ -314,17 +319,33 @@ fn layer(
             "spline_weights shape must be (n_out, n_in, grid_size+k-2)",
         ));
     }
-    let mut out = vec![vec![0.0; n_out]; x.len()];
+    // Wave112: contributions summed in input order lost small terms
+    // against a large head term; collect and sum ascending.
+    let mut contrib: Vec<Vec<Vec<f64>>> = vec![vec![Vec::new(); n_out]; x.len()];
     for p in 0..n_in {
         let col: Vec<f64> = x.iter().map(|r| r[p]).collect();
         let b = basis(&col, grid, k);
         for (bi, brow) in b.iter().enumerate() {
             for q in 0..n_out {
-                out[bi][q] += dot(brow, &w[q][p]);
+                contrib[bi][q].push(dot(brow, &w[q][p]));
             }
         }
     }
-    Ok(out)
+    Ok(contrib
+        .into_iter()
+        .map(|row| {
+            row.into_iter()
+                .map(|mut terms| {
+                    terms.sort_by(|a, b| {
+                        a.abs()
+                            .partial_cmp(&b.abs())
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    terms.iter().sum()
+                })
+                .collect()
+        })
+        .collect())
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     let allowed: &[&str] = match op {
@@ -369,8 +390,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let layers = input["layers"]
                 .as_array()
                 .ok_or_else(|| err("layers required"))?;
-            if layers.is_empty() || layers.len() > 100_000 {
-                return Err(err("layers must be non-empty (<= 100000)"));
+            // Wave112: 100000 layers had no total work bound.
+            if layers.is_empty() || layers.len() > 1024 {
+                return Err(err("layers must be non-empty (<= 1024)"));
             }
             for l in layers {
                 check_fields(l, &["spline_weights", "grid", "k"])?;
@@ -425,6 +447,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     }
                 })
                 .collect();
+            // Wave112: generated points can collapse to duplicates at
+            // ulp spacing; init emitted a grid basis would reject.
+            if grid.windows(2).any(|w| w[1] <= w[0]) {
+                return Err(err(
+                    "generated grid must be strictly increasing; widen grid_range or reduce grid_size",
+                ));
+            }
             let n_basis = (grid_size as usize) + k - 2;
             let weights = vec![vec![vec![0.0; n_basis]; n_in as usize]; n_out as usize];
             finite_vec(&grid, "grid")?;
@@ -446,28 +475,28 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "basis".to_string(),
                 description: "B-spline basis (Cox-de Boor)".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x", "grid"],"properties":{"x":{"type":"array","maxItems":100000},"grid":{"type":"array","maxItems":100000},"k":{"type":"integer"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x","grid"],"properties":{"x":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}},"grid":{"type":"array","maxItems":100000,"minItems":2,"items":{"type":"number"}},"k":{"type":"integer","minimum":1,"maximum":16,"default":3}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "layer".to_string(),
                 description: "One KAN layer".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x", "spline_weights", "grid"],"properties":{"x":{"type":"array","maxItems":100000},"spline_weights":{"type":"array","maxItems":100000},"grid":{"type":"array","maxItems":100000},"k":{"type":"integer"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x","spline_weights","grid"],"properties":{"x":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}}},"spline_weights":{"type":"array","maxItems":100000,"items":{"type":"array","maxItems":100000,"items":{"type":"array","maxItems":100000,"items":{"type":"number"}}}},"grid":{"type":"array","maxItems":100000,"minItems":2,"items":{"type":"number"}},"k":{"type":"integer","minimum":1,"maximum":16,"default":3}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "forward".to_string(),
                 description: "Compose KAN layers".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x", "layers"],"properties":{"x":{"type":"array","maxItems":100000},"layers":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x","layers"],"properties":{"x":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"array","maxItems":100000,"minItems":1,"items":{"type":"number"}}},"layers":{"type":"array","maxItems":1024,"minItems":1,"items":{"type":"object","additionalProperties":false,"required":["spline_weights","grid"],"properties":{"spline_weights":{"type":"array","maxItems":100000,"items":{"type":"array","maxItems":100000,"items":{"type":"array","maxItems":100000,"items":{"type":"number"}}}},"grid":{"type":"array","maxItems":100000,"minItems":2,"items":{"type":"number"}},"k":{"type":"integer","minimum":1,"maximum":16,"default":3}}}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "init_layer".to_string(),
                 description: "Zero-weight layer + uniform grid".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n_in", "n_out"],"properties":{"n_in":{"type":"integer"},"n_out":{"type":"integer"},"grid_size":{"type":"integer"},"grid_range":{"type":"array","maxItems":100000},"k":{"type":"integer"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n_in","n_out"],"properties":{"n_in":{"type":"integer","minimum":1,"maximum":4096},"n_out":{"type":"integer","minimum":1,"maximum":4096},"grid_size":{"type":"integer","minimum":2,"maximum":4096,"default":5},"grid_range":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2,"default":[-1,1]},"k":{"type":"integer","minimum":1,"maximum":16,"default":3}}}),
                 mutation_class: None,
                 required_capability: None,
             },
