@@ -108,13 +108,16 @@ fn bbox_boundary_and_inverted() {
         .is_err(),
         "inverted lat"
     );
-    assert!(
+    // Wave90: min_lon > max_lon is an antimeridian-crossing box
+    // (this assertion previously encoded the rejection defect);
+    // lon 5 is outside the crossing box [10, 360-0].
+    assert_eq!(
         call(
             "in_bbox",
             json!({"lat":5,"lon":5,"min_lat":0,"min_lon":10,"max_lat":10,"max_lon":0})
         )
-        .is_err(),
-        "inverted lon"
+        .unwrap()["inside"],
+        json!(false)
     );
 }
 #[test]

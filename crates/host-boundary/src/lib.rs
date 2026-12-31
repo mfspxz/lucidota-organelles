@@ -42,6 +42,33 @@ pub const GRANT_KEY_ENV: &str = "HOST_BOUNDARY_GRANT_KEY_HEX";
 /// leave the keystore.
 const GRANT_KEY_DERIVATION_MSG: &[u8] = b"lucidota.host-boundary.grant-key.v1";
 
+/// Wave90: grants are short-lived; a ttl beyond a day (or u64::MAX,
+/// saturating expiry into permanence) is refused at issuance.
+pub const MAX_GRANT_TTL_SECS: u64 = 86_400;
+const MAX_IDENTITY_CHARS: usize = 256;
+const MAX_CAPABILITIES: usize = 256;
+const MAX_DELEGATION_DEPTH: usize = 8;
+
+fn is_invisible_format(c: char) -> bool {
+    matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+}
+/// Canonical identity: non-blank, unpadded, no control/invisible
+/// format chars, bounded. Padded/invisible variants must not become
+/// distinct principals/capabilities/audiences.
+fn canonical_identity(s: &str) -> bool {
+    !s.is_empty()
+        && s.trim() == s
+        && s.chars().count() <= MAX_IDENTITY_CHARS
+        && !s.chars().any(|c| c.is_control() || is_invisible_format(c))
+}
+fn bounded(s: &str) -> String {
+    s.chars()
+        .take(64)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // Host-side value types (the A01–A05 + A15 entry points)
 // ---------------------------------------------------------------------------
@@ -138,6 +165,9 @@ pub enum RegistryError {
     UnknownPrincipal(String),
     DuplicatePrincipal(String),
     InvalidPrincipalName,
+    /// Registration/issuance input is not canonical (padded,
+    /// invisible, duplicate, oversized, ttl beyond the cap).
+    InvalidRegistration(String),
     PrincipalRevoked(String),
     /// Requested capabilities exceed the principal's registered ceiling.
     CapabilityEscalation {
@@ -163,17 +193,26 @@ pub enum RegistryError {
 impl std::fmt::Display for RegistryError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            RegistryError::UnknownPrincipal(n) => write!(f, "unknown principal: {n}"),
-            RegistryError::DuplicatePrincipal(n) => write!(f, "principal already registered: {n}"),
+            RegistryError::UnknownPrincipal(n) => write!(f, "unknown principal: {}", bounded(n)),
+            RegistryError::DuplicatePrincipal(n) => {
+                write!(f, "principal already registered: {}", bounded(n))
+            }
             RegistryError::InvalidPrincipalName => write!(f, "principal name must not be empty"),
-            RegistryError::PrincipalRevoked(n) => write!(f, "principal revoked: {n}"),
+            RegistryError::InvalidRegistration(w) => write!(f, "invalid registration: {w}"),
+            RegistryError::PrincipalRevoked(n) => write!(f, "principal revoked: {}", bounded(n)),
             RegistryError::CapabilityEscalation {
                 principal,
                 requested,
             } => {
                 write!(
                     f,
-                    "capabilities {requested:?} exceed {principal}'s registered ceiling"
+                    "capabilities {:?} exceed {}'s registered ceiling",
+                    requested
+                        .iter()
+                        .take(8)
+                        .map(|c| bounded(c))
+                        .collect::<Vec<_>>(),
+                    bounded(principal)
                 )
             }
             RegistryError::GrantRevoked => write!(f, "grant revoked"),
@@ -227,6 +266,15 @@ impl std::fmt::Debug for PrincipalRegistry {
     }
 }
 
+fn check_ttl(ttl_secs: u64) -> Result<(), RegistryError> {
+    if ttl_secs > MAX_GRANT_TTL_SECS {
+        return Err(RegistryError::InvalidRegistration(format!(
+            "grant ttl_secs {ttl_secs} exceeds cap {MAX_GRANT_TTL_SECS}"
+        )));
+    }
+    Ok(())
+}
+
 impl PrincipalRegistry {
     pub fn new(authority: GrantAuthority) -> Self {
         PrincipalRegistry {
@@ -243,6 +291,31 @@ impl PrincipalRegistry {
     pub fn register(&mut self, spec: PrincipalSpec) -> Result<PrincipalId, RegistryError> {
         if spec.name.trim().is_empty() {
             return Err(RegistryError::InvalidPrincipalName);
+        }
+        if !canonical_identity(&spec.name) {
+            return Err(RegistryError::InvalidRegistration(
+                "principal name must be canonical".into(),
+            ));
+        }
+        if spec.max_capabilities.len() > MAX_CAPABILITIES {
+            return Err(RegistryError::InvalidRegistration(
+                "too many ceiling capabilities".into(),
+            ));
+        }
+        let mut seen_caps: HashSet<&str> = HashSet::new();
+        for cap in &spec.max_capabilities {
+            if !canonical_identity(cap) || !seen_caps.insert(cap.as_str()) {
+                return Err(RegistryError::InvalidRegistration(
+                    "ceiling capabilities must be canonical and unique".into(),
+                ));
+            }
+        }
+        if let Some(aud) = &spec.audience {
+            if !canonical_identity(aud) {
+                return Err(RegistryError::InvalidRegistration(
+                    "audience must be canonical".into(),
+                ));
+            }
         }
         if self.principals.contains_key(&spec.name) {
             return Err(RegistryError::DuplicatePrincipal(spec.name));
@@ -304,9 +377,23 @@ impl PrincipalRegistry {
         record: &PrincipalRecord,
         caps: &[String],
     ) -> Result<Vec<String>, RegistryError> {
+        if caps.len() > MAX_CAPABILITIES {
+            return Err(RegistryError::InvalidRegistration(
+                "too many requested capabilities".into(),
+            ));
+        }
+        let mut seen: HashSet<&str> = HashSet::new();
+        for cap in caps {
+            if !canonical_identity(cap) || !seen.insert(cap.as_str()) {
+                return Err(RegistryError::InvalidRegistration(
+                    "requested capabilities must be canonical and unique".into(),
+                ));
+            }
+        }
+        let ceiling: HashSet<&str> = record.max_capabilities.iter().map(|c| c.as_str()).collect();
         let over: Vec<String> = caps
             .iter()
-            .filter(|c| !record.max_capabilities.contains(c))
+            .filter(|c| !ceiling.contains(c.as_str()))
             .cloned()
             .collect();
         if !over.is_empty() {
@@ -327,6 +414,7 @@ impl PrincipalRegistry {
         caps: &[String],
         ttl_secs: u64,
     ) -> Result<String, RegistryError> {
+        check_ttl(ttl_secs)?;
         let record = self.issuance_record(id)?;
         let caps = Self::check_ceiling(record, caps)?;
         Ok(match &record.audience {
@@ -344,6 +432,7 @@ impl PrincipalRegistry {
         caps: &[String],
         ttl_secs: u64,
     ) -> Result<String, RegistryError> {
+        check_ttl(ttl_secs)?;
         let record = self.issuance_record(id)?;
         let caps = Self::check_ceiling(record, caps)?;
         Ok(match &record.audience {
@@ -374,6 +463,18 @@ impl PrincipalRegistry {
         }
         // Ceiling re-checked at verify time, not only at issuance.
         Self::check_ceiling(record, &verified.capabilities)?;
+        // Wave90: an audience-bound principal's grants must carry
+        // that audience — a same-key token minted elsewhere without
+        // (or with another) audience is not this principal's scoped
+        // authority. Unbound principals may hold delegated scoped
+        // tokens, so the check is one-directional.
+        if let Some(aud) = &record.audience {
+            if verified.audience.as_deref() != Some(aud.as_str()) {
+                return Err(RegistryError::DelegationWidening(
+                    "grant audience does not match principal audience".into(),
+                ));
+            }
+        }
         self.check_delegation_chain(&jti)?;
         Ok(verified)
     }
@@ -384,7 +485,7 @@ impl PrincipalRegistry {
     fn check_delegation_chain(&self, jti: &str) -> Result<(), RegistryError> {
         let mut current = jti.to_string();
         let mut seen: HashSet<String> = HashSet::new();
-        for _ in 0..8 {
+        for _ in 0..=MAX_DELEGATION_DEPTH {
             let Some((parent_jti, parent_principal)) = self.delegations.get(&current) else {
                 return Ok(());
             };
@@ -408,9 +509,9 @@ impl PrincipalRegistry {
             }
             current = parent_jti.clone();
         }
-        Err(RegistryError::DelegationChainBroken(
-            "delegation chain deeper than 8".to_string(),
-        ))
+        Err(RegistryError::DelegationChainBroken(format!(
+            "delegation chain deeper than {MAX_DELEGATION_DEPTH}"
+        )))
     }
 
     /// Delegate a narrowed grant from a verified parent grant to a
@@ -427,7 +528,28 @@ impl PrincipalRegistry {
         caps: &[String],
         ttl_secs: u64,
     ) -> Result<String, RegistryError> {
+        check_ttl(ttl_secs)?;
         let parent = self.verify_grant(parent_token)?;
+        // Wave90: refuse minting a child whose chain would exceed
+        // the verification depth instead of minting an unverifiable
+        // grant.
+        {
+            let mut depth = 0usize;
+            let mut cur = token_jti(parent_token).ok_or(RegistryError::MalformedToken)?;
+            let mut seen: HashSet<String> = HashSet::new();
+            while let Some((parent_jti, _)) = self.delegations.get(&cur) {
+                if !seen.insert(cur.clone()) {
+                    break;
+                }
+                depth += 1;
+                cur = parent_jti.clone();
+            }
+            if depth >= MAX_DELEGATION_DEPTH {
+                return Err(RegistryError::DelegationWidening(format!(
+                    "delegation chain already at depth {MAX_DELEGATION_DEPTH}"
+                )));
+            }
+        }
         let parent_jti = token_jti(parent_token).ok_or(RegistryError::MalformedToken)?;
         let parent_exp = token_exp(parent_token).ok_or(RegistryError::MalformedToken)?;
         let now = HostClock.now();

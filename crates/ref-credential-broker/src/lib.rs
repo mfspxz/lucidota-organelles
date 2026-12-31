@@ -74,6 +74,45 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+// Wave90 bounds/canonical helpers.
+pub const MAX_GRANT_TTL_MS: u64 = 86_400_000;
+const MAX_RECEIPTS: usize = 10_000;
+fn is_invisible_format(c: char) -> bool {
+    matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+}
+fn canonical_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().count() <= 256
+        && !s.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || is_invisible_format(c) || c == '|' || c == '@'
+        })
+}
+fn bounded(s: &str) -> String {
+    s.chars()
+        .take(64)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+fn valid_scope_host(h: &str) -> bool {
+    if h == "*" {
+        return true;
+    }
+    if h.is_empty() || h.len() > 253 || h.ends_with('.') {
+        return false;
+    }
+    if h.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    h.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    })
+}
+
 // ---------------------------------------------------------------------
 // References and placements — the only credential-shaped things a
 // caller ever holds, and neither contains a value.
@@ -92,14 +131,24 @@ impl CredentialRef {
     pub fn new(name: impl Into<String>, scope: impl Into<String>) -> Result<Self, BrokerError> {
         let name = name.into();
         let scope = scope.into();
-        for (field, v) in [("name", &name), ("scope", &scope)] {
-            if v.is_empty() || v.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        let r = CredentialRef { name, scope };
+        r.validate()?;
+        Ok(r)
+    }
+
+    /// Wave90: fields are pub, so the broker re-validates at its
+    /// boundary — a struct-literal ref cannot smuggle padded,
+    /// invisible, delimiter-bearing or oversized identities into
+    /// receipts (delimiter chars would collide receipt preimages).
+    pub fn validate(&self) -> Result<(), BrokerError> {
+        for (field, v) in [("name", &self.name), ("scope", &self.scope)] {
+            if !canonical_id(v) {
                 return Err(BrokerError::InvalidRequest(format!(
-                    "credential {field} must be non-empty and free of whitespace/control characters"
+                    "credential {field} must be canonical, <=256 chars"
                 )));
             }
         }
-        Ok(CredentialRef { name, scope })
+        Ok(())
     }
 
     /// Reference with the conventional `default` scope.
@@ -132,6 +181,51 @@ impl Placement {
             Placement::BearerHeader => "Authorization",
             Placement::CustomHeader(name) => name.as_str(),
         }
+    }
+
+    /// Wave90: header-name injection / smuggling placements and
+    /// control-bearing or empty secret values are refused before
+    /// anything reaches the transport.
+    fn validate(&self, value: &SecretValue) -> Result<(), BrokerError> {
+        if let Placement::CustomHeader(name) = self {
+            let token = !name.is_empty()
+                && name.chars().all(|c| {
+                    c.is_ascii_alphanumeric()
+                        || matches!(
+                            c,
+                            '!' | '#'
+                                | '$'
+                                | '%'
+                                | '&'
+                                | '\''
+                                | '*'
+                                | '+'
+                                | '-'
+                                | '.'
+                                | '^'
+                                | '_'
+                                | '`'
+                                | '|'
+                                | '~'
+                        )
+                });
+            let smuggling = matches!(
+                name.to_ascii_lowercase().as_str(),
+                "host" | "content-length" | "transfer-encoding" | "connection"
+            );
+            if !token || smuggling {
+                return Err(BrokerError::InvalidRequest(
+                    "placement header name is not a safe header token".into(),
+                ));
+            }
+        }
+        let v = value.expose();
+        if v.is_empty() || v.len() > 8192 || v.chars().any(|c| c.is_control() || c == '\u{7f}') {
+            return Err(BrokerError::Backend(
+                "resolved credential value is empty, oversized or control-bearing".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn attach(&self, req: &mut HttpsRequest, value: &SecretValue) {
@@ -259,7 +353,11 @@ impl fmt::Display for BrokerError {
             BrokerError::GrantExpired => write!(f, "credential-broker: grant expired"),
             BrokerError::GrantExhausted => write!(f, "credential-broker: grant uses exhausted"),
             BrokerError::ScopeDenied(h) => {
-                write!(f, "credential-broker: host {h} outside grant scope")
+                write!(
+                    f,
+                    "credential-broker: host {} outside grant scope",
+                    bounded(h)
+                )
             }
             BrokerError::InvalidRequest(m) => {
                 write!(f, "credential-broker: invalid request: {m}")
@@ -586,11 +684,24 @@ impl<B: CredentialBackend, T: HttpsTransport> Broker<B, T> {
             outcome: outcome.to_string(),
             at_unix_ms: at,
         };
-        self.receipts
-            .lock()
-            .expect("receipt lock")
-            .push(receipt.clone());
+        {
+            // Wave90: receipts are bounded; oldest half drains.
+            let mut receipts = self.receipts.lock().expect("receipt lock");
+            if receipts.len() >= MAX_RECEIPTS {
+                receipts.drain(..MAX_RECEIPTS / 2);
+            }
+            receipts.push(receipt.clone());
+        }
         receipt
+    }
+
+    fn check_caller(caller: &str) -> Result<(), BrokerError> {
+        if !canonical_id(caller) {
+            return Err(BrokerError::InvalidRequest(
+                "caller must be canonical, <=256 chars".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Perform an HTTP request authenticated by `reference`.  The
@@ -627,10 +738,16 @@ impl<B: CredentialBackend, T: HttpsTransport> Broker<B, T> {
             );
             e
         };
+        if let Err(e) = Self::check_caller(caller).and_then(|()| reference.validate()) {
+            return Err(fail(e, "invalid"));
+        }
         let resolved = self
             .backend
             .resolve(reference)
             .map_err(|e| fail(e, "resolve"))?;
+        if let Err(e) = resolved.placement.validate(&resolved.value) {
+            return Err(fail(e, "invalid"));
+        }
         resolved.placement.attach(&mut req, &resolved.value);
         // The resolved value's job is done once the header is on the
         // request; drop it (zeroing) before the network call so it
@@ -678,15 +795,28 @@ impl<B: CredentialBackend, T: HttpsTransport> Broker<B, T> {
             );
             e
         };
-        if ttl_ms == 0 {
+        if let Err(e) = Self::check_caller(caller).and_then(|()| reference.validate()) {
+            return Err(fail(e));
+        }
+        if ttl_ms == 0 || ttl_ms > MAX_GRANT_TTL_MS {
+            return Err(fail(BrokerError::InvalidRequest(format!(
+                "grant ttl_ms must be 1..={MAX_GRANT_TTL_MS}"
+            ))));
+        }
+        if scope_hosts.is_empty() || scope_hosts.len() > 64 {
             return Err(fail(BrokerError::InvalidRequest(
-                "grant ttl_ms must be positive".to_string(),
+                "grant needs 1..=64 scope hosts".to_string(),
             )));
         }
-        if scope_hosts.is_empty() {
-            return Err(fail(BrokerError::InvalidRequest(
-                "grant needs at least one scope host".to_string(),
-            )));
+        {
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for h in &scope_hosts {
+                if !valid_scope_host(h) || !seen.insert(h.to_ascii_lowercase()) {
+                    return Err(fail(BrokerError::InvalidRequest(
+                        "scope hosts must be canonical hostnames, unique".to_string(),
+                    )));
+                }
+            }
         }
         if max_uses == Some(0) {
             return Err(fail(BrokerError::InvalidRequest(
@@ -696,7 +826,18 @@ impl<B: CredentialBackend, T: HttpsTransport> Broker<B, T> {
         // Fail-closed existence check; the resolved value is
         // dropped unused — minting must not spend or expose it.
         let _resolved = self.backend.resolve(reference).map_err(fail)?;
+        if let Err(e) = _resolved.placement.validate(&_resolved.value) {
+            return Err(fail(e));
+        }
         drop(_resolved);
+        // Purge expired grants so the map cannot grow forever.
+        {
+            let now = now_unix_ms();
+            self.grants
+                .lock()
+                .expect("grant lock")
+                .retain(|_, g| g.expires_at_unix_ms >= now);
+        }
 
         let expires_at = now_unix_ms().saturating_add(ttl_ms);
         // Consume a sequence value so two handles minted in the
@@ -754,6 +895,10 @@ impl<B: CredentialBackend, T: HttpsTransport> Broker<B, T> {
         handle_id: &str,
         req: HttpsRequest,
     ) -> Result<(HttpsResponse, BrokerReceipt), BrokerError> {
+        Self::check_caller(caller)?;
+        if handle_id.len() > 256 || handle_id.chars().any(|c| c.is_control()) {
+            return Err(BrokerError::UnknownHandle);
+        }
         let method = req.method.as_str().to_string();
         let host = url_host(&req.url);
         let reference = {
@@ -814,6 +959,7 @@ impl<B: CredentialBackend, T: HttpsTransport> Broker<B, T> {
         caller: &str,
         handle_id: &str,
     ) -> Result<BrokerReceipt, BrokerError> {
+        Self::check_caller(caller)?;
         let removed = self.grants.lock().expect("grant lock").remove(handle_id);
         match removed {
             Some(state) => Ok(self.record(
@@ -850,6 +996,13 @@ impl<B: CredentialBackend, T: HttpsTransport> Broker<B, T> {
         reference: &CredentialRef,
         presented: &[u8],
     ) -> Result<(bool, BrokerReceipt), BrokerError> {
+        Self::check_caller(caller)?;
+        reference.validate()?;
+        if presented.len() > 8192 {
+            return Err(BrokerError::InvalidRequest(
+                "presented value exceeds 8192 bytes".into(),
+            ));
+        }
         let resolved = self.backend.resolve(reference).inspect_err(|_e| {
             self.record(
                 caller,
@@ -861,6 +1014,7 @@ impl<B: CredentialBackend, T: HttpsTransport> Broker<B, T> {
                 "error:resolve",
             );
         })?;
+        resolved.placement.validate(&resolved.value)?;
         let stored = resolved.value.expose().as_bytes();
         let mut diff: usize = stored.len() ^ presented.len();
         let n = stored.len().max(presented.len());
@@ -942,20 +1096,23 @@ fn instance_nonce() -> [u8; 16] {
 fn manifest() -> OrganelleManifest {
     let ref_schema = serde_json::json!({
         "type": "object",
-        "required": ["name"],
+        "required": ["name"], "additionalProperties": false,
         "properties": {
-            "name": {"type": "string", "minLength": 1},
-            "scope": {"type": "string", "minLength": 1}
+            "name": {"type": "string", "minLength": 1, "maxLength": 256},
+            "scope": {"type": "string", "minLength": 1, "maxLength": 256}
         }
     });
     let request_props = |mut base: serde_json::Map<String, Value>| {
         base.insert("method".into(), serde_json::json!({"type": "string", "enum": ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]}));
         base.insert(
             "url".into(),
-            serde_json::json!({"type": "string", "minLength": 8}),
+            serde_json::json!({"type": "string", "minLength": 8, "maxLength": 8192}),
         );
         base.insert("headers".into(), serde_json::json!({"type": "object"}));
-        base.insert("body_text".into(), serde_json::json!({"type": "string"}));
+        base.insert(
+            "body_text".into(),
+            serde_json::json!({"type": "string", "maxLength": 1000000}),
+        );
         base.insert(
             "timeout_ms".into(),
             serde_json::json!({"type": "integer", "minimum": 1, "maximum": 300000}),
@@ -967,7 +1124,8 @@ fn manifest() -> OrganelleManifest {
         base.insert("allow_http".into(), serde_json::json!({"type": "boolean"}));
         // Row 7: a flat property map is not a schema — wrap it so the
         // checker actually enforces these declarations.
-        serde_json::json!({"type": "object", "properties": serde_json::Value::Object(base)})
+        serde_json::json!({"type": "object", "additionalProperties": false,
+            "required": ["url"], "properties": serde_json::Value::Object(base)})
     };
     let mut execute_props = serde_json::Map::new();
     execute_props.insert("ref".into(), ref_schema.clone());
@@ -995,13 +1153,13 @@ fn manifest() -> OrganelleManifest {
                     "mint a scoped short-lived capability handle for a credential ref (scope_hosts + ttl_secs, optional max_uses)"
                         .to_string(),
                 input_schema: serde_json::json!({
-                    "type": "object",
+                    "type": "object", "additionalProperties": false,
                     "required": ["ref", "scope_hosts", "ttl_secs"],
                     "properties": {
                         "ref": ref_schema.clone(),
-                        "scope_hosts": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+                        "scope_hosts": {"type": "array", "items": {"type": "string", "maxLength": 253}, "minItems": 1, "maxItems": 64},
                         "ttl_secs": {"type": "integer", "minimum": 1, "maximum": 86400},
-                        "max_uses": {"type": "integer", "minimum": 1}
+                        "max_uses": {"type": "integer", "minimum": 1, "maximum": 4294967295u64}
                     }
                 }),
                 mutation_class: Some(MutationClass::Write),
@@ -1024,10 +1182,10 @@ fn manifest() -> OrganelleManifest {
                 op: "revoke".to_string(),
                 description: "kill a grant handle before its expiry".to_string(),
                 input_schema: serde_json::json!({
-                    "type": "object",
+                    "type": "object", "additionalProperties": false,
                     "required": ["handle"],
                     "properties": {
-                        "handle": {"type": "string", "minLength": 8}
+                        "handle": {"type": "string", "minLength": 8, "maxLength": 256}
                     }
                 }),
                 mutation_class: Some(MutationClass::Write),
@@ -1039,11 +1197,11 @@ fn manifest() -> OrganelleManifest {
                     "check a presented value against the stored credential for a ref; answers match/no_match, never returns the stored value"
                         .to_string(),
                 input_schema: serde_json::json!({
-                    "type": "object",
+                    "type": "object", "additionalProperties": false,
                     "required": ["ref", "presented"],
                     "properties": {
                         "ref": ref_schema,
-                        "presented": {"type": "string"}
+                        "presented": {"type": "string", "maxLength": 8192}
                     }
                 }),
                 mutation_class: Some(MutationClass::ReadOnly),
@@ -1055,7 +1213,7 @@ fn manifest() -> OrganelleManifest {
                     "recent broker receipts (caller, ref, operation, outcome, time — never values)"
                         .to_string(),
                 input_schema: serde_json::json!({
-                    "type": "object",
+                    "type": "object", "additionalProperties": false,
                     "properties": {
                         "limit": {"type": "integer", "minimum": 1, "maximum": 1000}
                     }
@@ -1107,39 +1265,128 @@ pub fn organelle() -> std::sync::Arc<dyn Organelle> {
 }
 
 #[cfg(feature = "organelle")]
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| OrganelleError::new("rejected", "input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(OrganelleError::new(
+                "rejected",
+                format!("unknown field {:?}", bounded(k)),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "organelle")]
 fn parse_ref(input: &Value) -> Result<CredentialRef, OrganelleError> {
-    let name = input["ref"]["name"].as_str().unwrap_or("");
-    let scope = input["ref"]["scope"].as_str().unwrap_or("default");
+    // Wave90: mistyped/unknown ref fields were silently defaulted.
+    let r = input
+        .get("ref")
+        .ok_or_else(|| OrganelleError::new("rejected", "ref required"))?;
+    check_fields(r, &["name", "scope"])?;
+    let name = r["name"]
+        .as_str()
+        .ok_or_else(|| OrganelleError::new("rejected", "ref.name required string"))?;
+    let scope = match r.get("scope") {
+        None => "default",
+        Some(v) => v
+            .as_str()
+            .ok_or_else(|| OrganelleError::new("rejected", "ref.scope must be a string"))?,
+    };
     CredentialRef::new(name, scope).map_err(|e| OrganelleError::new("rejected", e.to_string()))
+}
+
+#[cfg(feature = "organelle")]
+fn opt_int(input: &Value, key: &str, lo: u64, hi: u64) -> Result<Option<u64>, OrganelleError> {
+    match input.get(key) {
+        None => Ok(None),
+        Some(v) => {
+            let n = v.as_u64().ok_or_else(|| {
+                OrganelleError::new("rejected", format!("{key} must be an integer"))
+            })?;
+            if n < lo || n > hi {
+                return Err(OrganelleError::new(
+                    "rejected",
+                    format!("{key} must be {lo}..={hi}"),
+                ));
+            }
+            Ok(Some(n))
+        }
+    }
 }
 
 #[cfg(feature = "organelle")]
 fn parse_request(input: &Value) -> Result<HttpsRequest, OrganelleError> {
     use ref_https_transport::Method;
-    let url = input["url"].as_str().unwrap_or("");
-    let method = match input["method"].as_str() {
-        Some(s) => Method::parse(s).map_err(|e| OrganelleError::new("rejected", e.to_string()))?,
+    let url = input["url"]
+        .as_str()
+        .filter(|u| {
+            u.len() >= 8
+                && u.len() <= 8192
+                && !u.chars().any(|c| c.is_control() || c == ' ' || c == '\\')
+        })
+        .ok_or_else(|| OrganelleError::new("rejected", "url required, canonical, <=8192"))?;
+    let method = match input.get("method") {
         None => Method::Get,
+        Some(v) => match v.as_str() {
+            Some("GET") => Method::Get,
+            Some("HEAD") => Method::Head,
+            Some("POST") => Method::Post,
+            Some("PUT") => Method::Put,
+            Some("PATCH") => Method::Patch,
+            Some("DELETE") => Method::Delete,
+            _ => {
+                return Err(OrganelleError::new(
+                    "rejected",
+                    "method must be GET|HEAD|POST|PUT|PATCH|DELETE",
+                ))
+            }
+        },
     };
     let mut req = HttpsRequest::new(method, url);
-    if let Some(obj) = input["headers"].as_object() {
+    if let Some(h) = input.get("headers") {
+        let obj = h
+            .as_object()
+            .ok_or_else(|| OrganelleError::new("rejected", "headers must be an object"))?;
+        if obj.len() > 64 {
+            return Err(OrganelleError::new(
+                "rejected",
+                "headers exceeds 64 entries",
+            ));
+        }
         for (k, v) in obj {
-            if let Some(v) = v.as_str() {
-                req.headers.push((k.clone(), v.to_string()));
+            let v = v
+                .as_str()
+                .filter(|v| v.len() <= 8192 && !v.chars().any(|c| c.is_control() || c == '\u{7f}'))
+                .ok_or_else(|| {
+                    OrganelleError::new("rejected", "header values must be bounded strings")
+                })?;
+            if k.len() > 256 || k.chars().any(|c| c.is_control() || c == ' ' || c == ':') {
+                return Err(OrganelleError::new("rejected", "header name invalid"));
             }
+            req.headers.push((k.clone(), v.to_string()));
         }
     }
-    if let Some(text) = input["body_text"].as_str() {
+    if let Some(b) = input.get("body_text") {
+        let text = b
+            .as_str()
+            .filter(|t| t.len() <= 1_000_000)
+            .ok_or_else(|| OrganelleError::new("rejected", "body_text must be a string <=1MB"))?;
         req.body = Some(text.as_bytes().to_vec());
     }
-    if let Some(ms) = input["timeout_ms"].as_u64() {
+    if let Some(ms) = opt_int(input, "timeout_ms", 1, 300_000)? {
         req.timeout_ms = ms;
     }
-    if let Some(n) = input["max_bytes"].as_u64() {
+    if let Some(n) = opt_int(input, "max_bytes", 1, 67_108_864)? {
         req.max_bytes = n as usize;
     }
-    if let Some(yes) = input["allow_http"].as_bool() {
-        req.allow_http = yes;
+    if let Some(v) = input.get("allow_http") {
+        req.allow_http = v
+            .as_bool()
+            .ok_or_else(|| OrganelleError::new("rejected", "allow_http must be a boolean"))?;
     }
     Ok(req)
 }
@@ -1175,6 +1422,19 @@ impl<B: CredentialBackend, T: HttpsTransport + Send + Sync> Organelle
         let fail = |e: BrokerError| OrganelleError::failed(e.to_string());
         match op {
             "execute" => {
+                check_fields(
+                    &input,
+                    &[
+                        "ref",
+                        "method",
+                        "url",
+                        "headers",
+                        "body_text",
+                        "timeout_ms",
+                        "max_bytes",
+                        "allow_http",
+                    ],
+                )?;
                 let reference = parse_ref(&input)?;
                 let req = parse_request(&input)?;
                 // Same policy seam as ref-https-transport: the
@@ -1188,17 +1448,27 @@ impl<B: CredentialBackend, T: HttpsTransport + Send + Sync> Organelle
                 Ok(response_json(&resp, &receipt))
             }
             "grant" => {
+                check_fields(&input, &["ref", "scope_hosts", "ttl_secs", "max_uses"])?;
                 let reference = parse_ref(&input)?;
-                let scope_hosts: Vec<String> = input["scope_hosts"]
+                let scope_arr = input["scope_hosts"]
                     .as_array()
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let ttl_secs = input["ttl_secs"].as_u64().unwrap_or(0);
-                let max_uses = input["max_uses"].as_u64().map(|n| n as u32);
+                    .ok_or_else(|| OrganelleError::new("rejected", "scope_hosts array required"))?;
+                let mut scope_hosts: Vec<String> = Vec::new();
+                for v in scope_arr {
+                    scope_hosts.push(
+                        v.as_str()
+                            .ok_or_else(|| {
+                                OrganelleError::new(
+                                    "rejected",
+                                    "scope_hosts entries must be strings",
+                                )
+                            })?
+                            .to_string(),
+                    );
+                }
+                let ttl_secs = opt_int(&input, "ttl_secs", 1, 86_400)?
+                    .ok_or_else(|| OrganelleError::new("rejected", "ttl_secs required"))?;
+                let max_uses = opt_int(&input, "max_uses", 1, u32::MAX as u64)?.map(|n| n as u32);
                 let (handle, receipt) = self
                     .broker
                     .grant(
@@ -1215,14 +1485,34 @@ impl<B: CredentialBackend, T: HttpsTransport + Send + Sync> Organelle
                 }))
             }
             "redeem" => {
-                let handle = input["handle"].as_str().unwrap_or("");
+                check_fields(
+                    &input,
+                    &[
+                        "handle",
+                        "method",
+                        "url",
+                        "headers",
+                        "body_text",
+                        "timeout_ms",
+                        "max_bytes",
+                        "allow_http",
+                    ],
+                )?;
+                let handle = input["handle"]
+                    .as_str()
+                    .filter(|h| h.len() <= 256)
+                    .ok_or_else(|| OrganelleError::new("rejected", "handle required string"))?;
                 let req = parse_request(&input)?;
                 host.approve_egress(&req.url)?;
                 let (resp, receipt) = self.broker.redeem_http(caller, handle, req).map_err(fail)?;
                 Ok(response_json(&resp, &receipt))
             }
             "revoke" => {
-                let handle = input["handle"].as_str().unwrap_or("");
+                check_fields(&input, &["handle"])?;
+                let handle = input["handle"]
+                    .as_str()
+                    .filter(|h| h.len() <= 256)
+                    .ok_or_else(|| OrganelleError::new("rejected", "handle required string"))?;
                 let receipt = self.broker.revoke_grant(caller, handle).map_err(fail)?;
                 Ok(serde_json::json!({
                     "revoked": true,
@@ -1230,8 +1520,14 @@ impl<B: CredentialBackend, T: HttpsTransport + Send + Sync> Organelle
                 }))
             }
             "verify" => {
+                check_fields(&input, &["ref", "presented"])?;
                 let reference = parse_ref(&input)?;
-                let presented = input["presented"].as_str().unwrap_or("");
+                let presented = input["presented"]
+                    .as_str()
+                    .filter(|p| p.len() <= 8192)
+                    .ok_or_else(|| {
+                        OrganelleError::new("rejected", "presented required string <=8192")
+                    })?;
                 let (matched, receipt) = self
                     .broker
                     .verify_presentation(caller, &reference, presented.as_bytes())
@@ -1242,7 +1538,8 @@ impl<B: CredentialBackend, T: HttpsTransport + Send + Sync> Organelle
                 }))
             }
             "receipts" => {
-                let limit = input["limit"].as_u64().unwrap_or(100) as usize;
+                check_fields(&input, &["limit"])?;
+                let limit = opt_int(&input, "limit", 1, 1000)?.unwrap_or(100) as usize;
                 let all = self.broker.receipts();
                 let start = all.len().saturating_sub(limit);
                 Ok(serde_json::json!({
@@ -1250,7 +1547,10 @@ impl<B: CredentialBackend, T: HttpsTransport + Send + Sync> Organelle
                     "total": all.len(),
                 }))
             }
-            _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+            _ => Err(OrganelleError::not_found(format!(
+                "unknown op {}",
+                bounded(op)
+            ))),
         }
     }
 }

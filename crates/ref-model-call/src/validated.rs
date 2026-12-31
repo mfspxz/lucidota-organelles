@@ -45,7 +45,16 @@ pub const DEFAULT_DEADLINE_MS: u64 = 5_000;
 pub const DEFAULT_RATE_LIMIT: usize = 30;
 pub const DEFAULT_RATE_WINDOW_MS: u64 = 60_000;
 
-const BANNED: [&str; 4] = ["http://", "https://", "<script", "\u{0}"];
+const BANNED: [&str; 8] = [
+    "http://",
+    "https://",
+    "<script",
+    "<svg",
+    "<iframe",
+    "javascript:",
+    "vbscript:",
+    "data:text/html",
+];
 
 const FALLBACK: [(&str, &str, &[&str]); 3] = [
     (
@@ -368,7 +377,7 @@ pub fn validate(
     }
     if line
         .chars()
-        .any(|c| (c as u32) < 32 && c != '\n' && c != '\t')
+        .any(|c| ((c as u32) < 32 && c != '\n' && c != '\t') || (0x7f..0xa0).contains(&(c as u32)))
     {
         return Err(Violation("control_chars"));
     }
@@ -398,6 +407,7 @@ pub struct NpcLimiter {
     limit: usize,
     window: Duration,
     hits: Mutex<HashMap<String, VecDeque<Instant>>>,
+    last_prune: Mutex<Option<Instant>>,
 }
 
 impl NpcLimiter {
@@ -406,16 +416,44 @@ impl NpcLimiter {
             limit,
             window: Duration::from_millis(window_ms),
             hits: Mutex::new(HashMap::new()),
+            last_prune: Mutex::new(None),
         }
     }
     /// Records an attempt; false = over limit (attempt not recorded, so a
     /// flooded NPC recovers as the window slides).
     pub fn admit(&self, npc_id: &str, now: Instant) -> bool {
-        let mut map = self.hits.lock().unwrap();
+        // Wave90: poisoned lock recovers instead of panicking every
+        // later call; a hit timestamped after `now` (clock step)
+        // must not panic duration math; the distinct-id map is
+        // bounded so id flooding cannot grow it without limit.
+        let mut map = self.hits.lock().unwrap_or_else(|e| e.into_inner());
+        if !map.contains_key(npc_id) && map.len() >= 10_000 {
+            // Prune at most once per window: pruning on every
+            // flooded admission is O(ids^2).
+            let mut last = self.last_prune.lock().unwrap_or_else(|e| e.into_inner());
+            let due = last.is_none_or(|t| now.saturating_duration_since(t) >= self.window);
+            if !due {
+                return false;
+            }
+            *last = Some(now);
+            drop(last);
+            map.retain(|_, q| {
+                while q
+                    .front()
+                    .is_some_and(|t| now.saturating_duration_since(*t) >= self.window)
+                {
+                    q.pop_front();
+                }
+                !q.is_empty()
+            });
+            if map.len() >= 10_000 {
+                return false;
+            }
+        }
         let q = map.entry(npc_id.to_string()).or_default();
         while q
             .front()
-            .is_some_and(|t| now.duration_since(*t) >= self.window)
+            .is_some_and(|t| now.saturating_duration_since(*t) >= self.window)
         {
             q.pop_front();
         }
@@ -494,6 +532,12 @@ where
                         break;
                     }
                     match validate(&raw, req.allowed_topics, req.max_chars) {
+                        // Wave90: a different allowed topic than the
+                        // one requested is a violation, not a reply.
+                        Ok(out) if out.topic != req.topic => {
+                            violations.push("topic_mismatch");
+                            quarantine.push(sha256_hex(raw.as_bytes()));
+                        }
                         Ok(out) => {
                             let receipt = Receipt {
                                 attempts,

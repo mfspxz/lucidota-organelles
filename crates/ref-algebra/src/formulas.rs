@@ -153,7 +153,50 @@ pub fn base_viability(
         .add(&inputs.licence_day.val, "CAD/day")
         .add(&inputs.labour_day.val, "CAD/day")
         .add(&inputs.energy_day.val, "CAD/day");
-    let v_day = revenue.sub(&costs, "CAD/day");
+    let mut v_day = revenue.sub(&costs, "CAD/day");
+    // Wave90: intermediate overflow (revenue or costs beyond f64)
+    // must not lose a finite difference. Recompute with exact
+    // power-of-two scaling only when the direct path overflowed;
+    // ordinary values keep their exact direct result.
+    if v_day.value().is_none() {
+        let vals = [
+            inputs.rides.val.value(),
+            inputs.fare.val.value(),
+            inputs.rent_day.val.value(),
+            inputs.licence_day.val.value(),
+            inputs.labour_day.val.value(),
+            inputs.energy_day.val.value(),
+        ];
+        if let [Some(rides), Some(fare), Some(rent), Some(lic), Some(lab), Some(energy)] = vals {
+            let cost_max = rent.max(lic).max(lab).max(energy);
+            let rev_log = if rides > 0.0 && fare > 0.0 {
+                rides.log2() + fare.log2()
+            } else {
+                f64::NEG_INFINITY
+            };
+            let cost_log = if cost_max > 0.0 {
+                cost_max.log2() + 2.0
+            } else {
+                f64::NEG_INFINITY
+            };
+            let k = rev_log.max(cost_log).floor().clamp(-1000.0, 1023.0);
+            if k.is_finite() {
+                let half = (k / 2.0).floor();
+                let rev_scaled = (rides / half.exp2()) * (fare / (k - half).exp2());
+                let costs_scaled = (rent + lic + lab + energy) / k.exp2();
+                // Sum of scaled costs separately when the raw sum overflowed.
+                let costs_scaled = if costs_scaled.is_finite() {
+                    costs_scaled
+                } else {
+                    rent / k.exp2() + lic / k.exp2() + lab / k.exp2() + energy / k.exp2()
+                };
+                let v = (rev_scaled - costs_scaled) * k.exp2();
+                if v.is_finite() {
+                    v_day = Val::known(v, "CAD/day");
+                }
+            }
+        }
+    }
     let break_even = Val::unknown(
         "symbolic only: rides_break_even = fixed_day / (fare - variable_per_ride); \
          the inputs do not split costs into fixed_day / variable_per_ride",
@@ -536,7 +579,15 @@ pub fn accumulation(
     let mut steps_capped = 0usize;
     let mut steps_unknown = 0usize;
     for g in &inputs.gains {
-        let next = ev.add(&g.val, &unit).min_with(&inputs.cap_stat.val, &unit);
+        // Wave90: min(cap, ev+gain) computed directly when all are
+        // known — ev+gain overflowing f64 still caps to cap_stat.
+        let next = match (ev.value(), g.val.value(), inputs.cap_stat.val.value()) {
+            (Some(e), Some(gn), Some(cap)) => {
+                let sum = e + gn;
+                Val::known(if sum.is_finite() { sum.min(cap) } else { cap }, &unit)
+            }
+            _ => ev.add(&g.val, &unit).min_with(&inputs.cap_stat.val, &unit),
+        };
         match (&ev, &g.val, &next) {
             (
                 Val::Known { value: e, .. },

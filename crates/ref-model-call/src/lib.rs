@@ -28,19 +28,20 @@ fn manifest() -> OrganelleManifest {
             op: "chat".to_string(),
             description: "chat completion".to_string(),
             input_schema: serde_json::json!({
-                "type": "object", "required": ["messages"],
+                "type": "object", "required": ["messages"], "additionalProperties": false,
                 "properties": {
                     "messages": {
-                        "type": "array", "minItems": 1,
+                        "type": "array", "minItems": 1, "maxItems": 128,
                         "items": {
                             "type": "object", "required": ["role", "content"],
+                            "additionalProperties": false,
                             "properties": {
                                 "role": {"enum": ["system","user","assistant"]},
-                                "content": {"type": "string"}
+                                "content": {"type": "string", "maxLength": 100000}
                             }
                         }
                     },
-                    "model": {"type": "string"}
+                    "model": {"type": "string", "minLength": 1, "maxLength": 256}
                 }
             }),
             mutation_class: Some(MutationClass::ExternalEffect),
@@ -49,17 +50,18 @@ fn manifest() -> OrganelleManifest {
             op: "npc_line".to_string(),
             description: "FGGM validated NPC line: model output is untrusted; only validated {line,topic,confidence} or deterministic authored fallback reaches caller; raw violations quarantined as hashes in receipt".to_string(),
             input_schema: serde_json::json!({
-                "type": "object", "required": ["npc_id", "topic"],
+                "type": "object", "required": ["npc_id", "topic"], "additionalProperties": false,
                 "properties": {
-                    "npc_id": {"type": "string"},
-                    "topic": {"type": "string"},
-                    "context": {"type": "string"},
-                    "context_hash": {"type": "string"},
-                    "allowed_topics": {"type": "array", "items": {"type": "string"}},
-                    "max_chars": {"type": "integer"},
-                    "k": {"type": "integer"},
-                    "deadline_ms": {"type": "integer"},
-                    "model": {"type": "string"}
+                    "npc_id": {"type": "string", "minLength": 1, "maxLength": 256},
+                    "topic": {"type": "string", "minLength": 1, "maxLength": 256},
+                    "context": {"type": "string", "maxLength": 100000},
+                    "context_hash": {"type": "string", "minLength": 1, "maxLength": 256},
+                    "allowed_topics": {"type": "array", "minItems": 1, "maxItems": 64,
+                        "items": {"type": "string", "minLength": 1, "maxLength": 256}},
+                    "max_chars": {"type": "integer", "minimum": 1, "maximum": 500},
+                    "k": {"type": "integer", "minimum": 0, "maximum": 5},
+                    "deadline_ms": {"type": "integer", "minimum": 1, "maximum": 30000},
+                    "model": {"type": "string", "minLength": 1, "maxLength": 256}
                 }
             }),
             mutation_class: Some(MutationClass::ExternalEffect),
@@ -118,6 +120,69 @@ fn organelle_with_base(base: Option<String>) -> Arc<dyn Organelle> {
     })
 }
 
+// Wave90: direct handle enforces the contract itself — mistyped or
+// unknown fields were silently defaulted/dropped/clamped.
+fn bounded(s: &str) -> String {
+    s.chars()
+        .take(64)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+fn is_invisible_format(c: char) -> bool {
+    matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+}
+fn canonical(s: &str, max: usize) -> bool {
+    !s.is_empty()
+        && s.trim() == s
+        && s.chars().count() <= max
+        && !s.chars().any(|c| c.is_control() || is_invisible_format(c))
+}
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| OrganelleError::failed("input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(OrganelleError::failed(format!(
+                "unknown field {:?}",
+                bounded(k)
+            )));
+        }
+    }
+    Ok(())
+}
+fn opt_canonical(input: &Value, key: &str, max: usize) -> Result<Option<String>, OrganelleError> {
+    match input.get(key) {
+        None => Ok(None),
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| OrganelleError::failed(format!("{key} must be a string")))?;
+            if !canonical(s, max) {
+                return Err(OrganelleError::failed(format!(
+                    "{key} must be canonical, <={max} chars"
+                )));
+            }
+            Ok(Some(s.to_string()))
+        }
+    }
+}
+fn opt_int(input: &Value, key: &str, lo: u64, hi: u64) -> Result<Option<u64>, OrganelleError> {
+    match input.get(key) {
+        None => Ok(None),
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| OrganelleError::failed(format!("{key} must be an integer")))?;
+            if n < lo || n > hi {
+                return Err(OrganelleError::failed(format!("{key} must be {lo}..={hi}")));
+            }
+            Ok(Some(n))
+        }
+    }
+}
+
 fn stub_reply(messages: &Value) -> String {
     let last_user = messages
         .as_array()
@@ -143,35 +208,76 @@ impl ModelCall {
     }
 
     fn npc_line(&self, host: &dyn HostRef, input: &Value) -> Result<Value, OrganelleError> {
-        let npc_id = input["npc_id"].as_str().unwrap_or("");
-        let topic = input["topic"].as_str().unwrap_or("");
-        if npc_id.is_empty() || topic.is_empty() {
-            return Err(OrganelleError::failed("npc_id and topic required"));
+        check_fields(
+            input,
+            &[
+                "npc_id",
+                "topic",
+                "context",
+                "context_hash",
+                "allowed_topics",
+                "max_chars",
+                "k",
+                "deadline_ms",
+                "model",
+            ],
+        )?;
+        let npc_id = opt_canonical(input, "npc_id", 256)?
+            .ok_or_else(|| OrganelleError::failed("npc_id required"))?;
+        let topic = opt_canonical(input, "topic", 256)?
+            .ok_or_else(|| OrganelleError::failed("topic required"))?;
+        let context = match input.get("context") {
+            None => String::new(),
+            Some(v) => {
+                let s = v
+                    .as_str()
+                    .ok_or_else(|| OrganelleError::failed("context must be a string"))?;
+                if s.chars().count() > 100_000 {
+                    return Err(OrganelleError::failed("context exceeds 100000 chars"));
+                }
+                s.to_string()
+            }
+        };
+        let context_hash =
+            opt_canonical(input, "context_hash", 256)?.unwrap_or_else(|| context.clone());
+        let allowed: Vec<String> = match input.get("allowed_topics") {
+            None => vec!["greeting".into(), "rumour".into(), "farewell".into()],
+            Some(v) => {
+                let arr = v
+                    .as_array()
+                    .ok_or_else(|| OrganelleError::failed("allowed_topics must be an array"))?;
+                if arr.is_empty() || arr.len() > 64 {
+                    return Err(OrganelleError::failed(
+                        "allowed_topics must be 1..=64 entries",
+                    ));
+                }
+                let mut out: Vec<String> = Vec::new();
+                for item in arr {
+                    let t = item.as_str().filter(|t| canonical(t, 256)).ok_or_else(|| {
+                        OrganelleError::failed("allowed_topics entries must be canonical strings")
+                    })?;
+                    if out.iter().any(|x| x == t) {
+                        return Err(OrganelleError::failed(
+                            "allowed_topics entries must be unique",
+                        ));
+                    }
+                    out.push(t.to_string());
+                }
+                out
+            }
+        };
+        if !allowed.iter().any(|t| t == &topic) {
+            return Err(OrganelleError::failed("topic must be in allowed_topics"));
         }
-        let context = input["context"].as_str().unwrap_or("");
-        let context_hash = input["context_hash"]
-            .as_str()
-            .unwrap_or(context)
-            .to_string();
-        let allowed: Vec<String> = input["allowed_topics"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect()
-            })
-            .filter(|v: &Vec<String>| !v.is_empty())
-            .unwrap_or_else(|| vec!["greeting".into(), "rumour".into(), "farewell".into()]);
-        let max_chars = (input["max_chars"]
-            .as_u64()
-            .unwrap_or(validated::DEFAULT_MAX_CHARS as u64) as usize)
-            .clamp(1, 500);
-        let k = (input["k"].as_u64().unwrap_or(validated::DEFAULT_K as u64) as u32).min(5);
-        let deadline_ms = input["deadline_ms"]
-            .as_u64()
-            .unwrap_or(validated::DEFAULT_DEADLINE_MS)
-            .clamp(1, 30_000);
-        let model = input["model"].as_str().unwrap_or("stub").to_string();
+        let max_chars = opt_int(input, "max_chars", 1, 500)?
+            .unwrap_or(validated::DEFAULT_MAX_CHARS as u64) as usize;
+        let k = opt_int(input, "k", 0, 5)?.unwrap_or(validated::DEFAULT_K as u64) as u32;
+        let deadline_ms =
+            opt_int(input, "deadline_ms", 1, 30_000)?.unwrap_or(validated::DEFAULT_DEADLINE_MS);
+        let model = opt_canonical(input, "model", 256)?.unwrap_or_else(|| "stub".into());
+        let npc_id = npc_id.as_str();
+        let topic = topic.as_str();
+        let context = context.as_str();
         let base = self.base_url();
         let url = match &base {
             Some(b) => {
@@ -250,10 +356,37 @@ impl Organelle for ModelCall {
             return self.npc_line(host, &input);
         }
         if op != "chat" {
-            return Err(OrganelleError::not_found(format!("unknown op {op}")));
+            return Err(OrganelleError::not_found(format!(
+                "unknown op {}",
+                bounded(op)
+            )));
+        }
+        check_fields(&input, &["messages", "model"])?;
+        let messages = input["messages"]
+            .as_array()
+            .filter(|a| !a.is_empty() && a.len() <= 128)
+            .ok_or_else(|| OrganelleError::failed("messages must be an array of 1..=128"))?;
+        let mut total_chars = 0usize;
+        for m in messages {
+            check_fields(m, &["role", "content"])?;
+            match m["role"].as_str() {
+                Some("system" | "user" | "assistant") => {}
+                _ => {
+                    return Err(OrganelleError::failed(
+                        "message role must be system|user|assistant",
+                    ))
+                }
+            }
+            let content = m["content"]
+                .as_str()
+                .ok_or_else(|| OrganelleError::failed("message content must be a string"))?;
+            total_chars += content.chars().count();
+            if content.chars().count() > 100_000 || total_chars > 1_000_000 {
+                return Err(OrganelleError::failed("message content too large"));
+            }
         }
         let messages = &input["messages"];
-        let model = input["model"].as_str().unwrap_or("stub").to_string();
+        let model = opt_canonical(&input, "model", 256)?.unwrap_or_else(|| "stub".into());
 
         match self.base_url() {
             Some(base) => {

@@ -1,14 +1,52 @@
 {
-  "schema_version": "1",
-  "name": "algebra",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "ag",
-  "version": "1.0.0",
-  "description": "Reference algebra primitives BaseViability/TourScore/Risk/Accumulation/Val (w6-algebra port)",
   "contracts": [
     {
-      "op": "base_viability",
       "description": "V_day = rides*fare - costs",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "energy_day": {},
+          "fare": {},
+          "labour_day": {},
+          "licence_day": {},
+          "provenance": {
+            "additionalProperties": false,
+            "properties": {
+              "detail": {
+                "maxLength": 100000,
+                "type": "string"
+              },
+              "source": {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "state": {
+                "enum": [
+                  "proven",
+                  "claimed",
+                  "unknown",
+                  "refuted",
+                  "unobserved",
+                  "decision"
+                ]
+              }
+            },
+            "type": "object"
+          },
+          "rent_day": {},
+          "rides": {},
+          "scenario": {
+            "maxLength": 256,
+            "type": "string"
+          }
+        },
         "required": [
           "rides",
           "fare",
@@ -18,22 +56,119 @@
           "energy_day"
         ],
         "type": "object"
-      }
+      },
+      "op": "base_viability"
     },
     {
-      "op": "tour_score",
       "description": "Score = sum(w_i*x_i)",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "provenance": {
+            "additionalProperties": false,
+            "properties": {
+              "detail": {
+                "maxLength": 100000,
+                "type": "string"
+              },
+              "source": {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "state": {
+                "enum": [
+                  "proven",
+                  "claimed",
+                  "unknown",
+                  "refuted",
+                  "unobserved",
+                  "decision"
+                ]
+              }
+            },
+            "type": "object"
+          },
+          "scenario": {
+            "maxLength": 256,
+            "type": "string"
+          },
+          "terms": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "maxLength": 256,
+                  "type": "string"
+                },
+                "weight": {
+                  "maximum": 1,
+                  "minimum": 0,
+                  "type": "number"
+                },
+                "x": {}
+              },
+              "required": [
+                "name",
+                "weight",
+                "x"
+              ],
+              "type": "object"
+            },
+            "maxItems": 10000,
+            "type": "array"
+          }
+        },
         "required": [
           "terms"
         ],
         "type": "object"
-      }
+      },
+      "op": "tour_score"
     },
     {
-      "op": "risk",
       "description": "R = L*S*E, R_mitigated, band",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "e": {},
+          "l": {},
+          "m": {},
+          "mitigate_at": {
+            "type": "number"
+          },
+          "provenance": {
+            "additionalProperties": false,
+            "properties": {
+              "detail": {
+                "maxLength": 100000,
+                "type": "string"
+              },
+              "source": {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "state": {
+                "enum": [
+                  "proven",
+                  "claimed",
+                  "unknown",
+                  "refuted",
+                  "unobserved",
+                  "decision"
+                ]
+              }
+            },
+            "type": "object"
+          },
+          "s": {},
+          "scenario": {
+            "maxLength": 256,
+            "type": "string"
+          },
+          "stop_at": {
+            "type": "number"
+          }
+        },
         "required": [
           "l",
           "s",
@@ -41,12 +176,54 @@
           "m"
         ],
         "type": "object"
-      }
+      },
+      "op": "risk"
     },
     {
-      "op": "accumulation",
       "description": "EV capped accumulation + cap check",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "cap_stat": {},
+          "cap_total": {},
+          "ev_unit": {
+            "maxLength": 256,
+            "type": "string"
+          },
+          "gains": {
+            "items": {},
+            "maxItems": 10000,
+            "type": "array"
+          },
+          "provenance": {
+            "additionalProperties": false,
+            "properties": {
+              "detail": {
+                "maxLength": 100000,
+                "type": "string"
+              },
+              "source": {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "state": {
+                "enum": [
+                  "proven",
+                  "claimed",
+                  "unknown",
+                  "refuted",
+                  "unobserved",
+                  "decision"
+                ]
+              }
+            },
+            "type": "object"
+          },
+          "scenario": {
+            "maxLength": 256,
+            "type": "string"
+          }
+        },
         "required": [
           "gains",
           "cap_stat",
@@ -54,12 +231,30 @@
           "ev_unit"
         ],
         "type": "object"
-      }
+      },
+      "op": "accumulation"
     },
     {
-      "op": "val_op",
       "description": "Val arithmetic with unknown propagation",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "a": {},
+          "b": {},
+          "op": {
+            "enum": [
+              "add",
+              "sub",
+              "mul",
+              "div",
+              "min"
+            ]
+          },
+          "unit": {
+            "maxLength": 256,
+            "type": "string"
+          }
+        },
         "required": [
           "a",
           "b",
@@ -67,32 +262,33 @@
           "unit"
         ],
         "type": "object"
-      }
+      },
+      "op": "val_op"
     },
     {
-      "op": "contracts",
       "description": "Machine-readable formula contracts",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {},
         "required": [],
         "type": "object"
-      }
+      },
+      "op": "contracts"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference algebra primitives BaseViability/TourScore/Risk/Accumulation/Val (w6-algebra port)",
+  "name": "algebra",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

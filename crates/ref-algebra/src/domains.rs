@@ -14,10 +14,10 @@
 //! the escape hatch is visible at the call site.
 
 use crate::error::AlgebraError;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// A fraction in [0,1]: exposure E, mitigation m, blend x_i, weights.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct Fraction(f64);
 
 impl Fraction {
@@ -49,7 +49,7 @@ impl Fraction {
 }
 
 /// A risk ordinal: an integer in 1..=5 (likelihood L, severity S).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Ordinal(u8);
 
 impl Ordinal {
@@ -80,7 +80,7 @@ impl Ordinal {
 }
 
 /// A non-negative number: rides, fare, costs, gains, caps.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct NonNegative(f64);
 
 impl NonNegative {
@@ -109,3 +109,25 @@ impl NonNegative {
 /// A blend weight in [0,1]. The sum-to-1 rule is a collection property
 /// and is enforced by `TourScoreInputs::new`, not here.
 pub type Weight = Fraction;
+
+// Wave90: Deserialize goes through the validating constructors —
+// a derived impl let Fraction(1.5) / Ordinal(0) / NonNegative(-1)
+// exist despite the domain docs.
+impl<'de> Deserialize<'de> for Fraction {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = f64::deserialize(d)?;
+        Fraction::new(v, "fraction").map_err(serde::de::Error::custom)
+    }
+}
+impl<'de> Deserialize<'de> for Ordinal {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = f64::deserialize(d)?;
+        Ordinal::new(v, "ordinal").map_err(serde::de::Error::custom)
+    }
+}
+impl<'de> Deserialize<'de> for NonNegative {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = f64::deserialize(d)?;
+        NonNegative::new(v, "non_negative").map_err(serde::de::Error::custom)
+    }
+}

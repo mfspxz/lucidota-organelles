@@ -13,6 +13,17 @@ use organelle_manifest::{
 use serde_json::Value;
 use std::sync::Arc;
 
+/// Wave90: error echoes bounded/masked.
+fn bounded(s: &str) -> String {
+    s.chars()
+        .take(64)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+fn is_invisible_format(c: char) -> bool {
+    matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+}
+
 fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
@@ -88,7 +99,10 @@ impl Organelle for Notify {
         input: Value,
     ) -> Result<Value, OrganelleError> {
         if op != "send" {
-            return Err(OrganelleError::not_found(format!("unknown op {op}")));
+            return Err(OrganelleError::not_found(format!(
+                "unknown op {}",
+                bounded(op)
+            )));
         }
         // Wave28: direct handle() must enforce the contract itself —
         // missing/mistyped fields previously queued as nulls, unbounded.
@@ -98,10 +112,12 @@ impl Organelle for Notify {
                 .get(k)
                 .and_then(Value::as_str)
                 .ok_or_else(|| OrganelleError::new("rejected", format!("{k} required string")))?;
-            if s.len() < min || s.len() > max {
+            // Wave90: schema maxLength counts characters, not bytes.
+            let n = s.chars().count();
+            if n < min || n > max {
                 return Err(OrganelleError::new(
                     "rejected",
-                    format!("{k} length must be {min}..={max} bytes"),
+                    format!("{k} length must be {min}..={max} chars"),
                 ));
             }
             Ok(s.to_string())
@@ -113,7 +129,7 @@ impl Organelle for Notify {
                 if !["channel", "title", "body"].contains(&k.as_str()) {
                     return Err(OrganelleError::new(
                         "rejected",
-                        format!("unknown field \"{k}\""),
+                        format!("unknown field \"{}\"", bounded(k)),
                     ));
                 }
             }
@@ -122,7 +138,10 @@ impl Organelle for Notify {
         let title = field("title", 1, 4096)?;
         let body = field("body", 0, 100_000)?;
         for (k, v) in [("channel", &channel), ("title", &title)] {
-            if v.trim() != v || v.trim().is_empty() || v.chars().any(char::is_control) {
+            if v.trim() != v
+                || v.trim().is_empty()
+                || v.chars().any(|c| c.is_control() || is_invisible_format(c))
+            {
                 return Err(OrganelleError::new(
                     "rejected",
                     format!("{k} must be canonical: non-blank, unpadded, no control chars"),
@@ -146,7 +165,30 @@ impl Organelle for Notify {
         let path = outbox.join(format!("{id}.json"));
         let body = organelle_manifest::canonical_json_checked(&envelope)
             .map_err(|e| OrganelleError::failed(format!("send refused: {e}")))?;
-        std::fs::write(&path, body).map_err(|e| OrganelleError::failed(format!("write: {e}")))?;
+        // Wave90: write a private temp file and rename over the
+        // target — no world-readable window, no partial file at the
+        // final name, and a pre-planted symlink at the final name is
+        // replaced rather than followed out of the outbox.
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let tmp = outbox.join(format!(".{id}.tmp-{}-{seq}", std::process::id()));
+        let write_tmp = || -> std::io::Result<()> {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp)?;
+            use std::io::Write;
+            f.write_all(body.as_bytes())?;
+            f.sync_all()
+        };
+        if let Err(e) = write_tmp().and_then(|()| std::fs::rename(&tmp, &path)) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(OrganelleError::failed(format!("write: {e}")));
+        }
         Ok(serde_json::json!({
             "queued": true,
             "id": id,

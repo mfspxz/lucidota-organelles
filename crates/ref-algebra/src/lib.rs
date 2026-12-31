@@ -92,13 +92,47 @@ fn check_fields(input: &Value, allowed: &[&str], what: &str) -> Result<(), Organ
         .ok_or_else(|| err(format!("{what} input must be an object")))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k:?} in {what} input")));
+            return Err(err(format!(
+                "unknown field {:?} in {what} input",
+                bounded(k)
+            )));
         }
     }
     Ok(())
 }
+fn bounded(s: &str) -> String {
+    s.chars()
+        .take(64)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+fn is_invisible_format(c: char) -> bool {
+    matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+}
 fn canonical_label(s: &str, max: usize) -> bool {
-    !s.trim().is_empty() && s.trim() == s && s.len() <= max && !s.chars().any(|c| c.is_control())
+    !s.trim().is_empty()
+        && s.trim() == s
+        && s.chars().count() <= max
+        && !s.chars().any(|c| c.is_control() || is_invisible_format(c))
+}
+/// Wave90: provenance is cloned into every term/gain input, so the
+/// total cloned provenance bytes are budgeted before the loop.
+fn prov_budget(input: &Value, count: usize) -> Result<(), OrganelleError> {
+    if let Some(p) = input.get("provenance") {
+        let detail = p
+            .get("detail")
+            .and_then(|v| v.as_str())
+            .map_or(0, |s| s.len());
+        let source = p
+            .get("source")
+            .and_then(|v| v.as_str())
+            .map_or(0, |s| s.len());
+        if (detail + source).saturating_mul(count.max(1)) > 1_000_000 {
+            return Err(err("provenance too large for input count"));
+        }
+    }
+    Ok(())
 }
 fn prov(input: &Value) -> Result<Provenance, OrganelleError> {
     let Some(p) = input.get("provenance") else {
@@ -151,13 +185,25 @@ fn val_of(v: &Value, default_unit: &str) -> Result<Val, OrganelleError> {
         }
         return Ok(Val::known(n, default_unit));
     }
-    let val: Val = serde_json::from_value(v.clone()).map_err(|e| err(format!("bad Val: {e}")))?;
-    if let Val::Known { value, unit } = &val {
-        if !value.is_finite() {
-            return Err(err("Val value must be finite"));
+    let val: Val = serde_json::from_value(v.clone())
+        .map_err(|e| err(format!("bad Val: {}", bounded(&e.to_string()))))?;
+    match &val {
+        Val::Known { value, unit } => {
+            if !value.is_finite() {
+                return Err(err("Val value must be finite"));
+            }
+            if !canonical_label(unit, 256) {
+                return Err(err("Val unit must be canonical, non-blank"));
+            }
         }
-        if !canonical_label(unit, 256) {
-            return Err(err("Val unit must be canonical, non-blank"));
+        Val::NotKnown { reason, .. } => {
+            if reason.chars().count() > 4096
+                || reason
+                    .chars()
+                    .any(|c| c.is_control() || is_invisible_format(c))
+            {
+                return Err(err("Val reason must be <=4096 chars, no controls"));
+            }
         }
     }
     Ok(val)
@@ -220,6 +266,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if terms_v.len() > 10_000 {
                 return Err(err("terms exceeds 10000 entries"));
             }
+            prov_budget(input, terms_v.len() * 2)?;
             let mut terms = Vec::new();
             let mut seen_names = std::collections::HashSet::new();
             for t in terms_v {
@@ -315,6 +362,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if gains_v.len() > 10_000 {
                 return Err(err("gains exceeds 10000 entries"));
             }
+            prov_budget(input, gains_v.len() + 2)?;
             if let Some(u) = input.get("ev_unit") {
                 let s = u.as_str().ok_or_else(|| err("ev_unit must be a string"))?;
                 if !canonical_label(s, 256) {
@@ -345,10 +393,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "val_op" => {
             check_fields(input, &["a", "b", "op", "unit"], "val_op")?;
+            if input.get("a").is_none() || input.get("b").is_none() {
+                return Err(err("a and b required"));
+            }
             let a = val_of(&input["a"], "unit")?;
             let b = val_of(&input["b"], "unit")?;
             let unit = match input.get("unit") {
-                None => "unit",
+                None => return Err(err("unit required")),
                 Some(v) => {
                     let s = v.as_str().ok_or_else(|| err("unit must be a string"))?;
                     if !canonical_label(s, 256) {
@@ -357,13 +408,38 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     s
                 }
             };
-            let out = match input["op"].as_str().unwrap_or("") {
+            let op_name = input["op"]
+                .as_str()
+                .ok_or_else(|| err("op required (string)"))?;
+            // Wave90: add/sub/min across mismatched units (or
+            // relabelling plain numbers) is refused, not computed.
+            if matches!(op_name, "add" | "sub" | "min") {
+                // Plain numbers adopt the stated unit (pinned);
+                // explicitly-unitted operands must agree with it.
+                let explicit = |v: &Value| v.as_object().map(|_| ()).is_some();
+                let ua = if explicit(&input["a"]) {
+                    a.unit()
+                } else {
+                    Some(unit)
+                };
+                let ub = if explicit(&input["b"]) {
+                    b.unit()
+                } else {
+                    Some(unit)
+                };
+                if let (Some(ua), Some(ub)) = (ua, ub) {
+                    if ua != ub || ua != unit {
+                        return Err(err("unit mismatch for add/sub/min"));
+                    }
+                }
+            }
+            let out = match op_name {
                 "add" => a.add(&b, unit),
                 "sub" => a.sub(&b, unit),
                 "mul" => a.mul(&b, unit),
                 "div" => a.div(&b, unit),
                 "min" => a.min_with(&b, unit),
-                other => return Err(err(format!("unknown val_op {other}"))),
+                other => return Err(err(format!("unknown val_op {}", bounded(other)))),
             };
             Ok(serde_json::json!({"result": out,
                 "suggested_action": out.kind().map(|k| k.suggested_action())}))
@@ -374,7 +450,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             "contracts": contracts::all_contracts(),
             "formula_version": FORMULA_VERSION}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            bounded(op)
+        ))),
     }
 }
 
@@ -383,12 +462,36 @@ pub fn manifest() -> OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "algebra".to_string(), codon: "ag".to_string(),
         version: "1.0.0".to_string(), description: "Reference algebra primitives BaseViability/TourScore/Risk/Accumulation/Val (w6-algebra port)".to_string(),
-        contracts: vec![Contract { op: "base_viability".to_string(), description: "V_day = rides*fare - costs".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["rides", "fare", "rent_day", "licence_day", "labour_day", "energy_day"]}), mutation_class: None, required_capability: None },
-Contract { op: "tour_score".to_string(), description: "Score = sum(w_i*x_i)".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["terms"]}), mutation_class: None, required_capability: None },
-Contract { op: "risk".to_string(), description: "R = L*S*E, R_mitigated, band".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["l", "s", "e", "m"]}), mutation_class: None, required_capability: None },
-Contract { op: "accumulation".to_string(), description: "EV capped accumulation + cap check".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["gains", "cap_stat", "cap_total", "ev_unit"]}), mutation_class: None, required_capability: None },
-Contract { op: "val_op".to_string(), description: "Val arithmetic with unknown propagation".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a", "b", "op", "unit"]}), mutation_class: None, required_capability: None },
-Contract { op: "contracts".to_string(), description: "Machine-readable formula contracts".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[]}), mutation_class: None, required_capability: None }],
+        contracts: vec![
+            Contract { op: "base_viability".to_string(), description: "V_day = rides*fare - costs".to_string(),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,
+                    "required":["rides","fare","rent_day","licence_day","labour_day","energy_day"],
+                    "properties":{"rides":{},"fare":{},"rent_day":{},"licence_day":{},"labour_day":{},"energy_day":{},"provenance":{"type":"object","additionalProperties":false,"properties":{"state":{"enum":["proven","claimed","unknown","refuted","unobserved","decision"]},"source":{"type":"string","maxLength":4096},"detail":{"type":"string","maxLength":100000}}},"scenario":{"type":"string","maxLength":256}}}),
+                mutation_class: None, required_capability: None },
+            Contract { op: "tour_score".to_string(), description: "Score = sum(w_i*x_i)".to_string(),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,
+                    "required":["terms"],
+                    "properties":{"terms":{"type":"array","maxItems":10000,"items":{"type":"object","additionalProperties":false,"required":["name","weight","x"],"properties":{"name":{"type":"string","maxLength":256},"weight":{"type":"number","minimum":0,"maximum":1},"x":{}}}},"provenance":{"type":"object","additionalProperties":false,"properties":{"state":{"enum":["proven","claimed","unknown","refuted","unobserved","decision"]},"source":{"type":"string","maxLength":4096},"detail":{"type":"string","maxLength":100000}}},"scenario":{"type":"string","maxLength":256}}}),
+                mutation_class: None, required_capability: None },
+            Contract { op: "risk".to_string(), description: "R = L*S*E, R_mitigated, band".to_string(),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,
+                    "required":["l","s","e","m"],
+                    "properties":{"l":{},"s":{},"e":{},"m":{},"stop_at":{"type":"number"},"mitigate_at":{"type":"number"},"provenance":{"type":"object","additionalProperties":false,"properties":{"state":{"enum":["proven","claimed","unknown","refuted","unobserved","decision"]},"source":{"type":"string","maxLength":4096},"detail":{"type":"string","maxLength":100000}}},"scenario":{"type":"string","maxLength":256}}}),
+                mutation_class: None, required_capability: None },
+            Contract { op: "accumulation".to_string(), description: "EV capped accumulation + cap check".to_string(),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,
+                    "required":["gains","cap_stat","cap_total","ev_unit"],
+                    "properties":{"gains":{"type":"array","maxItems":10000,"items":{}},"cap_stat":{},"cap_total":{},"ev_unit":{"type":"string","maxLength":256},"provenance":{"type":"object","additionalProperties":false,"properties":{"state":{"enum":["proven","claimed","unknown","refuted","unobserved","decision"]},"source":{"type":"string","maxLength":4096},"detail":{"type":"string","maxLength":100000}}},"scenario":{"type":"string","maxLength":256}}}),
+                mutation_class: None, required_capability: None },
+            Contract { op: "val_op".to_string(), description: "Val arithmetic with unknown propagation".to_string(),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,
+                    "required":["a","b","op","unit"],
+                    "properties":{"a":{},"b":{},"op":{"enum":["add","sub","mul","div","min"]},"unit":{"type":"string","maxLength":256}}}),
+                mutation_class: None, required_capability: None },
+            Contract { op: "contracts".to_string(), description: "Machine-readable formula contracts".to_string(),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{}}),
+                mutation_class: None, required_capability: None },
+        ],
         authority: Authority { mutation_class: MutationClass::ReadOnly,
             declared_valence: Valence::Proven, required_capability: None,
             granted_capabilities: vec![] },

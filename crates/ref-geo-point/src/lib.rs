@@ -13,6 +13,14 @@ use std::sync::Arc;
 
 const EARTH_M: f64 = 6_371_000.0;
 
+/// Wave90: error echoes bounded/masked.
+fn bounded(s: &str) -> String {
+    s.chars()
+        .take(64)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+
 fn manifest() -> OrganelleManifest {
     let coord = serde_json::json!({"type": "number", "minimum": -180.0, "maximum": 180.0});
     let lat = serde_json::json!({"type": "number", "minimum": -90.0, "maximum": 90.0});
@@ -114,14 +122,21 @@ impl Organelle for GeoPoint {
         let allowed: &[&str] = match op {
             "distance" => &["lat1", "lon1", "lat2", "lon2"],
             "in_bbox" => &["lat", "lon", "min_lat", "min_lon", "max_lat", "max_lon"],
-            _ => return Err(OrganelleError::not_found(format!("unknown op {op}"))),
+            _ => {
+                return Err(OrganelleError::not_found(format!(
+                    "unknown op {}",
+                    bounded(op)
+                )))
+            }
         };
         match input.as_object() {
             Some(obj) => {
                 for k in obj.keys() {
                     if !allowed.contains(&k.as_str()) {
                         return Err(OrganelleError::failed(format!(
-                            "unknown field {k:?} in {op} input"
+                            "unknown field {:?} in {} input",
+                            bounded(k),
+                            bounded(op)
                         )));
                     }
                 }
@@ -137,13 +152,31 @@ impl Organelle for GeoPoint {
                 let (la, lo) = (lat("lat")?, lon("lon")?);
                 let (min_lat, max_lat) = (lat("min_lat")?, lat("max_lat")?);
                 let (min_lon, max_lon) = (lon("min_lon")?, lon("max_lon")?);
-                if min_lat > max_lat || min_lon > max_lon {
-                    return Err(OrganelleError::failed("bbox min must not exceed max"));
+                if min_lat > max_lat {
+                    return Err(OrganelleError::failed(
+                        "bbox min_lat must not exceed max_lat",
+                    ));
                 }
-                let inside = la >= min_lat && la <= max_lat && lo >= min_lon && lo <= max_lon;
+                // Wave90: min_lon > max_lon is an antimeridian-crossing
+                // box; -180/180 are one meridian; at a pole included in
+                // the box every longitude is the same point.
+                let lon_inside =
+                    if (la == 90.0 && max_lat == 90.0) || (la == -90.0 && min_lat == -90.0) {
+                        true
+                    } else if min_lon <= max_lon {
+                        [lo, lo - 360.0, lo + 360.0]
+                            .iter()
+                            .any(|c| *c >= min_lon && *c <= max_lon)
+                    } else {
+                        lo >= min_lon || lo <= max_lon
+                    };
+                let inside = la >= min_lat && la <= max_lat && lon_inside;
                 Ok(serde_json::json!({"inside": inside}))
             }
-            _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+            _ => Err(OrganelleError::not_found(format!(
+                "unknown op {}",
+                bounded(op)
+            ))),
         }
     }
 }
