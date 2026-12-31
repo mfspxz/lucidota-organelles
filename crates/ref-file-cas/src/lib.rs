@@ -60,6 +60,25 @@ fn manifest() -> OrganelleManifest {
     }
 }
 
+/// Wave91: error echoes of caller-controlled op/field names are
+/// bounded and masked (control/format/bidi chars become '?').
+fn bounded(s: &str) -> String {
+    s.chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '\u{ad}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}'
+                    | '\u{2066}'..='\u{2069}' | '\u{feff}')
+            {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 pub struct FileCas {
     manifest: OrganelleManifest,
     dir: String,
@@ -92,7 +111,11 @@ fn valid_id(id: &str) -> bool {
             .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
 }
 
-const MAX_CONTENT_BYTES: usize = 1_000_000;
+// Wave91: schema maxLength counts characters, so the content cap is
+// in chars; the byte ceiling is the worst case (4 bytes/char) and
+// bounds stored-entry reads.
+const MAX_CONTENT_CHARS: usize = 1_000_000;
+const MAX_CONTENT_BYTES: usize = 4_000_000;
 
 impl Organelle for FileCas {
     fn manifest(&self) -> OrganelleManifest {
@@ -111,16 +134,23 @@ impl Organelle for FileCas {
         let allowed: &[&str] = match op {
             "put" => &["content"],
             "get" => &["id"],
-            _ => return Err(OrganelleError::not_found(format!("unknown op {op}"))),
+            _ => {
+                return Err(OrganelleError::not_found(format!(
+                    "unknown op {}",
+                    bounded(op)
+                )))
+            }
         };
-        if let Some(obj) = input.as_object() {
-            for k in obj.keys() {
-                if !allowed.contains(&k.as_str()) {
-                    return Err(OrganelleError::new(
-                        "rejected",
-                        format!("unknown field \"{k}\""),
-                    ));
-                }
+        // Wave91: non-object input fell through to field errors.
+        let Some(obj) = input.as_object() else {
+            return Err(OrganelleError::new("rejected", "input must be an object"));
+        };
+        for k in obj.keys() {
+            if !allowed.contains(&k.as_str()) {
+                return Err(OrganelleError::new(
+                    "rejected",
+                    format!("unknown field \"{}\"", bounded(k)),
+                ));
             }
         }
         match op {
@@ -131,18 +161,30 @@ impl Organelle for FileCas {
                     .get("content")
                     .and_then(Value::as_str)
                     .ok_or_else(|| OrganelleError::new("rejected", "content required string"))?;
-                if content.len() > MAX_CONTENT_BYTES {
+                if content.chars().count() > MAX_CONTENT_CHARS {
                     return Err(OrganelleError::new(
                         "rejected",
-                        format!("content exceeds {MAX_CONTENT_BYTES} bytes"),
+                        format!("content exceeds {MAX_CONTENT_CHARS} chars"),
                     ));
                 }
                 // P1 lane 3: the store dir must sit under an approved write
                 // root. The id is a validated 64-hex name, so joining it
                 // onto the approved dir cannot escape.
                 let dir = host.approve_write_path(&self.dir)?;
-                std::fs::create_dir_all(&dir)
-                    .map_err(|e| OrganelleError::failed(format!("cas dir: {e}")))?;
+                // Wave91: a freshly created store dir is private
+                // (0700), not world-traversable.
+                if !dir.exists() {
+                    let mut builder = std::fs::DirBuilder::new();
+                    builder.recursive(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::DirBuilderExt;
+                        builder.mode(0o700);
+                    }
+                    builder
+                        .create(&dir)
+                        .map_err(|e| OrganelleError::failed(format!("cas dir: {e}")))?;
+                }
                 let id = organelle_manifest::sha256_hex(content.as_bytes());
                 let path = dir.join(&id);
                 // Never write through a pre-planted symlink at the id path.
@@ -151,8 +193,37 @@ impl Organelle for FileCas {
                         return Err(OrganelleError::denied("cas entry is not a regular file"));
                     }
                 }
-                std::fs::write(&path, content)
-                    .map_err(|e| OrganelleError::failed(format!("write: {e}")))?;
+                // Wave91: write a private temp file in the store and
+                // rename atomically — no world-readable window, no
+                // partial entry visible, symlink swap cannot redirect
+                // the write (rename replaces the link itself, and a
+                // pre-existing link was denied above).
+                static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let tmp = dir.join(format!(".tmp-{}-{seq}", std::process::id()));
+                let write_tmp = || -> Result<(), OrganelleError> {
+                    let mut opts = std::fs::OpenOptions::new();
+                    opts.write(true).create_new(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        opts.mode(0o600);
+                    }
+                    let mut f = opts
+                        .open(&tmp)
+                        .map_err(|e| OrganelleError::failed(format!("write: {e}")))?;
+                    use std::io::Write;
+                    f.write_all(content.as_bytes())
+                        .and_then(|()| f.sync_all())
+                        .map_err(|e| OrganelleError::failed(format!("write: {e}")))?;
+                    drop(f);
+                    std::fs::rename(&tmp, &path)
+                        .map_err(|e| OrganelleError::failed(format!("write: {e}")))
+                };
+                if let Err(e) = write_tmp() {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e);
+                }
                 Ok(serde_json::json!({"id": id, "bytes": content.len()}))
             }
             "get" => {
@@ -179,8 +250,21 @@ impl Organelle for FileCas {
                 if md.len() > MAX_CONTENT_BYTES as u64 {
                     return Err(OrganelleError::failed("cas entry exceeds size cap"));
                 }
-                let bytes = std::fs::read(&path)
-                    .map_err(|e| OrganelleError::failed(format!("cas read: {e}")))?;
+                // Wave91: bounded read — an entry growing between the
+                // metadata check and the read cannot exceed the cap.
+                let bytes = {
+                    use std::io::Read;
+                    let f = std::fs::File::open(&path)
+                        .map_err(|e| OrganelleError::failed(format!("cas read: {e}")))?;
+                    let mut buf = Vec::new();
+                    f.take(MAX_CONTENT_BYTES as u64 + 1)
+                        .read_to_end(&mut buf)
+                        .map_err(|e| OrganelleError::failed(format!("cas read: {e}")))?;
+                    if buf.len() > MAX_CONTENT_BYTES {
+                        return Err(OrganelleError::failed("cas entry exceeds size cap"));
+                    }
+                    buf
+                };
                 // Content addressing is the integrity contract: bytes that
                 // do not hash to the id are corruption, not a hit.
                 if organelle_manifest::sha256_hex(&bytes) != id {
@@ -192,7 +276,10 @@ impl Organelle for FileCas {
                     .map_err(|_| OrganelleError::failed("cas entry is not utf-8"))?;
                 Ok(serde_json::json!({"found": true, "id": id, "content": content}))
             }
-            _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+            _ => Err(OrganelleError::not_found(format!(
+                "unknown op {}",
+                bounded(op)
+            ))),
         }
     }
 }

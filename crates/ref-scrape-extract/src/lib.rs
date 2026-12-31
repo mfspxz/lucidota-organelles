@@ -48,6 +48,31 @@ fn manifest() -> OrganelleManifest {
     }
 }
 
+/// Wave91: error echoes of caller-controlled op/field names are
+/// bounded and masked (control/format/bidi chars become '?').
+fn bounded(s: &str) -> String {
+    s.chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '\u{ad}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}'
+                    | '\u{2066}'..='\u{2069}' | '\u{feff}')
+            {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+fn is_format_char(c: char) -> bool {
+    matches!(c, '\u{ad}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{2069}' | '\u{feff}')
+}
+
 pub struct ScrapeExtract {
     manifest: OrganelleManifest,
 }
@@ -71,7 +96,10 @@ impl Organelle for ScrapeExtract {
         input: Value,
     ) -> Result<Value, OrganelleError> {
         if op != "extract" {
-            return Err(OrganelleError::not_found(format!("unknown op {op}")));
+            return Err(OrganelleError::not_found(format!(
+                "unknown op {}",
+                bounded(op)
+            )));
         }
         // Wave27: validate before egress; absent optional fields keep
         // defaults (5000ms / 1MiB), present mistyped/out-of-range values
@@ -83,7 +111,10 @@ impl Organelle for ScrapeExtract {
         if let Some(obj) = input.as_object() {
             for k in obj.keys() {
                 if !["url", "timeout_ms", "max_bytes"].contains(&k.as_str()) {
-                    return Err(OrganelleError::failed(format!("unknown field {k:?}")));
+                    return Err(OrganelleError::failed(format!(
+                        "unknown field \"{}\"",
+                        bounded(k)
+                    )));
                 }
             }
         } else {
@@ -100,13 +131,24 @@ impl Organelle for ScrapeExtract {
         }
         if url
             .chars()
-            .any(|c| c.is_control() || c == ' ' || c == '\\' || c == '#')
+            .any(|c| c.is_control() || c == ' ' || c == '\\' || c == '#' || is_format_char(c))
         {
             return Err(OrganelleError::failed(
-                "url must not contain whitespace, control, backslash or fragment",
+                "url host must not contain whitespace, control, format, backslash or fragment",
             ));
         }
-        let authority = url[7..].split('/').next().unwrap_or("");
+        // Wave91: authority ends at '?' as well as '/' — a query-only
+        // URL (http://host?x=1) put the query inside the host.
+        let rest = &url[7..];
+        let auth_end = rest.find(['/', '?']).unwrap_or(rest.len());
+        let authority = &rest[..auth_end];
+        let fetch_url;
+        let fetch = if rest[auth_end..].starts_with('?') {
+            fetch_url = format!("http://{authority}/{}", &rest[auth_end..]);
+            &fetch_url
+        } else {
+            url
+        };
         if authority.contains('@') {
             return Err(OrganelleError::failed("url must not contain userinfo"));
         }
@@ -126,9 +168,57 @@ impl Organelle for ScrapeExtract {
             return Err(OrganelleError::failed("url host must be non-empty"));
         }
         if authority.starts_with('[') && !authority.contains(']') {
-            return Err(OrganelleError::failed("url IPv6 literal must be closed"));
+            return Err(OrganelleError::failed(
+                "url host IPv6 literal must be closed",
+            ));
+        }
+        // Wave91: canonical host validation before egress (the egress
+        // gate and transport each parsed a different host shape):
+        // IPv6 literals must parse (no zone ids), hostname labels are
+        // LDH, IPv4-lookalikes are canonical dotted quads.
+        if authority.starts_with('[') {
+            if url_host.parse::<std::net::Ipv6Addr>().is_err() {
+                return Err(OrganelleError::failed(
+                    "url host must be a valid IPv6 literal",
+                ));
+            }
+        } else {
+            let labels: Vec<&str> = url_host.split('.').collect();
+            let bad_label = url_host.len() > 253
+                || labels.iter().any(|l| {
+                    l.is_empty()
+                        || l.len() > 63
+                        || l.starts_with('-')
+                        || l.ends_with('-')
+                        || !l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                });
+            if bad_label {
+                return Err(OrganelleError::failed(
+                    "url host must be a canonical hostname",
+                ));
+            }
+            let ipv4ish = labels
+                .iter()
+                .all(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_digit()));
+            if ipv4ish
+                && (labels.len() != 4
+                    || labels.iter().any(|l| {
+                        (l.len() > 1 && l.starts_with('0'))
+                            || l.parse::<u32>().map_or(true, |n| n > 255)
+                    }))
+            {
+                return Err(OrganelleError::failed(
+                    "url host must be a canonical IPv4 address",
+                ));
+            }
         }
         if let Some(p) = port {
+            // Leading-zero ports are non-canonical (octal ambiguity).
+            if p.len() > 1 && p.starts_with('0') {
+                return Err(OrganelleError::failed(
+                    "url port must be canonical (no leading zeros)",
+                ));
+            }
             let ok = !p.is_empty()
                 && p.bytes().all(|b| b.is_ascii_digit())
                 && p.parse::<u32>().is_ok_and(|n| (1..=65535).contains(&n));
@@ -164,8 +254,8 @@ impl Organelle for ScrapeExtract {
                 })? as usize,
         };
         // P1 lane 3: host egress policy gates the fetch (default deny).
-        host.approve_egress(url)?;
-        let r = ref_common::http_get(url, timeout_ms, max_bytes)
+        host.approve_egress(fetch)?;
+        let r = ref_common::http_get(fetch, timeout_ms, max_bytes)
             .map_err(|e| OrganelleError::failed(e.to_string()))?;
         let html = String::from_utf8_lossy(&r.body);
         let ex = ref_common::extract_text(&html);

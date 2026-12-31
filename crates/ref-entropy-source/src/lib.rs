@@ -35,6 +35,25 @@ use serde_json::Value;
 use std::fmt;
 use std::sync::Arc;
 
+/// Wave91: error echoes of caller-controlled names/values are bounded
+/// and masked (control/format/bidi chars become '?').
+fn bounded(s: &str) -> String {
+    s.chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '\u{ad}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}'
+                    | '\u{2066}'..='\u{2069}' | '\u{feff}')
+            {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 pub const MAX_FILL_BYTES: usize = 65_536;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 const WEB_CRYPTO_MAX_PER_CALL: usize = 65_536;
@@ -44,7 +63,9 @@ pub struct EntropyError(pub String);
 
 impl fmt::Display for EntropyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "entropy-source: {}", self.0)
+        // Wave91: the pub field let callers mint unbounded,
+        // control-laden errors; Display echoes bounded/masked.
+        write!(f, "entropy-source: {}", bounded(&self.0))
     }
 }
 
@@ -185,25 +206,46 @@ impl Organelle for EntropySource {
                 // Wave58: unknown fields (seed/deterministic) were silently
                 // ignored; integral-float len (valid JSON Schema integer)
                 // was rejected on direct handle.
-                if let Some(obj) = input.as_object() {
-                    for k in obj.keys() {
-                        if k != "len" {
-                            return Err(OrganelleError::new(
-                                "rejected",
-                                format!("unknown field \"{k}\""),
-                            ));
-                        }
+                // Wave91: non-object input fell through to a misleading
+                // len error; missing/mistyped/out-of-range len all
+                // collapsed into one message.
+                let Some(obj) = input.as_object() else {
+                    return Err(OrganelleError::new("rejected", "input must be an object"));
+                };
+                for k in obj.keys() {
+                    if k != "len" {
+                        return Err(OrganelleError::new(
+                            "rejected",
+                            format!("unknown field \"{}\"", bounded(k)),
+                        ));
                     }
                 }
-                let len = match &input["len"] {
+                let Some(len_value) = obj.get("len") else {
+                    return Err(OrganelleError::new("rejected", "missing field \"len\""));
+                };
+                let len = match len_value {
                     v if v.as_u64().is_some() => v.as_u64().unwrap(),
                     v => match v.as_f64() {
+                        Some(f) if f.fract() == 0.0 && f > MAX_FILL_BYTES as f64 => {
+                            return Err(OrganelleError::new(
+                                "rejected",
+                                format!("len exceeds max {MAX_FILL_BYTES}"),
+                            ));
+                        }
                         Some(f)
                             if f.fract() == 0.0 && (0.0..=MAX_FILL_BYTES as f64).contains(&f) =>
                         {
                             f as u64
                         }
-                        _ => return Err(OrganelleError::new("rejected", "len must be an integer")),
+                        Some(_) => {
+                            return Err(OrganelleError::new(
+                                "rejected",
+                                format!("len must be an integer in 0..={MAX_FILL_BYTES}"),
+                            ));
+                        }
+                        None => {
+                            return Err(OrganelleError::new("rejected", "len must be an integer"));
+                        }
                     },
                 };
                 // Compare in u64: `len as usize` truncates on 32-bit.
@@ -221,7 +263,10 @@ impl Organelle for EntropySource {
                     "source": source_name(),
                 }))
             }
-            _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+            _ => Err(OrganelleError::not_found(format!(
+                "unknown op {}",
+                bounded(op)
+            ))),
         }
     }
 }

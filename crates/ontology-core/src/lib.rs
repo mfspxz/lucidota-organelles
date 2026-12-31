@@ -174,7 +174,14 @@ pub fn validate_binding(
     b: ReceiptBinding,
     is_synthetic_profile: bool,
 ) -> Result<(), ContractError> {
-    if is_synthetic_profile && b.epistemic_state == EpistemicState::Authorized {
+    // Wave91: synthetic profiles were barred only from Authorized,
+    // so they could hold the stronger Established/Proven states.
+    if is_synthetic_profile
+        && matches!(
+            b.epistemic_state,
+            EpistemicState::Authorized | EpistemicState::Established | EpistemicState::Proven
+        )
+    {
         return Err(ContractError::SyntheticCannotBeAuthorized);
     }
     if b.evidence_class == EvidenceClass::FieldProbe
@@ -239,7 +246,16 @@ pub fn validate_reconciliation(
     if check_fork(frame).is_ok() {
         return Err(ContractError::HashMismatch);
     }
-    if rec.epoch.0 < frame.epoch.0 || rec.reason != frame.reason {
+    // Wave91: bind to the divergence that actually exists, not a
+    // possibly mislabelled hash-class reason field. Hard reasons
+    // (lease/seal) remain authoritative as labelled.
+    let actual_reason = match frame.reason {
+        QuarantineReason::LeaseConflict | QuarantineReason::UnverifiedSeal => frame.reason,
+        _ if frame.expected_prev != frame.observed_prev => QuarantineReason::PrevHashMismatch,
+        _ if frame.local_head != frame.remote_head => QuarantineReason::DivergentMerkleRoot,
+        _ => frame.reason,
+    };
+    if rec.epoch.0 < frame.epoch.0 || rec.reason != actual_reason {
         return Err(ContractError::HashMismatch);
     }
     if rec.prev_hash != frame.local_head
@@ -268,10 +284,13 @@ pub fn validate_merge(
     validate_binding(incoming, false)?;
     // Wave59: Proven -> Established is a downgrade, and losing
     // ExhibitAnchor class at any state is a downgrade.
+    // Wave91: Authorized ranked 0, so Authorized -> Claimed/Unknown/
+    // Disproven merges escaped the downgrade guard.
     fn rank(s: EpistemicState) -> u8 {
         match s {
-            EpistemicState::Proven => 2,
-            EpistemicState::Established => 1,
+            EpistemicState::Proven => 3,
+            EpistemicState::Established => 2,
+            EpistemicState::Authorized => 1,
             _ => 0,
         }
     }
@@ -283,6 +302,11 @@ pub fn validate_merge(
     }
     if incoming.world_hash != existing.world_hash || incoming.profile_id != existing.profile_id {
         return Err(ContractError::HashMismatch); // cross-world/profile merge
+    }
+    // Wave91: fingerprint drift inside a continuity-checked merge is
+    // identity substitution for the same world/profile.
+    if incoming.fingerprint_hash != existing.fingerprint_hash {
+        return Err(ContractError::HashMismatch);
     }
     if incoming.epoch.0 < existing.epoch.0 {
         return Err(ContractError::HashMismatch); // epoch rollback
@@ -354,14 +378,10 @@ pub fn sha256(data: &[u8]) -> Digest32 {
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
         0x5be0cd19,
     ];
-    let bitlen = (data.len() as u64).wrapping_mul(8);
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bitlen.to_be_bytes());
-    for chunk in msg.as_chunks::<64>().0 {
+    // Wave91: process the message in place — the previous form copied
+    // the whole input (plus padding) before hashing. Only the final
+    // one or two padding blocks are materialized.
+    fn compress(h: &mut [u32; 8], chunk: &[u8; 64]) {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -404,6 +424,22 @@ pub fn sha256(data: &[u8]) -> Digest32 {
         for (i, v) in [a, b, c, d, e, f, g, hh].iter().enumerate() {
             h[i] = h[i].wrapping_add(*v);
         }
+    }
+    let bitlen = (data.len() as u64).wrapping_mul(8);
+    let (blocks, tail) = data.as_chunks::<64>();
+    for chunk in blocks {
+        compress(&mut h, chunk);
+    }
+    // Padding: 0x80, zeros to offset 56, then the 64-bit bit length;
+    // a tail of 56..=63 bytes needs a second block.
+    let mut pad = [0u8; 128];
+    pad[..tail.len()].copy_from_slice(tail);
+    pad[tail.len()] = 0x80;
+    let pad_len = if tail.len() < 56 { 64 } else { 128 };
+    pad[pad_len - 8..pad_len].copy_from_slice(&bitlen.to_be_bytes());
+    let (pad_blocks, _) = pad[..pad_len].as_chunks::<64>();
+    for chunk in pad_blocks {
+        compress(&mut h, chunk);
     }
     let mut out = [0u8; 32];
     for i in 0..8 {
