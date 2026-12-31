@@ -13,11 +13,32 @@ use std::sync::Arc;
 fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
+
+/// Wave99: bounded/masked error echo.
+fn echo(s: &str) -> String {
+    s.chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+            {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
 use std::collections::BTreeMap;
 fn nums(v: &Value, key: &str) -> Result<Vec<f64>, OrganelleError> {
     let a = v
         .as_array()
         .ok_or_else(|| err(format!("{key}: array of numbers required")))?;
+    // Wave99: cap before conversion (detect/histogram cap at 1000000).
+    if a.len() > 1_000_000 {
+        return Err(err(format!("{key}: capped at 1000000")));
+    }
     a.iter()
         .map(|x| {
             // Integers beyond 2^53 round through f64; distinct values
@@ -38,6 +59,24 @@ fn nums(v: &Value, key: &str) -> Result<Vec<f64>, OrganelleError> {
         })
         .collect()
 }
+/// Wave99: scalar read with the exact-integer bound array elements
+/// already had (integers beyond 2^53 rounded silently via as_f64).
+fn scalar(input: &Value, key: &str) -> Result<f64, OrganelleError> {
+    if let Some(u) = input[key].as_u64() {
+        if u > (1u64 << 53) {
+            return Err(err("integer beyond exact f64 range"));
+        }
+    }
+    if let Some(i) = input[key].as_i64() {
+        if i.unsigned_abs() > (1u64 << 53) {
+            return Err(err("integer beyond exact f64 range"));
+        }
+    }
+    input[key]
+        .as_f64()
+        .filter(|f| f.is_finite())
+        .ok_or_else(|| err(format!("{key} required (finite number)")))
+}
 /// Dominant period = modal inter-arrival diff (ties: smallest diff);
 /// regularity = fraction of diffs within `tol` of it (relative if tol<1? no:
 /// absolute, caller-owned — no hidden policy).
@@ -46,7 +85,7 @@ fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .as_object()
         .ok_or_else(|| err("object input required"))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
-        return Err(err(format!("unknown field {k}")));
+        return Err(err(format!("unknown field {}", echo(k))));
     }
     Ok(())
 }
@@ -157,21 +196,18 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             check_keys(input, &["timestamps", "tolerance"])?;
             // Scalar parsed first (wave66): mistyped tolerance must not
             // be masked by timestamps shape errors.
-            let tol = input["tolerance"]
-                .as_f64()
-                .filter(|f| f.is_finite())
-                .ok_or_else(|| err("tolerance required (finite number)"))?;
+            let tol = scalar(input, "tolerance")?;
             detect(&nums(&input["timestamps"], "timestamps")?, tol)
         }
         "histogram" => {
             check_keys(input, &["values", "bin_width"])?;
-            let width = input["bin_width"]
-                .as_f64()
-                .filter(|f| f.is_finite())
-                .ok_or_else(|| err("bin_width required (finite number)"))?;
+            let width = scalar(input, "bin_width")?;
             histogram(&nums(&input["values"], "values")?, width)
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -179,8 +215,8 @@ pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "periodicity".to_string(), codon: "cy".to_string(),
         version: "1.0.0".to_string(), description: "Periodicity detection: inter-arrival histogram, dominant period, regularity (open-sable.periodicity-detection)".to_string(),
-        contracts: vec![Contract { op: "detect".to_string(), description: "dominant period + regularity from timestamps".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["timestamps","tolerance"],"properties":{"timestamps":{"type":"array","items":{"type":"number"},"maxItems":1000000},"tolerance":{"type":"number","minimum":0}}}), mutation_class: None, required_capability: None },
-            Contract { op: "histogram".to_string(), description: "fixed-width value histogram".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["values","bin_width"],"properties":{"values":{"type":"array","items":{"type":"number"},"maxItems":1000000},"bin_width":{"type":"number","minimum":0}}}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "detect".to_string(), description: "dominant period + regularity from timestamps".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["timestamps","tolerance"],"properties":{"timestamps":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":1000000},"tolerance":{"type":"number","minimum":0}}}), mutation_class: None, required_capability: None },
+            Contract { op: "histogram".to_string(), description: "fixed-width value histogram".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["values","bin_width"],"properties":{"values":{"type":"array","items":{"type":"number"},"minItems":1,"maxItems":1000000},"bin_width":{"type":"number","minimum":0}}}), mutation_class: None, required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly, declared_valence: Valence::Proven, required_capability: None, granted_capabilities: vec![] },
         transports: Transport::all().to_vec(),
         receipt_policy: ReceiptPolicy { content_addressed: true, algorithm: RECEIPT_ALGORITHM.into(), chain: true },

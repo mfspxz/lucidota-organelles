@@ -1,48 +1,117 @@
 {
-  "schema_version": "1",
-  "name": "label-foundry",
-  "codon": "lf",
-  "version": "1.0.0",
-  "description": "Reference label foundry organelle (ALGOS label_foundry.py port)",
-  "contracts": [
-    {
-      "op": "aggregate",
-      "description": "Majority-vote weak-supervision aggregation",
-      "input_schema": {
-        "required": [
-          "batches"
-        ],
-        "type": "object"
-      }
+    "authority": {
+        "declared_valence": "proven",
+        "granted_capabilities": [],
+        "mutation_class": "read_only",
+        "required_capability": null
     },
-    {
-      "op": "errors",
-      "description": "Find label errors by model probability",
-      "input_schema": {
-        "required": [
-          "docs",
-          "given",
-          "probs"
-        ],
-        "type": "object"
-      }
-    }
-  ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
-  },
-  "transports": [
-    "native",
-    "unix_socket",
-    "mcp",
-    "rest"
-  ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+    "codon": "lf",
+    "contracts": [
+        {
+            "description": "Majority-vote weak-supervision aggregation",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "batches": {
+                        "items": {
+                            "items": {
+                                "properties": {
+                                    "doc_id": {
+                                        "maxLength": 4096,
+                                        "minLength": 1,
+                                        "type": "string"
+                                    },
+                                    "label": {
+                                        "maximum": 1,
+                                        "minimum": -1,
+                                        "type": "integer"
+                                    }
+                                },
+                                "required": [
+                                    "doc_id",
+                                    "label"
+                                ],
+                                "type": "object"
+                            },
+                            "type": "array"
+                        },
+                        "maxItems": 100000,
+                        "type": "array"
+                    }
+                },
+                "required": [
+                    "batches"
+                ],
+                "type": "object"
+            },
+            "op": "aggregate"
+        },
+        {
+            "description": "Find label errors by model probability",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "docs": {
+                        "items": {
+                            "properties": {
+                                "id": {
+                                    "maxLength": 4096,
+                                    "minLength": 1,
+                                    "type": "string"
+                                }
+                            },
+                            "type": "object"
+                        },
+                        "maxItems": 100000,
+                        "type": "array"
+                    },
+                    "given": {
+                        "items": {
+                            "maximum": 1,
+                            "minimum": 0,
+                            "type": "integer"
+                        },
+                        "maxItems": 100000,
+                        "type": "array"
+                    },
+                    "probs": {
+                        "items": {
+                            "maximum": 1,
+                            "minimum": 0,
+                            "type": "number"
+                        },
+                        "maxItems": 100000,
+                        "type": "array"
+                    },
+                    "threshold": {
+                        "maximum": 1,
+                        "minimum": 0,
+                        "type": "number"
+                    }
+                },
+                "required": [
+                    "docs",
+                    "given",
+                    "probs"
+                ],
+                "type": "object"
+            },
+            "op": "errors"
+        }
+    ],
+    "description": "Reference label foundry organelle (ALGOS label_foundry.py port)",
+    "name": "label-foundry",
+    "receipt_policy": {
+        "algorithm": "sha256",
+        "chain": true,
+        "content_addressed": true
+    },
+    "schema_version": "1",
+    "transports": [
+        "native",
+        "unix_socket",
+        "mcp",
+        "rest"
+    ],
+    "version": "1.0.0"
 }

@@ -1,59 +1,129 @@
 {
- "authority": {
-  "declared_valence": "proven",
-  "granted_capabilities": [],
-  "mutation_class": "read_only",
-  "required_capability": null
- },
- "codon": "vo",
- "contracts": [
-  {
-   "description": "Euclidean distance between two points",
-   "input_schema": {
-    "required": [
-     "a",
-     "b"
+    "authority": {
+        "declared_valence": "proven",
+        "granted_capabilities": [],
+        "mutation_class": "read_only",
+        "required_capability": null
+    },
+    "codon": "vo",
+    "contracts": [
+        {
+            "description": "Euclidean distance between two points",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "a": {
+                        "items": {
+                            "type": "number"
+                        },
+                        "maxItems": 2,
+                        "minItems": 2,
+                        "type": "array"
+                    },
+                    "b": {
+                        "items": {
+                            "type": "number"
+                        },
+                        "maxItems": 2,
+                        "minItems": 2,
+                        "type": "array"
+                    }
+                },
+                "required": [
+                    "a",
+                    "b"
+                ],
+                "type": "object"
+            },
+            "op": "distance"
+        },
+        {
+            "description": "Index of nearest seed (ties by index)",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "point": {
+                        "items": {
+                            "type": "number"
+                        },
+                        "maxItems": 2,
+                        "minItems": 2,
+                        "type": "array"
+                    },
+                    "seeds": {
+                        "items": {
+                            "items": {
+                                "type": "number"
+                            },
+                            "maxItems": 2,
+                            "minItems": 2,
+                            "type": "array"
+                        },
+                        "maxItems": 100000,
+                        "minItems": 1,
+                        "type": "array"
+                    }
+                },
+                "required": [
+                    "point",
+                    "seeds"
+                ],
+                "type": "object"
+            },
+            "op": "nearest"
+        },
+        {
+            "description": "Group points by nearest seed index",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "points": {
+                        "items": {
+                            "items": {
+                                "type": "number"
+                            },
+                            "maxItems": 2,
+                            "minItems": 2,
+                            "type": "array"
+                        },
+                        "maxItems": 100000,
+                        "type": "array"
+                    },
+                    "seeds": {
+                        "items": {
+                            "items": {
+                                "type": "number"
+                            },
+                            "maxItems": 2,
+                            "minItems": 2,
+                            "type": "array"
+                        },
+                        "maxItems": 100000,
+                        "type": "array"
+                    }
+                },
+                "required": [
+                    "points",
+                    "seeds"
+                ],
+                "type": "object"
+            },
+            "op": "assign"
+        }
     ],
-    "type": "object"
-   },
-   "op": "distance"
-  },
-  {
-   "description": "Index of nearest seed (ties by index)",
-   "input_schema": {
-    "required": [
-     "point",
-     "seeds"
+    "description": "Reference Voronoi assignment organelle (ALGOS voronoi_partition.py port)",
+    "name": "voronoi",
+    "receipt_policy": {
+        "algorithm": "sha256",
+        "chain": true,
+        "content_addressed": true
+    },
+    "schema_version": "1",
+    "transports": [
+        "native",
+        "unix_socket",
+        "mcp",
+        "rest"
     ],
-    "type": "object"
-   },
-   "op": "nearest"
-  },
-  {
-   "description": "Group points by nearest seed index",
-   "input_schema": {
-    "required": [
-     "points",
-     "seeds"
-    ],
-    "type": "object"
-   },
-   "op": "assign"
-  }
- ],
- "description": "Reference Voronoi assignment organelle (ALGOS voronoi_partition.py port)",
- "name": "voronoi",
- "receipt_policy": {
-  "algorithm": "sha256",
-  "chain": true,
-  "content_addressed": true
- },
- "schema_version": "1",
- "transports": [
-  "native",
-  "unix_socket",
-  "mcp",
-  "rest"
- ],
- "version": "1.0.0"
+    "version": "1.0.0"
 }

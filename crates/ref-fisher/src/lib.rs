@@ -13,6 +13,23 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave99: bounded/masked error echo.
+fn echo(s: &str) -> String {
+    s.chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+            {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -78,7 +95,7 @@ fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .as_object()
         .ok_or_else(|| err("object input required"))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
-        return Err(err(format!("unknown field {k}")));
+        return Err(err(format!("unknown field {}", echo(k))));
     }
     Ok(())
 }
@@ -143,14 +160,20 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "best_angle" => {
             check_keys(input, &["candidates", "center", "width"])?;
-            let cands = f64_list(&input["candidates"])?;
-            if cands.len() > 100_000 {
+            // Wave99: scalars parsed first (mistyped center/width must
+            // not be masked by candidate errors) and cap checked before
+            // converting candidates.
+            let (center, width) = (num(input, "center")?, num(input, "width")?);
+            let cands_arr = input["candidates"]
+                .as_array()
+                .ok_or_else(|| err("number array required"))?;
+            if cands_arr.len() > 100_000 {
                 return Err(err("candidates out of range"));
             }
-            if cands.is_empty() {
+            if cands_arr.is_empty() {
                 return Err(err("candidates required"));
             }
-            let (center, width) = (num(input, "center")?, num(input, "width")?);
+            let cands = f64_list(&input["candidates"])?;
             let mut best = cands[0];
             let mut best_key = (
                 fisher_score(best, center, width, 1e-12)?,
@@ -171,7 +194,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "score": best_key.0}),
             )
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -187,21 +213,21 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "beam".to_string(),
                 description: "Gaussian beam intensity".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["theta","center","width"],"properties":{"theta":{"type":"number"},"center":{"type":"number"},"width":{"type":"number"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["theta","center","width"],"properties":{"theta":{"type":"number"},"center":{"type":"number"},"width":{"type":"number","minimum":0}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "score".to_string(),
                 description: "Fisher score".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["theta","center","width"],"properties":{"theta":{"type":"number"},"center":{"type":"number"},"width":{"type":"number"},"eps":{"type":"number","minimum":0,"maximum":1}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["theta","center","width"],"properties":{"theta":{"type":"number"},"center":{"type":"number"},"width":{"type":"number","minimum":0},"eps":{"type":"number","minimum":0,"maximum":1}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "best_angle".to_string(),
                 description: "Candidate maximizing Fisher score".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["candidates","center","width"],"properties":{"candidates":{"type":"array","maxItems":100000,"items":{"type":"number"}},"center":{"type":"number"},"width":{"type":"number"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["candidates","center","width"],"properties":{"candidates":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}},"center":{"type":"number"},"width":{"type":"number","minimum":0}}}),
                 mutation_class: None,
                 required_capability: None,
             },

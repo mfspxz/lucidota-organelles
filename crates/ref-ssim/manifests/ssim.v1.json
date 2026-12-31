@@ -1,37 +1,68 @@
 {
- "authority": {
-  "declared_valence": "proven",
-  "granted_capabilities": [],
-  "mutation_class": "read_only",
-  "required_capability": null
- },
- "codon": "si",
- "contracts": [
-  {
-   "description": "Structural similarity of equal-length samples",
-   "input_schema": {
-    "required": [
-     "x",
-     "y"
+    "authority": {
+        "declared_valence": "proven",
+        "granted_capabilities": [],
+        "mutation_class": "read_only",
+        "required_capability": null
+    },
+    "codon": "si",
+    "contracts": [
+        {
+            "description": "Structural similarity of equal-length samples",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "dynamic_range": {
+                        "minimum": 0,
+                        "type": "number"
+                    },
+                    "k1": {
+                        "minimum": 0,
+                        "type": "number"
+                    },
+                    "k2": {
+                        "minimum": 0,
+                        "type": "number"
+                    },
+                    "x": {
+                        "items": {
+                            "type": "number"
+                        },
+                        "maxItems": 1000000,
+                        "minItems": 1,
+                        "type": "array"
+                    },
+                    "y": {
+                        "items": {
+                            "type": "number"
+                        },
+                        "maxItems": 1000000,
+                        "minItems": 1,
+                        "type": "array"
+                    }
+                },
+                "required": [
+                    "x",
+                    "y"
+                ],
+                "type": "object"
+            },
+            "op": "ssim"
+        }
     ],
-    "type": "object"
-   },
-   "op": "ssim"
-  }
- ],
- "description": "Reference SSIM organelle (ALGOS ssim.py port)",
- "name": "ssim",
- "receipt_policy": {
-  "algorithm": "sha256",
-  "chain": true,
-  "content_addressed": true
- },
- "schema_version": "1",
- "transports": [
-  "native",
-  "unix_socket",
-  "mcp",
-  "rest"
- ],
- "version": "1.0.0"
+    "description": "Reference SSIM organelle (ALGOS ssim.py port)",
+    "name": "ssim",
+    "receipt_policy": {
+        "algorithm": "sha256",
+        "chain": true,
+        "content_addressed": true
+    },
+    "schema_version": "1",
+    "transports": [
+        "native",
+        "unix_socket",
+        "mcp",
+        "rest"
+    ],
+    "version": "1.0.0"
 }

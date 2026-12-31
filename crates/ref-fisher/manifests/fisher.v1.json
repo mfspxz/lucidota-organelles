@@ -1,62 +1,111 @@
 {
-  "schema_version": "1",
-  "name": "fisher",
-  "codon": "fi",
-  "version": "1.0.0",
-  "description": "Reference Fisher localization organelle (ALGOS fisher_localization.py port)",
-  "contracts": [
-    {
-      "op": "beam",
-      "description": "Gaussian beam intensity",
-      "input_schema": {
-        "required": [
-          "theta",
-          "center",
-          "width"
-        ],
-        "type": "object"
-      }
+    "authority": {
+        "declared_valence": "proven",
+        "granted_capabilities": [],
+        "mutation_class": "read_only",
+        "required_capability": null
     },
-    {
-      "op": "score",
-      "description": "Fisher score",
-      "input_schema": {
-        "required": [
-          "theta",
-          "center",
-          "width"
-        ],
-        "type": "object"
-      }
+    "codon": "fi",
+    "contracts": [
+        {
+            "description": "Gaussian beam intensity",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "center": {
+                        "type": "number"
+                    },
+                    "theta": {
+                        "type": "number"
+                    },
+                    "width": {
+                        "minimum": 0,
+                        "type": "number"
+                    }
+                },
+                "required": [
+                    "theta",
+                    "center",
+                    "width"
+                ],
+                "type": "object"
+            },
+            "op": "beam"
+        },
+        {
+            "description": "Fisher score",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "center": {
+                        "type": "number"
+                    },
+                    "eps": {
+                        "maximum": 1,
+                        "minimum": 0,
+                        "type": "number"
+                    },
+                    "theta": {
+                        "type": "number"
+                    },
+                    "width": {
+                        "minimum": 0,
+                        "type": "number"
+                    }
+                },
+                "required": [
+                    "theta",
+                    "center",
+                    "width"
+                ],
+                "type": "object"
+            },
+            "op": "score"
+        },
+        {
+            "description": "Candidate maximizing Fisher score",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "candidates": {
+                        "items": {
+                            "type": "number"
+                        },
+                        "maxItems": 100000,
+                        "minItems": 1,
+                        "type": "array"
+                    },
+                    "center": {
+                        "type": "number"
+                    },
+                    "width": {
+                        "minimum": 0,
+                        "type": "number"
+                    }
+                },
+                "required": [
+                    "candidates",
+                    "center",
+                    "width"
+                ],
+                "type": "object"
+            },
+            "op": "best_angle"
+        }
+    ],
+    "description": "Reference Fisher localization organelle (ALGOS fisher_localization.py port)",
+    "name": "fisher",
+    "receipt_policy": {
+        "algorithm": "sha256",
+        "chain": true,
+        "content_addressed": true
     },
-    {
-      "op": "best_angle",
-      "description": "Candidate maximizing Fisher score",
-      "input_schema": {
-        "required": [
-          "candidates",
-          "center",
-          "width"
-        ],
-        "type": "object"
-      }
-    }
-  ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
-  },
-  "transports": [
-    "native",
-    "unix_socket",
-    "mcp",
-    "rest"
-  ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+    "schema_version": "1",
+    "transports": [
+        "native",
+        "unix_socket",
+        "mcp",
+        "rest"
+    ],
+    "version": "1.0.0"
 }

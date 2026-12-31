@@ -1,1 +1,78 @@
-{"schema_version":"1","name":"periodicity","codon":"cy","version":"1.0.0","description":"Periodicity detection: inter-arrival histogram, dominant period, regularity (open-sable.periodicity-detection)","contracts":[{"op":"detect","description":"dominant period + regularity from timestamps","input_schema":{"type":"object"}},{"op":"histogram","description":"fixed-width value histogram","input_schema":{"type":"object"}}],"authority":{"mutation_class":"read_only","declared_valence":"proven","required_capability":null,"granted_capabilities":[]},"transports":["native","unix_socket","mcp","rest"],"receipt_policy":{"content_addressed":true,"algorithm":"sha256","chain":true}}
+{
+    "authority": {
+        "declared_valence": "proven",
+        "granted_capabilities": [],
+        "mutation_class": "read_only",
+        "required_capability": null
+    },
+    "codon": "cy",
+    "contracts": [
+        {
+            "description": "dominant period + regularity from timestamps",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "timestamps": {
+                        "items": {
+                            "type": "number"
+                        },
+                        "maxItems": 1000000,
+                        "minItems": 3,
+                        "type": "array"
+                    },
+                    "tolerance": {
+                        "minimum": 0,
+                        "type": "number"
+                    }
+                },
+                "required": [
+                    "timestamps",
+                    "tolerance"
+                ],
+                "type": "object"
+            },
+            "op": "detect"
+        },
+        {
+            "description": "fixed-width value histogram",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "bin_width": {
+                        "minimum": 0,
+                        "type": "number"
+                    },
+                    "values": {
+                        "items": {
+                            "type": "number"
+                        },
+                        "maxItems": 1000000,
+                        "minItems": 1,
+                        "type": "array"
+                    }
+                },
+                "required": [
+                    "values",
+                    "bin_width"
+                ],
+                "type": "object"
+            },
+            "op": "histogram"
+        }
+    ],
+    "description": "Periodicity detection: inter-arrival histogram, dominant period, regularity (open-sable.periodicity-detection)",
+    "name": "periodicity",
+    "receipt_policy": {
+        "algorithm": "sha256",
+        "chain": true,
+        "content_addressed": true
+    },
+    "schema_version": "1",
+    "transports": [
+        "native",
+        "unix_socket",
+        "mcp",
+        "rest"
+    ],
+    "version": "1.0.0"
+}

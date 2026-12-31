@@ -13,6 +13,23 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave99: bounded/masked error echo.
+fn echo(s: &str) -> String {
+    s.chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+            {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -49,12 +66,24 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     Ok((a[0], a[1]))
 }
 
+/// Wave99: canonical identity (non-blank, unpadded, <=4096 chars, no
+/// control/invisible/bidi characters minting lookalikes).
+fn canonical_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.trim() == s
+        && s.chars().count() <= 4096
+        && !s.chars().any(|c| {
+            c.is_control()
+                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+        })
+}
 fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
         .ok_or_else(|| err("object input required"))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
-        return Err(err(format!("unknown field {k}")));
+        return Err(err(format!("unknown field {}", echo(k))));
     }
     Ok(())
 }
@@ -67,10 +96,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let mut index: std::collections::HashMap<String, usize> =
                 std::collections::HashMap::new();
             let mut total = 0usize;
-            for batch in input["batches"]
+            let batches = input["batches"]
                 .as_array()
-                .ok_or_else(|| err("batches array required"))?
-            {
+                .ok_or_else(|| err("batches array required"))?;
+            // Wave99: outer batches array was unbounded iteration even
+            // though total records were capped.
+            if batches.len() > 100_000 {
+                return Err(err("batches capped at 100000"));
+            }
+            for batch in batches {
                 for r in batch
                     .as_array()
                     .ok_or_else(|| err("batch arrays required"))?
@@ -91,9 +125,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     let doc = r["doc_id"]
                         .as_str()
                         // Padded identities split votes from the unpadded
-                        // doc (wave66, as bayes-claim); refuse them.
-                        .filter(|s| !s.is_empty() && s.trim() == *s)
-                        .ok_or_else(|| err("doc_id required (non-empty unpadded string)"))?
+                        // doc (wave66); wave99 also refuses invisible/
+                        // bidi/unbounded lookalikes.
+                        .filter(|s| canonical_id(s))
+                        .ok_or_else(|| err("doc_id required (canonical identity)"))?
                         .to_string();
                     if label == 0 || label == 1 {
                         // Indexed lookup: first-seen order preserved,
@@ -130,13 +165,18 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let given = input["given"]
                 .as_array()
                 .ok_or_else(|| err("given array required"))?;
-            let probs = f64_list(&input["probs"])?;
-            if docs.len() != given.len() || given.len() != probs.len() {
+            // Wave99: length/cap checks before converting probs (was
+            // unbounded conversion ahead of the cap).
+            let probs_arr = input["probs"]
+                .as_array()
+                .ok_or_else(|| err("number array required"))?;
+            if docs.len() != given.len() || given.len() != probs_arr.len() {
                 return Err(err("length mismatch"));
             }
             if docs.len() > 100_000 {
                 return Err(err("docs capped at 100000"));
             }
+            let probs = f64_list(&input["probs"])?;
             let mut errs: Vec<Value> = Vec::new();
             for (i, (doc, (g, p))) in docs.iter().zip(given.iter().zip(&probs)).enumerate() {
                 if !doc.is_object() {
@@ -153,7 +193,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 // count of errors found so far.
                 let id = match doc.get("id") {
                     None => i.to_string(),
-                    Some(Value::String(s)) if !s.is_empty() && s.trim() == s.as_str() => s.clone(),
+                    Some(Value::String(s)) if canonical_id(s) => s.clone(),
                     Some(_) => {
                         return Err(err("doc id must be a non-empty string"));
                     }
@@ -173,7 +213,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             });
             Ok(serde_json::json!({"errors": errs}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -188,14 +231,14 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "aggregate".to_string(),
                 description: "Majority-vote weak-supervision aggregation".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["batches"],"properties":{"batches":{"type":"array","items":{"type":"array","items":{"type":"object"}}}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["batches"],"properties":{"batches":{"type":"array","maxItems":100000,"items":{"type":"array","items":{"type":"object","required":["doc_id","label"],"properties":{"doc_id":{"type":"string","minLength":1,"maxLength":4096},"label":{"type":"integer","minimum":-1,"maximum":1}}}}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "errors".to_string(),
                 description: "Find label errors by model probability".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["docs","given","probs"],"properties":{"docs":{"type":"array","items":{"type":"object"},"maxItems":100000},"given":{"type":"array","items":{"type":"integer"},"maxItems":100000},"probs":{"type":"array","items":{"type":"number"},"maxItems":100000},"threshold":{"type":"number","minimum":0,"maximum":1}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["docs","given","probs"],"properties":{"docs":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string","minLength":1,"maxLength":4096}}},"maxItems":100000},"given":{"type":"array","items":{"type":"integer","minimum":0,"maximum":1},"maxItems":100000},"probs":{"type":"array","items":{"type":"number","minimum":0,"maximum":1},"maxItems":100000},"threshold":{"type":"number","minimum":0,"maximum":1}}}),
                 mutation_class: None,
                 required_capability: None,
             },

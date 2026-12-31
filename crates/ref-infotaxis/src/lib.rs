@@ -13,11 +13,30 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave99: bounded/masked error echo.
+fn echo(s: &str) -> String {
+    s.chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+            {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("number array required"))?
-        .iter()
+    let arr = v.as_array().ok_or_else(|| err("number array required"))?;
+    if arr.len() > 1_000_000 {
+        return Err(err("number array capped at 1000000"));
+    }
+    arr.iter()
         .map(|x| {
             // Integers beyond 2^53 round through f64; distinct values
             // looked identical. Reject (wave65, as ssim/auc/gini).
@@ -61,12 +80,24 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     Ok((a[0], a[1]))
 }
 
+/// Wave99: canonical identity (non-blank, unpadded, <=4096 chars, no
+/// control/invisible/bidi characters minting lookalikes).
+fn canonical_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.trim() == s
+        && s.chars().count() <= 4096
+        && !s.chars().any(|c| {
+            c.is_control()
+                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+        })
+}
 fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
         .ok_or_else(|| err("object input required"))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
-        return Err(err(format!("unknown field {k}")));
+        return Err(err(format!("unknown field {}", echo(k))));
     }
     Ok(())
 }
@@ -129,15 +160,26 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 return Err(err("actions out of range"));
             }
             let mut best: Option<(f64, String)> = None;
+            // Wave99: total state elements across actions are the work;
+            // per-action caps alone left it unbounded.
+            let mut total_elems = 0usize;
             for (name, spec) in actions {
-                if name.trim().is_empty() {
-                    return Err(err("action name required"));
+                if !canonical_id(name) {
+                    return Err(err("action name must be canonical identity"));
                 }
                 let a = spec
                     .as_array()
                     .ok_or_else(|| err("action [p_hit,hit,miss] required"))?;
                 if a.len() != 3 {
                     return Err(err("action [p_hit,hit,miss] required"));
+                }
+                let elems =
+                    a[1].as_array().map_or(0, |s| s.len()) + a[2].as_array().map_or(0, |s| s.len());
+                total_elems = total_elems.saturating_add(elems);
+                if total_elems > 1_000_000 {
+                    return Err(err(
+                        "best_action: work budget total state elements at most 1000000 exceeded",
+                    ));
                 }
                 let p = a[0]
                     .as_f64()
@@ -152,7 +194,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let (e, name) = best.unwrap();
             Ok(serde_json::json!({"action": name, "expected_entropy": e}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -167,21 +212,21 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "entropy".to_string(),
                 description: "Normalized Shannon entropy (nats)".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["probabilities"],"properties":{"probabilities":{"type":"array","maxItems":1000000,"items":{"type":"number"}},"eps":{"type":"number","minimum":0,"maximum":1}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["probabilities"],"properties":{"probabilities":{"type":"array","minItems":1,"maxItems":1000000,"items":{"type":"number","minimum":0}},"eps":{"type":"number","minimum":0,"maximum":1}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "expected".to_string(),
                 description: "Expected entropy under hit/miss".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["p_hit","hit_state","miss_state"],"properties":{"p_hit":{"type":"number","minimum":0,"maximum":1},"hit_state":{"type":"array","maxItems":1000000,"items":{"type":"number"}},"miss_state":{"type":"array","maxItems":1000000,"items":{"type":"number"}}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["p_hit","hit_state","miss_state"],"properties":{"p_hit":{"type":"number","minimum":0,"maximum":1},"hit_state":{"type":"array","minItems":1,"maxItems":1000000,"items":{"type":"number","minimum":0}},"miss_state":{"type":"array","minItems":1,"maxItems":1000000,"items":{"type":"number","minimum":0}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "best_action".to_string(),
                 description: "Action minimizing expected entropy".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["actions"],"properties":{"actions":{"type":"object"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["actions"],"properties":{"actions":{"type":"object","additionalProperties":{"type":"array","minItems":3,"maxItems":3}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
