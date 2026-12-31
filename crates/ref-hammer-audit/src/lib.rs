@@ -13,22 +13,33 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
+/// Wave105: bounded/masked error echo.
+fn echo(s: &str) -> String {
+    s.chars().take(64).map(|c| {
+        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
+    }).collect()
+}
+#[allow(dead_code)]
+/// Wave105: canonical identity (<=4096 chars, no control/invisible/bidi).
+fn canonical(s: &str) -> bool {
+    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+}
+
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
         .ok_or_else(|| err("object input required"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
 }
 fn ident(s: &str) -> bool {
-    !s.trim().is_empty()
-        && s.trim() == s
-        && s.chars().count() <= 4096
-        && !s.chars().any(|c| c.is_control())
+    // Wave105: invisible/bidi lookalikes were distinct identities.
+    canonical(s)
 }
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
@@ -239,6 +250,21 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             let mut total = 0usize;
             let mut clean = 0usize;
+            // Wave105: total findings-text budget; findings are cloned
+            // into the receipt output.
+            let mut budget = 10_000_000usize;
+            for f in findings {
+                if let Some(vs) = f["violations"].as_array() {
+                    for v in vs {
+                        if let Some(d) = v["detail"].as_str() {
+                            budget = budget
+                                .checked_sub(d.len())
+                                .ok_or_else(|| err("findings: total text budget exceeded"))?;
+                        }
+                    }
+                }
+            }
+            let _ = budget;
             for f in findings {
                 let (n, verdict) = validate_finding(f).map_err(err)?;
                 if verdict == "PARSE_ERROR" {
@@ -265,6 +291,22 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "recent_filter" => {
             check_fields(input, &["changed", "existing", "max_files"])?;
             let max_files = opt_u64(input, "max_files", 20, 100_000)?;
+            // Wave105: total path-text budget on borrowed strings
+            // before str_list clones them.
+            {
+                let mut budget = 10_000_000usize;
+                for key in ["changed", "existing"] {
+                    if let Some(arr) = input[key].as_array() {
+                        for p in arr {
+                            if let Some(s) = p.as_str() {
+                                budget = budget
+                                    .checked_sub(s.len())
+                                    .ok_or_else(|| err("paths: total text budget exceeded"))?;
+                            }
+                        }
+                    }
+                }
+            }
             let existing = str_list(&input["existing"])?;
             let changed = str_list(&input["changed"])?;
             if existing.len() > 100_000 || changed.len() > 100_000 {
@@ -288,7 +330,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             targets.truncate(max_files);
             Ok(serde_json::json!({"targets": targets}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 pub fn manifest() -> OrganelleManifest {
@@ -304,7 +349,7 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "prompt".to_string(),
                 description: "Law auditor prompt for one script".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["path","content"],"additionalProperties":false,"properties":{"path":{"type":"string","maxLength":4096},"content":{"type":"string","maxLength":1000000},"max_chars":{"type":"integer","minimum":0,"maximum":1000000}}}),
+                input_schema: serde_json::json!({"type":"object","required":["path","content"],"additionalProperties":false,"properties":{"path":{"type":"string","minLength":1,"maxLength":4096},"content":{"type":"string","maxLength":1000000},"max_chars":{"type":"integer","minimum":0,"maximum":1000000,"default":6000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
@@ -318,14 +363,14 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "receipt".to_string(),
                 description: "Aggregate findings into audit receipt".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["findings","ts"],"additionalProperties":false,"properties":{"findings":{"type":"array","maxItems":100000},"ts":{"type":"string","maxLength":4096},"model":{"type":"string","maxLength":4096}}}),
+                input_schema: serde_json::json!({"type":"object","required":["findings","ts"],"additionalProperties":false,"properties":{"findings":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["violations","verdict"],"properties":{"violations":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["law","line","detail"],"properties":{"law":{"type":"string","maxLength":4096},"line":{"minimum":0},"detail":{"type":"string","minLength":1,"maxLength":4096}}}},"verdict":{"type":"string","maxLength":4096}}}},"ts":{"type":"string","minLength":1,"maxLength":4096},"model":{"type":"string","minLength":1,"maxLength":4096}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "recent_filter".to_string(),
                 description: "Filter changed paths to scripts/*.py existing".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["changed","existing"],"additionalProperties":false,"properties":{"changed":{"type":"array","maxItems":100000},"existing":{"type":"array","maxItems":100000},"max_files":{"type":"integer","minimum":0,"maximum":100000}}}),
+                input_schema: serde_json::json!({"type":"object","required":["changed","existing"],"additionalProperties":false,"properties":{"changed":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"existing":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"max_files":{"type":"integer","minimum":0,"maximum":100000,"default":20}}}),
                 mutation_class: None,
                 required_capability: None,
             },

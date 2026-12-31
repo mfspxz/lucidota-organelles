@@ -60,12 +60,25 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
     Ok((a[0], a[1]))
 }
 
+/// Wave105: bounded/masked error echo.
+fn echo(s: &str) -> String {
+    s.chars().take(64).map(|c| {
+        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
+    }).collect()
+}
+#[allow(dead_code)]
+/// Wave105: canonical identity (<=4096 chars, no control/invisible/bidi).
+fn canonical(s: &str) -> bool {
+    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+}
+
 fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
         .ok_or_else(|| err("object input required"))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
-        return Err(err(format!("unknown field {k}")));
+        return Err(err(format!("unknown field {}", echo(k))));
     }
     Ok(())
 }
@@ -144,7 +157,15 @@ fn scaled_power(x: &[f64], eps: f64) -> (f64, i32) {
 }
 
 pub fn predict(weights: &[f64], x: &[f64]) -> f64 {
-    weights.iter().zip(x).map(|(w, xi)| w * xi).sum()
+    // Wave105: exponent-aligned dot; the naive sum overflowed to
+    // inf-inf=NaN under cancelling extremes with a finite true sum.
+    let (m, e) = scaled_dot(weights, x);
+    let p = compose(m, e);
+    if p == 0.0 {
+        0.0
+    } else {
+        p
+    }
 }
 fn checked_predict(weights: &[f64], x: &[f64]) -> Result<f64, OrganelleError> {
     if weights.is_empty() || weights.len() != x.len() {
@@ -272,6 +293,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if samples.len() > 100_000 {
                 return Err(err("samples capped at 100000"));
             }
+            // Wave105: sample count and dimension were capped
+            // separately, total update work was not.
+            let mut budget = 10_000_000usize;
+            let work = samples.len().saturating_mul(weights.len());
+            if work > budget {
+                return Err(err("train total work budget exceeded"));
+            }
+            budget -= work;
+            let _ = budget;
             let mut w = weights;
             let mut errors = Vec::new();
             for s in samples {
@@ -288,7 +318,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"weights": w, "errors": errors,
                 "n_samples": samples.len()}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -304,21 +337,21 @@ pub fn manifest() -> OrganelleManifest {
                 op: "predict".to_string(),
                 description: "Dot product weights . x (equal non-zero lengths required)"
                     .to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["weights","x"],"additionalProperties":false,"properties":{"weights":{"type":"array","maxItems":1000000},"x":{"type":"array","maxItems":1000000}}}),
+                input_schema: serde_json::json!({"type":"object","required":["weights","x"],"additionalProperties":false,"properties":{"weights":{"type":"array","minItems":1,"maxItems":1000000,"items":{"type":"number"}},"x":{"type":"array","minItems":1,"maxItems":1000000,"items":{"type":"number"}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "update".to_string(),
                 description: "One NLMS update; returns next weights and error".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["weights","x","target"],"additionalProperties":false,"properties":{"weights":{"type":"array","maxItems":1000000},"x":{"type":"array","maxItems":1000000},"target":{"type":"number"},"mu":{"type":"number"},"eps":{"type":"number"}}}),
+                input_schema: serde_json::json!({"type":"object","required":["weights","x","target"],"additionalProperties":false,"properties":{"weights":{"type":"array","minItems":1,"maxItems":1000000,"items":{"type":"number"}},"x":{"type":"array","minItems":1,"maxItems":1000000,"items":{"type":"number"}},"target":{"type":"number"},"mu":{"type":"number","minimum":0,"maximum":2,"default":0.5},"eps":{"type":"number","minimum":0,"default":1e-9}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "train".to_string(),
                 description: "Iterated update over samples [[x, target], ...]".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["weights","samples"],"additionalProperties":false,"properties":{"weights":{"type":"array","maxItems":1000000},"samples":{"type":"array","maxItems":100000},"mu":{"type":"number"},"eps":{"type":"number"}}}),
+                input_schema: serde_json::json!({"type":"object","required":["weights","samples"],"additionalProperties":false,"properties":{"weights":{"type":"array","minItems":1,"maxItems":1000000,"items":{"type":"number"}},"samples":{"type":"array","maxItems":100000,"items":{"type":"array","minItems":2,"maxItems":2}},"mu":{"type":"number","minimum":0,"maximum":2,"default":0.5},"eps":{"type":"number","minimum":0,"default":1e-9}}}),
                 mutation_class: None,
                 required_capability: None,
             },

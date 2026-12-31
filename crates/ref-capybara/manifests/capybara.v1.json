@@ -1,71 +1,165 @@
 {
-  "schema_version": "1",
-  "name": "capybara",
-  "codon": "ca",
-  "version": "1.0.0",
-  "description": "Reference capybara optimization organelle (ALGOS capybara_optimization.py port)",
-  "contracts": [
-    {
-      "op": "social",
-      "description": "Social interaction step toward g_best",
-      "input_schema": {
-        "required": [
-          "x",
-          "g_best"
-        ],
-        "type": "object"
-      }
+ "authority": {
+  "declared_valence": "proven",
+  "granted_capabilities": [],
+  "mutation_class": "read_only",
+  "required_capability": null
+ },
+ "codon": "ca",
+ "contracts": [
+  {
+   "description": "Social interaction step toward g_best",
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "g_best": {
+      "items": {
+       "type": "number"
+      },
+      "maxItems": 100000,
+      "minItems": 1,
+      "type": "array"
+     },
+     "k": {
+      "default": 1,
+      "maximum": 2,
+      "minimum": 1,
+      "type": "integer"
+     },
+     "r1": {
+      "maximum": 1,
+      "minimum": 0,
+      "type": "number"
+     },
+     "seed": {
+      "type": "integer"
+     },
+     "x": {
+      "items": {
+       "type": "number"
+      },
+      "maxItems": 100000,
+      "minItems": 1,
+      "type": "array"
+     }
     },
-    {
-      "op": "evasion_delta",
-      "description": "Exponential evasion schedule",
-      "input_schema": {
-        "required": [
-          "t",
-          "t_max"
-        ],
-        "type": "object"
-      }
-    },
-    {
-      "op": "predator",
-      "description": "Predator evasion step",
-      "input_schema": {
-        "required": [
-          "x",
-          "delta"
-        ],
-        "type": "object"
-      }
-    },
-    {
-      "op": "clamp",
-      "description": "Clamp vector to [lower, upper]",
-      "input_schema": {
-        "required": [
-          "x",
-          "lower",
-          "upper"
-        ],
-        "type": "object"
-      }
-    }
-  ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+    "required": [
+     "x",
+     "g_best"
+    ],
+    "type": "object"
+   },
+   "op": "social"
   },
-  "transports": [
-    "native",
-    "unix_socket",
-    "mcp",
-    "rest"
-  ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
+  {
+   "description": "Exponential evasion schedule",
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "alpha": {
+      "default": 3.0,
+      "minimum": 0,
+      "type": "number"
+     },
+     "delta_max": {
+      "default": 1.0,
+      "minimum": 0,
+      "type": "number"
+     },
+     "t": {
+      "minimum": 0,
+      "type": "integer"
+     },
+     "t_max": {
+      "minimum": 1,
+      "type": "integer"
+     }
+    },
+    "required": [
+     "t",
+     "t_max"
+    ],
+    "type": "object"
+   },
+   "op": "evasion_delta"
+  },
+  {
+   "description": "Predator evasion step",
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "delta": {
+      "minimum": 0,
+      "type": "number"
+     },
+     "r2": {
+      "maximum": 1,
+      "minimum": 0,
+      "type": "number"
+     },
+     "seed": {
+      "type": "integer"
+     },
+     "x": {
+      "items": {
+       "type": "number"
+      },
+      "maxItems": 100000,
+      "minItems": 1,
+      "type": "array"
+     }
+    },
+    "required": [
+     "x",
+     "delta"
+    ],
+    "type": "object"
+   },
+   "op": "predator"
+  },
+  {
+   "description": "Clamp vector to [lower, upper]",
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "lower": {
+      "type": "number"
+     },
+     "upper": {
+      "type": "number"
+     },
+     "x": {
+      "items": {
+       "type": "number"
+      },
+      "maxItems": 100000,
+      "minItems": 1,
+      "type": "array"
+     }
+    },
+    "required": [
+     "x",
+     "lower",
+     "upper"
+    ],
+    "type": "object"
+   },
+   "op": "clamp"
   }
+ ],
+ "description": "Reference capybara optimization organelle (ALGOS capybara_optimization.py port)",
+ "name": "capybara",
+ "receipt_policy": {
+  "algorithm": "sha256",
+  "chain": true,
+  "content_addressed": true
+ },
+ "schema_version": "1",
+ "transports": [
+  "native",
+  "unix_socket",
+  "mcp",
+  "rest"
+ ],
+ "version": "1.0.0"
 }

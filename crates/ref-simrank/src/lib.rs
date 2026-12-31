@@ -19,13 +19,26 @@ fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
 
+/// Wave105: bounded/masked error echo.
+fn echo(s: &str) -> String {
+    s.chars().take(64).map(|c| {
+        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
+    }).collect()
+}
+#[allow(dead_code)]
+/// Wave105: canonical identity (<=4096 chars, no control/invisible/bidi).
+fn canonical(s: &str) -> bool {
+    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+}
+
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
         .ok_or_else(|| err("object input required"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -34,11 +47,10 @@ fn node(v: &Value, what: &str) -> Result<String, OrganelleError> {
     let s = v
         .as_str()
         .ok_or_else(|| err(format!("{what}: string required")))?;
-    if s.trim().is_empty() || s.trim() != s {
-        return Err(err(format!("{what}: non-blank unpadded required")));
-    }
-    if s.chars().count() > 4096 {
-        return Err(err(format!("{what}: too large")));
+    // Wave105: canonical identity; invisible/bidi lookalikes were
+    // distinct nodes beside the plain form.
+    if !canonical(s) {
+        return Err(err(format!("{what}: canonical identity required")));
     }
     Ok(s.to_string())
 }
@@ -54,6 +66,19 @@ fn parse_graph(input: &Value) -> Result<Graph, OrganelleError> {
     if edges.is_empty() || edges.len() > 100_000 {
         return Err(err("edges: 1..=100000 required"));
     }
+    // Wave105: total identity-text budget on borrowed strings before
+    // any cloning into the node/pair sets.
+    let mut budget = 10_000_000usize;
+    for e in edges {
+        for key in ["from", "to"] {
+            if let Some(s) = e[key].as_str() {
+                budget = budget
+                    .checked_sub(s.len())
+                    .ok_or_else(|| err("edges: total identity text budget exceeded"))?;
+            }
+        }
+    }
+    let _ = budget;
     let mut set: BTreeSet<String> = BTreeSet::new();
     if let Some(ns) = input.get("nodes") {
         let ns = ns.as_array().ok_or_else(|| err("nodes: array required"))?;
@@ -259,15 +284,18 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "similarity" => similarity(input),
         "topk" => topk(input),
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "simrank".to_string(), codon: "sp".to_string(),
         version: "1.0.0".to_string(), description: "SimRank structural-context similarity: exact fixed point over in-neighbourhoods, pair scores and top-k".to_string(),
-        contracts: vec![Contract { op: "similarity".to_string(), description: "SimRank pair similarities (all pairs or requested pairs) at decay C".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"edges":{"type":"array","maxItems":100000,"items":{"type":"object"}},"nodes":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}},"decay":{"type":"number","minimum":0,"maximum":1},"pairs":{"type":"array","maxItems":100000,"items":{"type":"object"}}},"required":["edges"]}), mutation_class: None, required_capability: None },
-            Contract { op: "topk".to_string(), description: "Top-k most SimRank-similar nodes to a query node".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"edges":{"type":"array","maxItems":100000,"items":{"type":"object"}},"nodes":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}},"decay":{"type":"number","minimum":0,"maximum":1},"node":{"type":"string","maxLength":4096},"k":{"type":"integer","minimum":1}},"required":["edges","node","k"]}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "similarity".to_string(), description: "SimRank pair similarities (all pairs or requested pairs) at decay C".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"edges":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["from","to"],"properties":{"from":{"type":"string","minLength":1,"maxLength":4096},"to":{"type":"string","minLength":1,"maxLength":4096}}}},"nodes":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"decay":{"type":"number","minimum":0,"maximum":1,"default":0.8},"pairs":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["a","b"],"properties":{"a":{"type":"string","minLength":1,"maxLength":4096},"b":{"type":"string","minLength":1,"maxLength":4096}}}}},"required":["edges"]}), mutation_class: None, required_capability: None },
+            Contract { op: "topk".to_string(), description: "Top-k most SimRank-similar nodes to a query node".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"edges":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["from","to"],"properties":{"from":{"type":"string","minLength":1,"maxLength":4096},"to":{"type":"string","minLength":1,"maxLength":4096}}}},"nodes":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"decay":{"type":"number","minimum":0,"maximum":1,"default":0.8},"node":{"type":"string","minLength":1,"maxLength":4096},"k":{"type":"integer","minimum":1}},"required":["edges","node","k"]}), mutation_class: None, required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly, declared_valence: Valence::Proven, required_capability: None, granted_capabilities: vec![] },
         transports: Transport::all().to_vec(),
         receipt_policy: ReceiptPolicy { content_addressed: true, algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },

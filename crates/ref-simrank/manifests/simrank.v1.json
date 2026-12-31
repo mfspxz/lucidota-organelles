@@ -1,1 +1,167 @@
-{"schema_version":"1","name":"simrank","codon":"sp","version":"1.0.0","description":"SimRank structural-context similarity: exact fixed point over in-neighbourhoods, pair scores and top-k","contracts":[{"op":"similarity","description":"SimRank pair similarities (all pairs or requested pairs) at decay C","input_schema":{"type":"object","required":["edges"]}},{"op":"topk","description":"Top-k most SimRank-similar nodes to a query node","input_schema":{"type":"object","required":["edges","node","k"]}}],"authority":{"mutation_class":"read_only","declared_valence":"proven","required_capability":null,"granted_capabilities":[]},"transports":["native","unix_socket","mcp","rest"],"receipt_policy":{"content_addressed":true,"algorithm":"sha256","chain":true}}
+{
+ "authority": {
+  "declared_valence": "proven",
+  "granted_capabilities": [],
+  "mutation_class": "read_only",
+  "required_capability": null
+ },
+ "codon": "sp",
+ "contracts": [
+  {
+   "description": "SimRank pair similarities (all pairs or requested pairs) at decay C",
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "decay": {
+      "default": 0.8,
+      "maximum": 1,
+      "minimum": 0,
+      "type": "number"
+     },
+     "edges": {
+      "items": {
+       "additionalProperties": false,
+       "properties": {
+        "from": {
+         "maxLength": 4096,
+         "minLength": 1,
+         "type": "string"
+        },
+        "to": {
+         "maxLength": 4096,
+         "minLength": 1,
+         "type": "string"
+        }
+       },
+       "required": [
+        "from",
+        "to"
+       ],
+       "type": "object"
+      },
+      "maxItems": 100000,
+      "minItems": 1,
+      "type": "array"
+     },
+     "nodes": {
+      "items": {
+       "maxLength": 4096,
+       "minLength": 1,
+       "type": "string"
+      },
+      "maxItems": 100000,
+      "type": "array"
+     },
+     "pairs": {
+      "items": {
+       "additionalProperties": false,
+       "properties": {
+        "a": {
+         "maxLength": 4096,
+         "minLength": 1,
+         "type": "string"
+        },
+        "b": {
+         "maxLength": 4096,
+         "minLength": 1,
+         "type": "string"
+        }
+       },
+       "required": [
+        "a",
+        "b"
+       ],
+       "type": "object"
+      },
+      "maxItems": 100000,
+      "type": "array"
+     }
+    },
+    "required": [
+     "edges"
+    ],
+    "type": "object"
+   },
+   "op": "similarity"
+  },
+  {
+   "description": "Top-k most SimRank-similar nodes to a query node",
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "decay": {
+      "default": 0.8,
+      "maximum": 1,
+      "minimum": 0,
+      "type": "number"
+     },
+     "edges": {
+      "items": {
+       "additionalProperties": false,
+       "properties": {
+        "from": {
+         "maxLength": 4096,
+         "minLength": 1,
+         "type": "string"
+        },
+        "to": {
+         "maxLength": 4096,
+         "minLength": 1,
+         "type": "string"
+        }
+       },
+       "required": [
+        "from",
+        "to"
+       ],
+       "type": "object"
+      },
+      "maxItems": 100000,
+      "minItems": 1,
+      "type": "array"
+     },
+     "k": {
+      "minimum": 1,
+      "type": "integer"
+     },
+     "node": {
+      "maxLength": 4096,
+      "minLength": 1,
+      "type": "string"
+     },
+     "nodes": {
+      "items": {
+       "maxLength": 4096,
+       "minLength": 1,
+       "type": "string"
+      },
+      "maxItems": 100000,
+      "type": "array"
+     }
+    },
+    "required": [
+     "edges",
+     "node",
+     "k"
+    ],
+    "type": "object"
+   },
+   "op": "topk"
+  }
+ ],
+ "description": "SimRank structural-context similarity: exact fixed point over in-neighbourhoods, pair scores and top-k",
+ "name": "simrank",
+ "receipt_policy": {
+  "algorithm": "sha256",
+  "chain": true,
+  "content_addressed": true
+ },
+ "schema_version": "1",
+ "transports": [
+  "native",
+  "unix_socket",
+  "mcp",
+  "rest"
+ ],
+ "version": "1.0.0"
+}

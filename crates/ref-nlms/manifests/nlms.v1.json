@@ -8,8 +8,27 @@
  "codon": "nl",
  "contracts": [
   {
-   "description": "Dot product weights . x (zip-truncated, Python semantics)",
+   "description": "Dot product weights . x (equal non-zero lengths required)",
    "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "weights": {
+      "items": {
+       "type": "number"
+      },
+      "maxItems": 1000000,
+      "minItems": 1,
+      "type": "array"
+     },
+     "x": {
+      "items": {
+       "type": "number"
+      },
+      "maxItems": 1000000,
+      "minItems": 1,
+      "type": "array"
+     }
+    },
     "required": [
      "weights",
      "x"
@@ -21,6 +40,39 @@
   {
    "description": "One NLMS update; returns next weights and error",
    "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "eps": {
+      "default": 1e-09,
+      "minimum": 0,
+      "type": "number"
+     },
+     "mu": {
+      "default": 0.5,
+      "maximum": 2,
+      "minimum": 0,
+      "type": "number"
+     },
+     "target": {
+      "type": "number"
+     },
+     "weights": {
+      "items": {
+       "type": "number"
+      },
+      "maxItems": 1000000,
+      "minItems": 1,
+      "type": "array"
+     },
+     "x": {
+      "items": {
+       "type": "number"
+      },
+      "maxItems": 1000000,
+      "minItems": 1,
+      "type": "array"
+     }
+    },
     "required": [
      "weights",
      "x",
@@ -33,6 +85,37 @@
   {
    "description": "Iterated update over samples [[x, target], ...]",
    "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "eps": {
+      "default": 1e-09,
+      "minimum": 0,
+      "type": "number"
+     },
+     "mu": {
+      "default": 0.5,
+      "maximum": 2,
+      "minimum": 0,
+      "type": "number"
+     },
+     "samples": {
+      "items": {
+       "maxItems": 2,
+       "minItems": 2,
+       "type": "array"
+      },
+      "maxItems": 100000,
+      "type": "array"
+     },
+     "weights": {
+      "items": {
+       "type": "number"
+      },
+      "maxItems": 1000000,
+      "minItems": 1,
+      "type": "array"
+     }
+    },
     "required": [
      "weights",
      "samples"

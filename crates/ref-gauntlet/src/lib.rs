@@ -85,13 +85,26 @@ fn score_of(v: &Value) -> Result<f64, OrganelleError> {
     Ok(score)
 }
 
+/// Wave105: bounded/masked error echo.
+fn echo(s: &str) -> String {
+    s.chars().take(64).map(|c| {
+        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
+    }).collect()
+}
+#[allow(dead_code)]
+/// Wave105: canonical identity (<=4096 chars, no control/invisible/bidi).
+fn canonical(s: &str) -> bool {
+    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+}
+
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
         .ok_or_else(|| err("object input required"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -122,7 +135,8 @@ fn valid_result(v: &Value) -> bool {
     }
     for k in ["verdict", "bright_spot"] {
         if let Some(x) = v.get(k) {
-            if !x.is_string() && !x.is_null() {
+            // Wave105: verdict text was unbounded in decision/parse.
+            if !x.is_null() && x.as_str().is_none_or(|s| s.chars().count() > 4096) {
                 return false;
             }
         }
@@ -190,8 +204,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             for k in ["verdict", "bright_spot"] {
                 if let Some(x) = r.get(k) {
-                    if !x.is_string() && !x.is_null() {
-                        return Err(err(format!("{k} must be a string or null")));
+                    if !x.is_null() && x.as_str().is_none_or(|s| s.chars().count() > 4096) {
+                        return Err(err(format!("{k} must be a string (<=4096 chars) or null")));
                     }
                 }
             }
@@ -236,9 +250,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // Optional stamp first: mistyped optional not masked by
             // missing/malformed results.
             if let Some(g) = input.get("generated_at") {
-                if g.as_str().is_none_or(|s| {
-                    s.trim().is_empty() || s.trim() != s || s.chars().count() > 4096
-                }) {
+                if g.as_str().is_none_or(|s| !canonical(s)) {
                     return Err(err("generated_at must be a non-blank string"));
                 }
             }
@@ -246,6 +258,26 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .as_array()
                 .ok_or_else(|| err("results array required"))?;
             cap_len(results.len(), "results")?;
+            // Wave105: total payload budget on borrowed strings before
+            // per-entry serialization/cloning/sorting.
+            {
+                fn est(v: &Value) -> usize {
+                    match v {
+                        Value::String(s) => s.len(),
+                        Value::Array(a) => a.iter().map(est).sum::<usize>() + a.len(),
+                        Value::Object(o) => {
+                            o.iter().map(|(k, x)| k.len() + est(x)).sum::<usize>() + o.len()
+                        }
+                        _ => 8,
+                    }
+                }
+                let mut budget = 10_000_000usize;
+                for r in results {
+                    budget = budget
+                        .checked_sub(est(r))
+                        .ok_or_else(|| err("results: total payload budget exceeded"))?;
+                }
+            }
             for r in results {
                 if !r.is_object() {
                     return Err(err("results entries must be objects"));
@@ -283,7 +315,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "top_10": survivors.iter().take(10).cloned().collect::<Vec<_>>(),
                 "generated_at": input["generated_at"]}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -314,14 +349,14 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "decision".to_string(),
                 description: "Survivor decision for one result".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"result":{"type":"object"}},"required":["result"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"result":{"type":"object","properties":{"score":{"type":"integer","minimum":1,"maximum":10},"novelty":{"type":"integer","minimum":1,"maximum":10},"correctness":{"type":"integer","minimum":1,"maximum":10},"fusion":{"type":"integer","minimum":1,"maximum":10},"utility":{"type":"integer","minimum":1,"maximum":10},"verdict":{"maxLength":4096},"bright_spot":{"maxLength":4096},"is_survivor":{"type":"boolean"},"gen":{"type":"integer","minimum":0},"name":{"type":"string","maxLength":4096}}}},"required":["result"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "leaderboard".to_string(),
                 description: "Survivors, survival rate, top 10".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"results":{"type":"array","maxItems":100000,"items":{"type":"object"}},"generated_at":{"type":"string","maxLength":4096}},"required":["results"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"results":{"type":"array","maxItems":100000,"items":{"type":"object","properties":{"score":{"type":"integer","minimum":1,"maximum":10},"verdict":{"maxLength":4096},"bright_spot":{"maxLength":4096}}}},"generated_at":{"type":"string","minLength":1,"maxLength":4096}},"required":["results"]}),
                 mutation_class: None,
                 required_capability: None,
             },

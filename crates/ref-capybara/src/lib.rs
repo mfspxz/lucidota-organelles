@@ -28,13 +28,26 @@ fn exact_f64(v: &Value) -> Option<f64> {
     v.as_f64()
 }
 
+/// Wave105: bounded/masked error echo.
+fn echo(s: &str) -> String {
+    s.chars().take(64).map(|c| {
+        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
+    }).collect()
+}
+#[allow(dead_code)]
+/// Wave105: canonical identity (<=4096 chars, no control/invisible/bidi).
+fn canonical(s: &str) -> bool {
+    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+}
+
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
         .ok_or_else(|| err("object input required"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -171,9 +184,16 @@ impl PyRandom {
     }
 }
 
+fn seed_i128(v: &Value) -> Option<i128> {
+    // Wave105: Python int seeds are arbitrary precision and PyRandom
+    // takes i128; seeds outside i64 were rejected.
+    v.as_i64()
+        .map(i128::from)
+        .or_else(|| v.as_u64().map(i128::from))
+}
 fn draw(input: &Value, key: &str) -> Result<f64, OrganelleError> {
     if let Some(seed) = input.get("seed") {
-        if seed.as_i64().is_none() {
+        if seed_i128(seed).is_none() {
             return Err(err("seed must be an integer"));
         }
     }
@@ -186,10 +206,9 @@ fn draw(input: &Value, key: &str) -> Result<f64, OrganelleError> {
         }
         Ok(nz(r))
     } else {
-        let seed = input["seed"]
-            .as_i64()
+        let seed = seed_i128(&input["seed"])
             .ok_or_else(|| err("seed required (integer; Python str/None seeds rejected)"))?;
-        Ok(PyRandom::new(seed as i128).random())
+        Ok(PyRandom::new(seed).random())
     }
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
@@ -209,6 +228,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if let Some(a) = input["x"].as_array() {
                 if a.len() > 100_000 {
                     return Err(err("dimension exceeds 100000"));
+                }
+            }
+            // Wave105: shape precheck from borrowed lengths before
+            // converting every element of both vectors.
+            if let (Some(a), Some(b)) = (input["x"].as_array(), input["g_best"].as_array()) {
+                if a.is_empty() || a.len() != b.len() {
+                    return Err(err("x and g_best must share non-empty dimension"));
                 }
             }
             let x = f64_list(&input["x"])?;
@@ -285,7 +311,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 serde_json::json!({"x": x.iter().map(|xi| nz(xi.min(hi).max(lo))).collect::<Vec<_>>()}),
             )
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -302,28 +331,28 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "social".to_string(),
                 description: "Social interaction step toward g_best".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["x","g_best"],"additionalProperties":false,"properties":{"x":{"type":"array","maxItems":100000},"g_best":{"type":"array","maxItems":100000},"k":{"type":"integer","minimum":1,"maximum":2},"r1":{"type":"number","minimum":0,"maximum":1},"seed":{"type":"integer"}}}),
+                input_schema: serde_json::json!({"type":"object","required":["x","g_best"],"additionalProperties":false,"properties":{"x":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}},"g_best":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}},"k":{"type":"integer","minimum":1,"maximum":2,"default":1},"r1":{"type":"number","minimum":0,"maximum":1},"seed":{"type":"integer"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "evasion_delta".to_string(),
                 description: "Exponential evasion schedule".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["t","t_max"],"additionalProperties":false,"properties":{"t":{"type":"integer"},"t_max":{"type":"integer"},"delta_max":{"type":"number"},"alpha":{"type":"number"}}}),
+                input_schema: serde_json::json!({"type":"object","required":["t","t_max"],"additionalProperties":false,"properties":{"t":{"type":"integer","minimum":0},"t_max":{"type":"integer","minimum":1},"delta_max":{"type":"number","minimum":0,"default":1.0},"alpha":{"type":"number","minimum":0,"default":3.0}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "predator".to_string(),
                 description: "Predator evasion step".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["x","delta"],"additionalProperties":false,"properties":{"x":{"type":"array","maxItems":100000},"delta":{"type":"number"},"r2":{"type":"number","minimum":0,"maximum":1},"seed":{"type":"integer"}}}),
+                input_schema: serde_json::json!({"type":"object","required":["x","delta"],"additionalProperties":false,"properties":{"x":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}},"delta":{"type":"number","minimum":0},"r2":{"type":"number","minimum":0,"maximum":1},"seed":{"type":"integer"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "clamp".to_string(),
                 description: "Clamp vector to [lower, upper]".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["x","lower","upper"],"additionalProperties":false,"properties":{"x":{"type":"array","maxItems":100000},"lower":{"type":"number"},"upper":{"type":"number"}}}),
+                input_schema: serde_json::json!({"type":"object","required":["x","lower","upper"],"additionalProperties":false,"properties":{"x":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number"}},"lower":{"type":"number"},"upper":{"type":"number"}}}),
                 mutation_class: None,
                 required_capability: None,
             },

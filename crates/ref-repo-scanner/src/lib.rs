@@ -62,7 +62,8 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
         .collect()
 }
 fn ident_ok(s: &str) -> bool {
-    s.chars().count() <= 4096 && !s.chars().any(|c| c.is_control())
+    // Wave105: invisible/bidi lookalikes evaded the skip filter.
+    canonical(s)
 }
 
 #[allow(dead_code)]
@@ -81,13 +82,26 @@ fn sha256_hex(b: &[u8]) -> String {
         .collect()
 }
 
+/// Wave105: bounded/masked error echo.
+fn echo(s: &str) -> String {
+    s.chars().take(64).map(|c| {
+        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
+    }).collect()
+}
+#[allow(dead_code)]
+/// Wave105: canonical identity (<=4096 chars, no control/invisible/bidi).
+fn canonical(s: &str) -> bool {
+    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+}
+
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let o = input
         .as_object()
         .ok_or_else(|| err("input object required"))?;
     for k in o.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -253,6 +267,18 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 ".mypy_cache",
             ];
             check_fields(input, &["paths"])?;
+            // Wave105: total path-text budget on borrowed strings
+            // before str_list clones / filter lowercases them.
+            if let Some(arr) = input["paths"].as_array() {
+                let mut budget = 10_000_000usize;
+                for p in arr {
+                    if let Some(s) = p.as_str() {
+                        budget = budget
+                            .checked_sub(s.len())
+                            .ok_or_else(|| err("paths: total text budget exceeded"))?;
+                    }
+                }
+            }
             let paths = str_list(&input["paths"])?;
             if paths.len() > 100_000
                 || paths.iter().any(|p| {
@@ -283,7 +309,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
    "modes":["security","review","algo","custom"]}),
             )
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -305,14 +334,14 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "char_to_file_line".to_string(),
                 description: "Binary-search geometry to file approx line".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["char_pos","geometry"],"additionalProperties":false,"properties":{"char_pos":{"type":"integer","minimum":0},"geometry":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","required":["char_pos","geometry"],"additionalProperties":false,"properties":{"char_pos":{"type":"integer","minimum":0},"geometry":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["file","char_start","char_end","line_count"],"properties":{"file":{"type":"string","minLength":1,"maxLength":4096},"char_start":{"type":"integer","minimum":0},"char_end":{"type":"integer","minimum":0},"line_count":{"type":"integer","minimum":1}}}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "skip_filter".to_string(),
                 description: "Skip extension/dir filter".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["paths"],"additionalProperties":false,"properties":{"paths":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","required":["paths"],"additionalProperties":false,"properties":{"paths":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}}}}),
                 mutation_class: None,
                 required_capability: None,
             },

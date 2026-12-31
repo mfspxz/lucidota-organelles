@@ -1,69 +1,179 @@
 {
-  "schema_version": "1",
-  "name": "hammer-audit",
-  "codon": "ha",
-  "version": "1.0.0",
-  "description": "Reference Groq hammer audit law/receipt kernel (scripts/groq_hammer_audit.py port)",
-  "contracts": [
-    {
-      "op": "prompt",
-      "description": "Law auditor prompt for one script",
-      "input_schema": {
-        "required": [
-          "path",
-          "content"
-        ],
-        "type": "object"
-      }
+ "authority": {
+  "declared_valence": "proven",
+  "granted_capabilities": [],
+  "mutation_class": "read_only",
+  "required_capability": null
+ },
+ "codon": "ha",
+ "contracts": [
+  {
+   "description": "Law auditor prompt for one script",
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "content": {
+      "maxLength": 1000000,
+      "type": "string"
+     },
+     "max_chars": {
+      "default": 6000,
+      "maximum": 1000000,
+      "minimum": 0,
+      "type": "integer"
+     },
+     "path": {
+      "maxLength": 4096,
+      "minLength": 1,
+      "type": "string"
+     }
     },
-    {
-      "op": "parse_response",
-      "description": "Parse auditor JSON response (fence strip)",
-      "input_schema": {
-        "required": [
-          "text"
-        ],
-        "type": "object"
-      }
-    },
-    {
-      "op": "receipt",
-      "description": "Aggregate findings into audit receipt",
-      "input_schema": {
-        "required": [
-          "findings",
-          "ts"
-        ],
-        "type": "object"
-      }
-    },
-    {
-      "op": "recent_filter",
-      "description": "Filter changed paths to scripts/*.py existing",
-      "input_schema": {
-        "required": [
-          "changed",
-          "existing"
-        ],
-        "type": "object"
-      }
-    }
-  ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+    "required": [
+     "path",
+     "content"
+    ],
+    "type": "object"
+   },
+   "op": "prompt"
   },
-  "transports": [
-    "native",
-    "unix_socket",
-    "mcp",
-    "rest"
-  ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
+  {
+   "description": "Parse auditor JSON response (fence strip)",
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "text": {
+      "maxLength": 1000000,
+      "type": "string"
+     }
+    },
+    "required": [
+     "text"
+    ],
+    "type": "object"
+   },
+   "op": "parse_response"
+  },
+  {
+   "description": "Aggregate findings into audit receipt",
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "findings": {
+      "items": {
+       "additionalProperties": false,
+       "properties": {
+        "verdict": {
+         "maxLength": 4096,
+         "type": "string"
+        },
+        "violations": {
+         "items": {
+          "additionalProperties": false,
+          "properties": {
+           "detail": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+           },
+           "law": {
+            "maxLength": 4096,
+            "type": "string"
+           },
+           "line": {
+            "minimum": 0
+           }
+          },
+          "required": [
+           "law",
+           "line",
+           "detail"
+          ],
+          "type": "object"
+         },
+         "maxItems": 100000,
+         "type": "array"
+        }
+       },
+       "required": [
+        "violations",
+        "verdict"
+       ],
+       "type": "object"
+      },
+      "maxItems": 100000,
+      "type": "array"
+     },
+     "model": {
+      "maxLength": 4096,
+      "minLength": 1,
+      "type": "string"
+     },
+     "ts": {
+      "maxLength": 4096,
+      "minLength": 1,
+      "type": "string"
+     }
+    },
+    "required": [
+     "findings",
+     "ts"
+    ],
+    "type": "object"
+   },
+   "op": "receipt"
+  },
+  {
+   "description": "Filter changed paths to scripts/*.py existing",
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "changed": {
+      "items": {
+       "maxLength": 4096,
+       "minLength": 1,
+       "type": "string"
+      },
+      "maxItems": 100000,
+      "type": "array"
+     },
+     "existing": {
+      "items": {
+       "maxLength": 4096,
+       "minLength": 1,
+       "type": "string"
+      },
+      "maxItems": 100000,
+      "type": "array"
+     },
+     "max_files": {
+      "default": 20,
+      "maximum": 100000,
+      "minimum": 0,
+      "type": "integer"
+     }
+    },
+    "required": [
+     "changed",
+     "existing"
+    ],
+    "type": "object"
+   },
+   "op": "recent_filter"
   }
+ ],
+ "description": "Reference Groq hammer audit law/receipt kernel (scripts/groq_hammer_audit.py port)",
+ "name": "hammer-audit",
+ "receipt_policy": {
+  "algorithm": "sha256",
+  "chain": true,
+  "content_addressed": true
+ },
+ "schema_version": "1",
+ "transports": [
+  "native",
+  "unix_socket",
+  "mcp",
+  "rest"
+ ],
+ "version": "1.0.0"
 }

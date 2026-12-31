@@ -1,66 +1,158 @@
 {
-  "schema_version": "1",
-  "name": "gauntlet",
-  "codon": "gu",
-  "version": "1.0.0",
-  "description": "Reference Groq gauntlet adversarial annealing kernel (scripts/groq_gauntlet.py port)",
-  "contracts": [
-    {
-      "op": "prompt",
-      "description": "Adversarial prompt, code truncated to 3000 chars",
-      "input_schema": {
-        "required": [
-          "code"
-        ],
-        "type": "object"
-      }
+ "authority": {
+  "declared_valence": "proven",
+  "granted_capabilities": [],
+  "mutation_class": "read_only",
+  "required_capability": null
+ },
+ "codon": "gu",
+ "contracts": [
+  {
+   "description": "Adversarial prompt, code truncated to 3000 chars",
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "code": {
+      "maxLength": 1000000,
+      "type": "string"
+     }
     },
-    {
-      "op": "parse_response",
-      "description": "Strip fences and parse score JSON",
-      "input_schema": {
-        "required": [
-          "content"
-        ],
-        "type": "object"
-      }
-    },
-    {
-      "op": "decision",
-      "description": "Survivor decision for one result",
-      "input_schema": {
-        "required": [
-          "result"
-        ],
-        "type": "object"
-      }
-    },
-    {
-      "op": "leaderboard",
-      "description": "Survivors, survival rate, top 10",
-      "input_schema": {
-        "required": [
-          "results"
-        ],
-        "type": "object"
-      }
-    }
-  ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+    "required": [
+     "code"
+    ],
+    "type": "object"
+   },
+   "op": "prompt"
   },
-  "transports": [
-    "native",
-    "unix_socket",
-    "mcp",
-    "rest"
-  ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
+  {
+   "description": "Strip fences and parse score JSON",
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "content": {
+      "maxLength": 1000000,
+      "type": "string"
+     }
+    },
+    "required": [
+     "content"
+    ],
+    "type": "object"
+   },
+   "op": "parse_response"
+  },
+  {
+   "description": "Survivor decision for one result",
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "result": {
+      "properties": {
+       "bright_spot": {
+        "maxLength": 4096
+       },
+       "correctness": {
+        "maximum": 10,
+        "minimum": 1,
+        "type": "integer"
+       },
+       "fusion": {
+        "maximum": 10,
+        "minimum": 1,
+        "type": "integer"
+       },
+       "gen": {
+        "minimum": 0,
+        "type": "integer"
+       },
+       "is_survivor": {
+        "type": "boolean"
+       },
+       "name": {
+        "maxLength": 4096,
+        "type": "string"
+       },
+       "novelty": {
+        "maximum": 10,
+        "minimum": 1,
+        "type": "integer"
+       },
+       "score": {
+        "maximum": 10,
+        "minimum": 1,
+        "type": "integer"
+       },
+       "utility": {
+        "maximum": 10,
+        "minimum": 1,
+        "type": "integer"
+       },
+       "verdict": {
+        "maxLength": 4096
+       }
+      },
+      "type": "object"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "type": "object"
+   },
+   "op": "decision"
+  },
+  {
+   "description": "Survivors, survival rate, top 10",
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "generated_at": {
+      "maxLength": 4096,
+      "minLength": 1,
+      "type": "string"
+     },
+     "results": {
+      "items": {
+       "properties": {
+        "bright_spot": {
+         "maxLength": 4096
+        },
+        "score": {
+         "maximum": 10,
+         "minimum": 1,
+         "type": "integer"
+        },
+        "verdict": {
+         "maxLength": 4096
+        }
+       },
+       "type": "object"
+      },
+      "maxItems": 100000,
+      "type": "array"
+     }
+    },
+    "required": [
+     "results"
+    ],
+    "type": "object"
+   },
+   "op": "leaderboard"
   }
+ ],
+ "description": "Reference Groq gauntlet adversarial annealing kernel (scripts/groq_gauntlet.py port)",
+ "name": "gauntlet",
+ "receipt_policy": {
+  "algorithm": "sha256",
+  "chain": true,
+  "content_addressed": true
+ },
+ "schema_version": "1",
+ "transports": [
+  "native",
+  "unix_socket",
+  "mcp",
+  "rest"
+ ],
+ "version": "1.0.0"
 }
