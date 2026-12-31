@@ -81,13 +81,26 @@ fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
     }
     Ok(String::from(t))
 }
+
+/// Bounded caller-string echo for errors (wave87: unbounded echo).
+fn bounded(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect();
+    if s.chars().nth(64).is_some() {
+        out.push_str("...");
+    }
+    out
+}
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err(format!("unknown field {}", bounded(k))));
         }
     }
     Ok(())
@@ -291,43 +304,46 @@ fn persona_count(text: &str, alts: &[&str]) -> i64 {
     // \b(?:alt|...)\b re.I; alt syntax: literal, x? optional, [..]? class
     let t: Vec<char> = text.chars().collect();
     let is_word = |c: char| c.is_alphanumeric() || c == '_';
-    let match_alt = |pat: &[char], mut ti: usize| -> Option<usize> {
-        let mut pi = 0;
-        while pi < pat.len() {
-            if pat[pi] == '[' {
-                let close = pat.iter().position(|&c| c == ']')?;
-                if ti < t.len() && pat[pi + 1..close].contains(&t[ti]) {
-                    ti += 1;
-                }
-                pi = close + 2;
-                continue;
-            }
-            if pi + 1 < pat.len() && pat[pi + 1] == '?' {
-                if ti < t.len() && t[ti].eq_ignore_ascii_case(&pat[pi]) {
-                    ti += 1;
-                }
-                pi += 2;
-                continue;
-            }
-            if ti >= t.len() || !t[ti].eq_ignore_ascii_case(&pat[pi]) {
-                return None;
-            }
-            ti += 1;
-            pi += 1;
+    // Backtracking matcher (wave87): '.' is any-char (source regex
+    // northern.?strike), and optional elements must not greedily eat
+    // the next literal (northernstrike). Returns all possible ends.
+    fn match_alt(pat: &[char], t: &[char], pi: usize, ti: usize, out: &mut Vec<usize>) {
+        if pi >= pat.len() {
+            out.push(ti);
+            return;
         }
-        Some(ti)
-    };
+        if pat[pi] == '[' {
+            if let Some(rel) = pat[pi..].iter().position(|&c| c == ']') {
+                let close = pi + rel;
+                if ti < t.len() && pat[pi + 1..close].contains(&t[ti]) {
+                    match_alt(pat, t, close + 2, ti + 1, out);
+                }
+                match_alt(pat, t, close + 2, ti, out);
+            }
+            return;
+        }
+        if pi + 1 < pat.len() && pat[pi + 1] == '?' {
+            if ti < t.len() && (pat[pi] == '.' || t[ti].eq_ignore_ascii_case(&pat[pi])) {
+                match_alt(pat, t, pi + 2, ti + 1, out);
+            }
+            match_alt(pat, t, pi + 2, ti, out);
+            return;
+        }
+        if ti < t.len() && (pat[pi] == '.' || t[ti].eq_ignore_ascii_case(&pat[pi])) {
+            match_alt(pat, t, pi + 1, ti + 1, out);
+        }
+    }
     let pats: Vec<Vec<char>> = alts.iter().map(|a| a.chars().collect()).collect();
     let (mut i, mut n) = (0usize, 0i64);
     while i < t.len() {
         let mut matched = None;
         if i == 0 || !is_word(t[i - 1]) {
             for p in &pats {
-                if let Some(end) = match_alt(p, i) {
-                    if end == t.len() || !is_word(t[end]) {
-                        matched = Some(end);
-                        break;
-                    }
+                let mut ends = Vec::new();
+                match_alt(p, &t, 0, i, &mut ends);
+                if let Some(end) = ends.into_iter().find(|&e| e == t.len() || !is_word(t[e])) {
+                    matched = Some(end);
+                    break;
                 }
             }
         }
@@ -351,7 +367,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             "stylometry" => &["text", "dim"],
             "train_hinge" => &["samples", "epochs"],
             "softmax" => &["scores"],
-            _ => return Err(OrganelleError::not_found(format!("unknown op {op}"))),
+            _ => {
+                return Err(OrganelleError::not_found(format!(
+                    "unknown op {}",
+                    bounded(op)
+                )))
+            }
         },
     )?;
     match op {
@@ -394,7 +415,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .as_f64()
                     .filter(|v| v.is_finite() && (0.0..=1.0).contains(v) && !v.is_sign_negative())
                     .ok_or_else(|| err("category values must be numbers in [0,1]"))?;
-                let s = (1.0 - (av - bv).abs() / (av + bv + 1e-6)).clamp(0.0, 1.0);
+                // No absolute epsilon (wave87: 1e-6 scored 0 vs 1e-9 as ~1).
+                let s = if av == bv {
+                    1.0
+                } else {
+                    (1.0 - (av - bv).abs() / (av + bv)).clamp(0.0, 1.0)
+                };
                 detail.insert(cat.into(), serde_json::json!(py_round(s, 6)));
                 vals.push(s);
             }
@@ -474,6 +500,23 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .collect();
             labels.sort();
             labels.dedup();
+            // Wave87 work budgets: inner loop is epochs x samples x
+            // labels x dim (the old cap ignored labels), and total
+            // sample text was unbounded at 10000 x 100000 chars.
+            let total_text: usize = samples
+                .iter()
+                .map(|s| s["text"].as_str().map_or(0, |t| t.chars().count()))
+                .sum();
+            if total_text > 1_000_000 {
+                return Err(err("samples total text exceeds 1000000 chars"));
+            }
+            if epochs
+                .saturating_mul(samples.len())
+                .saturating_mul(labels.len())
+                > 2_000_000
+            {
+                return Err(err("epochs*samples*labels work cap exceeded (max 2000000)"));
+            }
             let x: Vec<Vec<f64>> = samples
                 .iter()
                 .map(|s| stylometry(s["text"].as_str().unwrap_or(""), 96))
@@ -522,8 +565,27 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if scores.is_empty() {
                 return Ok(serde_json::json!({"probabilities": []}));
             }
-            let mx = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-            let exps: Vec<f64> = scores.iter().map(|s| (s - mx).exp()).collect();
+            // Exact-integer path (wave87): 2^53+1 vs 2^53 collapsed to
+            // equal f64 scores and 0.5/0.5 probabilities.
+            let raw = input["scores"].as_array().unwrap();
+            let ints: Option<Vec<i128>> = raw
+                .iter()
+                .map(|v| {
+                    v.as_i64()
+                        .map(i128::from)
+                        .or_else(|| v.as_u64().map(i128::from))
+                })
+                .collect();
+            let exps: Vec<f64> = match ints {
+                Some(ints) if !ints.is_empty() => {
+                    let mx = *ints.iter().max().unwrap();
+                    ints.iter().map(|s| ((s - mx) as f64).exp()).collect()
+                }
+                _ => {
+                    let mx = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                    scores.iter().map(|s| (s - mx).exp()).collect()
+                }
+            };
             let denom = exps.iter().sum::<f64>().max(1e-9);
             Ok(serde_json::json!({"probabilities":
                 exps.iter().map(|e| e / denom).collect::<Vec<_>>()}))
@@ -649,7 +711,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             };
             Ok(serde_json::json!({"epoch": parse(&s)}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            bounded(op)
+        ))),
     }
 }
 
@@ -665,70 +730,70 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "words".to_string(),
                 description: "Word tokens".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["text"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "lsm_vector".to_string(),
                 description: "LSM function-word vector".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["text"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "lsm_score".to_string(),
                 description: "LSM score between vectors".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["a", "b"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["a", "b"],"properties":{"a":{"type":"object"},"b":{"type":"object"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "stable_hash".to_string(),
                 description: "SHA256 prefix hash".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["text"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "stylometry".to_string(),
                 description: "Stylometry feature vector".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["text"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":100000},"dim":{"type":"integer","minimum":1,"maximum":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "persona_label".to_string(),
                 description: "Persona pattern label".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["text"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "train_hinge".to_string(),
                 description: "Hinge classifier training".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["samples"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["samples"],"properties":{"samples":{"type":"array","maxItems":10000},"epochs":{"type":"integer","minimum":0,"maximum":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "softmax".to_string(),
                 description: "Softmax".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["scores"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["scores"],"properties":{"scores":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "parse_vector".to_string(),
                 description: "Parse vector text".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["text"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "parse_iso".to_string(),
                 description: "Parse ISO datetime to epoch".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["text"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },

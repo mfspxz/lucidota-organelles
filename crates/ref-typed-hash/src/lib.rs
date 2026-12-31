@@ -31,6 +31,18 @@ use serde_json::Value;
 
 pub const CODON: &str = "th";
 pub const VERSION: &str = "1.0.0";
+/// Bounded caller-string echo for errors (wave87: unbounded echo).
+fn bounded(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect();
+    if s.chars().nth(64).is_some() {
+        out.push_str("...");
+    }
+    out
+}
 
 /// Typed input. One input type per organelle (trait shape): per-op
 /// fields are optional here and required per-op in `handle_typed`
@@ -38,6 +50,7 @@ pub const VERSION: &str = "1.0.0";
 /// The host's input-schema validation already enforces the per-op
 /// required fields before typed decode runs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HashInput {
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -72,8 +85,8 @@ fn base_manifest() -> OrganelleManifest {
                 op: "sha256".to_string(),
                 description: "SHA-256 hex digest of text".to_string(),
                 input_schema: serde_json::json!({
-                    "type": "object", "required": ["text"],
-                    "properties": {"text": {"type": "string"}}
+                    "type": "object", "required": ["text"], "additionalProperties": false,
+                    "properties": {"text": {"type": "string", "maxLength": 1000000}}
                 }),
                 mutation_class: None,
                 required_capability: None,
@@ -82,9 +95,9 @@ fn base_manifest() -> OrganelleManifest {
                 op: "verify".to_string(),
                 description: "verify text against an expected hex digest".to_string(),
                 input_schema: serde_json::json!({
-                    "type": "object", "required": ["text", "expected_hex"],
+                    "type": "object", "required": ["text", "expected_hex"], "additionalProperties": false,
                     "properties": {
-                        "text": {"type": "string"},
+                        "text": {"type": "string", "maxLength": 1000000},
                         "expected_hex": {"type": "string"}
                     }
                 }),
@@ -129,7 +142,7 @@ pub fn manifest_v1() -> OrganelleManifestV1 {
                 input_type: "HashInput".to_string(),
                 output_type: "HashOutput::Sha256".to_string(),
                 output_schema: serde_json::json!({
-                    "type": "object",
+                    "type": "object", "additionalProperties": false,
                     "required": ["algorithm", "hex", "input_bytes"],
                     "properties": {
                         "algorithm": {"type": "string"},
@@ -143,7 +156,7 @@ pub fn manifest_v1() -> OrganelleManifestV1 {
                 input_type: "HashInput".to_string(),
                 output_type: "HashOutput::Verify".to_string(),
                 output_schema: serde_json::json!({
-                    "type": "object",
+                    "type": "object", "additionalProperties": false,
                     "required": ["matches", "hex"],
                     "properties": {
                         "matches": {"type": "boolean"},
@@ -193,6 +206,27 @@ impl TypedOrganelle for TypedHash {
         // output asserts is Proven on that basis. Provenance: computed
         // locally from this invocation's input (hash-bound). Separate
         // fields, separate facts.
+        // Validate before serializing input for provenance (wave87:
+        // unbounded text was cloned whole; cross-field expected_hex on
+        // sha256 was silently ignored. Non-canonical expected_hex
+        // stays a Proven false (pinned by nim296_row34_mutation).
+        if !matches!(op, "sha256" | "verify") {
+            return Err(TypedError::not_found(format!("unknown op {}", bounded(op))));
+        }
+        if input.text.len() > 1_000_000 {
+            return Err(TypedError::validation("text exceeds 1000000 bytes"));
+        }
+        match op {
+            "sha256" if input.expected_hex.is_some() => {
+                return Err(TypedError::validation(
+                    "sha256 does not accept expected_hex",
+                ));
+            }
+            "verify" if input.expected_hex.is_none() => {
+                return Err(TypedError::validation("verify requires expected_hex"));
+            }
+            _ => {}
+        }
         let truth = ClaimTruth::proven(
             "SHA-256 is a deterministic function of the input bytes; recomputation reproduces the digest",
         );
@@ -227,7 +261,7 @@ impl TypedOrganelle for TypedHash {
                     provenance,
                 })
             }
-            _ => Err(TypedError::not_found(format!("unknown op {op}"))),
+            _ => Err(TypedError::not_found(format!("unknown op {}", bounded(op)))),
         }
     }
 }

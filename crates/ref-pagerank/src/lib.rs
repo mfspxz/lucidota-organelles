@@ -16,13 +16,25 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
+/// Bounded caller-string echo for errors (wave87: unbounded echo).
+fn bounded(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect();
+    if s.chars().nth(64).is_some() {
+        out.push_str("...");
+    }
+    out
+}
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err(format!("unknown field {}", bounded(k))));
         }
     }
     Ok(())
@@ -74,6 +86,14 @@ pub fn pagerank_teleport(
             _ => 0.0,
         })
         .collect();
+    // Rescale by max before summing: [1.5e308, 7.5e307] sums to inf and
+    // the uniform fallback would lose the 2:1 ratio (wave87).
+    let tmax = teleport.iter().fold(0.0f64, |m, x| m.max(*x));
+    if tmax > 0.0 && tmax.is_finite() {
+        for x in teleport.iter_mut() {
+            *x /= tmax;
+        }
+    }
     let tsum: f64 = teleport.iter().sum();
     if n > 0 && (!tsum.is_finite() || tsum <= 0.0) {
         teleport = vec![1.0 / n as f64; n];
@@ -199,7 +219,10 @@ fn parse_graph(input: &Value) -> Result<(usize, Vec<(usize, usize)>), OrganelleE
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     if !matches!(op, "pagerank" | "ppr") {
-        return Err(OrganelleError::not_found(format!("unknown op {op}")));
+        return Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            bounded(op)
+        )));
     }
     check_fields(
         input,
@@ -208,31 +231,45 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             _ => &["n", "edges"],
         },
     )?;
+    // Seeds shape/type/cap validated before edge rows (wave87: mistyped
+    // seeds were masked by a malformed graph); range needs n, checked after.
+    let seeds: Vec<usize> = if op == "ppr" {
+        let raw_seeds = input["seeds"]
+            .as_array()
+            .ok_or_else(|| err("seeds required"))?;
+        if raw_seeds.len() > 100_000 {
+            return Err(err("too many seeds (max 100000)"));
+        }
+        let seeds: Vec<usize> = raw_seeds
+            .iter()
+            .map(|v| {
+                v.as_u64()
+                    .map(|x| x as usize)
+                    .ok_or_else(|| err("seeds must be non-negative integers"))
+            })
+            .collect::<Result<_, _>>()?;
+        if seeds.is_empty() {
+            return Err(err("seeds empty/out of range"));
+        }
+        seeds
+    } else {
+        Vec::new()
+    };
     let (n, edges) = parse_graph(input)?;
     let r = match op {
         "pagerank" => pagerank(n, &edges),
         "ppr" => {
-            let raw_seeds = input["seeds"]
-                .as_array()
-                .ok_or_else(|| err("seeds required"))?;
-            if raw_seeds.len() > 100_000 {
-                return Err(err("too many seeds (max 100000)"));
-            }
-            // mistyped seeds rejected, not silently dropped
-            let seeds: Vec<usize> = raw_seeds
-                .iter()
-                .map(|v| {
-                    v.as_u64()
-                        .map(|x| x as usize)
-                        .ok_or_else(|| err("seeds must be non-negative integers"))
-                })
-                .collect::<Result<_, _>>()?;
-            if seeds.is_empty() || seeds.iter().any(|&s| s >= n) {
+            if seeds.iter().any(|&s| s >= n) {
                 return Err(err("seeds empty/out of range"));
             }
             ppr(n, &edges, &seeds)
         }
-        _ => return Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => {
+            return Err(OrganelleError::not_found(format!(
+                "unknown op {}",
+                bounded(op)
+            )))
+        }
     };
     Ok(
         serde_json::json!({"scores": r.scores, "iters": r.iters, "l1_delta": r.l1_delta,
@@ -252,14 +289,14 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "pagerank".to_string(),
                 description: "power-iteration PageRank, damping 0.85 default".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["n", "edges"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n", "edges"],"properties":{"n":{"type":"integer","minimum":1,"maximum":1000000},"edges":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "ppr".to_string(),
                 description: "personalized PageRank from seed set".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["n", "edges", "seeds"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n", "edges", "seeds"],"properties":{"n":{"type":"integer","minimum":1,"maximum":1000000},"edges":{"type":"array","maxItems":100000},"seeds":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },

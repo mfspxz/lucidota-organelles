@@ -55,6 +55,20 @@ pub use receipt_log::{
 // Organelle trait (the protein side of the membrane)
 // ---------------------------------------------------------------------------
 
+/// Bounded caller-string echo for errors (wave87: host unknown-op
+/// reason echoed the full caller op string).
+pub(crate) fn bounded_echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect();
+    if s.chars().nth(64).is_some() {
+        out.push_str("...");
+    }
+    out
+}
+
 /// Error returned by an organelle's `handle`.
 #[derive(Debug, Clone)]
 pub struct OrganelleError {
@@ -2300,7 +2314,11 @@ impl Host {
             Some(c) => c,
             None => {
                 return Gate2::Stop {
-                    reason: format!("unknown op \"{op}\" for codon \"{}\"", m.codon),
+                    reason: format!(
+                        "unknown op \"{}\" for codon \"{}\"",
+                        bounded_echo(op),
+                        m.codon
+                    ),
                 }
             }
         };
@@ -2330,7 +2348,11 @@ impl Host {
         if let Some(need) = cap {
             if !ctx.has(need) {
                 return Gate2::Stop {
-                    reason: format!("missing capability \"{need}\" for {}.{op}", m.codon),
+                    reason: format!(
+                        "missing capability \"{need}\" for {}.{}",
+                        m.codon,
+                        bounded_echo(op)
+                    ),
                 };
             }
         }

@@ -14,13 +14,25 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
+/// Bounded caller-string echo for errors (wave87: unbounded echo).
+fn bounded(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect();
+    if s.chars().nth(64).is_some() {
+        out.push_str("...");
+    }
+    out
+}
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err(format!("unknown field {}", bounded(k))));
         }
     }
     Ok(())
@@ -160,9 +172,51 @@ fn parse_n(input: &Value) -> Result<usize, OrganelleError> {
     }
     Ok(n)
 }
+/// Exact score >= threshold: integer operands compare in i128, never
+/// through f64 (2^53+1 rounds to 2^53 as f64, wave87).
+fn exact_ge(score: &Value, threshold: &Value) -> bool {
+    fn as_int(v: &Value) -> Option<i128> {
+        v.as_i64()
+            .map(i128::from)
+            .or_else(|| v.as_u64().map(i128::from))
+    }
+    fn int_ge_float(i: i128, f: f64) -> bool {
+        if f.is_nan() {
+            return false;
+        }
+        if f >= 170141183460469231731687303715884105728.0 {
+            return false;
+        } // 2^127
+        if f < -170141183460469231731687303715884105728.0 {
+            return true;
+        }
+        let t = f.trunc() as i128;
+        i > t || (i == t && (f.fract() == 0.0 || f < 0.0))
+    }
+    match (as_int(score), as_int(threshold)) {
+        (Some(s), Some(t)) => s >= t,
+        (Some(s), None) => threshold.as_f64().is_some_and(|t| int_ge_float(s, t)),
+        (None, Some(t)) => score.as_f64().is_some_and(|s| {
+            // s >= t (integer t) iff floor(s) >= t, exactly.
+            if s >= 170141183460469231731687303715884105728.0 {
+                true
+            } else if s < -170141183460469231731687303715884105728.0 {
+                false
+            } else {
+                s.floor() as i128 >= t
+            }
+        }),
+        (None, None) => {
+            matches!((score.as_f64(), threshold.as_f64()), (Some(s), Some(t)) if s >= t)
+        }
+    }
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     if !matches!(op, "cluster" | "components") {
-        return Err(OrganelleError::not_found(format!("unknown op {op}")));
+        return Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            bounded(op)
+        )));
     }
     check_fields(
         input,
@@ -203,7 +257,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         if !seen.insert((x.min(y), x.max(y))) {
                             return Err(err("duplicate pair rejected"));
                         }
-                        pairs.push((x, y, s))
+                        // Exact-integer gate; only passing pairs are
+                        // handed to cluster_pairs (at threshold score).
+                        if exact_ge(&a[2], &input["threshold"]) {
+                            pairs.push((x, y, threshold));
+                        }
                     }
                     _ => return Err(err("pair out of range")),
                 }
@@ -245,7 +303,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 serde_json::json!({"comp": r.comp, "sizes": r.sizes, "n_singletons": r.n_singletons}),
             )
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            bounded(op)
+        ))),
     }
 }
 
@@ -256,10 +317,10 @@ pub fn manifest() -> OrganelleManifest {
         version: "1.0.0".to_string(), description: "Reference union-find organelle: threshold clustering + connected components (inventory A22/A06)".to_string(),
         contracts: vec![
             Contract { op: "cluster".to_string(), description: "cluster n items from scored pairs above threshold".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["n", "pairs", "threshold"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n", "pairs", "threshold"],"properties":{"n":{"type":"integer","minimum":0,"maximum":1000000},"pairs":{"type":"array","maxItems":100000},"threshold":{"type":"number"}}}),
                 mutation_class: None, required_capability: None },
             Contract { op: "components".to_string(), description: "weakly connected components from edges".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["n", "edges"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n", "edges"],"properties":{"n":{"type":"integer","minimum":0,"maximum":1000000},"edges":{"type":"array","maxItems":100000}}}),
                 mutation_class: None, required_capability: None }
         ],
         authority: Authority { mutation_class: MutationClass::ReadOnly,

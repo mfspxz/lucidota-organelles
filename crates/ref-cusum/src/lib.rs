@@ -14,13 +14,25 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
+/// Bounded caller-string echo for errors (wave87: unbounded echo).
+fn bounded(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect();
+    if s.chars().nth(64).is_some() {
+        out.push_str("...");
+    }
+    out
+}
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err(format!("unknown field {}", bounded(k))));
         }
     }
     Ok(())
@@ -40,28 +52,58 @@ pub fn median(mut v: Vec<f64>) -> f64 {
     }
 }
 pub fn robust_sigma(y: &[f64]) -> f64 {
-    if y.len() < 2 {
+    if y.len() < 2 || y.iter().any(|v| !v.is_finite()) {
         return 1.0;
     }
+    // Scale-invariant (wave87): compute on y/max_abs so diffs cannot
+    // overflow, and thresholds below are relative to the deviation
+    // scale, not an absolute 1e-12 that swallowed tiny series whole.
+    let max_abs = y.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    if max_abs == 0.0 {
+        return 1.0;
+    }
+    // Ordinary magnitudes unscaled (exact pinned values preserved);
+    // extreme magnitudes scaled so diffs cannot overflow/underflow.
+    if max_abs > 1e100 || max_abs < 1e-100 {
+        let scaled: Vec<f64> = y.iter().map(|v| v / max_abs).collect();
+        match robust_sigma_scaled(&scaled) {
+            // Saturate: a genuine sigma beyond f64::MAX stays finite.
+            Some(s) => (s * max_abs).min(f64::MAX),
+            None => 1.0,
+        }
+    } else {
+        // Pinned fallback: constant series sigma is exactly 1.0.
+        robust_sigma_scaled(y).unwrap_or(1.0)
+    }
+}
+fn robust_sigma_scaled(y: &[f64]) -> Option<f64> {
     let diffs: Vec<f64> = y.windows(2).map(|w| w[1] - w[0]).collect();
     let med = median(diffs.clone());
-    let mad = median(diffs.iter().map(|d| (d - med).abs()).collect());
+    let dev: Vec<f64> = diffs.iter().map(|d| (d - med).abs()).collect();
+    // Threshold scale includes diff magnitude: floating-noise
+    // deviations (~1e-17 on unit diffs) must fall through, not win.
+    let dev_scale = dev
+        .iter()
+        .fold(0.0f64, |m, v| m.max(*v))
+        .max(diffs.iter().fold(0.0f64, |m, v| m.max(v.abs())));
+    let mad = median(dev.clone());
     let s = 1.4826 * mad / std::f64::consts::SQRT_2;
-    if s > 1e-12 {
-        return s;
+    if s > dev_scale * 1e-12 {
+        return Some(s);
     }
-    let mean_abs: f64 = diffs.iter().map(|d| (d - med).abs()).sum::<f64>() / diffs.len() as f64;
+    let mean_abs: f64 = dev.iter().sum::<f64>() / dev.len() as f64;
     let s_mean = (std::f64::consts::PI / 2.0).sqrt() * mean_abs / std::f64::consts::SQRT_2;
-    if s_mean > 1e-12 {
-        return s_mean;
+    if s_mean > dev_scale * 1e-12 {
+        return Some(s_mean);
     }
     let med_y = median(y.to_vec());
-    let mad_y = median(y.iter().map(|v| (v - med_y).abs()).collect());
-    let s2 = 1.4826 * mad_y;
-    if s2 > 1e-12 {
-        s2
+    let dev_y: Vec<f64> = y.iter().map(|v| (v - med_y).abs()).collect();
+    let y_scale = dev_y.iter().fold(0.0f64, |m, v| m.max(*v));
+    let s2 = 1.4826 * median(dev_y);
+    if s2 > y_scale * 1e-12 {
+        Some(s2)
     } else {
-        1.0
+        None
     }
 }
 #[derive(Debug, Clone, Copy)]
@@ -205,20 +247,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     "rebaseline_window",
                 ],
             )?;
-            let raw_series = input["series"]
-                .as_array()
-                .ok_or_else(|| err("series required"))?;
-            if raw_series.len() > 100_000 {
-                return Err(err("series too long (max 100000)"));
-            }
-            let y: Vec<f64> = raw_series
-                .iter()
-                .map(|v| {
-                    v.as_f64()
-                        .filter(|x| x.is_finite())
-                        .ok_or_else(|| err("series must be finite numbers"))
-                })
-                .collect::<Result<_, _>>()?;
+            // Config scalars validated before the series (wave87:
+            // mistyped config was masked by a malformed series).
             // absent fields keep defaults; present-but-mistyped or
             // out-of-range fields are rejected, not silently defaulted
             let d = CusumConfig::default();
@@ -256,6 +286,20 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if (1..=2).contains(&cfg.rebaseline_window) {
                 return Err(err("rebaseline_window must be 0 (disabled) or >= 3"));
             }
+            let raw_series = input["series"]
+                .as_array()
+                .ok_or_else(|| err("series required"))?;
+            if raw_series.len() > 100_000 {
+                return Err(err("series too long (max 100000)"));
+            }
+            let y: Vec<f64> = raw_series
+                .iter()
+                .map(|v| {
+                    v.as_f64()
+                        .filter(|x| x.is_finite())
+                        .ok_or_else(|| err("series must be finite numbers"))
+                })
+                .collect::<Result<_, _>>()?;
             let alarms = cusum(&y, &cfg);
             Ok(
                 serde_json::json!({"alarms": alarms.iter().map(|a| serde_json::json!(
@@ -263,7 +307,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "n": y.len()}),
             )
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            bounded(op)
+        ))),
     }
 }
 
@@ -278,7 +325,7 @@ pub fn manifest() -> OrganelleManifest {
         contracts: vec![Contract {
             op: "cusum".to_string(),
             description: "two-sided CUSUM alarms with re-baselining".to_string(),
-            input_schema: serde_json::json!({"type":"object","required":["series"]}),
+            input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["series"],"properties":{"series":{"type":"array","maxItems":100000},"k_sigma":{"type":"number","minimum":0,"maximum":1000000},"h_sigma":{"type":"number","minimum":0,"maximum":1000000},"min_gap":{"type":"integer","minimum":0,"maximum":1000000},"rebaseline_window":{"type":"integer","minimum":0,"maximum":1000000}}}),
             mutation_class: None,
             required_capability: None,
         }],

@@ -36,6 +36,68 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
+/// Bounded caller-string echo for errors (wave87: unbounded echo).
+fn bounded(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect();
+    if s.chars().nth(64).is_some() {
+        out.push_str("...");
+    }
+    out
+}
+
+/// Wave87 entry budget, checked iteratively before canonical
+/// serialization: nodes/depth caps plus an estimated canonical-byte
+/// budget (escape-weighted string/key bytes), so one huge or deeply
+/// nested entry cannot force an unbounded line.
+fn check_entry(entry: &Value) -> Result<(), OrganelleError> {
+    let mut stack: Vec<(&Value, usize)> = vec![(entry, 0)];
+    let (mut nodes, mut bytes) = (0usize, 0usize);
+    while let Some((cur, depth)) = stack.pop() {
+        nodes += 1;
+        if nodes > 100_000 {
+            return Err(OrganelleError::failed("entry exceeds 100000 nodes"));
+        }
+        if depth > 128 {
+            return Err(OrganelleError::failed("entry exceeds depth 128"));
+        }
+        let esc = |s: &str| {
+            s.bytes()
+                .map(|b| {
+                    if b < 0x20 || b == b'"' || b == b'\\' {
+                        6
+                    } else {
+                        1
+                    }
+                })
+                .sum::<usize>()
+        };
+        match cur {
+            Value::Array(a) => {
+                bytes += 2 + a.len();
+                stack.extend(a.iter().map(|e| (e, depth + 1)));
+            }
+            Value::Object(o) => {
+                bytes += 2 + o.len() * 2;
+                for (k, v) in o {
+                    bytes += esc(k) + 2;
+                    stack.push((v, depth + 1));
+                }
+            }
+            Value::String(s) => bytes += esc(s) + 2,
+            _ => bytes += 24,
+        }
+        if bytes > 1_000_000 {
+            return Err(OrganelleError::failed(
+                "entry exceeds 1000000 canonical bytes",
+            ));
+        }
+    }
+    Ok(())
+}
 fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
@@ -47,8 +109,9 @@ fn manifest() -> OrganelleManifest {
             op: "append".to_string(),
             description: "append entry as one canonical JSON line".to_string(),
             input_schema: serde_json::json!({
-                "type": "object", "required": ["entry", "ledger_path"],
-                "properties": {"ledger_path": {"type": "string", "minLength": 1}}
+                "type": "object", "required": ["entry", "ledger_path"], "additionalProperties": false,
+                "properties": {"entry": {"type": "object"},
+                               "ledger_path": {"type": "string", "minLength": 1, "maxLength": 4096}}
             }),
             mutation_class: Some(MutationClass::Write),
             required_capability: Some("ledger.write".to_string()),
@@ -202,11 +265,24 @@ fn find_idempotent(path: &Path, key: &str) -> Result<Option<String>, OrganelleEr
         let mut consumed: u64 = 0;
         loop {
             let mut raw = Vec::new();
-            let n = reader.read_until(b'\n', &mut raw).map_err(|e| {
-                OrganelleError::failed(format!("idempotency check failed (refusing append): {e}"))
-            })?;
+            // Bounded line scan (wave87): a corrupt oversized line must
+            // not force an unbounded allocation; fail closed instead.
+            let n = reader
+                .by_ref()
+                .take(1_100_001)
+                .read_until(b'\n', &mut raw)
+                .map_err(|e| {
+                    OrganelleError::failed(format!(
+                        "idempotency check failed (refusing append): {e}"
+                    ))
+                })?;
             if n == 0 {
                 break;
+            }
+            if raw.len() > 1_100_000 {
+                return Err(OrganelleError::failed(
+                    "idempotency check failed (refusing append): oversized ledger line",
+                ));
             }
             if !raw.ends_with(b"\n") {
                 // Torn/partial last line: it may carry the key; fail closed.
@@ -284,9 +360,57 @@ impl Organelle for LedgerAppend {
         input: Value,
     ) -> Result<Value, OrganelleError> {
         if op != "append" {
-            return Err(OrganelleError::not_found(format!("unknown op {op}")));
+            return Err(OrganelleError::not_found(format!(
+                "unknown op {}",
+                bounded(op)
+            )));
         }
-        let path = input["ledger_path"].as_str().unwrap_or("");
+        // Wave87: unknown fields were ignored, a missing/non-object
+        // entry appended "null"/scalar lines, and a mistyped
+        // idempotency_key silently dropped dedup. Validate shape,
+        // key, and entry budget before touching the filesystem.
+        let obj = input
+            .as_object()
+            .ok_or_else(|| OrganelleError::new("rejected", "input must be an object"))?;
+        for k in obj.keys() {
+            if !matches!(k.as_str(), "entry" | "ledger_path") {
+                return Err(OrganelleError::new(
+                    "rejected",
+                    format!("unknown field {}", bounded(k)),
+                ));
+            }
+        }
+        let entry = obj
+            .get("entry")
+            .filter(|e| e.is_object())
+            .ok_or_else(|| OrganelleError::new("rejected", "entry (object) required"))?;
+        check_entry(entry)?;
+        let idem_key = match entry.get("idempotency_key") {
+            None => None,
+            Some(Value::String(k)) if k.is_empty() => None,
+            Some(Value::String(k))
+                if k.chars().count() <= 4096
+                    && k.trim() == k
+                    && !k.chars().any(|c| c.is_control()) =>
+            {
+                Some(k.clone())
+            }
+            Some(_) => {
+                return Err(OrganelleError::new(
+                    "rejected",
+                    "idempotency_key must be an unpadded string of at most 4096 chars without control characters",
+                ));
+            }
+        };
+        let path = obj
+            .get("ledger_path")
+            .and_then(|v| v.as_str())
+            .filter(|p| {
+                !p.is_empty() && p.chars().count() <= 4096 && !p.chars().any(|c| c.is_control())
+            })
+            .ok_or_else(|| {
+                OrganelleError::new("rejected", "ledger_path (string 1..=4096 chars) required")
+            })?;
         // P1 lane 3: the host's approved write roots are the policy. The
         // returned canonical path is the one written — never re-derived.
         let approved = host.approve_write_path(path)?;
@@ -294,10 +418,6 @@ impl Organelle for LedgerAppend {
             .map_err(|e| OrganelleError::failed(format!("append refused: {e}")))?
             + "\n";
         let entry_hash = organelle_manifest::sha256_hex(line.as_bytes());
-        let idem_key = input["entry"]["idempotency_key"]
-            .as_str()
-            .filter(|k| !k.is_empty())
-            .map(|k| k.to_string());
         // F7+wave7: scan-and-append atomic per ledger path, in-process
         // and cross-process (flock sidecar held until return).
         let lock = path_lock(&approved);

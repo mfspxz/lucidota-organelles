@@ -70,9 +70,24 @@ impl GuardViolation {
     /// One-line rendering for host denial reasons / receipts:
     /// `AM-01 TOOL_RUNTIME_BAD_INPUT_VALUE $.count: expected type integer, found string`.
     pub fn describe(&self) -> String {
+        // Bounded rendering (wave87: caller op echoed whole via field).
+        fn bounded(s: &str) -> String {
+            let mut out: String = s
+                .chars()
+                .take(64)
+                .map(|c| if c.is_control() { '?' } else { c })
+                .collect();
+            if s.chars().nth(64).is_some() {
+                out.push_str("...");
+            }
+            out
+        }
         format!(
             "{} {} {}: {}",
-            self.class_id, self.kind_name, self.field, self.message
+            self.class_id,
+            self.kind_name,
+            bounded(&self.field),
+            bounded(&self.message)
         )
     }
 }
