@@ -112,6 +112,7 @@ pub enum MissingInput {
 /// and `gates` — because each one is a decision the caller must
 /// make explicitly.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Policy {
     /// Behaviour when `gates` is empty.  Caller-stated, required.
     pub on_empty: EmptyPolicy,
@@ -128,6 +129,7 @@ pub struct Policy {
 /// its trace entry shows the empty predicate list, so the vacuity
 /// is on the record rather than hidden.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Gate {
     /// Caller-chosen gate name (e.g. `QUOTA`).  Names are the
     /// caller's vocabulary; the crate attaches no meaning to them.
@@ -140,6 +142,7 @@ pub struct Gate {
 /// required for every operator except `exists` and `is_true`,
 /// which take none.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Predicate {
     /// Name of the input to read.
     pub input: String,
@@ -314,6 +317,7 @@ impl std::error::Error for PolicyError {}
 /// An operator-signed policy revision: policy + epoch + HMAC tag over
 /// the canonical JSON of `{epoch, policy}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SignedPolicyRevision {
     pub epoch: u64,
     pub policy: Policy,
@@ -323,8 +327,9 @@ pub struct SignedPolicyRevision {
 
 impl SignedPolicyRevision {
     fn canonical(epoch: u64, policy: &Policy) -> Vec<u8> {
-        serde_json::to_vec(&serde_json::json!({"epoch": epoch, "policy": policy}))
-            .expect("policy serializes")
+        // Sorted-key canonical form (see finish): plain serialization is
+        // insertion-ordered under serde_json preserve_order unification.
+        canonical_json(&serde_json::json!({"epoch": epoch, "policy": policy})).into_bytes()
     }
 
     /// Sign a revision. Operator-side only: whoever holds `key` is the
@@ -347,9 +352,21 @@ impl SignedPolicyRevision {
     }
 
     pub fn verify(&self, key: &[u8; 32]) -> Result<(), PolicyError> {
+        // Depth/size budget before canonical serialization recurses.
+        validate_policy_inputs(&self.policy, &Inputs::default())?;
         use hmac::{Hmac, Mac};
         let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts any key length");
         mac.update(&Self::canonical(self.epoch, &self.policy));
+        if self.tag.len() != 64
+            || !self
+                .tag
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(PolicyError(
+                "signed policy: tag must be 64 lowercase hex chars".to_string(),
+            ));
+        }
         let tag = hex::decode(&self.tag)
             .map_err(|_| PolicyError("signed policy: malformed tag".to_string()))?;
         mac.verify_slice(&tag)
@@ -370,7 +387,89 @@ pub fn evaluate_signed(
     Ok((evaluate(&revision.policy, inputs)?, digest))
 }
 
+fn brief(s: &str) -> String {
+    s.chars().take(64).collect()
+}
+fn clean_identity(s: &str) -> bool {
+    !s.trim().is_empty() && s.trim() == s && s.len() <= 4096 && !s.chars().any(|c| c.is_control())
+}
+fn value_budget(v: &Value, depth: usize, total: &mut usize) -> Result<(), PolicyError> {
+    if depth > 64 {
+        return Err(PolicyError("value nested too deeply".into()));
+    }
+    match v {
+        Value::String(s) => *total += s.len(),
+        Value::Array(a) => {
+            if a.len() > 100_000 {
+                return Err(PolicyError("array too long".into()));
+            }
+            for item in a {
+                value_budget(item, depth + 1, total)?;
+            }
+        }
+        Value::Object(o) => {
+            if o.len() > 100_000 {
+                return Err(PolicyError("object too large".into()));
+            }
+            for (k, item) in o {
+                *total += k.len();
+                value_budget(item, depth + 1, total)?;
+            }
+        }
+        _ => {}
+    }
+    if *total > 1_000_000 {
+        return Err(PolicyError("value exceeds 1000000 total chars".into()));
+    }
+    Ok(())
+}
+fn validate_policy_inputs(policy: &Policy, inputs: &Inputs) -> Result<(), PolicyError> {
+    if policy.gates.len() > 100_000 || inputs.len() > 100_000 {
+        return Err(PolicyError("policy/inputs too large".into()));
+    }
+    let mut total = 0usize;
+    let mut gate_names = std::collections::HashSet::new();
+    let mut n_pred = 0usize;
+    for gate in &policy.gates {
+        if !clean_identity(&gate.name) {
+            return Err(PolicyError(
+                "gate names must be clean strings <= 4096 chars".into(),
+            ));
+        }
+        if !gate_names.insert(gate.name.as_str()) {
+            return Err(PolicyError(format!(
+                "duplicate gate name {}",
+                brief(&gate.name)
+            )));
+        }
+        n_pred += gate.predicates.len();
+        if n_pred > 100_000 {
+            return Err(PolicyError("too many predicates".into()));
+        }
+        for pred in &gate.predicates {
+            if !clean_identity(&pred.input) {
+                return Err(PolicyError(
+                    "predicate inputs must be clean strings <= 4096 chars".into(),
+                ));
+            }
+            if let Some(t) = &pred.threshold {
+                value_budget(t, 0, &mut total)?;
+            }
+        }
+    }
+    for (k, v) in inputs {
+        if !clean_identity(k) {
+            return Err(PolicyError(
+                "input names must be clean strings <= 4096 chars".into(),
+            ));
+        }
+        value_budget(v, 0, &mut total)?;
+    }
+    Ok(())
+}
+
 pub fn evaluate(policy: &Policy, inputs: &Inputs) -> Result<Evaluation, PolicyError> {
+    validate_policy_inputs(policy, inputs)?;
     if policy.gates.is_empty() {
         return match policy.on_empty {
             EmptyPolicy::Deny => Ok(finish(Verdict::Deny, None, Vec::new())),
@@ -476,7 +575,7 @@ fn eval_predicate(
                 MissingInput::Fail => Ok(trace(None, PredicateOutcome::MissingInput)),
                 MissingInput::Error => Err(PolicyError(format!(
                     "missing input '{}': caller configured on_missing_input = error",
-                    p.input
+                    brief(&p.input)
                 ))),
             }
         }
@@ -494,14 +593,18 @@ fn compare(op: Op, actual: &Value, threshold: Option<&Value>) -> PredicateOutcom
     use PredicateOutcome::*;
     match op {
         Op::Lt | Op::Le | Op::Gt | Op::Ge => {
-            let (Some(a), Some(t)) = (actual.as_f64(), threshold.and_then(Value::as_f64)) else {
+            let Some(t) = threshold else {
                 return TypeMismatch;
             };
+            let Some(ord) = compare_numbers(actual, t) else {
+                return TypeMismatch;
+            };
+            use std::cmp::Ordering::*;
             let pass = match op {
-                Op::Lt => a < t,
-                Op::Le => a <= t,
-                Op::Gt => a > t,
-                _ => a >= t,
+                Op::Lt => ord == Less,
+                Op::Le => ord != Greater,
+                Op::Gt => ord == Greater,
+                _ => ord != Less,
             };
             if pass {
                 Passed
@@ -558,6 +661,48 @@ fn compare(op: Op, actual: &Value, threshold: Option<&Value>) -> PredicateOutcom
         },
         // `exists` is fully handled in eval_predicate.
         Op::Exists => Passed,
+    }
+}
+
+/// Exact numeric ordering: integers compare in i128 (no 2^53 rounding);
+/// int-vs-float compares exactly when the float is integral/in range,
+/// otherwise by float order (a non-integral float cannot equal an int).
+fn compare_numbers(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    let int_of = |v: &Value| -> Option<i128> {
+        v.as_i64()
+            .map(i128::from)
+            .or_else(|| v.as_u64().map(i128::from))
+    };
+    match (int_of(a), int_of(b)) {
+        (Some(x), Some(y)) => Some(x.cmp(&y)),
+        (Some(x), None) => {
+            let f = b.as_f64()?;
+            if !f.is_finite() {
+                return None;
+            }
+            if f >= 1.7e38 {
+                return Some(Ordering::Less);
+            }
+            if f <= -1.7e38 {
+                return Some(Ordering::Greater);
+            }
+            if f.fract() == 0.0 {
+                Some(x.cmp(&(f as i128)))
+            } else if (x as f64) < f {
+                // x integral, f non-integral: float order is exact here
+                // unless x rounds past f; guard with floor comparison.
+                Some(if x <= f.floor() as i128 {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                })
+            } else {
+                Some(Ordering::Greater)
+            }
+        }
+        (None, Some(_)) => compare_numbers(b, a).map(|o| o.reverse()),
+        (None, None) => a.as_f64()?.partial_cmp(&b.as_f64()?),
     }
 }
 
@@ -638,15 +783,17 @@ fn manifest() -> OrganelleManifest {
                     .to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
+                "additionalProperties": false,
                 "required": ["policy", "inputs"],
                 "properties": {
                     "policy": {
                         "type": "object",
+                        "additionalProperties": false,
                         "required": ["on_empty", "on_missing_input", "gates"],
                         "properties": {
                             "on_empty": {"enum": ["deny", "error"]},
                             "on_missing_input": {"enum": ["fail", "error"]},
-                            "gates": {"type": "array"}
+                            "gates": {"type": "array", "maxItems": 100000}
                         }
                     },
                     "inputs": {"type": "object"}
@@ -697,6 +844,17 @@ impl Organelle for PolicyGate {
     ) -> Result<Value, OrganelleError> {
         match op {
             "evaluate" => {
+                let obj = input
+                    .as_object()
+                    .ok_or_else(|| OrganelleError::new("rejected", "input must be an object"))?;
+                for k in obj.keys() {
+                    if !["policy", "inputs"].contains(&k.as_str()) {
+                        return Err(OrganelleError::new(
+                            "rejected",
+                            format!("unknown field {}", brief(k)),
+                        ));
+                    }
+                }
                 let policy: Policy = serde_json::from_value(input["policy"].clone())
                     .map_err(|e| OrganelleError::new("rejected", format!("policy: {e}")))?;
                 let inputs_value = &input["inputs"];
@@ -713,7 +871,10 @@ impl Organelle for PolicyGate {
                 serde_json::to_value(&evaluation)
                     .map_err(|e| OrganelleError::failed(format!("serialize evaluation: {e}")))
             }
-            _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+            _ => Err(OrganelleError::not_found(format!(
+                "unknown op {}",
+                brief(op)
+            ))),
         }
     }
 }

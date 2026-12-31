@@ -29,7 +29,7 @@
 //! [`sign_advertisement`], [`write_advertisement`],
 //! [`verify_advertisement`], [`select_device`].
 
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, VerifyingKey};
 use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
 use organelle_manifest::{
     Authority, Contract, MutationClass, OrganelleManifest, ReceiptPolicy, Transport, Valence,
@@ -121,6 +121,12 @@ pub struct DiscoveryReport {
 // Discovery (pure, local host)
 // ---------------------------------------------------------------------------
 
+fn brief(s: &str) -> String {
+    s.chars().take(64).collect()
+}
+fn clean_identity(s: &str) -> bool {
+    !s.trim().is_empty() && s.trim() == s && s.len() <= 4096 && !s.chars().any(|c| c.is_control())
+}
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -172,7 +178,7 @@ fn ram_bytes() -> Option<u64> {
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("MemTotal:") {
             let kb: u64 = rest.trim().trim_end_matches("kB").trim().parse().ok()?;
-            return Some(kb * 1024);
+            return kb.checked_mul(1024);
         }
     }
     None
@@ -233,6 +239,9 @@ fn enumerate_rocm(smi: &std::path::Path) -> Vec<ComputeDevice> {
         return Vec::new();
     };
     let mut devs = Vec::new();
+    if cards.len() > 1024 {
+        return Vec::new();
+    }
     let mut keys: Vec<&String> = cards.keys().collect();
     keys.sort();
     for k in keys {
@@ -240,6 +249,7 @@ fn enumerate_rocm(smi: &std::path::Path) -> Vec<ComputeDevice> {
         let name = card["Card Series"]
             .as_str()
             .or_else(|| card["Card Model"].as_str())
+            .filter(|n| clean_identity(n))
             .unwrap_or("AMD GPU")
             .to_string();
         let mut caps = Map::new();
@@ -340,7 +350,7 @@ pub fn select_device(
                     "no {} device discovered on host {} ({} probe(s) recorded; \
                      refusing to substitute another device kind)",
                     kind.as_str(),
-                    report.hostname,
+                    brief(&report.hostname),
                     report.accelerator_probes.len()
                 ),
             )
@@ -398,7 +408,18 @@ pub fn sign_advertisement(
     keystore: &Keystore,
     role: KeyRole,
 ) -> Result<Value, OrganelleError> {
+    let body_obj = body
+        .as_object()
+        .ok_or_else(|| OrganelleError::failed("advertisement body is not an object"))?;
+    if body_obj.contains_key("signature") {
+        return Err(OrganelleError::failed(
+            "advertisement body already carries a signature",
+        ));
+    }
     let signing_input = canonical_json(body).map_err(OrganelleError::failed)?;
+    if signing_input.len() > 10_000_000 {
+        return Err(OrganelleError::failed("advertisement body too large"));
+    }
     let sig: Signature = keystore
         .sign(role, signing_input.as_bytes())
         .map_err(|e| OrganelleError::failed(format!("keystore sign failed: {e}")))?;
@@ -443,19 +464,59 @@ pub fn write_advertisement(
 /// public key. Returns the parsed advertisement on success.
 pub fn verify_advertisement(v: &Value) -> Result<SignedAdvertisement, String> {
     let obj = v.as_object().ok_or("advertisement is not a JSON object")?;
+    const TOP: [&str; 9] = [
+        "format",
+        "version",
+        "issued_unix",
+        "host",
+        "manifest",
+        "devices",
+        "accelerators",
+        "accelerator_probes",
+        "signature",
+    ];
+    if obj.len() != TOP.len() || obj.keys().any(|k| !TOP.contains(&k.as_str())) {
+        return Err("advertisement fields must be exactly the v1 field set".into());
+    }
     if obj.get("format").and_then(|f| f.as_str()) != Some(ADVERTISEMENT_FORMAT) {
-        return Err(format!("unexpected format: {:?}", obj.get("format")));
+        return Err("unexpected format".into());
+    }
+    if obj.get("version").and_then(|f| f.as_u64()) != Some(ADVERTISEMENT_VERSION) {
+        return Err("unsupported advertisement version".into());
+    }
+    if obj.get("issued_unix").and_then(|f| f.as_u64()).is_none() {
+        return Err("issued_unix must be a non-negative integer".into());
     }
     let sig = obj
         .get("signature")
         .ok_or("advertisement carries no signature")?;
+    let sig_obj = sig.as_object().ok_or("signature is not an object")?;
+    const SIG: [&str; 5] = ["algorithm", "role", "pubkey_hex", "signed", "signature_hex"];
+    if sig_obj.len() != SIG.len() || sig_obj.keys().any(|k| !SIG.contains(&k.as_str())) {
+        return Err("signature fields must be exactly the v1 field set".into());
+    }
     if sig.get("algorithm").and_then(|a| a.as_str()) != Some("ed25519") {
         return Err("signature algorithm is not ed25519".into());
+    }
+    let role = sig
+        .get("role")
+        .and_then(|r| r.as_str())
+        .filter(|r| clean_identity(r))
+        .ok_or("signature has no clean role")?;
+    if sig.get("signed").and_then(|x| x.as_str())
+        != Some("canonical_json(advertisement without \"signature\")")
+    {
+        return Err("signature signed-field mismatch".into());
     }
     let pubkey_hex = sig
         .get("pubkey_hex")
         .and_then(|p| p.as_str())
-        .ok_or("signature has no pubkey_hex")?;
+        .filter(|p| {
+            p.len() == 64
+                && p.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+        .ok_or("signature pubkey_hex must be 64 lowercase hex chars")?;
     let pk_bytes: [u8; 32] = hex::decode(pubkey_hex)
         .map_err(|e| format!("pubkey_hex decode: {e}"))?
         .try_into()
@@ -464,7 +525,12 @@ pub fn verify_advertisement(v: &Value) -> Result<SignedAdvertisement, String> {
     let sig_hex = sig
         .get("signature_hex")
         .and_then(|s| s.as_str())
-        .ok_or("signature has no signature_hex")?;
+        .filter(|p| {
+            p.len() == 128
+                && p.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+        .ok_or("signature signature_hex must be 128 lowercase hex chars")?;
     let sig_bytes: [u8; 64] = hex::decode(sig_hex)
         .map_err(|e| format!("signature_hex decode: {e}"))?
         .try_into()
@@ -474,7 +540,7 @@ pub fn verify_advertisement(v: &Value) -> Result<SignedAdvertisement, String> {
     let mut body = obj.clone();
     body.remove("signature");
     let signing_input = canonical_json(&Value::Object(body))?;
-    vk.verify(signing_input.as_bytes(), &signature)
+    vk.verify_strict(signing_input.as_bytes(), &signature)
         .map_err(|e| format!("signature verification failed: {e}"))?;
 
     let manifest_v = v
@@ -493,16 +559,32 @@ pub fn verify_advertisement(v: &Value) -> Result<SignedAdvertisement, String> {
             .clone(),
     )
     .map_err(|e| format!("accelerators parse: {e}"))?;
+    if devices.len() > 10_000 || accelerators.len() > 10_000 {
+        return Err("device lists too long".into());
+    }
+    organelle_manifest::validate_manifest_json(&manifest_v)
+        .map_err(|e| format!("embedded manifest invalid: {} error(s)", e.len()))?;
+    let mut ids = std::collections::HashSet::new();
+    for d in &devices {
+        if !clean_identity(&d.id) || !clean_identity(&d.name) || !ids.insert(d.id.as_str()) {
+            return Err("device ids/names must be clean and unique".into());
+        }
+    }
+    for a in &accelerators {
+        if a.kind != DeviceKind::Gpu
+            || !devices
+                .iter()
+                .any(|d| d.id == a.id && d.kind == DeviceKind::Gpu)
+        {
+            return Err("accelerators must be GPU devices present in devices".into());
+        }
+    }
     Ok(SignedAdvertisement {
         manifest_json: manifest_v,
         devices,
         accelerators,
         signer_pubkey_hex: pubkey_hex.to_string(),
-        signer_role: sig
-            .get("role")
-            .and_then(|r| r.as_str())
-            .unwrap_or("")
-            .to_string(),
+        signer_role: role.to_string(),
     })
 }
 
@@ -532,7 +614,7 @@ fn manifest() -> OrganelleManifest {
             Contract {
                 op: "discover".to_string(),
                 description: "enumerate local compute devices (CPU always; accelerators only when enumerable) with measured capabilities and the accelerator probe log".to_string(),
-                input_schema: serde_json::json!({"type": "object"}),
+                input_schema: serde_json::json!({"type": "object", "additionalProperties": false, "properties": {}}),
                 mutation_class: None,
                 required_capability: None,
             },
@@ -540,7 +622,7 @@ fn manifest() -> OrganelleManifest {
                 op: "request_device".to_string(),
                 description: "select a discovered device by kind (cpu|gpu); a kind discovery did not find returns a typed device_unavailable refusal, never a fallback".to_string(),
                 input_schema: serde_json::json!({
-                    "type": "object", "required": ["kind"],
+                    "type": "object", "additionalProperties": false, "required": ["kind"],
                     "properties": {"kind": {"type": "string", "enum": ["cpu", "gpu"]}}
                 }),
                 mutation_class: None,
@@ -550,8 +632,8 @@ fn manifest() -> OrganelleManifest {
                 op: "advertise".to_string(),
                 description: "write the signed capability advertisement (manifest + devices, Ed25519 via ref-keystore) to a caller-supplied file path; fails closed when no signer is configured".to_string(),
                 input_schema: serde_json::json!({
-                    "type": "object", "required": ["path"],
-                    "properties": {"path": {"type": "string"}}
+                    "type": "object", "additionalProperties": false, "required": ["path"],
+                    "properties": {"path": {"type": "string", "maxLength": 4096}}
                 }),
                 mutation_class: Some(MutationClass::Write),
                 required_capability: Some("device.advertise".to_string()),
@@ -611,6 +693,28 @@ impl Organelle for DeviceDiscovery {
         op: &str,
         input: Value,
     ) -> Result<Value, OrganelleError> {
+        let allowed: &[&str] = match op {
+            "discover" => &[],
+            "request_device" => &["kind"],
+            "advertise" => &["path"],
+            _ => {
+                return Err(OrganelleError::not_found(format!(
+                    "unknown op {}",
+                    brief(op)
+                )))
+            }
+        };
+        let obj = input
+            .as_object()
+            .ok_or_else(|| OrganelleError::new("invalid_input", "input must be an object"))?;
+        for k in obj.keys() {
+            if !allowed.contains(&k.as_str()) {
+                return Err(OrganelleError::new(
+                    "invalid_input",
+                    format!("unknown field {}", brief(k)),
+                ));
+            }
+        }
         match op {
             "discover" => {
                 let report = discover();
@@ -622,7 +726,7 @@ impl Organelle for DeviceDiscovery {
                 let kind = DeviceKind::parse(kind_s).ok_or_else(|| {
                     OrganelleError::new(
                         "invalid_input",
-                        format!("kind must be \"cpu\" or \"gpu\", got {kind_s:?}"),
+                        format!("kind must be \"cpu\" or \"gpu\", got {:?}", brief(kind_s)),
                     )
                 })?;
                 let report = discover();
@@ -631,20 +735,22 @@ impl Organelle for DeviceDiscovery {
                     .map_err(|e| OrganelleError::failed(format!("serialize device: {e}")))
             }
             "advertise" => {
+                // Path validated before the signer check so mistypes are
+                // not masked by the no-signer denial.
+                let path = input["path"]
+                    .as_str()
+                    .filter(|s| clean_identity(s))
+                    .ok_or_else(|| {
+                        OrganelleError::new(
+                            "invalid_input",
+                            "advertise requires a clean non-empty \"path\" <= 4096 chars",
+                        )
+                    })?;
                 let (keystore, role) = self.signer.as_ref().ok_or_else(|| {
                     OrganelleError::denied(
                         "no signing keystore configured (construct via organelle_with_signer)",
                     )
                 })?;
-                let path = input["path"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        OrganelleError::new(
-                            "invalid_input",
-                            "advertise requires a non-empty \"path\"",
-                        )
-                    })?;
                 let signed = write_advertisement(std::path::Path::new(path), keystore, *role)?;
                 Ok(serde_json::json!({
                     "ok": true,
@@ -654,7 +760,10 @@ impl Organelle for DeviceDiscovery {
                     "accelerators": signed["accelerators"],
                 }))
             }
-            _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+            _ => Err(OrganelleError::not_found(format!(
+                "unknown op {}",
+                brief(op)
+            ))),
         }
     }
 }

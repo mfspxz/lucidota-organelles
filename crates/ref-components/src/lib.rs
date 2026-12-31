@@ -10,6 +10,12 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+fn brief(s: &str) -> String {
+    s.chars().take(64).collect()
+}
+fn clean_identity(s: &str) -> bool {
+    !s.trim().is_empty() && s.trim() == s && s.len() <= 4096 && !s.chars().any(|c| c.is_control())
+}
 
 // ---- Graph shim: same fields/methods the ported code uses, built from
 // explicit (n, edges[, node_types, type_names, node_ids]) input. ----
@@ -45,11 +51,11 @@ impl Graph {
         self.nodes.len()
     }
     pub fn und_degree(&self, v: usize) -> usize {
-        self.und_simple[v].len()
+        self.und_simple.get(v).map_or(0, |a| a.len())
     }
     pub fn type_name(&self, v: usize) -> &str {
         self.type_names
-            .get(self.nodes[v].type_id as usize)
+            .get(self.nodes.get(v).map_or(usize::MAX, |n| n.type_id as usize))
             .map(|s| s.as_str())
             .unwrap_or("?")
     }
@@ -60,7 +66,7 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err(format!("unknown field {}", brief(k))));
         }
     }
     Ok(())
@@ -129,12 +135,9 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
             let mut seen = std::collections::HashSet::new();
             let mut ids = Vec::with_capacity(n);
             for v in a {
-                let id = v
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty() && s.trim() == *s && s.len() <= 4096)
-                    .ok_or_else(|| {
-                        err("node_ids entries must be non-blank unpadded strings <=4096 bytes")
-                    })?;
+                let id = v.as_str().filter(|s| clean_identity(s)).ok_or_else(|| {
+                    err("node_ids entries must be non-blank unpadded strings <=4096 bytes")
+                })?;
                 if !seen.insert(id.to_string()) {
                     return Err(err("node_ids must be unique"));
                 }
@@ -164,7 +167,7 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
                 .iter()
                 .map(|v| {
                     v.as_str()
-                        .filter(|s| !s.trim().is_empty() && s.trim() == *s && s.len() <= 4096)
+                        .filter(|s| clean_identity(s))
                         .map(String::from)
                         .ok_or_else(|| err("type_names entries must be non-blank unpadded strings"))
                 })
@@ -245,9 +248,9 @@ pub fn connected_components_iterative(g: &Graph) -> ComponentsIter {
         stack.push(start as u32);
         while let Some(v) = stack.pop() {
             size += 1;
-            for &w in &g.und_simple[v as usize] {
+            for &w in g.und_simple.get(v as usize).map_or(&[][..], |a| a) {
                 let w = w as usize;
-                if comp[w] == u32::MAX {
+                if w < n && comp[w] == u32::MAX {
                     comp[w] = cid;
                     stack.push(w as u32);
                 }
@@ -450,6 +453,9 @@ pub struct ComponentProfile {
 /// full distance map as (node -> dist) for members only via a dense vec).
 fn bfs_component(g: &Graph, comp: &[u32], cid: u32, start: usize) -> (usize, usize, Vec<i64>) {
     let n = g.n_nodes();
+    if start >= n {
+        return (0, 0, vec![-1i64; n]);
+    }
     let mut dist = vec![-1i64; n];
     let mut queue: Vec<u32> = Vec::new();
     let mut head = 0usize;
@@ -459,9 +465,9 @@ fn bfs_component(g: &Graph, comp: &[u32], cid: u32, start: usize) -> (usize, usi
     while head < queue.len() {
         let v = queue[head] as usize;
         head += 1;
-        for &w in &g.und_simple[v] {
+        for &w in g.und_simple.get(v).map_or(&[][..], |a| a) {
             let w = w as usize;
-            if comp[w] == cid && dist[w] < 0 {
+            if w < n && comp.get(w) == Some(&cid) && dist[w] < 0 {
                 dist[w] = dist[v] + 1;
                 if dist[w] > dist[far] {
                     far = w;
@@ -495,9 +501,11 @@ pub fn profile_components(
     // Internal directed edges + predicate counts per top component (one pass).
     let mut int_dir = vec![0usize; k];
     let mut pred_counts: Vec<HashMap<u8, usize>> = vec![HashMap::new(); k];
-    for &(s, o, p) in &g.edges {
-        let c = comp[s as usize] as usize;
-        debug_assert_eq!(c, comp[o as usize] as usize);
+    for &(s, _o, p) in &g.edges {
+        let Some(&cv) = comp.get(s as usize) else {
+            continue;
+        };
+        let c = cv as usize;
         if c < k {
             int_dir[c] += 1;
             *pred_counts[c].entry(p).or_insert(0) += 1;
@@ -513,7 +521,10 @@ pub fn profile_components(
             if !seen.insert((a, b)) {
                 continue;
             }
-            let c = comp[s as usize] as usize;
+            let Some(&cv) = comp.get(s as usize) else {
+                continue;
+            };
+            let c = cv as usize;
             if c < k {
                 int_pairs[c] += 1;
                 if bridges.contains(&(a, b)) {
@@ -569,13 +580,14 @@ pub fn profile_components(
             let (_b, ecc_a, dist_a) = bfs_component(g, comp, cid as u32, a);
             let mut h: BTreeMap<usize, usize> = BTreeMap::new();
             for &v in mem {
-                let d = dist_a[v];
-                debug_assert!(d >= 0);
-                *h.entry(d as usize).or_insert(0) += 1;
+                let d = dist_a.get(v).copied().unwrap_or(-1);
+                if d >= 0 {
+                    *h.entry(d as usize).or_insert(0) += 1;
+                }
             }
             (ecc_a, h.into_iter().collect())
         };
-        let cyclo = int_pairs[cid] + 1 - size; // pairs - nodes + 1; pairs >= size-1
+        let cyclo = (int_pairs[cid] + 1).saturating_sub(size); // pairs - nodes + 1
         let density = if size > 1 {
             2.0 * int_pairs[cid] as f64 / (size as f64 * (size as f64 - 1.0))
         } else {
@@ -585,7 +597,7 @@ pub fn profile_components(
             rank: cid,
             component_id: cid as u32,
             size,
-            share_of_nodes: size as f64 / n as f64,
+            share_of_nodes: if n == 0 { 0.0 } else { size as f64 / n as f64 },
             nodes_by_type,
             nodes_code: n_code,
             nodes_knowledge: n_know,
@@ -636,6 +648,35 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     "top_k",
                 ],
             )?;
+            // Optionals validated before the graph so their mistypes are
+            // not masked by a malformed graph.
+            let top_k = match input.get("top_k") {
+                None => 5,
+                Some(v) => v
+                    .as_u64()
+                    .ok_or_else(|| err("top_k must be a non-negative integer"))?
+                    as usize,
+            };
+            if top_k > 1000 {
+                return Err(err("top_k out of range"));
+            }
+            if let Some(v) = input.get("bridges") {
+                let a = v
+                    .as_array()
+                    .ok_or_else(|| err("bridges must be an array of [a,b] pairs"))?;
+                if a.len() > 100_000 {
+                    return Err(err("bridges too long"));
+                }
+                for e in a {
+                    let e = e
+                        .as_array()
+                        .filter(|e| e.len() == 2)
+                        .ok_or_else(|| err("bridge must be [a,b]"))?;
+                    if e[0].as_u64().is_none() || e[1].as_u64().is_none() {
+                        return Err(err("bridge endpoint out of range"));
+                    }
+                }
+            }
             let g = graph_from_input(input)?;
             let r = connected_components_iterative(&g);
             let dist = size_distribution(&r.sizes);
@@ -681,14 +722,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     set
                 }
             };
-            let top_k = match input.get("top_k") {
-                None => 5,
-                Some(v) => v
-                    .as_u64()
-                    .ok_or_else(|| err("top_k must be a non-negative integer"))?
-                    as usize,
-            };
-            if top_k > 1000 || top_k.saturating_mul(g.n_nodes()) > 10_000_000 {
+            if top_k.saturating_mul(g.n_nodes()) > 10_000_000 {
                 return Err(err("top_k out of range"));
             }
             let profiles = profile_components(&g, &r.comp, &r.sizes, &bridges, top_k);
@@ -698,7 +732,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "profiles": serde_json::to_value(&profiles).unwrap(),
                 "bridges_supplied": bridges.len()}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            brief(op)
+        ))),
     }
 }
 
@@ -707,7 +744,7 @@ pub fn manifest() -> OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "components".to_string(), codon: "cc".to_string(),
         version: "1.0.0".to_string(), description: "Reference connected components + profile organelle (inventory A07, A09)".to_string(),
-        contracts: vec![Contract { op: "components".to_string(), description: "Iterative-DFS components + size distribution + top-k profiles (diameter LB); bridges/top_k optional".to_string(), input_schema: serde_json::json!({"type":"object","required":["n","edges"]}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "components".to_string(), description: "Iterative-DFS components + size distribution + top-k profiles (diameter LB); bridges/top_k optional".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n","edges"],"properties":{"n":{"type":"integer","minimum":0,"maximum":1000000},"edges":{"type":"array","maxItems":1000000},"node_types":{"type":"array"},"node_ids":{"type":"array"},"type_names":{"type":"array","maxItems":256},"bridges":{"type":"array","maxItems":100000},"top_k":{"type":"integer","minimum":0,"maximum":1000}}}), mutation_class: None, required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly,
             declared_valence: Valence::Proven, required_capability: None,
             granted_capabilities: vec![] },

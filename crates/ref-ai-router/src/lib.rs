@@ -102,13 +102,24 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input object required"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err(format!("unknown field {}", brief(k))));
         }
     }
     Ok(())
 }
+fn brief(s: &str) -> String {
+    s.chars().take(64).collect()
+}
 fn clean_str(s: &str) -> bool {
-    !s.trim().is_empty() && s.trim() == s
+    !s.trim().is_empty() && s.trim() == s && s.len() <= 4096 && !s.chars().any(|c| c.is_control())
+}
+fn scaled_mean(known: &[f64]) -> f64 {
+    // Sum in units of the max so finite scores cannot overflow the mean.
+    let max = known.iter().copied().fold(0.0f64, f64::max);
+    if max == 0.0 {
+        return 0.0;
+    }
+    max * (known.iter().map(|x| x / max).sum::<f64>() / known.len() as f64)
 }
 fn clean_field(input: &Value, key: &str) -> Result<Option<String>, OrganelleError> {
     match input.get(key) {
@@ -127,14 +138,20 @@ fn clean_list(v: &Value, key: &str) -> Result<Vec<String>, OrganelleError> {
     if a.len() > 100_000 {
         return Err(err(format!("{key} exceeds 100000")));
     }
-    a.iter()
-        .map(|x| {
-            x.as_str()
-                .filter(|s| clean_str(s))
-                .map(String::from)
-                .ok_or_else(|| err(format!("{key} must contain non-blank unpadded strings")))
-        })
-        .collect()
+    let mut total = 0usize;
+    let mut out = Vec::with_capacity(a.len());
+    for x in a {
+        let s = x
+            .as_str()
+            .filter(|s| clean_str(s))
+            .ok_or_else(|| err(format!("{key} must contain non-blank unpadded strings")))?;
+        total += s.len();
+        if total > 1_000_000 {
+            return Err(err(format!("{key} exceeds 1000000 total chars")));
+        }
+        out.push(s.to_string());
+    }
+    Ok(out)
 }
 fn opt_int(input: &Value, key: &str, lo: i64, hi: i64) -> Result<Option<i64>, OrganelleError> {
     match input.get(key) {
@@ -166,7 +183,7 @@ fn eff_score(stats: &Value) -> Result<Option<f64>, OrganelleError> {
         .ok_or_else(|| err("stats must be an object"))?;
     for k in obj.keys() {
         if !["latN", "ok", "fail", "tokTotal", "latTotalMs"].contains(&k.as_str()) {
-            return Err(err(format!("unknown stats field {k}")));
+            return Err(err(format!("unknown stats field {}", brief(k))));
         }
     }
     let get = |k: &str| -> Result<f64, OrganelleError> {
@@ -208,7 +225,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "validate_kv_lane" => &["kv"],
         "tokens_of" => &["data"],
         "week_start" => &["ts_ms"],
-        _ => return Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => {
+            return Err(OrganelleError::not_found(format!(
+                "unknown op {}",
+                brief(op)
+            )))
+        }
     };
     check_fields(input, allowed)?;
     match op {
@@ -382,10 +404,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     }
                     continue;
                 }
-                let mean = known.iter().sum::<f64>() / known.len() as f64;
-                if !mean.is_finite() {
-                    return Err(err("efficiency mean overflow"));
-                }
+                let mean = scaled_mean(&known);
                 let mut idx: Vec<usize> = (0..group.len()).collect();
                 idx.sort_by(|&a, &b| {
                     let sa = scores[a].unwrap_or(mean);
@@ -422,6 +441,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 None => Vec::new(),
                 Some(v) => clean_list(v, "quota_down")?,
             };
+            for (list, key) in [(&cooldown, "cooldown"), (&quota, "quota_down")] {
+                let mut seen = std::collections::HashSet::new();
+                if list.iter().any(|m| !seen.insert(m.as_str())) {
+                    return Err(err(format!("{key} must be unique")));
+                }
+            }
+            let cooldown_set: std::collections::HashSet<&str> =
+                cooldown.iter().map(|m| m.as_str()).collect();
+            let quota_set: std::collections::HashSet<&str> =
+                quota.iter().map(|m| m.as_str()).collect();
             let pick = clean_field(input, "pick")?;
             if let Some(p) = &pick {
                 if !models.contains(p) {
@@ -443,7 +472,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let key = |m: &str| format!("{lane}::{m}");
             let alive: Vec<String> = models
                 .into_iter()
-                .filter(|m| !cooldown.contains(&key(m)) && !quota.contains(&key(m)))
+                .filter(|m| {
+                    !cooldown_set.contains(key(m).as_str()) && !quota_set.contains(key(m).as_str())
+                })
                 .collect();
             let score_of = |m: &str| -> Result<Option<f64>, OrganelleError> {
                 match stats.get(key(m)) {
@@ -458,10 +489,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let known: Vec<f64> = scores.values().flatten().copied().collect();
             let mut ordered = alive;
             if !known.is_empty() {
-                let mean = known.iter().sum::<f64>() / known.len() as f64;
-                if !mean.is_finite() {
-                    return Err(err("efficiency mean overflow"));
-                }
+                let mean = scaled_mean(&known);
                 ordered.sort_by(|a, b| {
                     scores[b]
                         .unwrap_or(mean)
@@ -470,7 +498,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 });
             }
             if let Some(pick) = pick {
-                if !cooldown.contains(&key(&pick)) && !quota.contains(&key(&pick)) {
+                if !cooldown_set.contains(key(&pick).as_str())
+                    && !quota_set.contains(key(&pick).as_str())
+                {
                     ordered.retain(|m| m != &pick);
                     ordered.insert(0, pick);
                 }
@@ -568,8 +598,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         return Err(err("pace name case mismatch"));
                     }
                     if let Some(s) = input.get("state") {
-                        if !s.is_object() {
-                            return Err(err("state must be an object"));
+                        check_fields(s, &["tokens", "updated"])?;
+                        if let Some(v) = s.get("tokens") {
+                            v.as_f64()
+                                .filter(|x| x.is_finite() && *x >= 0.0)
+                                .ok_or_else(|| err("state.tokens out of range"))?;
+                        }
+                        if let Some(v) = s.get("updated") {
+                            v.as_f64()
+                                .filter(|n| n.is_finite() && *n >= 0.0 && n.fract() == 0.0)
+                                .ok_or_else(|| err("state.updated must be an integer"))?;
                         }
                     }
                     return Ok(serde_json::json!({"take": true, "left": Value::Null,
@@ -732,7 +770,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let start = (days - (dow + 6) % 7) * day;
             Ok(serde_json::json!({"week_start_ms": start as i64}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            brief(op)
+        ))),
     }
 }
 fn has_word(m: &str, word: &str) -> bool {
@@ -772,7 +813,10 @@ fn valid_lane_name(s: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_' || *c == b'-')
 }
 fn valid_https(s: &str) -> bool {
-    if s.chars().any(|c| c.is_whitespace()) {
+    if s.len() > 4096
+        || s.chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+    {
         return false;
     }
     let Some(rest) = s.strip_prefix("https://") else {
@@ -788,6 +832,7 @@ fn valid_https(s: &str) -> bool {
     };
     if let Some(p) = port {
         if p.is_empty()
+            || (p.len() > 1 && p.starts_with('0'))
             || !p.bytes().all(|b| b.is_ascii_digit())
             || p.parse::<u32>().map_or(true, |n| n == 0 || n > 65535)
         {
@@ -808,16 +853,17 @@ pub fn manifest() -> OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "ai-router".to_string(), codon: "ar".to_string(),
         version: "1.0.0".to_string(), description: "Reference ai-router size selection/timeouts/efficiency ordering (free-stack ai-router.js port)".to_string(),
-        contracts: vec![Contract { op: "select_nvidia".to_string(), description: "Size-based NVIDIA model selection".to_string(), input_schema: serde_json::json!({"type":"object","required":["messages"]}), mutation_class: None, required_capability: None },
-Contract { op: "timeout".to_string(), description: "Per-model attempt timeout".to_string(), input_schema: serde_json::json!({"type":"object","required":["model"]}), mutation_class: None, required_capability: None },
-Contract { op: "efficiency".to_string(), description: "effScore + efficiency ordering of lanes/models".to_string(), input_schema: serde_json::json!({"type":"object","required":["lanes"]}), mutation_class: None, required_capability: None },
-Contract { op: "free_catalog".to_string(), description: "OpenRouter free-model catalog filter".to_string(), input_schema: serde_json::json!({"type":"object","required":["payload"]}), mutation_class: None, required_capability: None },
-Contract { op: "pace".to_string(), description: "Token-bucket pacing take/left".to_string(), input_schema: serde_json::json!({"type":"object","required":["name", "now_ms"]}), mutation_class: None, required_capability: None },
-Contract { op: "classify_sig".to_string(), description: "Failure signature classification".to_string(), input_schema: serde_json::json!({"type":"object","required":["msg"]}), mutation_class: None, required_capability: None },
-Contract { op: "pin".to_string(), description: "Explicit model pin parsing".to_string(), input_schema: serde_json::json!({"type":"object","required":["model", "lanes"]}), mutation_class: None, required_capability: None },
-Contract { op: "validate_kv_lane".to_string(), description: "KV lane record validation".to_string(), input_schema: serde_json::json!({"type":"object","required":["kv"]}), mutation_class: None, required_capability: None },
-Contract { op: "tokens_of".to_string(), description: "Usage token extraction".to_string(), input_schema: serde_json::json!({"type":"object","required":["data"]}), mutation_class: None, required_capability: None },
-Contract { op: "week_start".to_string(), description: "Monday 00:00 UTC week start".to_string(), input_schema: serde_json::json!({"type":"object","required":["ts_ms"]}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "select_nvidia".to_string(), description: "Size-based NVIDIA model selection".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["messages"],"properties":{"messages":{"type":"array","maxItems":100000},"max_tokens":{"type":"integer"},"dense_override":{"type":"string","maxLength":4096}}}), mutation_class: None, required_capability: None },
+Contract { op: "timeout".to_string(), description: "Per-model attempt timeout".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["model"],"properties":{"model":{"type":"string","maxLength":4096},"model_timeouts":{"type":"object"},"lane_timeout_ms":{"type":"integer"}}}), mutation_class: None, required_capability: None },
+Contract { op: "efficiency".to_string(), description: "effScore + efficiency ordering of lanes/models".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["lanes"],"properties":{"lanes":{"type":"array","maxItems":100000}}}), mutation_class: None, required_capability: None },
+Contract { op: "order_models".to_string(), description: "Cooldown/quota/efficiency model ordering".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["lane","models"],"properties":{"lane":{"type":"string","maxLength":4096},"models":{"type":"array","maxItems":100000},"cooldown":{"type":"array","maxItems":100000},"quota_down":{"type":"array","maxItems":100000},"stats":{"type":"object"},"pick":{"type":"string","maxLength":4096}}}), mutation_class: None, required_capability: None },
+Contract { op: "free_catalog".to_string(), description: "OpenRouter free-model catalog filter".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["payload"],"properties":{"payload":{"type":"object"}}}), mutation_class: None, required_capability: None },
+Contract { op: "pace".to_string(), description: "Token-bucket pacing take/left".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["name","now_ms"],"properties":{"name":{"type":"string","maxLength":4096},"now_ms":{"type":"integer"},"state":{"type":"object"}}}), mutation_class: None, required_capability: None },
+Contract { op: "classify_sig".to_string(), description: "Failure signature classification".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["msg"],"properties":{"msg":{"type":"string"}}}), mutation_class: None, required_capability: None },
+Contract { op: "pin".to_string(), description: "Explicit model pin parsing".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["model","lanes"],"properties":{"model":{"type":"string","maxLength":4096},"lanes":{"type":"array","maxItems":100000}}}), mutation_class: None, required_capability: None },
+Contract { op: "validate_kv_lane".to_string(), description: "KV lane record validation".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["kv"],"properties":{"kv":{"type":"object"}}}), mutation_class: None, required_capability: None },
+Contract { op: "tokens_of".to_string(), description: "Usage token extraction".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["data"],"properties":{"data":{"type":"object"}}}), mutation_class: None, required_capability: None },
+Contract { op: "week_start".to_string(), description: "Monday 00:00 UTC week start".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["ts_ms"],"properties":{"ts_ms":{"type":"integer"}}}), mutation_class: None, required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly,
             declared_valence: Valence::Proven, required_capability: None,
             granted_capabilities: vec![] },

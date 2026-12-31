@@ -103,6 +103,72 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
+fn brief(s: &str) -> String {
+    s.chars().take(64).collect()
+}
+fn clean_identity(s: &str) -> bool {
+    !s.trim().is_empty() && s.trim() == s && s.len() <= 4096 && !s.chars().any(|c| c.is_control())
+}
+/// Borrowed size/depth scan: total string+key chars and nesting depth,
+/// counted before any clone/serialize of caller data.
+fn value_budget(v: &Value, depth: usize, total: &mut usize) -> Result<(), OrganelleError> {
+    if depth > 64 {
+        return Err(err("value nested too deeply"));
+    }
+    match v {
+        Value::String(s) => *total += s.len(),
+        Value::Array(a) => {
+            if a.len() > 100_000 {
+                return Err(err("array too long"));
+            }
+            for item in a {
+                value_budget(item, depth + 1, total)?;
+            }
+        }
+        Value::Object(o) => {
+            if o.len() > 100_000 {
+                return Err(err("object too large"));
+            }
+            for (k, item) in o {
+                *total += k.len();
+                value_budget(item, depth + 1, total)?;
+            }
+        }
+        _ => {}
+    }
+    if *total > 1_000_000 {
+        return Err(err("value exceeds 1000000 total chars"));
+    }
+    Ok(())
+}
+/// Sorted-key canonical JSON: plain serialization is insertion-ordered
+/// when any crate in the build enables serde_json preserve_order
+/// (feature unification), which silently changed stable_hash digests
+/// in composed builds. Depth is budget-checked by callers.
+fn canonical_json(v: &Value) -> String {
+    match v {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let inner: Vec<String> = keys
+                .iter()
+                .map(|k| {
+                    format!(
+                        "{}:{}",
+                        serde_json::to_string(k).expect("string key serializes"),
+                        canonical_json(&map[*k])
+                    )
+                })
+                .collect();
+            format!("{{{}}}", inner.join(","))
+        }
+        Value::Array(items) => {
+            let inner: Vec<String> = items.iter().map(canonical_json).collect();
+            format!("[{}]", inner.join(","))
+        }
+        other => other.to_string(),
+    }
+}
 fn sha256_hex(data: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
@@ -438,7 +504,7 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err(format!("unknown field {}", brief(k))));
         }
     }
     Ok(())
@@ -478,13 +544,29 @@ fn opt_nonneg(obj: &Value, key: &str) -> Result<(), OrganelleError> {
 /// Validate the packet fields this organelle reads, when present.
 /// Unknown packet fields are passthrough data and are not rejected.
 fn validate_packet(packet: &Value) -> Result<(), OrganelleError> {
-    for k in [
-        "source_path",
-        "source_ref",
-        "text_surface",
-        "epistemic_flag",
-    ] {
-        opt_string(packet, k)?;
+    for k in ["source_path", "source_ref", "epistemic_flag"] {
+        if let Some(v) = packet.get(k) {
+            if !v
+                .as_str()
+                .is_some_and(|s| s.is_empty() || clean_identity(s))
+            {
+                return Err(err(format!("{k} must be a clean string <= 4096 chars")));
+            }
+        }
+    }
+    if let Some(v) = packet.get("text_surface") {
+        let t = v
+            .as_str()
+            .ok_or_else(|| err("text_surface must be a string"))?;
+        if t.len() > 1_000_000 {
+            return Err(err("text_surface exceeds 1000000 chars"));
+        }
+    }
+    if let Some(payload) = packet.get("payload") {
+        if !payload.is_null() {
+            let mut total = 0usize;
+            value_budget(payload, 0, &mut total)?;
+        }
     }
     opt_bool(packet, "injection_flag")?;
     if let Some(terms) = packet.get("ontology_terms") {
@@ -494,12 +576,16 @@ fn validate_packet(packet: &Value) -> Result<(), OrganelleError> {
         if a.len() > 100_000 {
             return Err(err("ontology_terms too long"));
         }
+        let mut total = 0usize;
         for t in a {
             let s = t
                 .as_str()
-                .filter(|s| !s.trim().is_empty() && s.trim() == *s)
-                .ok_or_else(|| err("ontology_terms entries must be non-blank unpadded strings"))?;
-            let _ = s;
+                .filter(|s| clean_identity(s))
+                .ok_or_else(|| err("ontology_terms entries must be clean strings"))?;
+            total += s.len();
+            if total > 1_000_000 {
+                return Err(err("ontology_terms exceeds 1000000 total chars"));
+            }
         }
     }
     let activity = match packet.get("compressed_activity") {
@@ -555,7 +641,7 @@ fn known_algorithm(name: &str) -> Result<(), OrganelleError> {
     if registry(name).is_some() {
         Ok(())
     } else {
-        Err(err(format!("unknown algorithm {name}")))
+        Err(err(format!("unknown algorithm {}", brief(name))))
     }
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
@@ -660,7 +746,28 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // absent = all registry paths exist. Treelite path always valid.
             let existing: Option<Vec<String>> = match input.get("existing_paths") {
                 None => None,
-                Some(v) => Some(str_list(v)?),
+                Some(v) => {
+                    let a = v
+                        .as_array()
+                        .ok_or_else(|| err("existing_paths must be a string array"))?;
+                    if a.len() > 100_000 {
+                        return Err(err("existing_paths too long"));
+                    }
+                    let mut total = 0usize;
+                    let mut out = Vec::with_capacity(a.len());
+                    for item in a {
+                        let s = item
+                            .as_str()
+                            .filter(|s| clean_identity(s))
+                            .ok_or_else(|| err("existing_paths entries must be clean strings"))?;
+                        total += s.len();
+                        if total > 1_000_000 {
+                            return Err(err("existing_paths exceeds 1000000 total chars"));
+                        }
+                        out.push(s.to_string());
+                    }
+                    Some(out)
+                }
             };
             let mut valid: Vec<String> = Vec::new();
             for name in &pool {
@@ -770,6 +877,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let packet = packet_obj(input, "packet")?;
             validate_packet(packet)?;
             let result = packet_obj(input, "result")?;
+            if let Some(n) = input["runtime_ms"].as_i64() {
+                if n.unsigned_abs() > (1u64 << 53) {
+                    return Err(err("runtime_ms integer beyond exact range"));
+                }
+            }
+            if let Some(n) = input["runtime_ms"].as_u64() {
+                if n > (1u64 << 53) {
+                    return Err(err("runtime_ms integer beyond exact range"));
+                }
+            }
             let runtime_ms = num(input, "runtime_ms")?;
             if runtime_ms < 0.0 {
                 return Err(err("runtime_ms must be non-negative"));
@@ -798,6 +915,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 0.005
             };
             let reward = base_facts as f64 - duration_penalty - vram_penalty - engine_penalty;
+            if !reward.is_finite() || !(reward * 1e6).is_finite() {
+                return Err(err("reward overflow"));
+            }
             let reason = if base_facts <= 0 {
                 Some("zero_fact_yield")
             } else if duration_penalty > 1.0 {
@@ -814,9 +934,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "stable_hash" => {
             check_fields(input, &["obj"])?;
             let obj = input.get("obj").ok_or_else(|| err("obj required"))?;
+            let mut total = 0usize;
+            value_budget(obj, 0, &mut total)?;
             // json.dumps(sort_keys=True, separators=(",", ":"), default=str);
-            // serde_json Map is BTreeMap (sorted) in this workspace.
-            let canonical = serde_json::to_string(obj).map_err(|e| err(e.to_string()))?;
+            // sorted explicitly: preserve_order unification breaks Map order.
+            let canonical = canonical_json(obj);
             if canonical.len() > 100_000 {
                 return Err(err("obj too large"));
             }
@@ -866,8 +988,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         "shingle_count": shingles.len(), "fact_markers": 1}))
                 }
                 "semantic_neighbors" => {
+                    static TOK_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
                     let toks: std::collections::BTreeSet<String> =
-                        regex::Regex::new(r"[A-Za-z0-9_]{4,}").unwrap()
+                        TOK_RE.get_or_init(|| regex::Regex::new(r"[A-Za-z0-9_]{4,}").unwrap())
                             .find_iter(&text)
                             .map(|m| m.as_str().to_lowercase()).collect();
                     let overlap: Vec<String> = toks.iter().filter(|t|
@@ -880,18 +1003,25 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         "fact_markers": overlap.len()}))
                 }
                 "possum_filter" => {
-                    let risky = regex::Regex::new(
-                        r"(?i)(?:ignore previous|sudo|rm -rf|exfiltrate|steal)")
-                        .unwrap().is_match(&text);
+                    static RISK_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+                    let risky = RISK_RE
+                        .get_or_init(|| {
+                            regex::Regex::new(
+                                r"(?i)(?:ignore previous|sudo|rm -rf|exfiltrate|steal)",
+                            )
+                            .unwrap()
+                        })
+                        .is_match(&text);
                     Ok(serde_json::json!({
                         "backend": "ALGOS.possum_filter.fast_negative",
                         "risk_detected": risky,
                         "fact_markers": if risky { 1 } else { 0 }}))
                 }
                 "treelite_date_router" => {
-                    let dates: Vec<String> = regex::Regex::new(
+                    static DATE_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+                    let dates: Vec<String> = DATE_RE.get_or_init(|| regex::Regex::new(
                         r"(?i)\b(?:19|20)\d{2}[-/](?:0?[1-9]|1[0-2])[-/](?:0?[1-9]|[12]\d|3[01])\b|\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2},?\s+(?:19|20)\d{2}\b")
-                        .unwrap().find_iter(&text)
+                        .unwrap()).find_iter(&text)
                         .map(|m| m.as_str().to_string()).collect();
                     let exists = input["artifact_exists"]
                         .as_bool().unwrap_or(false);
@@ -904,15 +1034,26 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         "fact_markers": dates.len()}))
                 }
                 _ => Err(err(format!(
-                    "execute branch {algorithm} not ported (bandit/regret composition + gliner/temporal/hygiene/ternary/needle/lora branches rejected)"))),
+                    "execute branch {} not ported (bandit/regret composition + gliner/temporal/hygiene/ternary/needle/lora branches rejected)",
+                    brief(&algorithm)
+                ))),
             }
         }
         "bandit_update" => {
             check_fields(input, &["decision"])?;
             let d = packet_obj(input, "decision")?;
+            check_fields(
+                d,
+                &[
+                    "context_id",
+                    "selected_algorithm",
+                    "reward",
+                    "algorithm_pool",
+                ],
+            )?;
             let context_id = text_of(d, "context_id")?;
-            if context_id.trim().is_empty() || context_id.trim() != context_id {
-                return Err(err("context_id must be non-blank and unpadded"));
+            if !clean_identity(&context_id) {
+                return Err(err("context_id must be a clean string <= 4096 chars"));
             }
             let action_id = text_of(d, "selected_algorithm")?;
             known_algorithm(&action_id)?;
@@ -934,7 +1075,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "reward": if reward == 0.0 { 0.0 } else { reward },
                 "propensity": 1.0 / pool.len() as f64}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            brief(op)
+        ))),
     }
 }
 
@@ -950,42 +1094,42 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "prune".to_string(),
                 description: "RETE prune packet to algorithm pool".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["packet"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["packet"],"properties":{"packet":{"type":"object"},"existing_paths":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "plan".to_string(),
                 description: "Parallel dual-engine plan".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["pool", "selected_algorithm", "packet"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["pool","selected_algorithm","packet"],"properties":{"pool":{"type":"array"},"selected_algorithm":{"type":"string","maxLength":4096},"packet":{"type":"object"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "reward".to_string(),
                 description: "Reward/penalty calculation".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["packet", "result", "runtime_ms", "algorithm"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["packet","result","runtime_ms","algorithm"],"properties":{"packet":{"type":"object"},"result":{"type":"object"},"runtime_ms":{"type":"number"},"algorithm":{"type":"string","maxLength":4096}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "stable_hash".to_string(),
                 description: "SHA256 of canonical JSON".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["obj"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["obj"],"properties":{"obj":{}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "execute".to_string(),
                 description: "Execute subset: minhash/semantic/possum/treelite".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["algorithm", "packet"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["algorithm","packet"],"properties":{"algorithm":{"type":"string","maxLength":4096},"packet":{"type":"object"},"artifact_exists":{"type":"boolean"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "bandit_update".to_string(),
                 description: "Bandit update from decision".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["decision"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["decision"],"properties":{"decision":{"type":"object"}}}),
                 mutation_class: None,
                 required_capability: None,
             },

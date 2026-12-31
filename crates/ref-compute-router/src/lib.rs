@@ -82,10 +82,13 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .ok_or_else(|| err("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err(format!("unknown field {k}")));
+            return Err(err(format!("unknown field {}", brief(k))));
         }
     }
     Ok(())
+}
+fn brief(s: &str) -> String {
+    s.chars().take(64).collect()
 }
 fn nz(v: f64) -> f64 {
     if v == 0.0 {
@@ -95,7 +98,7 @@ fn nz(v: f64) -> f64 {
     }
 }
 fn clean(s: &str) -> Result<(), OrganelleError> {
-    if s.is_empty() || s.trim() != s || s.len() > 4096 {
+    if s.is_empty() || s.trim() != s || s.len() > 4096 || s.chars().any(|c| c.is_control()) {
         return Err(err("identities must be non-blank, unpadded, <= 4096 chars"));
     }
     Ok(())
@@ -119,6 +122,14 @@ const EXTRA_FIELDS: &[&str] = &[
     "characterizes_source",
     "campaign",
 ];
+fn clean_reason(s: &str) -> Result<(), OrganelleError> {
+    if s.trim().is_empty() || s.len() > 4096 || s.chars().any(|c| c.is_control()) {
+        return Err(err(
+            "reasons/notes must be non-blank, <= 4096 chars, no control",
+        ));
+    }
+    Ok(())
+}
 fn validate_extra(extra: &Value) -> Result<(), OrganelleError> {
     check_fields(extra, EXTRA_FIELDS)?;
     for key in ["priority_minted_by", "characterizes_source", "campaign"] {
@@ -191,17 +202,29 @@ fn opt_bool(input: &Value, key: &str, default: bool) -> Result<bool, OrganelleEr
     }
 }
 fn valid_keys(v: &Value, key: &str) -> Result<Vec<String>, OrganelleError> {
-    let keys = str_list(v).map_err(|_| err(format!("{key} must be a string array")))?;
-    if keys.len() > 100_000 {
+    let arr = v
+        .as_array()
+        .ok_or_else(|| err(format!("{key} must be a string array")))?;
+    if arr.len() > 100_000 {
         return Err(err(format!("{key} exceeds 100000 entries")));
     }
     let mut seen = std::collections::HashSet::new();
-    for k in &keys {
-        if clean(k).is_err() || !seen.insert(k.clone()) {
+    let mut total = 0usize;
+    let mut keys = Vec::with_capacity(arr.len());
+    for item in arr {
+        let k = item
+            .as_str()
+            .ok_or_else(|| err(format!("{key} must be a string array")))?;
+        total += k.len();
+        if total > 1_000_000 {
+            return Err(err(format!("{key} exceeds 1000000 total chars")));
+        }
+        if clean(k).is_err() || !seen.insert(k) {
             return Err(err(format!(
                 "{key} entries must be unique non-blank strings"
             )));
         }
+        keys.push(k.to_string());
     }
     Ok(keys)
 }
@@ -382,6 +405,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 }
             }
             let extra = extra_of(&task)?;
+            // Validate shadowed extra fields before any empty-feasible
+            // early return can mask their mistypes.
+            task_value(&extra)?;
+            production_priority(&extra)?;
+            if let Some(v) = extra.get("characterizes") {
+                valid_keys(v, "characterizes")?;
+            }
             let task_class = opt_nonblank_str(&task, "task_class")?.unwrap_or("");
             let mut infeasible: serde_json::Map<String, Value> = match opt_obj(input, "infeasible")?
             {
@@ -390,30 +420,42 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     if o.as_object().unwrap().len() > 100_000 {
                         return Err(err("infeasible exceeds 100000 entries"));
                     }
+                    let mut total = 0usize;
                     for (k, v) in o.as_object().unwrap() {
                         clean(k)?;
                         match v.as_str() {
-                            Some(r) if !r.trim().is_empty() => {}
+                            Some(r) => {
+                                clean_reason(r)?;
+                                total += k.len() + r.len();
+                                if total > 1_000_000 {
+                                    return Err(err("infeasible exceeds 1000000 total chars"));
+                                }
+                            }
                             _ => return Err(err("infeasible reasons must be non-blank strings")),
                         }
                     }
                     o.as_object().unwrap().clone()
                 }
             };
-            let mut feasible: Vec<Value> = input["feasible"]
+            let feasible_arr = input["feasible"]
                 .as_array()
-                .ok_or_else(|| err("feasible array required"))?
-                .clone();
-            if feasible.len() > 100_000 {
+                .ok_or_else(|| err("feasible array required"))?;
+            if feasible_arr.len() > 100_000 {
                 return Err(err("feasible exceeds 100000 entries"));
             }
+            let mut feasible: Vec<Value> = feasible_arr.clone();
             {
                 let mut seen = std::collections::HashSet::new();
+                let mut total = 0usize;
                 for f in &feasible {
                     check_fields(f, &["key", "has_evidence", "quality", "quality_note"])?;
                     let k = opt_nonblank_str(f, "key")?
                         .ok_or_else(|| err("feasible entry key required"))?;
                     clean(k)?;
+                    total += k.len();
+                    if total > 1_000_000 {
+                        return Err(err("feasible exceeds 1000000 total key chars"));
+                    }
                     if !seen.insert(k.to_string()) {
                         return Err(err("feasible keys must be unique"));
                     }
@@ -425,7 +467,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                             .ok_or_else(|| err("quality must be a number in [0,1]"))?;
                         let _ = q;
                     }
-                    opt_str(f, "quality_note")?;
+                    if let Some(note) = opt_str(f, "quality_note")? {
+                        clean_reason(note)?;
+                    }
                 }
             }
             // compat
@@ -443,8 +487,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 });
             }
             if let Some(exclude) = input.get("exclude") {
-                for k in valid_keys(exclude, "exclude")? {
-                    feasible.retain(|f| f["key"].as_str() != Some(k.as_str()));
+                let excluded = valid_keys(exclude, "exclude")?;
+                let excluded_set: std::collections::HashSet<&str> =
+                    excluded.iter().map(|k| k.as_str()).collect();
+                feasible.retain(|f| !f["key"].as_str().is_some_and(|k| excluded_set.contains(k)));
+                for k in excluded {
                     infeasible.insert(
                         k,
                         Value::String("FALLBACK_EXCLUDED: failed on an earlier attempt".into()),
@@ -481,10 +528,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 if budget.len() > 100_000 {
                     return Err(err("budget_infeasible exceeds 100000 entries"));
                 }
+                let mut total = 0usize;
                 for (k, v) in &budget {
                     clean(k)?;
                     match v.as_str() {
-                        Some(r) if !r.trim().is_empty() => {}
+                        Some(r) => {
+                            clean_reason(r)?;
+                            total += k.len() + r.len();
+                            if total > 1_000_000 {
+                                return Err(err("budget_infeasible exceeds 1000000 total chars"));
+                            }
+                        }
                         _ => {
                             return Err(err("budget_infeasible reasons must be non-blank strings"))
                         }
@@ -656,7 +710,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "reason": reason,
                 "ranked": ranked.iter().map(|r| r.7.clone()).collect::<Vec<_>>()}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            brief(op)
+        ))),
     }
 }
 
@@ -673,35 +730,35 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "task_value".to_string(),
                 description: "Sanitized proposer value".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["extra"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["extra"],"properties":{"extra":{"type":"object"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "priority".to_string(),
                 description: "Production priority with minting guard".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["extra"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["extra"],"properties":{"extra":{"type":"object"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "strategy".to_string(),
                 description: "choose_strategy cascade/war_room/cross_check/single".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["task"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["task"],"properties":{"task":{"type":"object"},"nvidia_feasible":{"type":"boolean"},"cheap_feasible":{"type":"boolean"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "compat".to_string(),
                 description: "Task-class compatibility filter".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["task_class", "feasible"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["task_class","feasible"],"properties":{"task_class":{"type":"string","maxLength":4096},"feasible":{"type":"array","maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "rank".to_string(),
                 description: "Lexicographic ranking over supplied feasible sources".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["task", "feasible"]}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["task","feasible"],"properties":{"task":{"type":"object"},"feasible":{"type":"array","maxItems":100000},"infeasible":{"type":"object"},"exclude":{"type":"array","maxItems":100000},"budget_infeasible":{"type":"object"},"campaign_valid":{"type":"boolean"},"quota":{"type":"object"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
