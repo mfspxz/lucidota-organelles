@@ -24,13 +24,20 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     }
     Ok(())
 }
+
+fn invisible(c: char) -> bool {
+    // Wave115: bidi/invisible lookalikes passed the controls-only check.
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
+                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
+        )
+}
 fn unpadded(s: &str, what: &str) -> Result<(), OrganelleError> {
     // Timestamps are identities: bounded, no control characters.
     // Empty stays valid (absent-default parity).
-    if s.trim() != s
-        || s.chars().count() > 4096
-        || s.chars().any(|c| (c as u32) < 32 || (c as u32) == 127)
-    {
+    if s.trim() != s || s.chars().count() > 4096 || s.chars().any(invisible) {
         return Err(err(format!(
             "{what} must be unpadded, <= 4096 chars, no control characters"
         )));
@@ -38,10 +45,7 @@ fn unpadded(s: &str, what: &str) -> Result<(), OrganelleError> {
     Ok(())
 }
 fn identity(s: &str, what: &str) -> Result<(), OrganelleError> {
-    if s.trim().is_empty()
-        || s.trim() != s
-        || s.chars().count() > 4096
-        || s.chars().any(|c| (c as u32) < 32 || (c as u32) == 127)
+    if s.trim().is_empty() || s.trim() != s || s.chars().count() > 4096 || s.chars().any(invisible)
     {
         return Err(err(format!(
             "{what} must be non-blank unpadded, <= 4096 chars, no control characters"
@@ -229,7 +233,8 @@ fn event_at_of(input: &Value) -> Result<&str, OrganelleError> {
     }
 }
 fn record(input: &Value, key: &str, success: bool) -> Result<Value, OrganelleError> {
-    let (threshold, failures, _open, _last) = breaker_state(input.get(key), threshold_of(input)?)?;
+    let (threshold, failures, was_open, _last) =
+        breaker_state(input.get(key), threshold_of(input)?)?;
     let event_at = event_at_of(input)?;
     let (failures, open) = if success {
         (0, false)
@@ -237,7 +242,7 @@ fn record(input: &Value, key: &str, success: bool) -> Result<Value, OrganelleErr
         let f = failures
             .checked_add(1)
             .ok_or_else(|| err("failures overflow"))?;
-        (f, f >= threshold)
+        (f, was_open || f >= threshold) // failure must not close an open breaker
     };
     Ok(
         serde_json::json!({"failure_threshold": threshold, "failures": failures,
@@ -427,7 +432,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         id.into(),
                         serde_json::json!({
                         "failure_threshold": t, "failures": f, "open": o,
-                        "last_event_at": last }),
+                        "last_event_at": last, "allow": !o }),
                     );
                 }
                 return Ok(serde_json::json!({
@@ -494,7 +499,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"selected":
                 eps.iter().find(|e| e["engine_id"].as_str() == Some(chosen))
                     .unwrap().clone(),
-                "breakers": state["breakers"] }))
+                // Absent breakers echoed as null; always an object.
+                "breakers": if state["breakers"].is_object() {
+                    state["breakers"].clone()
+                } else {
+                    serde_json::json!({})
+                } }))
         }
         _ => Err(OrganelleError::not_found("unknown op".to_string())),
     }
@@ -513,28 +523,28 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "record".to_string(),
                 description: "Record success/failure on breaker state".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["success"],"properties":{"success":{"type":"boolean"},"breaker":{"type":"object"},"failure_threshold":{"type":"integer"},"event_at":{"type":"string"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["success"],"properties":{"success":{"type":"boolean"},"breaker":{"type":"object","additionalProperties":false,"properties":{"failure_threshold":{"type":"integer","minimum":1},"failures":{"type":"integer","minimum":0},"open":{"type":"boolean"},"last_event_at":{"type":"string","maxLength":4096},"allow":{"type":"boolean"}}},"failure_threshold":{"type":"integer","minimum":1},"event_at":{"type":"string","maxLength":4096}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "pool_available".to_string(),
                 description: "Available endpoints from breaker states".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["endpoints"],"properties":{"endpoints":{"type":"array","maxItems":100000},"breakers":{"type":"object"},"failure_threshold":{"type":"integer"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["endpoints"],"properties":{"endpoints":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}},"breakers":{"type":"object"},"failure_threshold":{"type":"integer","minimum":1}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "select".to_string(),
                 description: "Dual-engine endpoint selection".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{"breakers":{"type":"object"},"failure_threshold":{"type":"integer"},"event_at":{"type":"string"},"record":{"type":"object"},"task_class":{"type":"string"},"require_vram":{"type":"boolean"},"prefer_cpu":{"type":"boolean"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{"breakers":{"type":"object"},"failure_threshold":{"type":"integer","minimum":1},"event_at":{"type":"string","maxLength":4096},"record":{"type":"object","additionalProperties":false,"required":["engine_id","success"],"properties":{"engine_id":{"type":"string","maxLength":4096},"success":{"type":"boolean"}}},"task_class":{"type":"string","maxLength":4096},"require_vram":{"type":"boolean"},"prefer_cpu":{"type":"boolean"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "plan".to_string(),
                 description: "Dual-engine pool plan".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{"breakers":{"type":"object"},"failure_threshold":{"type":"integer"},"event_at":{"type":"string"},"record":{"type":"object"},"generated_at":{"type":"string"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{"breakers":{"type":"object"},"failure_threshold":{"type":"integer","minimum":1},"event_at":{"type":"string","maxLength":4096},"record":{"type":"object","additionalProperties":false,"required":["engine_id","success"],"properties":{"engine_id":{"type":"string","maxLength":4096},"success":{"type":"boolean"}}},"generated_at":{"type":"string","maxLength":4096}}}),
                 mutation_class: None,
                 required_capability: None,
             },

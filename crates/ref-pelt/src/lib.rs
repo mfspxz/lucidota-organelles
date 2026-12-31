@@ -222,19 +222,22 @@ pub fn robust_sigma(y: &[f64]) -> f64 {
     let diffs: Vec<f64> = y.windows(2).map(|w| w[1] - w[0]).collect();
     let med = median(diffs.clone());
     let mad = median(diffs.iter().map(|d| (d - med).abs()).collect());
+    // Degenerate threshold relative at tiny scales: an absolute
+    // 1e-12 made sigma 1.0 for a varying 1e-200-scale series.
+    let eps = 1e-12 * scale.min(1.0);
     let s = 1.4826 * mad / std::f64::consts::SQRT_2;
-    if s > 1e-12 {
+    if s > eps {
         return s;
     }
     let mean_abs: f64 = diffs.iter().map(|d| (d - med).abs()).sum::<f64>() / diffs.len() as f64;
     let s_mean = (std::f64::consts::PI / 2.0).sqrt() * mean_abs / std::f64::consts::SQRT_2;
-    if s_mean > 1e-12 {
+    if s_mean > eps {
         return s_mean;
     }
     let med_y = median(y.to_vec());
     let mad_y = median(y.iter().map(|v| (v - med_y).abs()).collect());
     let s2 = 1.4826 * mad_y;
-    if s2 > 1e-12 {
+    if s2 > eps {
         s2
     } else {
         1.0
@@ -311,7 +314,15 @@ fn scaled_series(y: &[f64], penalty: f64) -> (Vec<f64>, f64, f64) {
             scale,
         )
     } else {
-        (y.to_vec(), penalty, 1.0)
+        // Centre by the first point (segment cost is shift-invariant):
+        // prefix squares at a 1e12 offset cancelled genuine costs to 0.
+        let c = y.first().copied().unwrap_or(0.0);
+        let centred: Vec<f64> = y.iter().map(|v| v - c).collect();
+        if centred.iter().all(|v| v.is_finite()) {
+            (centred, penalty, 1.0)
+        } else {
+            (y.to_vec(), penalty, 1.0)
+        }
     }
 }
 
@@ -489,8 +500,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     let penalty_opt = match input.get("penalty") {
         None => None,
         Some(v) => {
-            let p = v
-                .as_f64()
+            // Integer magnitude compared before f64 conversion:
+            // >2^53 penalties were silently rounded (series already was).
+            let exact = if let Some(u) = v.as_u64() {
+                (u <= 9_007_199_254_740_992).then_some(u as f64)
+            } else if let Some(i) = v.as_i64() {
+                (i.unsigned_abs() <= 9_007_199_254_740_992).then_some(i as f64)
+            } else {
+                v.as_f64()
+            };
+            let p = exact
                 .filter(|p| p.is_finite() && *p >= 0.0)
                 .ok_or_else(|| err("penalty must be a finite number >= 0"))?;
             Some(nz(p))
@@ -555,14 +574,14 @@ pub fn manifest() -> OrganelleManifest {
                 description:
                     "PELT exact segmentation, L2 cost; penalty/min_seg optional (BIC default)"
                         .to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["series"],"properties":{"series":{"type":"array","maxItems":1000000},"penalty":{"type":"number"},"min_seg":{"type":"integer"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["series"],"properties":{"series":{"type":"array","maxItems":1000000,"items":{"type":"number"}},"penalty":{"type":"number","minimum":0},"min_seg":{"type":"integer","minimum":1,"maximum":100000,"default":2}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "bruteforce".to_string(),
                 description: "Unpruned DP oracle, same cost/penalty".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["series"],"properties":{"series":{"type":"array","maxItems":1000000},"penalty":{"type":"number"},"min_seg":{"type":"integer"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["series"],"properties":{"series":{"type":"array","maxItems":1000000,"items":{"type":"number"}},"penalty":{"type":"number","minimum":0},"min_seg":{"type":"integer","minimum":1,"maximum":100000,"default":2}}}),
                 mutation_class: None,
                 required_capability: None,
             },

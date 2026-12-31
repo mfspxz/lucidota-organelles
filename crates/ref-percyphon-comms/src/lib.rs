@@ -349,16 +349,33 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
 fn clean_str(s: &str) -> bool {
     !s.trim().is_empty() && s.trim() == s
 }
+
+fn invisible(c: char) -> bool {
+    // Wave115: bidi/invisible lookalikes passed the controls-only check.
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
+                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
+        )
+}
 fn clean_identity(s: &str) -> bool {
-    clean_str(s) && s.chars().count() <= 4096 && !s.chars().any(|c| c.is_control())
+    clean_str(s) && s.chars().count() <= 4096 && !s.chars().any(invisible)
 }
 // Borrowed total-size budget over a passthrough row (keys + string values,
 // iterative so nesting depth cannot recurse): extra fields are pinned
 // passthrough-ignored and slots only counted, but size was unbudgeted.
 fn row_budget(row: &Value) -> Result<(), OrganelleError> {
     let mut total = 0usize;
+    // Element budget too: millions of nested non-string values were
+    // traversed with a zero char total.
+    let mut elements = 0usize;
     let mut stack: Vec<&Value> = vec![row];
     while let Some(v) = stack.pop() {
+        elements += 1;
+        if elements > 1_000_000 {
+            return Err(err("row total elements exceeds 1000000"));
+        }
         match v {
             Value::String(t) => total = total.saturating_add(t.chars().count()),
             Value::Array(a) => stack.extend(a.iter()),
@@ -414,6 +431,32 @@ fn classify(text: &str) -> Value {
     }
     serde_json::json!({"pattern_class": best_class,
         "confidence_bps": bps(best_hits.len()), "signals": best_hits})
+}
+fn grapheme_take(s: &str, n: usize) -> String {
+    // Char truncation split combining sequences / ZWJ emoji / flags.
+    let mut out = String::new();
+    let mut clusters = 0usize;
+    let mut prev_zwj = false;
+    let mut ri_run = 0usize;
+    for c in s.chars() {
+        let cp = c as u32;
+        let extend = matches!(cp, 0x300..=0x36f | 0x1ab0..=0x1aff | 0x1dc0..=0x1dff
+            | 0x20d0..=0x20ff | 0xfe00..=0xfe0f | 0xfe20..=0xfe2f
+            | 0x1f3fb..=0x1f3ff | 0xe0100..=0xe01ef)
+            || c == '\u{200d}';
+        let ri = (0x1f1e6..=0x1f1ff).contains(&cp);
+        let joins = extend || prev_zwj || (ri && ri_run % 2 == 1);
+        if !joins {
+            if clusters == n {
+                break;
+            }
+            clusters += 1;
+        }
+        out.push(c);
+        prev_zwj = c == '\u{200d}';
+        ri_run = if ri { ri_run + 1 } else { 0 };
+    }
+    out
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
@@ -503,7 +546,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 Some(_) => return Err(err("row.slots exceeds 100000")),
                 None => return Err(err("row.slots required (array)")),
             }
-            let snippet: String = text.chars().take(200).collect();
+            let snippet: String = grapheme_take(text, 200);
             Ok(serde_json::json!({
                 "vuuid": row["vuuid"], "name": row["name"],
                 "persona": row["persona"], "alias": row["alias"],
@@ -540,14 +583,14 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "batch".to_string(),
                 description: "Classify batch of texts".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["texts"],"properties":{"texts":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["texts"],"properties":{"texts":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":1000000}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "enrich".to_string(),
                 description: "Enrich supplied villager row with classification".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["row","text"],"properties":{"row":{"type":"object"},"text":{"type":"string","maxLength":1000000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["row","text"],"properties":{"row":{"type":"object","required":["vuuid","name","persona","alias","ternary_state","relevance_confidence_bps","seed","authority","slots"],"properties":{"vuuid":{"type":"string","maxLength":4096},"name":{"type":"string","maxLength":4096},"persona":{"maxLength":4096},"alias":{"maxLength":4096},"ternary_state":{"type":"string","maxLength":4096},"relevance_confidence_bps":{"type":"integer","minimum":0,"maximum":10000},"seed":{},"authority":{"type":"string","maxLength":4096},"slots":{"type":"array","maxItems":100000}}},"text":{"type":"string","maxLength":1000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },

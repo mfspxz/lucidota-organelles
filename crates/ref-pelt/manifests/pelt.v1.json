@@ -1,46 +1,86 @@
 {
-  "schema_version": "1",
-  "name": "pelt",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "pe",
-  "version": "1.0.0",
-  "description": "Reference PELT change-point organelle (inventory A29)",
   "contracts": [
     {
-      "op": "pelt",
       "description": "PELT exact segmentation, L2 cost; penalty/min_seg optional (BIC default)",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "min_seg": {
+            "default": 2,
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "penalty": {
+            "minimum": 0,
+            "type": "number"
+          },
+          "series": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 1000000,
+            "type": "array"
+          }
+        },
         "required": [
           "series"
         ],
         "type": "object"
-      }
+      },
+      "op": "pelt"
     },
     {
-      "op": "bruteforce",
       "description": "Unpruned DP oracle, same cost/penalty",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "min_seg": {
+            "default": 2,
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "penalty": {
+            "minimum": 0,
+            "type": "number"
+          },
+          "series": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 1000000,
+            "type": "array"
+          }
+        },
         "required": [
           "series"
         ],
         "type": "object"
-      }
+      },
+      "op": "bruteforce"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference PELT change-point organelle (inventory A29)",
+  "name": "pelt",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

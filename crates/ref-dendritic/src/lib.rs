@@ -209,6 +209,15 @@ fn step(
     )
 }
 
+fn invisible(c: char) -> bool {
+    // Wave115: bidi/invisible lookalikes passed the controls-only check.
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
+                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
+        )
+}
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
@@ -353,7 +362,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 if n.trim().is_empty()
                     || n.trim() != n
                     || n.chars().count() > 4096
-                    || n.chars().any(|c| c.is_control())
+                    || n.chars().any(invisible)
                 {
                     return Err(err(
                         "node_order names must be non-blank unpadded, at most 4096 chars, no controls",
@@ -374,7 +383,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if !steps_f.is_finite() || steps_f > 1_000_000.0 {
                 return Err(err("simulation step count too large"));
             }
-            let n_steps = steps_f as usize;
+            // 0.3/0.1 = 2.999... truncated to 2 steps.
+            let rounded = steps_f.round();
+            let n_steps = if (steps_f - rounded).abs() < 1e-9 {
+                rounded as usize
+            } else {
+                steps_f as usize
+            };
             if nodes.len().saturating_mul(n_steps + 1) > 1_000_000 {
                 return Err(err("simulation trace elements capped at 1000000"));
             }
@@ -426,6 +441,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     }
                 }
                 adj_map.insert(node.clone(), list);
+            }
+            // Axial coupling is symmetric (build_linear emits both
+            // directions); one-way/mismatched conductance coupled
+            // only one compartment silently.
+            for (node, list) in &adj_map {
+                for (nb, g) in list {
+                    let reciprocal = adj_map[nb].iter().any(|(back, g2)| back == node && g2 == g);
+                    if !reciprocal {
+                        return Err(err("adj must be symmetric with equal conductance"));
+                    }
+                }
             }
             let total_edges: usize = adj_map.values().map(|l| l.len()).sum();
             if n_steps.saturating_mul(nodes.len().saturating_add(total_edges)) > 10_000_000 {
@@ -552,7 +578,7 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "currents".to_string(),
                 description: "Na/K/leak currents".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["V","m","h","n"],"properties":{"V":{"type":"number"},"m":{"type":"number"},"h":{"type":"number"},"n":{"type":"number"},"g_Na":{"type":"number"},"g_K":{"type":"number"},"g_L":{"type":"number"},"E_Na":{"type":"number"},"E_K":{"type":"number"},"E_L":{"type":"number"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["V","m","h","n"],"properties":{"V":{"type":"number"},"m":{"type":"number","minimum":0,"maximum":1},"h":{"type":"number","minimum":0,"maximum":1},"n":{"type":"number","minimum":0,"maximum":1},"g_Na":{"type":"number","minimum":0,"default":120.0},"g_K":{"type":"number","minimum":0,"default":36.0},"g_L":{"type":"number","minimum":0,"default":0.3},"E_Na":{"type":"number","default":50.0},"E_K":{"type":"number","default":-77.0},"E_L":{"type":"number","default":-54.4}}}),
                 mutation_class: None,
                 required_capability: None,
             },
@@ -566,21 +592,21 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "step".to_string(),
                 description: "One compartment Euler step".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["V","gating","adj_V","I_syn"],"properties":{"V":{"type":"number"},"gating":{"type":"object"},"adj_V":{"type":"array","maxItems":100000},"I_syn":{"type":"number"},"C_m":{"type":"number"},"dt":{"type":"number"},"g_L":{"type":"number"},"E_L":{"type":"number"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["V","gating","adj_V","I_syn"],"properties":{"V":{"type":"number"},"gating":{"type":"object","additionalProperties":false,"required":["m","h","n"],"properties":{"m":{"type":"number","minimum":0,"maximum":1},"h":{"type":"number","minimum":0,"maximum":1},"n":{"type":"number","minimum":0,"maximum":1}}},"adj_V":{"type":"array","maxItems":100000,"items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}}},"I_syn":{"type":"number"},"C_m":{"type":"number","default":1.0},"dt":{"type":"number","default":0.025},"g_L":{"type":"number","minimum":0,"default":0.3},"E_L":{"type":"number","default":-65.0}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "simulate".to_string(),
                 description: "Tree simulation traces".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["node_order"],"properties":{"node_order":{"type":"array","maxItems":100000},"adj":{"type":"object"},"V0":{"type":"object"},"I_syn":{"type":"object"},"dt":{"type":"number"},"T":{"type":"number"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["node_order"],"properties":{"node_order":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"string","maxLength":4096}},"adj":{"type":"object"},"V0":{"type":"object"},"I_syn":{"type":"object"},"dt":{"type":"number","default":0.025},"T":{"type":"number","minimum":0,"default":100.0}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "build_linear".to_string(),
                 description: "Linear dendrite adjacency".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n_compartments"],"properties":{"n_compartments":{"type":"integer","minimum":0,"maximum":100000},"g_axial":{"type":"number"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n_compartments"],"properties":{"n_compartments":{"type":"integer","minimum":0,"maximum":100000},"g_axial":{"type":"number","minimum":0,"default":0.1}}}),
                 mutation_class: None,
                 required_capability: None,
             },

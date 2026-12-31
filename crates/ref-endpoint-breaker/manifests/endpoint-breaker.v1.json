@@ -1,62 +1,194 @@
 {
-  "schema_version": "1",
-  "name": "endpoint-breaker",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "eb",
-  "version": "1.0.0",
-  "description": "Reference endpoint circuit breaker organelle (ALGOS endpoint_circuit_breaker.py port)",
   "contracts": [
     {
-      "op": "record",
       "description": "Record success/failure on breaker state",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "breaker": {
+            "additionalProperties": false,
+            "properties": {
+              "allow": {
+                "type": "boolean"
+              },
+              "failure_threshold": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "failures": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "last_event_at": {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "open": {
+                "type": "boolean"
+              }
+            },
+            "type": "object"
+          },
+          "event_at": {
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "failure_threshold": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "success": {
+            "type": "boolean"
+          }
+        },
         "required": [
           "success"
         ],
         "type": "object"
-      }
+      },
+      "op": "record"
     },
     {
-      "op": "pool_available",
       "description": "Available endpoints from breaker states",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "breakers": {
+            "type": "object"
+          },
+          "endpoints": {
+            "items": {
+              "maxLength": 4096,
+              "type": "string"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "failure_threshold": {
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
         "required": [
           "endpoints"
         ],
         "type": "object"
-      }
+      },
+      "op": "pool_available"
     },
     {
-      "op": "select",
       "description": "Dual-engine endpoint selection",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "breakers": {
+            "type": "object"
+          },
+          "event_at": {
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "failure_threshold": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "prefer_cpu": {
+            "type": "boolean"
+          },
+          "record": {
+            "additionalProperties": false,
+            "properties": {
+              "engine_id": {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "success": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "engine_id",
+              "success"
+            ],
+            "type": "object"
+          },
+          "require_vram": {
+            "type": "boolean"
+          },
+          "task_class": {
+            "maxLength": 4096,
+            "type": "string"
+          }
+        },
         "required": [],
         "type": "object"
-      }
+      },
+      "op": "select"
     },
     {
-      "op": "plan",
       "description": "Dual-engine pool plan",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "breakers": {
+            "type": "object"
+          },
+          "event_at": {
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "failure_threshold": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "generated_at": {
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "record": {
+            "additionalProperties": false,
+            "properties": {
+              "engine_id": {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "success": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "engine_id",
+              "success"
+            ],
+            "type": "object"
+          }
+        },
         "required": [],
         "type": "object"
-      }
+      },
+      "op": "plan"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference endpoint circuit breaker organelle (ALGOS endpoint_circuit_breaker.py port)",
+  "name": "endpoint-breaker",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

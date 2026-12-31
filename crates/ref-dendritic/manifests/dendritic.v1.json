@@ -1,14 +1,63 @@
 {
-  "schema_version": "1",
-  "name": "dendritic",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "dn",
-  "version": "1.0.0",
-  "description": "Reference dendritic compartment HH organelle (ALGOS dendritic_compartment.py port)",
   "contracts": [
     {
-      "op": "currents",
       "description": "Na/K/leak currents",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "E_K": {
+            "default": -77.0,
+            "type": "number"
+          },
+          "E_L": {
+            "default": -54.4,
+            "type": "number"
+          },
+          "E_Na": {
+            "default": 50.0,
+            "type": "number"
+          },
+          "V": {
+            "type": "number"
+          },
+          "g_K": {
+            "default": 36.0,
+            "minimum": 0,
+            "type": "number"
+          },
+          "g_L": {
+            "default": 0.3,
+            "minimum": 0,
+            "type": "number"
+          },
+          "g_Na": {
+            "default": 120.0,
+            "minimum": 0,
+            "type": "number"
+          },
+          "h": {
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "m": {
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "n": {
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          }
+        },
         "required": [
           "V",
           "m",
@@ -16,22 +65,92 @@
           "n"
         ],
         "type": "object"
-      }
+      },
+      "op": "currents"
     },
     {
-      "op": "gates",
       "description": "Alpha/beta gate rates",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "V": {
+            "type": "number"
+          }
+        },
         "required": [
           "V"
         ],
         "type": "object"
-      }
+      },
+      "op": "gates"
     },
     {
-      "op": "step",
       "description": "One compartment Euler step",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "C_m": {
+            "default": 1.0,
+            "type": "number"
+          },
+          "E_L": {
+            "default": -65.0,
+            "type": "number"
+          },
+          "I_syn": {
+            "type": "number"
+          },
+          "V": {
+            "type": "number"
+          },
+          "adj_V": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "dt": {
+            "default": 0.025,
+            "type": "number"
+          },
+          "g_L": {
+            "default": 0.3,
+            "minimum": 0,
+            "type": "number"
+          },
+          "gating": {
+            "additionalProperties": false,
+            "properties": {
+              "h": {
+                "maximum": 1,
+                "minimum": 0,
+                "type": "number"
+              },
+              "m": {
+                "maximum": 1,
+                "minimum": 0,
+                "type": "number"
+              },
+              "n": {
+                "maximum": 1,
+                "minimum": 0,
+                "type": "number"
+              }
+            },
+            "required": [
+              "m",
+              "h",
+              "n"
+            ],
+            "type": "object"
+          }
+        },
         "required": [
           "V",
           "gating",
@@ -39,47 +158,86 @@
           "I_syn"
         ],
         "type": "object"
-      }
+      },
+      "op": "step"
     },
     {
-      "op": "simulate",
       "description": "Tree simulation traces",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "I_syn": {
+            "type": "object"
+          },
+          "T": {
+            "default": 100.0,
+            "minimum": 0,
+            "type": "number"
+          },
+          "V0": {
+            "type": "object"
+          },
+          "adj": {
+            "type": "object"
+          },
+          "dt": {
+            "default": 0.025,
+            "type": "number"
+          },
+          "node_order": {
+            "items": {
+              "maxLength": 4096,
+              "type": "string"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
         "required": [
-          "node_order",
-          "adj",
-          "V0",
-          "I_syn"
+          "node_order"
         ],
         "type": "object"
-      }
+      },
+      "op": "simulate"
     },
     {
-      "op": "build_linear",
       "description": "Linear dendrite adjacency",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "g_axial": {
+            "default": 0.1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "n_compartments": {
+            "maximum": 100000,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
         "required": [
           "n_compartments"
         ],
         "type": "object"
-      }
+      },
+      "op": "build_linear"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference dendritic compartment HH organelle (ALGOS dendritic_compartment.py port)",
+  "name": "dendritic",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

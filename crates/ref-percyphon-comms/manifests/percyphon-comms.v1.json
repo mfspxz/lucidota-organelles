@@ -1,57 +1,130 @@
 {
-  "schema_version": "1",
-  "name": "percyphon-comms",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "pc",
-  "version": "1.0.0",
-  "description": "Reference Percyphon comms filter organelle (ALGOS percyphon_comms_filter.py port)",
   "contracts": [
     {
-      "op": "classify",
       "description": "Classify comms pattern in text",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "maxLength": 1000000,
+            "type": "string"
+          }
+        },
         "required": [
           "text"
         ],
         "type": "object"
-      }
+      },
+      "op": "classify"
     },
     {
-      "op": "batch",
       "description": "Classify batch of texts",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "texts": {
+            "items": {
+              "maxLength": 1000000,
+              "type": "string"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
           "texts"
         ],
         "type": "object"
-      }
+      },
+      "op": "batch"
     },
     {
-      "op": "enrich",
       "description": "Enrich supplied villager row with classification",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "row": {
+            "properties": {
+              "alias": {
+                "maxLength": 4096
+              },
+              "authority": {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "name": {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "persona": {
+                "maxLength": 4096
+              },
+              "relevance_confidence_bps": {
+                "maximum": 10000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "seed": {},
+              "slots": {
+                "maxItems": 100000,
+                "type": "array"
+              },
+              "ternary_state": {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "vuuid": {
+                "maxLength": 4096,
+                "type": "string"
+              }
+            },
+            "required": [
+              "vuuid",
+              "name",
+              "persona",
+              "alias",
+              "ternary_state",
+              "relevance_confidence_bps",
+              "seed",
+              "authority",
+              "slots"
+            ],
+            "type": "object"
+          },
+          "text": {
+            "maxLength": 1000000,
+            "type": "string"
+          }
+        },
         "required": [
           "row",
           "text"
         ],
         "type": "object"
-      }
+      },
+      "op": "enrich"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference Percyphon comms filter organelle (ALGOS percyphon_comms_filter.py port)",
+  "name": "percyphon-comms",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

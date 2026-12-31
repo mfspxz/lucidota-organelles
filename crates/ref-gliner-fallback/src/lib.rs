@@ -166,8 +166,18 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     }
     Ok(())
 }
+
+fn invisible(c: char) -> bool {
+    // Wave115: bidi/invisible lookalikes passed the controls-only check.
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
+                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
+        )
+}
 fn clean_str(s: &str) -> bool {
-    !s.trim().is_empty() && s.trim() == s
+    !s.trim().is_empty() && s.trim() == s && !s.chars().any(invisible)
 }
 const MAX_TEXT_CHARS: usize = 20000;
 const MAX_LABELS: usize = 64;
@@ -257,39 +267,13 @@ fn code_fallback(text: &str) -> Vec<Value> {
                     continue;
                 }
             }
-            let mut entity: Option<String> = None;
-            for gi in 1..caps.len() {
-                if let Some(g) = caps.get(gi) {
-                    entity = Some(g.as_str().into());
-                    break;
-                }
-            }
-            if entity.as_deref().is_none_or(|e| e.trim().is_empty()) {
-                let cand = m.as_str().trim();
-                if cand.is_empty() {
-                    continue;
-                }
-                entity = Some(cand.to_string());
-            }
-            let mut entity = entity.unwrap();
-            if label == "IMPORT_STATEMENT" {
-                let mut from_part: Option<String> = None;
-                let mut import_part: Option<String> = None;
-                for gi in 1..caps.len() {
-                    if let Some(g) = caps.get(gi) {
-                        if from_part.is_none() {
-                            from_part = Some(g.as_str().into());
-                        } else {
-                            import_part = Some(g.as_str().into());
-                        }
-                    }
-                }
-                if let Some(ip) = import_part {
-                    entity = match from_part {
-                        Some(fp) => format!("from {fp} import {ip}"),
-                        None => format!("import {ip}"),
-                    };
-                }
+            // Empty-entity matches are skipped; entity text itself is
+            // the exact span slice below (was trimmed/reconstructed,
+            // so text != text[start..end]).
+            let first_group = (1..caps.len()).find_map(|gi| caps.get(gi));
+            let probe = first_group.map_or(m.as_str(), |g| g.as_str());
+            if probe.trim().is_empty() && m.as_str().trim().is_empty() {
+                continue;
             }
             let (mut start, mut end) = (m.start(), m.end());
             for gi in 1..caps.len() {
@@ -299,6 +283,13 @@ fn code_fallback(text: &str) -> Vec<Value> {
                     break;
                 }
             }
+            if label == "IMPORT_STATEMENT" {
+                // Span was the first capture group while text was the
+                // reconstructed "from X import Y": text != slice.
+                start = m.start();
+                end = m.end();
+            }
+            let entity = text[start..end].to_string();
             let (cs, ce) = (offsets[start], offsets[end]);
             let key = (cs, ce, label.to_string());
             if !seen.insert(key) {
@@ -308,7 +299,7 @@ fn code_fallback(text: &str) -> Vec<Value> {
                 cs,
                 ce,
                 label.to_string(),
-                span_json(cs, ce, entity.trim(), label, "code_entity_regex_fallback"),
+                span_json(cs, ce, &entity, label, "code_entity_regex_fallback"),
             ));
         }
     }
@@ -359,7 +350,7 @@ fn check_text_cap(text: &str) -> Result<(), OrganelleError> {
     Ok(())
 }
 fn check_identity(s: &str, what: &str) -> Result<(), OrganelleError> {
-    if !clean_str(s) || s.chars().count() > 4096 || s.chars().any(|c| c.is_control()) {
+    if !clean_str(s) || s.chars().count() > 4096 {
         return Err(err(format!(
             "{what} must be a non-blank unpadded string of at most 4096 chars, no controls"
         )));
@@ -455,10 +446,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 },
             };
             check_label_items(&labels)?;
-            Ok(
-                serde_json::json!({"labels": labels.into_iter().take(MAX_LABELS)
-                .collect::<Vec<_>>()}),
-            )
+            if labels.len() > MAX_LABELS {
+                // Was silently truncated to 64 (literal rejects >64).
+                return Err(err("labels exceeds 64"));
+            }
+            Ok(serde_json::json!({"labels": labels}))
         }
         "extract" => {
             check_fields(
@@ -498,6 +490,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let raw_text = input["text"]
                 .as_str()
                 .ok_or_else(|| err("text required (string)"))?;
+            if raw_text.chars().count() > 1_000_000 {
+                return Err(err("text exceeds 1000000 chars"));
+            }
             let (text, truncated) = cap_text(raw_text);
             let mut labels = match input.get("labels") {
                 None => Vec::new(),
@@ -541,10 +536,10 @@ pub fn manifest() -> OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "gliner-fallback".to_string(), codon: "gl".to_string(),
         version: "1.0.0".to_string(), description: "Reference GLiNER literal/code-entity fallback extractor (ALGOS gliner_zero_shot_extractor.py port; model backend supplied/rejected)".to_string(),
-        contracts: vec![Contract { op: "literal".to_string(), description: "Literal label matching with offset spans".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text","labels"],"properties":{"text":{"type":"string","maxLength":20000},"labels":{"type":"array","maxItems":64},"case_sensitive":{"type":"boolean"}}}), mutation_class: None, required_capability: None },
-Contract { op: "code_fallback".to_string(), description: "Regex code-entity extraction".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":20000},"labels":{"type":"array","maxItems":64}}}), mutation_class: None, required_capability: None },
+        contracts: vec![Contract { op: "literal".to_string(), description: "Literal label matching with offset spans".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text","labels"],"properties":{"text":{"type":"string","maxLength":20000},"labels":{"type":"array","maxItems":64,"items":{"type":"string","maxLength":256}},"case_sensitive":{"type":"boolean"}}}), mutation_class: None, required_capability: None },
+Contract { op: "code_fallback".to_string(), description: "Regex code-entity extraction".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":20000},"labels":{"type":"array","maxItems":64,"items":{"type":"string","maxLength":256}}}}), mutation_class: None, required_capability: None },
 Contract { op: "parse_labels".to_string(), description: "Parse comma labels or defaults".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{"raw":{"type":"string","maxLength":100000}}}), mutation_class: None, required_capability: None },
-Contract { op: "extract".to_string(), description: "Fallback extract envelope (no model)".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string"},"labels":{"type":"array"},"model":{},"no_fallback":{"type":"boolean"},"availability":{"type":"string","maxLength":4096},"generated_at":{}}}), mutation_class: None, required_capability: None }],
+Contract { op: "extract".to_string(), description: "Fallback extract envelope (no model)".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":1000000},"labels":{"type":"array","items":{"type":"string","maxLength":256}},"model":{"type":"null"},"no_fallback":{"type":"boolean"},"availability":{"type":"string","maxLength":4096},"generated_at":{"maxLength":4096}}}), mutation_class: None, required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly,
             declared_valence: Valence::Proven, required_capability: None,
             granted_capabilities: vec![] },

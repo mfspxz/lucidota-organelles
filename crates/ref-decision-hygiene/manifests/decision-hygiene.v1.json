@@ -1,76 +1,170 @@
 {
-  "schema_version": "1",
-  "name": "decision-hygiene",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "dh",
-  "version": "1.0.0",
-  "description": "Reference decision hygiene organelle (ALGOS decision_hygiene.py port)",
   "contracts": [
     {
-      "op": "counts",
       "description": "Regex feature counts + score/label (composition)",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "maxLength": 1000000,
+            "type": "string"
+          }
+        },
         "required": [
           "text"
         ],
         "type": "object"
-      }
+      },
+      "op": "counts"
     },
     {
-      "op": "score",
       "description": "Score from feature counts",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "counts": {
+            "additionalProperties": false,
+            "properties": {
+              "boundary_count": {
+                "maximum": 1000000000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "delay_count": {
+                "maximum": 1000000000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "evidence_count": {
+                "maximum": 1000000000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "impulsive_count": {
+                "maximum": 1000000000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "outcome_count": {
+                "maximum": 1000000000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "planning_count": {
+                "maximum": 1000000000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "risk_count": {
+                "maximum": 1000000000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "scarcity_count": {
+                "maximum": 1000000000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "support_count": {
+                "maximum": 1000000000,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          }
+        },
         "required": [
           "counts"
         ],
         "type": "object"
-      }
+      },
+      "op": "score"
     },
     {
-      "op": "excerpt",
       "description": "Whitespace-collapsed excerpt",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "n": {
+            "default": 260,
+            "maximum": 100000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "text": {
+            "maxLength": 1000000,
+            "type": "string"
+          }
+        },
         "required": [
           "text"
         ],
         "type": "object"
-      }
+      },
+      "op": "excerpt"
     },
     {
-      "op": "monthly",
       "description": "Monthly score buckets",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "rows": {
+            "items": {
+              "type": "object"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
           "rows"
         ],
         "type": "object"
-      }
+      },
+      "op": "monthly"
     },
     {
-      "op": "compare_halves",
       "description": "Early vs late score comparison",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "rows": {
+            "items": {
+              "type": "object"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
           "rows"
         ],
         "type": "object"
-      }
+      },
+      "op": "compare_halves"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference decision hygiene organelle (ALGOS decision_hygiene.py port)",
+  "name": "decision-hygiene",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

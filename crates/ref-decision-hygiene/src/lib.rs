@@ -88,8 +88,22 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     }
     Ok(())
 }
+fn format_char(c: char) -> bool {
+    // Bidi/invisible format chars split keywords invisibly; ordinary
+    // whitespace/control in text stays valid.
+    matches!(
+        c,
+        '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
+            ..='\u{202e}' | '\u{2060}' | '\u{feff}'
+    )
+}
 fn capped_text(input: &Value, key: &str) -> Result<String, OrganelleError> {
     let t = text_of(input, key)?;
+    if t.chars().any(format_char) {
+        return Err(err(format!(
+            "{key} contains bidi/invisible format characters"
+        )));
+    }
     if t.chars().count() > 1_000_000 {
         return Err(err(format!("{key} exceeds 1000000 chars")));
     }
@@ -389,23 +403,59 @@ fn valid_time(s: &str) -> bool {
         _ => false,
     }
 }
-fn sort_key(ts: &str) -> String {
-    // Chronological key: date-only is start of day; separator and
-    // missing seconds normalized so string order is time order
-    // (offset ignored, as before). Raw string sort put every
-    // space-separated time before every T-separated time.
-    if ts.len() == 10 {
-        format!("{ts}T00:00:00")
-    } else if ts.len() > 10 {
-        let time = &ts[11..];
-        if time.len() == 5 {
-            format!("{}T{time}:00", &ts[..10])
-        } else {
-            format!("{}T{time}", &ts[..10])
-        }
-    } else {
-        ts.to_string()
+fn sort_key(ts: &str) -> (i64, String) {
+    // True chronological key: UTC offset applied (raw string sort
+    // ignored it, and put space-separated before T-separated times).
+    let days = {
+        let (y, m, d) = (
+            ts[..4].parse::<i64>().unwrap_or(0),
+            ts[5..7].parse::<i64>().unwrap_or(1),
+            ts[8..10].parse::<i64>().unwrap_or(1),
+        );
+        // Days-from-civil (Howard Hinnant's algorithm).
+        let y = if m <= 2 { y - 1 } else { y };
+        let era = if y >= 0 { y } else { y - 399 } / 400;
+        let yoe = y - era * 400;
+        let mp = (m + 9) % 12;
+        let doy = (153 * mp + 2) / 5 + d - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        era * 146097 + doe - 719468
+    };
+    if ts.len() <= 10 {
+        return (days * 86400, String::new());
     }
+    let time = &ts[11..];
+    let hh: i64 = time[..2].parse().unwrap_or(0);
+    let mm: i64 = time[3..5].parse().unwrap_or(0);
+    let mut rest = &time[5..];
+    let mut ss: i64 = 0;
+    let mut frac = String::new();
+    if let Some(r) = rest.strip_prefix(':') {
+        ss = r[..2].parse().unwrap_or(0);
+        rest = &r[2..];
+        if let Some(r) = rest.strip_prefix('.') {
+            let n = r.bytes().take_while(|c| c.is_ascii_digit()).count();
+            frac = r[..n].to_string();
+            rest = &r[n..];
+        }
+    }
+    let mut offset: i64 = 0;
+    if rest.len() > 1 {
+        let sign: i64 = if rest.starts_with('-') { -1 } else { 1 };
+        let off = rest[1..].replace(':', "");
+        let oh: i64 = off[..2].parse().unwrap_or(0);
+        let om: i64 = if off.len() >= 4 {
+            off[2..4].parse().unwrap_or(0)
+        } else {
+            0
+        };
+        offset = sign * (oh * 3600 + om * 60);
+    }
+    // Fraction compared digitwise: pad right so .5 > .25 and > none.
+    while frac.len() < 12 {
+        frac.push('0');
+    }
+    (days * 86400 + hh * 3600 + mm * 60 + ss - offset, frac)
 }
 fn valid_date(ts: &str) -> bool {
     let b = ts.as_bytes();
@@ -416,6 +466,32 @@ fn row_score(r: &Value) -> Result<i64, OrganelleError> {
         .as_i64()
         .filter(|n| (-100_000..=100_000).contains(n))
         .ok_or_else(|| err("score must be an integer in [-100000, 100000]"))
+}
+fn grapheme_take(s: &str, n: usize) -> String {
+    // Char truncation split combining sequences / ZWJ emoji / flags.
+    let mut out = String::new();
+    let mut clusters = 0usize;
+    let mut prev_zwj = false;
+    let mut ri_run = 0usize;
+    for c in s.chars() {
+        let cp = c as u32;
+        let extend = matches!(cp, 0x300..=0x36f | 0x1ab0..=0x1aff | 0x1dc0..=0x1dff
+            | 0x20d0..=0x20ff | 0xfe00..=0xfe0f | 0xfe20..=0xfe2f
+            | 0x1f3fb..=0x1f3ff | 0xe0100..=0xe01ef)
+            || c == '\u{200d}';
+        let ri = (0x1f1e6..=0x1f1ff).contains(&cp);
+        let joins = extend || prev_zwj || (ri && ri_run % 2 == 1);
+        if !joins {
+            if clusters == n {
+                break;
+            }
+            clusters += 1;
+        }
+        out.push(c);
+        prev_zwj = c == '\u{200d}';
+        ri_run = if ri { ri_run + 1 } else { 0 };
+    }
+    out
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
@@ -443,8 +519,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             };
             let text = capped_text(input, "text")?;
             let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            Ok(serde_json::json!({"excerpt":
-                collapsed.chars().take(n).collect::<String>()}))
+            Ok(serde_json::json!({"excerpt": grapheme_take(&collapsed, n)}))
         }
         "monthly" => {
             check_fields(input, &["rows"])?;
@@ -544,35 +619,35 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "counts".to_string(),
                 description: "Regex feature counts + score/label (composition)".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":1000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "score".to_string(),
                 description: "Score from feature counts".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["counts"],"properties":{"counts":{"type":"object"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["counts"],"properties":{"counts":{"type":"object","additionalProperties":false,"properties":{"evidence_count":{"type":"integer","minimum":0,"maximum":1000000000},"planning_count":{"type":"integer","minimum":0,"maximum":1000000000},"delay_count":{"type":"integer","minimum":0,"maximum":1000000000},"support_count":{"type":"integer","minimum":0,"maximum":1000000000},"boundary_count":{"type":"integer","minimum":0,"maximum":1000000000},"outcome_count":{"type":"integer","minimum":0,"maximum":1000000000},"impulsive_count":{"type":"integer","minimum":0,"maximum":1000000000},"scarcity_count":{"type":"integer","minimum":0,"maximum":1000000000},"risk_count":{"type":"integer","minimum":0,"maximum":1000000000}}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "excerpt".to_string(),
                 description: "Whitespace-collapsed excerpt".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string"},"n":{"type":"integer"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":1000000},"n":{"type":"integer","minimum":0,"maximum":100000,"default":260}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "monthly".to_string(),
                 description: "Monthly score buckets".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["rows"],"properties":{"rows":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["rows"],"properties":{"rows":{"type":"array","maxItems":100000,"items":{"type":"object"}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "compare_halves".to_string(),
                 description: "Early vs late score comparison".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["rows"],"properties":{"rows":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["rows"],"properties":{"rows":{"type":"array","maxItems":100000,"items":{"type":"object"}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
