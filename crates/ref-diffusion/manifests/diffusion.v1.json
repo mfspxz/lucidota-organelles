@@ -1,24 +1,86 @@
 {
-  "schema_version": "1",
-  "name": "diffusion",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "df",
-  "version": "1.0.0",
-  "description": "Reference diffusion forcing organelle (ALGOS diffusion_forcing.py port)",
   "contracts": [
     {
-      "op": "schedule",
       "description": "Cosine/linear alpha_bars",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "T": {
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "schedule": {
+            "default": "cosine",
+            "enum": [
+              "cosine",
+              "linear"
+            ],
+            "type": "string"
+          }
+        },
         "required": [
           "T"
         ],
         "type": "object"
-      }
+      },
+      "op": "schedule"
     },
     {
-      "op": "add_noise",
       "description": "Noise sequence with supplied epsilon",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "alpha_bars": {
+            "items": {
+              "maximum": 1.0,
+              "minimum": 0,
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "epsilon": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "t_seq": {
+            "items": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "x0": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
         "required": [
           "x0",
           "t_seq",
@@ -26,23 +88,101 @@
           "epsilon"
         ],
         "type": "object"
-      }
+      },
+      "op": "add_noise"
     },
     {
-      "op": "weighting",
       "description": "SNR weighting lambda",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "T": {
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "alpha_bars": {
+            "items": {
+              "maximum": 1.0,
+              "minimum": 0,
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "t": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
         "required": [
-          "t",
-          "T"
+          "t"
         ],
         "type": "object"
-      }
+      },
+      "op": "weighting"
     },
     {
-      "op": "loss",
       "description": "Diffusion forcing loss, supplied epsilon",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "alpha_bars": {
+            "items": {
+              "maximum": 1.0,
+              "minimum": 0,
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "eps_pred": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "epsilon": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "t_seq": {
+            "items": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "x0": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
         "required": [
           "x0",
           "eps_pred",
@@ -51,36 +191,62 @@
           "epsilon"
         ],
         "type": "object"
-      }
+      },
+      "op": "loss"
     },
     {
-      "op": "sample_t",
       "description": "Causal t_seq from supplied draws",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "N": {
+            "maximum": 100000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "T": {
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "clean_prefix": {
+            "default": 0,
+            "maximum": 100000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "draws": {
+            "items": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
           "N",
           "T",
           "draws"
         ],
         "type": "object"
-      }
+      },
+      "op": "sample_t"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference diffusion forcing organelle (ALGOS diffusion_forcing.py port)",
+  "name": "diffusion",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

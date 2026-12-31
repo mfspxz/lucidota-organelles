@@ -63,10 +63,35 @@ fn exact(v: &Value) -> Option<f64> {
     v.as_f64()
 }
 fn ident_ok(s: &str) -> bool {
+    // Wave110: control-only check let bidi/invisible lookalikes resolve
+    // as distinct records.
     !s.trim().is_empty()
         && s.trim() == s
         && s.chars().count() <= 4096
-        && !s.chars().any(|c| c.is_control())
+        && !s.chars().any(|c| {
+            c.is_control()
+                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+        })
+}
+// Wave110: objective sums in plain f64 rounded 1 + 1e-17 to 1.0, so the
+// fewer-merges tie-break chose a strictly worse partition and margin
+// read 0. Objectives accumulate in double-double (two-sum) instead.
+type Dd = (f64, f64);
+fn dd_add((hi, lo): Dd, x: f64) -> Dd {
+    let s = hi + x;
+    let bb = s - hi;
+    let err = (hi - (s - bb)) + (x - bb);
+    let lo = lo + err;
+    let hi2 = s + lo;
+    (hi2, lo - (hi2 - s))
+}
+fn dd_cmp(a: Dd, b: Dd) -> std::cmp::Ordering {
+    a.0.partial_cmp(&b.0)
+        .unwrap_or(std::cmp::Ordering::Equal)
+        .then_with(|| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+}
+fn dd_val(a: Dd) -> f64 {
+    a.0 + a.1
 }
 fn parse(input: &Value) -> Result<Problem, OrganelleError> {
     parse_op(input, false)
@@ -111,6 +136,12 @@ fn parse_op(input: &Value, allow_clusters: bool) -> Result<Problem, OrganelleErr
     let mut raw: Vec<(usize, usize, f64)> = Vec::new();
     for p in pairs {
         check_fields(p, &["a", "b", "weight"])?;
+        // Wave110: oversized endpoints were hashed for lookup uncapped.
+        for end in ["a", "b"] {
+            if p[end].as_str().is_some_and(|s| s.chars().count() > 4096) {
+                return Err(err("pairs[] endpoints: <=4096 chars required"));
+            }
+        }
         let a = p["a"]
             .as_str()
             .and_then(|s| idx.get(s))
@@ -167,35 +198,31 @@ fn clusters_of(records: &[String], assign: &[usize]) -> Vec<Vec<String>> {
 }
 struct Best {
     assign: Vec<usize>,
-    objective: f64,
+    objective: Dd,
     intra: usize,
-    runner_up: f64,
+    runner_up: Dd,
     evaluated: u64,
 }
 fn solve(p: &Problem) -> Best {
-    fn rec(
-        p: &Problem,
-        i: usize,
-        assign: &mut Vec<usize>,
-        obj: f64,
-        intra: usize,
-        best: &mut Best,
-    ) {
+    fn rec(p: &Problem, i: usize, assign: &mut Vec<usize>, obj: Dd, intra: usize, best: &mut Best) {
         if i == p.records.len() {
             best.evaluated += 1;
             // Exact comparison: an absolute epsilon tie-break chose
             // strictly worse partitions and drove margin negative.
-            let better = obj > best.objective
-                || (obj == best.objective
+            let ord = dd_cmp(obj, best.objective);
+            let better = ord == std::cmp::Ordering::Greater
+                || (ord == std::cmp::Ordering::Equal
                     && (intra < best.intra || (intra == best.intra && *assign < best.assign)));
             if better {
-                if best.evaluated > 1 {
-                    best.runner_up = best.runner_up.max(best.objective);
+                if best.evaluated > 1
+                    && dd_cmp(best.objective, best.runner_up) == std::cmp::Ordering::Greater
+                {
+                    best.runner_up = best.objective;
                 }
                 best.objective = obj;
                 best.intra = intra;
                 best.assign = assign.clone();
-            } else if obj > best.runner_up {
+            } else if dd_cmp(obj, best.runner_up) == std::cmp::Ordering::Greater {
                 best.runner_up = obj;
             }
             return;
@@ -203,27 +230,27 @@ fn solve(p: &Problem) -> Best {
         let nclusters = assign.iter().max().map(|m| m + 1).unwrap_or(0);
         for c in 0..=nclusters {
             // incremental objective: weights from i to earlier members of c
-            let (mut add, mut add_intra) = (0.0f64, 0usize);
+            let (mut add, mut add_intra) = (obj, 0usize);
             for (j, &aj) in assign.iter().enumerate().take(i) {
                 if aj == c {
-                    add += p.w[j][i];
+                    add = dd_add(add, p.w[j][i]);
                     add_intra += 1;
                 }
             }
             assign.push(c);
-            rec(p, i + 1, assign, obj + add, intra + add_intra, best);
+            rec(p, i + 1, assign, add, intra + add_intra, best);
             assign.pop();
         }
     }
     let mut best = Best {
         assign: vec![],
-        objective: f64::NEG_INFINITY,
+        objective: (f64::NEG_INFINITY, 0.0),
         intra: usize::MAX,
-        runner_up: f64::NEG_INFINITY,
+        runner_up: (f64::NEG_INFINITY, 0.0),
         evaluated: 0,
     };
-    rec(p, 0, &mut Vec::new(), 0.0, 0, &mut best);
-    if best.runner_up == f64::NEG_INFINITY {
+    rec(p, 0, &mut Vec::new(), (0.0, 0.0), 0, &mut best);
+    if best.runner_up.0 == f64::NEG_INFINITY {
         best.runner_up = best.objective;
     }
     best
@@ -244,10 +271,11 @@ fn conflicts(p: &Problem, assign: &[usize]) -> Value {
 pub fn resolve(input: &Value) -> Result<Value, OrganelleError> {
     let p = parse(input)?;
     let best = solve(&p);
+    let margin_dd = dd_add(dd_add(best.objective, -best.runner_up.0), -best.runner_up.1);
     let (objective, runner, margin) = (
-        best.objective * p.scale,
-        best.runner_up * p.scale,
-        (best.objective - best.runner_up) * p.scale,
+        dd_val(best.objective) * p.scale,
+        dd_val(best.runner_up) * p.scale,
+        dd_val(margin_dd) * p.scale,
     );
     if !(objective.is_finite() && runner.is_finite() && margin.is_finite()) {
         return Err(err("objective non-finite"));
@@ -270,12 +298,19 @@ pub fn score(input: &Value) -> Result<Value, OrganelleError> {
     if clusters.len() > 100_000 {
         return Err(err("clusters: exceeds 100000 entries"));
     }
+    // Wave110: total members unbounded; every member was ident-checked
+    // before duplicate/coverage detection could fire.
+    let mut total_members = 0usize;
     for c in clusters {
         let members = c
             .as_array()
             .ok_or_else(|| err("clusters[]: array required"))?;
         if members.is_empty() {
             return Err(err("clusters[]: non-empty required"));
+        }
+        total_members = total_members.saturating_add(members.len());
+        if total_members > 100_000 {
+            return Err(err("clusters: total members exceeds 100000"));
         }
         for m in members {
             let s = m
@@ -313,19 +348,20 @@ pub fn score(input: &Value) -> Result<Value, OrganelleError> {
     if assign.contains(&usize::MAX) {
         return Err(err("clusters: must cover every record"));
     }
-    let mut objective = 0.0;
+    let mut objective: Dd = (0.0, 0.0);
     for i in 0..p.records.len() {
         for j in (i + 1)..p.records.len() {
             if assign[i] == assign[j] {
-                objective += p.w[i][j];
+                objective = dd_add(objective, p.w[i][j]);
             }
         }
     }
     let best = solve(&p);
-    let gap_scaled = best.objective - objective;
+    let gap_dd = dd_add(dd_add(best.objective, -objective.0), -objective.1);
+    let gap_scaled = dd_val(gap_dd);
     let (objective, optimal, gap) = (
-        objective * p.scale,
-        best.objective * p.scale,
+        dd_val(objective) * p.scale,
+        dd_val(best.objective) * p.scale,
         gap_scaled * p.scale,
     );
     if !(objective.is_finite() && optimal.is_finite() && gap.is_finite()) {
@@ -335,7 +371,9 @@ pub fn score(input: &Value) -> Result<Value, OrganelleError> {
         serde_json::json!({"clusters": clusters_of(&p.records, &assign),
         "objective": nz(objective), "optimal_objective": nz(optimal),
         "gap_to_optimal": nz(gap),
-        "is_optimal": gap_scaled.abs() <= 8.0 * f64::EPSILON * p.total_abs_scaled.max(1.0),
+        // Double-double gap: only DD rounding residue (~eps^2) is a tie;
+        // the old 8*eps tolerance declared genuine tiny gaps optimal.
+        "is_optimal": gap_scaled.abs() <= 1e-29 * p.total_abs_scaled.max(1.0),
         "conflicts": conflicts(&p, &assign)}),
     )
 }
@@ -350,8 +388,8 @@ pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "collective-resolution".to_string(), codon: "co".to_string(),
         version: "1.0.0".to_string(), description: "Graph-based collective entity resolution: exact MAP partition (correlation clustering) over pairwise log-odds, n<=11".to_string(),
-        contracts: vec![Contract { op: "resolve".to_string(), description: "Exact optimal partition maximizing intra-cluster log-odds".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["records","pairs"],"properties":{"records":{"type":"array","minItems":1,"maxItems":11,"items":{"type":"string","maxLength":4096}},"pairs":{"type":"array","maxItems":100000}}}), mutation_class: None, required_capability: None },
-            Contract { op: "score".to_string(), description: "Score a proposed partition and its gap to the exact optimum".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["records","pairs","clusters"],"properties":{"records":{"type":"array","minItems":1,"maxItems":11,"items":{"type":"string","maxLength":4096}},"pairs":{"type":"array","maxItems":100000},"clusters":{"type":"array","maxItems":100000}}}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "resolve".to_string(), description: "Exact optimal partition maximizing intra-cluster log-odds".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["records","pairs"],"properties":{"records":{"type":"array","minItems":1,"maxItems":11,"items":{"type":"string","minLength":1,"maxLength":4096}},"pairs":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["a","b","weight"],"properties":{"a":{"type":"string","minLength":1,"maxLength":4096},"b":{"type":"string","minLength":1,"maxLength":4096},"weight":{"type":"number"}}}}}}), mutation_class: None, required_capability: None },
+            Contract { op: "score".to_string(), description: "Score a proposed partition and its gap to the exact optimum".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["records","pairs","clusters"],"properties":{"records":{"type":"array","minItems":1,"maxItems":11,"items":{"type":"string","minLength":1,"maxLength":4096}},"pairs":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["a","b","weight"],"properties":{"a":{"type":"string","minLength":1,"maxLength":4096},"b":{"type":"string","minLength":1,"maxLength":4096},"weight":{"type":"number"}}}},"clusters":{"type":"array","maxItems":100000,"items":{"type":"array","minItems":1,"maxItems":11,"items":{"type":"string","minLength":1,"maxLength":4096}}}}}), mutation_class: None, required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly, declared_valence: Valence::Proven, required_capability: None, granted_capabilities: vec![] },
         transports: Transport::all().to_vec(),
         receipt_policy: ReceiptPolicy { content_addressed: true, algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },

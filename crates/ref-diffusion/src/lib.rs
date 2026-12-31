@@ -192,13 +192,33 @@ fn schedule(t: i64, kind: &str) -> Result<Vec<f64>, OrganelleError> {
     }
 }
 fn check_alpha_bars(ab: &[f64]) -> Result<(), OrganelleError> {
-    if ab.is_empty() || ab.iter().any(|a| !(0.0..=1.0).contains(a)) {
-        return Err(err("alpha_bars must be non-empty with values in [0, 1]"));
+    // Wave110: increasing alpha_bars (signal growing with t, the reverse
+    // of a diffusion schedule) were accepted.
+    if ab.is_empty()
+        || ab.iter().any(|a| !(0.0..=1.0).contains(a))
+        || ab.windows(2).any(|w| w[1] > w[0])
+    {
+        return Err(err(
+            "alpha_bars must be non-empty, non-increasing, values in [0, 1]",
+        ));
+    }
+    Ok(())
+}
+fn check_rectangular(m: &[Vec<f64>], what: &str) -> Result<(), OrganelleError> {
+    // Wave110: ragged matrices were accepted as if rectangular.
+    if m.iter()
+        .any(|r| r.len() != m.first().map_or(0, |f| f.len()))
+    {
+        return Err(err(format!("{what} must be rectangular")));
     }
     Ok(())
 }
 fn weighting(t: i64, alpha_bars: &[f64]) -> Result<f64, OrganelleError> {
-    check_alpha_bars(alpha_bars)?;
+    // Caller validates alpha_bars once; re-checking here made loss
+    // O(rows x alpha_bars) (Wave110).
+    if alpha_bars.is_empty() {
+        return Err(err("alpha_bars must be non-empty"));
+    }
     if t < 0 || t as usize >= alpha_bars.len() {
         return Err(err(format!("t={t} outside [0, {}]", alpha_bars.len() - 1)));
     }
@@ -228,7 +248,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             check_fields(input, &["T", "schedule"])?;
             let kind = match input.get("schedule") {
                 None => "cosine",
-                Some(v) => v.as_str().ok_or_else(|| err("schedule must be a string"))?,
+                Some(v) => {
+                    let k = v.as_str().ok_or_else(|| err("schedule must be a string"))?;
+                    if k.chars().count() > 4096 {
+                        return Err(err("schedule exceeds 4096 chars"));
+                    }
+                    k
+                }
             };
             Ok(serde_json::json!({"alpha_bars": schedule(
                 input["T"].as_i64().ok_or_else(|| err("T required"))?,
@@ -247,6 +273,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 ));
             }
             check_shape(&x0, &eps, "x0/epsilon")?;
+            check_rectangular(&x0, "x0")?;
             if x0.is_empty() || x0.iter().any(|r| r.is_empty()) {
                 return Err(err("x0 must be non-empty with non-empty rows"));
             }
@@ -283,7 +310,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             let t = input["t"].as_i64().ok_or_else(|| err("t required"))?;
             let ab = if input.get("alpha_bars").is_some() {
-                f64_list(&input["alpha_bars"])?
+                let ab = f64_list(&input["alpha_bars"])?;
+                check_alpha_bars(&ab)?;
+                ab
             } else {
                 schedule(
                     input["T"].as_i64().ok_or_else(|| err("T required"))?,
@@ -305,16 +334,24 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             check_shape(&x0, &pred, "x0/eps_pred")?;
             check_shape(&x0, &eps, "x0/epsilon")?;
+            check_rectangular(&x0, "x0")?;
             if ts.len() != x0.len() {
                 return Err(err("t_seq length must match x0"));
             }
-            let mut loss = 0.0;
             let mut diffs: Vec<(f64, Vec<f64>)> = Vec::new();
             for i in 0..x0.len() {
                 let diff: Vec<f64> = eps[i].iter().zip(&pred[i]).map(|(a, b)| a - b).collect();
-                loss += weighting(ts[i], &ab)? * dot(&diff, &diff);
                 diffs.push((weighting(ts[i], &ab)?, diff));
             }
+            // Wave110: naive term order rounded small genuine terms away
+            // against a huge one (1e16 then 100 x 1.0 lost the 100).
+            // Sum per-element terms ascending.
+            let mut terms: Vec<f64> = diffs
+                .iter()
+                .flat_map(|(lam, d)| d.iter().map(move |x| lam * x * x))
+                .collect();
+            terms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let mut loss: f64 = terms.iter().sum();
             if !loss.is_finite() {
                 // Scaled fallback: diff^2 overflowed although the
                 // lambda-weighted sum is finite (lambda can be 0.01).
@@ -324,10 +361,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .map(|d| d.abs())
                     .fold(0.0f64, f64::max);
                 if scale > 0.0 && scale.is_finite() {
-                    let scaled: f64 = diffs
+                    let mut sterms: Vec<f64> = diffs
                         .iter()
-                        .map(|(lam, d)| lam * d.iter().map(|x| (x / scale).powi(2)).sum::<f64>())
-                        .sum();
+                        .flat_map(|(lam, d)| d.iter().map(move |x| lam * (x / scale).powi(2)))
+                        .collect();
+                    sterms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                    let scaled: f64 = sterms.iter().sum();
                     loss = (scale * scaled.sqrt()).powi(2);
                 }
             }
@@ -358,15 +397,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if clean < 0 || clean > n {
                 return Err(err(format!("clean_prefix={clean} must be in [0, {n}].")));
             }
-            let draws: Vec<i64> = input["draws"]
+            // Wave110: draws were collected in full before length check.
+            let draws_arr = input["draws"]
                 .as_array()
-                .ok_or_else(|| err("draws required (numpy RNG supplied)"))?
+                .ok_or_else(|| err("draws required (numpy RNG supplied)"))?;
+            if draws_arr.len() as i64 != n - clean {
+                return Err(err("draws length must equal N - clean_prefix"));
+            }
+            let draws: Vec<i64> = draws_arr
                 .iter()
                 .map(|v| v.as_i64().ok_or_else(|| err("draws integers required")))
                 .collect::<Result<_, _>>()?;
-            if draws.len() as i64 != n - clean {
-                return Err(err("draws length must equal N - clean_prefix"));
-            }
             if draws.iter().any(|d| *d < 0 || *d > t) {
                 return Err(err(format!("draws must be in [0, {t}]")));
             }
@@ -390,35 +431,35 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "schedule".to_string(),
                 description: "Cosine/linear alpha_bars".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["T"],"properties":{"T":{"type":"integer","minimum":1,"maximum":100000},"schedule":{"type":"string","maxLength":4096}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["T"],"properties":{"T":{"type":"integer","minimum":1,"maximum":100000},"schedule":{"type":"string","enum":["cosine","linear"],"default":"cosine"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "add_noise".to_string(),
                 description: "Noise sequence with supplied epsilon".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x0","t_seq","alpha_bars","epsilon"],"properties":{"x0":{"type":"array","maxItems":100000},"t_seq":{"type":"array","maxItems":100000},"alpha_bars":{"type":"array","maxItems":100000},"epsilon":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x0","t_seq","alpha_bars","epsilon"],"properties":{"x0":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"items":{"type":"number"}}},"t_seq":{"type":"array","maxItems":100000,"items":{"type":"integer","minimum":0}},"alpha_bars":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number","minimum":0,"maximum":1.0}},"epsilon":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"items":{"type":"number"}}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "weighting".to_string(),
                 description: "SNR weighting lambda".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["t"],"properties":{"t":{"type":"integer"},"alpha_bars":{"type":"array","maxItems":100000},"T":{"type":"integer","minimum":1,"maximum":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["t"],"properties":{"t":{"type":"integer","minimum":0},"alpha_bars":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number","minimum":0,"maximum":1.0}},"T":{"type":"integer","minimum":1,"maximum":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "loss".to_string(),
                 description: "Diffusion forcing loss, supplied epsilon".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x0","eps_pred","t_seq","alpha_bars","epsilon"],"properties":{"x0":{"type":"array","maxItems":100000},"eps_pred":{"type":"array","maxItems":100000},"t_seq":{"type":"array","maxItems":100000},"alpha_bars":{"type":"array","maxItems":100000},"epsilon":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x0","eps_pred","t_seq","alpha_bars","epsilon"],"properties":{"x0":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"items":{"type":"number"}}},"eps_pred":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"items":{"type":"number"}}},"t_seq":{"type":"array","maxItems":100000,"items":{"type":"integer","minimum":0}},"alpha_bars":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"number","minimum":0,"maximum":1.0}},"epsilon":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"array","minItems":1,"items":{"type":"number"}}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "sample_t".to_string(),
                 description: "Causal t_seq from supplied draws".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["N","T","draws"],"properties":{"N":{"type":"integer","minimum":0,"maximum":100000},"T":{"type":"integer","minimum":1,"maximum":100000},"clean_prefix":{"type":"integer","minimum":0},"draws":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["N","T","draws"],"properties":{"N":{"type":"integer","minimum":0,"maximum":100000},"T":{"type":"integer","minimum":1,"maximum":100000},"clean_prefix":{"type":"integer","minimum":0,"maximum":100000,"default":0},"draws":{"type":"array","maxItems":100000,"items":{"type":"integer","minimum":0}}}}),
                 mutation_class: None,
                 required_capability: None,
             },

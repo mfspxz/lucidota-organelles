@@ -111,7 +111,10 @@ fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
         .ok_or_else(|| err(format!("{key} required (string)")))
 }
 
-fn data_of(input: &Value) -> Result<Vec<u8>, OrganelleError> {
+// Wave110: data_of cloned/allocated up to 10M bytes although only the
+// length and byte entropy are consumed, and entropy covered only the
+// first 8192 bytes. Return (len, full-payload byte counts) instead.
+fn data_of(input: &Value) -> Result<(usize, [usize; 256]), OrganelleError> {
     let sources = ["data_text", "data_bytes", "data_len"]
         .iter()
         .filter(|k| input.get(k).is_some())
@@ -119,6 +122,7 @@ fn data_of(input: &Value) -> Result<Vec<u8>, OrganelleError> {
     if sources > 1 {
         return Err(err("exactly one data source allowed"));
     }
+    let mut counts = [0usize; 256];
     if let Some(t) = input.get("data_text") {
         let t = t
             .as_str()
@@ -126,7 +130,10 @@ fn data_of(input: &Value) -> Result<Vec<u8>, OrganelleError> {
         if t.len() > 10_000_000 {
             return Err(err("data_text exceeds 10000000 bytes"));
         }
-        return Ok(t.as_bytes().to_vec());
+        for b in t.bytes() {
+            counts[b as usize] += 1;
+        }
+        return Ok((t.len(), counts));
     }
     if let Some(a) = input.get("data_bytes") {
         let a = a
@@ -135,37 +142,44 @@ fn data_of(input: &Value) -> Result<Vec<u8>, OrganelleError> {
         if a.len() > 10_000_000 {
             return Err(err("data_bytes exceeds 10000000 entries"));
         }
-        return a
-            .iter()
-            .map(|v| {
-                v.as_i64()
-                    .filter(|b| (0..=255).contains(b))
-                    .map(|b| b as u8)
-                    .ok_or_else(|| err("data_bytes entries must be integers 0..=255"))
-            })
-            .collect();
+        for v in a {
+            let b = v
+                .as_i64()
+                .filter(|b| (0..=255).contains(b))
+                .ok_or_else(|| err("data_bytes entries must be integers 0..=255"))?;
+            counts[b as usize] += 1;
+        }
+        return Ok((a.len(), counts));
     }
     if let Some(n) = input.get("data_len") {
         let n = n
             .as_i64()
             .filter(|n| (0..=10_000_000).contains(n))
             .ok_or_else(|| err("data_len must be an integer 0..=10000000"))?;
-        return Ok(vec![b'x'; n as usize]);
+        counts[b'x' as usize] = n as usize;
+        return Ok((n as usize, counts));
     }
-    Ok(Vec::new())
+    Ok((0, counts))
 }
 fn validate_signal_params(input: &Value) -> Result<(), OrganelleError> {
     if let Some(v) = input.get("status_code") {
-        if v.as_i64().is_none() {
-            return Err(err("status_code must be an integer"));
+        // Wave110: any integer (99999, -1) scored as an HTTP status.
+        if v.as_i64().filter(|n| (100..=599).contains(n)).is_none() {
+            return Err(err("status_code must be an integer in 100..=599"));
         }
     }
     if let Some(v) = input.get("mime") {
         let ok = v
             .as_str()
             .map(|s| {
-                s.chars().count() <= 4096
-                    && !s.chars().any(|c| (c as u32) < 32 || (c as u32) == 127)
+                // Wave110: blank/padded/C1/bidi mime identities accepted.
+                !s.trim().is_empty()
+                    && s.trim() == s
+                    && s.chars().count() <= 4096
+                    && !s.chars().any(|c| {
+                        c.is_control()
+                            || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+                    })
             })
             .unwrap_or(false);
         if !ok {
@@ -175,7 +189,9 @@ fn validate_signal_params(input: &Value) -> Result<(), OrganelleError> {
         }
     }
     if let Some(v) = input.get("standby_temperature") {
-        if exact(v).filter(|f| f.is_finite()).is_none() {
+        // Wave110: negative temperature accepted on paths that never
+        // read it (only finiteness was validated).
+        if exact(v).filter(|f| f.is_finite() && *f >= 0.0).is_none() {
             return Err(err(
                 "standby_temperature must be a finite number (integers <=2^53)",
             ));
@@ -206,31 +222,22 @@ fn validate_signal_params(input: &Value) -> Result<(), OrganelleError> {
     }
     Ok(())
 }
-fn byte_entropy(data: &[u8]) -> f64 {
-    if data.is_empty() {
+fn byte_entropy(len: usize, counts: &[usize; 256]) -> f64 {
+    if len == 0 {
         return 0.0;
     }
-    let chunk = &data[..data.len().min(8192)];
-    let mut counts = [0usize; 256];
-    for b in chunk {
-        counts[*b as usize] += 1;
-    }
-    let total = chunk.len() as f64;
-    // Counter order = first-seen; sum order affects last-bit float only
-    let mut seen = [false; 256];
+    let total = len as f64;
     let mut h = 0.0;
-    for b in chunk {
-        if !seen[*b as usize] {
-            seen[*b as usize] = true;
-            let p = counts[*b as usize] as f64 / total;
+    for &c in counts {
+        if c > 0 {
+            let p = c as f64 / total;
             h -= p * p.log2();
         }
     }
     h / 8.0
 }
-fn signal_scores(input: &Value, data: &[u8]) -> (f64, f64) {
-    let size = data.len();
-    let entropy = byte_entropy(data);
+fn signal_scores(input: &Value, size: usize, counts: &[usize; 256]) -> (f64, f64) {
+    let entropy = byte_entropy(size, counts);
     let status = input["status_code"].as_i64();
     let status_bonus = if status.map(|s| (200..300).contains(&s)).unwrap_or(false) {
         0.18
@@ -320,15 +327,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
         }
     }
-    let data = data_of(input)?;
+    let (data_len, counts) = data_of(input)?;
     match op {
         "signal_scores" => {
-            let (signal, noise) = signal_scores(input, &data);
+            let (signal, noise) = signal_scores(input, data_len, &counts);
             Ok(serde_json::json!({"signal": signal, "noise": noise,
-                "byte_entropy": byte_entropy(&data), "size": data.len() }))
+                "byte_entropy": byte_entropy(data_len, &counts), "size": data_len }))
         }
         "recovery" => Ok(serde_json::json!({"recovery_priority": recovery(
-            data.len(), input["max_bytes"].as_i64()
+            data_len, input["max_bytes"].as_i64()
                 .ok_or_else(|| err("max_bytes required"))?,
             input["parse_error"].as_bool().unwrap_or(false))})),
         "decide" => {
@@ -336,11 +343,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .as_i64()
                 .filter(|n| *n >= 1 && *n <= 9_007_199_254_740_992)
                 .ok_or_else(|| err("observations must be an integer >= 1"))?;
-            let (signal, noise) = signal_scores(input, &data);
+            let (signal, noise) = signal_scores(input, data_len, &counts);
             let range_r = num_or(input, "range_r", 1.0)?;
             let delta = num_or(input, "delta", 1e-5)?;
             let tie = num_or(input, "tie_threshold", 0.03)?;
-            if range_r <= 0.0 || !(0.0 < delta && delta < 1.0) || tie < 0.0 {
+            // Wave110: tie_threshold > 1 split unconditionally.
+            if range_r <= 0.0 || !(0.0 < delta && delta < 1.0) || !(0.0..=1.0).contains(&tie) {
                 return Err(err("r > 0, 0 < delta < 1, n > 0 required"));
             }
             // Scaled: range_r^2 and 1/delta both overflowed to inf/null.
@@ -359,7 +367,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             };
             let max_bytes = input["max_bytes"].as_i64().unwrap_or(1_500_000);
             let parse_error = input["parse_error"].as_bool().unwrap_or(false);
-            let rec = recovery(data.len(), max_bytes, parse_error);
+            let rec = recovery(data_len, max_bytes, parse_error);
             let (action, dormancy, reason) = if parse_error || rec >= 0.82 {
                 ("recover", 0.0, "serpentina_recovery")
             } else if should_split && signal >= noise {
@@ -399,21 +407,21 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "signal_scores".to_string(),
                 description: "Signal/noise scores for payload".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{"data_text":{"type":"string","maxLength":10000000},"data_bytes":{"type":"array","maxItems":10000000},"data_len":{"type":"integer","minimum":0,"maximum":10000000},"status_code":{"type":"integer"},"mime":{"type":"string","maxLength":4096},"keyword_hits":{"type":"integer","minimum":0},"structural_links":{"type":"integer","minimum":0}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{"data_text":{"type":"string","maxLength":10000000},"data_bytes":{"type":"array","maxItems":10000000,"items":{"type":"integer","minimum":0,"maximum":255}},"data_len":{"type":"integer","minimum":0,"maximum":10000000},"status_code":{"type":"integer","minimum":100,"maximum":599},"mime":{"type":"string","minLength":1,"maxLength":4096},"keyword_hits":{"type":"integer","minimum":0,"maximum":9007199254740992i64},"structural_links":{"type":"integer","minimum":0,"maximum":9007199254740992i64}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "recovery".to_string(),
                 description: "Serpentina recovery priority from payload shape".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["max_bytes"],"properties":{"data_text":{"type":"string","maxLength":10000000},"data_bytes":{"type":"array","maxItems":10000000},"data_len":{"type":"integer","minimum":0,"maximum":10000000},"max_bytes":{"type":"integer","minimum":1},"parse_error":{"type":"boolean"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["max_bytes"],"properties":{"data_text":{"type":"string","maxLength":10000000},"data_bytes":{"type":"array","maxItems":10000000,"items":{"type":"integer","minimum":0,"maximum":255}},"data_len":{"type":"integer","minimum":0,"maximum":10000000},"max_bytes":{"type":"integer","minimum":1},"parse_error":{"type":"boolean"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "decide".to_string(),
                 description: "Standby/burst/recover decision".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["observations"],"properties":{"data_text":{"type":"string","maxLength":10000000},"data_bytes":{"type":"array","maxItems":10000000},"data_len":{"type":"integer","minimum":0,"maximum":10000000},"status_code":{"type":"integer"},"mime":{"type":"string","maxLength":4096},"keyword_hits":{"type":"integer","minimum":0},"structural_links":{"type":"integer","minimum":0},"max_bytes":{"type":"integer","minimum":1},"parse_error":{"type":"boolean"},"observations":{"type":"integer","minimum":1},"range_r":{"type":"number"},"delta":{"type":"number"},"tie_threshold":{"type":"number"},"standby_temperature":{"type":"number"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["observations"],"properties":{"data_text":{"type":"string","maxLength":10000000},"data_bytes":{"type":"array","maxItems":10000000,"items":{"type":"integer","minimum":0,"maximum":255}},"data_len":{"type":"integer","minimum":0,"maximum":10000000},"status_code":{"type":"integer","minimum":100,"maximum":599},"mime":{"type":"string","minLength":1,"maxLength":4096},"keyword_hits":{"type":"integer","minimum":0,"maximum":9007199254740992i64},"structural_links":{"type":"integer","minimum":0,"maximum":9007199254740992i64},"max_bytes":{"type":"integer","minimum":1,"default":1500000},"parse_error":{"type":"boolean","default":false},"observations":{"type":"integer","minimum":1},"range_r":{"type":"number","minimum":0,"default":1.0},"delta":{"type":"number","minimum":0,"maximum":1,"default":0.00001},"tie_threshold":{"type":"number","minimum":0,"maximum":1,"default":0.03},"standby_temperature":{"type":"number","minimum":0,"default":0.35}}}),
                 mutation_class: None,
                 required_capability: None,
             },

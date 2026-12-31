@@ -297,14 +297,29 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if total_adj > 100_000 {
                 return Err(err("adjacency exceeds 100000 entries"));
             }
-            if (graph.len() + total_adj).saturating_mul(phases.max(0) as usize) > 10_000_000 {
-                return Err(err("mis work ((nodes+edges)*phases) exceeds cap"));
+            // Wave110: budget ignored PyIntSet table scans (capacity is
+            // several times `used`; iter() allocates per scan, per phase,
+            // plus the phases=0 greedy/symmetry scans at budget 0).
+            if (graph.len() + total_adj)
+                .saturating_mul(8)
+                .saturating_mul(phases.max(1) as usize)
+                > 10_000_000
+            {
+                return Err(err("mis work ((nodes+edges)*8*phases) exceeds cap"));
             }
             let mut nodes: Vec<i64> = Vec::new();
             let mut adj: std::collections::HashMap<i64, PyIntSet> = Default::default();
             let mut total_edges: usize = 0;
             for (k, v) in graph {
+                // Wave110: oversized keys were parsed/scanned uncapped;
+                // ids beyond 2^53-1 lose integer identity when echoed.
+                if k.len() > 20 {
+                    return Err(err("node ids must be canonical integers <=20 chars"));
+                }
                 let n: i64 = k.parse().map_err(|_| err("integer node ids required"))?;
+                if n.unsigned_abs() > 9_007_199_254_740_991 {
+                    return Err(err("node ids must be within +/-(2^53-1)"));
+                }
                 if k != &n.to_string() {
                     return Err(err("node ids must be canonical integers"));
                 }
@@ -318,7 +333,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 }
                 let mut s = PyIntSet::new();
                 for x in arr {
-                    s.insert(x.as_i64().ok_or_else(|| err("integer node ids required"))?);
+                    let x = x.as_i64().ok_or_else(|| err("integer node ids required"))?;
+                    if x.unsigned_abs() > 9_007_199_254_740_991 {
+                        return Err(err("node ids must be within +/-(2^53-1)"));
+                    }
+                    s.insert(x);
                 }
                 adj.insert(n, s);
             }
@@ -415,8 +434,8 @@ pub fn manifest() -> OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "leader-election".to_string(), codon: "le".to_string(),
         version: "1.0.0".to_string(), description: "Reference distributed leader election organelle (ALGOS distributed_leader_election.py port)".to_string(),
-        contracts: vec![Contract { op: "broadcast".to_string(), description: "Broadcast probability 1/2^(phase-step)".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["phase","step"],"properties":{"phase":{"type":"integer"},"step":{"type":"integer"}}}), mutation_class: None, required_capability: None },
-Contract { op: "mis".to_string(), description: "Randomized maximal independent set, integer nodes, CPython set order".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["graph","seed"],"properties":{"graph":{"type":"object"},"seed":{"type":"integer"},"phases":{"type":"integer","minimum":0,"maximum":1024}}}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "broadcast".to_string(), description: "Broadcast probability 1/2^(phase-step)".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["phase","step"],"properties":{"phase":{"type":"integer","minimum":1},"step":{"type":"integer","minimum":1}}}), mutation_class: None, required_capability: None },
+Contract { op: "mis".to_string(), description: "Randomized maximal independent set, integer nodes, CPython set order".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["graph","seed"],"properties":{"graph":{"type":"object","additionalProperties":{"type":"array","items":{"type":"integer"}}},"seed":{"type":"integer"},"phases":{"type":"integer","minimum":0,"maximum":1024,"default":8}}}), mutation_class: None, required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly,
             declared_valence: Valence::Proven, required_capability: None,
             granted_capabilities: vec![] },

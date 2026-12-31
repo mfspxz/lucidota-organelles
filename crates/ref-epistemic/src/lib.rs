@@ -95,12 +95,85 @@ fn cap_str(s: &str, what: &str) -> Result<(), OrganelleError> {
     Ok(())
 }
 fn cap_id(s: &str, what: &str) -> Result<(), OrganelleError> {
-    if s.chars().count() > 4096 || s.chars().any(|c| c.is_control()) {
+    // Wave110: control-only check let bidi/invisible lookalikes through
+    // as distinct authority/path/ref identities.
+    if s.chars().count() > 4096
+        || s.chars().any(|c| {
+            c.is_control()
+                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+        })
+    {
         return Err(err(format!(
             "{what} exceeds 4096 chars or contains control characters"
         )));
     }
     Ok(())
+}
+// Wave110: generated_at/mtime_utc accepted any non-blank string
+// ("not-a-date", 2026-02-30) and echoed it as a timestamp stamp.
+// Accept YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS(.frac)?(Z|+HH:MM|-HH:MM)?,
+// calendar-valid (leap years included).
+fn timestamp_ok(s: &str) -> bool {
+    let b = s.as_bytes();
+    let dig = |i: usize, n: usize| -> Option<u32> {
+        if i + n > b.len() || !b[i..i + n].iter().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        s[i..i + n].parse().ok()
+    };
+    let (Some(y), Some(mo), Some(d)) = (dig(0, 4), dig(5, 2), dig(8, 2)) else {
+        return false;
+    };
+    if b.get(4) != Some(&b'-') || b.get(7) != Some(&b'-') || !(1..=12).contains(&mo) {
+        return false;
+    }
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let dim = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ][(mo - 1) as usize];
+    if d < 1 || d > dim {
+        return false;
+    }
+    if b.len() == 10 {
+        return true;
+    }
+    if b.get(10) != Some(&b'T') {
+        return false;
+    }
+    let (Some(h), Some(mi), Some(sec)) = (dig(11, 2), dig(14, 2), dig(17, 2)) else {
+        return false;
+    };
+    if b.get(13) != Some(&b':') || b.get(16) != Some(&b':') || h > 23 || mi > 59 || sec > 60 {
+        return false;
+    }
+    let mut rest = &s[19..];
+    if let Some(r) = rest.strip_prefix('.') {
+        let n = r.bytes().take_while(|c| c.is_ascii_digit()).count();
+        if n == 0 {
+            return false;
+        }
+        rest = &r[n..];
+    }
+    if rest.is_empty() || rest == "Z" {
+        return true;
+    }
+    let rb = rest.as_bytes();
+    rb.len() == 6
+        && (rb[0] == b'+' || rb[0] == b'-')
+        && rb[3] == b':'
+        && rest[1..3].bytes().all(|c| c.is_ascii_digit())
+        && rest[4..6].bytes().all(|c| c.is_ascii_digit())
 }
 fn generated_at_of(input: &Value) -> Result<&str, OrganelleError> {
     match input.get("generated_at") {
@@ -111,6 +184,11 @@ fn generated_at_of(input: &Value) -> Result<&str, OrganelleError> {
                 .filter(|s| !s.trim().is_empty() && !padded(s))
                 .ok_or_else(|| err("generated_at must be a non-blank unpadded string"))?;
             cap_id(s, "generated_at")?;
+            if !timestamp_ok(s) {
+                return Err(err(
+                    "generated_at must be a calendar-valid ISO date/timestamp",
+                ));
+            }
             Ok(s)
         }
     }
@@ -163,6 +241,17 @@ fn refs_of(input: &Value) -> Result<Vec<String>, OrganelleError> {
             if arr.len() > 100_000 {
                 return Err(err("evidence_refs exceeds 100000 entries"));
             }
+            // Wave110: every ref was cloned (3000 x 4096 chars) before
+            // flag() truncated to 32 x 256. Borrowed total prescan.
+            let mut total_chars = 0usize;
+            for x in arr {
+                if let Some(r) = x.as_str() {
+                    total_chars = total_chars.saturating_add(r.chars().count());
+                    if total_chars > 10_000_000 {
+                        return Err(err("evidence_refs total chars exceeds 10000000"));
+                    }
+                }
+            }
             let mut refs = Vec::with_capacity(arr.len());
             for x in arr {
                 let r = x
@@ -201,7 +290,8 @@ fn sha_of(input: &Value) -> Result<String, OrganelleError> {
     if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(err("sha256 must be 64 hex chars"));
     }
-    Ok(sha)
+    // Wave110: uppercase digest echoed as a distinct identity.
+    Ok(sha.to_ascii_lowercase())
 }
 fn non_blank(input: &Value, key: &str) -> Result<String, OrganelleError> {
     let v = text_of(input, key)?;
@@ -249,13 +339,22 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         .filter(|m| !m.trim().is_empty() && !padded(m))
                         .ok_or_else(|| err("mtime_utc must be a non-blank unpadded string"))?;
                     cap_id(m, "mtime_utc")?;
+                    if !timestamp_ok(m) {
+                        return Err(err("mtime_utc must be a calendar-valid ISO date/timestamp"));
+                    }
                     Some(m.to_string())
                 }
             };
-            let mut refs = vec![
-                format!("sha256:{}", sha_of(input)?),
-                format!("path:{}", non_blank(input, "path")?),
-            ];
+            // Wave110: flag() truncates refs to 256 chars; a long path
+            // silently lost its tail identity. Reject what would truncate.
+            let path = non_blank(input, "path")?;
+            if path.chars().count() > 251 {
+                return Err(err("path exceeds 251 chars (evidence ref bound)"));
+            }
+            if mtime.as_ref().is_some_and(|m| m.chars().count() > 250) {
+                return Err(err("mtime_utc exceeds 250 chars (evidence ref bound)"));
+            }
+            let mut refs = vec![format!("sha256:{}", sha_of(input)?), format!("path:{path}")];
             if let Some(m) = mtime {
                 refs.push(format!("mtime:{m}"));
             }
@@ -279,9 +378,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .as_bool()
                     .ok_or_else(|| err("injection_detected must be a boolean"))?,
             };
+            let method = non_blank(input, "extract_method")?;
+            if method.chars().count() > 248 {
+                return Err(err("extract_method exceeds 248 chars (evidence ref bound)"));
+            }
             let refs = vec![
                 format!("sha256:{}", sha_of(input)?),
-                format!("extract:{}", non_blank(input, "extract_method")?),
+                format!("extract:{method}"),
             ];
             if injection {
                 flag(input, "BULLSHIT", 9000, "prompt_injection_signature",
@@ -368,49 +471,49 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "certainty".to_string(),
                 description: "Certainty flag with caps".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["label","confidence_bps","authority_class","rationale"],"properties":{"label":{"type":"string","maxLength":4096},"confidence_bps":{"type":"integer","minimum":0,"maximum":10000},"authority_class":{"type":"string","maxLength":4096},"rationale":{"type":"string","maxLength":1000000},"evidence_refs":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}},"generated_at":{"type":"string","maxLength":4096}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["label","confidence_bps","authority_class","rationale"],"properties":{"label":{"type":"string","enum":["FACT","PROBABLE","POSSIBLE","BULLSHIT","SURE_MAYBE"]},"confidence_bps":{"type":"integer","minimum":0,"maximum":10000},"authority_class":{"type":"string","minLength":1,"maxLength":4096},"rationale":{"type":"string","minLength":1,"maxLength":1000000},"evidence_refs":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"generated_at":{"type":"string","maxLength":4096}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "filesystem_observation".to_string(),
                 description: "FACT filesystem observation flag".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["sha256","path"],"properties":{"sha256":{"type":"string","maxLength":64},"path":{"type":"string","maxLength":4096},"mtime_utc":{"type":"string","maxLength":4096},"generated_at":{"type":"string","maxLength":4096}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["sha256","path"],"properties":{"sha256":{"type":"string","minLength":64,"maxLength":64},"path":{"type":"string","minLength":1,"maxLength":251},"mtime_utc":{"type":"string","maxLength":4096},"generated_at":{"type":"string","maxLength":4096}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "parser_extraction".to_string(),
                 description: "PROBABLE/BULLSHIT parser flag".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["sha256","extract_method"],"properties":{"sha256":{"type":"string","maxLength":64},"extract_method":{"type":"string","maxLength":4096},"injection_detected":{"type":"boolean"},"generated_at":{"type":"string","maxLength":4096}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["sha256","extract_method"],"properties":{"sha256":{"type":"string","minLength":64,"maxLength":64},"extract_method":{"type":"string","minLength":1,"maxLength":248},"injection_detected":{"type":"boolean","default":false},"generated_at":{"type":"string","maxLength":4096}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "abductive_hypothesis".to_string(),
                 description: "POSSIBLE hypothesis flag".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{"rationale":{"type":"string","maxLength":1000000},"evidence_refs":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}},"generated_at":{"type":"string","maxLength":4096}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{"rationale":{"type":"string","minLength":1,"maxLength":1000000},"evidence_refs":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"generated_at":{"type":"string","maxLength":4096}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "comment_prior".to_string(),
                 description: "SURE_MAYBE comment flag".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{"rationale":{"type":"string","maxLength":1000000},"evidence_refs":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}},"generated_at":{"type":"string","maxLength":4096}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{"rationale":{"type":"string","minLength":1,"maxLength":1000000},"evidence_refs":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"generated_at":{"type":"string","maxLength":4096}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "contradiction".to_string(),
                 description: "BULLSHIT contradiction flag".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{"rationale":{"type":"string","maxLength":1000000},"evidence_refs":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}},"generated_at":{"type":"string","maxLength":4096}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{"rationale":{"type":"string","minLength":1,"maxLength":1000000},"evidence_refs":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"generated_at":{"type":"string","maxLength":4096}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "normalize_flag".to_string(),
                 description: "Normalize flag label".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{"value":{"type":"string","maxLength":4096},"default":{"type":"string","maxLength":4096}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{"value":{"type":"string","maxLength":4096},"default":{"type":"string","maxLength":4096,"default":"SURE_MAYBE"}}}),
                 mutation_class: None,
                 required_capability: None,
             },

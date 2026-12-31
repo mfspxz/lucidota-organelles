@@ -125,10 +125,14 @@ fn cap_str(s: &str, what: &str) -> Result<(), OrganelleError> {
     Ok(())
 }
 fn ident_ok(s: &str) -> bool {
+    // Wave110: C1/bidi/invisible lookalikes passed as distinct ids.
     !s.trim().is_empty()
         && !padded(s)
         && s.chars().count() <= 4096
-        && !s.chars().any(|c| (c as u32) < 32 || (c as u32) == 127)
+        && !s.chars().any(|c| {
+            c.is_control()
+                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+        })
 }
 fn ident(v: Option<&Value>, what: &str) -> Result<String, OrganelleError> {
     let s = v
@@ -152,11 +156,18 @@ fn flag_of(v: Option<&Value>) -> Result<&str, OrganelleError> {
     match v {
         None => Ok("SURE_MAYBE"),
         Some(f) => {
+            // Wave110: unknown/lowercase flags silently scored as the
+            // default impedance/pressure class.
             let s = f
                 .as_str()
-                .filter(|s| ident_ok(s))
+                .filter(|s| {
+                    matches!(
+                        *s,
+                        "FACT" | "PROBABLE" | "POSSIBLE" | "BULLSHIT" | "SURE_MAYBE"
+                    )
+                })
                 .ok_or_else(|| {
-                    err("epistemic_flag must be non-blank unpadded string <=4096 chars, no control characters")
+                    err("epistemic_flag must be FACT/PROBABLE/POSSIBLE/BULLSHIT/SURE_MAYBE")
                 })?;
             Ok(s)
         }
@@ -225,6 +236,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     Some(Value::Null) | None => {}
                     Some(v) => {
                         let vs_owned = ident(Some(v), "parent_uuid")?;
+                        if vs_owned == u {
+                            return Err(err("parent_uuid must differ from item_uuid"));
+                        }
                         budget(&mut total_chars, &vs_owned, "row identities")?;
                         let vs = vs_owned.as_str();
                         adj.entry(u.clone())
@@ -252,11 +266,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             heap.push(std::cmp::Reverse((0, root)));
             let mut velocities = serde_json::Map::new();
             let mut links = 0i64;
+            // Wave110: hitting the link cap reported a plain propagated
+            // status with partial velocities and no truncation mark.
+            let mut truncated = false;
             while let Some(std::cmp::Reverse((stress, curr))) = heap.pop() {
                 if dist.get(&curr) != Some(&stress) {
                     continue;
                 }
                 if links >= 10000 {
+                    truncated = true;
                     break;
                 }
                 velocities.insert(
@@ -275,6 +293,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 }
             }
             Ok(serde_json::json!({"status": "FACT_SEISMIC_PROPAGATED",
+                "truncated": truncated,
                 "links_evaluated": links,
                 "total_nodes_vibrated": velocities.len(),
                 "wavefront_velocities": Value::Object(velocities)}))
@@ -364,6 +383,18 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .as_str()
                     .ok_or_else(|| err("raw_evidence required (string)"))?;
                 no_newline(raw_str, "raw_evidence")?;
+                // Wave110: control/bidi bytes and blank evidence were
+                // embedded verbatim in the compiled lines.
+                if raw_str.trim().is_empty()
+                    || raw_str.chars().any(|ch| {
+                        (ch.is_control() && ch != '\t')
+                            || matches!(ch, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+                    })
+                {
+                    return Err(err(
+                        "raw_evidence must be non-blank, no control/bidi characters",
+                    ));
+                }
                 budget(&mut raw_chars, raw_str, "raw_evidence")?;
                 let raw_full = raw_str.trim();
                 let raw: String = raw_full.chars().take(400).collect();
@@ -405,21 +436,21 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "seismic".to_string(),
                 description: "Seismic ray trace BFS over supplied graph rows".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["rows","root"],"properties":{"rows":{"type":"array","maxItems":100000},"root":{"type":"string","maxLength":4096},"table_missing":{"type":"boolean"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["rows","root"],"properties":{"rows":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["item_uuid"],"properties":{"item_uuid":{"type":"string","minLength":1,"maxLength":4096},"parent_uuid":{"type":"string","minLength":1,"maxLength":4096},"detail":{"type":"object","additionalProperties":false,"properties":{"epistemic_flag":{"type":"string","enum":["FACT","PROBABLE","POSSIBLE","BULLSHIT","SURE_MAYBE"]}}}}}},"root":{"type":"string","minLength":1,"maxLength":4096},"table_missing":{"type":"boolean","default":false}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "triage".to_string(),
                 description: "Fluidic triage pressure cells over event stream".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["events"],"properties":{"events":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["events"],"properties":{"events":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["voronoi_cell_id"],"properties":{"voronoi_cell_id":{"type":"string","minLength":1,"maxLength":4096},"epistemic_flag":{"type":"string","enum":["FACT","PROBABLE","POSSIBLE","BULLSHIT","SURE_MAYBE"]}}}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "triad".to_string(),
                 description: "Non-parametric triad narrative lines from claims".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["claims","compiled_at"],"properties":{"claims":{"type":"array","maxItems":100000},"compiled_at":{"type":"string","maxLength":4096},"table_missing":{"type":"boolean"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["claims","compiled_at"],"properties":{"claims":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["candidate_timestamp","evidence_source","trust_weight","raw_evidence"],"properties":{"candidate_timestamp":{"type":"string","minLength":1,"maxLength":4096},"evidence_source":{"type":"string","minLength":1,"maxLength":4096},"trust_weight":{"type":"number","minimum":0,"maximum":1.0},"raw_evidence":{"type":"string","minLength":1,"maxLength":1000000}}}},"compiled_at":{"type":"string","minLength":1,"maxLength":4096},"table_missing":{"type":"boolean","default":false}}}),
                 mutation_class: None,
                 required_capability: None,
             },

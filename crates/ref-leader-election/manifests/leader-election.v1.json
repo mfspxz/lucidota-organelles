@@ -1,48 +1,80 @@
 {
-  "schema_version": "1",
-  "name": "leader-election",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "le",
-  "version": "1.0.0",
-  "description": "Reference distributed leader election organelle (ALGOS distributed_leader_election.py port)",
   "contracts": [
     {
-      "op": "broadcast",
       "description": "Broadcast probability 1/2^(phase-step)",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "phase": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "step": {
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
         "required": [
           "phase",
           "step"
         ],
         "type": "object"
-      }
+      },
+      "op": "broadcast"
     },
     {
-      "op": "mis",
       "description": "Randomized maximal independent set, integer nodes, CPython set order",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "graph": {
+            "additionalProperties": {
+              "items": {
+                "type": "integer"
+              },
+              "type": "array"
+            },
+            "type": "object"
+          },
+          "phases": {
+            "default": 8,
+            "maximum": 1024,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "seed": {
+            "type": "integer"
+          }
+        },
         "required": [
           "graph",
           "seed"
         ],
         "type": "object"
-      }
+      },
+      "op": "mis"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference distributed leader election organelle (ALGOS distributed_leader_election.py port)",
+  "name": "leader-election",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

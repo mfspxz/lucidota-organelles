@@ -1,1 +1,145 @@
-{"schema_version":"1","name":"collective-resolution","codon":"co","version":"1.0.0","description":"Graph-based collective entity resolution: exact MAP partition (correlation clustering) over pairwise log-odds, n<=11","contracts":[{"op":"resolve","description":"Exact optimal partition maximizing intra-cluster log-odds","input_schema":{"type":"object","required":["records","pairs"]}},{"op":"score","description":"Score a proposed partition and its gap to the exact optimum","input_schema":{"type":"object","required":["records","pairs","clusters"]}}],"authority":{"mutation_class":"read_only","declared_valence":"proven","required_capability":null,"granted_capabilities":[]},"transports":["native","unix_socket","mcp","rest"],"receipt_policy":{"content_addressed":true,"algorithm":"sha256","chain":true}}
+{
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
+  "codon": "co",
+  "contracts": [
+    {
+      "description": "Exact optimal partition maximizing intra-cluster log-odds",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "pairs": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "a": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "b": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "weight": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "a",
+                "b",
+                "weight"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "records": {
+            "items": {
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 11,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "records",
+          "pairs"
+        ],
+        "type": "object"
+      },
+      "op": "resolve"
+    },
+    {
+      "description": "Score a proposed partition and its gap to the exact optimum",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "clusters": {
+            "items": {
+              "items": {
+                "maxLength": 4096,
+                "minLength": 1,
+                "type": "string"
+              },
+              "maxItems": 11,
+              "minItems": 1,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "pairs": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "a": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "b": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "weight": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "a",
+                "b",
+                "weight"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "records": {
+            "items": {
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 11,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "records",
+          "pairs",
+          "clusters"
+        ],
+        "type": "object"
+      },
+      "op": "score"
+    }
+  ],
+  "description": "Graph-based collective entity resolution: exact MAP partition (correlation clustering) over pairwise log-odds, n<=11",
+  "name": "collective-resolution",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
+  },
+  "schema_version": "1",
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "version": "1.0.0"
+}

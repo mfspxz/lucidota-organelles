@@ -1,54 +1,199 @@
 {
-  "schema_version": "1",
-  "name": "tri-conduit",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "td",
-  "version": "1.0.0",
-  "description": "Reference tri-algo conduit organelle (ALGOS tri_algo_conduit.py port)",
   "contracts": [
     {
-      "op": "signal_scores",
       "description": "Signal/noise scores for payload",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "data_bytes": {
+            "items": {
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maxItems": 10000000,
+            "type": "array"
+          },
+          "data_len": {
+            "maximum": 10000000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "data_text": {
+            "maxLength": 10000000,
+            "type": "string"
+          },
+          "keyword_hits": {
+            "maximum": 9007199254740992,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mime": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "status_code": {
+            "maximum": 599,
+            "minimum": 100,
+            "type": "integer"
+          },
+          "structural_links": {
+            "maximum": 9007199254740992,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
         "required": [],
         "type": "object"
-      }
+      },
+      "op": "signal_scores"
     },
     {
-      "op": "recovery",
       "description": "Serpentina recovery priority from payload shape",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "data_bytes": {
+            "items": {
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maxItems": 10000000,
+            "type": "array"
+          },
+          "data_len": {
+            "maximum": 10000000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "data_text": {
+            "maxLength": 10000000,
+            "type": "string"
+          },
+          "max_bytes": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "parse_error": {
+            "type": "boolean"
+          }
+        },
         "required": [
           "max_bytes"
         ],
         "type": "object"
-      }
+      },
+      "op": "recovery"
     },
     {
-      "op": "decide",
       "description": "Standby/burst/recover decision",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "data_bytes": {
+            "items": {
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maxItems": 10000000,
+            "type": "array"
+          },
+          "data_len": {
+            "maximum": 10000000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "data_text": {
+            "maxLength": 10000000,
+            "type": "string"
+          },
+          "delta": {
+            "default": 1e-05,
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "keyword_hits": {
+            "maximum": 9007199254740992,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_bytes": {
+            "default": 1500000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "mime": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "observations": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "parse_error": {
+            "default": false,
+            "type": "boolean"
+          },
+          "range_r": {
+            "default": 1.0,
+            "minimum": 0,
+            "type": "number"
+          },
+          "standby_temperature": {
+            "default": 0.35,
+            "minimum": 0,
+            "type": "number"
+          },
+          "status_code": {
+            "maximum": 599,
+            "minimum": 100,
+            "type": "integer"
+          },
+          "structural_links": {
+            "maximum": 9007199254740992,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tie_threshold": {
+            "default": 0.03,
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          }
+        },
         "required": [
           "observations"
         ],
         "type": "object"
-      }
+      },
+      "op": "decide"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference tri-algo conduit organelle (ALGOS tri_algo_conduit.py port)",
+  "name": "tri-conduit",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

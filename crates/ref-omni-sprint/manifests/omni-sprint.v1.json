@@ -1,58 +1,188 @@
 {
-  "schema_version": "1",
-  "name": "omni-sprint",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "om",
-  "version": "1.0.0",
-  "description": "Reference chaotic omni sprint organelle (ALGOS omni_chaotic_sprint.py port)",
   "contracts": [
     {
-      "op": "seismic",
       "description": "Seismic ray trace BFS over supplied graph rows",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "root": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "rows": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "detail": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "epistemic_flag": {
+                      "enum": [
+                        "FACT",
+                        "PROBABLE",
+                        "POSSIBLE",
+                        "BULLSHIT",
+                        "SURE_MAYBE"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "type": "object"
+                },
+                "item_uuid": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "parent_uuid": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "item_uuid"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "table_missing": {
+            "default": false,
+            "type": "boolean"
+          }
+        },
         "required": [
           "rows",
           "root"
         ],
         "type": "object"
-      }
+      },
+      "op": "seismic"
     },
     {
-      "op": "triage",
       "description": "Fluidic triage pressure cells over event stream",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "events": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "epistemic_flag": {
+                  "enum": [
+                    "FACT",
+                    "PROBABLE",
+                    "POSSIBLE",
+                    "BULLSHIT",
+                    "SURE_MAYBE"
+                  ],
+                  "type": "string"
+                },
+                "voronoi_cell_id": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "voronoi_cell_id"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
           "events"
         ],
         "type": "object"
-      }
+      },
+      "op": "triage"
     },
     {
-      "op": "triad",
       "description": "Non-parametric triad narrative lines from claims",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "claims": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "candidate_timestamp": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "evidence_source": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "raw_evidence": {
+                  "maxLength": 1000000,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "trust_weight": {
+                  "maximum": 1.0,
+                  "minimum": 0,
+                  "type": "number"
+                }
+              },
+              "required": [
+                "candidate_timestamp",
+                "evidence_source",
+                "trust_weight",
+                "raw_evidence"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "compiled_at": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "table_missing": {
+            "default": false,
+            "type": "boolean"
+          }
+        },
         "required": [
           "claims",
           "compiled_at"
         ],
         "type": "object"
-      }
+      },
+      "op": "triad"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference chaotic omni sprint organelle (ALGOS omni_chaotic_sprint.py port)",
+  "name": "omni-sprint",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }
