@@ -1,55 +1,212 @@
 {
-  "schema_version": "1",
-  "name": "entropic-damper",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "ed",
-  "version": "1.0.0",
-  "description": "Reference entropic Bayes damper organelle (ALGOS entropic_bayes_damper.py port)",
   "contracts": [
     {
-      "op": "features",
       "description": "Regex feature-family counts + entropies",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "maxLength": 1000000,
+            "type": "string"
+          }
+        },
         "required": [
           "text"
         ],
         "type": "object"
-      }
+      },
+      "op": "features"
     },
     {
-      "op": "weights",
       "description": "Classification weights",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "classifications": {
+            "items": {
+              "maxLength": 4096,
+              "type": "string"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
           "classifications"
         ],
         "type": "object"
-      }
+      },
+      "op": "weights"
     },
     {
-      "op": "pruning",
       "description": "Decreasing pruning probability",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "alpha": {
+            "default": 0.05,
+            "minimum": 0,
+            "type": "number"
+          },
+          "lam": {
+            "default": 0.9,
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "t": {
+            "minimum": 0,
+            "type": "number"
+          }
+        },
         "required": [
           "t"
         ],
         "type": "object"
-      }
+      },
+      "op": "pruning"
     },
     {
-      "op": "hybrid_likelihood",
       "description": "Entropy-damped likelihood",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "alpha": {
+            "default": 0.05,
+            "minimum": 0,
+            "type": "number"
+          },
+          "classification_weight": {
+            "default": 0,
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "entropy_factor": {
+            "default": 0,
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "lam": {
+            "default": 0.9,
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "raw_likelihood": {
+            "minimum": 0,
+            "type": "number"
+          },
+          "t": {
+            "minimum": 0,
+            "type": "number"
+          }
+        },
         "required": [
           "raw_likelihood",
           "t"
         ],
         "type": "object"
-      }
+      },
+      "op": "hybrid_likelihood"
     },
     {
-      "op": "update",
       "description": "Bayesian update with damped likelihood",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "alpha": {
+            "default": 0.05,
+            "minimum": 0,
+            "type": "number"
+          },
+          "class_weights": {
+            "additionalProperties": {
+              "maximum": 1,
+              "minimum": 0,
+              "type": "number"
+            },
+            "type": "object"
+          },
+          "evidence": {
+            "additionalProperties": false,
+            "properties": {
+              "classification": {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "id": {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "text": {
+                "maxLength": 1000000,
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "classification",
+              "text"
+            ],
+            "type": "object"
+          },
+          "hypothesis": {
+            "additionalProperties": false,
+            "properties": {
+              "evidence_ids": {
+                "items": {
+                  "maxLength": 4096,
+                  "type": "string"
+                },
+                "maxItems": 100000,
+                "type": "array"
+              },
+              "id": {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "posterior": {
+                "default": 0,
+                "maximum": 1,
+                "minimum": 0,
+                "type": "number"
+              },
+              "prior": {
+                "maximum": 1,
+                "minimum": 0,
+                "type": "number"
+              }
+            },
+            "required": [
+              "id",
+              "prior"
+            ],
+            "type": "object"
+          },
+          "lam": {
+            "default": 0.9,
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "raw_likelihood": {
+            "minimum": 0,
+            "type": "number"
+          },
+          "t": {
+            "minimum": 0,
+            "type": "number"
+          }
+        },
         "required": [
           "hypothesis",
           "evidence",
@@ -58,35 +215,101 @@
           "class_weights"
         ],
         "type": "object"
-      }
+      },
+      "op": "update"
     },
     {
-      "op": "sequence",
       "description": "Process evidence sequence (int seed)",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "alpha": {
+            "default": 0.05,
+            "minimum": 0,
+            "type": "number"
+          },
+          "evidences": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "classification": {
+                  "maxLength": 4096,
+                  "type": "string"
+                },
+                "id": {
+                  "maxLength": 4096,
+                  "type": "string"
+                },
+                "text": {
+                  "maxLength": 1000000,
+                  "type": "string"
+                },
+                "timestamp": {
+                  "minimum": 0,
+                  "type": "number"
+                }
+              },
+              "required": [
+                "id",
+                "classification",
+                "text",
+                "timestamp"
+              ],
+              "type": "object"
+            },
+            "maxItems": 10000,
+            "type": "array"
+          },
+          "hypothesis_id": {
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "lam": {
+            "default": 0.9,
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "prior": {
+            "default": 0.5,
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "raw_likelihoods": {
+            "items": {
+              "minimum": 0,
+              "type": "number"
+            },
+            "maxItems": 10000,
+            "type": "array"
+          },
+          "seed": {
+            "type": "integer"
+          }
+        },
         "required": [
           "evidences",
           "hypothesis_id"
         ],
         "type": "object"
-      }
+      },
+      "op": "sequence"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference entropic Bayes damper organelle (ALGOS entropic_bayes_damper.py port)",
+  "name": "entropic-damper",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

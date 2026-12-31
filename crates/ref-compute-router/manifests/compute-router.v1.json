@@ -1,78 +1,411 @@
 {
-  "schema_version": "1",
-  "name": "compute-router",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "cx",
-  "version": "1.0.0",
-  "description": "Reference deterministic lexicographic compute router (compute/router.py port)",
   "contracts": [
     {
-      "op": "task_value",
       "description": "Sanitized proposer value",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "extra": {
+            "additionalProperties": false,
+            "properties": {
+              "campaign": {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "characterizes": {
+                "items": {
+                  "maxLength": 4096,
+                  "type": "string"
+                },
+                "maxItems": 100000,
+                "type": "array"
+              },
+              "characterizes_source": {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "priority": {
+                "enum": [
+                  "P0",
+                  "P1",
+                  "P2",
+                  "P3",
+                  "P4",
+                  "P5"
+                ],
+                "type": "string"
+              },
+              "priority_minted_by": {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "second_opinion": {
+                "default": false,
+                "type": "boolean"
+              },
+              "value": {}
+            },
+            "type": "object"
+          }
+        },
         "required": [
           "extra"
         ],
         "type": "object"
-      }
+      },
+      "op": "task_value"
     },
     {
-      "op": "priority",
       "description": "Production priority with minting guard",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "extra": {
+            "additionalProperties": false,
+            "properties": {
+              "campaign": {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "characterizes": {
+                "items": {
+                  "maxLength": 4096,
+                  "type": "string"
+                },
+                "maxItems": 100000,
+                "type": "array"
+              },
+              "characterizes_source": {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "priority": {
+                "enum": [
+                  "P0",
+                  "P1",
+                  "P2",
+                  "P3",
+                  "P4",
+                  "P5"
+                ],
+                "type": "string"
+              },
+              "priority_minted_by": {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "second_opinion": {
+                "default": false,
+                "type": "boolean"
+              },
+              "value": {}
+            },
+            "type": "object"
+          }
+        },
         "required": [
           "extra"
         ],
         "type": "object"
-      }
+      },
+      "op": "priority"
     },
     {
-      "op": "strategy",
       "description": "choose_strategy cascade/war_room/cross_check/single",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "cheap_feasible": {
+            "default": false,
+            "type": "boolean"
+          },
+          "nvidia_feasible": {
+            "default": false,
+            "type": "boolean"
+          },
+          "task": {
+            "additionalProperties": false,
+            "properties": {
+              "extra": {
+                "additionalProperties": false,
+                "properties": {
+                  "campaign": {
+                    "maxLength": 4096,
+                    "type": "string"
+                  },
+                  "characterizes": {
+                    "items": {
+                      "maxLength": 4096,
+                      "type": "string"
+                    },
+                    "maxItems": 100000,
+                    "type": "array"
+                  },
+                  "characterizes_source": {
+                    "maxLength": 4096,
+                    "type": "string"
+                  },
+                  "priority": {
+                    "enum": [
+                      "P0",
+                      "P1",
+                      "P2",
+                      "P3",
+                      "P4",
+                      "P5"
+                    ],
+                    "type": "string"
+                  },
+                  "priority_minted_by": {
+                    "maxLength": 4096,
+                    "type": "string"
+                  },
+                  "second_opinion": {
+                    "default": false,
+                    "type": "boolean"
+                  },
+                  "value": {}
+                },
+                "type": "object"
+              },
+              "failure_cost": {
+                "enum": [
+                  "low",
+                  "medium",
+                  "high",
+                  "extreme"
+                ],
+                "type": "string"
+              },
+              "input_size": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "security_class": {
+                "enum": [
+                  "low",
+                  "medium",
+                  "high",
+                  "critical"
+                ],
+                "type": "string"
+              },
+              "task_class": {
+                "maxLength": 4096,
+                "type": "string"
+              }
+            },
+            "type": "object"
+          }
+        },
         "required": [
           "task"
         ],
         "type": "object"
-      }
+      },
+      "op": "strategy"
     },
     {
-      "op": "compat",
       "description": "Task-class compatibility filter",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "feasible": {
+            "items": {
+              "maxLength": 4096,
+              "type": "string"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "task_class": {
+            "maxLength": 4096,
+            "type": "string"
+          }
+        },
         "required": [
           "task_class",
           "feasible"
         ],
         "type": "object"
-      }
+      },
+      "op": "compat"
     },
     {
-      "op": "rank",
       "description": "Lexicographic ranking over supplied feasible sources",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "budget_infeasible": {
+            "additionalProperties": {
+              "maxLength": 4096,
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "campaign_valid": {
+            "default": false,
+            "type": "boolean"
+          },
+          "exclude": {
+            "items": {
+              "maxLength": 4096,
+              "type": "string"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "feasible": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "has_evidence": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "key": {
+                  "maxLength": 4096,
+                  "type": "string"
+                },
+                "quality": {
+                  "maximum": 1,
+                  "minimum": 0,
+                  "type": "number"
+                },
+                "quality_note": {
+                  "maxLength": 4096,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "key"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "infeasible": {
+            "additionalProperties": {
+              "maxLength": 4096,
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "quota": {
+            "additionalProperties": false,
+            "properties": {
+              "utilization": {
+                "minimum": 0,
+                "type": "number"
+              }
+            },
+            "type": "object"
+          },
+          "task": {
+            "additionalProperties": false,
+            "properties": {
+              "extra": {
+                "additionalProperties": false,
+                "properties": {
+                  "campaign": {
+                    "maxLength": 4096,
+                    "type": "string"
+                  },
+                  "characterizes": {
+                    "items": {
+                      "maxLength": 4096,
+                      "type": "string"
+                    },
+                    "maxItems": 100000,
+                    "type": "array"
+                  },
+                  "characterizes_source": {
+                    "maxLength": 4096,
+                    "type": "string"
+                  },
+                  "priority": {
+                    "enum": [
+                      "P0",
+                      "P1",
+                      "P2",
+                      "P3",
+                      "P4",
+                      "P5"
+                    ],
+                    "type": "string"
+                  },
+                  "priority_minted_by": {
+                    "maxLength": 4096,
+                    "type": "string"
+                  },
+                  "second_opinion": {
+                    "default": false,
+                    "type": "boolean"
+                  },
+                  "value": {}
+                },
+                "type": "object"
+              },
+              "failure_cost": {
+                "enum": [
+                  "low",
+                  "medium",
+                  "high",
+                  "extreme"
+                ],
+                "type": "string"
+              },
+              "input_size": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "security_class": {
+                "enum": [
+                  "low",
+                  "medium",
+                  "high",
+                  "critical"
+                ],
+                "type": "string"
+              },
+              "task_class": {
+                "maxLength": 4096,
+                "type": "string"
+              }
+            },
+            "type": "object"
+          }
+        },
         "required": [
           "task",
           "feasible"
         ],
         "type": "object"
-      }
+      },
+      "op": "rank"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference deterministic lexicographic compute router (compute/router.py port)",
+  "name": "compute-router",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

@@ -257,7 +257,20 @@ fn req_nonblank<'a>(input: &'a Value, key: &str) -> Result<&'a str, OrganelleErr
             if !s.is_empty()
                 && s.trim() == s
                 && s.len() <= 4096
-                && !s.chars().any(|ch| ch.is_control()) =>
+                && !s.chars().any(|ch| {
+                    ch.is_control()
+                        || matches!(
+                            ch,
+                            '\u{00ad}'
+                                | '\u{061c}'
+                                | '\u{180e}'
+                                | '\u{200b}'
+                                | '\u{200e}'
+                                | '\u{200f}'
+                                | '\u{202a}'
+                                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
+                        )
+                }) =>
         {
             Ok(s)
         }
@@ -329,7 +342,11 @@ fn bayesian_update(
     let w_c = class_weights[ev_class].as_f64().unwrap_or(0.0);
     let counts: Vec<usize> = extract_features(ev_text).iter().map(|(_, c)| *c).collect();
     let ell = hybrid_likelihood(raw_lr, t, w_c, normalised(&counts), lam, alpha);
-    let prior = if posterior_in > 0.0 {
+    // posterior_in == 0 is the unset sentinel only for the update op
+    // (prior_in == prior there); sequence passes prior_in == posterior
+    // so an exactly-zero posterior stays absorbing instead of
+    // resurrecting the original prior.
+    let prior = if posterior_in > 0.0 || prior_in == posterior_in {
         posterior_in
     } else {
         prior_in
@@ -380,7 +397,20 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 c.is_empty()
                     || c.trim() != c
                     || c.len() > 4096
-                    || c.chars().any(|ch| ch.is_control())
+                    || c.chars().any(|ch| {
+                        ch.is_control()
+                            || matches!(
+                                ch,
+                                '\u{00ad}'
+                                    | '\u{061c}'
+                                    | '\u{180e}'
+                                    | '\u{200b}'
+                                    | '\u{200e}'
+                                    | '\u{200f}'
+                                    | '\u{202a}'
+                                    ..='\u{202e}' | '\u{2060}' | '\u{feff}'
+                            )
+                    })
             }) {
                 return Err(err("classifications must be non-blank unpadded strings"));
             }
@@ -466,7 +496,20 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         if id.is_empty()
                             || id.trim() != id
                             || id.len() > 4096
-                            || id.chars().any(|ch| ch.is_control())
+                            || id.chars().any(|ch| {
+                                ch.is_control()
+                                    || matches!(
+                                        ch,
+                                        '\u{00ad}'
+                                            | '\u{061c}'
+                                            | '\u{180e}'
+                                            | '\u{200b}'
+                                            | '\u{200e}'
+                                            | '\u{200f}'
+                                            | '\u{202a}'
+                                            ..='\u{202e}' | '\u{2060}' | '\u{feff}'
+                                    )
+                            })
                             || !seen.insert(id.clone())
                         {
                             return Err(err("evidence_ids must be unique non-blank strings"));
@@ -498,7 +541,20 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 if k.is_empty()
                     || k.trim() != k
                     || k.len() > 4096
-                    || k.chars().any(|ch| ch.is_control())
+                    || k.chars().any(|ch| {
+                        ch.is_control()
+                            || matches!(
+                                ch,
+                                '\u{00ad}'
+                                    | '\u{061c}'
+                                    | '\u{180e}'
+                                    | '\u{200b}'
+                                    | '\u{200e}'
+                                    | '\u{200f}'
+                                    | '\u{202a}'
+                                    ..='\u{202e}' | '\u{2060}' | '\u{feff}'
+                            )
+                    })
                 {
                     return Err(err("class_weights keys must be non-blank unpadded"));
                 }
@@ -612,13 +668,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     if a.len() != evs.len() {
                         return Err(err("raw_likelihoods length must equal evidences length"));
                     }
+                    let mut vals = Vec::with_capacity(a.len());
                     for x in a {
-                        let x = x
-                            .as_f64()
-                            .ok_or_else(|| err("raw_likelihoods numbers required"))?;
-                        nonneg(x, "raw_likelihoods")?;
+                        let x =
+                            exact_f64(x).ok_or_else(|| err("raw_likelihoods numbers required"))?;
+                        vals.push(nonneg(x, "raw_likelihoods")?);
                     }
-                    Some(a.clone())
+                    Some(vals)
                 }
             };
             let seed = match input.get("seed") {
@@ -638,11 +694,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             for (idx, ev) in evs.iter().enumerate() {
                 let raw_lr = match (&mut rng, &supplied) {
                     (Some(r), _) => 1.0 + 0.5 * r.random(),
-                    (None, Some(s)) => s[idx].as_f64().unwrap(),
+                    (None, Some(s)) => s[idx],
                     _ => unreachable!(),
                 };
                 let (p, i2) = bayesian_update(
-                    prior,
+                    posterior,
                     posterior,
                     &ids,
                     ev["id"].as_str().unwrap_or(""),
@@ -677,42 +733,42 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "features".to_string(),
                 description: "Regex feature-family counts + entropies".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":1000000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"text":{"type":"string","maxLength":1000000}},"required":["text"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "weights".to_string(),
                 description: "Classification weights".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["classifications"],"properties":{"classifications":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"classifications":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000}},"required":["classifications"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "pruning".to_string(),
                 description: "Decreasing pruning probability".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["t"],"properties":{"t":{"type":"number"},"lam":{"type":"number"},"alpha":{"type":"number"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"t":{"type":"number","minimum":0},"lam":{"type":"number","minimum":0,"maximum":1,"default":0.9},"alpha":{"type":"number","minimum":0,"default":0.05}},"required":["t"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "hybrid_likelihood".to_string(),
                 description: "Entropy-damped likelihood".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["raw_likelihood","t"],"properties":{"raw_likelihood":{"type":"number"},"t":{"type":"number"},"classification_weight":{"type":"number"},"entropy_factor":{"type":"number"},"lam":{"type":"number"},"alpha":{"type":"number"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"raw_likelihood":{"type":"number","minimum":0},"t":{"type":"number","minimum":0},"classification_weight":{"type":"number","minimum":0,"maximum":1,"default":0},"entropy_factor":{"type":"number","minimum":0,"maximum":1,"default":0},"lam":{"type":"number","minimum":0,"maximum":1,"default":0.9},"alpha":{"type":"number","minimum":0,"default":0.05}},"required":["raw_likelihood","t"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "update".to_string(),
                 description: "Bayesian update with damped likelihood".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["hypothesis","evidence","raw_likelihood","t","class_weights"],"properties":{"hypothesis":{"type":"object"},"evidence":{"type":"object"},"raw_likelihood":{"type":"number"},"t":{"type":"number"},"class_weights":{"type":"object"},"lam":{"type":"number"},"alpha":{"type":"number"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"hypothesis":{"type":"object","additionalProperties":false,"properties":{"id":{"type":"string","maxLength":4096},"prior":{"type":"number","minimum":0,"maximum":1},"posterior":{"type":"number","minimum":0,"maximum":1,"default":0},"evidence_ids":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000}},"required":["id","prior"]},"evidence":{"type":"object","additionalProperties":false,"properties":{"id":{"type":"string","maxLength":4096},"classification":{"type":"string","maxLength":4096},"text":{"type":"string","maxLength":1000000}},"required":["id","classification","text"]},"raw_likelihood":{"type":"number","minimum":0},"t":{"type":"number","minimum":0},"class_weights":{"type":"object","additionalProperties":{"type":"number","minimum":0,"maximum":1}},"lam":{"type":"number","minimum":0,"maximum":1,"default":0.9},"alpha":{"type":"number","minimum":0,"default":0.05}},"required":["hypothesis","evidence","raw_likelihood","t","class_weights"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "sequence".to_string(),
                 description: "Process evidence sequence (int seed)".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["evidences","hypothesis_id"],"properties":{"evidences":{"type":"array","maxItems":10000},"hypothesis_id":{"type":"string","maxLength":4096},"prior":{"type":"number"},"lam":{"type":"number"},"alpha":{"type":"number"},"raw_likelihoods":{"type":"array","maxItems":10000},"seed":{"type":"integer"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"evidences":{"type":"array","items":{"type":"object","additionalProperties":false,"properties":{"id":{"type":"string","maxLength":4096},"classification":{"type":"string","maxLength":4096},"text":{"type":"string","maxLength":1000000},"timestamp":{"type":"number","minimum":0}},"required":["id","classification","text","timestamp"]},"maxItems":10000},"hypothesis_id":{"type":"string","maxLength":4096},"prior":{"type":"number","minimum":0,"maximum":1,"default":0.5},"lam":{"type":"number","minimum":0,"maximum":1,"default":0.9},"alpha":{"type":"number","minimum":0,"default":0.05},"raw_likelihoods":{"type":"array","items":{"type":"number","minimum":0},"maxItems":10000},"seed":{"type":"integer"}},"required":["evidences","hypothesis_id"]}),
                 mutation_class: None,
                 required_capability: None,
             },

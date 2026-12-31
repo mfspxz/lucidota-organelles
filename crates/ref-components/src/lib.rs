@@ -14,7 +14,22 @@ fn brief(s: &str) -> String {
     s.chars().take(64).collect()
 }
 fn clean_identity(s: &str) -> bool {
-    !s.trim().is_empty() && s.trim() == s && s.len() <= 4096 && !s.chars().any(|c| c.is_control())
+    !s.trim().is_empty()
+        && s.trim() == s
+        && s.len() <= 4096
+        && !s.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\u{00ad}'
+                        | '\u{061c}'
+                        | '\u{180e}'
+                        | '\u{200b}'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{feff}'
+                )
+        })
 }
 
 // ---- Graph shim: same fields/methods the ported code uses, built from
@@ -331,6 +346,9 @@ pub struct SizeDistribution {
 }
 
 pub fn size_distribution(sizes: &[usize]) -> SizeDistribution {
+    // A zero entry is not a component.
+    let sizes: Vec<usize> = sizes.iter().copied().filter(|&s| s > 0).collect();
+    let sizes = &sizes[..];
     let n_comp = sizes.len();
     let n_nodes: usize = sizes.iter().sum();
     let mut sorted = sizes.to_vec();
@@ -567,7 +585,16 @@ pub fn profile_components(
         nodes_by_type.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         let mut preds: Vec<(String, usize)> = pred_counts[cid]
             .iter()
-            .map(|(&p, &c)| (predicate_name(p).to_string(), c))
+            .map(|(&p, &c)| {
+                // Unknown predicates each keep their identity instead
+                // of merging into duplicate "?" entries.
+                let label = if p <= 5 {
+                    predicate_name(p).to_string()
+                } else {
+                    format!("predicate_{p}")
+                };
+                (label, c)
+            })
             .collect();
         preds.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
 
@@ -744,7 +771,7 @@ pub fn manifest() -> OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "components".to_string(), codon: "cc".to_string(),
         version: "1.0.0".to_string(), description: "Reference connected components + profile organelle (inventory A07, A09)".to_string(),
-        contracts: vec![Contract { op: "components".to_string(), description: "Iterative-DFS components + size distribution + top-k profiles (diameter LB); bridges/top_k optional".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n","edges"],"properties":{"n":{"type":"integer","minimum":0,"maximum":1000000},"edges":{"type":"array","maxItems":1000000},"node_types":{"type":"array"},"node_ids":{"type":"array"},"type_names":{"type":"array","maxItems":256},"bridges":{"type":"array","maxItems":100000},"top_k":{"type":"integer","minimum":0,"maximum":1000}}}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "components".to_string(), description: "Iterative-DFS components + size distribution + top-k profiles (diameter LB); bridges/top_k optional".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"n":{"type":"integer","minimum":0,"maximum":1000000},"edges":{"type":"array","items":{"type":"array","minItems":2,"maxItems":3,"items":{"type":"integer","minimum":0}},"maxItems":1000000},"node_types":{"type":"array","items":{"type":"integer","minimum":0,"maximum":255},"maxItems":1000000},"node_ids":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":1000000},"type_names":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":256,"minItems":1},"bridges":{"type":"array","items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer","minimum":0}},"maxItems":100000},"top_k":{"type":"integer","minimum":0,"maximum":1000,"default":5}},"required":["n","edges"]}), mutation_class: None, required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly,
             declared_valence: Valence::Proven, required_capability: None,
             granted_capabilities: vec![] },

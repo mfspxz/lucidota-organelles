@@ -98,7 +98,23 @@ fn nz(v: f64) -> f64 {
     }
 }
 fn clean(s: &str) -> Result<(), OrganelleError> {
-    if s.is_empty() || s.trim() != s || s.len() > 4096 || s.chars().any(|c| c.is_control()) {
+    if s.is_empty()
+        || s.trim() != s
+        || s.len() > 4096
+        || s.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\u{00ad}'
+                        | '\u{061c}'
+                        | '\u{180e}'
+                        | '\u{200b}'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{feff}'
+                )
+        })
+    {
         return Err(err("identities must be non-blank, unpadded, <= 4096 chars"));
     }
     Ok(())
@@ -123,7 +139,22 @@ const EXTRA_FIELDS: &[&str] = &[
     "campaign",
 ];
 fn clean_reason(s: &str) -> Result<(), OrganelleError> {
-    if s.trim().is_empty() || s.len() > 4096 || s.chars().any(|c| c.is_control()) {
+    if s.trim().is_empty()
+        || s.len() > 4096
+        || s.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\u{00ad}'
+                        | '\u{061c}'
+                        | '\u{180e}'
+                        | '\u{200b}'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{feff}'
+                )
+        })
+    {
         return Err(err(
             "reasons/notes must be non-blank, <= 4096 chars, no control",
         ));
@@ -331,6 +362,18 @@ fn compat_prefixes(task_class: &str) -> Option<&'static [&'static str]> {
         _ => None,
     }
 }
+fn prefix_match(key: &str, allowed: &str) -> bool {
+    // Boundary-aware: "nvidia/" needs a non-empty suffix and
+    // "local/lucidota-agent" must not match "...-agent-evil".
+    if let Some(prefix) = allowed.strip_suffix('/') {
+        key.len() > allowed.len() && key.starts_with(allowed) && !prefix.is_empty()
+    } else {
+        key == allowed
+            || key
+                .strip_prefix(allowed)
+                .is_some_and(|rest| rest.starts_with('/'))
+    }
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "task_value" => {
@@ -361,7 +404,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 Some(allowed) => feasible
                     .iter()
                     .filter(|k| {
-                        let ok = allowed.iter().any(|p| k.starts_with(p));
+                        let ok = allowed.iter().any(|p| prefix_match(k, p));
                         if !ok {
                             infeasible.insert(
                                 (*k).clone(),
@@ -476,7 +519,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if let Some(allowed) = compat_prefixes(task_class) {
                 feasible.retain(|f| {
                     let k = f["key"].as_str().unwrap_or("");
-                    let ok = allowed.iter().any(|p| k.starts_with(p));
+                    let ok = allowed.iter().any(|p| prefix_match(k, p));
                     if !ok {
                         infeasible.insert(
                             k.into(),
@@ -581,7 +624,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     campaign_note = format!("campaign={campaign} IGNORED: unrecognized (RT-B4)");
                 }
             }
-            if value < 0.3 && csrc.is_none() && !campaign_ok {
+            // campaign_valid alone (no campaign named) must not open
+            // the scarce-resource reserve.
+            let campaign_gate = campaign.is_some() && campaign_ok;
+            if value < 0.3 && csrc.is_none() && !campaign_gate {
                 feasible.retain(|f| {
                     let k = f["key"].as_str().unwrap_or("");
                     if k.starts_with("nvidia/") {
@@ -653,7 +699,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 };
                 let latency = latency_class
                     .iter()
-                    .find(|(p, _)| k.starts_with(p))
+                    .find(|(p, _)| prefix_match(k, p))
                     .map(|(_, c)| *c)
                     .unwrap_or(9);
                 (
@@ -730,35 +776,35 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "task_value".to_string(),
                 description: "Sanitized proposer value".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["extra"],"properties":{"extra":{"type":"object"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"extra":{"type":"object","additionalProperties":false,"properties":{"value":{},"priority":{"type":"string","enum":["P0","P1","P2","P3","P4","P5"]},"priority_minted_by":{"type":"string","maxLength":4096},"second_opinion":{"type":"boolean","default":false},"characterizes":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000},"characterizes_source":{"type":"string","maxLength":4096},"campaign":{"type":"string","maxLength":4096}}}},"required":["extra"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "priority".to_string(),
                 description: "Production priority with minting guard".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["extra"],"properties":{"extra":{"type":"object"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"extra":{"type":"object","additionalProperties":false,"properties":{"value":{},"priority":{"type":"string","enum":["P0","P1","P2","P3","P4","P5"]},"priority_minted_by":{"type":"string","maxLength":4096},"second_opinion":{"type":"boolean","default":false},"characterizes":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000},"characterizes_source":{"type":"string","maxLength":4096},"campaign":{"type":"string","maxLength":4096}}}},"required":["extra"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "strategy".to_string(),
                 description: "choose_strategy cascade/war_room/cross_check/single".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["task"],"properties":{"task":{"type":"object"},"nvidia_feasible":{"type":"boolean"},"cheap_feasible":{"type":"boolean"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"task":{"type":"object","additionalProperties":false,"properties":{"task_class":{"type":"string","maxLength":4096},"security_class":{"type":"string","enum":["low","medium","high","critical"]},"failure_cost":{"type":"string","enum":["low","medium","high","extreme"]},"input_size":{"type":"integer","minimum":0},"extra":{"type":"object","additionalProperties":false,"properties":{"value":{},"priority":{"type":"string","enum":["P0","P1","P2","P3","P4","P5"]},"priority_minted_by":{"type":"string","maxLength":4096},"second_opinion":{"type":"boolean","default":false},"characterizes":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000},"characterizes_source":{"type":"string","maxLength":4096},"campaign":{"type":"string","maxLength":4096}}}}},"nvidia_feasible":{"type":"boolean","default":false},"cheap_feasible":{"type":"boolean","default":false}},"required":["task"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "compat".to_string(),
                 description: "Task-class compatibility filter".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["task_class","feasible"],"properties":{"task_class":{"type":"string","maxLength":4096},"feasible":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"task_class":{"type":"string","maxLength":4096},"feasible":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000}},"required":["task_class","feasible"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "rank".to_string(),
                 description: "Lexicographic ranking over supplied feasible sources".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["task","feasible"],"properties":{"task":{"type":"object"},"feasible":{"type":"array","maxItems":100000},"infeasible":{"type":"object"},"exclude":{"type":"array","maxItems":100000},"budget_infeasible":{"type":"object"},"campaign_valid":{"type":"boolean"},"quota":{"type":"object"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"task":{"type":"object","additionalProperties":false,"properties":{"task_class":{"type":"string","maxLength":4096},"security_class":{"type":"string","enum":["low","medium","high","critical"]},"failure_cost":{"type":"string","enum":["low","medium","high","extreme"]},"input_size":{"type":"integer","minimum":0},"extra":{"type":"object","additionalProperties":false,"properties":{"value":{},"priority":{"type":"string","enum":["P0","P1","P2","P3","P4","P5"]},"priority_minted_by":{"type":"string","maxLength":4096},"second_opinion":{"type":"boolean","default":false},"characterizes":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000},"characterizes_source":{"type":"string","maxLength":4096},"campaign":{"type":"string","maxLength":4096}}}}},"feasible":{"type":"array","items":{"type":"object","additionalProperties":false,"properties":{"key":{"type":"string","maxLength":4096},"has_evidence":{"type":"boolean","default":false},"quality":{"type":"number","minimum":0,"maximum":1},"quality_note":{"type":"string","maxLength":4096}},"required":["key"]},"maxItems":100000},"infeasible":{"type":"object","additionalProperties":{"type":"string","maxLength":4096}},"exclude":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000},"budget_infeasible":{"type":"object","additionalProperties":{"type":"string","maxLength":4096}},"campaign_valid":{"type":"boolean","default":false},"quota":{"type":"object","additionalProperties":false,"properties":{"utilization":{"type":"number","minimum":0}}}},"required":["task","feasible"]}),
                 mutation_class: None,
                 required_capability: None,
             },

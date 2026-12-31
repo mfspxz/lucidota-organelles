@@ -21,7 +21,23 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     Ok(())
 }
 fn clean_id(s: &str) -> Result<(), OrganelleError> {
-    if s.is_empty() || s.trim() != s || s.len() > 4096 || s.chars().any(|ch| ch.is_control()) {
+    if s.is_empty()
+        || s.trim() != s
+        || s.len() > 4096
+        || s.chars().any(|ch| {
+            ch.is_control()
+                || matches!(
+                    ch,
+                    '\u{00ad}'
+                        | '\u{061c}'
+                        | '\u{180e}'
+                        | '\u{200b}'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{feff}'
+                )
+        })
+    {
         return Err(err(
             "ids/names must be non-blank, unpadded, <=4096, no controls",
         ));
@@ -291,8 +307,14 @@ pub struct MatchResult {
 pub fn vf2_match(g: &Graph, pattern: &Pattern, cap: usize, sample_cap: usize) -> MatchResult {
     let pn = pattern.nodes.len();
     if cap == 0
-        || pattern.edges.iter().any(|&(a, b, _)| a >= pn || b >= pn)
-        || pattern.non_edges.iter().any(|&(a, b)| a >= pn || b >= pn)
+        || pattern
+            .edges
+            .iter()
+            .any(|&(a, b, _)| a >= pn || b >= pn || a == b)
+        || pattern
+            .non_edges
+            .iter()
+            .any(|&(a, b)| a >= pn || b >= pn || a == b)
     {
         return MatchResult {
             count: 0,
@@ -367,12 +389,15 @@ pub fn vf2_match(g: &Graph, pattern: &Pattern, cap: usize, sample_cap: usize) ->
     while let Some((depth, next_ci)) = stack.pop() {
         if depth == pn {
             count += 1;
-            if samples.len() < sample_cap {
-                samples.push(mapping.iter().map(|m| m.unwrap()).collect());
-            }
-            if count >= cap {
+            if count > cap {
+                // One match beyond the cap exists: count is a lower
+                // bound. Exactly cap matches is exact, not truncated.
+                count = cap;
                 truncated = true;
                 break;
+            }
+            if samples.len() < sample_cap {
+                samples.push(mapping.iter().map(|m| m.unwrap()).collect());
             }
             continue;
         }
@@ -681,7 +706,7 @@ pub fn manifest() -> OrganelleManifest {
             op: "match".to_string(),
             description: "VF2 typed subgraph match count+samples; cap/sample_cap optional"
                 .to_string(),
-            input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n","edges","pattern"],"properties":{"n":{"type":"integer","minimum":0,"maximum":100000},"edges":{"type":"array","maxItems":1000000},"node_types":{"type":"array","maxItems":100000},"node_ids":{"type":"array","maxItems":100000},"type_names":{"type":"array","maxItems":100000},"pattern":{"type":"object"},"cap":{"type":"integer","minimum":1,"maximum":1000000},"sample_cap":{"type":"integer","minimum":0,"maximum":10000}}}),
+            input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"n":{"type":"integer","minimum":0,"maximum":100000},"edges":{"type":"array","items":{"type":"array","minItems":2,"maxItems":3,"items":{"type":"integer","minimum":0}},"maxItems":1000000},"node_types":{"type":"array","items":{"type":"integer","minimum":0,"maximum":255},"maxItems":100000},"node_ids":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000},"type_names":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000},"pattern":{"type":"object","additionalProperties":false,"properties":{"nodes":{"type":"array","items":{"type":"object","additionalProperties":false,"properties":{"types":{"type":"array","items":{"type":"integer","minimum":0,"maximum":255},"maxItems":256},"min_degree":{"type":"integer","minimum":0,"maximum":100000}}},"maxItems":16,"minItems":1},"edges":{"type":"array","items":{"type":"array","minItems":2,"maxItems":3,"items":{"type":"integer","minimum":0}},"maxItems":120},"non_edges":{"type":"array","items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer","minimum":0}},"maxItems":120},"monotone":{"type":"boolean","default":false}},"required":["nodes"]},"cap":{"type":"integer","minimum":1,"maximum":1000000,"default":100000},"sample_cap":{"type":"integer","minimum":0,"maximum":10000,"default":10}},"required":["n","edges","pattern"]}),
             mutation_class: None,
             required_capability: None,
         }],

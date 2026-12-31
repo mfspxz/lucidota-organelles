@@ -1,37 +1,103 @@
 {
-  "schema_version": "1",
-  "name": "components",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "cc",
-  "version": "1.0.0",
-  "description": "Reference connected components + profile organelle (inventory A07, A09)",
   "contracts": [
     {
-      "op": "components",
       "description": "Iterative-DFS components + size distribution + top-k profiles (diameter LB); bridges/top_k optional",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "bridges": {
+            "items": {
+              "items": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "edges": {
+            "items": {
+              "items": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "maxItems": 3,
+              "minItems": 2,
+              "type": "array"
+            },
+            "maxItems": 1000000,
+            "type": "array"
+          },
+          "n": {
+            "maximum": 1000000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "node_ids": {
+            "items": {
+              "maxLength": 4096,
+              "type": "string"
+            },
+            "maxItems": 1000000,
+            "type": "array"
+          },
+          "node_types": {
+            "items": {
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maxItems": 1000000,
+            "type": "array"
+          },
+          "top_k": {
+            "default": 5,
+            "maximum": 1000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type_names": {
+            "items": {
+              "maxLength": 4096,
+              "type": "string"
+            },
+            "maxItems": 256,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
         "required": [
           "n",
           "edges"
         ],
         "type": "object"
-      }
+      },
+      "op": "components"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference connected components + profile organelle (inventory A07, A09)",
+  "name": "components",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

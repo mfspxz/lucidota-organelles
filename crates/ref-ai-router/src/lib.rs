@@ -111,7 +111,22 @@ fn brief(s: &str) -> String {
     s.chars().take(64).collect()
 }
 fn clean_str(s: &str) -> bool {
-    !s.trim().is_empty() && s.trim() == s && s.len() <= 4096 && !s.chars().any(|c| c.is_control())
+    !s.trim().is_empty()
+        && s.trim() == s
+        && s.len() <= 4096
+        && !s.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\u{00ad}'
+                        | '\u{061c}'
+                        | '\u{180e}'
+                        | '\u{200b}'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{feff}'
+                )
+        })
 }
 fn scaled_mean(known: &[f64]) -> f64 {
     // Sum in units of the max so finite scores cannot overflow the mean.
@@ -202,6 +217,9 @@ fn eff_score(stats: &Value) -> Result<Option<f64>, OrganelleError> {
         get("tokTotal")?,
         get("latTotalMs")?,
     );
+    if lat_n.fract() != 0.0 || ok.fract() != 0.0 || fail.fract() != 0.0 {
+        return Err(err("stats latN/ok/fail must be integer counts"));
+    }
     if lat_n == 0.0 {
         return Ok(None);
     }
@@ -530,7 +548,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         .as_str()
                         .ok_or_else(|| err("catalog id must be a string"))?,
                 };
-                if !id.ends_with(":free") || id == "openrouter/free" {
+                if !id.ends_with(":free") || id.len() <= ":free".len() || id == "openrouter/free" {
                     continue;
                 }
                 if !clean_str(id) {
@@ -549,6 +567,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                             s.parse::<f64>()
                                 .ok()
                                 .filter(|x| x.is_finite() && *x >= 0.0)
+                                .map(|x| {
+                                    // A nonzero price that underflows
+                                    // f64 ("1e-999") is not free.
+                                    if x == 0.0 && s.chars().any(|c| ('1'..='9').contains(&c)) {
+                                        f64::MIN_POSITIVE
+                                    } else {
+                                        x
+                                    }
+                                })
                                 .ok_or_else(|| err("price must be a finite number >= 0"))
                         }
                         Some(Value::Number(n)) => n
@@ -853,17 +880,17 @@ pub fn manifest() -> OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "ai-router".to_string(), codon: "ar".to_string(),
         version: "1.0.0".to_string(), description: "Reference ai-router size selection/timeouts/efficiency ordering (free-stack ai-router.js port)".to_string(),
-        contracts: vec![Contract { op: "select_nvidia".to_string(), description: "Size-based NVIDIA model selection".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["messages"],"properties":{"messages":{"type":"array","maxItems":100000},"max_tokens":{"type":"integer"},"dense_override":{"type":"string","maxLength":4096}}}), mutation_class: None, required_capability: None },
-Contract { op: "timeout".to_string(), description: "Per-model attempt timeout".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["model"],"properties":{"model":{"type":"string","maxLength":4096},"model_timeouts":{"type":"object"},"lane_timeout_ms":{"type":"integer"}}}), mutation_class: None, required_capability: None },
-Contract { op: "efficiency".to_string(), description: "effScore + efficiency ordering of lanes/models".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["lanes"],"properties":{"lanes":{"type":"array","maxItems":100000}}}), mutation_class: None, required_capability: None },
-Contract { op: "order_models".to_string(), description: "Cooldown/quota/efficiency model ordering".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["lane","models"],"properties":{"lane":{"type":"string","maxLength":4096},"models":{"type":"array","maxItems":100000},"cooldown":{"type":"array","maxItems":100000},"quota_down":{"type":"array","maxItems":100000},"stats":{"type":"object"},"pick":{"type":"string","maxLength":4096}}}), mutation_class: None, required_capability: None },
-Contract { op: "free_catalog".to_string(), description: "OpenRouter free-model catalog filter".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["payload"],"properties":{"payload":{"type":"object"}}}), mutation_class: None, required_capability: None },
-Contract { op: "pace".to_string(), description: "Token-bucket pacing take/left".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["name","now_ms"],"properties":{"name":{"type":"string","maxLength":4096},"now_ms":{"type":"integer"},"state":{"type":"object"}}}), mutation_class: None, required_capability: None },
-Contract { op: "classify_sig".to_string(), description: "Failure signature classification".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["msg"],"properties":{"msg":{"type":"string"}}}), mutation_class: None, required_capability: None },
-Contract { op: "pin".to_string(), description: "Explicit model pin parsing".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["model","lanes"],"properties":{"model":{"type":"string","maxLength":4096},"lanes":{"type":"array","maxItems":100000}}}), mutation_class: None, required_capability: None },
-Contract { op: "validate_kv_lane".to_string(), description: "KV lane record validation".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["kv"],"properties":{"kv":{"type":"object"}}}), mutation_class: None, required_capability: None },
-Contract { op: "tokens_of".to_string(), description: "Usage token extraction".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["data"],"properties":{"data":{"type":"object"}}}), mutation_class: None, required_capability: None },
-Contract { op: "week_start".to_string(), description: "Monday 00:00 UTC week start".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["ts_ms"],"properties":{"ts_ms":{"type":"integer"}}}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "select_nvidia".to_string(), description: "Size-based NVIDIA model selection".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"messages":{"type":"array","items":{"type":"object"},"maxItems":100000},"max_tokens":{"type":"integer","minimum":1,"maximum":1000000,"default":1024},"dense_override":{"type":"string","maxLength":4096}},"required":["messages"]}), mutation_class: None, required_capability: None },
+Contract { op: "timeout".to_string(), description: "Per-model attempt timeout".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"model":{"type":"string","maxLength":4096},"model_timeouts":{"type":"object","additionalProperties":{"type":"integer","minimum":1,"maximum":3600000}},"lane_timeout_ms":{"type":"integer","minimum":1,"maximum":3600000}},"required":["model"]}), mutation_class: None, required_capability: None },
+Contract { op: "efficiency".to_string(), description: "effScore + efficiency ordering of lanes/models".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"lanes":{"type":"array","items":{"type":"object","additionalProperties":false,"properties":{"name":{"type":"string","maxLength":4096},"tier":{"type":"string","enum":["keyed","keyless","other"]},"priority":{"type":"number","minimum":0},"stats":{"type":"object","additionalProperties":false,"properties":{"latN":{"type":"number","minimum":0},"ok":{"type":"number","minimum":0},"fail":{"type":"number","minimum":0},"tokTotal":{"type":"number","minimum":0},"latTotalMs":{"type":"number","minimum":0}}}},"required":["name"]},"maxItems":100000}},"required":["lanes"]}), mutation_class: None, required_capability: None },
+Contract { op: "order_models".to_string(), description: "Cooldown/quota/efficiency model ordering".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"lane":{"type":"string","maxLength":4096},"models":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000},"cooldown":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000},"quota_down":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000},"stats":{"type":"object","additionalProperties":{"type":"object"}},"pick":{"type":"string","maxLength":4096}},"required":["lane","models"]}), mutation_class: None, required_capability: None },
+Contract { op: "free_catalog".to_string(), description: "OpenRouter free-model catalog filter".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"payload":{"type":"object","required":["data"],"properties":{"data":{"type":"array","items":{"type":"object"},"maxItems":100000}}}},"required":["payload"]}), mutation_class: None, required_capability: None },
+Contract { op: "pace".to_string(), description: "Token-bucket pacing take/left".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"name":{"type":"string","maxLength":4096},"now_ms":{"type":"integer","minimum":0},"state":{"type":"object","additionalProperties":false,"properties":{"tokens":{"type":"number","minimum":0},"updated":{"type":"integer","minimum":0}}}},"required":["name","now_ms"]}), mutation_class: None, required_capability: None },
+Contract { op: "classify_sig".to_string(), description: "Failure signature classification".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"msg":{"type":"string","maxLength":1000000}},"required":["msg"]}), mutation_class: None, required_capability: None },
+Contract { op: "pin".to_string(), description: "Explicit model pin parsing".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"model":{"type":"string","maxLength":4096},"lanes":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000}},"required":["model","lanes"]}), mutation_class: None, required_capability: None },
+Contract { op: "validate_kv_lane".to_string(), description: "KV lane record validation".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"kv":{"type":"object"}},"required":["kv"]}), mutation_class: None, required_capability: None },
+Contract { op: "tokens_of".to_string(), description: "Usage token extraction".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"data":{"type":"object"}},"required":["data"]}), mutation_class: None, required_capability: None },
+Contract { op: "week_start".to_string(), description: "Monday 00:00 UTC week start".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"ts_ms":{"type":"integer","minimum":-62167219200000i64,"maximum":253402300799999i64}},"required":["ts_ms"]}), mutation_class: None, required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly,
             declared_valence: Valence::Proven, required_capability: None,
             granted_capabilities: vec![] },

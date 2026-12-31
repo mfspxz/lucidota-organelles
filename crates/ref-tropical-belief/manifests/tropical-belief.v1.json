@@ -1,37 +1,141 @@
 {
-  "schema_version": "1",
-  "name": "tropical-belief",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "mb",
-  "version": "1.0.0",
-  "description": "Reference tropical MAP belief organelle (ALGOS tropical_map_belief.py port)",
   "contracts": [
     {
-      "op": "t_ops",
       "description": "t_add/t_mul/t_matmul/t_polyval (null=-inf)",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "A": {
+            "items": {
+              "items": {},
+              "maxItems": 512,
+              "type": "array"
+            },
+            "maxItems": 512,
+            "type": "array"
+          },
+          "B": {
+            "items": {
+              "items": {},
+              "maxItems": 512,
+              "type": "array"
+            },
+            "maxItems": 512,
+            "type": "array"
+          },
+          "coeffs": {
+            "items": {},
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "x": {
+            "items": {},
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
           "A",
-          "B"
+          "B",
+          "coeffs",
+          "x"
         ],
         "type": "object"
-      }
+      },
+      "op": "t_ops"
     },
     {
-      "op": "tree_metrics",
       "description": "Adjacency, edge lengths, distances",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "edges": {
+            "items": {
+              "items": {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "node_order": {
+            "items": {
+              "maxLength": 4096,
+              "type": "string"
+            },
+            "maxItems": 512,
+            "type": "array"
+          },
+          "nodes": {
+            "additionalProperties": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "type": "object"
+          },
+          "root": {
+            "maxLength": 4096,
+            "type": "string"
+          }
+        },
         "required": [
           "nodes",
           "edges",
           "root"
         ],
         "type": "object"
-      }
+      },
+      "op": "tree_metrics"
     },
     {
-      "op": "bayes",
       "description": "Marginal/update/entropy/log_to_prob",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "false_positive": {
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "likelihood": {
+            "items": {
+              "maximum": 1,
+              "minimum": 0,
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "log_vals": {
+            "items": {},
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "prior": {
+            "items": {
+              "maximum": 1,
+              "minimum": 0,
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
           "prior",
           "likelihood",
@@ -39,24 +143,81 @@
           "log_vals"
         ],
         "type": "object"
-      }
+      },
+      "op": "bayes"
     },
     {
-      "op": "tropical_bayes_log",
       "description": "Tropical Bayes update in log space",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "false_pos_log": {},
+          "likelihood_log": {
+            "items": {},
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "prior_log": {
+            "items": {},
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
           "prior_log",
           "likelihood_log",
           "false_pos_log"
         ],
         "type": "object"
-      }
+      },
+      "op": "tropical_bayes_log"
     },
     {
-      "op": "propagation",
       "description": "Tropical tree propagation",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "edges": {
+            "items": {
+              "items": {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "init_log_belief": {
+            "additionalProperties": {},
+            "type": "object"
+          },
+          "node_order": {
+            "items": {
+              "maxLength": 4096,
+              "type": "string"
+            },
+            "maxItems": 512,
+            "type": "array"
+          },
+          "nodes": {
+            "additionalProperties": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "type": "object"
+          },
+          "root": {
+            "maxLength": 4096,
+            "type": "string"
+          }
+        },
         "required": [
           "nodes",
           "edges",
@@ -64,12 +225,74 @@
           "init_log_belief"
         ],
         "type": "object"
-      }
+      },
+      "op": "propagation"
     },
     {
-      "op": "hybrid_score",
       "description": "Hybrid decision score",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "edges": {
+            "items": {
+              "items": {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "false_positive": {
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "likelihood": {
+            "items": {
+              "maximum": 1,
+              "minimum": 0,
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "node_order": {
+            "items": {
+              "maxLength": 4096,
+              "type": "string"
+            },
+            "maxItems": 512,
+            "type": "array"
+          },
+          "nodes": {
+            "additionalProperties": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "type": "object"
+          },
+          "prior": {
+            "items": {
+              "maximum": 1,
+              "minimum": 0,
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "root": {
+            "maxLength": 4096,
+            "type": "string"
+          }
+        },
         "required": [
           "nodes",
           "edges",
@@ -79,24 +302,23 @@
           "false_positive"
         ],
         "type": "object"
-      }
+      },
+      "op": "hybrid_score"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference tropical MAP belief organelle (ALGOS tropical_map_belief.py port)",
+  "name": "tropical-belief",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

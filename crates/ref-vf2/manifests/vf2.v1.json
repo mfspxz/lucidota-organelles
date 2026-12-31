@@ -1,38 +1,160 @@
 {
-  "schema_version": "1",
-  "name": "vf2",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "vf",
-  "version": "1.0.0",
-  "description": "Reference VF2 subgraph matching organelle (inventory A12)",
   "contracts": [
     {
-      "op": "match",
       "description": "VF2 typed subgraph match count+samples; cap/sample_cap optional",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "cap": {
+            "default": 100000,
+            "maximum": 1000000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "edges": {
+            "items": {
+              "items": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "maxItems": 3,
+              "minItems": 2,
+              "type": "array"
+            },
+            "maxItems": 1000000,
+            "type": "array"
+          },
+          "n": {
+            "maximum": 100000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "node_ids": {
+            "items": {
+              "maxLength": 4096,
+              "type": "string"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "node_types": {
+            "items": {
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "pattern": {
+            "additionalProperties": false,
+            "properties": {
+              "edges": {
+                "items": {
+                  "items": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "maxItems": 3,
+                  "minItems": 2,
+                  "type": "array"
+                },
+                "maxItems": 120,
+                "type": "array"
+              },
+              "monotone": {
+                "default": false,
+                "type": "boolean"
+              },
+              "nodes": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "min_degree": {
+                      "maximum": 100000,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "types": {
+                      "items": {
+                        "maximum": 255,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "maxItems": 256,
+                      "type": "array"
+                    }
+                  },
+                  "type": "object"
+                },
+                "maxItems": 16,
+                "minItems": 1,
+                "type": "array"
+              },
+              "non_edges": {
+                "items": {
+                  "items": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "type": "array"
+                },
+                "maxItems": 120,
+                "type": "array"
+              }
+            },
+            "required": [
+              "nodes"
+            ],
+            "type": "object"
+          },
+          "sample_cap": {
+            "default": 10,
+            "maximum": 10000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type_names": {
+            "items": {
+              "maxLength": 4096,
+              "type": "string"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
           "n",
           "edges",
           "pattern"
         ],
         "type": "object"
-      }
+      },
+      "op": "match"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference VF2 subgraph matching organelle (inventory A12)",
+  "name": "vf2",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

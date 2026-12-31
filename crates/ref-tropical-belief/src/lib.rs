@@ -36,7 +36,19 @@ fn clean_name(name: &str) -> Result<(), OrganelleError> {
         || name.trim() != name
         || name.contains('|')
         || name.len() > 4096
-        || name.chars().any(|ch| ch.is_control())
+        || name.chars().any(|ch| {
+            ch.is_control()
+                || matches!(
+                    ch,
+                    '\u{00ad}'
+                        | '\u{061c}'
+                        | '\u{180e}'
+                        | '\u{200b}'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{feff}'
+                )
+        })
     {
         return Err(err("node names must be non-blank, unpadded, without '|'"));
     }
@@ -328,6 +340,23 @@ fn propagation(
         .map(|(i, name)| (name.clone(), belief[i]))
         .collect()
 }
+fn posterior_of(p: f64, l: f64, fp: f64) -> f64 {
+    // Log-odds form: l*p underflows to 0 for subnormal prior/likelihood
+    // (posterior was reported 0 even with fp=0, where it is exactly 1).
+    if p == 0.0 || l == 0.0 {
+        return 0.0;
+    }
+    if p == 1.0 || fp == 0.0 {
+        return 1.0;
+    }
+    let lo = l.ln() + p.ln() - fp.ln() - (1.0 - p).ln();
+    if lo >= 0.0 {
+        1.0 / (1.0 + (-lo).exp())
+    } else {
+        let e = lo.exp();
+        e / (1.0 + e)
+    }
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "t_ops" => {
@@ -389,6 +418,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             check_fields(input, &["nodes", "edges", "root", "node_order"])?;
             let (order, nodes) = nodes_of(input)?;
             let edges = edges_of(input, &nodes)?;
+            if edges.len() + 1 != order.len() {
+                return Err(err("tree must have exactly n-1 edges"));
+            }
             let root = root_of(input, &nodes)?;
             let mut adj: BTreeMap<String, Vec<String>> =
                 order.iter().map(|n| (n.clone(), Vec::new())).collect();
@@ -449,8 +481,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let posterior: Vec<f64> = prior
                 .iter()
                 .zip(&likelihood)
-                .zip(&marginal)
-                .map(|((p, l), m)| if *m > 0.0 { l * p / m } else { 0.0 })
+                .map(|(p, l)| posterior_of(*p, *l, fp))
                 .collect();
             let entropy: f64 = -posterior
                 .iter()
@@ -588,16 +619,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             check_prob_list(&prior, "prior")?;
             check_prob_list(&likelihood, "likelihood")?;
             check_prob_list(&[fp], "false_positive")?;
-            let marginal: Vec<f64> = prior
-                .iter()
-                .zip(&likelihood)
-                .map(|(p, l)| l * p + fp * (1.0 - p))
-                .collect();
             let posterior: Vec<f64> = prior
                 .iter()
                 .zip(&likelihood)
-                .zip(&marginal)
-                .map(|((p, l), m)| if *m > 0.0 { l * p / m } else { 0.0 })
+                .map(|(p, l)| posterior_of(*p, *l, fp))
                 .collect();
             let entropy: f64 = -posterior
                 .iter()
@@ -665,42 +690,42 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "t_ops".to_string(),
                 description: "t_add/t_mul/t_matmul/t_polyval (null=-inf)".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["A","B","coeffs","x"],"properties":{"A":{"type":"array","maxItems":512},"B":{"type":"array","maxItems":512},"coeffs":{"type":"array","maxItems":100000},"x":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"A":{"type":"array","items":{"type":"array","items":{},"maxItems":512},"maxItems":512},"B":{"type":"array","items":{"type":"array","items":{},"maxItems":512},"maxItems":512},"coeffs":{"type":"array","items":{},"maxItems":100000},"x":{"type":"array","items":{},"maxItems":100000}},"required":["A","B","coeffs","x"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "tree_metrics".to_string(),
                 description: "Adjacency, edge lengths, distances".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["nodes","edges","root"],"properties":{"nodes":{"type":"object"},"edges":{"type":"array","maxItems":100000},"root":{"type":"string","maxLength":4096},"node_order":{"type":"array","maxItems":512}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"nodes":{"type":"object","additionalProperties":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2}},"edges":{"type":"array","items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"string","maxLength":4096}},"maxItems":100000},"root":{"type":"string","maxLength":4096},"node_order":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":512}},"required":["nodes","edges","root"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "bayes".to_string(),
                 description: "Marginal/update/entropy/log_to_prob".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["prior","likelihood","false_positive","log_vals"],"properties":{"prior":{"type":"array","maxItems":100000},"likelihood":{"type":"array","maxItems":100000},"false_positive":{"type":"number"},"log_vals":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"prior":{"type":"array","items":{"type":"number","minimum":0,"maximum":1},"maxItems":100000},"likelihood":{"type":"array","items":{"type":"number","minimum":0,"maximum":1},"maxItems":100000},"false_positive":{"type":"number","minimum":0,"maximum":1},"log_vals":{"type":"array","items":{},"maxItems":100000}},"required":["prior","likelihood","false_positive","log_vals"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "tropical_bayes_log".to_string(),
                 description: "Tropical Bayes update in log space".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["prior_log","likelihood_log","false_pos_log"],"properties":{"prior_log":{"type":"array","maxItems":100000},"likelihood_log":{"type":"array","maxItems":100000},"false_pos_log":{}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"prior_log":{"type":"array","items":{},"maxItems":100000},"likelihood_log":{"type":"array","items":{},"maxItems":100000},"false_pos_log":{}},"required":["prior_log","likelihood_log","false_pos_log"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "propagation".to_string(),
                 description: "Tropical tree propagation".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["nodes","edges","root","init_log_belief"],"properties":{"nodes":{"type":"object"},"edges":{"type":"array","maxItems":100000},"root":{"type":"string","maxLength":4096},"node_order":{"type":"array","maxItems":512},"init_log_belief":{"type":"object"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"nodes":{"type":"object","additionalProperties":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2}},"edges":{"type":"array","items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"string","maxLength":4096}},"maxItems":100000},"root":{"type":"string","maxLength":4096},"node_order":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":512},"init_log_belief":{"type":"object","additionalProperties":{}}},"required":["nodes","edges","root","init_log_belief"]}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "hybrid_score".to_string(),
                 description: "Hybrid decision score".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["nodes","edges","root","prior","likelihood","false_positive"],"properties":{"nodes":{"type":"object"},"edges":{"type":"array","maxItems":100000},"root":{"type":"string","maxLength":4096},"node_order":{"type":"array","maxItems":512},"prior":{"type":"array","maxItems":100000},"likelihood":{"type":"array","maxItems":100000},"false_positive":{"type":"number"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"nodes":{"type":"object","additionalProperties":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2}},"edges":{"type":"array","items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"string","maxLength":4096}},"maxItems":100000},"root":{"type":"string","maxLength":4096},"node_order":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":512},"prior":{"type":"array","items":{"type":"number","minimum":0,"maximum":1},"maxItems":100000},"likelihood":{"type":"array","items":{"type":"number","minimum":0,"maximum":1},"maxItems":100000},"false_positive":{"type":"number","minimum":0,"maximum":1}},"required":["nodes","edges","root","prior","likelihood","false_positive"]}),
                 mutation_class: None,
                 required_capability: None,
             },
