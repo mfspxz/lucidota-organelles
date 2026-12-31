@@ -125,7 +125,22 @@ fn brief(s: &str) -> String {
     s.chars().take(64).collect()
 }
 fn clean_identity(s: &str) -> bool {
-    !s.trim().is_empty() && s.trim() == s && s.len() <= 4096 && !s.chars().any(|c| c.is_control())
+    !s.trim().is_empty()
+        && s.trim() == s
+        && s.len() <= 4096
+        && !s.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\u{00ad}'
+                        | '\u{061c}'
+                        | '\u{180e}'
+                        | '\u{200b}'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{feff}'
+                )
+        })
 }
 fn unix_now() -> u64 {
     SystemTime::now()
@@ -338,10 +353,31 @@ pub fn select_device(
     report: &DiscoveryReport,
     kind: DeviceKind,
 ) -> Result<ComputeDevice, OrganelleError> {
+    // Wave119: an inconsistent report (duplicate ids, unclean
+    // identities, a GPU absent from the accelerator list) must not
+    // silently yield a device.
+    let mut ids = std::collections::HashSet::new();
+    let consistent = report
+        .devices
+        .iter()
+        .all(|d| clean_identity(&d.id) && clean_identity(&d.name) && ids.insert(d.id.as_str()))
+        && report
+            .accelerators
+            .iter()
+            .all(|a| report.devices.iter().any(|d| d == a));
+    if !consistent {
+        return Err(OrganelleError::new(
+            "device_unavailable",
+            "discovery report is inconsistent (duplicate/unclean device              identities or accelerator not in devices)",
+        ));
+    }
     report
         .devices
         .iter()
-        .find(|d| d.kind == kind)
+        .find(|d| {
+            d.kind == kind
+                && (kind != DeviceKind::Gpu || report.accelerators.iter().any(|a| a == *d))
+        })
         .cloned()
         .ok_or_else(|| {
             OrganelleError::new(
@@ -562,6 +598,30 @@ pub fn verify_advertisement(v: &Value) -> Result<SignedAdvertisement, String> {
     if devices.len() > 10_000 || accelerators.len() > 10_000 {
         return Err("device lists too long".into());
     }
+    if devices.is_empty() {
+        return Err("advertisement lists no devices".into());
+    }
+    // Wave119: host was unvalidated (mistyped/extra fields verified).
+    let host = obj
+        .get("host")
+        .and_then(|h| h.as_object())
+        .ok_or("host must be an object")?;
+    const HOST: [&str; 4] = ["hostname", "os", "arch", "probed_unix"];
+    if host.len() != HOST.len() || host.keys().any(|k| !HOST.contains(&k.as_str())) {
+        return Err("host fields must be exactly the v1 field set".into());
+    }
+    for k in ["hostname", "os", "arch"] {
+        if !host
+            .get(k)
+            .and_then(|v| v.as_str())
+            .is_some_and(clean_identity)
+        {
+            return Err(format!("host {k} must be a clean string"));
+        }
+    }
+    if host.get("probed_unix").and_then(|v| v.as_u64()).is_none() {
+        return Err("host probed_unix must be a non-negative integer".into());
+    }
     organelle_manifest::validate_manifest_json(&manifest_v)
         .map_err(|e| format!("embedded manifest invalid: {} error(s)", e.len()))?;
     let mut ids = std::collections::HashSet::new();
@@ -570,13 +630,17 @@ pub fn verify_advertisement(v: &Value) -> Result<SignedAdvertisement, String> {
             return Err("device ids/names must be clean and unique".into());
         }
     }
+    let mut accel_ids = std::collections::HashSet::new();
     for a in &accelerators {
+        // Wave119: duplicates and entries disagreeing with the device
+        // entry (name/capabilities) verified before.
         if a.kind != DeviceKind::Gpu
-            || !devices
-                .iter()
-                .any(|d| d.id == a.id && d.kind == DeviceKind::Gpu)
+            || !accel_ids.insert(a.id.as_str())
+            || !devices.iter().any(|d| d == a)
         {
-            return Err("accelerators must be GPU devices present in devices".into());
+            return Err(
+                "accelerators must be unique GPU devices identical to their devices entry".into(),
+            );
         }
     }
     Ok(SignedAdvertisement {
@@ -633,7 +697,7 @@ fn manifest() -> OrganelleManifest {
                 description: "write the signed capability advertisement (manifest + devices, Ed25519 via ref-keystore) to a caller-supplied file path; fails closed when no signer is configured".to_string(),
                 input_schema: serde_json::json!({
                     "type": "object", "additionalProperties": false, "required": ["path"],
-                    "properties": {"path": {"type": "string", "maxLength": 4096}}
+                    "properties": {"path": {"type": "string", "minLength": 1, "maxLength": 4096}}
                 }),
                 mutation_class: Some(MutationClass::Write),
                 required_capability: Some("device.advertise".to_string()),

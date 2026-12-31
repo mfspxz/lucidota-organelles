@@ -173,7 +173,7 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
                         !s.trim().is_empty()
                             && s.trim() == *s
                             && s.len() <= 4096
-                            && !s.chars().any(|c| c.is_control())
+                            && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{feff}'))
                     })
                     .ok_or_else(|| {
                         err("node_ids entries must be non-blank unpadded strings <=4096 bytes, no control chars")
@@ -216,7 +216,7 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
                             !s.trim().is_empty()
                                 && s.trim() == *s
                                 && s.len() <= 4096
-                                && !s.chars().any(|c| c.is_control())
+                                && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{feff}'))
                         })
                         .map(String::from)
                         .ok_or_else(|| err("type_names entries must be non-blank unpadded strings, no control chars"))
@@ -348,8 +348,16 @@ pub fn vf2_match(g: &Graph, pattern: &Pattern, cap: usize, sample_cap: usize) ->
             samples: Vec::new(),
         };
     }
-    if pattern.edges.iter().any(|&(a, b, _)| a >= pn || b >= pn)
-        || pattern.non_edges.iter().any(|&(a, b)| a >= pn || b >= pn)
+    // Wave119: self-edges/self-non-edges were silently ignored
+    // (node unmapped at feasibility check); they match nothing.
+    if pattern
+        .edges
+        .iter()
+        .any(|&(a, b, _)| a >= pn || b >= pn || a == b)
+        || pattern
+            .non_edges
+            .iter()
+            .any(|&(a, b)| a >= pn || b >= pn || a == b)
     {
         return MatchResult {
             count: 0,
@@ -424,12 +432,15 @@ pub fn vf2_match(g: &Graph, pattern: &Pattern, cap: usize, sample_cap: usize) ->
     while let Some((depth, next_ci)) = stack.pop() {
         if depth == pn {
             count += 1;
-            if samples.len() < sample_cap {
-                samples.push(mapping.iter().map(|m| m.unwrap()).collect());
-            }
-            if count >= cap {
+            if count > cap {
+                // One match beyond the cap: count is a lower bound.
+                // Exactly cap matches is exact, not truncated.
+                count = cap;
                 truncated = true;
                 break;
+            }
+            if samples.len() < sample_cap {
+                samples.push(mapping.iter().map(|m| m.unwrap()).collect());
             }
             continue;
         }
@@ -839,14 +850,16 @@ pub fn broker_stats(g: &Graph, top_n: usize) -> Vec<BrokerStat> {
     hubs.truncate(top_n);
     let mut out = Vec::new();
     for &h in &hubs {
-        let nbrs = &g.und_simple[h];
+        // Wave119: inconsistent direct-API graph panicked here.
+        let empty: &[u32] = &[];
+        let nbrs = g.und_simple.get(h).map_or(empty, |v| v.as_slice());
         let d = nbrs.len() as u64;
         let leaf_pairs = d * d.saturating_sub(1) / 2;
         // Count connected leaf pairs via a hash set of neighbour ids.
         let nbr_set: std::collections::HashSet<u32> = nbrs.iter().copied().collect();
         let mut connected = 0u64;
         for &u in nbrs {
-            for &w in &g.und_simple[u as usize] {
+            for &w in g.und_simple.get(u as usize).map_or(empty, |v| v.as_slice()) {
                 if w > u && nbr_set.contains(&w) {
                     connected += 1;
                 }
@@ -916,9 +929,11 @@ pub fn motif_time_window(g: &Graph, ts: &HashMap<u32, Vec<(String, i64)>>) -> Ti
         }
         // Member docs with timestamps (one entry per doc: earliest time).
         let mut member_map: HashMap<u32, i64> = HashMap::new();
-        for &(u, p) in &g.und_typed[v] {
+        for &(u, p) in g.und_typed.get(v).map_or(&[][..], |x| x.as_slice()) {
             if (p == PRED_LISTED_IN || p == PRED_PARENT)
-                && docs.contains(&g.nodes[u as usize].type_id)
+                && g.nodes
+                    .get(u as usize)
+                    .is_some_and(|n| docs.contains(&n.type_id))
             {
                 if let Some(t) = rep_time(u) {
                     member_map.entry(u).or_insert(t);
@@ -929,7 +944,8 @@ pub fn motif_time_window(g: &Graph, ts: &HashMap<u32, Vec<(String, i64)>>) -> Ti
             continue;
         }
         let mut members: Vec<(u32, i64)> = member_map.into_iter().collect();
-        members.sort_by_key(|&(_, t)| t);
+        // Deterministic on timestamp ties (HashMap order is not).
+        members.sort_by_key(|&(u, t)| (t, u));
         wedges_both += (members.len() as u64) * ((members.len() as u64) - 1) / 2;
         // Sliding window: for each i, j is the first index outside the
         // 24 h window; pairs for i = j - i - 1.
@@ -938,7 +954,10 @@ pub fn motif_time_window(g: &Graph, ts: &HashMap<u32, Vec<(String, i64)>>) -> Ti
             if j < i + 1 {
                 j = i + 1;
             }
-            while j < members.len() && members[j].1 - members[i].1 <= TIME_WINDOW_SECS {
+            // i128 diff: extreme timestamps overflowed i64 subtraction.
+            while j < members.len()
+                && members[j].1 as i128 - members[i].1 as i128 <= TIME_WINDOW_SECS as i128
+            {
                 j += 1;
             }
             pairs_within += (j - i - 1) as u64;
@@ -951,7 +970,7 @@ pub fn motif_time_window(g: &Graph, ts: &HashMap<u32, Vec<(String, i64)>>) -> Ti
                         g.nodes[members[i].0 as usize].id.clone(),
                         g.nodes[members[k].0 as usize].id.clone(),
                         g.nodes[v].id.clone(),
-                        members[k].1 - members[i].1,
+                        (members[k].1 as i128 - members[i].1 as i128) as i64,
                     ));
                 }
             }
@@ -1048,7 +1067,20 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         !s.trim().is_empty()
                             && s.trim() == *s
                             && s.len() <= 4096
-                            && !s.chars().any(|c| c.is_control())
+                            && !s.chars().any(|c| {
+                                c.is_control()
+                                    || matches!(
+                                        c,
+                                        '\u{00ad}'
+                                            | '\u{061c}'
+                                            | '\u{180e}'
+                                            | '\u{200b}'
+                                            | '\u{200e}'
+                                            | '\u{200f}'
+                                            | '\u{202a}'
+                                            ..='\u{202e}' | '\u{2060}' | '\u{feff}'
+                                    )
+                            })
                     })
                     .ok_or_else(|| {
                         err("timestamp kind must be a non-blank unpadded string, no control chars")
@@ -1082,11 +1114,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
 fn graph_schema(extra: &[(&str, serde_json::Value)], required_extra: &[&str]) -> Value {
     let mut props = serde_json::json!({
         "n": {"type": "integer", "minimum": 0, "maximum": 1000000},
-        "edges": {"type": "array", "maxItems": 1000000},
-        "node_types": {"type": "array", "maxItems": 1000000},
-        "node_ids": {"type": "array", "maxItems": 1000000},
-        "type_names": {"type": "array", "maxItems": 256},
-        "sample_cap": {"type": "integer", "minimum": 0, "maximum": 10000}
+        "edges": {"type": "array", "maxItems": 1000000, "items": {"type": "array", "minItems": 2, "maxItems": 3, "items": {"type": "integer", "minimum": 0}}},
+        "node_types": {"type": "array", "maxItems": 1000000, "items": {"type": "integer", "minimum": 0, "maximum": 255}},
+        "node_ids": {"type": "array", "maxItems": 1000000, "items": {"type": "string", "minLength": 1, "maxLength": 4096}},
+        "type_names": {"type": "array", "minItems": 1, "maxItems": 256, "items": {"type": "string", "minLength": 1, "maxLength": 4096}},
+        "sample_cap": {"type": "integer", "minimum": 0, "maximum": 10000, "default": 20}
     });
     for (k, v) in extra {
         props[k] = v.clone();
@@ -1148,7 +1180,7 @@ pub fn manifest() -> OrganelleManifest {
                 input_schema: graph_schema(
                     &[(
                         "top_n",
-                        serde_json::json!({"type":"integer","minimum":0,"maximum":10000}),
+                        serde_json::json!({"type":"integer","minimum":0,"maximum":10000,"default":10}),
                     )],
                     &[],
                 ),
@@ -1162,7 +1194,7 @@ pub fn manifest() -> OrganelleManifest {
                 input_schema: graph_schema(
                     &[(
                         "timestamps",
-                        serde_json::json!({"type":"array","maxItems":100000}),
+                        serde_json::json!({"type":"array","maxItems":100000,"items":{"type":"array","minItems":3,"maxItems":3}}),
                     )],
                     &["timestamps"],
                 ),

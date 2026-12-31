@@ -151,8 +151,22 @@ pub struct Predicate {
     /// operators except `exists` / `is_true`, and absent for those
     /// two; a predicate that violates this is recorded as
     /// [`PredicateOutcome::InvalidPredicate`] and fails its gate.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_some_value"
+    )]
     pub threshold: Option<Value>,
+}
+
+/// Wave119: `Option<Value>` deserializes a present JSON null to
+/// `None`, erasing the absent-vs-present-null distinction the trace
+/// contract promises. Present (even null) is `Some`.
+fn de_some_value<'de, D>(d: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(d).map(Some)
 }
 
 /// The comparison vocabulary.  This is semantics, not policy: the
@@ -221,11 +235,19 @@ pub enum PredicateOutcome {
 pub struct PredicateTrace {
     pub input: String,
     pub op: Op,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_some_value"
+    )]
     pub threshold: Option<Value>,
     /// The actual input value, or `None` when the input was absent
     /// or the predicate was not evaluated.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_some_value"
+    )]
     pub actual: Option<Value>,
     pub outcome: PredicateOutcome,
 }
@@ -391,7 +413,22 @@ fn brief(s: &str) -> String {
     s.chars().take(64).collect()
 }
 fn clean_identity(s: &str) -> bool {
-    !s.trim().is_empty() && s.trim() == s && s.len() <= 4096 && !s.chars().any(|c| c.is_control())
+    !s.trim().is_empty()
+        && s.trim() == s
+        && s.len() <= 4096
+        && !s.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\u{00ad}'
+                        | '\u{061c}'
+                        | '\u{180e}'
+                        | '\u{200b}'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{feff}'
+                )
+        })
 }
 fn value_budget(v: &Value, depth: usize, total: &mut usize) -> Result<(), PolicyError> {
     if depth > 64 {
@@ -559,6 +596,11 @@ fn eval_predicate(
     if p.op == Op::In && !p.threshold.as_ref().map(Value::is_array).unwrap_or(false) {
         return Ok(trace(actual, PredicateOutcome::InvalidPredicate));
     }
+    // Wave119: an empty needle is contained in every string — a
+    // gate that cannot fail is malformed, not a pass.
+    if p.op == Op::Contains && p.threshold.as_ref().and_then(Value::as_str) == Some("") {
+        return Ok(trace(actual, PredicateOutcome::InvalidPredicate));
+    }
 
     // `exists`: absence is the evaluated fact, not a missing input.
     if p.op == Op::Exists {
@@ -612,15 +654,17 @@ fn compare(op: Op, actual: &Value, threshold: Option<&Value>) -> PredicateOutcom
                 Failed
             }
         }
+        // Wave119: JSON numeric equality is numeric (1 == 1.0,
+        // -0.0 == 0), recursively — representation is not a value.
         Op::Eq => {
-            if threshold == Some(actual) {
+            if threshold.is_some_and(|t| json_equal(t, actual)) {
                 Passed
             } else {
                 Failed
             }
         }
         Op::Ne => {
-            if threshold != Some(actual) {
+            if !threshold.is_some_and(|t| json_equal(t, actual)) {
                 Passed
             } else {
                 Failed
@@ -631,7 +675,7 @@ fn compare(op: Op, actual: &Value, threshold: Option<&Value>) -> PredicateOutcom
             let Some(Value::Array(items)) = threshold else {
                 return InvalidPredicate;
             };
-            if items.iter().any(|item| item == actual) {
+            if items.iter().any(|item| json_equal(item, actual)) {
                 Passed
             } else {
                 Failed
@@ -646,7 +690,7 @@ fn compare(op: Op, actual: &Value, threshold: Option<&Value>) -> PredicateOutcom
                 }
             }
             (Value::Array(items), Some(needle)) => {
-                if items.iter().any(|item| item == needle) {
+                if items.iter().any(|item| json_equal(item, needle)) {
                     Passed
                 } else {
                     Failed
@@ -667,6 +711,23 @@ fn compare(op: Op, actual: &Value, threshold: Option<&Value>) -> PredicateOutcom
 /// Exact numeric ordering: integers compare in i128 (no 2^53 rounding);
 /// int-vs-float compares exactly when the float is integral/in range,
 /// otherwise by float order (a non-integral float cannot equal an int).
+fn json_equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(_), Value::Number(_)) => {
+            compare_numbers(a, b) == Some(std::cmp::Ordering::Equal)
+        }
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(u, v)| json_equal(u, v))
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .all(|(k, v)| y.get(k).is_some_and(|w| json_equal(v, w)))
+        }
+        _ => a == b,
+    }
+}
+
 fn compare_numbers(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
     use std::cmp::Ordering;
     let int_of = |v: &Value| -> Option<i128> {
@@ -791,9 +852,24 @@ fn manifest() -> OrganelleManifest {
                         "additionalProperties": false,
                         "required": ["on_empty", "on_missing_input", "gates"],
                         "properties": {
-                            "on_empty": {"enum": ["deny", "error"]},
-                            "on_missing_input": {"enum": ["fail", "error"]},
-                            "gates": {"type": "array", "maxItems": 100000}
+                            "on_empty": {"type": "string", "enum": ["deny", "error"]},
+                            "on_missing_input": {"type": "string", "enum": ["fail", "error"]},
+                            "gates": {"type": "array", "maxItems": 100000, "items": {
+                                "type": "object", "additionalProperties": false,
+                                "required": ["name", "predicates"],
+                                "properties": {
+                                    "name": {"type": "string", "minLength": 1, "maxLength": 4096},
+                                    "predicates": {"type": "array", "maxItems": 100000, "items": {
+                                        "type": "object", "additionalProperties": false,
+                                        "required": ["input", "op"],
+                                        "properties": {
+                                            "input": {"type": "string", "minLength": 1, "maxLength": 4096},
+                                            "op": {"type": "string", "enum": ["lt", "le", "gt", "ge", "eq", "ne", "in", "contains", "exists", "is_true"]},
+                                            "threshold": {}
+                                        }
+                                    }}
+                                }
+                            }}
                         }
                     },
                     "inputs": {"type": "object"}

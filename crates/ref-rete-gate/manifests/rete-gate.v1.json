@@ -1,36 +1,87 @@
 {
-  "schema_version": "1",
-  "name": "rete-gate",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "rt",
-  "version": "1.0.0",
-  "description": "Reference RETE bandit gate organelle (ALGOS rete_bandit_gate.py port)",
   "contracts": [
     {
-      "op": "prune",
       "description": "RETE prune packet to algorithm pool",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "existing_paths": {
+            "items": {
+              "maxLength": 4096,
+              "type": "string"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "packet": {
+            "type": "object"
+          }
+        },
         "required": [
           "packet"
         ],
         "type": "object"
-      }
+      },
+      "op": "prune"
     },
     {
-      "op": "plan",
       "description": "Parallel dual-engine plan",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "packet": {
+            "type": "object"
+          },
+          "pool": {
+            "items": {
+              "maxLength": 4096,
+              "type": "string"
+            },
+            "maxItems": 10,
+            "minItems": 1,
+            "type": "array"
+          },
+          "selected_algorithm": {
+            "maxLength": 4096,
+            "type": "string"
+          }
+        },
         "required": [
           "pool",
           "selected_algorithm",
           "packet"
         ],
         "type": "object"
-      }
+      },
+      "op": "plan"
     },
     {
-      "op": "reward",
       "description": "Reward/penalty calculation",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "algorithm": {
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "packet": {
+            "type": "object"
+          },
+          "result": {
+            "type": "object"
+          },
+          "runtime_ms": {
+            "minimum": 0,
+            "type": "number"
+          }
+        },
         "required": [
           "packet",
           "result",
@@ -38,55 +89,106 @@
           "algorithm"
         ],
         "type": "object"
-      }
+      },
+      "op": "reward"
     },
     {
-      "op": "stable_hash",
       "description": "SHA256 of canonical JSON",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "obj": {}
+        },
         "required": [
           "obj"
         ],
         "type": "object"
-      }
+      },
+      "op": "stable_hash"
     },
     {
-      "op": "execute",
       "description": "Execute subset: minhash/semantic/possum/treelite",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "algorithm": {
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "artifact_exists": {
+            "type": "boolean"
+          },
+          "packet": {
+            "type": "object"
+          }
+        },
         "required": [
           "algorithm",
           "packet"
         ],
         "type": "object"
-      }
+      },
+      "op": "execute"
     },
     {
-      "op": "bandit_update",
       "description": "Bandit update from decision",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "decision": {
+            "additionalProperties": false,
+            "properties": {
+              "algorithm_pool": {
+                "items": {
+                  "maxLength": 4096,
+                  "type": "string"
+                },
+                "maxItems": 10,
+                "minItems": 1,
+                "type": "array"
+              },
+              "context_id": {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "reward": {
+                "type": "number"
+              },
+              "selected_algorithm": {
+                "maxLength": 4096,
+                "type": "string"
+              }
+            },
+            "required": [
+              "context_id",
+              "selected_algorithm",
+              "reward",
+              "algorithm_pool"
+            ],
+            "type": "object"
+          }
+        },
         "required": [
           "decision"
         ],
         "type": "object"
-      }
+      },
+      "op": "bandit_update"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference RETE bandit gate organelle (ALGOS rete_bandit_gate.py port)",
+  "name": "rete-gate",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

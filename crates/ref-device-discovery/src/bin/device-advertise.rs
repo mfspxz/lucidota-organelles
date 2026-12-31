@@ -13,7 +13,17 @@ fn main() {
             [c, out] if c == "emit" => emit(out, "device-advertise-demo-passphrase"),
             [c, out, pass] if c == "emit" => emit(out, pass),
             [c, path] if c == "verify" => {
-                let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+                // Wave119: verify read the file unbounded.
+                let mut text = String::new();
+                use std::io::Read;
+                std::fs::File::open(path)
+                    .map_err(|e| e.to_string())?
+                    .take(16 * 1024 * 1024 + 1)
+                    .read_to_string(&mut text)
+                    .map_err(|e| e.to_string())?;
+                if text.len() > 16 * 1024 * 1024 {
+                    return Err("advertisement file exceeds 16MiB cap".into());
+                }
                 let v: serde_json::Value =
                     serde_json::from_str(&text).map_err(|e| e.to_string())?;
                 let verified = verify_advertisement(&v).map_err(|e| e.to_string())?;

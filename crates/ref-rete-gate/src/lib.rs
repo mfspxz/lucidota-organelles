@@ -107,7 +107,22 @@ fn brief(s: &str) -> String {
     s.chars().take(64).collect()
 }
 fn clean_identity(s: &str) -> bool {
-    !s.trim().is_empty() && s.trim() == s && s.len() <= 4096 && !s.chars().any(|c| c.is_control())
+    !s.trim().is_empty()
+        && s.trim() == s
+        && s.len() <= 4096
+        && !s.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\u{00ad}'
+                        | '\u{061c}'
+                        | '\u{180e}'
+                        | '\u{200b}'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{feff}'
+                )
+        })
 }
 /// Borrowed size/depth scan: total string+key chars and nesting depth,
 /// counted before any clone/serialize of caller data.
@@ -644,6 +659,50 @@ fn known_algorithm(name: &str) -> Result<(), OrganelleError> {
         Err(err(format!("unknown algorithm {}", brief(name))))
     }
 }
+fn real_date(s: &str) -> bool {
+    let leap = |y: i64| (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let days = |y: i64, m: u32| match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if leap(y) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    };
+    let parts: Vec<&str> = s.split(['-', '/']).collect();
+    if parts.len() == 3 && parts[0].len() == 4 {
+        let (Ok(y), Ok(m), Ok(d)) = (
+            parts[0].parse::<i64>(),
+            parts[1].parse::<u32>(),
+            parts[2].parse::<u32>(),
+        ) else {
+            return false;
+        };
+        return d >= 1 && d <= days(y, m);
+    }
+    let toks: Vec<&str> = s.split_whitespace().collect();
+    if toks.len() == 3 {
+        let month = [
+            "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+        ]
+        .iter()
+        .position(|m| toks[0].to_lowercase().starts_with(m))
+        .map(|i| i as u32 + 1);
+        let (Some(m), Ok(d), Ok(y)) = (
+            month,
+            toks[1].trim_end_matches(',').parse::<u32>(),
+            toks[2].parse::<i64>(),
+        ) else {
+            return false;
+        };
+        return d >= 1 && d <= days(y, m);
+    }
+    false
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "prune" => {
@@ -813,6 +872,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             let selected = text_of(input, "selected_algorithm")?;
             known_algorithm(&selected)?;
+            if !pool.contains(&selected) {
+                return Err(err("selected_algorithm must be in pool"));
+            }
             let packet = packet_obj(input, "packet")?;
             validate_packet(packet)?;
             let mut engines: Vec<String> = pool.iter().map(|a| engine_for(a).to_string()).collect();
@@ -905,10 +967,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 base_facts += 1;
             }
             let duration_penalty = runtime_ms / 250.0;
-            let vram_penalty = result["vram_penalty"]
-                .as_f64()
-                .filter(|v| *v != 0.0)
-                .unwrap_or_else(|| registry(&algorithm).map_or(0.0, |(_, _, v, _)| v));
+            // Wave119: an explicit 0.0 penalty fell back to the
+            // registry penalty; present-zero is a stated fact.
+            let vram_penalty = match result.get("vram_penalty") {
+                Some(v) => v.as_f64().unwrap_or(0.0),
+                None => registry(&algorithm).map_or(0.0, |(_, _, v, _)| v),
+            };
             let engine_penalty = if engine_for(&algorithm) == "gpu_q4_deepseek" {
                 0.04
             } else {
@@ -1022,7 +1086,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     let dates: Vec<String> = DATE_RE.get_or_init(|| regex::Regex::new(
                         r"(?i)\b(?:19|20)\d{2}[-/](?:0?[1-9]|1[0-2])[-/](?:0?[1-9]|[12]\d|3[01])\b|\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2},?\s+(?:19|20)\d{2}\b")
                         .unwrap()).find_iter(&text)
-                        .map(|m| m.as_str().to_string()).collect();
+                        .map(|m| m.as_str().to_string())
+                        // Wave119: regex shape alone admitted Feb 31.
+                        .filter(|d| real_date(d))
+                        .collect();
                     let exists = input["artifact_exists"]
                         .as_bool().unwrap_or(false);
                     Ok(serde_json::json!({
@@ -1069,6 +1136,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     return Err(err("algorithm_pool must not contain duplicates"));
                 }
             }
+            if !pool.contains(&action_id) {
+                return Err(err("selected_algorithm must be in algorithm_pool"));
+            }
             Ok(serde_json::json!({
                 "context_id": context_id,
                 "action_id": action_id,
@@ -1094,21 +1164,21 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "prune".to_string(),
                 description: "RETE prune packet to algorithm pool".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["packet"],"properties":{"packet":{"type":"object"},"existing_paths":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["packet"],"properties":{"packet":{"type":"object"},"existing_paths":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "plan".to_string(),
                 description: "Parallel dual-engine plan".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["pool","selected_algorithm","packet"],"properties":{"pool":{"type":"array"},"selected_algorithm":{"type":"string","maxLength":4096},"packet":{"type":"object"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["pool","selected_algorithm","packet"],"properties":{"pool":{"type":"array","minItems":1,"maxItems":10,"items":{"type":"string","maxLength":4096}},"selected_algorithm":{"type":"string","maxLength":4096},"packet":{"type":"object"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "reward".to_string(),
                 description: "Reward/penalty calculation".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["packet","result","runtime_ms","algorithm"],"properties":{"packet":{"type":"object"},"result":{"type":"object"},"runtime_ms":{"type":"number"},"algorithm":{"type":"string","maxLength":4096}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["packet","result","runtime_ms","algorithm"],"properties":{"packet":{"type":"object"},"result":{"type":"object"},"runtime_ms":{"type":"number","minimum":0},"algorithm":{"type":"string","maxLength":4096}}}),
                 mutation_class: None,
                 required_capability: None,
             },
@@ -1129,7 +1199,7 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "bandit_update".to_string(),
                 description: "Bandit update from decision".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["decision"],"properties":{"decision":{"type":"object"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["decision"],"properties":{"decision":{"type":"object","additionalProperties":false,"required":["context_id","selected_algorithm","reward","algorithm_pool"],"properties":{"context_id":{"type":"string","maxLength":4096},"selected_algorithm":{"type":"string","maxLength":4096},"reward":{"type":"number"},"algorithm_pool":{"type":"array","minItems":1,"maxItems":10,"items":{"type":"string","maxLength":4096}}}}}}),
                 mutation_class: None,
                 required_capability: None,
             },

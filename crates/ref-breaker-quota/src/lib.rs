@@ -174,6 +174,25 @@ impl std::error::Error for BreakerQuotaError {}
 
 type CfgResult<T> = std::result::Result<T, BreakerQuotaError>;
 
+fn clean_identity(s: &str) -> bool {
+    !s.trim().is_empty()
+        && s.trim() == s
+        && s.len() <= 4096
+        && !s.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\u{00ad}'
+                        | '\u{061c}'
+                        | '\u{180e}'
+                        | '\u{200b}'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{feff}'
+                )
+        })
+}
+
 fn invalid(msg: impl Into<String>) -> BreakerQuotaError {
     BreakerQuotaError::InvalidConfig(msg.into())
 }
@@ -190,7 +209,7 @@ fn invalid(msg: impl Into<String>) -> BreakerQuotaError {
 /// 30s → 60s → 120s → 300s escalation is a `Schedule` an adopter
 /// states, not a table this crate ships.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum CooldownPolicy {
     /// Every trip waits `cooldown_ms`.
     Fixed { cooldown_ms: i64 },
@@ -233,6 +252,9 @@ impl CooldownPolicy {
                 v.min(*max_ms)
             }
             CooldownPolicy::Schedule { cooldowns_ms } => {
+                if cooldowns_ms.is_empty() {
+                    return 0;
+                }
                 let idx = (n as usize - 1).min(cooldowns_ms.len() - 1);
                 cooldowns_ms[idx]
             }
@@ -276,6 +298,7 @@ impl CooldownPolicy {
 
 /// The complete breaker configuration.  All fields required.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BreakerConfig {
     /// Consecutive failures inside `window_ms` that trip the
     /// breaker.  The trip happens on the failure that reaches
@@ -316,7 +339,7 @@ impl BreakerConfig {
 /// boundary is whatever the caller's shape computes, never a
 /// crate rule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum WindowSpec {
     /// Repeating windows of `window_ms` aligned to `anchor_ms`:
     /// window `k` is `[anchor + k*window, anchor + (k+1)*window)`.
@@ -360,13 +383,17 @@ impl WindowSpec {
                 window_ms,
                 anchor_ms,
             } => {
-                let k = (now_ms - anchor_ms).div_euclid(*window_ms);
-                let start = anchor_ms + k * window_ms;
-                Some((start, start + window_ms))
+                let k = now_ms.saturating_sub(*anchor_ms).div_euclid(*window_ms);
+                let start = anchor_ms.saturating_add(k.saturating_mul(*window_ms));
+                Some((start, start.saturating_add(*window_ms)))
             }
             WindowSpec::CalendarDay { utc_offset_ms } => {
-                let start = (now_ms - utc_offset_ms).div_euclid(DAY_MS) * DAY_MS + utc_offset_ms;
-                Some((start, start + DAY_MS))
+                let start = now_ms
+                    .saturating_sub(*utc_offset_ms)
+                    .div_euclid(DAY_MS)
+                    .saturating_mul(DAY_MS)
+                    .saturating_add(*utc_offset_ms);
+                Some((start, start.saturating_add(DAY_MS)))
             }
             WindowSpec::Sliding { .. } => None,
         }
@@ -375,6 +402,7 @@ impl WindowSpec {
 
 /// The complete quota configuration.  All fields required.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct QuotaConfig {
     /// Maximum units consumable per window.  A single consume
     /// may take any number of units (a count call takes 1; a
@@ -515,6 +543,9 @@ impl Breaker {
     pub fn new(name: impl Into<String>, config: BreakerConfig, now_ms: i64) -> CfgResult<Self> {
         config.validate()?;
         let name = name.into();
+        if !clean_identity(&name) {
+            return Err(invalid("subject name must be a clean string <= 4096 chars"));
+        }
         let config_sha256 = config_sha256(&config);
         let mut b = Breaker {
             name,
@@ -562,9 +593,9 @@ impl Breaker {
     }
 
     fn prune_failures(&mut self, now_ms: i64) {
-        let floor = now_ms - self.config.window_ms;
+        let floor = now_ms as i128 - self.config.window_ms as i128;
         while let Some(&t) = self.failures.front() {
-            if t <= floor {
+            if t as i128 <= floor {
                 self.failures.pop_front();
             } else {
                 break;
@@ -631,7 +662,12 @@ impl Breaker {
                 }
             }
             BreakerState::HalfOpen => {
-                self.probes_in_flight = self.probes_in_flight.saturating_sub(1);
+                // Wave119: a success with no probe in flight was
+                // never admitted and proves nothing about recovery.
+                if self.probes_in_flight == 0 {
+                    return;
+                }
+                self.probes_in_flight -= 1;
                 self.probe_successes += 1;
                 if self.probe_successes >= self.config.half_open_successes_to_close {
                     let trips = self.open_count;
@@ -669,7 +705,10 @@ impl Breaker {
                 }
             }
             BreakerState::HalfOpen => {
-                self.probes_in_flight = self.probes_in_flight.saturating_sub(1);
+                if self.probes_in_flight == 0 {
+                    return;
+                }
+                self.probes_in_flight -= 1;
                 self.probe_successes = 0;
                 self.trip(now_ms, jitter_ms, trace_event::BREAKER_REOPENED);
             }
@@ -683,9 +722,9 @@ impl Breaker {
     fn trip(&mut self, now_ms: i64, jitter_ms: i64, event: &str) {
         self.open_count += 1;
         let base = self.config.cooldown.cooldown_ms(self.open_count);
-        let applied = (base + jitter_ms).max(0);
+        let applied = base.saturating_add(jitter_ms).max(0);
         self.state = BreakerState::Open;
-        self.cooldown_until_ms = Some(now_ms + applied);
+        self.cooldown_until_ms = Some(now_ms.saturating_add(applied));
         self.probes_in_flight = 0;
         self.probe_successes = 0;
         self.push_trace(
@@ -698,7 +737,7 @@ impl Breaker {
                 "cooldown_base_ms": base,
                 "jitter_ms": jitter_ms,
                 "cooldown_applied_ms": applied,
-                "cooldown_until_ms": now_ms + applied,
+                "cooldown_until_ms": now_ms.saturating_add(applied),
             }),
         );
     }
@@ -722,9 +761,9 @@ impl Breaker {
 
     pub fn snapshot(&self, now_ms: i64) -> BreakerSnapshot {
         let mut failures = self.failures.clone();
-        let floor = now_ms - self.config.window_ms;
+        let floor = now_ms as i128 - self.config.window_ms as i128;
         while let Some(&t) = failures.front() {
-            if t <= floor {
+            if t as i128 <= floor {
                 failures.pop_front();
             } else {
                 break;
@@ -796,6 +835,9 @@ impl QuotaMeter {
     pub fn new(name: impl Into<String>, config: QuotaConfig, now_ms: i64) -> CfgResult<Self> {
         config.validate()?;
         let name = name.into();
+        if !clean_identity(&name) {
+            return Err(invalid("subject name must be a clean string <= 4096 chars"));
+        }
         let config_sha256 = config_sha256(&config);
         let mut q = QuotaMeter {
             name,
@@ -871,9 +913,9 @@ impl QuotaMeter {
 
     fn prune_events(&mut self, now_ms: i64) {
         if let WindowSpec::Sliding { window_ms } = self.config.window {
-            let floor = now_ms - window_ms;
+            let floor = now_ms as i128 - window_ms as i128;
             while let Some(&(t, _)) = self.events.front() {
-                if t <= floor {
+                if t as i128 <= floor {
                     self.events.pop_front();
                 } else {
                     break;
@@ -885,10 +927,10 @@ impl QuotaMeter {
     fn used_at(&self, now_ms: i64) -> u64 {
         match self.config.window {
             WindowSpec::Sliding { window_ms } => {
-                let floor = now_ms - window_ms;
+                let floor = now_ms as i128 - window_ms as i128;
                 self.events
                     .iter()
-                    .filter(|(t, _)| *t > floor)
+                    .filter(|(t, _)| *t as i128 > floor)
                     .map(|(_, u)| *u)
                     .sum()
             }
@@ -961,13 +1003,13 @@ impl QuotaMeter {
             WindowSpec::Sliding { window_ms } => {
                 // Walk consumptions oldest-first, accumulating
                 // what their expiry frees, until enough is free.
-                let need_free = (used + units) - self.config.limit;
+                let need_free = used.saturating_add(units).saturating_sub(self.config.limit);
                 let mut freed = 0u64;
-                let floor = now_ms - window_ms;
-                for (t, u) in self.events.iter().filter(|(t, _)| *t > floor) {
+                let floor = now_ms as i128 - window_ms as i128;
+                for (t, u) in self.events.iter().filter(|(t, _)| *t as i128 > floor) {
                     freed += u;
                     if freed >= need_free {
-                        return Some(t + window_ms);
+                        return Some(t.saturating_add(window_ms));
                     }
                 }
                 None
@@ -1125,11 +1167,19 @@ fn manifest() -> OrganelleManifest {
         props.push(now_prop.clone());
         serde_json::json!({
             "type": "object",
+            "additionalProperties": false,
             "required": required,
             "properties": Value::Object(props.into_iter().collect()),
         })
     };
-    let prop = |name: &str, ty: &str| (name.to_string(), serde_json::json!({"type": ty}));
+    let prop = |name: &str, ty: &str| {
+        let schema = match name {
+            "name" => serde_json::json!({"type": "string", "minLength": 1, "maxLength": 4096}),
+            "units" => serde_json::json!({"type": "integer", "minimum": 0}),
+            _ => serde_json::json!({"type": ty}),
+        };
+        (name.to_string(), schema)
+    };
     let write = Some(MutationClass::Write);
     let read = Some(MutationClass::ReadOnly);
     let cap = Some("breaker.quota".to_string());
@@ -1151,12 +1201,22 @@ fn manifest() -> OrganelleManifest {
                 description: "configure_breaker {name, config} — supply the complete BreakerConfig {failure_threshold, window_ms, cooldown, half_open_max_probes, half_open_successes_to_close}; replaces any breaker of the same name; there are no defaults".to_string(),
                 input_schema: serde_json::json!({
                     "type": "object",
+                    "additionalProperties": false,
                     "required": ["name", "config"],
                     "properties": {
-                        "name": {"type": "string"},
+                        "name": {"type": "string", "minLength": 1, "maxLength": 4096},
+                        "now_ms": {"type": "integer"},
                         "config": {
                             "type": "object",
-                            "required": ["failure_threshold", "window_ms", "cooldown", "half_open_max_probes", "half_open_successes_to_close"]
+                            "additionalProperties": false,
+                            "required": ["failure_threshold", "window_ms", "cooldown", "half_open_max_probes", "half_open_successes_to_close"],
+                            "properties": {
+                                "failure_threshold": {"type": "integer", "minimum": 1},
+                                "window_ms": {"type": "integer", "minimum": 1},
+                                "cooldown": {"type": "object"},
+                                "half_open_max_probes": {"type": "integer", "minimum": 1},
+                                "half_open_successes_to_close": {"type": "integer", "minimum": 1}
+                            }
                         }
                     }
                 }),
@@ -1168,12 +1228,19 @@ fn manifest() -> OrganelleManifest {
                 description: "configure_quota {name, config} — supply the complete QuotaConfig {limit, window: fixed|sliding|calendar_day}; replaces any quota of the same name; there are no defaults".to_string(),
                 input_schema: serde_json::json!({
                     "type": "object",
+                    "additionalProperties": false,
                     "required": ["name", "config"],
                     "properties": {
-                        "name": {"type": "string"},
+                        "name": {"type": "string", "minLength": 1, "maxLength": 4096},
+                        "now_ms": {"type": "integer"},
                         "config": {
                             "type": "object",
-                            "required": ["limit", "window"]
+                            "additionalProperties": false,
+                            "required": ["limit", "window"],
+                            "properties": {
+                                "limit": {"type": "integer", "minimum": 1},
+                                "window": {"type": "object"}
+                            }
                         }
                     }
                 }),
@@ -1227,7 +1294,8 @@ fn manifest() -> OrganelleManifest {
                 description: "trace {name?} -> the transition trace records (breaker and quota) for the named subject, or all subjects; each record carries its counts and the config fingerprint in force".to_string(),
                 input_schema: serde_json::json!({
                     "type": "object",
-                    "properties": {"name": {"type": "string"}}
+                    "additionalProperties": false,
+                    "properties": {"name": {"type": "string", "minLength": 1, "maxLength": 4096}}
                 }),
                 mutation_class: read,
                 required_capability: None,
@@ -1298,11 +1366,49 @@ pub fn organelle() -> std::sync::Arc<dyn Organelle> {
 }
 
 #[cfg(feature = "organelle")]
+fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| OrganelleError::new("rejected", "input must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(OrganelleError::new(
+                "rejected",
+                format!("unknown field {}", k.chars().take(64).collect::<String>()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "organelle")]
 fn req_name(input: &Value) -> Result<String, OrganelleError> {
     input["name"]
         .as_str()
+        .filter(|s| clean_identity(s))
         .map(str::to_string)
-        .ok_or_else(|| OrganelleError::new("rejected", "name (string) is required"))
+        .ok_or_else(|| {
+            OrganelleError::new("rejected", "name (clean string <= 4096 chars) is required")
+        })
+}
+
+#[cfg(feature = "organelle")]
+fn opt_name(input: &Value) -> Result<Option<String>, OrganelleError> {
+    match input.get("name") {
+        None => Ok(None),
+        Some(_) => req_name(input).map(Some),
+    }
+}
+
+#[cfg(feature = "organelle")]
+fn opt_i64(input: &Value, key: &str) -> Result<Option<i64>, OrganelleError> {
+    match input.get(key) {
+        None => Ok(None),
+        Some(v) => v
+            .as_i64()
+            .map(Some)
+            .ok_or_else(|| OrganelleError::new("rejected", format!("{key} (integer) is required"))),
+    }
 }
 
 #[cfg(feature = "organelle")]
@@ -1327,10 +1433,11 @@ impl Organelle for BreakerQuotaOrganelle {
     ) -> Result<Value, OrganelleError> {
         match op {
             "configure_breaker" => {
+                check_fields(&input, &["name", "config", "now_ms"])?;
                 let name = req_name(&input)?;
                 let config: BreakerConfig = serde_json::from_value(input["config"].clone())
                     .map_err(|e| OrganelleError::new("rejected", format!("breaker config: {e}")))?;
-                let now = input["now_ms"].as_i64().unwrap_or(0);
+                let now = opt_i64(&input, "now_ms")?.unwrap_or(0);
                 let breaker = Breaker::new(name, config, now)
                     .map_err(|e| OrganelleError::new("rejected", e.to_string()))?;
                 let snapshot = breaker.snapshot(now);
@@ -1339,10 +1446,11 @@ impl Organelle for BreakerQuotaOrganelle {
                     .map_err(|e| OrganelleError::failed(format!("serialize snapshot: {e}")))
             }
             "configure_quota" => {
+                check_fields(&input, &["name", "config", "now_ms"])?;
                 let name = req_name(&input)?;
                 let config: QuotaConfig = serde_json::from_value(input["config"].clone())
                     .map_err(|e| OrganelleError::new("rejected", format!("quota config: {e}")))?;
-                let now = input["now_ms"].as_i64().unwrap_or(0);
+                let now = opt_i64(&input, "now_ms")?.unwrap_or(0);
                 let quota = QuotaMeter::new(name, config, now)
                     .map_err(|e| OrganelleError::new("rejected", e.to_string()))?;
                 let snapshot = quota.snapshot(now);
@@ -1351,6 +1459,7 @@ impl Organelle for BreakerQuotaOrganelle {
                     .map_err(|e| OrganelleError::failed(format!("serialize snapshot: {e}")))
             }
             "admit" => {
+                check_fields(&input, &["name", "now_ms"])?;
                 let name = req_name(&input)?;
                 let now = req_now(&input)?;
                 let reg = self.breakers.lock().expect("registry lock poisoned");
@@ -1361,6 +1470,7 @@ impl Organelle for BreakerQuotaOrganelle {
                     .map_err(|e| OrganelleError::failed(format!("serialize admission: {e}")))
             }
             "record_success" => {
+                check_fields(&input, &["name", "now_ms"])?;
                 let name = req_name(&input)?;
                 let now = req_now(&input)?;
                 let reg = self.breakers.lock().expect("registry lock poisoned");
@@ -1372,9 +1482,10 @@ impl Organelle for BreakerQuotaOrganelle {
                     .map_err(|e| OrganelleError::failed(format!("serialize snapshot: {e}")))
             }
             "record_failure" => {
+                check_fields(&input, &["name", "now_ms", "jitter_ms"])?;
                 let name = req_name(&input)?;
                 let now = req_now(&input)?;
-                let jitter = input["jitter_ms"].as_i64().unwrap_or(0);
+                let jitter = opt_i64(&input, "jitter_ms")?.unwrap_or(0);
                 let reg = self.breakers.lock().expect("registry lock poisoned");
                 let b = reg
                     .get(&name)
@@ -1384,6 +1495,7 @@ impl Organelle for BreakerQuotaOrganelle {
                     .map_err(|e| OrganelleError::failed(format!("serialize snapshot: {e}")))
             }
             "try_consume" => {
+                check_fields(&input, &["name", "now_ms", "units"])?;
                 let name = req_name(&input)?;
                 let now = req_now(&input)?;
                 let units = input["units"].as_u64().ok_or_else(|| {
@@ -1397,6 +1509,7 @@ impl Organelle for BreakerQuotaOrganelle {
                     .map_err(|e| OrganelleError::failed(format!("serialize outcome: {e}")))
             }
             "available" => {
+                check_fields(&input, &["name", "now_ms"])?;
                 let name = req_name(&input)?;
                 let now = req_now(&input)?;
                 let reg = self.quotas.lock().expect("registry lock poisoned");
@@ -1406,19 +1519,20 @@ impl Organelle for BreakerQuotaOrganelle {
                 Ok(serde_json::json!({"available": q.available(now)}))
             }
             "state" => {
+                check_fields(&input, &["name", "now_ms"])?;
                 let now = req_now(&input)?;
                 let mut out = serde_json::json!({"breakers": {}, "quotas": {}});
-                let want = input["name"].as_str();
+                let want = opt_name(&input)?;
                 let breg = self.breakers.lock().expect("registry lock poisoned");
                 for (name, b) in breg.iter() {
-                    if want.map(|w| w == name).unwrap_or(true) {
+                    if want.as_deref().map(|w| w == name).unwrap_or(true) {
                         out["breakers"][name] = serde_json::to_value(b.snapshot(now))
                             .map_err(|e| OrganelleError::failed(format!("serialize: {e}")))?;
                     }
                 }
                 let qreg = self.quotas.lock().expect("registry lock poisoned");
                 for (name, q) in qreg.iter() {
-                    if want.map(|w| w == name).unwrap_or(true) {
+                    if want.as_deref().map(|w| w == name).unwrap_or(true) {
                         out["quotas"][name] = serde_json::to_value(q.snapshot(now))
                             .map_err(|e| OrganelleError::failed(format!("serialize: {e}")))?;
                     }
@@ -1426,24 +1540,28 @@ impl Organelle for BreakerQuotaOrganelle {
                 Ok(out)
             }
             "trace" => {
-                let want = input["name"].as_str();
+                check_fields(&input, &["name"])?;
+                let want = opt_name(&input)?;
                 let mut records = Vec::new();
                 let breg = self.breakers.lock().expect("registry lock poisoned");
                 for (name, b) in breg.iter() {
-                    if want.map(|w| w == name).unwrap_or(true) {
+                    if want.as_deref().map(|w| w == name).unwrap_or(true) {
                         records.extend(b.trace());
                     }
                 }
                 let qreg = self.quotas.lock().expect("registry lock poisoned");
                 for (name, q) in qreg.iter() {
-                    if want.map(|w| w == name).unwrap_or(true) {
+                    if want.as_deref().map(|w| w == name).unwrap_or(true) {
                         records.extend(q.trace());
                     }
                 }
                 serde_json::to_value(records)
                     .map_err(|e| OrganelleError::failed(format!("serialize trace: {e}")))
             }
-            _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+            _ => Err(OrganelleError::not_found(format!(
+                "unknown op {}",
+                op.chars().take(64).collect::<String>()
+            ))),
         }
     }
 }

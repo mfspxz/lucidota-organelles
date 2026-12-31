@@ -126,28 +126,42 @@ impl Governor {
         if change.scope.is_empty() {
             return Err("empty scope: nothing to govern".into());
         }
+        // Wave119: a claimless/evidence-free change passed vacuously,
+        // duplicate ids made linkage ambiguous, and evidence linked
+        // only to a DIFFERENT claim covered this one (the old guard
+        // required the substring-filtered set to be non-empty).
+        if change.claims.is_empty() {
+            return Err("no claims: nothing to govern".into());
+        }
+        if change.evidence.is_empty() {
+            return Err("no evidence at all".into());
+        }
+        let mut claim_ids = HashSet::new();
         for claim in &change.claims {
-            let ev: Vec<_> = change
-                .evidence
-                .iter()
-                .filter(|e| e.reference.contains(&claim.id) || claim.id.is_empty())
-                .collect();
+            if claim.id.trim().is_empty() || !claim_ids.insert(claim.id.as_str()) {
+                return Err(format!("duplicate or empty claim id {:?}", claim.id));
+            }
+        }
+        let mut evidence_ids = HashSet::new();
+        for e in &change.evidence {
+            if e.id.trim().is_empty() || !evidence_ids.insert(e.id.as_str()) {
+                return Err(format!("duplicate or empty evidence id {:?}", e.id));
+            }
+            if e.digest.trim().is_empty() || e.digest.trim() != e.digest {
+                return Err(format!("evidence {} pins no clean digest", e.id));
+            }
+        }
+        for claim in &change.claims {
             // evidence links to claims by convention "C1:..." in reference,
             // or is unattached (applies to the change as a whole).
             let linked = change.evidence.iter().any(|e| {
-                e.reference.starts_with(&format!("{}:", claim.id)) || e.id.starts_with(&claim.id)
+                e.reference.starts_with(&format!("{}:", claim.id))
+                    || e.id.starts_with(&format!("{}-", claim.id))
+                    || e.id == claim.id
             });
             let unattached = change.evidence.iter().any(|e| !e.reference.contains(':'));
-            if !linked && !unattached && !ev.is_empty() {
+            if !linked && !unattached {
                 return Err(format!("claim {} has no linked evidence", claim.id));
-            }
-            if change.evidence.is_empty() {
-                return Err(format!("claim {} has no evidence at all", claim.id));
-            }
-        }
-        for e in &change.evidence {
-            if e.digest.trim().is_empty() {
-                return Err(format!("evidence {} pins no digest", e.id));
             }
         }
         Ok(())
@@ -159,24 +173,55 @@ impl Governor {
     /// the agent declares, and the two must agree.
     fn check_scope_attestation(change: &ChangeClaim, view: &ChangeView) -> Result<(), String> {
         use wreck_protocol::ScopeItem;
-        let declared: std::collections::HashSet<&str> = change
-            .scope
-            .iter()
-            .filter_map(|s| match s {
-                ScopeItem::File { path } => Some(path.as_str()),
-                _ => None,
-            })
-            .collect();
+        // Wave119: paths compare normalized ("./src/x" == "src/x");
+        // absolute/traversal paths are never in scope, declared or not.
+        fn normalize(path: &str) -> Option<String> {
+            if path.is_empty() || path.starts_with('/') || path.contains('\\') {
+                return None;
+            }
+            let mut parts: Vec<&str> = Vec::new();
+            for part in path.split('/') {
+                match part {
+                    "" | "." => {}
+                    ".." => return None,
+                    p => parts.push(p),
+                }
+            }
+            if parts.is_empty() {
+                None
+            } else {
+                Some(parts.join("/"))
+            }
+        }
+        let mut declared: std::collections::HashSet<String> = Default::default();
+        for s in &change.scope {
+            if let ScopeItem::File { path } = s {
+                match normalize(path) {
+                    Some(p) => {
+                        declared.insert(p);
+                    }
+                    None => {
+                        return Err(format!(
+                            "scope attestation failed: declared path {} is not a clean relative path",
+                            path
+                        ));
+                    }
+                }
+            }
+        }
         // No declared files = no attestation to check (measured diff rules).
         if declared.is_empty() {
             return Ok(());
         }
         for f in &view.files {
-            if !declared.contains(f.path.as_str()) {
-                return Err(format!(
-                    "scope attestation failed: measured change to {} not in declared scope",
-                    f.path
-                ));
+            match normalize(&f.path) {
+                Some(p) if declared.contains(&p) => {}
+                _ => {
+                    return Err(format!(
+                        "scope attestation failed: measured change to {} not in declared scope",
+                        f.path
+                    ));
+                }
             }
         }
         Ok(())
@@ -247,6 +292,37 @@ impl Governor {
                 change.change_id, change.status
             ));
         }
+        // Wave119: empty/short seal keys and bidi/invisible actor
+        // identities sealed decisions; a measured view belonging to
+        // a different change was judged as this change's diff.
+        if self.key.len() < 16 {
+            return Err("wreck-governor: seal key must be at least 16 bytes".into());
+        }
+        if self.actor.trim().is_empty()
+            || self.actor.trim() != self.actor
+            || self.actor.chars().any(|c| {
+                c.is_control()
+                    || matches!(
+                        c,
+                        '\u{00ad}'
+                            | '\u{061c}'
+                            | '\u{180e}'
+                            | '\u{200b}'
+                            | '\u{200e}'
+                            | '\u{200f}'
+                            | '\u{202a}'
+                            ..='\u{202e}' | '\u{2060}' | '\u{feff}'
+                    )
+            })
+        {
+            return Err("wreck-governor: actor identity is not clean".into());
+        }
+        if view.change_id != change.change_id {
+            return Err(format!(
+                "wreck-governor: view change_id {:?} != claim change_id {:?}",
+                view.change_id, change.change_id
+            ));
+        }
 
         // --- provenance: derived-from tracking (cycle-12, mirrors the
         // Cloudflare OS observation log — taint follows the data). Entries
@@ -311,6 +387,18 @@ impl Governor {
             )?));
         }
 
+        // A change depending on itself can never unblock: reject
+        // outright instead of sealing a permanent Blocked.
+        if view.dependencies.iter().any(|d| d == &change.change_id) {
+            return Ok(DecideOutcome::Decided(self.reject(
+                change,
+                "self-dependency can never be satisfied".into(),
+                "DEPENDENCY-SELF".to_string(),
+                vec![],
+                ts,
+                prov,
+            )?));
+        }
         // --- graph: conflicts vs in-flight + policy ---
         let mut conflicts: Vec<ConflictRef> = vec![];
         // dependency gate: every declared dependency must already be merged.
