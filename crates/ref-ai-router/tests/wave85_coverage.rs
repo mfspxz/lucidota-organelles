@@ -66,7 +66,13 @@ fn defect_efficiency_mean_intermediate_overflow() {
         ]}),
     )
     .unwrap();
-    assert_eq!(out["ordered"].as_array().unwrap().len(), 3);
+    let names: Vec<&str> = out["ordered"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["a", "b", "c"]);
 }
 
 #[test]
