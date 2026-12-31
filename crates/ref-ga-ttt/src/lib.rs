@@ -171,7 +171,11 @@ fn blade_sign(indices: &[i64]) -> (Vec<i64>, i64) {
     (lst, sign)
 }
 fn mv_clean(m: Mv) -> Mv {
-    m.into_iter().filter(|(_, v)| v.abs() > 1e-15).collect()
+    // Keep non-finite coefficients so finite checks reject them instead of
+    // silently dropping NaN/inf terms (wave83 mutation M2 survived on this).
+    m.into_iter()
+        .filter(|(_, v)| !v.is_finite() || v.abs() > 1e-15)
+        .collect()
 }
 fn mv_parse(v: &Value) -> Result<(Mv, i64), OrganelleError> {
     check_fields(v, &["n", "components"])?;
