@@ -13,6 +13,13 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave100: bounded/masked error echo.
+fn echo(s: &str) -> String {
+    s.chars().take(64).map(|c| {
+        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
+    }).collect()
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -61,7 +68,7 @@ fn check_fields(v: &Value, allowed: &[&str], what: &str) -> Result<(), Organelle
         .as_object()
         .ok_or_else(|| err(format!("{what} object required")))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
-        return Err(err(format!("unknown field {k} in {what}")));
+        return Err(err(format!("unknown field {} in {what}", echo(k))));
     }
     Ok(())
 }
@@ -105,6 +112,12 @@ fn opt_str(e: &Value, key: &str) -> Result<String, OrganelleError> {
         Some(_) => Err(err(format!("{key} must be a string"))),
     }
 }
+/// Wave100: canonical identity (non-blank, unpadded, <=4096 chars, no
+/// control/invisible/bidi characters minting lookalikes).
+fn canonical_id(s: &str) -> bool {
+    !s.is_empty() && s.trim() == s && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "haversine" => {
@@ -134,6 +147,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 return Err(err("entities exceeds 100000"));
             }
             let mut entities: Vec<Entity> = Vec::new();
+            // Wave100: total entity text budget; per-entity category/
+            // address strings were unbounded and cloned/lowercased.
+            let mut total_text = 0usize;
             let mut seen_ids = std::collections::HashSet::new();
             for e in raw_entities {
                 check_fields(
@@ -143,8 +159,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 )?;
                 let id = e["id"]
                     .as_str()
-                    .filter(|s| !s.trim().is_empty() && s.trim() == *s)
-                    .ok_or_else(|| err("entity id required (non-empty, unpadded string)"))?
+                    .filter(|s| canonical_id(s))
+                    .ok_or_else(|| err("entity id required (canonical identity string)"))?
                     .to_string();
                 if !seen_ids.insert(id.clone()) {
                     return Err(err("duplicate entity id"));
@@ -160,6 +176,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     sig: String::new(),
                     cat_norm: String::new(),
                 };
+                total_text = total_text.saturating_add(
+                    ent.id.len() + ent.category.len() + ent.address_signature.len(),
+                );
+                if total_text > 10_000_000 {
+                    return Err(err("entities total text capped at 10000000 bytes"));
+                }
                 ent.sig = signature(&ent);
                 ent.cat_norm = ent.category.trim().to_lowercase();
                 entities.push(ent);
@@ -194,7 +216,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "n_in": n_in, "n_kept": selected.len()}),
             )
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -217,7 +242,7 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "filter".to_string(),
                 description: "Suppress near-duplicate entities within delta_m".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["entities"],"properties":{"entities":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["id","lat","lon"],"properties":{"id":{"type":"string"},"lat":{"type":"number","minimum":-90,"maximum":90},"lon":{"type":"number","minimum":-180,"maximum":180},"category":{"type":"string"},"score":{"type":"number"},"address_signature":{"type":"string"}}}},"delta_m":{"type":"number","minimum":0},"sort_by_score":{"type":"boolean"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["entities"],"properties":{"entities":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["id","lat","lon"],"properties":{"id":{"type":"string","minLength":1,"maxLength":4096},"lat":{"type":"number","minimum":-90,"maximum":90},"lon":{"type":"number","minimum":-180,"maximum":180},"category":{"type":"string","maxLength":1000000},"score":{"type":"number"},"address_signature":{"type":"string","maxLength":1000000}}}},"delta_m":{"type":"number","minimum":0},"sort_by_score":{"type":"boolean"}}}),
                 mutation_class: None,
                 required_capability: None,
             },

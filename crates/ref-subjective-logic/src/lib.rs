@@ -16,12 +16,19 @@ use std::sync::Arc;
 fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
+
+/// Wave100: bounded/masked error echo.
+fn echo(s: &str) -> String {
+    s.chars().take(64).map(|c| {
+        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
+    }).collect()
+}
 fn check_fields(v: &Value, allowed: &[&str], what: &str) -> Result<(), OrganelleError> {
     let obj = v
         .as_object()
         .ok_or_else(|| err(format!("{what} object required")))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
-        return Err(err(format!("unknown field {k} in {what}")));
+        return Err(err(format!("unknown field {} in {what}", echo(k))));
     }
     Ok(())
 }
@@ -98,7 +105,13 @@ fn validate_opinion(o: Opinion, what: &str) -> Result<Opinion, OrganelleError> {
             "{what}: belief+disbelief+uncertainty must = 1"
         )));
     }
-    Ok(o)
+    // Wave100 bundled: direct-API -0.0 normalised as parse_opinion does.
+    Ok(Opinion {
+        b: if o.b == 0.0 { 0.0 } else { o.b },
+        d: if o.d == 0.0 { 0.0 } else { o.d },
+        u: if o.u == 0.0 { 0.0 } else { o.u },
+        a: if o.a == 0.0 { 0.0 } else { o.a },
+    })
 }
 /// Cumulative fusion (Jøsang): independent evidence adds, uncertainty shrinks.
 pub fn fuse(x: Opinion, y: Opinion) -> Result<Opinion, OrganelleError> {
@@ -116,11 +129,13 @@ pub fn fuse(x: Opinion, y: Opinion) -> Result<Opinion, OrganelleError> {
             "fuse: conflicting dogmatic opinions (u=0 both) — fusion undefined",
         ));
     }
-    let a_denom = x.u + y.u - 2.0 * x.u * y.u;
+    // Wave100 bundled: positive-term form; the difference form cancels
+    // when both uncertainties approach 1.
+    let a_denom = x.u * (1.0 - y.u) + y.u * (1.0 - x.u);
     let a = if a_denom == 0.0 {
         (x.a + y.a) / 2.0
     } else {
-        (x.a * y.u + y.a * x.u - (x.a + y.a) * x.u * y.u) / a_denom
+        (x.a * y.u * (1.0 - x.u) + y.a * x.u * (1.0 - y.u)) / a_denom
     };
     Ok(Opinion {
         b: ((x.b * y.u + y.b * x.u) / denom).clamp(0.0, 1.0),
@@ -130,13 +145,17 @@ pub fn fuse(x: Opinion, y: Opinion) -> Result<Opinion, OrganelleError> {
     })
 }
 /// Trust discounting: trust opinion about source applied to source's opinion.
-pub fn discount(trust: Opinion, o: Opinion) -> Opinion {
-    Opinion {
+pub fn discount(trust: Opinion, o: Opinion) -> Result<Opinion, OrganelleError> {
+    // Wave100 bundled: direct-API callers bypass parse_opinion; fuse
+    // already validated, discount clamped invalid/NaN opinions instead.
+    let trust = validate_opinion(trust, "trust")?;
+    let o = validate_opinion(o, "opinion")?;
+    Ok(Opinion {
         b: (trust.b * o.b).clamp(0.0, 1.0),
         d: (trust.b * o.d).clamp(0.0, 1.0),
         u: (trust.d + trust.u + trust.b * o.u).clamp(0.0, 1.0),
         a: o.a,
-    }
+    })
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
@@ -152,9 +171,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             check_fields(input, &["trust", "opinion"], "input")?;
             let t = parse_opinion(&input["trust"], "trust")?;
             let o = parse_opinion(&input["opinion"], "opinion")?;
-            Ok(serde_json::json!({"discounted": discount(t, o).to_json()}))
+            Ok(serde_json::json!({"discounted": discount(t, o)?.to_json()}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 pub fn manifest() -> OrganelleManifest {
@@ -253,13 +275,16 @@ mod tests {
     #[test]
     fn discount_full_and_zero_trust() {
         let o = op(0.8, 0.1, 0.1, 0.3);
-        let full = discount(op(1.0, 0.0, 0.0, 0.5), o);
+        let full = discount(op(1.0, 0.0, 0.0, 0.5), o).unwrap();
         assert!((full.b - 0.8).abs() < 1e-12);
-        let none = discount(op(0.0, 1.0, 0.0, 0.5), o);
+        let none = discount(op(0.0, 1.0, 0.0, 0.5), o).unwrap();
         assert_eq!(none.b, 0.0);
         assert!((none.u - 1.0).abs() < 1e-12); // vacuous
-        let half = discount(op(0.5, 0.0, 0.5, 0.5), o);
+        let half = discount(op(0.5, 0.0, 0.5, 0.5), o).unwrap();
         assert!((half.b + half.d + half.u - 1.0).abs() < 1e-12);
+        // Wave100 bundled: invalid direct-API opinions refused, not clamped.
+        assert!(discount(op(f64::NAN, 0.0, 0.0, 0.5), o).is_err());
+        assert!(discount(op(1.0, 0.0, 0.0, 0.5), op(2.0, 0.0, 0.0, 0.5)).is_err());
     }
     #[test]
     fn dogmatic_conflict_rejected_identical_ok() {

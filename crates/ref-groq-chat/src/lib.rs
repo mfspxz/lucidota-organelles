@@ -11,6 +11,13 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave100: bounded/masked error echo.
+fn echo(s: &str) -> String {
+    s.chars().take(64).map(|c| {
+        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
+    }).collect()
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -52,7 +59,7 @@ fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .as_object()
         .ok_or_else(|| err("object input required"))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
-        return Err(err(format!("unknown field {k}")));
+        return Err(err(format!("unknown field {}", echo(k))));
     }
     Ok(())
 }
@@ -85,6 +92,36 @@ fn sha256_hex(b: &[u8]) -> String {
         .collect()
 }
 
+/// Wave100: canonical identity (non-blank, unpadded, <=4096 chars, no
+/// control/invisible/bidi characters minting lookalikes).
+fn canonical_id(s: &str) -> bool {
+    !s.is_empty() && s.trim() == s && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+}
+/// Wave100: iterative passthrough size accounting with early cap exit
+/// (strings/keys/numbers; structure counted per node).
+fn value_size_capped(v: &Value, cap: usize) -> Option<usize> {
+    let mut total = 0usize;
+    let mut stack: Vec<&Value> = vec![v];
+    while let Some(x) = stack.pop() {
+        total = total.saturating_add(1);
+        match x {
+            Value::String(s) => total = total.saturating_add(s.len()),
+            Value::Array(a) => stack.extend(a.iter()),
+            Value::Object(o) => {
+                for (k, val) in o {
+                    total = total.saturating_add(k.len());
+                    stack.push(val);
+                }
+            }
+            _ => {}
+        }
+        if total > cap {
+            return None;
+        }
+    }
+    Some(total)
+}
 fn messages_of(input: &Value) -> Result<Vec<Value>, OrganelleError> {
     let msgs = input["messages"]
         .as_array()
@@ -96,16 +133,15 @@ fn messages_of(input: &Value) -> Result<Vec<Value>, OrganelleError> {
         return Err(err("messages capped at 100000"));
     }
     let mut total_chars = 0usize;
+    let mut total_extra = 0usize;
     for m in msgs {
         let role = m["role"]
             .as_str()
             .ok_or_else(|| err("message role required (string)"))?;
-        if role.trim().is_empty() {
-            return Err(err("message role must be non-blank"));
-        }
-        // Padded roles pose as distinct identities (wave66).
-        if role.trim() != role {
-            return Err(err("message role must be unpadded"));
+        // Wave100: invisible/bidi/unbounded roles mint lookalikes
+        // beside the plain role (padded already refused wave66).
+        if !canonical_id(role) {
+            return Err(err("message role must be canonical identity"));
         }
         let content = m["content"]
             .as_str()
@@ -119,6 +155,20 @@ fn messages_of(input: &Value) -> Result<Vec<Value>, OrganelleError> {
         total_chars += n;
         if total_chars > 10_000_000 {
             return Err(err("messages total content capped at 10000000 chars"));
+        }
+        // Wave100: extra fields pass through preserved, but their total
+        // size was unbounded and cloned whole.
+        if let Some(obj) = m.as_object() {
+            for (k, v) in obj {
+                if k != "role" && k != "content" {
+                    let extra = value_size_capped(v, 10_000_000)
+                        .ok_or_else(|| err("message extra fields capped at 10000000 bytes"))?;
+                    total_extra = total_extra.saturating_add(k.len() + extra);
+                    if total_extra > 10_000_000 {
+                        return Err(err("message extra fields capped at 10000000 bytes"));
+                    }
+                }
+            }
         }
     }
     Ok(msgs.clone())
@@ -171,8 +221,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if model.trim().is_empty() {
                 return Err(err("model must be non-blank"));
             }
-            if model.trim() != model.as_str() {
-                return Err(err("model must be unpadded"));
+            if !canonical_id(&model) {
+                return Err(err("model must be canonical identity"));
             }
             if model.chars().count() > 1_000 {
                 return Err(err("model capped at 1000 chars"));
@@ -180,7 +230,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             Ok(serde_json::json!({"model":model,
    "messages":messages_of(input)?,"base_url":"https://api.groq.com/openai/v1"}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -202,14 +255,14 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "message_receipts".to_string(),
                 description: "Per-message char count + sha256 receipts".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["messages"],"properties":{"messages":{"type":"array","items":{"type":"object"},"maxItems":100000},"log_prompts":{"type":"boolean"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["messages"],"properties":{"messages":{"type":"array","minItems":1,"items":{"type":"object","required":["role","content"],"properties":{"role":{"type":"string","minLength":1,"maxLength":4096},"content":{"type":"string","maxLength":1000000}}},"maxItems":100000},"log_prompts":{"type":"boolean"}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "payload".to_string(),
                 description: "Chat completions payload shape (API caller-applied)".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["model","messages"],"properties":{"model":{"type":"string","maxLength":1000},"messages":{"type":"array","items":{"type":"object"},"maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["model","messages"],"properties":{"model":{"type":"string","minLength":1,"maxLength":1000},"messages":{"type":"array","minItems":1,"items":{"type":"object","required":["role","content"],"properties":{"role":{"type":"string","minLength":1,"maxLength":4096},"content":{"type":"string","maxLength":1000000}}},"maxItems":100000}}}),
                 mutation_class: None,
                 required_capability: None,
             },

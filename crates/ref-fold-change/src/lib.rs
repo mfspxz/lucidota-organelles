@@ -13,11 +13,22 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave100: bounded/masked error echo.
+fn echo(s: &str) -> String {
+    s.chars().take(64).map(|c| {
+        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
+    }).collect()
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("number array required"))?
-        .iter()
+    let arr = v.as_array().ok_or_else(|| err("number array required"))?;
+    // Wave100: cap before conversion; converting whole first let a
+    // mistyped element beyond the cap mask the cap error.
+    if arr.len() > 100_000 {
+        return Err(err("inputs out of range"));
+    }
+    arr.iter()
         .map(|x| {
             // Integers beyond 2^53 round through f64; reject rather
             // than silently accept the rounded value (wave67).
@@ -85,7 +96,7 @@ fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
         .as_object()
         .ok_or_else(|| err("object input required"))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
-        return Err(err(format!("unknown field {k}")));
+        return Err(err(format!("unknown field {}", echo(k))));
     }
     Ok(())
 }
@@ -113,6 +124,44 @@ fn scaled_mul_div(a: f64, b: f64, c: f64) -> f64 {
     let e = ea + eb - ec;
     let sign = a.signum() * b.signum() * c.signum();
     sign * (ma * mb / mc) * 2f64.powi(e / 2) * 2f64.powi(e - e / 2)
+}
+/// Wave100: a - b*c via exponent alignment, for when b*c overflows
+/// but the difference is finite (1.7e308 - 2*1e308 = -3e307).
+/// Direct path is used whenever it is finite, preserving exactness.
+fn sub_mul(a: f64, b: f64, c: f64) -> f64 {
+    let direct = a - b * c;
+    if direct.is_finite() || b == 0.0 || c == 0.0 {
+        return direct;
+    }
+    fn decomp(v: f64) -> (f64, i32) {
+        let mut v = v.abs();
+        let mut adj = 0;
+        if v < f64::MIN_POSITIVE {
+            v *= 2f64.powi(64);
+            adj = -64;
+        }
+        let bits = v.to_bits();
+        let exp = ((bits >> 52) & 0x7ff) as i32 - 1023 + adj;
+        let mant = f64::from_bits((bits & !(0x7ff << 52)) | (1023 << 52));
+        (mant, exp)
+    }
+    // product term: mantissa in [1,4), signed
+    let (mb, eb) = decomp(b);
+    let (mc, ec) = decomp(c);
+    let prod_mant = -(b.signum() * c.signum()) * mb * mc;
+    let prod_exp = eb + ec;
+    let (a_mant, a_exp) = if a == 0.0 {
+        (0.0, prod_exp)
+    } else {
+        let (m, e) = decomp(a);
+        (a.signum() * m, e)
+    };
+    let top = prod_exp.max(a_exp);
+    let mant = prod_mant * 2f64.powi(prod_exp - top) + a_mant * 2f64.powi(a_exp - top);
+    if mant == 0.0 {
+        return 0.0;
+    }
+    mant * 2f64.powi(top / 2) * 2f64.powi(top - top / 2)
 }
 pub fn step(u: f64, x: f64, y: f64, p: Params) -> Result<(f64, f64), OrganelleError> {
     if ![u, x, y, p.dt, p.gain, p.decay_x, p.decay_y, p.eps]
@@ -145,9 +194,10 @@ pub fn step(u: f64, x: f64, y: f64, p: Params) -> Result<(f64, f64), OrganelleEr
             scaled_mul_div(p.gain, u, denom)
         }
     };
-    let dy = gain_term - p.decay_y * y;
-    let dx = u - p.decay_x * x;
-    let out = (x + p.dt * dx, y + p.dt * dy);
+    let dy = sub_mul(gain_term, p.decay_y, y);
+    let dx = sub_mul(u, p.decay_x, x);
+    // x + dt*dx likewise: product may overflow while the sum is finite.
+    let out = (sub_mul(x, -p.dt, dx), sub_mul(y, -p.dt, dy));
     if !out.0.is_finite() || !out.1.is_finite() {
         return Err(err("state out of range"));
     }
@@ -176,9 +226,6 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // masked by inputs shape/cap errors (wave67).
             let (mut x, mut y) = (num_or(input, "x0", 1.0)?, num_or(input, "y0", 0.0)?);
             let inputs = f64_list(&input["inputs"])?;
-            if inputs.len() > 100_000 {
-                return Err(err("inputs out of range"));
-            }
             let mut out = Vec::new();
             for u in &inputs {
                 let r = step(*u, x, y, p)?;
@@ -188,7 +235,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             Ok(serde_json::json!({"series": out, "n": inputs.len()}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -205,14 +255,14 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "step".to_string(),
                 description: "One Euler step of the feed-forward fold-change state".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["u","x","y"],"properties":{"u":{"type":"number"},"x":{"type":"number"},"y":{"type":"number"},"dt":{"type":"number","minimum":0},"gain":{"type":"number"},"decay_x":{"type":"number"},"decay_y":{"type":"number"},"eps":{"type":"number","minimum":0}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["u","x","y"],"properties":{"u":{"type":"number"},"x":{"type":"number"},"y":{"type":"number"},"dt":{"type":"number","minimum":0,"maximum":1000000},"gain":{"type":"number","minimum":-1000000,"maximum":1000000},"decay_x":{"type":"number","minimum":-1000000,"maximum":1000000},"decay_y":{"type":"number","minimum":-1000000,"maximum":1000000},"eps":{"type":"number","minimum":0,"maximum":1}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "series".to_string(),
                 description: "Response series over inputs from (x0, y0)".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["inputs"],"properties":{"inputs":{"type":"array","items":{"type":"number"},"maxItems":100000},"x0":{"type":"number"},"y0":{"type":"number"},"dt":{"type":"number","minimum":0},"gain":{"type":"number"},"decay_x":{"type":"number"},"decay_y":{"type":"number"},"eps":{"type":"number","minimum":0}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["inputs"],"properties":{"inputs":{"type":"array","items":{"type":"number"},"maxItems":100000},"x0":{"type":"number"},"y0":{"type":"number"},"dt":{"type":"number","minimum":0,"maximum":1000000},"gain":{"type":"number","minimum":-1000000,"maximum":1000000},"decay_x":{"type":"number","minimum":-1000000,"maximum":1000000},"decay_y":{"type":"number","minimum":-1000000,"maximum":1000000},"eps":{"type":"number","minimum":0,"maximum":1}}}),
                 mutation_class: None,
                 required_capability: None,
             },

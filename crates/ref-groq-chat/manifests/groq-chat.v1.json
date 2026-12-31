@@ -1,58 +1,129 @@
 {
-  "schema_version": "1",
-  "name": "groq-chat",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "gm",
-  "version": "1.0.0",
-  "description": "Reference Groq chat bridge message receipt kernels (A71 port)",
   "contracts": [
     {
-      "op": "build_messages",
       "description": "Build system+user messages",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "prompt": {
+            "maxLength": 1000000,
+            "type": "string"
+          },
+          "system": {
+            "maxLength": 1000000,
+            "type": "string"
+          }
+        },
         "required": [
           "system",
           "prompt"
         ],
         "type": "object"
-      }
+      },
+      "op": "build_messages"
     },
     {
-      "op": "message_receipts",
       "description": "Per-message char count + sha256 receipts",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "log_prompts": {
+            "type": "boolean"
+          },
+          "messages": {
+            "items": {
+              "properties": {
+                "content": {
+                  "maxLength": 1000000,
+                  "type": "string"
+                },
+                "role": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "role",
+                "content"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
         "required": [
           "messages"
         ],
         "type": "object"
-      }
+      },
+      "op": "message_receipts"
     },
     {
-      "op": "payload",
       "description": "Chat completions payload shape (API caller-applied)",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "messages": {
+            "items": {
+              "properties": {
+                "content": {
+                  "maxLength": 1000000,
+                  "type": "string"
+                },
+                "role": {
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "role",
+                "content"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100000,
+            "minItems": 1,
+            "type": "array"
+          },
+          "model": {
+            "maxLength": 1000,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
         "required": [
           "model",
           "messages"
         ],
         "type": "object"
-      }
+      },
+      "op": "payload"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference Groq chat bridge message receipt kernels (A71 port)",
+  "name": "groq-chat",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

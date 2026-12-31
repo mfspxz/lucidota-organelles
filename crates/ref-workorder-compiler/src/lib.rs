@@ -12,6 +12,13 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave100: bounded/masked error echo.
+fn echo(s: &str) -> String {
+    s.chars().take(64).map(|c| {
+        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
+    }).collect()
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -81,11 +88,41 @@ fn check_fields(v: &Value, allowed: &[&str], what: &str) -> Result<(), Organelle
         .as_object()
         .ok_or_else(|| err(format!("{what} object required")))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
-        return Err(err(format!("unknown field {k} in {what}")));
+        return Err(err(format!("unknown field {} in {what}", echo(k))));
     }
     Ok(())
 }
 
+/// Wave100: canonical identity (non-blank, unpadded, <=4096 chars, no
+/// control/invisible/bidi characters minting lookalikes).
+fn canonical_id(s: &str) -> bool {
+    !s.is_empty() && s.trim() == s && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+}
+/// Wave100: iterative passthrough size accounting with early cap exit
+/// (strings/keys/numbers; structure counted per node).
+fn value_size_capped(v: &Value, cap: usize) -> Option<usize> {
+    let mut total = 0usize;
+    let mut stack: Vec<&Value> = vec![v];
+    while let Some(x) = stack.pop() {
+        total = total.saturating_add(1);
+        match x {
+            Value::String(s) => total = total.saturating_add(s.len()),
+            Value::Array(a) => stack.extend(a.iter()),
+            Value::Object(o) => {
+                for (k, val) in o {
+                    total = total.saturating_add(k.len());
+                    stack.push(val);
+                }
+            }
+            _ => {}
+        }
+        if total > cap {
+            return None;
+        }
+    }
+    Some(total)
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "compile" => {
@@ -115,13 +152,18 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     }
                 }
             }
-            let workflows = input["workflows"]
+            let workflows_ref = input["workflows"]
                 .as_array()
-                .cloned()
                 .ok_or_else(|| err("workflows array required"))?;
-            if workflows.len() > 100_000 {
+            // Wave100: caps before clone; total passthrough size was
+            // unbounded (and duplicated into batches).
+            if workflows_ref.len() > 100_000 {
                 return Err(err("workflows exceeds 100000"));
             }
+            if value_size_capped(&input["workflows"], 10_000_000).is_none() {
+                return Err(err("workflows total size capped at 10000000 bytes"));
+            }
+            let workflows = workflows_ref.clone();
             let batches: Vec<Value> = workflows
                 .chunks(batch_size)
                 .map(|c| Value::Array(c.to_vec()))
@@ -164,8 +206,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 check_fields(c, &["path", "mtime"], "candidate")?;
                 let path = c["path"]
                     .as_str()
-                    .filter(|s| !s.trim().is_empty() && s.trim() == *s)
-                    .ok_or_else(|| err("candidate path required (non-empty, unpadded string)"))?;
+                    .filter(|s| canonical_id(s))
+                    .ok_or_else(|| err("candidate path required (canonical identity string)"))?;
                 let _ = path;
                 if c["mtime"].as_u64().is_some_and(|u| u > (1u64 << 53))
                     || c["mtime"]
@@ -189,7 +231,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let best = best.0;
             Ok(serde_json::json!({"path": best["path"]}))
         }
-        _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -213,7 +258,7 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "latest".to_string(),
                 description: "Latest gap workflow by mtime".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["candidates"],"properties":{"candidates":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["path","mtime"],"properties":{"path":{"type":"string"},"mtime":{"type":"number"}}}},"source_dir":{"type":"string","maxLength":1000000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["candidates"],"properties":{"candidates":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["path","mtime"],"properties":{"path":{"type":"string","minLength":1,"maxLength":4096},"mtime":{"type":"number"}}}},"source_dir":{"type":"string","maxLength":1000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },

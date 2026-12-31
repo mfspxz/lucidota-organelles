@@ -1,48 +1,126 @@
 {
- "authority": {
-  "declared_valence": "proven",
-  "granted_capabilities": [],
-  "mutation_class": "read_only",
-  "required_capability": null
- },
- "codon": "fd",
- "contracts": [
-  {
-   "description": "One Euler step of the feed-forward fold-change state",
-   "input_schema": {
-    "required": [
-     "u",
-     "x",
-     "y"
-    ],
-    "type": "object"
-   },
-   "op": "step"
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
   },
-  {
-   "description": "Response series over inputs from (x0, y0)",
-   "input_schema": {
-    "required": [
-     "inputs"
-    ],
-    "type": "object"
-   },
-   "op": "series"
-  }
- ],
- "description": "Reference fold-change detection organelle (ALGOS fold_change_detection.py port)",
- "name": "fold-change",
- "receipt_policy": {
-  "algorithm": "sha256",
-  "chain": true,
-  "content_addressed": true
- },
- "schema_version": "1",
- "transports": [
-  "native",
-  "unix_socket",
-  "mcp",
-  "rest"
- ],
- "version": "1.0.0"
+  "codon": "fd",
+  "contracts": [
+    {
+      "description": "One Euler step of the feed-forward fold-change state",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "decay_x": {
+            "maximum": 1000000,
+            "minimum": -1000000,
+            "type": "number"
+          },
+          "decay_y": {
+            "maximum": 1000000,
+            "minimum": -1000000,
+            "type": "number"
+          },
+          "dt": {
+            "maximum": 1000000,
+            "minimum": 0,
+            "type": "number"
+          },
+          "eps": {
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "gain": {
+            "maximum": 1000000,
+            "minimum": -1000000,
+            "type": "number"
+          },
+          "u": {
+            "type": "number"
+          },
+          "x": {
+            "type": "number"
+          },
+          "y": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "u",
+          "x",
+          "y"
+        ],
+        "type": "object"
+      },
+      "op": "step"
+    },
+    {
+      "description": "Response series over inputs from (x0, y0)",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "decay_x": {
+            "maximum": 1000000,
+            "minimum": -1000000,
+            "type": "number"
+          },
+          "decay_y": {
+            "maximum": 1000000,
+            "minimum": -1000000,
+            "type": "number"
+          },
+          "dt": {
+            "maximum": 1000000,
+            "minimum": 0,
+            "type": "number"
+          },
+          "eps": {
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "gain": {
+            "maximum": 1000000,
+            "minimum": -1000000,
+            "type": "number"
+          },
+          "inputs": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "x0": {
+            "type": "number"
+          },
+          "y0": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "inputs"
+        ],
+        "type": "object"
+      },
+      "op": "series"
+    }
+  ],
+  "description": "Reference fold-change detection organelle (ALGOS fold_change_detection.py port)",
+  "name": "fold-change",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
+  },
+  "schema_version": "1",
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "version": "1.0.0"
 }
