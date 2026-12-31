@@ -9,7 +9,7 @@
 //! assertion set, so this backend's answers are byte-identical
 //! to the in-memory backend's (proven by test).
 
-use crate::{Assertion, GraphError, NodeDecl, Store};
+use crate::{validate_assertion, validate_node_decl, Assertion, GraphError, NodeDecl, Store};
 use rusqlite::{params, Connection, OptionalExtension};
 
 const SCHEMA: &str = "
@@ -88,8 +88,15 @@ const ASSERTION_COLUMNS: &str =
 
 impl Store for SqliteStore {
     fn put_assertion(&mut self, assertion: Assertion) -> Result<Assertion, GraphError> {
+        // Wave93: same forged-id / collision masking as memory.
+        validate_assertion(&assertion)?;
         if let Some(existing) = self.get_assertion(&assertion.id)? {
-            return Ok(existing);
+            if existing == assertion {
+                return Ok(existing);
+            }
+            return Err(GraphError::Invalid(
+                "assertion id collision with different content".to_string(),
+            ));
         }
         let state = serde_json::to_value(assertion.state)
             .ok()
@@ -145,6 +152,7 @@ impl Store for SqliteStore {
     }
 
     fn put_node(&mut self, node: NodeDecl) -> Result<NodeDecl, GraphError> {
+        validate_node_decl(&node)?;
         self.conn
             .execute(
                 "INSERT INTO nodes (id, class, traits) VALUES (?1, ?2, ?3)

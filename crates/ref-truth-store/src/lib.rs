@@ -17,12 +17,43 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TruthRecord {
     pub id: String,
     pub entity: String,
     pub payload: serde_json::Value,
+}
+
+/// Wave93: derived Deserialize accepted records whose id lied
+/// about their content and non-canonical entities — a forged
+/// record deserialized as if store-issued. Validate on the way
+/// in (the file replay already re-checked; direct consumers
+/// did not).
+impl<'de> Deserialize<'de> for TruthRecord {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Raw {
+            id: String,
+            entity: String,
+            payload: serde_json::Value,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        validate_record(&raw.entity, &raw.payload).map_err(serde::de::Error::custom)?;
+        if raw.id != content_id(&raw.entity, &raw.payload) {
+            return Err(serde::de::Error::custom(
+                "truth record id does not match content hash",
+            ));
+        }
+        Ok(TruthRecord {
+            id: raw.id,
+            entity: raw.entity,
+            payload: raw.payload,
+        })
+    }
 }
 
 /// Canonical JSON: object keys sorted recursively, independent of
@@ -30,36 +61,72 @@ pub struct TruthRecord {
 /// enabling `preserve_order` (feature unification) would silently change
 /// content IDs and break FileTruthStore replay verification.
 pub fn canonical_json(value: &serde_json::Value) -> String {
-    match value {
-        serde_json::Value::Object(map) => {
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            let inner: Vec<String> = keys
-                .iter()
-                .map(|k| {
-                    format!(
-                        "{}:{}",
-                        serde_json::to_string(k).expect("string key serializes"),
-                        canonical_json(&map[*k])
-                    )
-                })
-                .collect();
-            format!("{{{}}}", inner.join(","))
+    // Wave93: iterative — the recursive form stack-overflowed
+    // on deeply nested direct-API values. Number semantics are
+    // the wave60 pin: -0.0 and 0.0 share "0.0", while integer 1
+    // and float 1.0 remain distinct content.
+    fn number(n: &serde_json::Number) -> String {
+        if n.as_f64() == Some(0.0) && n.is_f64() {
+            return "0.0".to_string();
         }
-        serde_json::Value::Array(items) => {
-            let inner: Vec<String> = items.iter().map(canonical_json).collect();
-            format!("[{}]", inner.join(","))
-        }
-        // Wave60: -0.0 and 0.0 are the same number; canonical form
-        // must not split content identity on the sign of zero.
-        serde_json::Value::Number(n) if n.as_f64() == Some(0.0) => "0.0".to_string(),
-        other => other.to_string(),
+        n.to_string()
     }
+    enum Frame<'a> {
+        Value(&'a serde_json::Value),
+        Key(&'a String),
+        Sep(&'static str),
+    }
+    let mut out = String::new();
+    let mut stack = vec![Frame::Value(value)];
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::Sep(sep) => out.push_str(sep),
+            Frame::Key(k) => {
+                out.push_str(&serde_json::to_string(k).expect("string key serializes"));
+                out.push(':');
+            }
+            Frame::Value(v) => match v {
+                serde_json::Value::Object(map) => {
+                    let mut keys: Vec<&String> = map.keys().collect();
+                    keys.sort();
+                    out.push('{');
+                    stack.push(Frame::Sep("}"));
+                    for (i, k) in keys.iter().enumerate().rev() {
+                        stack.push(Frame::Value(&map[*k]));
+                        stack.push(Frame::Key(k));
+                        if i > 0 {
+                            stack.push(Frame::Sep(","));
+                        }
+                    }
+                }
+                serde_json::Value::Array(items) => {
+                    out.push('[');
+                    stack.push(Frame::Sep("]"));
+                    for (i, item) in items.iter().enumerate().rev() {
+                        stack.push(Frame::Value(item));
+                        if i > 0 {
+                            stack.push(Frame::Sep(","));
+                        }
+                    }
+                }
+                serde_json::Value::Number(n) => out.push_str(&number(n)),
+                other => out.push_str(&other.to_string()),
+            },
+        }
+    }
+    out
 }
 
 /// Content-hash ID: sha256 of canonical JSON of (entity, payload).
 pub fn content_id(entity: &str, payload: &serde_json::Value) -> String {
-    let canonical = canonical_json(&serde_json::json!({"entity": entity, "payload": payload}));
+    // Wave93: no whole-payload clone into a wrapper object;
+    // keys sort entity < payload, so build the canonical form
+    // directly (byte-identical to canonical_json of the pair).
+    let canonical = format!(
+        "{{\"entity\":{},\"payload\":{}}}",
+        serde_json::to_string(entity).expect("string serializes"),
+        canonical_json(payload)
+    );
     hex::encode(Sha256::digest(canonical.as_bytes()))
 }
 
@@ -67,6 +134,22 @@ pub fn content_id(entity: &str, payload: &serde_json::Value) -> String {
 /// canonical_json recurses (deep payloads overflow the stack).
 pub const MAX_ENTITY_CHARS: usize = 256;
 pub const MAX_PAYLOAD_BYTES: usize = 100_000;
+/// Wave93: the file store replayed/appended without any record
+/// bound (the organelle surface caps at 10000); align them.
+pub const MAX_RECORDS: usize = 10_000;
+
+/// Format/bidi/separator characters that mint lookalike
+/// identities without being `char::is_control`.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{061c}' | '\u{180e}'
+        | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}'
+        | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{206f}'
+        | '\u{feff}')
+}
 
 pub fn validate_record(entity: &str, payload: &serde_json::Value) -> Result<(), String> {
     // Wave60: padded/blank/control entities are non-canonical
@@ -74,7 +157,7 @@ pub fn validate_record(entity: &str, payload: &serde_json::Value) -> Result<(), 
     if entity.is_empty()
         || entity.chars().count() > MAX_ENTITY_CHARS
         || entity.trim() != entity
-        || entity.chars().any(|c| c.is_control())
+        || entity.chars().any(|c| c.is_control() || is_invisible(c))
     {
         return Err("entity must be 1..=256 chars, unpadded, no controls".to_string());
     }
@@ -91,6 +174,17 @@ pub fn validate_record(entity: &str, payload: &serde_json::Value) -> Result<(), 
             })
             .sum()
     }
+    // Wave93: exact canonical byte accounting. Numbers were
+    // counted as 8 bytes regardless of width (6000 u64::MAX
+    // values are ~126k canonical bytes and bypassed the cap),
+    // while narrow values were over-counted and array
+    // punctuation was not counted at all.
+    fn number_len(n: &serde_json::Number) -> usize {
+        if n.is_f64() && n.as_f64() == Some(0.0) {
+            return 3; // canonical "0.0"
+        }
+        n.to_string().len()
+    }
     let mut stack: Vec<(&serde_json::Value, usize)> = vec![(payload, 0)];
     let (mut nodes, mut bytes) = (0usize, 0usize);
     while let Some((cur, depth)) = stack.pop() {
@@ -100,14 +194,26 @@ pub fn validate_record(entity: &str, payload: &serde_json::Value) -> Result<(), 
         }
         match cur {
             serde_json::Value::String(s) => bytes += escaped_len(s) + 2,
-            serde_json::Value::Array(a) => stack.extend(a.iter().map(|x| (x, depth + 1))),
+            serde_json::Value::Number(n) => bytes += number_len(n),
+            serde_json::Value::Bool(b) => bytes += if *b { 4 } else { 5 },
+            serde_json::Value::Null => bytes += 4,
+            serde_json::Value::Array(a) => {
+                if a.len() > 100_000 {
+                    return Err("payload exceeds depth/node/byte bounds".to_string());
+                }
+                bytes += 2 + a.len().saturating_sub(1);
+                stack.extend(a.iter().map(|x| (x, depth + 1)));
+            }
             serde_json::Value::Object(o) => {
+                if o.len() > 100_000 {
+                    return Err("payload exceeds depth/node/byte bounds".to_string());
+                }
+                bytes += 2 + o.len().saturating_sub(1);
                 for (k, x) in o {
-                    bytes += escaped_len(k) + 4;
+                    bytes += escaped_len(k) + 3; // quotes + colon
                     stack.push((x, depth + 1));
                 }
             }
-            _ => bytes += 8,
         }
     }
     if bytes > MAX_PAYLOAD_BYTES {
@@ -223,11 +329,46 @@ impl FileTruthStore {
         }
         let mut inner = MemoryTruthStore::default();
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)?;
+            if !parent.exists() {
+                let mut builder = std::fs::DirBuilder::new();
+                builder.recursive(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                builder.create(parent)?;
+            }
         }
-        match std::fs::read_to_string(&path) {
+        // Wave93: bounded read (metadata check above is a
+        // snapshot; the file can grow between check and read).
+        let read_result = (|| -> std::io::Result<String> {
+            use std::io::Read;
+            let mut buf = String::new();
+            std::fs::File::open(&path)?
+                .take(100_000_001)
+                .read_to_string(&mut buf)?;
+            if buf.len() > 100_000_000 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("truth-store {}: file too large", path.display()),
+                ));
+            }
+            Ok(buf)
+        })();
+        match read_result {
             Ok(text) => {
                 for (n, line) in text.lines().enumerate() {
+                    if line.len() > 1_048_576 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "truth-store {} line {}: line too long",
+                                path.display(),
+                                n + 1
+                            ),
+                        ));
+                    }
                     if line.trim().is_empty() {
                         continue;
                     }
@@ -251,6 +392,13 @@ impl FileTruthStore {
                                 path.display(),
                                 n + 1
                             ),
+                        ));
+                    }
+                    let is_new = inner.read(&rec.id).is_none();
+                    if is_new && inner.len() >= MAX_RECORDS {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("truth-store {}: record cap {MAX_RECORDS}", path.display()),
                         ));
                     }
                     inner.upsert(&rec.entity, rec.payload);
@@ -283,6 +431,12 @@ impl FileTruthStore {
         if self.inner.read(&id).is_some() {
             return Ok(id);
         }
+        if self.inner.len() >= MAX_RECORDS {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("truth-store record cap {MAX_RECORDS}"),
+            ));
+        }
         let rec = TruthRecord {
             id: id.clone(),
             entity: entity.to_string(),
@@ -290,10 +444,26 @@ impl FileTruthStore {
         };
         let line = serde_json::to_string(&rec).map_err(std::io::Error::other)?;
         use std::io::Write;
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)?;
+        // Wave93: store files were created world-readable
+        // (0644 under a typical umask); truth records are
+        // private by default. Tighten an existing loose file too.
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let f = opts.open(&self.path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = f.metadata()?.permissions().mode();
+            if mode & 0o077 != 0 {
+                f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            }
+        }
+        let mut f = f;
         writeln!(f, "{line}")?;
         f.sync_all()?;
         self.inner.upsert(entity, payload);
@@ -322,6 +492,26 @@ use organelle_manifest::{
     MANIFEST_SCHEMA_VERSION, RECEIPT_ALGORITHM,
 };
 use std::sync::{Arc, Mutex};
+
+/// Wave93: unknown op/field echoes were unbounded with
+/// control/bidi characters verbatim.
+fn bounded_echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('…');
+    }
+    out
+}
 
 fn manifest() -> OrganelleManifest {
     OrganelleManifest {
@@ -408,13 +598,21 @@ impl Organelle for TruthStoreOrganelle {
         let allowed: &[&str] = match op {
             "upsert" => &["entity", "payload"],
             "read" => &["id"],
-            _ => return Err(OrganelleError::not_found(format!("unknown op {op}"))),
+            _ => {
+                return Err(OrganelleError::not_found(format!(
+                    "unknown op {}",
+                    bounded_echo(op)
+                )))
+            }
         };
         let obj = input
             .as_object()
             .ok_or_else(|| OrganelleError::failed("input must be object"))?;
         if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
-            return Err(OrganelleError::failed(format!("unknown field {k}")));
+            return Err(OrganelleError::failed(format!(
+                "unknown field {}",
+                bounded_echo(k)
+            )));
         }
         match op {
             "upsert" => {
@@ -427,7 +625,7 @@ impl Organelle for TruthStoreOrganelle {
                 validate_record(entity, &input["payload"]).map_err(OrganelleError::failed)?;
                 // Wave29: in-memory organelle store was unbounded; dedup
                 // re-upsert at cap remains a no-op success.
-                if store.len() >= 10_000
+                if store.len() >= MAX_RECORDS
                     && store.read(&content_id(entity, &input["payload"])).is_none()
                 {
                     return Err(OrganelleError::failed("truth-store record cap 10000"));

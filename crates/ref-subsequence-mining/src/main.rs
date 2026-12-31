@@ -8,8 +8,18 @@ fn main() -> ExitCode {
         );
         return ExitCode::SUCCESS;
     }
+    // Wave93: stdin was read unbounded before any cap applied.
+    const MAX_STDIN: u64 = 64 * 1024 * 1024;
     let mut s = String::new();
-    if std::io::stdin().read_to_string(&mut s).is_err() {
+    if std::io::stdin()
+        .take(MAX_STDIN + 1)
+        .read_to_string(&mut s)
+        .is_err()
+    {
+        return ExitCode::from(2);
+    }
+    if s.len() as u64 > MAX_STDIN {
+        eprintln!("input too large: cap {MAX_STDIN} bytes");
         return ExitCode::from(2);
     }
     let v: serde_json::Value = match serde_json::from_str(&s) {

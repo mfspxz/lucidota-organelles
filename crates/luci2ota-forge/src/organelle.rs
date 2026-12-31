@@ -20,10 +20,10 @@ fn contract(op: &str, description: &str) -> Contract {
             "hardware": {"type": "object", "additionalProperties": false,
                 "required": ["name", "kind", "ram_mb", "disk_gb", "has_gpu", "always_online", "trusted_host"],
                 "properties": {
-                    "name": {"type": "string", "minLength": 1, "maxLength": 64},
+                    "name": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
                     "kind": {"enum": ["linux_laptop", "constrained_vm", "android_device", "linux_workstation_gpu", "linux_server", "cloudflare_workers_paid"]},
-                    "ram_mb": {"type": "integer", "minimum": 0},
-                    "disk_gb": {"type": "integer", "minimum": 0},
+                    "ram_mb": {"type": "integer", "minimum": 0, "maximum": 4294967295u64},
+                    "disk_gb": {"type": "integer", "minimum": 0, "maximum": 4294967295u64},
                     "has_gpu": {"type": "boolean"},
                     "always_online": {"type": "boolean"},
                     "trusted_host": {"type": "boolean"}
@@ -96,7 +96,10 @@ impl Organelle for ForgeOrg {
     ) -> Result<Value, OrganelleError> {
         // Wave60: unknown op was masked as "failed".
         if !matches!(op, "preset" | "recommend" | "bundle") {
-            return Err(OrganelleError::not_found(format!("unknown op {op}")));
+            return Err(OrganelleError::not_found(format!(
+                "unknown op {}",
+                op.chars().take(64).collect::<String>()
+            )));
         }
         crate::command::run_op(op, &input).map_err(OrganelleError::failed)
     }

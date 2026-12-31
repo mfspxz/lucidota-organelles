@@ -12,6 +12,17 @@ use luci2ota_layer3::{AllowlistedMcpTool, DefaultDenyPolicy};
 use luci2ota_layer4::compile_manual;
 use std::collections::{BTreeMap, BTreeSet};
 
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{061c}' | '\u{180e}'
+        | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}'
+        | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{206f}'
+        | '\u{feff}')
+}
+
 /// One-click "Just Works" preset for everyday users (zero enthusiast setup needed):
 /// single local Linux binary, encrypted local CAS, SQLite WAL + FTS5, Basic10 ontology,
 /// strict default-deny agent policy, and Dual-Recall docs.
@@ -65,7 +76,10 @@ pub fn recommend_node_profile(hw: &NodeHardware, cloud_peer_present: bool) -> No
                 working_set_mb: 64,
                 cas_cache_gb: 10,
                 ready_queue_cap: 256,
-                enable_operator_chat_ws: true,
+                // Wave93: untrusted Cloudflare recommendation
+                // enabled operator chat, which generate_fleet_bundle
+                // then rejected — recommend produced invalid specs.
+                enable_operator_chat_ws: hw.trusted_host,
                 enable_allowlisted_mcp: true,
                 enable_rest_api: true,
                 ontology: OntologyPreset::Basic10,
@@ -94,7 +108,13 @@ pub fn recommend_node_profile(hw: &NodeHardware, cloud_peer_present: bool) -> No
                 hardware: hw.clone(),
                 profile_kind: "android-apk".into(),
                 packaging: PackagingMode::SingleBinary,
-                node_principal: PrincipalKind::Operator,
+                // Wave93: untrusted Android was always Operator
+                // principal + operator chat (bundle-invalid).
+                node_principal: if hw.trusted_host {
+                    PrincipalKind::Operator
+                } else {
+                    PrincipalKind::DelegatedAgent
+                },
                 cas: if cloud_peer_present {
                     CasBackend::LocalFsPlusR2S3E2ee
                 } else {
@@ -112,7 +132,7 @@ pub fn recommend_node_profile(hw: &NodeHardware, cloud_peer_present: bool) -> No
                 working_set_mb,
                 cas_cache_gb: (hw.disk_gb / 4).clamp(1, 32),
                 ready_queue_cap: 128,
-                enable_operator_chat_ws: true,
+                enable_operator_chat_ws: hw.trusted_host,
                 enable_allowlisted_mcp: false,
                 enable_rest_api: true,
                 ontology: OntologyPreset::Basic10,
@@ -287,11 +307,26 @@ pub fn generate_fleet_bundle(fleet: &FleetSpec) -> Result<DeploymentBundle, Forg
     let invalid = |m: String| ForgeError::Invalid(m);
     if fleet.fleet_name.is_empty()
         || fleet.fleet_name.chars().count() > 128
-        || fleet.fleet_name.chars().any(|c| c.is_control())
+        || fleet.fleet_name.trim() != fleet.fleet_name
+        || fleet
+            .fleet_name
+            .chars()
+            .any(|c| c.is_control() || c == '`' || is_invisible(c))
     {
         return Err(invalid(
-            "fleet_name must be 1..=128 chars, no controls".into(),
+            "fleet_name must be 1..=128 chars, unpadded, no controls/backticks/invisibles".into(),
         ));
+    }
+    // Wave93: every Cloudflare node emits the same spine paths;
+    // a second one silently overwrote the first.
+    if fleet
+        .nodes
+        .iter()
+        .filter(|n| n.hardware.kind == NodeKind::CloudflareWorkersPaid)
+        .count()
+        > 1
+    {
+        return Err(invalid("at most one cloudflare node per fleet".into()));
     }
     if fleet.nodes.len() > 64 {
         return Err(invalid("at most 64 nodes".into()));
@@ -311,7 +346,9 @@ pub fn generate_fleet_bundle(fleet: &FleetSpec) -> Result<DeploymentBundle, Forg
         if !shape_ok {
             return Err(invalid(format!("unsafe node name {name:?}")));
         }
-        if !names.insert(name.clone()) {
+        // Wave93: case-insensitive duplicates overwrite each
+        // other's spines on case-insensitive filesystems.
+        if !names.insert(name.to_ascii_lowercase()) {
             return Err(invalid(format!("duplicate node name {name:?}")));
         }
         if node.hardware.kind != NodeKind::CloudflareWorkersPaid
@@ -544,7 +581,19 @@ fn emit_linux_spine(node: &NodeDeploymentSpec, files: &mut BTreeMap<String, Stri
 }
 
 fn emit_cloudflare_spine(fleet_name: &str, files: &mut BTreeMap<String, String>) {
-    let slug = fleet_name.to_ascii_lowercase().replace(' ', "-");
+    // Wave93: the slug was lowercased fleet_name with spaces
+    // dashed — quotes in the name injected arbitrary keys into
+    // wrangler.jsonc. Slugify to [a-z0-9-] only.
+    let mut slug = String::new();
+    for c in fleet_name.chars() {
+        if c.is_ascii_alphanumeric() {
+            slug.push(c.to_ascii_lowercase());
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    let slug = slug.trim_end_matches('-');
+    let slug = if slug.is_empty() { "fleet" } else { slug };
     files.insert(
         "spines/cloudflare/wrangler.jsonc".into(),
         format!(

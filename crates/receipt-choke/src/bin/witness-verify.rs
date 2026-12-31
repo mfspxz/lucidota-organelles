@@ -26,6 +26,40 @@
 
 use receipt_choke::{unhex, witness_verify, witness_verify_pinned};
 
+/// Wave93: argument echoes were unbounded; pins accepted
+/// non-canonical spellings (+1, 01, uppercase hex) that the
+/// chain/registry formats themselves refuse.
+fn bounded_echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('…');
+    }
+    out
+}
+
+fn canonical_count(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse().ok()
+}
+
+fn canonical_head(s: &str) -> Option<[u8; 32]> {
+    if s.len() != 64
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    unhex(s)
+}
+
 const USAGE: &str = "usage: witness-verify <chain-file> <registry-file> \
                      [--expect-count N] [--expect-head HEX64]";
 
@@ -65,20 +99,26 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                     if expect_count.is_some() {
                         return Err(format!("duplicate {flag}\n{USAGE}"));
                     }
-                    expect_count = Some(value.parse::<u64>().map_err(|_| {
-                        format!("unusable {flag} value {value:?}: not a count\n{USAGE}")
+                    expect_count = Some(canonical_count(&value).ok_or_else(|| {
+                        format!(
+                            "unusable {flag} value {:?}: not a canonical count\n{USAGE}",
+                            bounded_echo(&value)
+                        )
                     })?);
                 } else {
                     if expect_head.is_some() {
                         return Err(format!("duplicate {flag}\n{USAGE}"));
                     }
-                    expect_head = Some(unhex(&value).ok_or_else(|| {
-                        format!("unusable {flag} value {value:?}: not a 64-hex-digit hash\n{USAGE}")
+                    expect_head = Some(canonical_head(&value).ok_or_else(|| {
+                        format!(
+                            "unusable {flag} value {:?}: not a lowercase 64-hex-digit hash\n{USAGE}",
+                            bounded_echo(&value)
+                        )
                     })?);
                 }
             }
             _ if flag.starts_with('-') => {
-                return Err(format!("unknown flag {flag}\n{USAGE}"));
+                return Err(format!("unknown flag {}\n{USAGE}", bounded_echo(flag)));
             }
             _ => positional.push(arg),
         }
@@ -89,7 +129,10 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         [_] => return Err(format!("missing input: registry file\n{USAGE}")),
         [chain, registry] => (chain.to_string(), registry.to_string()),
         [_, _, extra, ..] => {
-            return Err(format!("unexpected extra input {extra:?}\n{USAGE}"));
+            return Err(format!(
+                "unexpected extra input {:?}\n{USAGE}",
+                bounded_echo(extra)
+            ));
         }
     };
     Ok(Args {
@@ -103,8 +146,27 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
 /// Read one named input file; any failure is UNKNOWN (exit 2)
 /// naming the input, never a verdict on the chain.
 fn read_input(kind: &str, path: &str) -> Result<String, String> {
-    std::fs::read_to_string(path)
-        .map_err(|e| format!("UNKNOWN: cannot read {kind} file {path:?}: {e}"))
+    // Wave93: input files were read unbounded before the
+    // library caps could apply.
+    use std::io::Read;
+    let cap: u64 = if kind == "chain" {
+        256 * 1024 * 1024
+    } else {
+        16 * 1024 * 1024
+    };
+    let mut buf = String::new();
+    let read = std::fs::File::open(path).and_then(|f| f.take(cap + 1).read_to_string(&mut buf));
+    match read {
+        Ok(_) if buf.len() as u64 > cap => Err(format!(
+            "UNKNOWN: {kind} file {:?} exceeds {cap} bytes",
+            bounded_echo(path)
+        )),
+        Ok(_) => Ok(buf),
+        Err(e) => Err(format!(
+            "UNKNOWN: cannot read {kind} file {:?}: {e}",
+            bounded_echo(path)
+        )),
+    }
 }
 
 /// Run the verifier: returns (exit code, one-line verdict).

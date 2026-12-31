@@ -9,34 +9,107 @@ use crate::recommend::{generate_fleet_bundle, preset_just_works, recommend_node_
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-fn canonical(v: &Value) -> String {
-    match v {
-        Value::Object(m) => {
-            let mut keys: Vec<&String> = m.keys().collect();
-            keys.sort();
-            let parts: Vec<String> = keys
-                .iter()
-                .map(|k| {
-                    format!(
-                        "{}:{}",
-                        serde_json::to_string(k).unwrap(),
-                        canonical(&m[*k])
-                    )
-                })
-                .collect();
-            format!("{{{}}}", parts.join(","))
-        }
-        Value::Array(a) => {
-            let parts: Vec<String> = a.iter().map(canonical).collect();
-            format!("[{}]", parts.join(","))
-        }
-        _ => serde_json::to_string(v).unwrap(),
+fn bounded_echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control()
+                || matches!(c,
+                    '\u{00ad}' | '\u{061c}' | '\u{180e}'
+                    | '\u{200b}'..='\u{200f}'
+                    | '\u{2028}' | '\u{2029}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2064}'
+                    | '\u{2066}'..='\u{206f}'
+                    | '\u{feff}')
+            {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('…');
     }
+    out
+}
+
+/// Wave93: iterative (recursive canonical stack-overflowed on
+/// deep direct-API input), numbers by value (1 and 1.0 hash the
+/// same receipt), no whole-input clone into a preimage object.
+fn canonical(v: &Value) -> String {
+    enum Frame<'a> {
+        Value(&'a Value),
+        Key(&'a String),
+        Sep(&'static str),
+    }
+    let mut out = String::new();
+    let mut stack = vec![Frame::Value(v)];
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::Sep(sep) => out.push_str(sep),
+            Frame::Key(k) => {
+                out.push_str(&serde_json::to_string(k).unwrap());
+                out.push(':');
+            }
+            Frame::Value(v) => match v {
+                Value::Object(m) => {
+                    let mut keys: Vec<&String> = m.keys().collect();
+                    keys.sort();
+                    out.push('{');
+                    stack.push(Frame::Sep("}"));
+                    for (i, k) in keys.iter().enumerate().rev() {
+                        stack.push(Frame::Value(&m[*k]));
+                        stack.push(Frame::Key(k));
+                        if i > 0 {
+                            stack.push(Frame::Sep(","));
+                        }
+                    }
+                }
+                Value::Array(a) => {
+                    out.push('[');
+                    stack.push(Frame::Sep("]"));
+                    for (i, item) in a.iter().enumerate().rev() {
+                        stack.push(Frame::Value(item));
+                        if i > 0 {
+                            stack.push(Frame::Sep(","));
+                        }
+                    }
+                }
+                Value::Number(n) => {
+                    if let Some(f) = n.as_f64().filter(|_| n.is_f64()) {
+                        if f == 0.0 {
+                            out.push('0');
+                        } else if f.fract() == 0.0 && f.abs() <= 9_007_199_254_740_992.0 {
+                            out.push_str(&(f as i64).to_string());
+                        } else {
+                            out.push_str(&n.to_string());
+                        }
+                    } else {
+                        out.push_str(&n.to_string());
+                    }
+                }
+                _ => out.push_str(&serde_json::to_string(v).unwrap()),
+            },
+        }
+    }
+    out
 }
 
 fn receipt_hash(op: &str, input: &Value, ok: bool, body: &Value) -> String {
-    let preimage = json!({"op": op, "input": input, "ok": ok, "body": body});
-    Sha256::digest(canonical(&preimage).as_bytes())
+    // Sorted keys body < input < ok < op; byte-identical to
+    // canonical({"op":..,"input":..,"ok":..,"body":..}) without
+    // cloning input/body into a wrapper.
+    let preimage = format!(
+        "{{\"body\":{},\"input\":{},\"ok\":{},\"op\":{}}}",
+        canonical(body),
+        canonical(input),
+        ok,
+        serde_json::to_string(op).unwrap()
+    );
+    Sha256::digest(preimage.as_bytes())
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
@@ -51,43 +124,70 @@ pub fn run_op(op: &str, input: &Value) -> Result<Value, String> {
         "preset" => &[],
         "recommend" => &["hardware", "cloud_peer_present"],
         "bundle" => &["fleet", "full"],
-        other => return Err(format!("unknown op {other:?}")),
+        other => return Err(format!("unknown op {}", bounded_echo(other))),
     };
     let obj = input.as_object().ok_or("input must be object")?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
-        return Err(format!("unknown field {k} for op {op}"));
+        return Err(format!(
+            "unknown field {} for op {}",
+            bounded_echo(k),
+            bounded_echo(op)
+        ));
     }
     match op {
         "preset" => serde_json::to_value(preset_just_works()).map_err(|e| e.to_string()),
         "recommend" => {
+            // Wave29: present-but-mistyped flags silently defaulted.
+            // Wave93: scalar checked before the nested object.
+            let cloud = match input.get("cloud_peer_present") {
+                None => false,
+                Some(v) => v.as_bool().ok_or("input.cloud_peer_present must be bool")?,
+            };
             let hw: NodeHardware = serde_json::from_value(
                 input
                     .get("hardware")
                     .cloned()
                     .ok_or("input.hardware is required")?,
             )
-            .map_err(|e| format!("input.hardware: {e}"))?;
-            // Wave29: present-but-mistyped flags silently defaulted.
-            let cloud = match input.get("cloud_peer_present") {
-                None => false,
-                Some(v) => v.as_bool().ok_or("input.cloud_peer_present must be bool")?,
-            };
+            .map_err(|e| format!("input.hardware: {}", bounded_echo(&e.to_string())))?;
+            // Wave93: recommend returned bundle-invalid specs for
+            // unsafe names and zero ram/disk (schema allowed 0).
+            let name_ok = !hw.name.is_empty()
+                && hw.name.chars().count() <= 64
+                && hw
+                    .name
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric())
+                && hw
+                    .name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+            if !name_ok {
+                return Err(format!("unsafe node name {}", bounded_echo(&hw.name)));
+            }
+            if hw.kind != crate::model::NodeKind::CloudflareWorkersPaid
+                && (hw.ram_mb == 0 || hw.disk_gb == 0)
+            {
+                return Err("hardware ram_mb/disk_gb must be >= 1".to_string());
+            }
             serde_json::to_value(recommend_node_profile(&hw, cloud)).map_err(|e| e.to_string())
         }
         "bundle" => {
-            let fleet: FleetSpec = match input.get("fleet") {
-                Some(f) => {
-                    serde_json::from_value(f.clone()).map_err(|e| format!("input.fleet: {e}"))?
-                }
-                None => preset_just_works(),
-            };
-            let bundle = generate_fleet_bundle(&fleet).map_err(|e| e.to_string())?;
-            // Summary by default (bundle files are large); full
-            // bundle only when explicitly requested.
+            // Wave93: mistyped `full` was checked only after the
+            // fleet was parsed and the bundle generated, so an
+            // invalid fleet masked the scalar error (and valid
+            // fleets paid full generation before rejection).
             let full = match input.get("full") {
                 None => false,
                 Some(v) => v.as_bool().ok_or("input.full must be bool")?,
             };
+            let fleet: FleetSpec = match input.get("fleet") {
+                Some(f) => serde_json::from_value(f.clone())
+                    .map_err(|e| format!("input.fleet: {}", bounded_echo(&e.to_string())))?,
+                None => preset_just_works(),
+            };
+            let bundle = generate_fleet_bundle(&fleet).map_err(|e| e.to_string())?;
             if full {
                 serde_json::to_value(&bundle).map_err(|e| e.to_string())
             } else {
@@ -119,6 +219,10 @@ pub fn dispatch(op: &str, input: &Value) -> Value {
 }
 
 pub fn dispatch_line(line: &str) -> Value {
+    if line.len() > 16 * 1024 * 1024 {
+        return json!({"ok": false, "verdict": "Rejected",
+                      "error": "request line too large"});
+    }
     let req: Value = match serde_json::from_str(line) {
         Ok(v) => v,
         Err(e) => {
@@ -130,7 +234,7 @@ pub fn dispatch_line(line: &str) -> Value {
     if let Some(obj) = req.as_object() {
         if let Some(k) = obj.keys().find(|k| !matches!(k.as_str(), "op" | "input")) {
             return json!({"ok": false, "verdict": "Rejected",
-                          "error": format!("unknown envelope field {k}")});
+                          "error": format!("unknown envelope field {}", bounded_echo(k))});
         }
     }
     let Some(op) = req

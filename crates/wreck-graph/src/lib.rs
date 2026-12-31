@@ -13,9 +13,79 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use wreck_protocol::{ConflictKind, ConflictRef, ScopeItem};
 
+/// Wave93: format/bidi/separator characters that mint lookalike
+/// identities without being `char::is_control`.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{061c}' | '\u{180e}'
+        | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}'
+        | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{206f}'
+        | '\u{feff}')
+}
+
+/// Wave93: identity comparison key — padded or invisible-padded
+/// variants of a contract/invariant/symbol/dependency are the
+/// same identity, not an evasion.
+fn canonical_key(s: &str) -> String {
+    s.trim().chars().filter(|c| !is_invisible(*c)).collect()
+}
+
+/// Wave93: conflict details echoed rule reasons/paths/invariants
+/// unbounded with control/bidi verbatim.
+fn bounded_detail(s: String) -> String {
+    let mut out: String = s
+        .chars()
+        .take(384)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 384 {
+        out.push('…');
+    }
+    out
+}
+
+/// Wave93: lexical path normalization for policy measurement and
+/// textual overlap — `./src/x`, `src//x`, `src/a/../x` and
+/// `src\x` are the same file as `src/x`; measuring the raw
+/// string let every spelling bypass file patterns.
+fn normalize_path(path: &str) -> String {
+    let replaced = path.replace('\\', "/");
+    let absolute = replaced.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for part in replaced.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.last().is_some_and(|p| *p != "..") {
+                    parts.pop();
+                } else if !absolute {
+                    parts.push("..");
+                }
+            }
+            _ => parts.push(part),
+        }
+    }
+    let joined = parts.join("/");
+    if absolute {
+        format!("/{joined}")
+    } else {
+        joined
+    }
+}
+
 /// One file's changed line ranges, in the *new* (head) revision numbering
 /// for added lines and the *base* numbering for removed lines.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FileChange {
     pub path: String,
     pub added: Vec<(u32, u32)>,   // inclusive ranges, head numbering
@@ -24,7 +94,7 @@ pub struct FileChange {
 
 impl FileChange {
     fn overlaps(&self, other: &FileChange) -> bool {
-        if self.path != other.path {
+        if normalize_path(&self.path) != normalize_path(&other.path) {
             return false;
         }
         // Conservative: any range intersection on either side counts.
@@ -42,17 +112,45 @@ fn ranges_overlap(a: &[(u32, u32)], b: &[(u32, u32)]) -> bool {
     // Wave60: line ranges are 1-indexed inclusive; inverted (40,10)
     // or zero-based (0,0) ranges are empty and overlap nothing —
     // the raw interval test phantom-overlapped them.
-    let valid = |(s, e): &(u32, u32)| *s >= 1 && s <= e;
-    a.iter().filter(|r| valid(r)).any(|(s1, e1)| {
-        b.iter()
-            .filter(|r| valid(r))
-            .any(|(s2, e2)| s1 <= e2 && s2 <= e1)
-    })
+    // Wave93: the pairwise test was O(n*m) — 300k disjoint ranges
+    // per side hung classify. Merge each side and sweep.
+    fn merged(ranges: &[(u32, u32)]) -> Vec<(u32, u32)> {
+        let mut valid: Vec<(u32, u32)> = ranges
+            .iter()
+            .copied()
+            .filter(|(s, e)| *s >= 1 && s <= e)
+            .collect();
+        valid.sort_unstable();
+        let mut out: Vec<(u32, u32)> = Vec::with_capacity(valid.len());
+        for (s, e) in valid {
+            match out.last_mut() {
+                Some((_, last_e)) if s <= last_e.saturating_add(1) => {
+                    *last_e = (*last_e).max(e);
+                }
+                _ => out.push((s, e)),
+            }
+        }
+        out
+    }
+    let (a, b) = (merged(a), merged(b));
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        if a[i].0 <= b[j].1 && b[j].0 <= a[i].1 {
+            return true;
+        }
+        if a[i].1 < b[j].1 {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    false
 }
 
 /// The adapter-facing view of one change: what it touches, what it claims,
 /// what it needs. Built by the substrate adapter from (base, head).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ChangeView {
     pub change_id: String,
     pub files: Vec<FileChange>,
@@ -82,6 +180,7 @@ pub struct ChangeView {
 
 /// One file the adapter skipped measuring.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SkippedFile {
     pub path: String,
     pub reason: String,
@@ -94,10 +193,14 @@ impl ChangeView {
             change_id: change_id.to_string(),
             ..Default::default()
         };
+        // Wave93: dedup membership was a linear scan per item.
+        let mut seen_files: HashSet<String> = HashSet::new();
+        let mut seen_symbols: HashSet<String> = HashSet::new();
+        let mut seen_contracts: HashSet<String> = HashSet::new();
         for s in scope {
             match s {
                 ScopeItem::File { path } => {
-                    if !v.files.iter().any(|f| f.path == *path) {
+                    if seen_files.insert(normalize_path(path)) {
                         v.files.push(FileChange {
                             path: path.clone(),
                             added: vec![],
@@ -108,12 +211,12 @@ impl ChangeView {
                 // Wave60: dedup symbols/contracts like files already
                 // were; duplicates duplicated downstream conflicts.
                 ScopeItem::Symbol { name } => {
-                    if !v.symbols.contains(name) {
+                    if seen_symbols.insert(name.clone()) {
                         v.symbols.push(name.clone());
                     }
                 }
                 ScopeItem::Contract { id } => {
-                    if !v.contracts.contains(id) {
+                    if seen_contracts.insert(id.clone()) {
                         v.contracts.push(id.clone());
                     }
                 }
@@ -125,6 +228,7 @@ impl ChangeView {
 
 /// A policy rule: a scope pattern no change may touch.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PolicyRule {
     pub id: String,
     pub forbidden_contract: String,
@@ -142,16 +246,18 @@ pub struct PolicyRule {
 
 /// Does `path` match any of `patterns`? `*` suffix = prefix match.
 pub fn file_matches_patterns(path: &str, patterns: &[String]) -> bool {
+    let path = normalize_path(path);
     patterns.iter().any(|p| {
         if let Some(prefix) = p.strip_suffix('*') {
-            path.starts_with(prefix)
+            path.starts_with(&normalize_path(prefix))
         } else {
-            path == p
+            path == normalize_path(p)
         }
     })
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Policy {
     pub rules: Vec<PolicyRule>,
 }
@@ -172,8 +278,20 @@ pub fn classify(
     //    violation to a (that was a real bug: E got rejected for D's sin).
     //    REDTEAM (spree A2): also measure from the diff — a file matching
     //    the rule's patterns implies the contract, even if undeclared.
+    // Wave93: duplicate rules duplicated the conflict; padded /
+    // invisible-padded contract declarations evaded the check.
+    let a_contracts: HashSet<String> = a.contracts.iter().map(|c| canonical_key(c)).collect();
+    let mut seen_rules: HashSet<(&str, &str, &str, &[String])> = HashSet::new();
     for rule in &policy.rules {
-        let declared = a.contracts.contains(&rule.forbidden_contract);
+        if !seen_rules.insert((
+            &rule.id,
+            &rule.forbidden_contract,
+            &rule.reason,
+            &rule.file_patterns,
+        )) {
+            continue;
+        }
+        let declared = a_contracts.contains(&canonical_key(&rule.forbidden_contract));
         // Wave60: a skipped (unmeasured) file is still touched;
         // measuring only `files` let oversized forbidden files
         // bypass policy by being skipped.
@@ -188,36 +306,56 @@ pub fn classify(
             out.push(ConflictRef {
                 with_change: "POLICY".to_string(),
                 kind: ConflictKind::Policy,
-                detail: format!(
+                detail: bounded_detail(format!(
                     "rule {} forbids touching contract {}: {}",
                     rule.id, rule.forbidden_contract, rule.reason
-                ),
+                )),
             });
         }
     }
 
     // 2. Dependency: a declares it needs b, but b is not merged.
     //    (Checked symmetrically.)
+    let merged_keys: HashSet<String> = merged.iter().map(|m| canonical_key(m)).collect();
     for (x, y) in [(a, b), (b, a)] {
-        if x.dependencies.contains(&y.change_id) && !merged.contains(&y.change_id) {
+        let y_key = canonical_key(&y.change_id);
+        if x.dependencies.iter().any(|d| canonical_key(d) == y_key) && !merged_keys.contains(&y_key)
+        {
             out.push(ConflictRef {
                 with_change: y.change_id.clone(),
                 kind: ConflictKind::Dependency,
-                detail: format!("{} depends on unmerged {}", x.change_id, y.change_id),
+                detail: bounded_detail(format!(
+                    "{} depends on unmerged {}",
+                    x.change_id, y.change_id
+                )),
             });
         }
     }
 
     // 3. Textual: overlapping edits to the same file.
     // Wave60: duplicate file entries must not duplicate the conflict.
-    let mut textual_paths: HashSet<&str> = HashSet::new();
+    // Wave93: only same-path pairs can overlap; grouping avoids
+    // the files_a x files_b cross product.
+    let mut b_by_path: HashMap<String, Vec<&FileChange>> = HashMap::new();
+    for fb in &b.files {
+        b_by_path
+            .entry(normalize_path(&fb.path))
+            .or_default()
+            .push(fb);
+    }
+    let mut textual_paths: HashSet<String> = HashSet::new();
     for fa in &a.files {
-        for fb in &b.files {
-            if fa.overlaps(fb) && textual_paths.insert(fa.path.as_str()) {
+        let key = normalize_path(&fa.path);
+        if textual_paths.contains(&key) {
+            continue;
+        }
+        if let Some(candidates) = b_by_path.get(&key) {
+            if candidates.iter().any(|fb| fa.overlaps(fb)) {
+                textual_paths.insert(key);
                 out.push(ConflictRef {
                     with_change: b.change_id.clone(),
                     kind: ConflictKind::Textual,
-                    detail: format!("overlapping edits in {}", fa.path),
+                    detail: bounded_detail(format!("overlapping edits in {}", fa.path)),
                 });
             }
         }
@@ -228,19 +366,23 @@ pub fn classify(
     //    implementing the two sides of one invariant).
     // Wave60: duplicate invariant/symbol entries must not
     // duplicate the semantic conflict.
-    let mut seen_inv: HashSet<&str> = HashSet::new();
+    let b_invariants: HashSet<String> = b.invariants.iter().map(|i| canonical_key(i)).collect();
+    let mut seen_inv: HashSet<String> = HashSet::new();
     for inv in &a.invariants {
-        if seen_inv.insert(inv.as_str()) && b.invariants.contains(inv) {
+        let key = canonical_key(inv);
+        if seen_inv.insert(key.clone()) && b_invariants.contains(&key) {
             out.push(ConflictRef {
                 with_change: b.change_id.clone(),
                 kind: ConflictKind::Semantic,
-                detail: format!("both affect invariant {}", inv),
+                detail: bounded_detail(format!("both affect invariant {}", inv)),
             });
         }
     }
-    let mut seen_sym: HashSet<&str> = HashSet::new();
+    let b_symbols: HashSet<String> = b.symbols.iter().map(|i| canonical_key(i)).collect();
+    let mut seen_sym: HashSet<String> = HashSet::new();
     for sym in &a.symbols {
-        if seen_sym.insert(sym.as_str()) && b.symbols.contains(sym) {
+        let key = canonical_key(sym);
+        if seen_sym.insert(key.clone()) && b_symbols.contains(&key) {
             // Only a semantic conflict if there is no textual conflict on it
             // already (avoid double counting the same underlying collision).
             let already_textual = out
@@ -250,7 +392,7 @@ pub fn classify(
                 out.push(ConflictRef {
                     with_change: b.change_id.clone(),
                     kind: ConflictKind::Semantic,
-                    detail: format!("both modify symbol {}", sym),
+                    detail: bounded_detail(format!("both modify symbol {}", sym)),
                 });
             }
         }
@@ -281,13 +423,13 @@ pub fn build_candidate(
             conflicts.push(ConflictRef {
                 with_change: "POLICY".to_string(),
                 kind: ConflictKind::Policy,
-                detail: format!("blank or padded change_id {:?}", v.change_id),
+                detail: bounded_detail(format!("blank or padded change_id {:?}", v.change_id)),
             });
-        } else if !seen_ids.insert(v.change_id.clone()) {
+        } else if !seen_ids.insert(canonical_key(&v.change_id)) {
             conflicts.push(ConflictRef {
                 with_change: "POLICY".to_string(),
                 kind: ConflictKind::Policy,
-                detail: format!("duplicate change_id {}", v.change_id),
+                detail: bounded_detail(format!("duplicate change_id {}", v.change_id)),
             });
         }
         // policy self-check (classify reports it per pair; do it once here)
@@ -302,24 +444,29 @@ pub fn build_candidate(
                 || v.skipped
                     .iter()
                     .any(|f| file_matches_patterns(&f.path, &rule.file_patterns));
-            if v.contracts.contains(&rule.forbidden_contract) || measured {
+            if v.contracts
+                .iter()
+                .any(|c| canonical_key(c) == canonical_key(&rule.forbidden_contract))
+                || measured
+            {
                 conflicts.push(ConflictRef {
                     with_change: "POLICY".to_string(),
                     kind: ConflictKind::Policy,
-                    detail: format!(
+                    detail: bounded_detail(format!(
                         "rule {} forbids touching contract {}: {}",
                         rule.id, rule.forbidden_contract, rule.reason
-                    ),
+                    )),
                 });
             }
         }
         // dependency check against already-merged + accepted-this-round
+        let merged_keys: HashSet<String> = merged_now.iter().map(|m| canonical_key(m)).collect();
         for dep in &v.dependencies {
-            if !merged_now.contains(dep) {
+            if !merged_keys.contains(&canonical_key(dep)) {
                 conflicts.push(ConflictRef {
                     with_change: dep.clone(),
                     kind: ConflictKind::Dependency,
-                    detail: format!("{} depends on unmerged {}", v.change_id, dep),
+                    detail: bounded_detail(format!("{} depends on unmerged {}", v.change_id, dep)),
                 });
             }
         }
@@ -386,7 +533,7 @@ impl ChangeIndex {
         for v in views {
             for f in &v.files {
                 idx.by_file
-                    .entry(f.path.clone())
+                    .entry(normalize_path(&f.path))
                     .or_default()
                     .push(v.change_id.clone());
             }

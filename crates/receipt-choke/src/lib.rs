@@ -11,6 +11,35 @@ use std::collections::BTreeMap;
 
 pub use ontology_core::{hex, sha256, unhex};
 
+/// Wave93: error echoes carried attacker-controlled field names
+/// unbounded with control/bidi verbatim.
+fn bounded_echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control()
+                || matches!(c,
+                    '\u{00ad}' | '\u{061c}' | '\u{180e}'
+                    | '\u{200b}'..='\u{200f}'
+                    | '\u{2028}' | '\u{2029}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2064}'
+                    | '\u{2066}'..='\u{206f}'
+                    | '\u{feff}')
+            {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('…');
+    }
+    out
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RegistryEntry {
     pub synthetic: bool,
@@ -21,6 +50,11 @@ pub struct RegistryEntry {
 pub struct Registry(pub BTreeMap<u64, RegistryEntry>);
 impl Registry {
     pub fn parse(text: &str) -> Result<Self, String> {
+        // Wave93: total size and per-line length were unbounded;
+        // a 100k-char comment line parsed as a valid registry.
+        if text.len() > 16 * 1024 * 1024 {
+            return Err("registry text cap 16MiB".into());
+        }
         // Wave60: canonical form only — padded fields, leading-zero
         // or signed ids and uppercase world hashes were accepted
         // malleations of the registry format; entry count bounded.
@@ -35,6 +69,9 @@ impl Registry {
         }
         let mut m = BTreeMap::new();
         for (n, line) in text.lines().enumerate() {
+            if line.len() > 4096 {
+                return Err(format!("registry line {} too long", n + 1));
+            }
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
@@ -102,6 +139,12 @@ impl Entry {
         format!("{}|hash={}", self.canonical(), hex(&self.hash))
     }
     pub fn parse_line(line: &str) -> Result<Self, String> {
+        // Wave93: a canonical line is ~230 chars; anything far
+        // longer is not a chain line, and field-name echoes in
+        // errors were unbounded.
+        if line.len() > 1024 {
+            return Err("chain line too long".into());
+        }
         // Wave60: canonical lines only. The hash binds the canonical
         // serialization, so reordered fields, leading-zero/signed
         // numbers and uppercase hex all verified before — malleable
@@ -138,7 +181,10 @@ impl Entry {
         for (part, key) in parts.iter().zip(keys.iter()) {
             let (k, v) = part.split_once('=').ok_or("bad field")?;
             if k != *key {
-                return Err(format!("non-canonical field order: want {key} got {k}"));
+                return Err(format!(
+                    "non-canonical field order: want {key} got {}",
+                    bounded_echo(k)
+                ));
             }
             vals.push(v);
         }
@@ -210,12 +256,14 @@ impl ChokePoint {
                 req.payload.len()
             ));
         }
+        // Empty payload is a legitimate exhibit (wave60 pin).
         // Registry gate: unknown profile / world binding checked at witness;
         // here unknown profile rejects before any hash is appended.
         let reg = match self.registry.0.get(&req.profile) {
             Some(r) => *r,
             None => return Outcome::Rejected(format!("unknown profile {}", req.profile)),
         };
+        let payload_hash = sha256(&req.payload);
         // Epistemic gates via ontology-core validate_binding.
         let binding = ReceiptBinding {
             epoch: EpochId(req.epoch),
@@ -225,7 +273,7 @@ impl ChokePoint {
             evidence_class: req.evidence,
             epistemic_state: req.state,
             prev_hash: ReceiptHash(req.claimed_prev),
-            payload_hash: ReceiptHash(sha256(&req.payload)),
+            payload_hash: ReceiptHash(payload_hash),
         };
         if let Err(e) = validate_binding(binding, reg.synthetic) {
             return Outcome::Rejected(e.to_string());
@@ -258,10 +306,17 @@ impl ChokePoint {
             // Wave60: fork spam grew quarantine without bound.
             // The outcome still reports Quarantined; stored
             // messages are capped.
-            if self.quarantine.len() < 1024 {
+            // Wave93: identical fork spam filled the cap and
+            // evicted distinct fork evidence; dedup stored msgs.
+            if self.quarantine.len() < 1024 && !self.quarantine.contains(&msg) {
                 self.quarantine.push(msg.clone());
             }
             return Outcome::Quarantined(msg);
+        }
+        // Wave93: the chain grew past the witness line cap,
+        // producing exports the witness itself refuses.
+        if self.chain.len() >= 1_000_000 {
+            return Outcome::Rejected("chain cap 1000000".into());
         }
         let mut e = Entry {
             seq: self.chain.len() as u64,
@@ -269,7 +324,7 @@ impl ChokePoint {
             profile: req.profile,
             evidence: req.evidence,
             state: req.state,
-            payload_hash: sha256(&req.payload),
+            payload_hash,
             prev_hash: self.head(),
             hash: [0; 32],
         };
@@ -298,6 +353,9 @@ pub fn witness_verify(chain_text: &str, registry_text: &str) -> Result<u64, Stri
     // Wave60: blank lines are non-canonical (export never emits
     // them) and total input lines are bounded; a million blank
     // lines previously scanned into a vacuous Ok(0).
+    if chain_text.len() > 256 * 1024 * 1024 {
+        return Err("chain text cap 256MiB".into());
+    }
     if chain_text.lines().count() > 1_000_000 {
         return Err("chain line cap 1000000".into());
     }
@@ -559,7 +617,16 @@ pub fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
         .ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "path needs parent dir")
         })?;
-    std::fs::create_dir_all(dir)?;
+    if !dir.exists() {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(dir)?;
+    }
     // Wave60: the tmp name was predictable (.{file}.tmp-{pid}) and
     // File::create followed a pre-planted symlink at that name,
     // writing through to its target before rename replaced the
@@ -577,11 +644,16 @@ pub fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
             std::process::id(),
             n
         ));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
+        // Wave93: new ledger files were created world-readable;
+        // existing-file permissions are still preserved below.
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
             Ok(f) => {
                 tmp = Some(candidate);
                 file = Some(f);

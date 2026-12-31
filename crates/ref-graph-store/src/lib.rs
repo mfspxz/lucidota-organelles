@@ -134,12 +134,24 @@ pub fn thing_id(canonical_thing: &Value) -> Result<String, String> {
     // (and canonical_json below) overflowed the stack on deeply
     // nested values instead of refusing them.
     fn check(v: &Value) -> Result<(), String> {
+        // Wave93: node/depth caps but no byte cap — a 2MB string
+        // literal hashed and stored unbounded. Count canonical
+        // escaped bytes exactly, cap 1MiB.
+        fn escaped_len(s: &str) -> usize {
+            s.chars()
+                .map(|c| match c {
+                    '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+                    c if (c as u32) < 0x20 => 6,
+                    c => c.len_utf8(),
+                })
+                .sum()
+        }
         let mut stack: Vec<(&Value, usize)> = vec![(v, 0)];
-        let mut nodes = 0usize;
+        let (mut nodes, mut bytes) = (0usize, 0usize);
         while let Some((cur, depth)) = stack.pop() {
             nodes += 1;
-            if depth > 64 || nodes > 100_000 {
-                return Err("canonical: depth/node bounds exceeded".into());
+            if depth > 64 || nodes > 100_000 || bytes > 1_048_576 {
+                return Err("canonical: depth/node/byte bounds exceeded".into());
             }
             match cur {
                 Value::Number(n) if n.is_f64() => {
@@ -148,10 +160,25 @@ pub fn thing_id(canonical_thing: &Value) -> Result<String, String> {
                 Value::Number(n) if n.as_i64().is_none() => {
                     return Err("canonical: integer outside i64 interop range".into())
                 }
-                Value::Array(a) => stack.extend(a.iter().map(|x| (x, depth + 1))),
-                Value::Object(m) => stack.extend(m.values().map(|x| (x, depth + 1))),
-                _ => {}
+                Value::Number(n) => bytes += n.to_string().len(),
+                Value::String(s) => bytes += escaped_len(s) + 2,
+                Value::Bool(b) => bytes += if *b { 4 } else { 5 },
+                Value::Null => bytes += 4,
+                Value::Array(a) => {
+                    bytes += 2 + a.len().saturating_sub(1);
+                    stack.extend(a.iter().map(|x| (x, depth + 1)));
+                }
+                Value::Object(m) => {
+                    bytes += 2 + m.len().saturating_sub(1);
+                    for (k, x) in m {
+                        bytes += escaped_len(k) + 3;
+                        stack.push((x, depth + 1));
+                    }
+                }
             }
+        }
+        if bytes > 1_048_576 {
+            return Err("canonical: depth/node/byte bounds exceeded".into());
         }
         Ok(())
     }
@@ -276,14 +303,25 @@ pub struct Assertion {
 /// Wave60: canonical identity strings — non-empty, unpadded, no
 /// controls, bounded. Padded variants (" a" vs "a") were distinct
 /// identities for the same thing.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{061c}' | '\u{180e}'
+        | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}'
+        | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{206f}'
+        | '\u{feff}')
+}
+
 fn canonical_identity(field: &str, value: &str) -> Result<(), GraphError> {
     if value.is_empty()
         || value.trim() != value
         || value.chars().count() > 4096
-        || value.chars().any(|c| c.is_control())
+        || value.chars().any(|c| c.is_control() || is_invisible(c))
     {
         return Err(GraphError::Invalid(format!(
-            "{field} must be 1..=4096 chars, unpadded, no controls"
+            "{field} must be 1..=4096 chars, unpadded, no controls/invisibles"
         )));
     }
     Ok(())
@@ -341,12 +379,12 @@ impl Assertion {
             valid_from_ms,
             valid_to_ms,
         };
-        a.id = a.content_id();
+        a.id = a.content_id()?;
         Ok(a)
     }
 
     /// sha256 over the canonical content (everything but the id).
-    fn content_id(&self) -> String {
+    fn content_id(&self) -> Result<String, GraphError> {
         let canonical = serde_json::json!({
             "subject": self.subject,
             "predicate": self.predicate,
@@ -356,7 +394,10 @@ impl Assertion {
             "valid_from_ms": self.valid_from_ms,
             "valid_to_ms": self.valid_to_ms,
         });
-        thing_id(&canonical).expect("assertion content is canonical strings/i64")
+        // Wave93: was expect() — a near-cap literal plus max-size
+        // identities could push the whole past the byte cap and
+        // panic instead of refusing.
+        thing_id(&canonical).map_err(GraphError::Invalid)
     }
 
     /// Is this assertion valid at time `t` (epoch ms)?
@@ -435,10 +476,51 @@ impl MemoryStore {
     }
 }
 
+/// Wave93: direct Store::put_assertion accepted forged ids and
+/// silently returned the existing record on id collision with
+/// different content. Validate id == content hash everywhere.
+pub(crate) fn validate_assertion(assertion: &Assertion) -> Result<(), GraphError> {
+    let rebuilt = Assertion::new(
+        assertion.subject.clone(),
+        assertion.predicate.clone(),
+        assertion.object.clone(),
+        assertion.state,
+        assertion.provenance.clone(),
+        assertion.valid_from_ms,
+        assertion.valid_to_ms,
+    )?;
+    if assertion.id != rebuilt.id {
+        return Err(GraphError::Invalid(
+            "assertion id does not match its content hash".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_node_decl(node: &NodeDecl) -> Result<(), GraphError> {
+    canonical_identity("node id", &node.id)?;
+    canonical_identity("node class", &node.class)?;
+    if node.traits.len() > 1024 {
+        return Err(GraphError::Invalid("traits cap 1024".to_string()));
+    }
+    let mut seen = BTreeSet::new();
+    for t in &node.traits {
+        canonical_identity("trait", t)?;
+        if !seen.insert(t.clone()) {
+            return Err(GraphError::Invalid("duplicate trait".to_string()));
+        }
+    }
+    Ok(())
+}
+
 impl Store for MemoryStore {
     fn put_assertion(&mut self, assertion: Assertion) -> Result<Assertion, GraphError> {
+        validate_assertion(&assertion)?;
         match self.assertions.get(&assertion.id) {
-            Some(existing) => Ok(existing.clone()),
+            Some(existing) if *existing == assertion => Ok(existing.clone()),
+            Some(_) => Err(GraphError::Invalid(
+                "assertion id collision with different content".to_string(),
+            )),
             None => {
                 let stored = assertion.clone();
                 self.assertions.insert(assertion.id.clone(), assertion);
@@ -456,6 +538,7 @@ impl Store for MemoryStore {
     }
 
     fn put_node(&mut self, node: NodeDecl) -> Result<NodeDecl, GraphError> {
+        validate_node_decl(&node)?;
         self.nodes.insert(node.id.clone(), node.clone());
         Ok(node)
     }
@@ -658,22 +741,11 @@ impl<S: Store> GraphStore<S> {
         class: impl Into<String>,
         traits: Vec<String>,
     ) -> Result<NodeDecl, GraphError> {
-        let id = id.into();
-        let class = class.into();
-        canonical_identity("node id", &id)?;
-        canonical_identity("node class", &class)?;
-        // Wave60: blank/duplicate traits were silently carried.
-        if traits.len() > 1024 {
-            return Err(GraphError::Invalid("traits cap 1024".to_string()));
-        }
-        let mut seen = std::collections::BTreeSet::new();
-        for t in &traits {
-            canonical_identity("trait", t)?;
-            if !seen.insert(t.clone()) {
-                return Err(GraphError::Invalid(format!("duplicate trait {t:?}")));
-            }
-        }
-        self.store.put_node(NodeDecl { id, class, traits })
+        self.store.put_node(NodeDecl {
+            id: id.into(),
+            class: class.into(),
+            traits,
+        })
     }
 
     pub fn get_node(&mut self, id: &str) -> Result<Option<NodeDecl>, GraphError> {
@@ -777,43 +849,56 @@ impl<S: Store> GraphStore<S> {
         at_ms: Option<i64>,
     ) -> Result<Traversal, GraphError> {
         let all = self.store.assertions()?;
+        // Wave93: traversal rescanned every assertion at every
+        // depth — O(depth x assertions), a 60k chain hung. Build
+        // the adjacency index once, then BFS frontier by frontier.
+        // Semantics unchanged: a node expands only at its
+        // shallowest depth; an assertion is included when its
+        // from-node is in the frontier at depth <= max_depth.
+        let mut adjacency: std::collections::HashMap<&str, Vec<(&Assertion, &str)>> =
+            std::collections::HashMap::new();
+        for a in &all {
+            if let Some(t) = at_ms {
+                if !a.valid_at(t) {
+                    continue;
+                }
+            }
+            let (from, to) = match (a.subject.as_node(), a.object.as_node()) {
+                (Some(s), Some(o)) => (s, o),
+                _ => continue,
+            };
+            match direction {
+                Direction::Out => adjacency.entry(from).or_default().push((a, to)),
+                Direction::In => adjacency.entry(to).or_default().push((a, from)),
+                Direction::Both => {
+                    adjacency.entry(from).or_default().push((a, to));
+                    if to != from {
+                        adjacency.entry(to).or_default().push((a, from));
+                    }
+                }
+            }
+        }
         let mut reached: BTreeMap<String, u32> = BTreeMap::new();
         reached.insert(start.to_string(), 0);
         let mut included: BTreeMap<String, Assertion> = BTreeMap::new();
-        let mut frontier: BTreeSet<String> = BTreeSet::new();
-        frontier.insert(start.to_string());
-
+        let mut frontier: Vec<String> = vec![start.to_string()];
         for depth in 1..=max_depth {
-            let mut next: BTreeSet<String> = BTreeSet::new();
-            for a in &all {
-                if let Some(t) = at_ms {
-                    if !a.valid_at(t) {
-                        continue;
-                    }
-                }
-                let (from, to) = match (a.subject.as_node(), a.object.as_node()) {
-                    (Some(s), Some(o)) => (s, o),
-                    _ => continue, // literals are not traversable edges
-                };
-                let hops: &[(&str, &str)] = match direction {
-                    Direction::Out => &[(from, to)],
-                    Direction::In => &[(to, from)],
-                    Direction::Both => &[(from, to), (to, from)],
-                };
-                for (f, t) in hops {
-                    if frontier.contains(*f) {
-                        included.entry(a.id.clone()).or_insert_with(|| a.clone());
-                        if !reached.contains_key(*t) {
-                            reached.insert((*t).to_string(), depth);
-                            next.insert((*t).to_string());
+            if frontier.is_empty() {
+                break;
+            }
+            let mut next: Vec<String> = Vec::new();
+            for node in &frontier {
+                if let Some(edges) = adjacency.get(node.as_str()) {
+                    for (a, to) in edges {
+                        included.entry(a.id.clone()).or_insert_with(|| (*a).clone());
+                        if !reached.contains_key(*to) {
+                            reached.insert((*to).to_string(), depth);
+                            next.push((*to).to_string());
                         }
                     }
                 }
             }
             frontier = next;
-            if frontier.is_empty() {
-                break;
-            }
         }
 
         let mut reached_vec: Vec<ReachedNode> = reached
@@ -874,6 +959,15 @@ fn manifest() -> OrganelleManifest {
         })
     };
     let prop = |name: &str, ty: &str| (name.to_string(), serde_json::json!({"type": ty}));
+    // Wave93: schema strings/integers were unbounded while the
+    // handler enforces 4096-char identities, 1024 traits and
+    // non-negative depth.
+    let id_prop = |name: &str| {
+        (
+            name.to_string(),
+            serde_json::json!({"type": "string", "minLength": 1, "maxLength": 4096}),
+        )
+    };
     let write = Some(MutationClass::Write);
     let read = Some(MutationClass::ReadOnly);
     OrganelleManifest {
@@ -891,42 +985,42 @@ fn manifest() -> OrganelleManifest {
             Contract {
                 op: "declare_node".to_string(),
                 description: "declare_node {id, class, traits} -> the node declaration; class and traits use the typed-traits-v1 vocabulary".to_string(),
-                input_schema: obj(&["id", "class"], vec![prop("id", "string"), prop("class", "string"), ("traits".to_string(), serde_json::json!({"type": "array", "items": {"type": "string"}}))]),
+                input_schema: obj(&["id", "class"], vec![id_prop("id"), id_prop("class"), ("traits".to_string(), serde_json::json!({"type": "array", "maxItems": 1024, "items": {"type": "string", "minLength": 1, "maxLength": 4096}}))]),
                 mutation_class: write,
                 required_capability: Some("graph.store".to_string()),
             },
             Contract {
                 op: "assert".to_string(),
                 description: "assert {subject, predicate, object, state, provenance, valid_from_ms?, valid_to_ms?} -> the stored assertion with its content-hash id; provenance is required and non-empty; re-asserting identical content is a replay".to_string(),
-                input_schema: obj(&["subject", "predicate", "object", "state", "provenance"], vec![prop("subject", "string"), prop("predicate", "string"), ("object".to_string(), term_schema.clone()), ("state".to_string(), serde_json::json!({"enum": ["proven", "claimed", "unknown"]})), prop("provenance", "string"), prop("valid_from_ms", "integer"), prop("valid_to_ms", "integer")]),
+                input_schema: obj(&["subject", "predicate", "object", "state", "provenance"], vec![id_prop("subject"), id_prop("predicate"), ("object".to_string(), term_schema.clone()), ("state".to_string(), serde_json::json!({"enum": ["proven", "claimed", "unknown"]})), id_prop("provenance"), prop("valid_from_ms", "integer"), prop("valid_to_ms", "integer")]),
                 mutation_class: write,
                 required_capability: Some("graph.store".to_string()),
             },
             Contract {
                 op: "get".to_string(),
                 description: "get {id} -> the assertion or null".to_string(),
-                input_schema: obj(&["id"], vec![prop("id", "string")]),
+                input_schema: obj(&["id"], vec![("id".to_string(), serde_json::json!({"type": "string", "pattern": "^[0-9a-f]{64}$"}))]),
                 mutation_class: read,
                 required_capability: None,
             },
             Contract {
                 op: "lookup".to_string(),
                 description: "lookup {subject?, predicate?, object?, at_ms?} -> assertions matching every stated field (point lookup / predicate scan), each with state and provenance, sorted by id".to_string(),
-                input_schema: obj(&[], vec![prop("subject", "string"), prop("predicate", "string"), ("object".to_string(), term_schema.clone()), prop("at_ms", "integer")]),
+                input_schema: obj(&[], vec![id_prop("subject"), id_prop("predicate"), ("object".to_string(), term_schema.clone()), prop("at_ms", "integer")]),
                 mutation_class: read,
                 required_capability: None,
             },
             Contract {
                 op: "neighbors".to_string(),
                 description: "neighbors {node, direction?, at_ms?} -> one-hop assertions touching the node (direction out|in|both, default both)".to_string(),
-                input_schema: obj(&["node"], vec![prop("node", "string"), ("direction".to_string(), serde_json::json!({"enum": ["out", "in", "both"]})), prop("at_ms", "integer")]),
+                input_schema: obj(&["node"], vec![id_prop("node"), ("direction".to_string(), serde_json::json!({"enum": ["out", "in", "both"]})), prop("at_ms", "integer")]),
                 mutation_class: read,
                 required_capability: None,
             },
             Contract {
                 op: "traverse".to_string(),
                 description: "traverse {start, max_depth, direction?, at_ms?} -> {assertions, reached:[{id, depth}]}: bounded multi-hop traversal over node-to-node assertions; the depth bound is exact; every assertion carries state and provenance".to_string(),
-                input_schema: obj(&["start", "max_depth"], vec![prop("start", "string"), prop("max_depth", "integer"), ("direction".to_string(), serde_json::json!({"enum": ["out", "in", "both"]})), prop("at_ms", "integer")]),
+                input_schema: obj(&["start", "max_depth"], vec![id_prop("start"), ("max_depth".to_string(), serde_json::json!({"type": "integer", "minimum": 0, "maximum": 4294967295u64})), ("direction".to_string(), serde_json::json!({"enum": ["out", "in", "both"]})), prop("at_ms", "integer")]),
                 mutation_class: read,
                 required_capability: None,
             },
@@ -975,6 +1069,25 @@ pub fn organelle() -> std::sync::Arc<dyn Organelle> {
 }
 
 #[cfg(feature = "organelle")]
+fn bounded_echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('…');
+    }
+    out
+}
+
+#[cfg(feature = "organelle")]
 fn rejected<T>(msg: impl Into<String>) -> Result<T, OrganelleError> {
     Err(OrganelleError::new("rejected", msg.into()))
 }
@@ -996,14 +1109,24 @@ fn opt_i64(input: &Value, field: &str) -> Result<Option<i64>, OrganelleError> {
     match input.get(field) {
         None | Some(Value::Null) => Ok(None),
         Some(v) => {
-            if let Some(i) = v.as_i64() {
-                Ok(Some(i))
-            } else if let Some(f) = v.as_f64().filter(|f| f.fract() == 0.0 && f.is_finite()) {
-                if f >= i64::MIN as f64 && f <= i64::MAX as f64 {
-                    Ok(Some(f as i64))
-                } else {
-                    rejected(format!("{field} out of i64 range"))
+            // Wave93: as_i64() also converts integral f64s, so the
+            // float path must be checked first or rounded values
+            // beyond 2^53 slip through as exact integers.
+            if v.is_f64() {
+                match v.as_f64().filter(|f| f.fract() == 0.0 && f.is_finite()) {
+                    // Wave93: integral floats beyond 2^53 have already
+                    // rounded (9007199254740993.0 == 9007199254740992.0);
+                    // accepting one stores a different instant than
+                    // the caller wrote. Exact integers only.
+                    // Strictly below 2^53: at/above it, adjacent
+                    // integers are not all representable, so a
+                    // float timestamp cannot be trusted exact.
+                    Some(f) if f.abs() < 9_007_199_254_740_992.0 => Ok(Some(f as i64)),
+                    Some(_) => rejected(format!("{field} out of exact integer range")),
+                    None => rejected(format!("{field} must be an integer")),
                 }
+            } else if let Some(i) = v.as_i64() {
+                Ok(Some(i))
             } else {
                 rejected(format!("{field} must be an integer"))
             }
@@ -1022,8 +1145,8 @@ fn term_from_json(v: &Value) -> Result<Term, OrganelleError> {
     // were accepted, and {"literal": null} was refused while the
     // serde shape accepted it.
     if let Some(s) = v.as_str() {
-        if s.is_empty() || s.trim() != s || s.chars().any(|c| c.is_control()) {
-            return rejected("node id must be non-empty, unpadded, no controls");
+        if s.is_empty() || s.trim() != s || s.chars().any(|c| c.is_control() || is_invisible(c)) {
+            return rejected("node id must be non-empty, unpadded, no controls/invisibles");
         }
         return Ok(Term::node(s.to_string()));
     }
@@ -1038,8 +1161,11 @@ fn term_from_json(v: &Value) -> Result<Term, OrganelleError> {
             let id = obj["node"]
                 .as_str()
                 .ok_or_else(|| OrganelleError::new("rejected", "node id must be string"))?;
-            if id.is_empty() || id.trim() != id || id.chars().any(|c| c.is_control()) {
-                return rejected("node id must be non-empty, unpadded, no controls");
+            if id.is_empty()
+                || id.trim() != id
+                || id.chars().any(|c| c.is_control() || is_invisible(c))
+            {
+                return rejected("node id must be non-empty, unpadded, no controls/invisibles");
             }
             Ok(Term::node(id.to_string()))
         }
@@ -1047,7 +1173,8 @@ fn term_from_json(v: &Value) -> Result<Term, OrganelleError> {
         ["id", "kind"] | ["kind", "value"] => serde_json::from_value::<Term>(v.clone())
             .map_err(|e| OrganelleError::new("rejected", format!("term: {e}"))),
         _ => rejected(format!(
-            "term keys must be exactly node|literal|kind+id|kind+value, got {keys:?}"
+            "term keys must be exactly node|literal|kind+id|kind+value, got {}",
+            bounded_echo(&format!("{keys:?}"))
         )),
     }
 }
@@ -1061,7 +1188,10 @@ fn direction_from_json(input: &Value) -> Result<Direction, OrganelleError> {
             "both" => Ok(Direction::Both),
             "out" => Ok(Direction::Out),
             "in" => Ok(Direction::In),
-            other => rejected(format!("direction must be out|in|both, got {other}")),
+            other => rejected(format!(
+                "direction must be out|in|both, got {}",
+                bounded_echo(other)
+            )),
         },
         Some(_) => rejected("direction must be out|in|both"),
     }
@@ -1080,7 +1210,11 @@ impl Organelle for GraphStoreOrganelle {
         op: &str,
         input: Value,
     ) -> Result<Value, OrganelleError> {
-        let mut store = self.inner.lock().expect("organelle lock");
+        // Wave93: poisoned lock panicked every subsequent call.
+        let mut store = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let fail = |e: GraphError| match e {
             GraphError::Invalid(m) => OrganelleError::new("rejected", m),
             GraphError::Store(m) => OrganelleError::failed(m),
@@ -1105,13 +1239,22 @@ impl Organelle for GraphStoreOrganelle {
             "neighbors" => &["node", "direction", "at_ms"],
             "traverse" => &["start", "max_depth", "direction", "at_ms"],
             "stats" | "list" => &[],
-            _ => return Err(OrganelleError::not_found(format!("unknown op {op}"))),
+            _ => {
+                return Err(OrganelleError::not_found(format!(
+                    "unknown op {}",
+                    bounded_echo(op)
+                )))
+            }
         };
         let obj = input
             .as_object()
             .ok_or_else(|| OrganelleError::new("rejected", "input must be object"))?;
         if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
-            return rejected(format!("unknown field {k} for op {op}"));
+            return rejected(format!(
+                "unknown field {} for op {}",
+                bounded_echo(k),
+                bounded_echo(op)
+            ));
         }
         match op {
             "declare_node" => {
