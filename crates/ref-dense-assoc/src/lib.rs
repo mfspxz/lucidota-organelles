@@ -96,7 +96,7 @@ fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
 #[allow(dead_code)]
 fn matvec(w: &[Vec<f64>], x: &[f64]) -> Vec<f64> {
     w.iter()
-        .map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum())
+        .map(|row| sum_ascending(row.iter().zip(x).map(|(a, b)| a * b).collect()))
         .collect()
 }
 #[allow(dead_code)]
@@ -149,6 +149,12 @@ fn nz_mat(m: Vec<Vec<f64>>) -> Vec<Vec<f64>> {
     m.into_iter().map(nz_vec).collect()
 }
 
+fn sum_ascending(mut terms: Vec<f64>) -> f64 {
+    // Wave113: input-order summation lost small genuine terms between
+    // large cancelling ones (1e16 + 100x1 - 1e16 gave 0).
+    terms.sort_by(|a, b| a.abs().partial_cmp(&b.abs()).unwrap());
+    terms.iter().sum()
+}
 fn softmax(z: &[f64]) -> Vec<f64> {
     let m = z.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
     let e: Vec<f64> = z.iter().map(|v| (v - m).exp()).collect();
@@ -173,7 +179,14 @@ fn weights(beta: f64, a: &[f64], rows: &[Vec<f64>]) -> Vec<f64> {
     }
     let d: Vec<f64> = rows
         .iter()
-        .map(|row| row.iter().zip(a).map(|(r, x)| (r / sr) * (x / sa)).sum())
+        .map(|row| {
+            sum_ascending(
+                row.iter()
+                    .zip(a)
+                    .map(|(r, x)| (r / sr) * (x / sa))
+                    .collect(),
+            )
+        })
         .collect();
     let dmax = d.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
     let f = beta * sa * sr;
@@ -193,7 +206,7 @@ fn weights(beta: f64, a: &[f64], rows: &[Vec<f64>]) -> Vec<f64> {
 fn update(xi: &[f64], m: &[Vec<f64>], beta: f64) -> Vec<f64> {
     let w = weights(beta, xi, m);
     (0..xi.len())
-        .map(|j| m.iter().zip(&w).map(|(row, wi)| row[j] * wi).sum())
+        .map(|j| sum_ascending(m.iter().zip(&w).map(|(row, wi)| row[j] * wi).collect()))
         .collect()
 }
 fn checked_matrix(v: &Value, what: &str) -> Result<Vec<Vec<f64>>, OrganelleError> {
@@ -284,7 +297,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         } else {
                             m.iter()
                                 .map(|row| {
-                                    row.iter().zip(&xi).map(|(r, x)| (r / b) * (x / a)).sum()
+                                    sum_ascending(
+                                        row.iter()
+                                            .zip(&xi)
+                                            .map(|(r, x)| (r / b) * (x / a))
+                                            .collect(),
+                                    )
                                 })
                                 .collect()
                         };
@@ -362,7 +380,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     return Err(err("retrieve iterate not finite"));
                 }
                 xi = new;
-                if delta < tol {
+                if delta <= tol {
                     done = step;
                     converged = true;
                     break;
@@ -403,7 +421,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .map(|row| {
                     let w = weights(b, row, &k);
                     (0..v.first().map_or(0, |r| r.len()))
-                        .map(|j| v.iter().zip(&w).map(|(vr, wi)| vr[j] * wi).sum())
+                        .map(|j| {
+                            sum_ascending(v.iter().zip(&w).map(|(vr, wi)| vr[j] * wi).collect())
+                        })
                         .collect()
                 })
                 .collect();
@@ -445,42 +465,42 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "energy".to_string(),
                 description: "Modern Hopfield energy".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["xi","M"],"properties":{"xi":{"type":"array","maxItems":100000},"M":{"type":"array","maxItems":4096},"beta":{"type":"number","minimum":0,"maximum":1000000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["xi","M"],"properties":{"xi":{"type":"array","maxItems":100000,"items":{"type":"number"}},"M":{"type":"array","maxItems":4096,"items":{"type":"array","maxItems":4096,"items":{"type":"number"}}},"beta":{"type":"number","minimum":0,"maximum":1000000,"default":1}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "update".to_string(),
                 description: "One retrieval update".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["xi","M"],"properties":{"xi":{"type":"array","maxItems":100000},"M":{"type":"array","maxItems":4096},"beta":{"type":"number","minimum":0,"maximum":1000000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["xi","M"],"properties":{"xi":{"type":"array","maxItems":100000,"items":{"type":"number"}},"M":{"type":"array","maxItems":4096,"items":{"type":"array","maxItems":4096,"items":{"type":"number"}}},"beta":{"type":"number","minimum":0,"maximum":1000000,"default":1}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "retrieve".to_string(),
                 description: "Iterate update to convergence".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["xi","M"],"properties":{"xi":{"type":"array","maxItems":100000},"M":{"type":"array","maxItems":4096},"beta":{"type":"number","minimum":0,"maximum":1000000},"steps":{"type":"integer","minimum":1,"maximum":100000},"tol":{"type":"number","minimum":0,"maximum":1000000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["xi","M"],"properties":{"xi":{"type":"array","maxItems":100000,"items":{"type":"number"}},"M":{"type":"array","maxItems":4096,"items":{"type":"array","maxItems":4096,"items":{"type":"number"}}},"beta":{"type":"number","minimum":0,"maximum":1000000,"default":1},"steps":{"type":"integer","minimum":1,"maximum":100000,"default":10},"tol":{"type":"number","minimum":0,"maximum":1000000,"default":1e-6}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "capacity".to_string(),
                 description: "Capacity estimate exp(d/2)".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["d"],"properties":{"d":{"type":"number","minimum":1,"maximum":1000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["d"],"properties":{"d":{"type":"integer","minimum":1,"maximum":1000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "attention".to_string(),
                 description: "Attention as Hopfield".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["Q","K","V"],"properties":{"Q":{"type":"array","maxItems":4096},"K":{"type":"array","maxItems":4096},"V":{"type":"array","maxItems":4096},"beta":{"type":"number","minimum":0,"maximum":1000000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["Q","K","V"],"properties":{"Q":{"type":"array","maxItems":4096,"items":{"type":"array","maxItems":4096,"items":{"type":"number"}}},"K":{"type":"array","maxItems":4096,"items":{"type":"array","maxItems":4096,"items":{"type":"number"}}},"V":{"type":"array","maxItems":4096,"items":{"type":"array","maxItems":4096,"items":{"type":"number"}}},"beta":{"type":"number","minimum":0,"maximum":1000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "store_patterns".to_string(),
                 description: "Patterns plus supplied noise".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["patterns","noise"],"properties":{"patterns":{"type":"array","maxItems":4096},"noise":{"type":"array","maxItems":4096}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["patterns","noise"],"properties":{"patterns":{"type":"array","maxItems":4096,"items":{"type":"array","maxItems":4096,"items":{"type":"number"}}},"noise":{"type":"array","maxItems":4096,"items":{"type":"array","maxItems":4096,"items":{"type":"number"}}}}}),
                 mutation_class: None,
                 required_capability: None,
             },

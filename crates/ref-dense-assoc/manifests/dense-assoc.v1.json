@@ -1,92 +1,259 @@
 {
-  "schema_version": "1",
-  "name": "dense-assoc",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "da",
-  "version": "1.0.0",
-  "description": "Reference dense associative memory organelle (ALGOS dense_associative_memory.py port)",
   "contracts": [
     {
-      "op": "energy",
       "description": "Modern Hopfield energy",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "M": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 4096,
+              "type": "array"
+            },
+            "maxItems": 4096,
+            "type": "array"
+          },
+          "beta": {
+            "default": 1,
+            "maximum": 1000000,
+            "minimum": 0,
+            "type": "number"
+          },
+          "xi": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
           "xi",
           "M"
         ],
         "type": "object"
-      }
+      },
+      "op": "energy"
     },
     {
-      "op": "update",
       "description": "One retrieval update",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "M": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 4096,
+              "type": "array"
+            },
+            "maxItems": 4096,
+            "type": "array"
+          },
+          "beta": {
+            "default": 1,
+            "maximum": 1000000,
+            "minimum": 0,
+            "type": "number"
+          },
+          "xi": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
           "xi",
           "M"
         ],
         "type": "object"
-      }
+      },
+      "op": "update"
     },
     {
-      "op": "retrieve",
       "description": "Iterate update to convergence",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "M": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 4096,
+              "type": "array"
+            },
+            "maxItems": 4096,
+            "type": "array"
+          },
+          "beta": {
+            "default": 1,
+            "maximum": 1000000,
+            "minimum": 0,
+            "type": "number"
+          },
+          "steps": {
+            "default": 10,
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "tol": {
+            "default": 1e-06,
+            "maximum": 1000000,
+            "minimum": 0,
+            "type": "number"
+          },
+          "xi": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
           "xi",
           "M"
         ],
         "type": "object"
-      }
+      },
+      "op": "retrieve"
     },
     {
-      "op": "capacity",
       "description": "Capacity estimate exp(d/2)",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "d": {
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
         "required": [
           "d"
         ],
         "type": "object"
-      }
+      },
+      "op": "capacity"
     },
     {
-      "op": "attention",
       "description": "Attention as Hopfield",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "K": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 4096,
+              "type": "array"
+            },
+            "maxItems": 4096,
+            "type": "array"
+          },
+          "Q": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 4096,
+              "type": "array"
+            },
+            "maxItems": 4096,
+            "type": "array"
+          },
+          "V": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 4096,
+              "type": "array"
+            },
+            "maxItems": 4096,
+            "type": "array"
+          },
+          "beta": {
+            "maximum": 1000000,
+            "minimum": 0,
+            "type": "number"
+          }
+        },
         "required": [
           "Q",
           "K",
           "V"
         ],
         "type": "object"
-      }
+      },
+      "op": "attention"
     },
     {
-      "op": "store_patterns",
       "description": "Patterns plus supplied noise",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "noise": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 4096,
+              "type": "array"
+            },
+            "maxItems": 4096,
+            "type": "array"
+          },
+          "patterns": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 4096,
+              "type": "array"
+            },
+            "maxItems": 4096,
+            "type": "array"
+          }
+        },
         "required": [
           "patterns",
           "noise"
         ],
         "type": "object"
-      }
+      },
+      "op": "store_patterns"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference dense associative memory organelle (ALGOS dense_associative_memory.py port)",
+  "name": "dense-assoc",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

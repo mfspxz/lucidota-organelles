@@ -1,46 +1,128 @@
 {
- "authority": {
-  "declared_valence": "proven",
-  "granted_capabilities": [],
-  "mutation_class": "read_only",
-  "required_capability": null
- },
- "codon": "ba",
- "contracts": [
-  {
-   "description": "Fold reward updates into supplied policy state, return new policy",
-   "input_schema": {
-    "required": [
-     "updates"
-    ],
-    "type": "object"
-   },
-   "op": "update"
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
   },
-  {
-   "description": "LinUCB-lite/Thompson/epsilon-greedy action selection; seed int, policy/context optional",
-   "input_schema": {
-    "required": [
-     "actions"
-    ],
-    "type": "object"
-   },
-   "op": "select"
-  }
- ],
- "description": "Reference bandit router organelle (ALGOS bandit_router.py port)",
- "name": "bandit",
- "receipt_policy": {
-  "algorithm": "sha256",
-  "chain": true,
-  "content_addressed": true
- },
- "schema_version": "1",
- "transports": [
-  "native",
-  "unix_socket",
-  "mcp",
-  "rest"
- ],
- "version": "1.0.0"
+  "codon": "ba",
+  "contracts": [
+    {
+      "description": "Fold reward updates into supplied policy state, return new policy",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "policy": {
+            "additionalProperties": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "type": "object"
+          },
+          "updates": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "action_id": {
+                  "maxLength": 4096,
+                  "type": "string"
+                },
+                "reward": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "action_id",
+                "reward"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
+        "required": [
+          "updates"
+        ],
+        "type": "object"
+      },
+      "op": "update"
+    },
+    {
+      "description": "LinUCB-lite/Thompson/epsilon-greedy action selection; seed int, policy/context optional",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "actions": {
+            "items": {
+              "maxLength": 4096,
+              "type": "string"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "algorithm": {
+            "default": "linucb",
+            "enum": [
+              "linucb",
+              "epsilon_greedy",
+              "thompson"
+            ],
+            "type": "string"
+          },
+          "context": {
+            "additionalProperties": {
+              "type": "number"
+            },
+            "type": "object"
+          },
+          "epsilon": {
+            "default": 0.1,
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "policy": {
+            "additionalProperties": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "type": "object"
+          },
+          "seed": {
+            "default": 7,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "actions"
+        ],
+        "type": "object"
+      },
+      "op": "select"
+    }
+  ],
+  "description": "Reference bandit router organelle (ALGOS bandit_router.py port)",
+  "name": "bandit",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
+  },
+  "schema_version": "1",
+  "transports": [
+    "native",
+    "unix_socket",
+    "mcp",
+    "rest"
+  ],
+  "version": "1.0.0"
 }

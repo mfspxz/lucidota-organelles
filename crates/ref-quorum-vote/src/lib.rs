@@ -30,11 +30,17 @@ fn ballot_type(input: &Value) -> Result<&str, OrganelleError> {
         _ => Err(err("type must be \"verdict\" or \"answer\"")),
     }
 }
+fn invisible(c: char) -> bool {
+    // Wave113: bidi/invisible lookalikes passed the controls-only check.
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
+                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
+        )
+}
 fn unpadded_nonblank(s: &str, what: &str) -> Result<(), OrganelleError> {
-    if s.trim().is_empty()
-        || s != s.trim()
-        || s.chars().count() > 4096
-        || s.chars().any(|c| c.is_control())
+    if s.trim().is_empty() || s != s.trim() || s.chars().count() > 4096 || s.chars().any(invisible)
     {
         return Err(err(format!(
             "{what} must be non-blank and unpadded, <=4096 chars, no controls"
@@ -217,11 +223,22 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         .ok_or_else(|| err("vote.vote must be a string"))?;
                     if is_valid && btype == "verdict" {
                         unpadded_nonblank(vote, "vote.vote")?;
+                        // Wave113: a valid verdict outside the enum
+                        // could win a majority and be returned.
+                        if !matches!(vote, "AUTHORIZED" | "UNKNOWN" | "DENIED") {
+                            return Err(err("vote.vote must be AUTHORIZED, UNKNOWN, or DENIED"));
+                        }
                     }
                 }
                 if let Some(norm) = v.get("normalized") {
-                    if norm.as_str().is_none() {
-                        return Err(err("vote.normalized must be a string"));
+                    let norm = norm
+                        .as_str()
+                        .ok_or_else(|| err("vote.normalized must be a string"))?;
+                    // Wave113: padded normalized form clustered as a
+                    // distinct identity from its canonical form. Empty
+                    // stays a real cluster identity (pinned wave48).
+                    if !norm.is_empty() {
+                        unpadded_nonblank(norm, "vote.normalized")?;
                     }
                 }
                 if let Some(model) = v.get("model") {
@@ -388,8 +405,60 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             for key in ["executions", "receipts"] {
                 if let Some(v) = r.get(key) {
-                    if !v.is_array() {
-                        return Err(err(format!("response.{key} must be an array")));
+                    let a = v
+                        .as_array()
+                        .ok_or_else(|| err(format!("response.{key} must be an array")))?;
+                    // Wave113: echoed fields were untyped and these
+                    // arrays unbounded.
+                    if a.len() > 100_000 {
+                        return Err(err(format!("response.{key} exceeds 100000 entries")));
+                    }
+                    for e in a {
+                        if !e.is_object() {
+                            return Err(err(format!("response.{key} entries must be objects")));
+                        }
+                    }
+                }
+            }
+            if let Some(job) = r.get("job") {
+                let job = job
+                    .as_object()
+                    .ok_or_else(|| err("response.job must be an object"))?;
+                if let Some(state) = job.get("state") {
+                    let state = state
+                        .as_str()
+                        .ok_or_else(|| err("response.job.state must be a string"))?;
+                    unpadded_nonblank(state, "response.job.state")?;
+                }
+            }
+            if let Some(exs) = r["executions"].as_array() {
+                for ex in exs {
+                    if let Some(m) = ex.get("actual_model") {
+                        if !m.is_null() {
+                            let m = m.as_str().ok_or_else(|| {
+                                err("response.executions[].actual_model must be a string")
+                            })?;
+                            unpadded_nonblank(m, "actual_model")?;
+                        }
+                    }
+                }
+            }
+            if let Some(rcs) = r["receipts"].as_array() {
+                for rc in rcs {
+                    for key in ["result", "id", "decision"] {
+                        if let Some(v) = rc.get(key) {
+                            let v = v.as_str().ok_or_else(|| {
+                                err(format!("response.receipts[].{key} must be a string"))
+                            })?;
+                            if v.chars().count() > 1_000_000 {
+                                return Err(err(format!(
+                                    "response.receipts[].{key} exceeds 1000000 chars"
+                                )));
+                            }
+                            if key != "decision" {
+                                unpadded_nonblank(v, key)?;
+                            }
+                        }
                     }
                 }
             }
@@ -445,42 +514,42 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "slug".to_string(),
                 description: "Model slug".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["model"],"properties":{"model":{"type":"string"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["model"],"properties":{"model":{"type":"string","maxLength":1000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "extract_verdict".to_string(),
                 description: "Last AUTHORIZED/UNKNOWN/DENIED in tail".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["content"],"properties":{"content":{"type":"string"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["content"],"properties":{"content":{"type":"string","maxLength":1000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "normalize_answer".to_string(),
                 description: "Normalized answer clustering form".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["content"],"properties":{"content":{"type":"string"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["content"],"properties":{"content":{"type":"string","maxLength":1000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "tally".to_string(),
                 description: "Quorum tally for verdict/answer ballots".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["type","votes"],"properties":{"type":{"type":"string"},"votes":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["type","votes"],"properties":{"type":{"type":"string","enum":["verdict","answer"]},"votes":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["valid"],"properties":{"vote":{"type":"string","maxLength":4096},"valid":{"type":"boolean"},"normalized":{"type":"string","maxLength":4096},"model":{"type":"string","maxLength":4096}}}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "ballot".to_string(),
                 description: "Prompt, prompt hash, ballot id".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["type","text"],"properties":{"type":{"type":"string"},"text":{"type":"string"},"now_epoch":{"type":"integer"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["type","text"],"properties":{"type":{"type":"string","enum":["verdict","answer"]},"text":{"type":"string","maxLength":1000000},"now_epoch":{"type":"integer","default":0}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "job_spec".to_string(),
                 description: "Exchange job spec for one voter".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["ballot_id","voter","prompt"],"properties":{"ballot_id":{"type":"string"},"voter":{"type":"string"},"prompt":{"type":"string"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["ballot_id","voter","prompt"],"properties":{"ballot_id":{"type":"string","maxLength":4096},"voter":{"type":"string","maxLength":4096},"prompt":{"type":"string","maxLength":1000000}}}),
                 mutation_class: None,
                 required_capability: None,
             },

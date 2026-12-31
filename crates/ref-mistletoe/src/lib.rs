@@ -137,8 +137,17 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
 fn padded(s: &str) -> bool {
     s.trim() != s
 }
+fn invisible(c: char) -> bool {
+    // Wave113: bidi/invisible lookalikes passed the controls-only check.
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
+                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
+        )
+}
 fn cap_str(s: &str, what: &str) -> Result<(), OrganelleError> {
-    if s.chars().count() > 4096 || s.chars().any(|c| c.is_control()) {
+    if s.chars().count() > 4096 || s.chars().any(invisible) {
         return Err(err(format!("{what} exceeds 4096 chars or has controls")));
     }
     Ok(())
@@ -270,6 +279,16 @@ fn degree(nodes: &[String], adj: &BTreeMap<String, Vec<String>>) -> Vec<(String,
     out
 }
 fn components(nodes: &[String], adj: &BTreeMap<String, Vec<String>>) -> Vec<Vec<String>> {
+    // Wave113: directed BFS made the partition depend on node order
+    // (b before a split an a-b edge); components are undirected.
+    let mut und: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (k, nbrs) in adj {
+        for n in nbrs {
+            und.entry(k.clone()).or_default().push(n.clone());
+            und.entry(n.clone()).or_default().push(k.clone());
+        }
+    }
+    let adj = &und;
     let mut visited: std::collections::BTreeSet<String> = Default::default();
     let mut comps = Vec::new();
     for start in nodes {
@@ -388,7 +407,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     {"connected_components": components(&nodes, &adj)}));
             }
             let edge_total: usize = adj.values().map(|a| a.len()).sum();
-            if (iterations as usize).saturating_mul(nodes.len() + edge_total) > 10_000_000 {
+            // Wave113: each iteration clones every id into a fresh
+            // BTreeMap; the cap counted nodes+edges only.
+            let id_chars: usize = nodes.iter().map(|n| n.chars().count()).sum();
+            if (iterations as usize).saturating_mul(nodes.len() + edge_total + id_chars)
+                > 10_000_000
+            {
                 return Err(err("pagerank work exceeds 10000000"));
             }
             let pr = pagerank(&nodes, &adj, damping, iterations, tolerance);
@@ -445,28 +469,28 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "pagerank".to_string(),
                 description: "Mistletoe PageRank variant".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["nodes","adj"],"properties":{"nodes":{"type":"array","maxItems":100000},"adj":{"type":"object"},"damping":{"type":"number","minimum":0,"maximum":1},"iterations":{"type":"integer","minimum":0,"maximum":10000},"tolerance":{"type":"number","minimum":0}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["nodes","adj"],"properties":{"nodes":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}},"adj":{"type":"object","additionalProperties":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}}},"damping":{"type":"number","minimum":0,"maximum":1,"default":0.85},"iterations":{"type":"integer","minimum":0,"maximum":10000,"default":100},"tolerance":{"type":"number","minimum":0,"default":1e-6}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "degree".to_string(),
                 description: "Degree centrality".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["nodes","adj"],"properties":{"nodes":{"type":"array","maxItems":100000},"adj":{"type":"object"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["nodes","adj"],"properties":{"nodes":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}},"adj":{"type":"object","additionalProperties":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "components".to_string(),
                 description: "Connected components".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["nodes","adj"],"properties":{"nodes":{"type":"array","maxItems":100000},"adj":{"type":"object"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["nodes","adj"],"properties":{"nodes":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}},"adj":{"type":"object","additionalProperties":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "scores".to_string(),
                 description: "run_mistletoe_scores composition, graph supplied".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["nodes","adj"],"properties":{"nodes":{"type":"array","maxItems":100000},"adj":{"type":"object"},"damping":{"type":"number","minimum":0,"maximum":1},"iterations":{"type":"integer","minimum":0,"maximum":10000},"tolerance":{"type":"number","minimum":0},"generated_at":{"type":"string","maxLength":4096},"source":{"type":"string","maxLength":4096},"edge_count":{"type":"integer","minimum":0}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["nodes","adj"],"properties":{"nodes":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}},"adj":{"type":"object","additionalProperties":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}}},"damping":{"type":"number","minimum":0,"maximum":1,"default":0.85},"iterations":{"type":"integer","minimum":0,"maximum":10000,"default":100},"tolerance":{"type":"number","minimum":0,"default":1e-6},"generated_at":{"type":"string","maxLength":4096},"source":{"type":"string","maxLength":4096,"default":"supplied"},"edge_count":{"type":"integer","minimum":0}}}),
                 mutation_class: None,
                 required_capability: None,
             },

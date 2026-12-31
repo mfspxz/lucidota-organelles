@@ -159,6 +159,27 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
+fn sum_ascending(mut terms: Vec<f64>) -> f64 {
+    // Wave113: input-order summation lost small genuine terms after a
+    // huge one (KL term 2^55 then 100 terms of 1).
+    terms.sort_by(|a, b| a.abs().partial_cmp(&b.abs()).unwrap());
+    terms.iter().sum()
+}
+fn scaled_dot(a: &[f64], b: &[f64]) -> f64 {
+    // Wave113: termwise overflow gave inf + -inf = NaN although the
+    // dot is finite (A row [1e308,1e308], mu [1,-1] -> 0).
+    let terms: Vec<f64> = a.iter().zip(b).map(|(x, y)| x * y).collect();
+    if terms.iter().all(|t| t.is_finite()) {
+        return sum_ascending(terms);
+    }
+    let sa = a.iter().map(|x| x.abs()).fold(0.0f64, f64::max);
+    let sb = b.iter().map(|x| x.abs()).fold(0.0f64, f64::max);
+    if sa == 0.0 || sb == 0.0 {
+        return 0.0;
+    }
+    let scaled = sum_ascending(a.iter().zip(b).map(|(x, y)| (x / sa) * (y / sb)).collect());
+    (scaled * sa) * sb
+}
 fn ssim(x: &[f64], y: &[f64], dynamic_range: f64, k1: f64, k2: f64) -> Result<f64, OrganelleError> {
     if x.len() != y.len() {
         return Err(err("samples must have equal length"));
@@ -197,22 +218,24 @@ fn kl(mu_q: &[f64], sigma_q: &[f64], mu_p: &[f64], sigma_p: &[f64]) -> Result<f6
         return Err(err("Standard deviations must be strictly positive."));
     }
     finite(
-        (0..mu_q.len())
-            .map(|i| {
-                let direct = (sigma_p[i] / sigma_q[i]).ln()
-                    + (sigma_q[i].powi(2) + (mu_q[i] - mu_p[i]).powi(2))
-                        / (2.0 * sigma_p[i].powi(2))
-                    - 0.5;
-                if direct.is_finite() {
-                    direct
-                } else {
-                    // sigma^2 overflowed/underflowed although KL is finite.
-                    let ratio = sigma_q[i] / sigma_p[i];
-                    let d = mu_q[i] / sigma_p[i] - mu_p[i] / sigma_p[i];
-                    sigma_p[i].ln() - sigma_q[i].ln() + 0.5 * (ratio * ratio + d * d) - 0.5
-                }
-            })
-            .sum(),
+        sum_ascending(
+            (0..mu_q.len())
+                .map(|i| {
+                    let direct = (sigma_p[i] / sigma_q[i]).ln()
+                        + (sigma_q[i].powi(2) + (mu_q[i] - mu_p[i]).powi(2))
+                            / (2.0 * sigma_p[i].powi(2))
+                        - 0.5;
+                    if direct.is_finite() {
+                        direct
+                    } else {
+                        // sigma^2 overflowed/underflowed although KL is finite.
+                        let ratio = sigma_q[i] / sigma_p[i];
+                        let d = mu_q[i] / sigma_p[i] - mu_p[i] / sigma_p[i];
+                        sigma_p[i].ln() - sigma_q[i].ln() + 0.5 * (ratio * ratio + d * d) - 0.5
+                    }
+                })
+                .collect(),
+        ),
         "kl",
     )
 }
@@ -231,19 +254,21 @@ fn free_energy(
         return Err(err("obs, sigma_obs, mu_q must have equal length"));
     }
     let recon = 0.5
-        * (0..obs.len())
-            .map(|i| {
-                let direct = (obs[i] - mu_q[i]).powi(2) / sigma_obs[i].powi(2)
-                    + (2.0 * std::f64::consts::PI * sigma_obs[i].powi(2)).ln();
-                if direct.is_finite() {
-                    direct
-                } else {
-                    // sigma_obs^2 overflowed/underflowed although finite.
-                    let r = obs[i] / sigma_obs[i] - mu_q[i] / sigma_obs[i];
-                    r * r + (2.0 * std::f64::consts::PI).ln() + 2.0 * sigma_obs[i].ln()
-                }
-            })
-            .sum::<f64>();
+        * sum_ascending(
+            (0..obs.len())
+                .map(|i| {
+                    let direct = (obs[i] - mu_q[i]).powi(2) / sigma_obs[i].powi(2)
+                        + (2.0 * std::f64::consts::PI * sigma_obs[i].powi(2)).ln();
+                    if direct.is_finite() {
+                        direct
+                    } else {
+                        // sigma_obs^2 overflowed/underflowed although finite.
+                        let r = obs[i] / sigma_obs[i] - mu_q[i] / sigma_obs[i];
+                        r * r + (2.0 * std::f64::consts::PI).ln() + 2.0 * sigma_obs[i].ln()
+                    }
+                })
+                .collect(),
+        );
     finite(kl(mu_q, sigma_q, mu_p, sigma_p)? + recon, "free_energy")
 }
 fn belief_update(
@@ -265,20 +290,17 @@ fn belief_update(
     if a.len() != obs.len() || a.iter().any(|r| r.len() != mu_q.len()) {
         return Err(err("A shape incompatible with obs and mu_q."));
     }
-    let pred = matvec(a, mu_q);
+    // Wave113: scaled_dot for pred; sequential quotient because
+    // sigma_obs^2 under/overflowed although the quotient is finite.
+    let pred: Vec<f64> = a.iter().map(|row| scaled_dot(row, mu_q)).collect();
     let weighted: Vec<f64> = obs
         .iter()
         .zip(&pred)
         .zip(sigma_obs)
-        .map(|((o, p), s)| (o - p) / s.powi(2))
+        .map(|((o, p), s)| (o / s - p / s) / s)
         .collect();
     let grad: Vec<f64> = (0..mu_q.len())
-        .map(|j| {
-            -a.iter()
-                .zip(&weighted)
-                .map(|(row, w)| row[j] * w)
-                .sum::<f64>()
-        })
+        .map(|j| -sum_ascending(a.iter().zip(&weighted).map(|(row, w)| row[j] * w).collect()))
         .collect();
     mu_q.iter()
         .zip(&grad)
@@ -318,14 +340,18 @@ fn hybrid(
     // Passthrough budget on borrowed route (keys + string values,
     // recursive) before cloning/echoing it.
     fn char_budget(v: &Value) -> usize {
+        // Wave113: chars only let a 2M-node numeric array through to
+        // be cloned and echoed; count every node too.
         match v {
-            Value::String(s) => s.chars().count(),
-            Value::Array(a) => a.iter().map(char_budget).sum(),
-            Value::Object(o) => o
-                .iter()
-                .map(|(k, val)| k.chars().count() + char_budget(val))
-                .sum(),
-            _ => 0,
+            Value::String(s) => 1 + s.chars().count(),
+            Value::Array(a) => 1 + a.iter().map(char_budget).sum::<usize>(),
+            Value::Object(o) => {
+                1 + o
+                    .iter()
+                    .map(|(k, val)| k.chars().count() + char_budget(val))
+                    .sum::<usize>()
+            }
+            _ => 1,
         }
     }
     if char_budget(route_in) > 1_000_000 {
@@ -451,28 +477,28 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "ssim".to_string(),
                 description: "1-D SSIM".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x", "y"],"properties":{"x":{"type":"array","maxItems":100000},"y":{"type":"array","maxItems":100000},"dynamic_range":{"type":"number"},"k1":{"type":"number"},"k2":{"type":"number"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x", "y"],"properties":{"x":{"type":"array","maxItems":100000,"items":{"type":"number"}},"y":{"type":"array","maxItems":100000,"items":{"type":"number"}},"dynamic_range":{"type":"number","minimum":0,"default":255},"k1":{"type":"number","minimum":0,"default":0.01},"k2":{"type":"number","minimum":0,"default":0.03}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "kl".to_string(),
                 description: "Gaussian KL summed".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["mu_q", "sigma_q", "mu_p", "sigma_p"],"properties":{"mu_q":{"type":"array","maxItems":100000},"sigma_q":{"type":"array","maxItems":100000},"mu_p":{"type":"array","maxItems":100000},"sigma_p":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["mu_q", "sigma_q", "mu_p", "sigma_p"],"properties":{"mu_q":{"type":"array","maxItems":100000,"items":{"type":"number"}},"sigma_q":{"type":"array","maxItems":100000,"items":{"type":"number"}},"mu_p":{"type":"array","maxItems":100000,"items":{"type":"number"}},"sigma_p":{"type":"array","maxItems":100000,"items":{"type":"number"}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "free_energy".to_string(),
                 description: "Gaussian variational free energy".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["mu_q", "sigma_q", "mu_p", "sigma_p", "obs", "sigma_obs"],"properties":{"mu_q":{"type":"array","maxItems":100000},"sigma_q":{"type":"array","maxItems":100000},"mu_p":{"type":"array","maxItems":100000},"sigma_p":{"type":"array","maxItems":100000},"obs":{"type":"array","maxItems":100000},"sigma_obs":{"type":"array","maxItems":100000}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["mu_q", "sigma_q", "mu_p", "sigma_p", "obs", "sigma_obs"],"properties":{"mu_q":{"type":"array","maxItems":100000,"items":{"type":"number"}},"sigma_q":{"type":"array","maxItems":100000,"items":{"type":"number"}},"mu_p":{"type":"array","maxItems":100000,"items":{"type":"number"}},"sigma_p":{"type":"array","maxItems":100000,"items":{"type":"number"}},"obs":{"type":"array","maxItems":100000,"items":{"type":"number"}},"sigma_obs":{"type":"array","maxItems":100000,"items":{"type":"number"}}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "belief_update".to_string(),
                 description: "One perception gradient step".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["mu_q", "obs", "A", "sigma_obs"],"properties":{"mu_q":{"type":"array","maxItems":100000},"obs":{"type":"array","maxItems":100000},"A":{"type":"array","maxItems":100000},"sigma_obs":{"type":"array","maxItems":100000},"eta":{"type":"number"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["mu_q", "obs", "A", "sigma_obs"],"properties":{"mu_q":{"type":"array","maxItems":100000,"items":{"type":"number"}},"obs":{"type":"array","maxItems":100000,"items":{"type":"number"}},"A":{"type":"array","maxItems":100000,"items":{"type":"array","maxItems":100000,"items":{"type":"number"}}},"sigma_obs":{"type":"array","maxItems":100000,"items":{"type":"number"}},"eta":{"type":"number","default":0.1}}}),
                 mutation_class: None,
                 required_capability: None,
             },
@@ -486,14 +512,14 @@ pub fn manifest() -> OrganelleManifest {
             Contract {
                 op: "refine".to_string(),
                 description: "Hybrid + belief refine (route supplied)".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["packet", "route"],"properties":{"packet":{"type":"object"},"route":{"type":"object"},"eta":{"type":"number"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["packet", "route"],"properties":{"packet":{"type":"object"},"route":{"type":"object"},"eta":{"type":"number","default":0.05}}}),
                 mutation_class: None,
                 required_capability: None,
             },
             Contract {
                 op: "evaluate".to_string(),
                 description: "Similarity + FE + refined FE (route supplied)".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["packet", "route"],"properties":{"packet":{"type":"object"},"route":{"type":"object"},"eta":{"type":"number"}}}),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["packet", "route"],"properties":{"packet":{"type":"object"},"route":{"type":"object"},"eta":{"type":"number","default":0.05}}}),
                 mutation_class: None,
                 required_capability: None,
             },

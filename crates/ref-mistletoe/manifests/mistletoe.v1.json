@@ -1,78 +1,215 @@
 {
-  "schema_version": "1",
-  "name": "mistletoe",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "mi",
-  "version": "1.0.0",
-  "description": "Reference mistletoe graph organelle (ALGOS mistletoe_graph.py port)",
   "contracts": [
     {
-      "op": "pagerank",
       "description": "Mistletoe PageRank variant",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "adj": {
+            "additionalProperties": {
+              "items": {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "maxItems": 100000,
+              "type": "array"
+            },
+            "type": "object"
+          },
+          "damping": {
+            "default": 0.85,
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "iterations": {
+            "default": 100,
+            "maximum": 10000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "nodes": {
+            "items": {
+              "maxLength": 4096,
+              "type": "string"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "tolerance": {
+            "default": 1e-06,
+            "minimum": 0,
+            "type": "number"
+          }
+        },
         "required": [
           "nodes",
           "adj"
         ],
         "type": "object"
-      }
+      },
+      "op": "pagerank"
     },
     {
-      "op": "degree",
       "description": "Degree centrality",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "adj": {
+            "additionalProperties": {
+              "items": {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "maxItems": 100000,
+              "type": "array"
+            },
+            "type": "object"
+          },
+          "nodes": {
+            "items": {
+              "maxLength": 4096,
+              "type": "string"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
           "nodes",
           "adj"
         ],
         "type": "object"
-      }
+      },
+      "op": "degree"
     },
     {
-      "op": "components",
       "description": "Connected components",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "adj": {
+            "additionalProperties": {
+              "items": {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "maxItems": 100000,
+              "type": "array"
+            },
+            "type": "object"
+          },
+          "nodes": {
+            "items": {
+              "maxLength": 4096,
+              "type": "string"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
           "nodes",
           "adj"
         ],
         "type": "object"
-      }
+      },
+      "op": "components"
     },
     {
-      "op": "scores",
       "description": "run_mistletoe_scores composition, graph supplied",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "adj": {
+            "additionalProperties": {
+              "items": {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "maxItems": 100000,
+              "type": "array"
+            },
+            "type": "object"
+          },
+          "damping": {
+            "default": 0.85,
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "edge_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "generated_at": {
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "iterations": {
+            "default": 100,
+            "maximum": 10000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "nodes": {
+            "items": {
+              "maxLength": 4096,
+              "type": "string"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "source": {
+            "default": "supplied",
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "tolerance": {
+            "default": 1e-06,
+            "minimum": 0,
+            "type": "number"
+          }
+        },
         "required": [
           "nodes",
           "adj"
         ],
         "type": "object"
-      }
+      },
+      "op": "scores"
     },
     {
-      "op": "load",
       "description": "psql loaders (rejected)",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {},
         "required": [],
         "type": "object"
-      }
+      },
+      "op": "load"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference mistletoe graph organelle (ALGOS mistletoe_graph.py port)",
+  "name": "mistletoe",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

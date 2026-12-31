@@ -1,102 +1,202 @@
 {
-  "schema_version": "1",
-  "name": "quorum-vote",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "qv",
-  "version": "1.0.0",
-  "description": "Reference Exchange quorum ballot tally (exchange/voting/vote.py port)",
   "contracts": [
     {
-      "op": "slug",
       "description": "Model slug",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "model": {
+            "maxLength": 1000000,
+            "type": "string"
+          }
+        },
         "required": [
           "model"
         ],
         "type": "object"
-      }
+      },
+      "op": "slug"
     },
     {
-      "op": "extract_verdict",
       "description": "Last AUTHORIZED/UNKNOWN/DENIED in tail",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "content": {
+            "maxLength": 1000000,
+            "type": "string"
+          }
+        },
         "required": [
           "content"
         ],
         "type": "object"
-      }
+      },
+      "op": "extract_verdict"
     },
     {
-      "op": "normalize_answer",
       "description": "Normalized answer clustering form",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "content": {
+            "maxLength": 1000000,
+            "type": "string"
+          }
+        },
         "required": [
           "content"
         ],
         "type": "object"
-      }
+      },
+      "op": "normalize_answer"
     },
     {
-      "op": "tally",
       "description": "Quorum tally for verdict/answer ballots",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "type": {
+            "enum": [
+              "verdict",
+              "answer"
+            ],
+            "type": "string"
+          },
+          "votes": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "model": {
+                  "maxLength": 4096,
+                  "type": "string"
+                },
+                "normalized": {
+                  "maxLength": 4096,
+                  "type": "string"
+                },
+                "valid": {
+                  "type": "boolean"
+                },
+                "vote": {
+                  "maxLength": 4096,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "valid"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
           "type",
           "votes"
         ],
         "type": "object"
-      }
+      },
+      "op": "tally"
     },
     {
-      "op": "ballot",
       "description": "Prompt, prompt hash, ballot id",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "now_epoch": {
+            "default": 0,
+            "type": "integer"
+          },
+          "text": {
+            "maxLength": 1000000,
+            "type": "string"
+          },
+          "type": {
+            "enum": [
+              "verdict",
+              "answer"
+            ],
+            "type": "string"
+          }
+        },
         "required": [
           "type",
-          "text",
-          "now_epoch"
+          "text"
         ],
         "type": "object"
-      }
+      },
+      "op": "ballot"
     },
     {
-      "op": "job_spec",
       "description": "Exchange job spec for one voter",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "ballot_id": {
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "prompt": {
+            "maxLength": 1000000,
+            "type": "string"
+          },
+          "voter": {
+            "maxLength": 4096,
+            "type": "string"
+          }
+        },
         "required": [
           "ballot_id",
           "voter",
           "prompt"
         ],
         "type": "object"
-      }
+      },
+      "op": "job_spec"
     },
     {
-      "op": "job_output",
       "description": "Parse Exchange job response",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "response": {
+            "type": "object"
+          },
+          "status": {
+            "type": "integer"
+          }
+        },
         "required": [
           "response",
           "status"
         ],
         "type": "object"
-      }
+      },
+      "op": "job_output"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference Exchange quorum ballot tally (exchange/voting/vote.py port)",
+  "name": "quorum-vote",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

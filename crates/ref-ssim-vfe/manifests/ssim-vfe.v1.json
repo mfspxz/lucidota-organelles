@@ -1,25 +1,89 @@
 {
-  "schema_version": "1",
-  "name": "ssim-vfe",
+  "authority": {
+    "declared_valence": "proven",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
   "codon": "sv",
-  "version": "1.0.0",
-  "description": "Reference SSIM-VFE hybrid organelle (ALGOS ssim_vfe.py port)",
   "contracts": [
     {
-      "op": "ssim",
       "description": "1-D SSIM",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "dynamic_range": {
+            "default": 255,
+            "minimum": 0,
+            "type": "number"
+          },
+          "k1": {
+            "default": 0.01,
+            "minimum": 0,
+            "type": "number"
+          },
+          "k2": {
+            "default": 0.03,
+            "minimum": 0,
+            "type": "number"
+          },
+          "x": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "y": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
           "x",
           "y"
         ],
         "type": "object"
-      }
+      },
+      "op": "ssim"
     },
     {
-      "op": "kl",
       "description": "Gaussian KL summed",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "mu_p": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "mu_q": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "sigma_p": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "sigma_q": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
           "mu_q",
           "sigma_q",
@@ -27,12 +91,57 @@
           "sigma_p"
         ],
         "type": "object"
-      }
+      },
+      "op": "kl"
     },
     {
-      "op": "free_energy",
       "description": "Gaussian variational free energy",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "mu_p": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "mu_q": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "obs": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "sigma_obs": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "sigma_p": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "sigma_q": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
           "mu_q",
           "sigma_q",
@@ -42,12 +151,51 @@
           "sigma_obs"
         ],
         "type": "object"
-      }
+      },
+      "op": "free_energy"
     },
     {
-      "op": "belief_update",
       "description": "One perception gradient step",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "A": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 100000,
+              "type": "array"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "eta": {
+            "default": 0.1,
+            "type": "number"
+          },
+          "mu_q": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "obs": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          },
+          "sigma_obs": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 100000,
+            "type": "array"
+          }
+        },
         "required": [
           "mu_q",
           "obs",
@@ -55,57 +203,91 @@
           "sigma_obs"
         ],
         "type": "object"
-      }
+      },
+      "op": "belief_update"
     },
     {
-      "op": "hybrid",
       "description": "Route packet + SSIM + free energy (route supplied)",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "packet": {
+            "type": "object"
+          },
+          "route": {
+            "type": "object"
+          }
+        },
         "required": [
           "packet",
           "route"
         ],
         "type": "object"
-      }
+      },
+      "op": "hybrid"
     },
     {
-      "op": "refine",
       "description": "Hybrid + belief refine (route supplied)",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "eta": {
+            "default": 0.05,
+            "type": "number"
+          },
+          "packet": {
+            "type": "object"
+          },
+          "route": {
+            "type": "object"
+          }
+        },
         "required": [
           "packet",
           "route"
         ],
         "type": "object"
-      }
+      },
+      "op": "refine"
     },
     {
-      "op": "evaluate",
       "description": "Similarity + FE + refined FE (route supplied)",
       "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "eta": {
+            "default": 0.05,
+            "type": "number"
+          },
+          "packet": {
+            "type": "object"
+          },
+          "route": {
+            "type": "object"
+          }
+        },
         "required": [
           "packet",
           "route"
         ],
         "type": "object"
-      }
+      },
+      "op": "evaluate"
     }
   ],
-  "authority": {
-    "mutation_class": "read_only",
-    "declared_valence": "proven",
-    "required_capability": null,
-    "granted_capabilities": []
+  "description": "Reference SSIM-VFE hybrid organelle (ALGOS ssim_vfe.py port)",
+  "name": "ssim-vfe",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
   },
+  "schema_version": "1",
   "transports": [
     "native",
     "unix_socket",
     "mcp",
     "rest"
   ],
-  "receipt_policy": {
-    "content_addressed": true,
-    "algorithm": "sha256",
-    "chain": true
-  }
+  "version": "1.0.0"
 }

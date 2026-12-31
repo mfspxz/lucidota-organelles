@@ -117,10 +117,17 @@ impl PyRandom {
         y
     }
     pub fn getrandbits(&mut self, k: u32) -> u64 {
-        if k <= 32 {
+        // Wave113: k=0 shifted a u32 by 32 (panic in debug) and
+        // k in 33..64 returned a full 64-bit value.
+        if k == 0 {
+            0
+        } else if k <= 32 {
             (self.genrand_uint32() >> (32 - k)) as u64
-        } else {
+        } else if k >= 64 {
             ((self.genrand_uint32() as u64) << 32) | self.genrand_uint32() as u64
+        } else {
+            let hi = (self.genrand_uint32() >> (64 - k)) as u64;
+            (hi << 32) | self.genrand_uint32() as u64
         }
     }
     pub fn random(&mut self) -> f64 {
@@ -241,11 +248,17 @@ fn nz(x: f64) -> f64 {
     }
 }
 
+fn invisible(c: char) -> bool {
+    // Wave113: bidi/invisible lookalikes passed the controls-only check.
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
+                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
+        )
+}
 fn unpadded(s: &str, what: &str) -> Result<(), OrganelleError> {
-    if s.trim().is_empty()
-        || s.trim() != s
-        || s.chars().count() > 4096
-        || s.chars().any(|c| c.is_control())
+    if s.trim().is_empty() || s.trim() != s || s.chars().count() > 4096 || s.chars().any(invisible)
     {
         return Err(err(format!(
             "{what} must be non-blank unpadded, <=4096 chars, no controls"
@@ -321,6 +334,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if updates.len() > 100_000 {
                 return Err(err("updates exceed 100000 entries"));
             }
+            // Wave113: no total identity budget over updates.
+            if updates
+                .iter()
+                .filter_map(|u| u["action_id"].as_str())
+                .map(|a| a.chars().count())
+                .sum::<usize>()
+                > 1_000_000
+            {
+                return Err(err("updates identity chars exceed 1000000"));
+            }
             for u in updates {
                 check_fields(u, &["action_id", "reward"])?;
                 let action = u["action_id"]
@@ -331,6 +354,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .filter(|x| x.is_finite())
                     .ok_or_else(|| err("reward required (finite number)"))?;
                 let s = policy.entry(action.to_string()).or_insert([0.0, 0.0]);
+                // Wave113: n past 1e9 produced a policy its own input
+                // validation rejects on re-entry.
+                if s[1] >= 1_000_000_000.0 {
+                    return Err(err("policy n exceeds 1000000000"));
+                }
                 let total = nz(s[0] + nz(r));
                 if !total.is_finite() {
                     return Err(err("policy total_reward overflow"));
@@ -500,8 +528,8 @@ pub fn manifest() -> OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "bandit".to_string(), codon: "ba".to_string(),
         version: "1.0.0".to_string(), description: "Reference bandit router organelle (ALGOS bandit_router.py port)".to_string(),
-        contracts: vec![Contract { op: "update".to_string(), description: "Fold reward updates into supplied policy state, return new policy".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["updates"],"properties":{"policy":{"type":"object"},"updates":{"type":"array","maxItems":100000}}}), mutation_class: None, required_capability: None },
-Contract { op: "select".to_string(), description: "LinUCB-lite/Thompson/epsilon-greedy action selection; seed int, policy/context optional".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["actions"],"properties":{"policy":{"type":"object"},"actions":{"type":"array","maxItems":100000},"algorithm":{"type":"string"},"epsilon":{"type":"number"},"seed":{"type":"integer"},"context":{"type":"object"}}}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "update".to_string(), description: "Fold reward updates into supplied policy state, return new policy".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["updates"],"properties":{"policy":{"type":"object","additionalProperties":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}}},"updates":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["action_id","reward"],"properties":{"action_id":{"type":"string","maxLength":4096},"reward":{"type":"number"}}}}}}), mutation_class: None, required_capability: None },
+Contract { op: "select".to_string(), description: "LinUCB-lite/Thompson/epsilon-greedy action selection; seed int, policy/context optional".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["actions"],"properties":{"policy":{"type":"object","additionalProperties":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}}},"actions":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}},"algorithm":{"type":"string","enum":["linucb","epsilon_greedy","thompson"],"default":"linucb"},"epsilon":{"type":"number","minimum":0,"maximum":1,"default":0.1},"seed":{"type":"integer","default":7},"context":{"type":"object","additionalProperties":{"type":"number"}}}}), mutation_class: None, required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly,
             declared_valence: Valence::Proven, required_capability: None,
             granted_capabilities: vec![] },

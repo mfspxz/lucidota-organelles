@@ -65,6 +65,15 @@ impl Graph {
     }
 }
 
+fn invisible(c: char) -> bool {
+    // Wave113: bidi/invisible lookalikes passed the controls-only check.
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
+                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
+        )
+}
 fn exact(v: &Value) -> Option<f64> {
     // Integer magnitude compared before f64 conversion: integers beyond
     // 2^53 would silently round through as_f64.
@@ -135,7 +144,7 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
                 if s.trim().is_empty()
                     || s.trim() != s
                     || s.chars().count() > 4096
-                    || s.chars().any(|c| c.is_control())
+                    || s.chars().any(invisible)
                     || !seen.insert(s.to_string())
                 {
                     return Err(err(
@@ -181,7 +190,7 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
                 if s.trim().is_empty()
                     || s.trim() != s
                     || s.chars().count() > 4096
-                    || s.chars().any(|c| c.is_control())
+                    || s.chars().any(invisible)
                     || !seen.insert(s.to_string())
                 {
                     return Err(err(
@@ -193,6 +202,13 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
             out
         }
     };
+    // Wave113: node_types beyond the supplied type_names silently
+    // named "?" (only when both are supplied; absent type_names keeps
+    // the pinned default).
+    if input.get("type_names").is_some() && types.iter().any(|t| (*t as usize) >= type_names.len())
+    {
+        return Err(err("node_types entries must index type_names"));
+    }
     let edge_arr = input["edges"]
         .as_array()
         .ok_or_else(|| err("edges required"))?;
@@ -358,13 +374,16 @@ pub fn rk_sample_size(n_nodes: usize, epsilon: f64, delta: f64) -> usize {
 fn brandes_from_source(g: &Graph, s: usize, scores: &mut [f64]) {
     let n = g.n_nodes();
     let mut dist = vec![-1i64; n];
-    let mut sigma = vec![0f64; n];
+    // Wave113: path counts double per layer in layered graphs and
+    // sigma overflowed to inf (~1024 layers), zeroing dependency
+    // propagation. Track log-sigma; ratios exp(log_v - log_w) <= 1.
+    let mut log_sigma = vec![f64::NEG_INFINITY; n];
     let mut pred: Vec<Vec<u32>> = vec![Vec::new(); n];
     let mut stack: Vec<u32> = Vec::new();
     let mut queue: std::collections::VecDeque<u32> = std::collections::VecDeque::new();
 
     dist[s] = 0;
-    sigma[s] = 1.0;
+    log_sigma[s] = 0.0;
     queue.push_back(s as u32);
     while let Some(v) = queue.pop_front() {
         stack.push(v);
@@ -376,7 +395,17 @@ fn brandes_from_source(g: &Graph, s: usize, scores: &mut [f64]) {
                 queue.push_back(w);
             }
             if dist[wi] == dv + 1 {
-                sigma[wi] += sigma[v as usize];
+                let lv = log_sigma[v as usize];
+                log_sigma[wi] = if log_sigma[wi] == f64::NEG_INFINITY {
+                    lv
+                } else {
+                    let (hi, lo) = if log_sigma[wi] > lv {
+                        (log_sigma[wi], lv)
+                    } else {
+                        (lv, log_sigma[wi])
+                    };
+                    hi + (lo - hi).exp().ln_1p()
+                };
                 pred[wi].push(v);
             }
         }
@@ -384,9 +413,8 @@ fn brandes_from_source(g: &Graph, s: usize, scores: &mut [f64]) {
     let mut delta = vec![0f64; n];
     while let Some(w) = stack.pop() {
         let wi = w as usize;
-        let coeff = (1.0 + delta[wi]) / sigma[wi];
         for &v in &pred[wi] {
-            delta[v as usize] += sigma[v as usize] * coeff;
+            delta[v as usize] += (log_sigma[v as usize] - log_sigma[wi]).exp() * (1.0 + delta[wi]);
         }
         if wi != s {
             scores[wi] += delta[wi];
@@ -503,7 +531,7 @@ pub fn manifest() -> OrganelleManifest {
             op: "betweenness".to_string(),
             description: "RK-sampled Brandes betweenness, undirected; epsilon/delta/seed optional"
                 .to_string(),
-            input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n","edges"],"properties":{"n":{"type":"integer"},"edges":{"type":"array","maxItems":100000},"node_types":{"type":"array","maxItems":1000000},"node_ids":{"type":"array","maxItems":1000000},"type_names":{"type":"array","maxItems":100000},"epsilon":{"type":"number"},"delta":{"type":"number"},"seed":{"type":"integer"}}}),
+            input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["n","edges"],"properties":{"n":{"type":"integer","minimum":0,"maximum":1000000},"edges":{"type":"array","maxItems":100000,"items":{"type":"array","minItems":2,"maxItems":3,"items":{"type":"integer","minimum":0}}},"node_types":{"type":"array","maxItems":1000000,"items":{"type":"integer","minimum":0,"maximum":255}},"node_ids":{"type":"array","maxItems":1000000,"items":{"type":"string","maxLength":4096}},"type_names":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}},"epsilon":{"type":"number","minimum":0,"default":0.1},"delta":{"type":"number","minimum":0,"maximum":1,"default":0.1},"seed":{"type":"integer","minimum":0,"default":24301}}}),
             mutation_class: None,
             required_capability: None,
         }],
