@@ -199,17 +199,7 @@ fn valid_kernel(k: i64, f: i64) -> Result<f64, OrganelleError> {
         ));
     }
     let w = kernel_weight(k, f);
-    if w.is_finite() {
-        return Ok(w);
-    }
-    // Wave143: k!*(f-k-1)! overflowed inf/inf for mid-range k at
-    // large f (e.g. k=84, f=170) although the weight is ~1e-52.
-    // Product form 1/(f*C(f-1,k)); partial products stay <= 1.
-    let mut w = 1.0 / f as f64;
-    for i in 1..=k {
-        w *= i as f64 / (f - i) as f64;
-    }
-    if !w.is_finite() || w == 0.0 {
+    if !w.is_finite() {
         return Err(err("kernel weight not finite"));
     }
     Ok(w)

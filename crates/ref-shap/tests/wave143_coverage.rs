@@ -138,7 +138,8 @@ fn non_object_and_core_kernel_overflow() {
     shape_named("kernel_weight");
     let m = msg("mean_abs", &json!({"feature_names":["a"],"tensor":["x"]}));
     assert!(m.contains("tensor[0]") && m.contains("string"), "{m}");
-    // 84!*85!/170! overflowed inf/inf although the weight is ~1.3e-52.
+    // Pin: mid-range kernel weight at f=170 is finite ~1.3e-52
+    // (factorial ratio does not overflow for valid f<=170).
     let o = handle_op(
         "kernel_weight",
         &json!({"subset_size":84,"feature_count":170}),
