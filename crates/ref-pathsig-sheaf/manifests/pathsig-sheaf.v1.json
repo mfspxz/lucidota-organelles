@@ -8,7 +8,7 @@
   "codon": "pz",
   "contracts": [
     {
-      "description": "Dense-associative energy",
+      "description": "Dense-associative energy; beta > 0 exclusive, rectangular M/path, M rows match xi length, integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -42,10 +42,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "energy"
     },
     {
-      "description": "Lead-lag transform",
+      "description": "Lead-lag transform; rectangular M/path, integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -66,10 +67,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "lead_lag"
     },
     {
-      "description": "Level1/level2 signature (source broadcast semantics)",
+      "description": "Level1/level2 signature (source broadcast semantics); rectangular M/path, 10000000 signature work, integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -90,10 +92,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "signature"
     },
     {
-      "description": "Hybrid section update",
+      "description": "Hybrid section update; beta > 0 exclusive, section length must equal 2 * path dimension, rectangular M/path",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -139,10 +142,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "hybrid_update"
     },
     {
-      "description": "Restriction map update",
+      "description": "Restriction map update; rectangular M/path, 10000000 signature work",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -195,10 +199,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "update_restriction"
     },
     {
-      "description": "Restriction dimension validation",
+      "description": "Restriction dimension validation; edge endpoints in range, src_map/dst_map same row dimension, integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -250,6 +255,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "validate_restriction"
     }
   ],

@@ -13,13 +13,61 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave144: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave144: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("input must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -132,15 +180,24 @@ fn nz_mat(m: &[Vec<f64>]) -> Vec<Vec<f64>> {
 
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    let a = v.as_array().ok_or_else(|| err("number array required"))?;
+    f64_list_named(v, "value")
+}
+fn f64_list_named(v: &Value, name: &str) -> Result<Vec<f64>, OrganelleError> {
+    let a = v
+        .as_array()
+        .ok_or_else(|| err(format!("{name} must be an array, got {}", shape(v))))?;
     if a.len() > 100_000 {
-        return Err(err("number array exceeds 100000 entries"));
+        return Err(err(format!("{name} exceeds 100000 entries")));
     }
     a.iter()
-        .map(|x| {
-            exact(x)
-                .filter(|f| f.is_finite())
-                .ok_or_else(|| err("finite numbers required"))
+        .enumerate()
+        .map(|(i, x)| {
+            exact(x).filter(|f| f.is_finite()).ok_or_else(|| {
+                err(format!(
+                    "{name}[{i}] must be a finite number within 2^53, got {}",
+                    shape(x)
+                ))
+            })
         })
         .collect()
 }
@@ -152,10 +209,14 @@ fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
-    if input.get(key).is_none() {
-        Ok(default)
-    } else {
-        num(input, key)
+    match input.get(key) {
+        None => Ok(default),
+        Some(v) => exact(v).filter(|f| f.is_finite()).ok_or_else(|| {
+            err(format!(
+                "{key} must be a finite number within 2^53, got {}",
+                shape(v)
+            ))
+        }),
     }
 }
 #[allow(dead_code)]
@@ -169,9 +230,12 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 
 #[allow(dead_code)]
 fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
+    matrix_named(v, "matrix")
+}
+fn matrix_named(v: &Value, name: &str) -> Result<Vec<Vec<f64>>, OrganelleError> {
     let raw = v
         .as_array()
-        .ok_or_else(|| err("matrix (array of number arrays) required"))?;
+        .ok_or_else(|| err(format!("{name} must be an array, got {}", shape(v))))?;
     // Borrowed shape cap before converting any entry.
     if raw.len() > 100_000
         || raw
@@ -182,7 +246,10 @@ fn matrix(v: &Value) -> Result<Vec<Vec<f64>>, OrganelleError> {
     {
         return Err(err("matrix exceeds 100000 elements"));
     }
-    raw.iter().map(f64_list).collect()
+    raw.iter()
+        .enumerate()
+        .map(|(ri, row)| f64_list_named(row, &format!("{name}[{ri}]")))
+        .collect()
 }
 #[allow(dead_code)]
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
@@ -227,7 +294,12 @@ fn signature(path: &[Vec<f64>]) -> (Vec<f64>, Vec<Vec<f64>>) {
     // Source: accumulators[1] += (path[t-1]-path[0]) * increments[t-1]
     // elementwise (d,), broadcast-added to (d,d) rows. Ported exactly.
     let d = path.first().map(|r| r.len()).unwrap_or(0);
-    let mut level1 = vec![0.0; d];
+    // Wave144: level1 accumulated increments, losing cancelling
+    // terms ([0,1e16,1,0] gave -1); it telescopes to last-first.
+    let level1: Vec<f64> = match (path.first(), path.last()) {
+        (Some(a), Some(b)) => b.iter().zip(a).map(|(x, y)| x - y).collect(),
+        _ => vec![],
+    };
     let mut level2 = vec![vec![0.0; d]; d];
     for t in 1..path.len() {
         let dx: Vec<f64> = path[t]
@@ -235,9 +307,6 @@ fn signature(path: &[Vec<f64>]) -> (Vec<f64>, Vec<Vec<f64>>) {
             .zip(&path[t - 1])
             .map(|(a, b)| a - b)
             .collect();
-        for i in 0..d {
-            level1[i] += dx[i];
-        }
         let row: Vec<f64> = (0..d)
             .map(|i| (path[t - 1][i] - path[0][i]) * dx[i])
             .collect();
@@ -253,7 +322,15 @@ fn energy(xi: &[f64], m: &[Vec<f64>], beta: f64) -> f64 {
     let scores: Vec<f64> = m.iter().map(|row| beta * scaled_dot(row, xi)).collect();
     let mx = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
     let lse = mx + scores.iter().map(|s| (s - mx).exp()).sum::<f64>().ln();
-    -lse / beta + 0.5 * xi.iter().map(|x| x * x).sum::<f64>()
+    // Wave144: 0.5*||xi||^2 overflowed via x*x although finite
+    // (xi=[1e154,1e154] -> ~1e308); max-scaled norm.
+    let m = xi.iter().fold(0.0f64, |a, x| a.max(x.abs()));
+    let norm = if m == 0.0 {
+        0.0
+    } else {
+        ((0.5 * xi.iter().map(|x| (x / m) * (x / m)).sum::<f64>()) * m) * m
+    };
+    -lse / beta + norm
 }
 fn check_path(path: &[Vec<f64>]) -> Result<usize, OrganelleError> {
     // Empty path is preserved semantics (wave9 lead_lag_exact);
@@ -275,7 +352,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "hybrid_update" => &["section", "M", "path", "beta"],
         "update_restriction" => &["src_map", "dst_map", "section", "path"],
         "validate_restriction" => &["node_dims", "edge", "src_map", "dst_map"],
-        _ => return Err(OrganelleError::new("not_found", "unknown op")),
+        _ => {
+            return Err(OrganelleError::new(
+                "not_found",
+                format!("unknown op {}", echo(op)),
+            ))
+        }
     };
     check_fields(input, allowed)?;
     match op {
@@ -284,11 +366,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if beta <= 0.0 {
                 return Err(err("beta must be > 0"));
             }
-            let xi = f64_list(&input["xi"])?;
+            let xi = f64_list_named(field(input, "xi")?, "xi")?;
             if xi.is_empty() {
                 return Err(err("xi must be non-empty"));
             }
-            let m = matrix(&input["M"])?;
+            let m = matrix_named(field(input, "M")?, "M")?;
             rectangular(&m, "M")?;
             if m.is_empty() || m.iter().any(|r| r.len() != xi.len()) {
                 return Err(err("M rows must match xi length and be non-empty"));
@@ -310,13 +392,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "lse": nz(lse) }))
         }
         "lead_lag" => {
-            let path = matrix(&input["path"])?;
+            let path = matrix_named(field(input, "path")?, "path")?;
             rectangular(&path, "path")?;
             check_path(&path)?;
             Ok(serde_json::json!({"path": nz_mat(&lead_lag(&path))}))
         }
         "signature" => {
-            let path = matrix(&input["path"])?;
+            let path = matrix_named(field(input, "path")?, "path")?;
             rectangular(&path, "path")?;
             check_path(&path)?;
             let (l1, mut l2) = signature(&path);
@@ -346,11 +428,11 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if beta <= 0.0 {
                 return Err(err("beta must be > 0"));
             }
-            let section = f64_list(&input["section"])?;
+            let section = f64_list_named(field(input, "section")?, "section")?;
             if section.is_empty() {
                 return Err(err("section must be non-empty"));
             }
-            let m = matrix(&input["M"])?;
+            let m = matrix_named(field(input, "M")?, "M")?;
             rectangular(&m, "M")?;
             if m.is_empty() || m.iter().any(|r| r.len() != section.len()) {
                 return Err(err("M rows must match section length and be non-empty"));
@@ -359,7 +441,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if !e.is_finite() {
                 return Err(err("energy not finite"));
             }
-            let path = matrix(&input["path"])?;
+            let path = matrix_named(field(input, "path")?, "path")?;
             rectangular(&path, "path")?;
             check_path(&path)?;
             let transformed = lead_lag(&path);
@@ -377,12 +459,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "section": updated }))
         }
         "update_restriction" => {
-            let src = matrix(&input["src_map"])?;
-            let dst = matrix(&input["dst_map"])?;
-            let section = f64_list(&input["section"])?;
+            let src = matrix_named(field(input, "src_map")?, "src_map")?;
+            let dst = matrix_named(field(input, "dst_map")?, "dst_map")?;
+            let section = f64_list_named(field(input, "section")?, "section")?;
             rectangular(&src, "src_map")?;
             rectangular(&dst, "dst_map")?;
-            let path = matrix(&input["path"])?;
+            let path = matrix_named(field(input, "path")?, "path")?;
             rectangular(&path, "path")?;
             check_path(&path)?;
             // Wave114: check_path counted len*d*d; the transformed
@@ -450,36 +532,49 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             {
                 return Err(err("node_dims exceeds 100000 entries"));
             }
-            let dims: Vec<i64> = input["node_dims"]
+            let dims: Vec<i64> = field(input, "node_dims")?
                 .as_array()
-                .ok_or_else(|| err("node_dims required"))?
+                .ok_or_else(|| {
+                    err(format!(
+                        "node_dims must be an array, got {}",
+                        shape(&input["node_dims"])
+                    ))
+                })?
                 .iter()
-                .map(|v| {
-                    v.as_i64()
-                        .filter(|d| *d >= 0)
-                        .ok_or_else(|| err("node_dims must be ints >= 0"))
+                .enumerate()
+                .map(|(i, v)| {
+                    v.as_i64().filter(|d| *d >= 0).ok_or_else(|| {
+                        err(format!(
+                            "node_dims[{i}] must be an integer >= 0 within 2^53, got {}",
+                            shape(v)
+                        ))
+                    })
                 })
                 .collect::<Result<_, _>>()?;
-            let edge = input["edge"]
-                .as_array()
-                .ok_or_else(|| err("edge required"))?;
+            let edge = field(input, "edge")?.as_array().ok_or_else(|| {
+                err(format!(
+                    "edge must be an array, got {}",
+                    shape(&input["edge"])
+                ))
+            })?;
             if edge.len() != 2 {
                 return Err(err("edge must be [u, v]"));
             }
-            let idx = |x: &Value| -> Result<usize, OrganelleError> {
-                let i = x
-                    .as_i64()
-                    .filter(|i| *i >= 0)
-                    .ok_or_else(|| err("edge endpoints must be ints >= 0"))?
-                    as usize;
+            let idx = |pos: usize, x: &Value| -> Result<usize, OrganelleError> {
+                let i = x.as_i64().filter(|i| *i >= 0).ok_or_else(|| {
+                    err(format!(
+                        "edge[{pos}] must be an integer >= 0 within 2^53, got {}",
+                        shape(x)
+                    ))
+                })? as usize;
                 if i >= dims.len() {
                     return Err(err("edge endpoint out of range"));
                 }
                 Ok(i)
             };
-            let (u, v) = (idx(&edge[0])?, idx(&edge[1])?);
-            let src = matrix(&input["src_map"])?;
-            let dst = matrix(&input["dst_map"])?;
+            let (u, v) = (idx(0, &edge[0])?, idx(1, &edge[1])?);
+            let src = matrix_named(field(input, "src_map")?, "src_map")?;
+            let dst = matrix_named(field(input, "dst_map")?, "dst_map")?;
             rectangular(&src, "src_map")?;
             rectangular(&dst, "dst_map")?;
             if src.first().map_or(0, |r| r.len() as i64) != dims[u] {
@@ -508,44 +603,44 @@ pub fn manifest() -> OrganelleManifest {
         contracts: vec![
             Contract {
                 op: "energy".to_string(),
-                description: "Dense-associative energy".to_string(),
+                description: "Dense-associative energy; beta > 0 exclusive, rectangular M/path, M rows match xi length, integers within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["xi","M"],"properties":{"xi":{"type":"array","maxItems":100000,"items":{"type":"number"}},"M":{"type":"array","maxItems":100000,"items":{"type":"array","maxItems":100000,"items":{"type":"number"}}},"beta":{"type":"number","minimum":0,"default":1}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "lead_lag".to_string(),
-                description: "Lead-lag transform".to_string(),
+                description: "Lead-lag transform; rectangular M/path, integers within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["path"],"properties":{"path":{"type":"array","maxItems":100000,"items":{"type":"array","maxItems":100000,"items":{"type":"number"}}}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "signature".to_string(),
-                description: "Level1/level2 signature (source broadcast semantics)".to_string(),
+                description: "Level1/level2 signature (source broadcast semantics); rectangular M/path, 10000000 signature work, integers within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["path"],"properties":{"path":{"type":"array","maxItems":100000,"items":{"type":"array","maxItems":100000,"items":{"type":"number"}}}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "hybrid_update".to_string(),
-                description: "Hybrid section update".to_string(),
+                description: "Hybrid section update; beta > 0 exclusive, section length must equal 2 * path dimension, rectangular M/path".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["section","M","path"],"properties":{"section":{"type":"array","maxItems":100000,"items":{"type":"number"}},"M":{"type":"array","maxItems":100000,"items":{"type":"array","maxItems":100000,"items":{"type":"number"}}},"path":{"type":"array","maxItems":100000,"items":{"type":"array","maxItems":100000,"items":{"type":"number"}}},"beta":{"type":"number","minimum":0,"default":1}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "update_restriction".to_string(),
-                description: "Restriction map update".to_string(),
+                description: "Restriction map update; rectangular M/path, 10000000 signature work".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["src_map","dst_map","section","path"],"properties":{"src_map":{"type":"array","maxItems":100000,"items":{"type":"array","maxItems":100000,"items":{"type":"number"}}},"dst_map":{"type":"array","maxItems":100000,"items":{"type":"array","maxItems":100000,"items":{"type":"number"}}},"section":{"type":"array","maxItems":100000,"items":{"type":"number"}},"path":{"type":"array","maxItems":100000,"items":{"type":"array","maxItems":100000,"items":{"type":"number"}}}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "validate_restriction".to_string(),
-                description: "Restriction dimension validation".to_string(),
+                description: "Restriction dimension validation; edge endpoints in range, src_map/dst_map same row dimension, integers within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["node_dims","edge","src_map","dst_map"],"properties":{"node_dims":{"type":"array","maxItems":100000,"items":{"type":"integer","minimum":0}},"edge":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer","minimum":0}},"src_map":{"type":"array","maxItems":100000,"items":{"type":"array","maxItems":100000,"items":{"type":"number"}}},"dst_map":{"type":"array","maxItems":100000,"items":{"type":"array","maxItems":100000,"items":{"type":"number"}}}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

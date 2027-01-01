@@ -14,22 +14,65 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
-/// Wave104: bounded/masked error echo.
+/// Wave144: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars().take(64).map(|c| {
-        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
-    }).collect()
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave144: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
 }
 /// Wave104: canonical identity (<=4096 chars, no control/invisible/bidi).
 fn canonical(s: &str) -> bool {
-    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
-        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+    !s.trim().is_empty()
+        && s.trim() == s
+        && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || is_invisible(c))
 }
 
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("object input required"))?;
+        .ok_or_else(|| err(format!("input must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
             return Err(err(format!("unknown field {}", echo(k))));
@@ -65,12 +108,25 @@ fn norm0(v: f64) -> f64 {
 }
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    let a = v.as_array().ok_or_else(|| err("number array required"))?;
+    f64_list_named(v, "value")
+}
+fn f64_list_named(v: &Value, name: &str) -> Result<Vec<f64>, OrganelleError> {
+    let a = v
+        .as_array()
+        .ok_or_else(|| err(format!("{name} must be an array, got {}", shape(v))))?;
     if a.len() > 100_000 {
-        return Err(err("number array too large"));
+        return Err(err(format!("{name} exceeds 100000 entries")));
     }
     a.iter()
-        .map(|x| exact_f64(x).ok_or_else(|| err("finite numbers required")))
+        .enumerate()
+        .map(|(i, x)| {
+            exact_f64(x).ok_or_else(|| {
+                err(format!(
+                    "{name}[{i}] must be a finite number within 2^53, got {}",
+                    shape(x)
+                ))
+            })
+        })
         .collect()
 }
 #[allow(dead_code)]
@@ -98,14 +154,25 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 }
 
 fn mean(xs: &[f64]) -> f64 {
-    // Scaled incremental mean: (x - m) overflows for opposite-signed huge
-    // values though the mean is finite; weight each term instead.
-    let mut m = 0.0;
-    for (i, x) in xs.iter().enumerate() {
-        let n = (i + 1) as f64;
-        m = m * (i as f64 / n) + x / n;
+    // Wave144: incremental weighted mean lost cancelling terms
+    // ([1,1e16,-1e16] gave -0.5, true 1/3). Max-scaled Neumaier sum.
+    let scale = xs.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
+    if scale == 0.0 {
+        return 0.0;
     }
-    m
+    let mut sum = 0.0f64;
+    let mut comp = 0.0f64;
+    for x in xs {
+        let term = x / scale;
+        let t = sum + term;
+        if sum.abs() >= term.abs() {
+            comp += (sum - t) + term;
+        } else {
+            comp += (term - t) + sum;
+        }
+        sum = t;
+    }
+    ((sum + comp) / xs.len() as f64) * scale
 }
 fn pstdev(xs: &[f64]) -> f64 {
     if xs.len() <= 1 {
@@ -128,7 +195,7 @@ fn confounders_shape(input: &Value) -> Result<Vec<String>, OrganelleError> {
         Some(v) => {
             let list = v
                 .as_array()
-                .ok_or_else(|| err("confounders must be a string array"))?;
+                .ok_or_else(|| err(format!("confounders must be an array, got {}", shape(v))))?;
             if list.len() > 100_000 {
                 return Err(err("confounders too large"));
             }
@@ -136,11 +203,18 @@ fn confounders_shape(input: &Value) -> Result<Vec<String>, OrganelleError> {
             let mut out: Vec<String> = Vec::new();
             // Wave104: total identity-text budget (borrowed).
             let mut budget = 10_000_000usize;
-            for c in list {
-                let c = c
-                    .as_str()
-                    .filter(|c| identity_ok(c))
-                    .ok_or_else(|| err("confounders must be non-blank strings"))?;
+            for (i, c) in list.iter().enumerate() {
+                let c = c.as_str().ok_or_else(|| {
+                    err(format!(
+                        "confounders[{i}] must be a string, got {}",
+                        shape(c)
+                    ))
+                })?;
+                if !identity_ok(c) {
+                    return Err(err(format!(
+                        "confounders[{i}] must be a canonical non-blank string"
+                    )));
+                }
                 budget = budget
                     .checked_sub(c.len())
                     .ok_or_else(|| err("total confounder text exceeds 10000000 budget"))?;
@@ -165,21 +239,34 @@ fn estimate(input: &Value) -> Result<Estimate, OrganelleError> {
     // Optional confounders shape first: mistyped optionals must not be
     // masked by missing required fields.
     confounders_shape(input)?;
-    let tname = input["treatment"]
-        .as_str()
-        .filter(|t| identity_ok(t))
-        .ok_or_else(|| err("treatment required (non-blank string)"))?;
-    let oname = input["outcome"]
-        .as_str()
-        .filter(|t| identity_ok(t))
-        .ok_or_else(|| err("outcome required (non-blank string)"))?;
+    let tname = field(input, "treatment")?.as_str().ok_or_else(|| {
+        err(format!(
+            "treatment must be a string, got {}",
+            shape(&input["treatment"])
+        ))
+    })?;
+    if !identity_ok(tname) {
+        return Err(err("treatment must be a canonical non-blank string"));
+    }
+    let oname = field(input, "outcome")?.as_str().ok_or_else(|| {
+        err(format!(
+            "outcome must be a string, got {}",
+            shape(&input["outcome"])
+        ))
+    })?;
+    if !identity_ok(oname) {
+        return Err(err("outcome must be a canonical non-blank string"));
+    }
     if tname == oname {
         return Err(err("treatment and outcome must differ"));
     }
     confounders(input, tname, oname)?;
-    let data = input["data"]
-        .as_object()
-        .ok_or_else(|| err("data must be an object of columns"))?;
+    let data = field(input, "data")?.as_object().ok_or_else(|| {
+        err(format!(
+            "data must be an object of columns, got {}",
+            shape(&input["data"])
+        ))
+    })?;
     if data.len() > 100_000 || data.keys().any(|k| k.chars().count() > 4096) {
         return Err(err("data columns too large"));
     }
@@ -189,8 +276,15 @@ fn estimate(input: &Value) -> Result<Estimate, OrganelleError> {
     let ycol = data
         .get(oname)
         .ok_or_else(|| err("outcome column missing"))?;
-    let t = f64_list(tcol)?;
-    let y = f64_list(ycol)?;
+    // Wave144: extra columns were ignored even when mistyped,
+    // although the schema declares every column a number array.
+    for (k, col) in data {
+        if k != tname && k != oname {
+            f64_list_named(col, &format!("data.{}", echo(k)))?;
+        }
+    }
+    let t = f64_list_named(tcol, &format!("data.{tname}"))?;
+    let y = f64_list_named(ycol, &format!("data.{oname}"))?;
     if t.len() != y.len() {
         return Err(err("treatment/outcome length mismatch"));
     }
@@ -256,18 +350,24 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     "random_common_cause".into(),
                 ],
                 Some(v) => {
-                    let list = v
-                        .as_array()
-                        .filter(|a| !a.is_empty() && a.len() <= 100_000)
-                        .ok_or_else(|| err("methods must be a non-empty string array"))?;
+                    let list = v.as_array().ok_or_else(|| {
+                        err(format!("methods must be an array, got {}", shape(v)))
+                    })?;
+                    if list.is_empty() || list.len() > 100_000 {
+                        return Err(err("methods must be a non-empty array <=100000"));
+                    }
                     let mut seen = std::collections::HashSet::new();
                     let mut out: Vec<String> = Vec::new();
                     let mut budget = 10_000_000usize;
-                    for m in list {
-                        let m = m
-                            .as_str()
-                            .filter(|m| identity_ok(m))
-                            .ok_or_else(|| err("methods must be non-blank strings"))?;
+                    for (i, m) in list.iter().enumerate() {
+                        let m = m.as_str().ok_or_else(|| {
+                            err(format!("methods[{i}] must be a string, got {}", shape(m)))
+                        })?;
+                        if !identity_ok(m) {
+                            return Err(err(format!(
+                                "methods[{i}] must be a canonical non-blank string"
+                            )));
+                        }
                         budget = budget
                             .checked_sub(m.len())
                             .ok_or_else(|| err("total method text exceeds 10000000 budget"))?;
@@ -282,14 +382,21 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let ate = match input.get("ate_estimate") {
                 None => return Err(err("ate_estimate required")),
                 Some(v) if v.is_null() => None,
-                Some(v) => Some(
-                    exact_f64(v)
-                        .ok_or_else(|| err("ate_estimate must be a finite number or null"))?,
-                ),
+                Some(v) => Some(exact_f64(v).ok_or_else(|| {
+                    err(format!(
+                        "ate_estimate must be a finite number or null, got {}",
+                        shape(v)
+                    ))
+                })?),
             };
-            let passed = input["refutation_passed"]
+            let passed = field(input, "refutation_passed")?
                 .as_bool()
-                .ok_or_else(|| err("refutation_passed must be a boolean"))?;
+                .ok_or_else(|| {
+                    err(format!(
+                        "refutation_passed must be a boolean, got {}",
+                        shape(&input["refutation_passed"])
+                    ))
+                })?;
             let ok = ate.is_some() && passed;
             let mut out = serde_json::Map::new();
             for m in methods {
@@ -316,24 +423,24 @@ pub fn manifest() -> OrganelleManifest {
         contracts: vec![
             Contract {
                 op: "estimate".to_string(),
-                description: "Difference-in-means ATE + pstdev CI (effect_id uuid omitted)"
+                description: "Difference-in-means ATE + pstdev CI (effect_id uuid omitted); treatment != outcome, canonical unique confounders, 10000000 total confounder text, binary 0/1 treatment, equal-length treatment/outcome columns, all data columns validated, integers within 2^53"
                     .to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"treatment":{"type":"string","minLength":1,"maxLength":4096},"outcome":{"type":"string","minLength":1,"maxLength":4096},"data":{"type":"object","additionalProperties":{"type":"array","maxItems":100000,"items":{"type":"number"}}},"confounders":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}}},"required":["treatment", "outcome", "data"]}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "heterogeneous".to_string(),
-                description: "Overall heterogeneous effect".to_string(),
+                description: "Overall heterogeneous effect; treatment != outcome, canonical unique confounders, binary 0/1 treatment, equal-length treatment/outcome columns, all data columns validated, integers within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"treatment":{"type":"string","minLength":1,"maxLength":4096},"outcome":{"type":"string","minLength":1,"maxLength":4096},"data":{"type":"object","additionalProperties":{"type":"array","maxItems":100000,"items":{"type":"number"}}},"confounders":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}}},"required":["treatment", "outcome", "data"]}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "refutation".to_string(),
-                description: "Refutation suite verdicts".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"ate_estimate":{},"refutation_passed":{"type":"boolean"},"methods":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}}},"required":["ate_estimate", "refutation_passed"]}),
-                mutation_class: None,
+                description: "Refutation suite verdicts; ate_estimate number or null, integers within 2^53, canonical unique methods".to_string(),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"ate_estimate":{"description":"ate_estimate number or null; integers within 2^53"},"refutation_passed":{"type":"boolean"},"methods":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}}},"required":["ate_estimate", "refutation_passed"]}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

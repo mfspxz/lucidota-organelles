@@ -12,17 +12,126 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
-/// Wave103: bounded/masked error echo.
-fn echo(s: &str) -> String {
-    s.chars().take(64).map(|c| {
-        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
-    }).collect()
+/// Wave144: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
 }
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave144: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
+/// Wave144: duplicate object keys were silently last-wins in
+/// serde_json::Value parsing; reject them at any depth.
+struct StrictValue(serde_json::Value);
+impl<'de> serde::Deserialize<'de> for StrictValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = StrictValue;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("any JSON value without duplicate object keys")
+            }
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<StrictValue, E> {
+                Ok(StrictValue(serde_json::Value::Bool(v)))
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<StrictValue, E> {
+                Ok(StrictValue(serde_json::json!(v)))
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<StrictValue, E> {
+                Ok(StrictValue(serde_json::json!(v)))
+            }
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<StrictValue, E> {
+                serde_json::Number::from_f64(v)
+                    .map(|n| StrictValue(serde_json::Value::Number(n)))
+                    .ok_or_else(|| E::custom("non-finite number"))
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<StrictValue, E> {
+                Ok(StrictValue(serde_json::Value::String(v.to_string())))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<StrictValue, E> {
+                Ok(StrictValue(serde_json::Value::String(v)))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<StrictValue, E> {
+                Ok(StrictValue(serde_json::Value::Null))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<StrictValue, A::Error> {
+                let mut out = Vec::new();
+                while let Some(StrictValue(v)) = seq.next_element()? {
+                    out.push(v);
+                }
+                Ok(StrictValue(serde_json::Value::Array(out)))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<StrictValue, A::Error> {
+                let mut out = serde_json::Map::new();
+                while let Some((k, StrictValue(v))) = map.next_entry::<String, StrictValue>()? {
+                    if out.insert(k.clone(), v).is_some() {
+                        return Err(serde::de::Error::custom(format!(
+                            "duplicate JSON object key {k:?}"
+                        )));
+                    }
+                }
+                Ok(StrictValue(serde_json::Value::Object(out)))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
 #[allow(dead_code)]
 /// Wave103: canonical identity (<=4096 chars, no control/invisible/bidi).
 fn canonical(s: &str) -> bool {
-    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
-        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+    !s.trim().is_empty()
+        && s.trim() == s
+        && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || is_invisible(c))
 }
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
@@ -74,10 +183,15 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key]
+    field(input, key)?
         .as_str()
         .map(String::from)
-        .ok_or_else(|| err(format!("{key} required (string)")))
+        .ok_or_else(|| {
+            err(format!(
+                "{key} must be a string, got {}",
+                shape(&input[key])
+            ))
+        })
 }
 #[allow(dead_code)]
 fn sha256_hex(b: &[u8]) -> String {
@@ -91,7 +205,7 @@ fn sha256_hex(b: &[u8]) -> String {
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("object input required"))?;
+        .ok_or_else(|| err(format!("input must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
             return Err(err(format!("unknown field {}", echo(k))));
@@ -113,13 +227,18 @@ fn canon_config(c: &str) -> Result<String, OrganelleError> {
             echo(c)
         )));
     }
-    Ok(match serde_json::from_str::<Value>(t) {
+    // Wave144: duplicate keys inside the config string were silently
+    // last-wins, so {"a":1,"a":2} canonicalized as {"a":2}.
+    match serde_json::from_str::<StrictValue>(t) {
         // Sort keys explicitly: serde_json preserve_order feature unification
         // (enabled elsewhere in the workspace) otherwise makes the
         // "canonical" config depend on input key order.
-        Ok(v) => canon_value(&v),
-        Err(_) => t.to_string(),
-    })
+        Ok(StrictValue(v)) => Ok(canon_value(&v)),
+        Err(e) if e.to_string().contains("duplicate") => {
+            Err(err(format!("duplicate config keys rejected: {e}")))
+        }
+        Err(_) => Ok(t.to_string()),
+    }
 }
 fn canon_value(v: &Value) -> String {
     match v {
@@ -187,7 +306,19 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // Wave103: total ref-text budget on borrowed strings
             // before cloning into the map/output.
             let mut total_text = 0usize;
-            for r in input["refs"].as_array().ok_or_else(|| err("refs array"))? {
+            let refs = field(input, "refs")?.as_array().ok_or_else(|| {
+                err(format!(
+                    "refs must be an array, got {}",
+                    shape(&input["refs"])
+                ))
+            })?;
+            for (i, r) in refs.iter().enumerate() {
+                if !r.is_object() {
+                    return Err(err(format!(
+                        "refs[{i}] must be an object, got {}",
+                        shape(r)
+                    )));
+                }
                 check_fields(r, &["content_sha256", "chunk_id"])?;
                 total_text += r["content_sha256"].as_str().map(|s| s.len()).unwrap_or(0)
                     + r["chunk_id"].as_str().map(|s| s.len()).unwrap_or(0);
@@ -230,10 +361,19 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 input["members"].as_array().map(|a| a.len()).unwrap_or(0),
                 "members",
             )?;
-            let members: Vec<String> = str_list(&input["members"])?
-                .iter()
-                .map(|m| m.trim().to_string())
-                .collect();
+            let members_raw = field(input, "members")?.as_array().ok_or_else(|| {
+                err(format!(
+                    "members must be an array, got {}",
+                    shape(&input["members"])
+                ))
+            })?;
+            let mut members: Vec<String> = Vec::with_capacity(members_raw.len());
+            for (i, m) in members_raw.iter().enumerate() {
+                let m = m.as_str().ok_or_else(|| {
+                    err(format!("members[{i}] must be a string, got {}", shape(m)))
+                })?;
+                members.push(m.trim().to_string());
+            }
             if members.iter().any(|m| m.len() > 4096 || !canonical(m)) {
                 return Err(err("members exceeds 4096 cap"));
             }
@@ -303,11 +443,11 @@ pub fn manifest() -> OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "p6-dedup".to_string(), codon: "p6".to_string(),
         version: "1.0.0".to_string(), description: "Reference P6 content-hash grouping fan-out near-empty filter (u1/u4/u6 A43 A45 A46 port)".to_string(),
-        contracts: vec![Contract { op: "canonical_key".to_string(), description: "Canonical model+config key".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"model":{"type":"string","minLength":1,"maxLength":4096},"config":{"type":"string","minLength":1,"maxLength":1000000}},"required":["model","config"]}), mutation_class: None, required_capability: None },
-Contract { op: "group_by_hash".to_string(), description: "Group chunk refs by content hash, rep=first sorted".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"refs":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"properties":{"content_sha256":{"type":"string","minLength":1,"maxLength":4096},"chunk_id":{"type":"string","minLength":1,"maxLength":4096}},"required":["content_sha256","chunk_id"]}}},"required":["refs"]}), mutation_class: None, required_capability: None },
-Contract { op: "fan_out".to_string(), description: "Representative fan-out completion plan (DB caller-applied)".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"members":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"rep_chunk_id":{"type":"string","minLength":1,"maxLength":4096},"content_sha256":{"type":"string","minLength":1,"maxLength":4096},"model":{"type":"string","minLength":1,"maxLength":4096},"config":{"type":"string","minLength":1,"maxLength":1000000}},"required":["members","rep_chunk_id","content_sha256","model","config"]}), mutation_class: None, required_capability: None },
-Contract { op: "is_filtered".to_string(), description: "Near-empty filter whitespace/separators".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"text":{"type":"string","maxLength":1000000},"scope":{"type":"string","enum":["whitespace","separators"]}},"required":["text","scope"]}), mutation_class: None, required_capability: None },
-Contract { op: "constants".to_string(), description: "Lease/heartbeat/batch constants".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{},"required":[]}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "canonical_key".to_string(), description: "Canonical model+config key; canonical model identity, duplicate config keys rejected, config canonical sorted keys".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"model":{"type":"string","minLength":1,"maxLength":4096},"config":{"type":"string","minLength":1,"maxLength":1000000}},"required":["model","config"]}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None },
+Contract { op: "group_by_hash".to_string(), description: "Group chunk refs by content hash, rep=first sorted; unique chunk_id, 10000000 total ref text, canonical hash/chunk identity".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"refs":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"properties":{"content_sha256":{"type":"string","minLength":1,"maxLength":4096},"chunk_id":{"type":"string","minLength":1,"maxLength":4096}},"required":["content_sha256","chunk_id"]}}},"required":["refs"]}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None },
+Contract { op: "fan_out".to_string(), description: "Representative fan-out completion plan (DB caller-applied); unique members, rep_chunk_id must be a member, 10000000 fan_out row payload".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"members":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"rep_chunk_id":{"type":"string","minLength":1,"maxLength":4096},"content_sha256":{"type":"string","minLength":1,"maxLength":4096},"model":{"type":"string","minLength":1,"maxLength":4096},"config":{"type":"string","minLength":1,"maxLength":1000000}},"required":["members","rep_chunk_id","content_sha256","model","config"]}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None },
+Contract { op: "is_filtered".to_string(), description: "Near-empty filter whitespace/separators; scope whitespace or separators".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{"text":{"type":"string","maxLength":1000000},"scope":{"type":"string","enum":["whitespace","separators"]}},"required":["text","scope"]}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None },
+Contract { op: "constants".to_string(), description: "Lease/heartbeat/batch constants".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"properties":{},"required":[]}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly,
             declared_valence: Valence::Proven, required_capability: None,
             granted_capabilities: vec![] },

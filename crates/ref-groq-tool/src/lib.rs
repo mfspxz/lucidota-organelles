@@ -12,6 +12,54 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave144: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave144: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -26,10 +74,15 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    input[key]
+    field(input, key)?
         .as_f64()
         .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+        .ok_or_else(|| {
+            err(format!(
+                "{key} must be a finite number, got {}",
+                shape(&input[key])
+            ))
+        })
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -62,10 +115,15 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key]
+    field(input, key)?
         .as_str()
         .map(String::from)
-        .ok_or_else(|| err(format!("{key} required (string)")))
+        .ok_or_else(|| {
+            err(format!(
+                "{key} must be a string, got {}",
+                shape(&input[key])
+            ))
+        })
 }
 #[allow(dead_code)]
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -79,10 +137,10 @@ fn sha256_hex(bytes: &[u8]) -> String {
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("input must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -99,9 +157,7 @@ fn padded(s: &str) -> bool {
 fn identity(s: &str, what: &str) -> Result<(), OrganelleError> {
     // Canonical identity (Wave108): bidi/invisible lookalikes passed as
     // model identities and were echoed into errors/payloads.
-    if s.chars().count() > 4096
-        || s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
-    {
+    if s.chars().count() > 4096 || s.chars().any(|c| c.is_control() || is_invisible(c)) {
         return Err(err(format!(
             "{what} must be <=4096 chars, no control/invisible/bidi characters"
         )));
@@ -189,17 +245,19 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // optionals validated before required route/active
             let allow_preview = match input.get("allow_preview") {
                 None => true,
-                Some(v) => v
-                    .as_bool()
-                    .ok_or_else(|| err("allow_preview must be a boolean"))?,
+                Some(v) => v.as_bool().ok_or_else(|| {
+                    err(format!("allow_preview must be a boolean, got {}", shape(v)))
+                })?,
             };
             let over_owned = match input.get("model_override") {
                 None => None,
                 Some(v) => {
-                    let s = v
-                        .as_str()
-                        .filter(|s| !s.is_empty() && !padded(s))
-                        .ok_or_else(|| err("model_override must be a non-empty string"))?;
+                    let s = v.as_str().ok_or_else(|| {
+                        err(format!("model_override must be a string, got {}", shape(v)))
+                    })?;
+                    if s.is_empty() || padded(s) {
+                        return Err(err("model_override must be a non-empty unpadded string"));
+                    }
                     identity(s, "model_override")?;
                     Some(s.to_string())
                 }
@@ -213,10 +271,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 .iter()
                 .find(|(k, _)| *k == route)
                 .map(|(_, v)| *v)
-                .ok_or_else(|| err("unknown route"))?;
-            let active_arr = input["active"]
-                .as_array()
-                .ok_or_else(|| err("string array required"))?;
+                .ok_or_else(|| err(format!("unknown route {}", echo(&route))))?;
+            let active_arr = field(input, "active")?.as_array().ok_or_else(|| {
+                err(format!(
+                    "active must be an array, got {}",
+                    shape(&input["active"])
+                ))
+            })?;
             if active_arr.len() > 100_000 {
                 return Err(err("active exceeds 100000 entries"));
             }
@@ -224,8 +285,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // str_list cloned up to 100k x 4096 chars before any check.
             let mut active: Vec<&str> = Vec::with_capacity(active_arr.len());
             let mut total_text = 0usize;
-            for v in active_arr {
-                let a = v.as_str().ok_or_else(|| err("string array required"))?;
+            let mut seen_active = std::collections::HashSet::new();
+            for (i, v) in active_arr.iter().enumerate() {
+                let a = v.as_str().ok_or_else(|| {
+                    err(format!("active[{i}] must be a string, got {}", shape(v)))
+                })?;
+                // Wave144: duplicate active model ids accepted.
+                if !seen_active.insert(a.to_string()) {
+                    return Err(err("active entries must be unique"));
+                }
                 if a.trim().is_empty() || padded(a) {
                     return Err(err("active entries must be non-blank and unpadded"));
                 }
@@ -265,7 +333,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .map(|a| {
                         let t: String = a.chars().take(64).collect();
                         if t.len() < a.len() {
-                            format!("'{t}...'")
+                            format!("'{t}\u{2026}'")
                         } else {
                             format!("'{t}'")
                         }
@@ -297,7 +365,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 Some(v) => v
                     .as_u64()
                     .filter(|n| (1..=1_000_000).contains(n))
-                    .ok_or_else(|| err("max_tokens must be an integer in 1..=1000000"))?,
+                    .ok_or_else(|| {
+                        err(format!(
+                            "max_tokens must be an integer in 1..=1000000, got {}",
+                            shape(v)
+                        ))
+                    })?,
             };
             let temperature = match input.get("temperature") {
                 None => 0.2,
@@ -317,7 +390,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 None => false,
                 Some(v) => v
                     .as_bool()
-                    .ok_or_else(|| err("json_mode must be a boolean"))?,
+                    .ok_or_else(|| err(format!("json_mode must be a boolean, got {}", shape(v))))?,
             };
             let model = text_of(input, "model")?;
             if model.is_empty() || padded(&model) {
@@ -352,20 +425,29 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             check_fields(input, &["attempt", "retries"])?;
             let retries = match input.get("retries") {
                 None => 0,
-                Some(v) => v
-                    .as_u64()
-                    .ok_or_else(|| err("retries must be a non-negative integer"))?,
+                Some(v) => v.as_u64().ok_or_else(|| {
+                    err(format!(
+                        "retries must be a non-negative integer, got {}",
+                        shape(v)
+                    ))
+                })?,
             };
-            let attempt = input["attempt"]
-                .as_u64()
-                .ok_or_else(|| err("attempt required (non-negative integer)"))?;
+            let attempt = field(input, "attempt")?.as_u64().ok_or_else(|| {
+                err(format!(
+                    "attempt must be a non-negative integer, got {}",
+                    shape(&input["attempt"])
+                ))
+            })?;
             if attempt < retries && attempt > 63 {
                 return Err(err("attempt too large: 2^attempt overflows u64"));
             }
             Ok(serde_json::json!({"sleep_secs": if attempt < retries {
                 Value::from(2u64.pow(attempt as u32)) } else { Value::Null }}))
         }
-        _ => Err(OrganelleError::not_found("unknown op")),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -381,30 +463,30 @@ pub fn manifest() -> OrganelleManifest {
         contracts: vec![
             Contract {
                 op: "select".to_string(),
-                description: "select_model route chain walk".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["route","active"],"properties":{"route":{"type":"string","minLength":1,"maxLength":4096},"active":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"allow_preview":{"type":"boolean","default":true},"model_override":{"type":"string","minLength":1,"maxLength":4096}}}),
-                mutation_class: None,
+                description: "select_model route chain walk; canonical route/model identity, unique active entries, 10000000 total active text".to_string(),
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["route","active"],"properties":{"route":{"type":"string","minLength":1,"maxLength":4096,"enum":["scout","json","code","reason","critic","fallback"]},"active":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"allow_preview":{"type":"boolean","default":true},"model_override":{"type":"string","minLength":1,"maxLength":4096}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "payload".to_string(),
                 description: "Chat payload construction".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["model","prompt","system"],"properties":{"model":{"type":"string","minLength":1,"maxLength":4096},"system":{"type":"string","maxLength":1000000},"prompt":{"type":"string","maxLength":1000000},"max_tokens":{"type":"integer","minimum":1,"maximum":1000000,"default":2048},"temperature":{"type":"number","minimum":0,"maximum":2,"default":0.2},"json_mode":{"type":"boolean","default":false}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "routes".to_string(),
                 description: "Route chains and system prompts".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "retry_sleep".to_string(),
-                description: "Exponential retry sleep 2^attempt".to_string(),
+                description: "Exponential retry sleep 2^attempt; attempt <= 63 when attempt < retries, 2^attempt u64 budget".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["attempt"],"properties":{"attempt":{"type":"integer","minimum":0},"retries":{"type":"integer","minimum":0,"default":0}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

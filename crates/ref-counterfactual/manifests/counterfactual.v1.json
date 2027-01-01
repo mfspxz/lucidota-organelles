@@ -8,7 +8,7 @@
   "codon": "cf",
   "contracts": [
     {
-      "description": "Difference-in-means ATE + pstdev CI (effect_id uuid omitted)",
+      "description": "Difference-in-means ATE + pstdev CI (effect_id uuid omitted); treatment != outcome, canonical unique confounders, 10000000 total confounder text, binary 0/1 treatment, equal-length treatment/outcome columns, all data columns validated, integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -49,10 +49,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "estimate"
     },
     {
-      "description": "Overall heterogeneous effect",
+      "description": "Overall heterogeneous effect; treatment != outcome, canonical unique confounders, binary 0/1 treatment, equal-length treatment/outcome columns, all data columns validated, integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -93,14 +94,17 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "heterogeneous"
     },
     {
-      "description": "Refutation suite verdicts",
+      "description": "Refutation suite verdicts; ate_estimate number or null, integers within 2^53, canonical unique methods",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
-          "ate_estimate": {},
+          "ate_estimate": {
+            "description": "ate_estimate number or null; integers within 2^53"
+          },
           "methods": {
             "items": {
               "maxLength": 4096,
@@ -121,6 +125,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "refutation"
     }
   ],

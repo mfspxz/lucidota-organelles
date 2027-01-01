@@ -8,7 +8,7 @@
   "codon": "p6",
   "contracts": [
     {
-      "description": "Canonical model+config key",
+      "description": "Canonical model+config key; canonical model identity, duplicate config keys rejected, config canonical sorted keys",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -29,10 +29,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "canonical_key"
     },
     {
-      "description": "Group chunk refs by content hash, rep=first sorted",
+      "description": "Group chunk refs by content hash, rep=first sorted; unique chunk_id, 10000000 total ref text, canonical hash/chunk identity",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -66,10 +67,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "group_by_hash"
     },
     {
-      "description": "Representative fan-out completion plan (DB caller-applied)",
+      "description": "Representative fan-out completion plan (DB caller-applied); unique members, rep_chunk_id must be a member, 10000000 fan_out row payload",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -112,10 +114,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "fan_out"
     },
     {
-      "description": "Near-empty filter whitespace/separators",
+      "description": "Near-empty filter whitespace/separators; scope whitespace or separators",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -137,6 +140,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "is_filtered"
     },
     {
@@ -147,6 +151,7 @@
         "required": [],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "constants"
     }
   ],

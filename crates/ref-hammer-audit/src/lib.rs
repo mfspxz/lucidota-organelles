@@ -13,23 +13,132 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
-/// Wave105: bounded/masked error echo.
-fn echo(s: &str) -> String {
-    s.chars().take(64).map(|c| {
-        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
-    }).collect()
+/// Wave144: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
 }
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave144: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
+/// Wave144: duplicate object keys were silently last-wins in
+/// serde_json::Value parsing; reject them at any depth.
+struct StrictValue(serde_json::Value);
+impl<'de> serde::Deserialize<'de> for StrictValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = StrictValue;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("any JSON value without duplicate object keys")
+            }
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<StrictValue, E> {
+                Ok(StrictValue(serde_json::Value::Bool(v)))
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<StrictValue, E> {
+                Ok(StrictValue(serde_json::json!(v)))
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<StrictValue, E> {
+                Ok(StrictValue(serde_json::json!(v)))
+            }
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<StrictValue, E> {
+                serde_json::Number::from_f64(v)
+                    .map(|n| StrictValue(serde_json::Value::Number(n)))
+                    .ok_or_else(|| E::custom("non-finite number"))
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<StrictValue, E> {
+                Ok(StrictValue(serde_json::Value::String(v.to_string())))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<StrictValue, E> {
+                Ok(StrictValue(serde_json::Value::String(v)))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<StrictValue, E> {
+                Ok(StrictValue(serde_json::Value::Null))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<StrictValue, A::Error> {
+                let mut out = Vec::new();
+                while let Some(StrictValue(v)) = seq.next_element()? {
+                    out.push(v);
+                }
+                Ok(StrictValue(serde_json::Value::Array(out)))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<StrictValue, A::Error> {
+                let mut out = serde_json::Map::new();
+                while let Some((k, StrictValue(v))) = map.next_entry::<String, StrictValue>()? {
+                    if out.insert(k.clone(), v).is_some() {
+                        return Err(serde::de::Error::custom(format!(
+                            "duplicate JSON object key {k:?}"
+                        )));
+                    }
+                }
+                Ok(StrictValue(serde_json::Value::Object(out)))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
 #[allow(dead_code)]
 /// Wave105: canonical identity (<=4096 chars, no control/invisible/bidi).
 fn canonical(s: &str) -> bool {
-    !s.trim().is_empty() && s.trim() == s && s.chars().count() <= 4096
-        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+    !s.trim().is_empty()
+        && s.trim() == s
+        && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || is_invisible(c))
 }
 
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("object input required"))?;
+        .ok_or_else(|| err(format!("input must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
             return Err(err(format!("unknown field {}", echo(k))));
@@ -78,25 +187,33 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 }
 
 #[allow(dead_code)]
-fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
-    let a = v.as_array().ok_or_else(|| err("string array required"))?;
+fn str_list_named(v: &Value, name: &str) -> Result<Vec<String>, OrganelleError> {
+    let a = v
+        .as_array()
+        .ok_or_else(|| err(format!("{name} must be an array, got {}", shape(v))))?;
     if a.len() > 100_000 {
-        return Err(err("string array capped at 100000"));
+        return Err(err(format!("{name} capped at 100000")));
     }
     a.iter()
-        .map(|x| {
+        .enumerate()
+        .map(|(i, x)| {
             x.as_str()
                 .map(String::from)
-                .ok_or_else(|| err("string array required"))
+                .ok_or_else(|| err(format!("{name}[{i}] must be a string, got {}", shape(x))))
         })
         .collect()
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key]
+    field(input, key)?
         .as_str()
         .map(String::from)
-        .ok_or_else(|| err(format!("{key} required (string)")))
+        .ok_or_else(|| {
+            err(format!(
+                "{key} must be a string, got {}",
+                shape(&input[key])
+            ))
+        })
 }
 #[allow(dead_code)]
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -112,9 +229,12 @@ fn opt_u64(input: &Value, key: &str, default: u64, cap: u64) -> Result<usize, Or
     match input.get(key) {
         None => Ok(default as usize),
         Some(v) => {
-            let n = v
-                .as_u64()
-                .ok_or_else(|| err(format!("{key} must be a non-negative integer")))?;
+            let n = v.as_u64().ok_or_else(|| {
+                err(format!(
+                    "{key} must be a non-negative integer, got {}",
+                    shape(v)
+                ))
+            })?;
             if n > cap {
                 return Err(err(format!("{key} exceeds {cap}")));
             }
@@ -130,20 +250,26 @@ const LAWS: [&str; 5] = [
     "AMBIENT_GRAPH_TRUTH",
 ];
 fn validate_finding(f: &Value) -> Result<(usize, &str), String> {
-    let obj = f.as_object().ok_or("finding must be an object")?;
+    let obj = f
+        .as_object()
+        .ok_or_else(|| format!("finding must be an object, got {}", shape(f)))?;
     for k in obj.keys() {
         if !["violations", "verdict"].contains(&k.as_str()) {
-            return Err("unknown finding field".to_string());
+            return Err(format!("unknown finding field {}", echo(k)));
         }
     }
-    let violations = obj
-        .get("violations")
-        .and_then(Value::as_array)
-        .ok_or("violations array required")?;
-    let verdict = obj
-        .get("verdict")
-        .and_then(Value::as_str)
-        .ok_or("verdict string required")?;
+    let violations = match obj.get("violations") {
+        None => return Err("violations: missing required field".to_string()),
+        Some(v) => v
+            .as_array()
+            .ok_or_else(|| format!("violations must be an array, got {}", shape(v)))?,
+    };
+    let verdict = match obj.get("verdict") {
+        None => return Err("verdict: missing required field".to_string()),
+        Some(v) => v
+            .as_str()
+            .ok_or_else(|| format!("verdict must be a string, got {}", shape(v)))?,
+    };
     if !matches!(verdict, "CLEAN" | "VIOLATIONS_FOUND" | "PARSE_ERROR") {
         return Err("unknown verdict".to_string());
     }
@@ -156,28 +282,51 @@ fn validate_finding(f: &Value) -> Result<(usize, &str), String> {
     if violations.len() > 100_000 {
         return Err("violations exceeds 100000".to_string());
     }
-    for v in violations {
-        let v = v.as_object().ok_or("violation must be an object")?;
+    for (i, v) in violations.iter().enumerate() {
+        let v = v
+            .as_object()
+            .ok_or_else(|| format!("violations[{i}] must be an object, got {}", shape(v)))?;
         for k in v.keys() {
             if !["law", "line", "detail"].contains(&k.as_str()) {
-                return Err("unknown violation field".to_string());
+                return Err(format!("unknown violation field {}", echo(k)));
             }
         }
-        let law = v
-            .get("law")
-            .and_then(Value::as_str)
-            .ok_or("law string required")?;
+        let law = match v.get("law") {
+            None => return Err("law: missing required field".to_string()),
+            Some(x) => x
+                .as_str()
+                .ok_or_else(|| format!("law must be a string, got {}", shape(x)))?,
+        };
         if !LAWS.contains(&law) {
-            return Err("unknown law".to_string());
+            return Err(format!("unknown law {}", echo(law)));
         }
         match v.get("line") {
+            None => return Err("line: missing required field".to_string()),
             Some(Value::Null) => {}
             Some(n) if n.as_u64().is_some() => {}
-            _ => return Err("line must be a non-negative integer or null".to_string()),
+            Some(n) => {
+                return Err(format!(
+                    "line must be a non-negative integer or null, got {}",
+                    shape(n)
+                ))
+            }
         }
-        match v.get("detail").and_then(Value::as_str) {
-            Some(d) if !d.trim().is_empty() && d.chars().count() <= 4096 => {}
-            _ => return Err("detail must be a non-blank string".to_string()),
+        // Wave144: invisible/control-laden detail echoed into receipts.
+        match v.get("detail") {
+            None => return Err("detail: missing required field".to_string()),
+            Some(x) => {
+                let d = x
+                    .as_str()
+                    .ok_or_else(|| format!("detail must be a string, got {}", shape(x)))?;
+                if d.trim().is_empty()
+                    || d.chars().count() > 4096
+                    || d.chars().any(|c| c.is_control() || is_invisible(c))
+                {
+                    return Err(
+                        "detail must be a canonical non-blank string <=4096 chars".to_string()
+                    );
+                }
+            }
         }
     }
     Ok((violations.len(), verdict))
@@ -218,7 +367,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     text = text[4..].to_string();
                 }
             }
-            match serde_json::from_str::<Value>(&text) {
+            // Wave144: duplicate keys in the auditor response were
+            // silently last-wins (verdict overwrite).
+            match serde_json::from_str::<StrictValue>(&text).map(|StrictValue(v)| v) {
                 Ok(v) => match validate_finding(&v) {
                     Ok(_) => Ok(v),
                     Err(e) => Ok(serde_json::json!({"violations": [],
@@ -232,19 +383,32 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             check_fields(input, &["findings", "ts", "model"])?;
             let model = match input.get("model") {
                 None => "llama-3.3-70b-versatile".to_string(),
-                Some(v) => v
-                    .as_str()
-                    .filter(|s| ident(s))
-                    .map(String::from)
-                    .ok_or_else(|| err("model must be a non-blank unpadded string"))?,
+                Some(v) => {
+                    let s = v
+                        .as_str()
+                        .ok_or_else(|| err(format!("model must be a string, got {}", shape(v))))?;
+                    if !ident(s) {
+                        return Err(err("model must be a canonical non-blank unpadded string"));
+                    }
+                    s.to_string()
+                }
             };
             match input.get("ts") {
+                None => return Err(err("ts: missing required field")),
                 Some(Value::String(t)) if ident(t) => {}
-                _ => return Err(err("ts must be a non-blank unpadded string")),
+                Some(v) => {
+                    return Err(err(format!(
+                        "ts must be a canonical non-blank unpadded string, got {}",
+                        shape(v)
+                    )))
+                }
             }
-            let findings = input["findings"]
-                .as_array()
-                .ok_or_else(|| err("findings array required"))?;
+            let findings = field(input, "findings")?.as_array().ok_or_else(|| {
+                err(format!(
+                    "findings must be an array, got {}",
+                    shape(&input["findings"])
+                ))
+            })?;
             if findings.len() > 100_000 {
                 return Err(err("findings exceeds 100000"));
             }
@@ -265,8 +429,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 }
             }
             let _ = budget;
-            for f in findings {
-                let (n, verdict) = validate_finding(f).map_err(err)?;
+            for (i, f) in findings.iter().enumerate() {
+                let (n, verdict) =
+                    validate_finding(f).map_err(|e| err(format!("findings[{i}]: {e}")))?;
                 if verdict == "PARSE_ERROR" {
                     return Err(err("PARSE_ERROR finding cannot aggregate into a receipt"));
                 }
@@ -307,8 +472,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     }
                 }
             }
-            let existing = str_list(&input["existing"])?;
-            let changed = str_list(&input["changed"])?;
+            let existing = str_list_named(field(input, "existing")?, "existing")?;
+            let changed = str_list_named(field(input, "changed")?, "changed")?;
             if existing.len() > 100_000 || changed.len() > 100_000 {
                 return Err(err("changed/existing exceeds 100000"));
             }
@@ -350,28 +515,28 @@ pub fn manifest() -> OrganelleManifest {
                 op: "prompt".to_string(),
                 description: "Law auditor prompt for one script".to_string(),
                 input_schema: serde_json::json!({"type":"object","required":["path","content"],"additionalProperties":false,"properties":{"path":{"type":"string","minLength":1,"maxLength":4096},"content":{"type":"string","maxLength":1000000},"max_chars":{"type":"integer","minimum":0,"maximum":1000000,"default":6000}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "parse_response".to_string(),
-                description: "Parse auditor JSON response (fence strip)".to_string(),
+                description: "Parse auditor JSON response (fence strip); duplicate response keys rejected, law enum RAW_GRAPH_WRITE, verdict enum CLEAN, CLEAN iff no violations, line integer or null, detail canonical".to_string(),
                 input_schema: serde_json::json!({"type":"object","required":["text"],"additionalProperties":false,"properties":{"text":{"type":"string","maxLength":1000000}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "receipt".to_string(),
-                description: "Aggregate findings into audit receipt".to_string(),
-                input_schema: serde_json::json!({"type":"object","required":["findings","ts"],"additionalProperties":false,"properties":{"findings":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["violations","verdict"],"properties":{"violations":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["law","line","detail"],"properties":{"law":{"type":"string","maxLength":4096},"line":{"minimum":0},"detail":{"type":"string","minLength":1,"maxLength":4096}}}},"verdict":{"type":"string","maxLength":4096}}}},"ts":{"type":"string","minLength":1,"maxLength":4096},"model":{"type":"string","minLength":1,"maxLength":4096}}}),
-                mutation_class: None,
+                description: "Aggregate findings into audit receipt; PARSE_ERROR cannot aggregate, 100000 total violations, detail canonical".to_string(),
+                input_schema: serde_json::json!({"type":"object","required":["findings","ts"],"additionalProperties":false,"properties":{"findings":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["violations","verdict"],"properties":{"violations":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["law","line","detail"],"properties":{"law":{"type":"string","enum":["RAW_GRAPH_WRITE","MISSING_WORKER_CONTRACT","SLOP","MISSING_RECEIPT","AMBIENT_GRAPH_TRUTH"],"description":"law enum RAW_GRAPH_WRITE|MISSING_WORKER_CONTRACT|SLOP|MISSING_RECEIPT|AMBIENT_GRAPH_TRUTH"},"line":{"minimum":0,"description":"line integer or null"},"detail":{"type":"string","minLength":1,"maxLength":4096}}}},"verdict":{"type":"string","enum":["CLEAN","VIOLATIONS_FOUND","PARSE_ERROR"],"description":"verdict enum CLEAN|VIOLATIONS_FOUND|PARSE_ERROR; CLEAN iff no violations"}}}},"ts":{"type":"string","minLength":1,"maxLength":4096},"model":{"type":"string","minLength":1,"maxLength":4096}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "recent_filter".to_string(),
-                description: "Filter changed paths to scripts/*.py existing".to_string(),
+                description: "Filter changed paths to scripts/*.py existing; canonical paths, sorted deduped scripts/*.py targets".to_string(),
                 input_schema: serde_json::json!({"type":"object","required":["changed","existing"],"additionalProperties":false,"properties":{"changed":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"existing":{"type":"array","maxItems":100000,"items":{"type":"string","minLength":1,"maxLength":4096}},"max_files":{"type":"integer","minimum":0,"maximum":100000,"default":20}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

@@ -8,7 +8,7 @@
   "codon": "bl",
   "contracts": [
     {
-      "description": "plan_launches worker selection",
+      "description": "plan_launches worker selection; batch values depth at most 100, 100000 nodes, 1000000 total chars",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -31,10 +31,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "plan"
     },
     {
-      "description": "Delegate subprocess command for one batch",
+      "description": "Delegate subprocess command for one batch; canonical python/model identity, no leading '-', batch depth at most 100, 100000 nodes, 1000000 total chars",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -69,10 +70,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "command"
     },
     {
-      "description": "Parse delegate stdout into launch record",
+      "description": "Parse delegate stdout into launch record; canonical blockers, canonical report_path, elapsed_ms/batch_size within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -109,6 +111,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "parse_launch"
     }
   ],

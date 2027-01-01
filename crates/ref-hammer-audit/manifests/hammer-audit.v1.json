@@ -34,10 +34,11 @@
     ],
     "type": "object"
    },
+   "mutation_class": "read_only",
    "op": "prompt"
   },
   {
-   "description": "Parse auditor JSON response (fence strip)",
+   "description": "Parse auditor JSON response (fence strip); duplicate response keys rejected, law enum RAW_GRAPH_WRITE, verdict enum CLEAN, CLEAN iff no violations, line integer or null, detail canonical",
    "input_schema": {
     "additionalProperties": false,
     "properties": {
@@ -51,10 +52,11 @@
     ],
     "type": "object"
    },
+   "mutation_class": "read_only",
    "op": "parse_response"
   },
   {
-   "description": "Aggregate findings into audit receipt",
+   "description": "Aggregate findings into audit receipt; PARSE_ERROR cannot aggregate, 100000 total violations, detail canonical",
    "input_schema": {
     "additionalProperties": false,
     "properties": {
@@ -63,7 +65,12 @@
        "additionalProperties": false,
        "properties": {
         "verdict": {
-         "maxLength": 4096,
+         "description": "verdict enum CLEAN|VIOLATIONS_FOUND|PARSE_ERROR; CLEAN iff no violations",
+         "enum": [
+          "CLEAN",
+          "VIOLATIONS_FOUND",
+          "PARSE_ERROR"
+         ],
          "type": "string"
         },
         "violations": {
@@ -76,10 +83,18 @@
             "type": "string"
            },
            "law": {
-            "maxLength": 4096,
+            "description": "law enum RAW_GRAPH_WRITE|MISSING_WORKER_CONTRACT|SLOP|MISSING_RECEIPT|AMBIENT_GRAPH_TRUTH",
+            "enum": [
+             "RAW_GRAPH_WRITE",
+             "MISSING_WORKER_CONTRACT",
+             "SLOP",
+             "MISSING_RECEIPT",
+             "AMBIENT_GRAPH_TRUTH"
+            ],
             "type": "string"
            },
            "line": {
+            "description": "line integer or null",
             "minimum": 0
            }
           },
@@ -120,10 +135,11 @@
     ],
     "type": "object"
    },
+   "mutation_class": "read_only",
    "op": "receipt"
   },
   {
-   "description": "Filter changed paths to scripts/*.py existing",
+   "description": "Filter changed paths to scripts/*.py existing; canonical paths, sorted deduped scripts/*.py targets",
    "input_schema": {
     "additionalProperties": false,
     "properties": {
@@ -158,6 +174,7 @@
     ],
     "type": "object"
    },
+   "mutation_class": "read_only",
    "op": "recent_filter"
   }
  ],

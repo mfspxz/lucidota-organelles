@@ -12,6 +12,54 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave144: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes
+/// and identity checks; truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave144: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -120,6 +168,9 @@ fn py_json_sorted_compact(v: &Value) -> String {
                     '\n' => out.push_str("\\n"),
                     '\r' => out.push_str("\\r"),
                     '\t' => out.push_str("\\t"),
+                    // Wave144: Python json.dumps uses short \b \f escapes.
+                    '\u{8}' => out.push_str("\\b"),
+                    '\u{c}' => out.push_str("\\f"),
                     c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
                     c if (c as u32) < 0x7f => out.push(c),
                     c if (c as u32) <= 0xffff => out.push_str(&format!("\\u{:04x}", c as u32)),
@@ -164,8 +215,7 @@ fn py_json_sorted_compact(v: &Value) -> String {
 fn bad_identity_char(c: char) -> bool {
     // Wave109: identity fields rejected control characters only, so
     // bidi/invisible lookalikes passed as python/model/blocker identities.
-    c.is_control()
-        || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+    c.is_control() || is_invisible(c)
 }
 fn exact(v: &Value) -> Option<f64> {
     // Integers beyond 2^53 lose identity through f64 consumers.
@@ -181,10 +231,10 @@ fn exact(v: &Value) -> Option<f64> {
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let o = input
         .as_object()
-        .ok_or_else(|| err("input object required"))?;
+        .ok_or_else(|| err(format!("input must be an object, got {}", shape(input))))?;
     for k in o.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -222,24 +272,27 @@ fn check_batch(v: &Value) -> Result<(), OrganelleError> {
 fn opt_str<'a>(input: &'a Value, key: &str, default: &'a str) -> Result<&'a str, OrganelleError> {
     match input.get(key) {
         None => Ok(default),
-        Some(v) => v
-            .as_str()
-            .filter(|t| {
-                // Wave109: a leading '-' is parsed as a delegate flag
-                // (model="--execute"), embedded whitespace is not an
-                // identity, bidi/invisible lookalikes passed.
-                !t.is_empty()
-                    && t.trim() == *t
-                    && !t.starts_with('-')
-                    && !t.chars().any(|c| c.is_whitespace())
-                    && t.chars().count() <= 4096
-                    && !t.chars().any(bad_identity_char)
-            })
-            .ok_or_else(|| {
-                err(format!(
-                    "{key} must be a non-empty string <=4096 chars without control characters"
-                ))
-            }),
+        Some(v) => {
+            let t = v
+                .as_str()
+                .ok_or_else(|| err(format!("{key} must be a string, got {}", shape(v))))?;
+            // Wave109: a leading '-' is parsed as a delegate flag
+            // (model="--execute"), embedded whitespace is not an
+            // identity, bidi/invisible lookalikes passed.
+            if !t.is_empty()
+                && t.trim() == t
+                && !t.starts_with('-')
+                && !t.chars().any(|c| c.is_whitespace())
+                && t.chars().count() <= 4096
+                && !t.chars().any(bad_identity_char)
+            {
+                Ok(t)
+            } else {
+                Err(err(format!(
+                    "{key} must be a canonical non-empty string <=4096 chars without control characters"
+                )))
+            }
+        }
     }
 }
 fn opt_int(
@@ -251,10 +304,12 @@ fn opt_int(
 ) -> Result<i64, OrganelleError> {
     match input.get(key) {
         None => Ok(default),
-        Some(v) => v
-            .as_i64()
-            .filter(|n| (lo..=hi).contains(n))
-            .ok_or_else(|| err(format!("{key} must be an integer in {lo}..={hi}"))),
+        Some(v) => v.as_i64().filter(|n| (lo..=hi).contains(n)).ok_or_else(|| {
+            err(format!(
+                "{key} must be an integer in {lo}..={hi}, got {}",
+                shape(v)
+            ))
+        }),
     }
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
@@ -262,14 +317,22 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "plan" => {
             check_fields(input, &["batches", "max_cloud_workers"])?;
             let maxw = opt_int(input, "max_cloud_workers", 24, 1, 100_000)?;
-            let batches = input["batches"]
-                .as_array()
-                .ok_or_else(|| err("batches array required"))?;
+            let batches = field(input, "batches")?.as_array().ok_or_else(|| {
+                err(format!(
+                    "batches must be an array, got {}",
+                    shape(&input["batches"])
+                ))
+            })?;
             if batches.len() > 100_000 {
                 return Err(err("batches: <=100000 required"));
             }
-            if batches.iter().any(|b| !b.is_object()) {
-                return Err(err("each batch must be an object"));
+            for (i, b) in batches.iter().enumerate() {
+                if !b.is_object() {
+                    return Err(err(format!(
+                        "batches[{i}] must be an object, got {}",
+                        shape(b)
+                    )));
+                }
             }
             check_batch(&input["batches"])?;
             let selected = (batches.len() as i64).min(maxw);
@@ -288,11 +351,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 None => false,
                 Some(v) => v
                     .as_bool()
-                    .ok_or_else(|| err("execute must be a boolean"))?,
+                    .ok_or_else(|| err(format!("execute must be a boolean, got {}", shape(v))))?,
             };
+            field(input, "batch")?;
             check_batch(&input["batch"])?;
             if !input["batch"].is_object() {
-                return Err(err("batch object required"));
+                return Err(err(format!(
+                    "batch must be an object, got {}",
+                    shape(&input["batch"])
+                )));
             }
             let task = py_json_sorted_compact(&input["batch"]);
             let mut cmd = vec![
@@ -330,7 +397,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // batch_size/subreceipt were masked by missing/malformed stdout.
             let stderr = match input.get("stderr") {
                 None => "",
-                Some(v) => v.as_str().ok_or_else(|| err("stderr must be a string"))?,
+                Some(v) => v
+                    .as_str()
+                    .ok_or_else(|| err(format!("stderr must be a string, got {}", shape(v))))?,
             };
             if stderr.chars().count() > 1_000_000 {
                 return Err(err("stderr: <=1000000 chars required"));
@@ -341,7 +410,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .filter(|f| f.is_finite() && *f >= 0.0 && *f <= 9_007_199_254_740_991.0)
                     .is_none()
                 {
-                    return Err(err("elapsed_ms must be a non-negative number"));
+                    return Err(err(format!(
+                        "elapsed_ms must be a non-negative number within 2^53, got {}",
+                        shape(v)
+                    )));
                 }
             }
             if let Some(v) = input.get("batch_size") {
@@ -349,7 +421,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .filter(|n| *n >= 0 && *n <= 9_007_199_254_740_991)
                     .is_none()
                 {
-                    return Err(err("batch_size must be a non-negative integer"));
+                    return Err(err(format!(
+                        "batch_size must be a non-negative integer within 2^53, got {}",
+                        shape(v)
+                    )));
                 }
             }
             // Validate a present subreceipt even without REPORT_PATH;
@@ -359,36 +434,48 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 None => None,
                 Some(sr) => {
                     if !sr.is_object() {
-                        return Err(err("subreceipt must be an object"));
+                        return Err(err(format!(
+                            "subreceipt must be an object, got {}",
+                            shape(sr)
+                        )));
                     }
                     check_batch(sr)?;
                     let mut bl: Vec<Value> = Vec::new();
                     if let Some(b) = sr.get("blockers") {
-                        let arr = b
-                            .as_array()
-                            .ok_or_else(|| err("blockers must be an array"))?;
-                        if arr.len() > 100_000
-                            || arr.iter().any(|x| {
-                                x.as_str()
-                                    .map(|s| {
-                                        s.is_empty()
-                                            || s.trim() != s
-                                            || s.chars().count() > 4096
-                                            || s.chars().any(bad_identity_char)
-                                    })
-                                    .unwrap_or(true)
-                            })
-                        {
-                            return Err(err(
-                                "blockers must be <=100000 non-blank unpadded strings <=4096 chars without control characters",
-                            ));
+                        let arr = b.as_array().ok_or_else(|| {
+                            err(format!("blockers must be an array, got {}", shape(b)))
+                        })?;
+                        if arr.len() > 100_000 {
+                            return Err(err("blockers must be <=100000 entries"));
+                        }
+                        for (i, x) in arr.iter().enumerate() {
+                            let s = x.as_str().ok_or_else(|| {
+                                err(format!("blockers[{i}] must be a string, got {}", shape(x)))
+                            })?;
+                            if s.is_empty()
+                                || s.trim() != s
+                                || s.chars().count() > 4096
+                                || s.chars().any(bad_identity_char)
+                            {
+                                return Err(err(
+                                    "blockers must be non-blank unpadded strings <=4096 chars without control characters",
+                                ));
+                            }
                         }
                         bl.extend(arr.iter().cloned());
                     }
                     Some((sr.clone(), bl))
                 }
             };
-            let stdout = text_of(input, "stdout")?;
+            let stdout = field(input, "stdout")?
+                .as_str()
+                .ok_or_else(|| {
+                    err(format!(
+                        "stdout must be a string, got {}",
+                        shape(&input["stdout"])
+                    ))
+                })?
+                .to_string();
             if stdout.chars().count() > 1_000_000 {
                 return Err(err("stdout: <=1000000 chars required"));
             }
@@ -426,7 +513,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "stdout_tail": tail(&stdout), "stderr_tail": tail(stderr),
                 "batch_size": input["batch_size"]}))
         }
-        _ => Err(OrganelleError::not_found("unknown op")),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -435,9 +525,9 @@ pub fn manifest() -> OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "batch-launcher".to_string(), codon: "bl".to_string(),
         version: "1.0.0".to_string(), description: "Reference Groq batch launcher plan/command kernel (scripts/groq_batch_launcher.py port)".to_string(),
-        contracts: vec![Contract { op: "plan".to_string(), description: "plan_launches worker selection".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["batches"],"properties":{"batches":{"type":"array","maxItems":100000,"items":{"type":"object"}},"max_cloud_workers":{"type":"integer","minimum":1,"maximum":100000,"default":24}}}), mutation_class: None, required_capability: None },
-Contract { op: "command".to_string(), description: "Delegate subprocess command for one batch".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["batch"],"properties":{"batch":{"type":"object"},"python":{"type":"string","minLength":1,"maxLength":4096,"default":"python3"},"model":{"type":"string","minLength":1,"maxLength":4096,"default":"llama-3.1-8b-instant"},"max_tokens":{"type":"integer","minimum":1,"maximum":1000000,"default":256},"execute":{"type":"boolean","default":false}}}), mutation_class: None, required_capability: None },
-Contract { op: "parse_launch".to_string(), description: "Parse delegate stdout into launch record".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["stdout"],"properties":{"stdout":{"type":"string","maxLength":1000000},"stderr":{"type":"string","maxLength":1000000},"returncode":{"type":"integer","minimum":-1000000,"maximum":1000000,"default":124},"elapsed_ms":{"type":"number","minimum":0,"maximum":9007199254740991u64},"batch_size":{"type":"integer","minimum":0,"maximum":9007199254740991u64},"subreceipt":{"type":"object"}}}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "plan".to_string(), description: "plan_launches worker selection; batch values depth at most 100, 100000 nodes, 1000000 total chars".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["batches"],"properties":{"batches":{"type":"array","maxItems":100000,"items":{"type":"object"}},"max_cloud_workers":{"type":"integer","minimum":1,"maximum":100000,"default":24}}}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None },
+Contract { op: "command".to_string(), description: "Delegate subprocess command for one batch; canonical python/model identity, no leading '-', batch depth at most 100, 100000 nodes, 1000000 total chars".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["batch"],"properties":{"batch":{"type":"object"},"python":{"type":"string","minLength":1,"maxLength":4096,"default":"python3"},"model":{"type":"string","minLength":1,"maxLength":4096,"default":"llama-3.1-8b-instant"},"max_tokens":{"type":"integer","minimum":1,"maximum":1000000,"default":256},"execute":{"type":"boolean","default":false}}}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None },
+Contract { op: "parse_launch".to_string(), description: "Parse delegate stdout into launch record; canonical blockers, canonical report_path, elapsed_ms/batch_size within 2^53".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["stdout"],"properties":{"stdout":{"type":"string","maxLength":1000000},"stderr":{"type":"string","maxLength":1000000},"returncode":{"type":"integer","minimum":-1000000,"maximum":1000000,"default":124},"elapsed_ms":{"type":"number","minimum":0,"maximum":9007199254740991u64},"batch_size":{"type":"integer","minimum":0,"maximum":9007199254740991u64},"subreceipt":{"type":"object"}}}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly,
             declared_valence: Valence::Proven, required_capability: None,
             granted_capabilities: vec![] },

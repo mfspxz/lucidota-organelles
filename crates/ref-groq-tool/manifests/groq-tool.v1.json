@@ -8,7 +8,7 @@
   "codon": "gt",
   "contracts": [
     {
-      "description": "select_model route chain walk",
+      "description": "select_model route chain walk; canonical route/model identity, unique active entries, 10000000 total active text",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -31,6 +31,14 @@
             "type": "string"
           },
           "route": {
+            "enum": [
+              "scout",
+              "json",
+              "code",
+              "reason",
+              "critic",
+              "fallback"
+            ],
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
@@ -42,6 +50,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "select"
     },
     {
@@ -86,6 +95,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "payload"
     },
     {
@@ -96,10 +106,11 @@
         "required": [],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "routes"
     },
     {
-      "description": "Exponential retry sleep 2^attempt",
+      "description": "Exponential retry sleep 2^attempt; attempt <= 63 when attempt < retries, 2^attempt u64 budget",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -118,6 +129,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "retry_sleep"
     }
   ],
