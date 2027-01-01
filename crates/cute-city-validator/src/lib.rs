@@ -97,13 +97,27 @@ fn vkey(v: &Value) -> String {
 
 /// Wave92: echoes in violations/errors were unbounded.
 pub(crate) fn bounded(s: &str) -> String {
+    bounded_len(s, 64)
+}
+
+/// Wave127: extended invisible set; violation messages echoed ids and
+/// holder values unbounded (5000-char ids with variation selectors).
+fn bounded_len(s: &str, max: usize) -> String {
+    // Fast path: short printable-ASCII needs no sanitizing (keeps
+    // validate() over 30k-receipt chains inside its timing bound).
+    if s.len() <= max && s.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+        return s.to_string();
+    }
     let mut out: String = s
         .chars()
-        .take(64)
+        .take(max)
         .map(|c| {
             if c.is_control()
-                || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                    | '\u{2028}' | '\u{2029}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+                || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+                    | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                    | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+                    | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                    | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
             {
                 '?'
             } else {
@@ -111,10 +125,14 @@ pub(crate) fn bounded(s: &str) -> String {
             }
         })
         .collect();
-    if s.chars().count() > 64 {
+    if s.chars().count() > max {
         out.push('…');
     }
     out
+}
+
+fn sanitize_violations(v: Vec<String>) -> Vec<String> {
+    v.iter().map(|s| bounded_len(s, 384)).collect()
 }
 
 fn table<'a>(ds: &'a Value, key: &str) -> &'a [Value] {
@@ -714,9 +732,18 @@ pub fn check_graph_acyclicity(ds: &Value) -> Vec<String> {
     let mut wo_edges: Vec<(String, Vec<String>)> = Vec::new();
     for w in table(ds, "work_orders") {
         let id = key_of(field(w, "id").unwrap_or(&Value::Null), &mut display);
+        // Wave127: mistyped depends_on (bare string) was silently
+        // treated as no dependencies, hiding cycles.
         let deps = match field(w, "depends_on") {
+            None | Some(Value::Null) => Vec::new(),
             Some(Value::Array(a)) => a.iter().map(|d| key_of(d, &mut display)).collect(),
-            _ => Vec::new(),
+            Some(_) => {
+                violations.push(format!(
+                    "DATASET_MALFORMED: work_order {} depends_on must be array",
+                    bounded(&py_str(field(w, "id").unwrap_or(&Value::Null)))
+                ));
+                Vec::new()
+            }
         };
         wo_edges.push((id, deps));
     }
@@ -729,9 +756,21 @@ pub fn check_graph_acyclicity(ds: &Value) -> Vec<String> {
     let mut place_edges: Vec<(String, Vec<String>)> = Vec::new();
     for p in table(ds, "places") {
         let id = key_of(field(p, "id").unwrap_or(&Value::Null), &mut display);
+        // Wave127: mistyped parent_place (array/object/number) was
+        // silently treated as a parent id or ignored.
         let parents = match field(p, "parent_place") {
-            Some(v) if py_truthy(v) => vec![key_of(v, &mut display)],
-            _ => Vec::new(),
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::String(v)) if !v.is_empty() => {
+                vec![key_of(&Value::String(v.clone()), &mut display)]
+            }
+            Some(Value::String(_)) => Vec::new(),
+            Some(_) => {
+                violations.push(format!(
+                    "DATASET_MALFORMED: place {} parent_place must be string or null",
+                    bounded(&py_str(field(p, "id").unwrap_or(&Value::Null)))
+                ));
+                Vec::new()
+            }
         };
         place_edges.push((id, parents));
     }
@@ -949,12 +988,27 @@ pub fn check_resource_overbooking(ds: &Value) -> Vec<String> {
             ));
         }
     }
-    let mut quantities: HashMap<String, Option<i64>> = HashMap::new();
+    // Wave127: integral floats (2.0) are JSON Schema integers and
+    // u64 quantities overflow i64; both were called malformed and
+    // the overbooking check was skipped.
+    fn nonneg_int(v: &Value) -> Option<i128> {
+        if let Some(i) = v.as_i64() {
+            return (i >= 0).then_some(i as i128);
+        }
+        if let Some(u) = v.as_u64() {
+            return Some(u as i128);
+        }
+        match v.as_f64() {
+            Some(f) if f.is_finite() && f.fract() == 0.0 && f >= 0.0 && f < 1e36 => Some(f as i128),
+            _ => None,
+        }
+    }
+    let mut quantities: HashMap<String, Option<i128>> = HashMap::new();
     for r in table(ds, "resources") {
         // Wave92: float/negative quantity silently skipped the check.
         let quantity = match field(r, "quantity") {
             None | Some(Value::Null) => None,
-            Some(q) => match q.as_i64().filter(|n| *n >= 0) {
+            Some(q) => match nonneg_int(q) {
                 Some(n) => Some(n),
                 None => {
                     violations.push(format!(
@@ -976,7 +1030,7 @@ pub fn check_resource_overbooking(ds: &Value) -> Vec<String> {
     }
     let mut malformed_windows: HashSet<String> = HashSet::new();
     // Insertion-ordered grouping, mirroring the Python dict.
-    let mut by_resource: Vec<(String, Vec<(Dt, Dt, i64)>)> = Vec::new();
+    let mut by_resource: Vec<(String, Vec<(Dt, Dt, i128)>)> = Vec::new();
     for r in table(ds, "reservations") {
         if field(r, "status") != Some(&Value::String("confirmed".into())) {
             continue;
@@ -1013,7 +1067,7 @@ pub fn check_resource_overbooking(ds: &Value) -> Vec<String> {
         // party_size silently became 1.
         let size = match field(r, "party_size") {
             None | Some(Value::Null) => 1,
-            Some(v) => match v.as_i64().filter(|n| *n > 0) {
+            Some(v) => match nonneg_int(v).filter(|n| *n > 0) {
                 Some(n) => n,
                 None => {
                     violations.push(format!(
@@ -1036,7 +1090,7 @@ pub fn check_resource_overbooking(ds: &Value) -> Vec<String> {
             _ => continue,
         };
         // (instant, kind, size, when) — kind 0 = end, 1 = start.
-        let mut events: Vec<(i128, u8, i64, Dt)> = Vec::new();
+        let mut events: Vec<(i128, u8, i128, Dt)> = Vec::new();
         for (start, end, size) in windows {
             events.push((start.epoch_micros, 1, *size, start.clone()));
             events.push((end.epoch_micros, 0, *size, end.clone()));
@@ -1044,12 +1098,8 @@ pub fn check_resource_overbooking(ds: &Value) -> Vec<String> {
         events.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
         let mut running: i128 = 0;
         for (_, kind, size, when) in &events {
-            running += if *kind == 1 {
-                *size as i128
-            } else {
-                -(*size as i128)
-            };
-            if *kind == 1 && running > quantity as i128 {
+            running += if *kind == 1 { *size } else { -*size };
+            if *kind == 1 && running > quantity {
                 violations.push(format!(
                     "RESOURCE_OVERBOOKED: {} has {} confirmed units at {} exceeding quantity {}",
                     py_str(&serde_json::from_str(resource_key).unwrap_or(Value::Null)),
@@ -1382,6 +1432,14 @@ fn check_receipt_chain(signed: &[&Value]) -> Vec<String> {
             ));
         }
     }
+    // Wave127: multiple genesis receipts formed parallel chains
+    // silently; a chain has exactly one genesis.
+    if genesis.len() > 1 {
+        violations.push(format!(
+            "RECEIPT_CHAIN_LINK_BROKEN: {} genesis receipts (multiple chains); exactly one genesis expected",
+            genesis.len()
+        ));
+    }
     let mut visited: HashSet<String> = HashSet::new();
     let mut stack: Vec<Value> = genesis.clone();
     while let Some(cur) = stack.pop() {
@@ -1478,7 +1536,7 @@ pub fn validate(ds: &Value) -> Vec<String> {
     violations.extend(check_organization_last_owner(ds));
     violations.extend(check_resource_overbooking(ds));
     violations.extend(check_receipt_signatures(ds));
-    violations
+    sanitize_violations(violations)
 }
 
 pub mod organelle;

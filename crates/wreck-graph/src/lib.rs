@@ -16,14 +16,14 @@ use wreck_protocol::{ConflictKind, ConflictRef, ScopeItem};
 /// Wave93: format/bidi/separator characters that mint lookalike
 /// identities without being `char::is_control`.
 fn is_invisible(c: char) -> bool {
+    // Wave127: extended invisible set (variation selectors, tag
+    // chars, Hangul fillers, grapheme joiner, braille blank, ...).
     matches!(c,
-        '\u{00ad}' | '\u{061c}' | '\u{180e}'
-        | '\u{200b}'..='\u{200f}'
-        | '\u{2028}' | '\u{2029}'
-        | '\u{202a}'..='\u{202e}'
-        | '\u{2060}'..='\u{2064}'
-        | '\u{2066}'..='\u{206f}'
-        | '\u{feff}')
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+        | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
 }
 
 /// Wave93: identity comparison key — padded or invisible-padded
@@ -210,14 +210,17 @@ impl ChangeView {
                 }
                 // Wave60: dedup symbols/contracts like files already
                 // were; duplicates duplicated downstream conflicts.
+                // Wave127: padded/invisible variants duplicated.
                 ScopeItem::Symbol { name } => {
-                    if seen_symbols.insert(name.clone()) {
-                        v.symbols.push(name.clone());
+                    let key = canonical_key(name);
+                    if !key.is_empty() && seen_symbols.insert(key.clone()) {
+                        v.symbols.push(key);
                     }
                 }
                 ScopeItem::Contract { id } => {
-                    if seen_contracts.insert(id.clone()) {
-                        v.contracts.push(id.clone());
+                    let key = canonical_key(id);
+                    if !key.is_empty() && seen_contracts.insert(key.clone()) {
+                        v.contracts.push(key);
                     }
                 }
             }
@@ -248,10 +251,16 @@ pub struct PolicyRule {
 pub fn file_matches_patterns(path: &str, patterns: &[String]) -> bool {
     let path = normalize_path(path);
     patterns.iter().any(|p| {
+        // Wave127: padded/invisible-spelled patterns never matched;
+        // a blank pattern matched a blank path.
+        let p = canonical_key(p);
+        if p.is_empty() {
+            return false;
+        }
         if let Some(prefix) = p.strip_suffix('*') {
             path.starts_with(&normalize_path(prefix))
         } else {
-            path == normalize_path(p)
+            path == normalize_path(&p)
         }
     })
 }
@@ -291,7 +300,9 @@ pub fn classify(
         )) {
             continue;
         }
-        let declared = a_contracts.contains(&canonical_key(&rule.forbidden_contract));
+        // Wave127: blank canonical identities phantom-matched.
+        let forbidden_key = canonical_key(&rule.forbidden_contract);
+        let declared = !forbidden_key.is_empty() && a_contracts.contains(&forbidden_key);
         // Wave60: a skipped (unmeasured) file is still touched;
         // measuring only `files` let oversized forbidden files
         // bypass policy by being skipped.
@@ -319,7 +330,11 @@ pub fn classify(
     let merged_keys: HashSet<String> = merged.iter().map(|m| canonical_key(m)).collect();
     for (x, y) in [(a, b), (b, a)] {
         let y_key = canonical_key(&y.change_id);
-        if x.dependencies.iter().any(|d| canonical_key(d) == y_key) && !merged_keys.contains(&y_key)
+        if !y_key.is_empty()
+            && x.dependencies
+                .iter()
+                .any(|d| !canonical_key(d).is_empty() && canonical_key(d) == y_key)
+            && !merged_keys.contains(&y_key)
         {
             out.push(ConflictRef {
                 with_change: y.change_id.clone(),
@@ -370,7 +385,7 @@ pub fn classify(
     let mut seen_inv: HashSet<String> = HashSet::new();
     for inv in &a.invariants {
         let key = canonical_key(inv);
-        if seen_inv.insert(key.clone()) && b_invariants.contains(&key) {
+        if !key.is_empty() && seen_inv.insert(key.clone()) && b_invariants.contains(&key) {
             out.push(ConflictRef {
                 with_change: b.change_id.clone(),
                 kind: ConflictKind::Semantic,
@@ -382,7 +397,7 @@ pub fn classify(
     let mut seen_sym: HashSet<String> = HashSet::new();
     for sym in &a.symbols {
         let key = canonical_key(sym);
-        if seen_sym.insert(key.clone()) && b_symbols.contains(&key) {
+        if !key.is_empty() && seen_sym.insert(key.clone()) && b_symbols.contains(&key) {
             // Only a semantic conflict if there is no textual conflict on it
             // already (avoid double counting the same underlying collision).
             let already_textual = out
@@ -419,7 +434,13 @@ pub fn build_candidate(
         let mut conflicts = vec![];
         // Wave60: duplicate/blank change identities were accepted
         // (same id twice in `accepted`, merged_now ambiguous).
-        if v.change_id.trim().is_empty() || v.change_id.trim() != v.change_id {
+        // Wave127: invisible/control change_ids were accepted.
+        if v.change_id.trim().is_empty()
+            || v.change_id.trim() != v.change_id
+            || v.change_id
+                .chars()
+                .any(|c| c.is_control() || is_invisible(c))
+        {
             conflicts.push(ConflictRef {
                 with_change: "POLICY".to_string(),
                 kind: ConflictKind::Policy,
@@ -444,9 +465,10 @@ pub fn build_candidate(
                 || v.skipped
                     .iter()
                     .any(|f| file_matches_patterns(&f.path, &rule.file_patterns));
-            if v.contracts
-                .iter()
-                .any(|c| canonical_key(c) == canonical_key(&rule.forbidden_contract))
+            if (!canonical_key(&rule.forbidden_contract).is_empty()
+                && v.contracts
+                    .iter()
+                    .any(|c| canonical_key(c) == canonical_key(&rule.forbidden_contract)))
                 || measured
             {
                 conflicts.push(ConflictRef {
@@ -462,6 +484,9 @@ pub fn build_candidate(
         // dependency check against already-merged + accepted-this-round
         let merged_keys: HashSet<String> = merged_now.iter().map(|m| canonical_key(m)).collect();
         for dep in &v.dependencies {
+            if canonical_key(dep).is_empty() {
+                continue;
+            }
             if !merged_keys.contains(&canonical_key(dep)) {
                 conflicts.push(ConflictRef {
                     with_change: dep.clone(),
@@ -537,17 +562,25 @@ impl ChangeIndex {
                     .or_default()
                     .push(v.change_id.clone());
             }
+            // Wave127: index keys were raw spellings, splitting one
+            // identity across padded/invisible variants.
             for s in &v.symbols {
-                idx.by_symbol
-                    .entry(s.clone())
-                    .or_default()
-                    .push(v.change_id.clone());
+                let key = canonical_key(s);
+                if !key.is_empty() {
+                    idx.by_symbol
+                        .entry(key)
+                        .or_default()
+                        .push(v.change_id.clone());
+                }
             }
             for i in &v.invariants {
-                idx.by_invariant
-                    .entry(i.clone())
-                    .or_default()
-                    .push(v.change_id.clone());
+                let key = canonical_key(i);
+                if !key.is_empty() {
+                    idx.by_invariant
+                        .entry(key)
+                        .or_default()
+                        .push(v.change_id.clone());
+                }
             }
         }
         for v in idx

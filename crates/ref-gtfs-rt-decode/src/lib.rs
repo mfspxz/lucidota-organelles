@@ -82,8 +82,11 @@ fn bounded(s: &str) -> String {
         .take(64)
         .map(|c| {
             if c.is_control()
-                || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                    | '\u{2028}' | '\u{2029}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+                || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+                    | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                    | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+                    | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                    | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
             {
                 '?'
             } else {
@@ -151,6 +154,9 @@ fn read_varint(buf: &[u8], pos: &mut usize) -> Result<u128, DecodeError> {
 fn parse_fields(buf: &[u8]) -> Result<FieldMap, DecodeError> {
     let mut out: FieldMap = HashMap::new();
     let mut pos: usize = 0;
+    // Wave127: tiny varint fields amplified an 8MiB payload into
+    // ~4M HashMap entries; cap entries per message before storing.
+    let mut entries: usize = 0;
     while pos < buf.len() {
         let tag = read_varint(buf, &mut pos)?;
         let field = tag >> 3;
@@ -193,6 +199,10 @@ fn parse_fields(buf: &[u8]) -> Result<FieldMap, DecodeError> {
             }
             w => return Err(err(format!("unsupported wire type {w}"))),
         };
+        entries += 1;
+        if entries > 1_000_000 {
+            return Err(err("too many field entries (cap 1000000)"));
+        }
         out.entry(field).or_default().push(entry);
     }
     Ok(out)
@@ -351,6 +361,14 @@ fn feed_ts(root: &FieldMap) -> Result<Option<f64>, DecodeError> {
         None => Ok(None),
         Some(header) => {
             // Wave92: a DIFFERENTIAL feed decoded as a full snapshot.
+            // Wave127: incrementality in a non-varint wire type evaded
+            // the check and decoded as a full snapshot.
+            if header
+                .get(&2)
+                .is_some_and(|es| es.iter().any(|e| !matches!(e, Entry::Varint(_))))
+            {
+                return Err(err("unknown incrementality value (mistyped wire type)"));
+            }
             match get_num(&header, 2) {
                 None | Some(0.0) => Ok(get_num(&header, 3)),
                 Some(1.0) => Err(err("differential feed is not a full snapshot")),
@@ -361,8 +379,15 @@ fn feed_ts(root: &FieldMap) -> Result<Option<f64>, DecodeError> {
 }
 
 /// Wave92: is_deleted entities were emitted as live records.
-fn is_deleted(ent: &FieldMap) -> bool {
-    matches!(get_num(ent, 2), Some(v) if v != 0.0)
+/// Wave127: is_deleted in a non-varint wire type evaded deletion.
+fn is_deleted(ent: &FieldMap) -> Result<bool, DecodeError> {
+    if ent
+        .get(&2)
+        .is_some_and(|es| es.iter().any(|e| !matches!(e, Entry::Varint(_))))
+    {
+        return Err(err("is_deleted field mistyped (wire type)"));
+    }
+    Ok(matches!(get_num(ent, 2), Some(v) if v != 0.0))
 }
 
 /// Wave92: organelle capped payload at 8MiB; direct decode had no cap.
@@ -431,7 +456,7 @@ pub fn decode_vehicles(buf: &[u8]) -> Result<VehiclesFeed, DecodeError> {
     let ts = feed_ts(&root)?;
     let mut vehicles = Vec::new();
     for ent in entities(&root)? {
-        if is_deleted(&ent) {
+        if is_deleted(&ent)? {
             continue;
         }
         let vp = match sub(&ent, 4)? {
@@ -489,7 +514,7 @@ pub fn decode_trips(buf: &[u8]) -> Result<TripsFeed, DecodeError> {
     let ts = feed_ts(&root)?;
     let mut trips = Vec::new();
     for ent in entities(&root)? {
-        if is_deleted(&ent) {
+        if is_deleted(&ent)? {
             continue;
         }
         let tu = match sub(&ent, 3)? {
@@ -551,7 +576,7 @@ pub fn decode_alerts(buf: &[u8]) -> Result<AlertsFeed, DecodeError> {
     let ts = feed_ts(&root)?;
     let mut alerts = Vec::new();
     for ent in entities(&root)? {
-        if is_deleted(&ent) {
+        if is_deleted(&ent)? {
             continue;
         }
         let al = match sub(&ent, 5)? {
@@ -924,21 +949,21 @@ fn manifest() -> OrganelleManifest {
                 op: "decode_vehicles".to_string(),
                 description: "decode a GTFS-RT payload into {feed_ts, vehicles} (VehiclePosition entities)".to_string(),
                 input_schema: bytes_input.clone(),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "decode_trips".to_string(),
                 description: "decode a GTFS-RT payload into {feed_ts, trips} (TripUpdate entities)".to_string(),
                 input_schema: bytes_input.clone(),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "decode_alerts".to_string(),
                 description: "decode a GTFS-RT payload into {feed_ts, alerts} (Alert entities)".to_string(),
                 input_schema: bytes_input,
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],
@@ -1002,9 +1027,21 @@ impl Organelle for GtfsRtDecode {
                 ));
             }
         }
-        let hex_str = input["bytes_hex"]
-            .as_str()
-            .ok_or_else(|| OrganelleError::new("rejected", "bytes_hex must be a hex string"))?;
+        // Wave127: missing and mistyped bytes_hex were one message.
+        let hex_str = match input.get("bytes_hex") {
+            None => {
+                return Err(OrganelleError::new(
+                    "rejected",
+                    "missing field \"bytes_hex\"",
+                ))
+            }
+            Some(v) => v.as_str().ok_or_else(|| {
+                OrganelleError::new(
+                    "rejected",
+                    "mistyped field \"bytes_hex\": must be a hex string",
+                )
+            })?,
+        };
         if hex_str.len() > 16_777_216 {
             return Err(OrganelleError::new(
                 "rejected",

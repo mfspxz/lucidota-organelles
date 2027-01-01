@@ -39,14 +39,14 @@ fn bounded_echo(s: &str) -> String {
 /// without being `char::is_control` (ZWSP, BOM, bidi controls,
 /// U+2028/U+2029, word joiner, soft hyphen, Arabic letter mark).
 fn is_invisible(c: char) -> bool {
+    // Wave127: extended invisible set (variation selectors, tag
+    // chars, Hangul fillers, grapheme joiner, braille blank, ...).
     matches!(c,
-        '\u{00ad}' | '\u{061c}' | '\u{180e}'
-        | '\u{200b}'..='\u{200f}'
-        | '\u{2028}' | '\u{2029}'
-        | '\u{202a}'..='\u{202e}'
-        | '\u{2060}'..='\u{2064}'
-        | '\u{2066}'..='\u{206f}'
-        | '\u{feff}')
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+        | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
 }
 use std::collections::{BTreeMap, BTreeSet};
 pub fn mine(
@@ -140,12 +140,26 @@ pub fn mine(
     if freq.len() > 10_000 {
         return Err(err("mine: too many frequent patterns (cap 10000)"));
     }
-    // maximal: no longer frequent pattern with same support contains it contiguously
-    let is_max = |p: &Vec<u32>, sup: usize| {
-        !freq.iter().any(|(q, v)| {
-            q.len() > p.len() && v.0.len() == sup && q.windows(p.len()).any(|w| w == p.as_slice())
-        })
-    };
+    // maximal: no longer frequent pattern with same support contains
+    // it contiguously. Wave127: pairwise marking was O(F^2) (9000
+    // frequent patterns took ~13s); enumerate each pattern's
+    // subarrays (len <= 16, so <= 120) and mark same-support hits.
+    let freq_support: std::collections::HashMap<&[u32], usize> = freq
+        .iter()
+        .map(|(p, v)| (p.as_slice(), v.0.len()))
+        .collect();
+    let mut non_maximal: std::collections::HashSet<&[u32]> = std::collections::HashSet::new();
+    for (q, v) in &freq {
+        for start in 0..q.len() {
+            for end in start + 2..=q.len() {
+                let sub = &q[start..end];
+                if sub.len() < q.len() && freq_support.get(sub) == Some(&v.0.len()) {
+                    non_maximal.insert(sub);
+                }
+            }
+        }
+    }
+    let is_max = |p: &Vec<u32>, _sup: usize| !non_maximal.contains(p.as_slice());
     let mut rows: Vec<Value> = freq
         .iter()
         .map(|(p, v)| {
@@ -194,9 +208,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     return Err(err(format!("mine: unknown field {}", bounded_echo(k))));
                 }
             }
-            let raw = input["sequences"]
-                .as_array()
-                .ok_or_else(|| err("sequences: array of token arrays"))?;
+            let raw = match input.get("sequences") {
+                None => return Err(err("missing field \"sequences\"")),
+                Some(v) => v.as_array().ok_or_else(|| {
+                    err("mistyped field \"sequences\": must be array of token arrays")
+                })?,
+            };
             // Wave93: caps were checked in mine() only after every
             // token had been cloned; check shape/counts first.
             if raw.len() > 10_000 {
@@ -214,7 +231,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 if a.iter()
                     .any(|t| t.as_str().is_some_and(|x| x.chars().count() > 256))
                 {
-                    return Err(err("mine: tokens must be canonical 1..=256 chars"));
+                    return Err(err("mine: token exceeds 256 chars (oversize)"));
                 }
             }
             let mut seqs = Vec::new();
@@ -224,11 +241,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     .ok_or_else(|| err("each sequence must be an array"))?;
                 seqs.push(
                     a.iter()
-                        .map(|t| {
-                            t.as_str()
-                                .filter(|x| !x.is_empty())
-                                .map(str::to_string)
-                                .ok_or_else(|| err("tokens must be non-empty strings"))
+                        .map(|t| match t.as_str() {
+                            None => Err(err("mistyped token: must be string")),
+                            Some("") => Err(err("empty token: tokens must be non-empty")),
+                            Some(x) => Ok(x.to_string()),
                         })
                         .collect::<Result<Vec<_>, _>>()?,
                 );
@@ -249,7 +265,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                             Ok(f as usize)
                         }
                     }
-                    _ => Err(err(format!("{what} must be a non-negative integer"))),
+                    _ => Err(err(format!(
+                        "mistyped {what}: must be a non-negative integer"
+                    ))),
                 }
             };
             let max_len = match input.get("max_len") {
@@ -261,7 +279,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 bounded(
                     input
                         .get("min_support")
-                        .ok_or_else(|| err("min_support required"))?,
+                        .ok_or_else(|| err("missing field \"min_support\""))?,
                     "min_support",
                 )?,
                 max_len,
@@ -278,7 +296,7 @@ pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "subsequence-mining".to_string(), codon: "sm".to_string(),
         version: "1.0.0".to_string(), description: "Frequent contiguous subsequence mining for workflow discovery (open-sable.workflow-discovery)".to_string(),
-        contracts: vec![Contract { op: "mine".to_string(), description: "frequent contiguous patterns with support/occurrences/maximal".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["sequences","min_support"],"properties":{"sequences":{"type":"array","minItems":1,"maxItems":10000,"items":{"type":"array","minItems":1,"maxItems":1000000,"items":{"type":"string","minLength":1,"maxLength":256}}},"min_support":{"type":"integer","minimum":1,"maximum":10000},"max_len":{"type":"integer","minimum":2,"maximum":16}}}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "mine".to_string(), description: "frequent contiguous patterns with support/occurrences/maximal".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["sequences","min_support"],"properties":{"sequences":{"type":"array","minItems":1,"maxItems":10000,"items":{"type":"array","minItems":1,"maxItems":1000000,"items":{"type":"string","minLength":1,"maxLength":256}}},"min_support":{"type":"integer","minimum":1,"maximum":10000},"max_len":{"type":"integer","minimum":2,"maximum":16,"default":4}}}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly, declared_valence: Valence::Proven, required_capability: None, granted_capabilities: vec![] },
         transports: Transport::all().to_vec(),
         receipt_policy: ReceiptPolicy { content_addressed: true, algorithm: RECEIPT_ALGORITHM.into(), chain: true },

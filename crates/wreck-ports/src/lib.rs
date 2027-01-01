@@ -34,10 +34,17 @@ fn str_in(v: &Value, key: &str) -> Result<String, OrganelleError> {
 /// Wave92: schema maxLength counts characters; handler counted bytes,
 /// rejecting schema-valid multibyte names/content.
 fn str_in_capped(v: &Value, key: &str, min: usize, max: usize) -> Result<String, OrganelleError> {
-    let s = v
-        .get(key)
-        .and_then(|x| x.as_str())
-        .ok_or_else(|| OrganelleError::failed(format!("missing string field {key:?}")))?;
+    // Wave127: missing and mistyped were one message.
+    let s = match v.get(key) {
+        None => {
+            return Err(OrganelleError::failed(format!(
+                "missing string field {key:?}"
+            )))
+        }
+        Some(x) => x.as_str().ok_or_else(|| {
+            OrganelleError::failed(format!("mistyped string field {key:?}: must be string"))
+        })?,
+    };
     let n = s.chars().count();
     if n < min || n > max {
         return Err(failed(format!(
@@ -49,8 +56,13 @@ fn str_in_capped(v: &Value, key: &str, min: usize, max: usize) -> Result<String,
 
 /// Wave92: format/bidi/separator chars are not char::is_control.
 fn is_format_char(c: char) -> bool {
-    matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-        | '\u{2028}' | '\u{2029}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+    // Wave127: extended invisible set (variation selectors, tag
+    // chars, Hangul fillers, grapheme joiner, braille blank, ...).
+    matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+        | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
 }
 /// Wave92: op/field/name echoes were unbounded with control/bidi.
 fn bounded(s: &str) -> String {
@@ -227,14 +239,71 @@ fn file_list_schema() -> Value {
     })
 }
 
+/// Wave127: scope/claim/verdict_token schemas were untyped objects;
+/// the host gate accepted any shape and the handler was the only check.
+fn scope_item_schema() -> Value {
+    serde_json::json!({
+        "type": "object", "additionalProperties": false, "required": ["kind"],
+        "properties": {
+            "kind": {"enum": ["file", "symbol", "contract"]},
+            "path": {"type": "string", "minLength": 1, "maxLength": 4096},
+            "name": {"type": "string", "minLength": 1, "maxLength": 256},
+            "id": {"type": "string", "minLength": 1, "maxLength": 256}}})
+}
+
+fn claim_schema() -> Value {
+    serde_json::json!({
+        "type": "object", "additionalProperties": false,
+        "required": ["change_id", "agent_id", "task_id", "base", "head", "intent",
+                     "scope", "claims", "evidence", "dependencies", "status"],
+        "properties": {
+            "change_id": name_schema(), "agent_id": name_schema(),
+            "task_id": name_schema(),
+            "base": {"type": "string", "minLength": 1, "maxLength": 256},
+            "head": {"type": "string", "minLength": 1, "maxLength": 256},
+            "intent": {"type": "string", "minLength": 1, "maxLength": 4096},
+            "scope": {"type": "array", "maxItems": 1000, "items": scope_item_schema()},
+            "claims": {"type": "array", "maxItems": 1000, "items": {"type": "object"}},
+            "evidence": {"type": "array", "maxItems": 1000, "items": {"type": "object"}},
+            "dependencies": {"type": "array", "maxItems": 1000, "items": name_schema()},
+            "status": {"enum": ["PROPOSED", "OBSERVED", "CHECKED", "PROVEN",
+                                "ELIGIBLE", "MERGED", "REJECTED"]}}})
+}
+
+fn verdict_token_schema() -> Value {
+    serde_json::json!({
+        "type": "object", "additionalProperties": false,
+        "required": ["change_id", "verdict", "base", "head", "canon", "contracts",
+                     "claims_checked", "proofs", "tests", "conflicts", "policy",
+                     "decision_hash", "parent_decision", "receipt"],
+        "properties": {
+            "change_id": name_schema(), "verdict": {},
+            "base": {"type": "string", "minLength": 1, "maxLength": 256},
+            "head": {"type": "string", "minLength": 1, "maxLength": 256},
+            "canon": {"type": "array", "maxItems": 10000, "items": {"type": "string"}},
+            "contracts": {"type": "array", "maxItems": 10000, "items": {"type": "string"}},
+            "claims_checked": {"type": "integer", "minimum": 0},
+            "proofs": {"type": "integer", "minimum": 0},
+            "tests": {"type": "integer", "minimum": 0},
+            "conflicts": {"type": "array", "maxItems": 10000, "items": {"type": "object"}},
+            "policy": {"type": "object"},
+            "decision_hash": {"type": "string", "minLength": 1, "maxLength": 256},
+            "parent_decision": {"type": "string", "maxLength": 256},
+            "merge": {},
+            "provenance": {"type": "array", "maxItems": 10000, "items": {"type": "object"}},
+            "receipt": {"type": "object"}}})
+}
+
 fn parse_files(v: &Value) -> Result<Vec<(String, String)>, OrganelleError> {
     // Wave28: paths went straight into LocalGit joins — "../evil",
     // absolute and .git paths escaped the workspace; duplicates and
     // unbounded counts/sizes were accepted.
-    let arr = v
-        .get("files")
-        .and_then(|x| x.as_array())
-        .ok_or_else(|| failed("missing files array".to_string()))?;
+    let arr = match v.get("files") {
+        None => return Err(failed("missing files array".to_string())),
+        Some(x) => x
+            .as_array()
+            .ok_or_else(|| failed("mistyped files field: must be array".to_string()))?,
+    };
     if arr.is_empty() || arr.len() > MAX_FILES {
         return Err(failed(format!("files must be 1..={MAX_FILES} entries")));
     }
@@ -385,7 +454,7 @@ fn wp_manifest() -> OrganelleManifest {
                 "workspace_diff",
                 "build the ChangeView (base, head) for a fork",
                 obj_schema(
-                    serde_json::json!({"ws": name_schema(), "fork": name_schema(), "change_id": name_schema(), "scope": {"type": "array", "maxItems": 1000, "items": {"type": "object"}}}),
+                    serde_json::json!({"ws": name_schema(), "fork": name_schema(), "change_id": name_schema(), "scope": {"type": "array", "maxItems": 1000, "items": scope_item_schema()}}),
                     &["ws", "fork", "change_id"],
                 ),
             ),
@@ -393,7 +462,7 @@ fn wp_manifest() -> OrganelleManifest {
                 "workspace_merge",
                 "execute the merge port for a claim -> new SHA; requires sealed wg verdict_token (accept, bound to claim, single-use)",
                 obj_schema(
-                    serde_json::json!({"ws": name_schema(), "claim": {"type": "object"}, "verdict_token": {"type": "object"}}),
+                    serde_json::json!({"ws": name_schema(), "claim": claim_schema(), "verdict_token": verdict_token_schema()}),
                     &["ws", "claim", "verdict_token"],
                 ),
                 MutationClass::Write,
@@ -474,11 +543,15 @@ impl PortsOrganelle {
     /// verdict token bound to this exact claim, verified under the
     /// shared seal key, consumed single-use. Every failure is a
     /// denial with a named reason; nothing merges on a raw claim.
+    /// Validates without consuming; returns decision_hash. Wave127:
+    /// consumption is split out so an unknown workspace cannot burn
+    /// the single-use token, while seal/policy/status denials keep
+    /// precedence over workspace lookup (pinned).
     fn verify_verdict_token(
         &self,
         claim: &ChangeClaim,
         input: &Value,
-    ) -> Result<(), OrganelleError> {
+    ) -> Result<String, OrganelleError> {
         let key = self.seal_key.ok_or_else(|| {
             failed(
                 "workspace_merge denied: no seal key configured on wp;                  verdict tokens cannot be verified (fail-closed)"
@@ -556,18 +629,22 @@ impl PortsOrganelle {
                 "workspace_merge denied: verdict_token seal does not verify: {e}"
             ))
         })?;
+        Ok(token.decision_hash.clone())
+    }
+
+    fn consume_verdict_token(&self, decision_hash: &str) -> Result<(), OrganelleError> {
         // Single-use: consume before merging, so a failed merge does
         // not leave a replayable token (re-decide for a fresh one).
         let mut consumed = self
             .consumed_verdicts
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if consumed.len() >= 100_000 && !consumed.contains(&token.decision_hash) {
+        if consumed.len() >= 100_000 && !consumed.contains(decision_hash) {
             return Err(failed(
                 "workspace_merge denied: consumed-verdict registry full".to_string(),
             ));
         }
-        if !consumed.insert(token.decision_hash.clone()) {
+        if !consumed.insert(decision_hash.to_string()) {
             return Err(failed(
                 "workspace_merge denied: verdict_token already consumed (replay)".to_string(),
             ));
@@ -774,7 +851,17 @@ impl Organelle for PortsOrganelle {
                 }
                 validate_scope(&claim.scope)
                     .map_err(|e| failed(format!("claim invalid: {}", e.message)))?;
-                self.verify_verdict_token(&claim, &input)?;
+                // Wave127: validate first (seal/policy/status denials
+                // pinned), then workspace, then consume — an unknown
+                // workspace no longer burns the single-use token.
+                let decision_hash = self.verify_verdict_token(&claim, &input)?;
+                {
+                    let map = self.workspaces.lock().unwrap_or_else(|e| e.into_inner());
+                    if !map.contains_key(&ws) {
+                        return Err(failed(format!("unknown workspace {:?}", bounded(&ws))));
+                    }
+                }
+                self.consume_verdict_token(&decision_hash)?;
                 self.ws_mut(&ws, |w| {
                     let port = LocalMergePort {
                         baseline: w.git.baseline_path(),
@@ -795,7 +882,9 @@ impl Organelle for PortsOrganelle {
             "token_adjudicate" => {
                 check_fields(&input, &["repo", "presented"])?;
                 let repo = canonical_name(&input, "repo")?;
-                self.track_repo(&repo)?;
+                // Wave127: adjudicating bogus repos filled the custody
+                // cap; only token_for mints custody.
+                let _ = &repo;
                 let a = self
                     .custodian
                     .adjudicate(&repo, &str_in_capped(&input, "presented", 0, 4096)?);
@@ -808,7 +897,14 @@ impl Organelle for PortsOrganelle {
             "token_revoke" => {
                 check_fields(&input, &["repo"])?;
                 let repo = canonical_name(&input, "repo")?;
-                self.track_repo(&repo)?;
+                // Wave127: revoking a never-minted repo reported
+                // success and minted custody tracking for it.
+                {
+                    let mut repos = self.repos.lock().unwrap_or_else(|e| e.into_inner());
+                    if !repos.remove(&repo) {
+                        return Err(failed(format!("unknown repo {:?}", bounded(&repo))));
+                    }
+                }
                 self.custodian.revoke(&repo).map_err(failed)?;
                 Ok(serde_json::json!({"revoked": true}))
             }

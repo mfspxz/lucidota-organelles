@@ -139,8 +139,11 @@ fn bounded(s: &str) -> String {
         .take(64)
         .map(|c| {
             if c.is_control()
-                || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                    | '\u{2028}' | '\u{2029}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+                || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+                    | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                    | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+                    | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                    | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
             {
                 '?'
             } else {
@@ -152,6 +155,15 @@ fn bounded(s: &str) -> String {
         out.push('…');
     }
     out
+}
+
+/// Wave127: extended invisible set for path/crate identities.
+fn is_invisible(c: char) -> bool {
+    matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+        | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
 }
 
 impl std::fmt::Display for ParseError {
@@ -186,6 +198,7 @@ pub struct SourceFile {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SymbolNode {
     pub id: String,
     /// function | method | struct | enum | trait | type_alias |
@@ -202,6 +215,7 @@ pub struct SymbolNode {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CodeGraph {
     pub nodes: Vec<SymbolNode>,
     pub assertions: Vec<Assertion>,
@@ -474,7 +488,7 @@ impl<'a> Collector<'a> {
                         "function",
                         &f.sig.ident.to_string(),
                         None,
-                        line,
+                        item_start(&f.attrs, &f.vis, line),
                         f.block.span().end().line as u32,
                     );
                     self.fn_types(id.clone(), &f.sig, line);
@@ -494,8 +508,8 @@ impl<'a> Collector<'a> {
                         "struct",
                         &s.ident.to_string(),
                         None,
-                        s.ident.span().start().line as u32,
-                        s.ident.span().end().line as u32,
+                        item_start(&s.attrs, &s.vis, s.struct_token.span().start().line as u32),
+                        s.span().end().line as u32,
                     );
                     if self.cfg.has(Layer::Ownership) {
                         for field in s.fields.iter() {
@@ -512,8 +526,8 @@ impl<'a> Collector<'a> {
                         "enum",
                         &e.ident.to_string(),
                         None,
-                        e.ident.span().start().line as u32,
-                        e.ident.span().end().line as u32,
+                        item_start(&e.attrs, &e.vis, e.enum_token.span().start().line as u32),
+                        e.span().end().line as u32,
                     );
                 }
                 syn::Item::Trait(t) => {
@@ -522,18 +536,25 @@ impl<'a> Collector<'a> {
                         "trait",
                         &tname,
                         None,
-                        t.ident.span().start().line as u32,
-                        t.ident.span().end().line as u32,
+                        item_start(&t.attrs, &t.vis, t.trait_token.span().start().line as u32),
+                        t.span().end().line as u32,
                     );
                     for it in &t.items {
                         if let syn::TraitItem::Fn(m) = it {
                             let line = m.sig.fn_token.span().start().line as u32;
+                            // Wave127: span ended at the fn token, not
+                            // the default body.
+                            let end = m
+                                .default
+                                .as_ref()
+                                .map(|b| b.span().end().line as u32)
+                                .unwrap_or_else(|| m.sig.span().end().line as u32);
                             let id = self.add_node(
                                 "method",
                                 &m.sig.ident.to_string(),
                                 Some(&tname),
-                                line,
-                                m.sig.fn_token.span().end().line as u32,
+                                item_start(&m.attrs, &syn::Visibility::Inherited, line),
+                                end,
                             );
                             self.fn_types(id, &m.sig, line);
                         }
@@ -544,8 +565,8 @@ impl<'a> Collector<'a> {
                         "type_alias",
                         &t.ident.to_string(),
                         None,
-                        t.ident.span().start().line as u32,
-                        t.ident.span().end().line as u32,
+                        item_start(&t.attrs, &t.vis, t.type_token.span().start().line as u32),
+                        t.span().end().line as u32,
                     );
                 }
                 syn::Item::Const(c) => {
@@ -553,8 +574,8 @@ impl<'a> Collector<'a> {
                         "const",
                         &c.ident.to_string(),
                         None,
-                        c.ident.span().start().line as u32,
-                        c.ident.span().end().line as u32,
+                        item_start(&c.attrs, &c.vis, c.const_token.span().start().line as u32),
+                        c.span().end().line as u32,
                     );
                 }
                 syn::Item::Static(s) => {
@@ -562,8 +583,8 @@ impl<'a> Collector<'a> {
                         "static",
                         &s.ident.to_string(),
                         None,
-                        s.ident.span().start().line as u32,
-                        s.ident.span().end().line as u32,
+                        item_start(&s.attrs, &s.vis, s.static_token.span().start().line as u32),
+                        s.span().end().line as u32,
                     );
                 }
                 syn::Item::Mod(m) => {
@@ -572,8 +593,8 @@ impl<'a> Collector<'a> {
                         "module",
                         &mname,
                         None,
-                        m.ident.span().start().line as u32,
-                        m.ident.span().end().line as u32,
+                        item_start(&m.attrs, &m.vis, m.mod_token.span().start().line as u32),
+                        m.span().end().line as u32,
                     );
                     if let Some((_, items)) = &m.content {
                         self.module_stack.push(mname);
@@ -603,8 +624,15 @@ impl<'a> Collector<'a> {
                             other => type_text(other).replace(' ', ""),
                         }
                     }
-                    let owner = owner_name(&imp.self_ty);
+                    let base_owner = owner_name(&imp.self_ty);
                     let trait_path = imp.trait_.as_ref().map(|(_, p, _)| path_text(p));
+                    // Wave127: inherent + trait impls (and two trait
+                    // impls) of one type shared a qualified name and
+                    // node id; dedup silently dropped all but one.
+                    let owner = match &trait_path {
+                        Some(tp) => format!("{base_owner}<{tp}>"),
+                        None => base_owner,
+                    };
                     for it in &imp.items {
                         if let syn::ImplItem::Fn(m) = it {
                             let line = m.sig.fn_token.span().start().line as u32;
@@ -612,7 +640,7 @@ impl<'a> Collector<'a> {
                                 "method",
                                 &m.sig.ident.to_string(),
                                 Some(&owner),
-                                line,
+                                item_start(&m.attrs, &m.vis, line),
                                 m.block.span().end().line as u32,
                             );
                             self.fn_types(id.clone(), &m.sig, line);
@@ -772,7 +800,7 @@ pub fn parse_files(cfg: &ParseConfig, files: &[SourceFile]) -> Result<CodeGraph,
             if v.trim().is_empty()
                 || v.trim() != v.as_str()
                 || v.chars().count() > max
-                || v.chars().any(char::is_control)
+                || v.chars().any(|c| c.is_control() || is_invisible(c))
             {
                 return Err(ParseError::Config(format!(
                     "file {what} must be canonical non-blank <={max} chars: {:?}",
@@ -885,6 +913,20 @@ pub fn parse_files(cfg: &ParseConfig, files: &[SourceFile]) -> Result<CodeGraph,
 
         // Import edges (structural, always emitted).
         let file_mod_id = node_id("module", &file.crate_name, "", &file.crate_name);
+        // Wave127: the imports subject was a dangling id with no node.
+        if !fs.imports.is_empty() {
+            all_nodes.push(SymbolNode {
+                id: file_mod_id.clone(),
+                kind: "module".to_string(),
+                crate_name: file.crate_name.clone(),
+                module_path: String::new(),
+                name: file.crate_name.clone(),
+                qualified: file.crate_name.clone(),
+                file: file.path.clone(),
+                start_line: 1,
+                end_line: 1,
+            });
+        }
         for (path, line) in &fs.imports {
             push(
                 &mut assertions,
@@ -1086,10 +1128,10 @@ fn manifest() -> OrganelleManifest {
                     "required": ["source", "ranges"],
                     "properties": {
                         "source": {"type": "string", "maxLength": 16777216},
-                        "ranges": {"type": "array", "maxItems": 10000, "items": {"type": "array", "items": {"type": "integer", "minimum": 1}, "minItems": 2, "maxItems": 2}}
+                        "ranges": {"type": "array", "maxItems": 10000, "items": {"type": "array", "items": {"type": "integer", "minimum": 1, "maximum": 4294967295u64}, "minItems": 2, "maxItems": 2}}
                     }
                 }),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
@@ -1104,7 +1146,7 @@ fn manifest() -> OrganelleManifest {
                         "config": {"type": "object", "additionalProperties": false,
                                    "required": ["layers", "max_file_bytes", "cross_file_resolution"],
                                    "properties": {
-                                       "layers": {"type": "array", "minItems": 1,
+                                       "layers": {"type": "array", "minItems": 1, "maxItems": 3,
                                                   "items": {"enum": ["call_graph", "data_flow", "ownership"]}},
                                        "max_file_bytes": {"type": "integer", "minimum": 1, "maximum": 16777216},
                                        "cross_file_resolution": {"type": "boolean"}}},
@@ -1117,7 +1159,7 @@ fn manifest() -> OrganelleManifest {
                                                 "source": {"type": "string", "maxLength": 16777216}}}}
                     }
                 }),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],
@@ -1181,15 +1223,21 @@ impl Organelle for CodeGraphParse {
         match op {
             "enclosing_functions" => {
                 check_fields(&["source", "ranges"])?;
-                let source = input["source"]
-                    .as_str()
-                    .ok_or_else(|| OrganelleError::failed("source must be a string"))?;
+                let source = match input.get("source") {
+                    None => return Err(OrganelleError::failed("missing field \"source\"")),
+                    Some(v) => v.as_str().ok_or_else(|| {
+                        OrganelleError::failed("mistyped field \"source\": must be a string")
+                    })?,
+                };
                 if source.len() > MAX_FILE_BYTES {
                     return Err(OrganelleError::failed("source exceeds byte cap"));
                 }
-                let rs = input["ranges"]
-                    .as_array()
-                    .ok_or_else(|| OrganelleError::failed("ranges must be an array"))?;
+                let rs = match input.get("ranges") {
+                    None => return Err(OrganelleError::failed("missing field \"ranges\"")),
+                    Some(v) => v.as_array().ok_or_else(|| {
+                        OrganelleError::failed("mistyped field \"ranges\": must be an array")
+                    })?,
+                };
                 if rs.len() > MAX_FILES {
                     return Err(OrganelleError::failed("ranges exceeds count cap"));
                 }
@@ -1229,6 +1277,25 @@ impl Organelle for CodeGraphParse {
             }
             "parse" => {
                 check_fields(&["config", "files"])?;
+                // Wave127: missing vs mistyped config/files.
+                match input.get("config") {
+                    None => return Err(OrganelleError::failed("missing field \"config\"")),
+                    Some(v) if !v.is_object() => {
+                        return Err(OrganelleError::failed(
+                            "mistyped field \"config\": must be an object",
+                        ))
+                    }
+                    _ => {}
+                }
+                match input.get("files") {
+                    None => return Err(OrganelleError::failed("missing field \"files\"")),
+                    Some(v) if !v.is_array() => {
+                        return Err(OrganelleError::failed(
+                            "mistyped field \"files\": must be an array",
+                        ))
+                    }
+                    _ => {}
+                }
                 // Wave92: whole files array cloned+deserialized before
                 // count/total caps; duplicate layers silently deduped.
                 if let Some(layers) = input["config"]["layers"].as_array() {
