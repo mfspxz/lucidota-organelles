@@ -35,31 +35,42 @@ use serde_json::Value;
 use std::fmt;
 use std::sync::Arc;
 
-/// Wave91: error echoes of caller-controlled names/values are bounded
-/// and masked (control/format/bidi chars become '?').
+/// Wave125: extended invisible/bidi set masked; truncation marked.
 fn bounded(s: &str) -> String {
-    s.chars()
+    let mut out: String = s
+        .chars()
         .take(64)
         .map(|c| {
-            if c.is_control()
-                || matches!(c, '\u{ad}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}'
-                    | '\u{2066}'..='\u{2069}' | '\u{feff}')
-            {
+            if c.is_control() || matches!(c, '\u{ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}' | '\u{180e}'
+                    | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2065}' | '\u{2066}'..='\u{2069}' | '\u{3164}'
+                    | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                    | '\u{e0001}' | '\u{e0020}'..='\u{e007f}') {
                 '?'
             } else {
                 c
             }
         })
-        .collect()
+        .collect();
+    if s.chars().nth(64).is_some() {
+        out.push_str("...");
+    }
+    out
 }
 
 pub const MAX_FILL_BYTES: usize = 65_536;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 const WEB_CRYPTO_MAX_PER_CALL: usize = 65_536;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct EntropyError(pub String);
+
+impl fmt::Debug for EntropyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Wave125: derived Debug echoed the pub field whole/unbounded.
+        write!(f, "EntropyError({:?})", bounded(&self.0))
+    }
+}
 
 impl fmt::Display for EntropyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -88,10 +99,10 @@ fn manifest() -> OrganelleManifest {
                 "required": ["len"],
                 "additionalProperties": false,
                 "properties": {
-                    "len": {"type": "integer", "minimum": 0, "maximum": MAX_FILL_BYTES}
+                    "len": {"type": "integer", "minimum": 0, "maximum": MAX_FILL_BYTES, "description": "bytes to fill, 0..=65536"}
                 }
             }),
-            mutation_class: None,
+            mutation_class: Some(MutationClass::ReadOnly),
             required_capability: None,
         }],
         authority: Authority {

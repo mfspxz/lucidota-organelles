@@ -47,10 +47,23 @@ pub struct ConversionReport {
     pub terminal_outputs: Vec<String>,
 }
 
+fn bounded(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect();
+    if s.chars().nth(64).is_some() {
+        out.push_str("...");
+    }
+    out
+}
+
 fn fail<T>(where_: impl Into<String>, detail: impl Into<String>) -> Result<T, ConvertError> {
+    // Wave125: caller strings in error echoes bounded/masked.
     Err(ConvertError::Failure {
-        where_: where_.into(),
-        detail: detail.into(),
+        where_: bounded(&where_.into()),
+        detail: bounded(&detail.into()),
     })
 }
 
@@ -167,6 +180,12 @@ pub fn convert_v1(
     let mut input_types: BTreeMap<String, ValueType> = BTreeMap::new();
     if let Some(ins) = ext.get("inputs").and_then(Value::as_object) {
         for (name, def) in ins {
+            if !def.is_object() {
+                return fail(
+                    format!("workflow input {name}"),
+                    "input definition must be an object",
+                );
+            }
             let ty = extension_type(
                 def.get("type").and_then(Value::as_str).unwrap_or(""),
                 &format!("workflow input {name}"),
@@ -184,15 +203,26 @@ pub fn convert_v1(
     let mut boundary_types: BTreeMap<(String, String), ValueType> = BTreeMap::new();
     if let Some(outs) = ext.get("outputs").and_then(Value::as_object) {
         for (name, def) in outs {
+            if !def.is_object() {
+                return fail(
+                    format!("workflow output {name}"),
+                    "output definition must be an object",
+                );
+            }
             let ty = extension_type(
                 def.get("type").and_then(Value::as_str).unwrap_or(""),
                 &format!("workflow output {name}"),
             )?;
-            let source = parse_source(
-                def.get("outputSource")
-                    .and_then(Value::as_str)
-                    .unwrap_or(""),
-            );
+            // Wave125: missing/mistyped outputSource defaulted to input "".
+            let raw_source = def
+                .get("outputSource")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| ConvertError::Failure {
+                    where_: bounded(&format!("workflow output {name}")),
+                    detail: "outputSource must be a non-blank string".into(),
+                })?;
+            let source = parse_source(raw_source);
             if let PortSource::NodeOutput { node, port } = &source {
                 boundary_types.insert((node.clone(), port.clone()), ty.clone());
             }
@@ -233,6 +263,18 @@ pub fn convert_v1(
         }
     }
 
+    // Wave125: a proposal step with a zero token budget converted to an
+    // invalid v2 budget instead of failing at conversion time.
+    if proposal_token_budget == 0
+        && steps
+            .iter()
+            .any(|s| s.get("kind").and_then(Value::as_str) == Some("model_proposal"))
+    {
+        return fail(
+            "proposal_token_budget",
+            "proposal steps require a non-zero token budget",
+        );
+    }
     let ext_steps = ext.get("steps").cloned().unwrap_or(Value::Null);
 
     // First pass: determine every step output's type.
@@ -288,7 +330,10 @@ pub fn convert_v1(
             .cloned()
             .unwrap_or_default();
         for out in outs {
-            let artifact = out.as_str().unwrap_or_default().to_string();
+            let artifact = match out.as_str().filter(|s| !s.trim().is_empty()) {
+                Some(a) => a.to_string(),
+                None => return fail(&sid, "step outputs must be non-blank strings"),
+            };
             let key = (sid.clone(), artifact.clone());
             if let Some(bt) = boundary_types.get(&key) {
                 output_types.insert(key, bt.clone());
@@ -356,7 +401,16 @@ pub fn convert_v1(
         let mut in_ports: Vec<InputPort> = Vec::new();
         if let Some(ins) = wiring.get("in").and_then(Value::as_object) {
             for (pname, raw) in ins {
-                let source = parse_source(raw.as_str().unwrap_or_default());
+                let raw = match raw.as_str().filter(|s| !s.trim().is_empty()) {
+                    Some(r) => r,
+                    None => {
+                        return fail(
+                            &sid,
+                            format!("input port `{pname}` source must be a non-blank string"),
+                        )
+                    }
+                };
+                let source = parse_source(raw);
                 let is_subject = kind == NodeKind::Check
                     && matches!(&source, PortSource::NodeOutput { node, .. }
                         if step_verifies.get(&sid).map(|v| v == node).unwrap_or(false));
@@ -401,7 +455,10 @@ pub fn convert_v1(
         let mut out_ports: Vec<OutputPort> = Vec::new();
         if let Some(outs) = wiring.get("out").and_then(Value::as_array) {
             for out in outs {
-                let artifact = out.as_str().unwrap_or_default().to_string();
+                let artifact = match out.as_str().filter(|s| !s.trim().is_empty()) {
+                    Some(a) => a.to_string(),
+                    None => return fail(&sid, "step outputs must be non-blank strings"),
+                };
                 let ty = output_types[&(sid.clone(), artifact.clone())].clone();
                 out_ports.push(OutputPort {
                     name: artifact,
@@ -432,7 +489,10 @@ pub fn convert_v1(
         let mut after: Vec<String> = Vec::new();
         if let Some(deps) = wiring.get("depends_on").and_then(Value::as_array) {
             for d in deps {
-                let d = d.as_str().unwrap_or_default().to_string();
+                let d = match d.as_str().filter(|s| !s.trim().is_empty()) {
+                    Some(d) => d.to_string(),
+                    None => return fail(&sid, "depends_on entries must be non-blank strings"),
+                };
                 if !data_sources.contains(&d) && !after.contains(&d) {
                     after.push(d);
                 }
@@ -481,16 +541,50 @@ pub fn convert_v1(
         .and_then(Value::as_array)
     {
         for o in obs {
-            let oid = o
+            // Wave125: mistyped obligation fields defaulted silently
+            // (mandatory "yes" became optional; invariant truncated).
+            let oid = match o
                 .get("id")
                 .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            let probe = o
+                .filter(|s| !s.trim().is_empty())
+            {
+                Some(v) => v.to_string(),
+                None => {
+                    return fail(
+                        "verification_obligations",
+                        "obligation id must be a non-blank string",
+                    )
+                }
+            };
+            let probe = match o
                 .get("probe_step")
                 .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
+                .filter(|s| !s.trim().is_empty())
+            {
+                Some(v) => v.to_string(),
+                None => return fail(&oid, "probe_step must be a non-blank string"),
+            };
+            let mandatory = match o.get("mandatory") {
+                None => false,
+                Some(v) => match v.as_bool() {
+                    Some(b) => b,
+                    None => return fail(&oid, "mandatory must be a boolean"),
+                },
+            };
+            let invariant = match o.get("invariant") {
+                None => None,
+                Some(v) => match v.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                    Some(n) => Some(n),
+                    None => return fail(&oid, "invariant must be a u32 integer"),
+                },
+            };
+            let statement = match o.get("text") {
+                None => String::new(),
+                Some(v) => match v.as_str() {
+                    Some(s) => s.to_string(),
+                    None => return fail(&oid, "text must be a string"),
+                },
+            };
             let probe_node = nodes
                 .iter()
                 .find(|n| n.id == probe)
@@ -599,13 +693,9 @@ pub fn convert_v1(
                 catch: vec![],
                 obligation: Some(ObligationDecl {
                     obligation_id: oid.clone(),
-                    invariant: o.get("invariant").and_then(Value::as_u64).map(|v| v as u32),
-                    statement: o
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
-                    mandatory: o.get("mandatory").and_then(Value::as_bool).unwrap_or(false),
+                    invariant,
+                    statement,
+                    mandatory,
                 }),
                 loop_spec: None,
                 doc: String::new(),
@@ -647,30 +737,57 @@ pub fn convert_v1(
     // Gates: reported, not guessed (rule 5).
     if let Some(gates) = ext.get("gates").and_then(Value::as_array) {
         for g in gates {
-            report.unconverted_gates.push(format!(
-                "after={} rule={}",
-                g.get("after").and_then(Value::as_str).unwrap_or_default(),
-                g.get("rule").and_then(Value::as_str).unwrap_or_default()
-            ));
+            // Wave125: mistyped gate fields defaulted to empty strings.
+            let after = g.get("after").and_then(Value::as_str);
+            let rule = g.get("rule").and_then(Value::as_str);
+            match (after, rule) {
+                (Some(a), Some(r)) if !a.trim().is_empty() && !r.trim().is_empty() => {
+                    report.unconverted_gates.push(format!("after={a} rule={r}"));
+                }
+                _ => return fail("gates", "gate entries need non-blank string after + rule"),
+            }
         }
     }
 
-    let receipt = ext.get("receipt").map(|r| ReceiptRequirement {
-        predicate_type: r
-            .get("predicateType")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string(),
-        required_fields: r
-            .get("predicate_required_fields")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect()
+    // Wave125: mistyped receipt fields defaulted/filtered silently.
+    let receipt = match ext.get("receipt") {
+        None => None,
+        Some(r) => {
+            let predicate_type = match r
+                .get("predicateType")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                Some(v) => v.to_string(),
+                None => return fail("receipt", "predicateType must be a non-blank string"),
+            };
+            let required_fields = match r.get("predicate_required_fields") {
+                None => Vec::new(),
+                Some(v) => match v.as_array() {
+                    Some(a) => {
+                        let mut fields = Vec::new();
+                        for f in a {
+                            match f.as_str().filter(|s| !s.trim().is_empty()) {
+                                Some(s) => fields.push(s.to_string()),
+                                None => {
+                                    return fail(
+                                        "receipt",
+                                        "predicate_required_fields must be non-blank strings",
+                                    )
+                                }
+                            }
+                        }
+                        fields
+                    }
+                    None => return fail("receipt", "predicate_required_fields must be an array"),
+                },
+            };
+            Some(ReceiptRequirement {
+                predicate_type,
+                required_fields,
             })
-            .unwrap_or_default(),
-    });
+        }
+    };
 
     let spec = WorkflowSpecV2 {
         format: FORMAT_V2.to_string(),
@@ -680,7 +797,20 @@ pub fn convert_v1(
         outputs,
         nodes,
         receipt,
-        max_ai_bps: obj.get("max_ai_bps").and_then(Value::as_u64).map(|v| v as u16),
+        // Wave125: max_ai_bps truncated through `as u16` (66036 -> 500)
+        // and mistyped values were ignored.
+        max_ai_bps: match obj.get("max_ai_bps") {
+            None => None,
+            Some(v) => match v.as_u64().filter(|n| *n <= 10_000) {
+                Some(n) => Some(n as u16),
+                None => {
+                    return fail(
+                        "max_ai_bps",
+                        "max_ai_bps must be an integer in 0..=10000",
+                    )
+                }
+            },
+        },
         doc: format!(
             "Migrated from the v1 spec + x-louisiana extension by the deterministic converter (luci2ota-layer2 convert_v1). Proposal token budgets ({proposal_token_budget}) are a migration-supplied constant: the extensions state budgets in prose and TYPED-DAG-DESIGN §5.3 requires a number. Unconverted gates (rule 5, reported not guessed): {}",
             if report.unconverted_gates.is_empty() {

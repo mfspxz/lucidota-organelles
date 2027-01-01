@@ -30,6 +30,40 @@ pub use luci2ota_core::{AdmittedPolicy, WorkflowPolicy};
 /// The only format tag a v2 spec may carry (check 1).
 pub const FORMAT_V2: &str = "luci2ota.workflow/2";
 
+/// Wave125: extended invisible/bidi identity set; bounded error echoes;
+/// canonical identity names for spec/node/port/schema/input/output ids.
+fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}' | '\u{180e}'
+                    | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2065}' | '\u{2066}'..='\u{2069}' | '\u{3164}'
+                    | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                    | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+}
+fn bounded(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if is_invisible(c) { '?' } else { c })
+        .collect();
+    if s.chars().nth(64).is_some() {
+        out.push_str("...");
+    }
+    out
+}
+fn valid_name(s: &str) -> bool {
+    !s.is_empty() && s.trim() == s && s.len() <= 256 && !s.chars().any(is_invisible)
+}
+fn type_depth(ty: &ValueType) -> usize {
+    match ty {
+        ValueType::Array(t)
+        | ValueType::Optional(t)
+        | ValueType::Proposal(t)
+        | ValueType::Verified(t) => 1 + type_depth(t),
+        _ => 1,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // §2: the type system.
 // ---------------------------------------------------------------------------
@@ -224,7 +258,7 @@ pub struct Budget {
 }
 
 /// §6.1 error classes a retry/catch rule may name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorClass {
     TemporaryFailure,
@@ -418,7 +452,7 @@ impl SpecIndex {
     /// Insert a spec; returns false (keeping the first) on duplicate id
     /// (wave86: duplicates silently overwrote the earlier spec).
     pub fn insert(&mut self, spec: WorkflowSpecV2) -> bool {
-        if self.specs.contains_key(&spec.id) {
+        if !valid_name(&spec.id) || self.specs.contains_key(&spec.id) {
             return false;
         }
         self.specs.insert(spec.id.clone(), spec);
@@ -431,6 +465,7 @@ impl SpecIndex {
 
 /// Record of a successful v2 validation (design §8).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorkflowValidationRecordV2 {
     pub workflow_id: String,
     /// Graph digest (§9): covers every operative field; `doc` and
@@ -705,10 +740,45 @@ impl WorkflowSpecV2 {
         policy: &WorkflowPolicy,
         index: Option<&SpecIndex>,
     ) -> Result<WorkflowValidationRecordV2, WorkflowErrorV2> {
-        let wf = self.id.clone();
+        let wf = bounded(&self.id);
         // Check 1: format.
         if self.format != FORMAT_V2 {
-            return Err(WorkflowErrorV2::BadFormat(self.format.clone()));
+            return Err(WorkflowErrorV2::BadFormat(bounded(&self.format)));
+        }
+        // Wave125: spec identity, spec cap range, receipt shape.
+        if !valid_name(&self.id) {
+            return Err(WorkflowErrorV2::PortError {
+                workflow: wf.clone(),
+                node: String::new(),
+                port: String::new(),
+                detail: "workflow id must be canonical (non-blank, unpadded, <=256, no control/invisible)".into(),
+            });
+        }
+        if let Some(cap) = self.max_ai_bps {
+            if cap > 10_000 {
+                return Err(WorkflowErrorV2::PortError {
+                    workflow: wf.clone(),
+                    node: String::new(),
+                    port: String::new(),
+                    detail: "max_ai_bps must be <= 10000".into(),
+                });
+            }
+        }
+        if let Some(r) = &self.receipt {
+            let mut seen = HashSet::new();
+            if !valid_name(&r.predicate_type)
+                || r.required_fields
+                    .iter()
+                    .any(|f| !valid_name(f) || !seen.insert(f.as_str()))
+            {
+                return Err(WorkflowErrorV2::PortError {
+                    workflow: wf.clone(),
+                    node: String::new(),
+                    port: String::new(),
+                    detail: "receipt predicate_type/required_fields must be canonical and unique"
+                        .into(),
+                });
+            }
         }
         if self.nodes.is_empty() {
             return Err(WorkflowErrorV2::EmptyGraph(wf));
@@ -753,7 +823,7 @@ impl WorkflowSpecV2 {
             .count();
 
         Ok(WorkflowValidationRecordV2 {
-            workflow_id: wf,
+            workflow_id: self.id.clone(),
             graph_digest: self.graph_digest(index),
             policy_id: policy.policy_id.clone(),
             policy_version: policy.version,
@@ -784,17 +854,17 @@ struct Ctx<'a> {
 impl<'a> Ctx<'a> {
     fn dup(&self, what: &'static str, name: &str) -> WorkflowErrorV2 {
         WorkflowErrorV2::DuplicateName {
-            workflow: self.workflow.to_string(),
+            workflow: bounded(self.workflow),
             what,
-            name: name.to_string(),
+            name: bounded(name),
         }
     }
     fn unknown(&self, node: &str, what: &'static str, reference: &str) -> WorkflowErrorV2 {
         WorkflowErrorV2::UnknownReference {
-            workflow: self.workflow.to_string(),
-            node: node.to_string(),
+            workflow: bounded(self.workflow),
+            node: bounded(node),
             what,
-            reference: reference.to_string(),
+            reference: bounded(reference),
         }
     }
 
@@ -1096,6 +1166,10 @@ impl<'a> Ctx<'a> {
                 }
             }
             Predicate::And(ps) | Predicate::Or(ps) => {
+                // Wave125: vacuous And([])/Or([]) predicates accepted.
+                if ps.is_empty() {
+                    return Err(err("empty And/Or predicate".into()));
+                }
                 for p in ps {
                     self.check_predicate(node, p, scope, what)?;
                 }
@@ -1111,7 +1185,46 @@ impl<'a> Ctx<'a> {
     /// body). `outer_nodes` for a body = the enclosing spec's nodes,
     /// used only for catch-scope source comparison.
     fn validate_graph(&self, nodes: &[Node], scope: Scope) -> VResult<()> {
-        let wf = self.workflow.to_string();
+        let wf = bounded(self.workflow);
+        // Wave125: node/port identity canonical; type nesting bounded
+        // (error Debug echoes and recursive checks stay finite).
+        for n in nodes {
+            let bad_port = n
+                .inputs
+                .iter()
+                .map(|p| (&p.name, &p.ty))
+                .chain(n.outputs.iter().map(|p| (&p.name, &p.ty)))
+                .any(|(name, ty)| !valid_name(name) || type_depth(ty) > 32);
+            if !valid_name(&n.id)
+                || bad_port
+                || n.capability.as_deref().is_some_and(|c| !valid_name(c))
+                || n.subworkflow.as_deref().is_some_and(|c| !valid_name(c))
+                || n.obligation
+                    .as_ref()
+                    .is_some_and(|o| !valid_name(&o.obligation_id))
+            {
+                return Err(WorkflowErrorV2::PortError {
+                    workflow: wf.clone(),
+                    node: bounded(&n.id),
+                    port: String::new(),
+                    detail: "node/port/capability/subworkflow/obligation names must be canonical; type depth <= 32".into(),
+                });
+            }
+            if let Some(l) = &n.loop_spec {
+                let mut carried = HashSet::new();
+                if l.carried
+                    .iter()
+                    .any(|c| !valid_name(&c.name) || !carried.insert(c.name.as_str()))
+                {
+                    return Err(WorkflowErrorV2::PortError {
+                        workflow: wf.clone(),
+                        node: bounded(&n.id),
+                        port: String::new(),
+                        detail: "loop carried port names must be canonical and unique".into(),
+                    });
+                }
+            }
+        }
         // Check 2 (graph-local part): node ids + port names unique.
         let mut node_ids: HashSet<&str> = HashSet::new();
         for n in nodes {
@@ -1152,6 +1265,43 @@ impl<'a> Ctx<'a> {
             for o in &self.spec.outputs {
                 if !onames.insert(o.name.as_str()) {
                     return Err(self.dup("workflow output name", &o.name));
+                }
+            }
+            // Wave125: spec-level names canonical; enum schemas non-empty,
+            // values canonical and unique.
+            for name in self
+                .spec
+                .inputs
+                .iter()
+                .map(|i| &i.name)
+                .chain(self.spec.outputs.iter().map(|o| &o.name))
+                .chain(self.spec.schemas.iter().map(|s| &s.name))
+            {
+                if !valid_name(name) {
+                    return Err(WorkflowErrorV2::PortError {
+                        workflow: wf.clone(),
+                        node: String::new(),
+                        port: bounded(name),
+                        detail: "workflow input/output/schema names must be canonical".into(),
+                    });
+                }
+            }
+            for s in &self.spec.schemas {
+                if let SchemaDef::Enum { values } = &s.def {
+                    let mut seen = HashSet::new();
+                    if values.is_empty()
+                        || values
+                            .iter()
+                            .any(|v| !valid_name(v) || !seen.insert(v.as_str()))
+                    {
+                        return Err(WorkflowErrorV2::PortError {
+                            workflow: wf.clone(),
+                            node: String::new(),
+                            port: bounded(&s.name),
+                            detail: "enum schema values must be non-empty, canonical, unique"
+                                .into(),
+                        });
+                    }
                 }
             }
             let mut snames: HashSet<&str> = HashSet::new();
@@ -1353,6 +1503,23 @@ impl<'a> Ctx<'a> {
             }
             // Check 13: failure wiring.
             for r in &n.retry {
+                // Wave125: empty/duplicate error classes and zero backoff
+                // were accepted (a retry rule that matches nothing).
+                let mut classes = HashSet::new();
+                let backoff_bad = match r.backoff {
+                    Backoff::Fixed { ms } => ms == 0,
+                    Backoff::Linear { base_ms } => base_ms == 0,
+                    Backoff::Exponential { base_ms, rate } => base_ms == 0 || rate == 0,
+                };
+                if r.on.is_empty() || r.on.iter().any(|c| !classes.insert(*c)) || backoff_bad {
+                    return Err(WorkflowErrorV2::FailureWiring {
+                        workflow: wf.clone(),
+                        node: bounded(&n.id),
+                        detail:
+                            "retry rule needs unique non-empty error classes and non-zero backoff"
+                                .into(),
+                    });
+                }
                 if r.max_attempts == 0 {
                     return Err(WorkflowErrorV2::FailureWiring {
                         workflow: wf.clone(),
@@ -1362,6 +1529,19 @@ impl<'a> Ctx<'a> {
                 }
             }
             for c in &n.catch {
+                // Wave125: explicitly empty/duplicate catch classes accepted.
+                if let Some(on) = &c.on {
+                    let mut classes = HashSet::new();
+                    if on.is_empty() || on.iter().any(|x| !classes.insert(*x)) {
+                        return Err(WorkflowErrorV2::FailureWiring {
+                            workflow: wf.clone(),
+                            node: bounded(&n.id),
+                            detail:
+                                "catch rule classes must be non-empty and unique (None catches any)"
+                                    .into(),
+                        });
+                    }
+                }
                 let target = by_id
                     .get(c.to.as_str())
                     .ok_or_else(|| self.unknown(&n.id, "catch target", &c.to))?;

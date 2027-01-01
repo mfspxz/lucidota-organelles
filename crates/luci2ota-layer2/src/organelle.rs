@@ -19,14 +19,24 @@ use crate::workflow2::WorkflowSpecV2;
 fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
-/// Bounded caller-string echo for errors (wave86).
+/// Wave125: extended invisible/bidi set masked; truncation marked.
 fn bounded(s: &str) -> String {
     let mut out: String = s
         .chars()
         .take(64)
-        .map(|c| if c.is_control() { '?' } else { c })
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}' | '\u{180e}'
+                    | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2065}' | '\u{2066}'..='\u{2069}' | '\u{3164}'
+                    | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                    | '\u{e0001}' | '\u{e0020}'..='\u{e007f}') {
+                '?'
+            } else {
+                c
+            }
+        })
         .collect();
-    if s.chars().count() > 64 {
+    if s.chars().nth(64).is_some() {
         out.push_str("...");
     }
     out
@@ -134,10 +144,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "workflow_convert" => {
             check_input(input, &["spec", "proposal_token_budget"])?;
             let spec = input.get("spec").ok_or_else(|| err("spec required"))?;
+            // Wave125: schema integer admits integral floats (5000.0).
             let budget = match input.get("proposal_token_budget") {
                 None => 0,
                 Some(v) => v
                     .as_u64()
+                    .or_else(|| {
+                        v.as_f64()
+                            .filter(|f| f.is_finite() && f.fract() == 0.0 && *f >= 0.0)
+                            .map(|f| f as u64)
+                    })
                     .ok_or_else(|| err("proposal_token_budget must be u64"))?,
             };
             let (v2, report) =
@@ -171,9 +187,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     }
                     a.iter()
                         .map(|t| {
+                            // Wave125: term echo bounded (ontology terms
+                            // are <=128 chars; longer can never be a member).
                             t.as_str()
+                                .filter(|t| t.chars().count() <= 256)
                                 .map(|t| json!({"term": t, "member": compiled.contains_exact(t)}))
-                                .ok_or_else(|| err("check_terms must be strings"))
+                                .ok_or_else(|| err("check_terms must be strings of <=256 chars"))
                         })
                         .collect::<Result<_, _>>()?
                 }
@@ -253,9 +272,9 @@ pub fn manifest() -> OrganelleManifest {
             contract("workflow_convert", "convert v1 spec + x-louisiana extension to v2 with report",
                 json!({"type":"object","additionalProperties":false,"required":["spec"],"properties":{"spec":{"type":"object"},"proposal_token_budget":{"type":"integer","minimum":0}}})),
             contract("ontology_compile", "compile ontology preset (basic10/go50+d25+c25/custom) + exact term checks",
-                json!({"type":"object","additionalProperties":false,"required":[],"properties":{"preset":{"type":"object"},"check_terms":{"type":"array","maxItems":256}}})),
+                json!({"type":"object","additionalProperties":false,"required":[],"properties":{"preset":{"type":"object"},"check_terms":{"type":"array","maxItems":256,"items":{"type":"string","maxLength":256}}}})),
             contract("provenance_graph", "build provenance graph from nodes/edges, scan contradictions",
-                json!({"type":"object","additionalProperties":false,"required":["nodes"],"properties":{"preset":{"type":"object"},"nodes":{"type":"array","maxItems":1024},"edges":{"type":"array","maxItems":4096}}})),
+                json!({"type":"object","additionalProperties":false,"required":["nodes"],"properties":{"preset":{"type":"object"},"nodes":{"type":"array","maxItems":1024,"items":{"type":"object"}},"edges":{"type":"array","maxItems":4096,"items":{"type":"object"}}}})),
         ],
         authority: Authority {
             mutation_class: MutationClass::ReadOnly,

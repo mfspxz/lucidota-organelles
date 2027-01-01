@@ -23,6 +23,7 @@ pub enum EdgeKind {
 
 /// A single ontology-typed, provenance-backed memory node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct KnowledgeNode {
     pub id: String,
     /// Exact term from the compiled active ontology.
@@ -34,6 +35,7 @@ pub struct KnowledgeNode {
 
 /// A directed edge between two verified nodes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct KnowledgeEdge {
     pub from: String,
     pub to: String,
@@ -66,20 +68,38 @@ pub struct ProvenanceGraph {
     edges: Vec<KnowledgeEdge>,
 }
 
-/// Bounded caller-string echo for errors (wave86).
+/// Wave125: extended invisible/bidi set masked; truncation marked.
 fn bounded(s: &str) -> String {
     let mut out: String = s
         .chars()
         .take(64)
-        .map(|c| if c.is_control() { '?' } else { c })
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}' | '\u{180e}'
+                    | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2065}' | '\u{2066}'..='\u{2069}' | '\u{3164}'
+                    | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                    | '\u{e0001}' | '\u{e0020}'..='\u{e007f}') {
+                '?'
+            } else {
+                c
+            }
+        })
         .collect();
-    if s.chars().count() > 64 {
+    if s.chars().nth(64).is_some() {
         out.push_str("...");
     }
     out
 }
+fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}' | '\u{180e}'
+                    | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2065}' | '\u{2066}'..='\u{2069}' | '\u{3164}'
+                    | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                    | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+}
 fn valid_id(s: &str) -> bool {
-    !s.is_empty() && s.trim() == s && s.len() <= 256 && !s.chars().any(|c| c.is_control())
+    !s.is_empty() && s.trim() == s && s.len() <= 256 && !s.chars().any(is_invisible)
 }
 
 impl ProvenanceGraph {
@@ -97,8 +117,12 @@ impl ProvenanceGraph {
         // were accepted.
         if !valid_id(&node.id)
             || node.label.trim().is_empty()
+            || node.label.trim() != node.label
             || node.label.len() > 4096
-            || node.label.chars().any(|c| c.is_control())
+            || node
+                .label
+                .chars()
+                .any(|c| is_invisible(c) && !matches!(c, '\u{200c}' | '\u{200d}' | '\u{fe0f}'))
             || node.evidence_ids.len() > 1024
             || node
                 .evidence_ids

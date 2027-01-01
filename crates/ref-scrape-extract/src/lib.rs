@@ -25,7 +25,7 @@ fn manifest() -> OrganelleManifest {
             input_schema: serde_json::json!({
                 "type": "object", "required": ["url"], "additionalProperties": false,
                 "properties": {
-                    "url": {"type": "string", "minLength": 8},
+                    "url": {"type": "string", "minLength": 8, "maxLength": 8192},
                     "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 30000},
                     "max_bytes": {"type": "integer", "minimum": 1, "maximum": 10000000}
                 }
@@ -48,29 +48,34 @@ fn manifest() -> OrganelleManifest {
     }
 }
 
-/// Wave91: error echoes of caller-controlled op/field names are
-/// bounded and masked (control/format/bidi chars become '?').
+/// Wave125: extended invisible/bidi set masked; truncation marked.
 fn bounded(s: &str) -> String {
-    s.chars()
+    let mut out: String = s
+        .chars()
         .take(64)
         .map(|c| {
-            if c.is_control()
-                || matches!(c, '\u{ad}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}'
-                    | '\u{2066}'..='\u{2069}' | '\u{feff}')
-            {
+            if c.is_control() || matches!(c, '\u{ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}' | '\u{180e}'
+                    | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2065}' | '\u{2066}'..='\u{2069}' | '\u{3164}'
+                    | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                    | '\u{e0001}' | '\u{e0020}'..='\u{e007f}') {
                 '?'
             } else {
                 c
             }
         })
-        .collect()
+        .collect();
+    if s.chars().nth(64).is_some() {
+        out.push_str("...");
+    }
+    out
 }
-
 fn is_format_char(c: char) -> bool {
-    matches!(c, '\u{ad}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}'
-        | '\u{2066}'..='\u{2069}' | '\u{feff}')
+    matches!(c, '\u{ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}' | '\u{180e}'
+                    | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2065}' | '\u{2066}'..='\u{2069}' | '\u{3164}'
+                    | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                    | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
 }
 
 pub struct ScrapeExtract {
@@ -111,30 +116,53 @@ impl Organelle for ScrapeExtract {
         if let Some(obj) = input.as_object() {
             for k in obj.keys() {
                 if !["url", "timeout_ms", "max_bytes"].contains(&k.as_str()) {
-                    return Err(OrganelleError::failed(format!(
-                        "unknown field \"{}\"",
-                        bounded(k)
-                    )));
+                    return Err(OrganelleError::new(
+                        "rejected",
+                        format!("unknown field \"{}\"", bounded(k)),
+                    ));
                 }
             }
         } else {
-            return Err(OrganelleError::failed("input must be an object"));
+            return Err(OrganelleError::new("rejected", "input must be an object"));
         }
-        let url = input
-            .get("url")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| OrganelleError::failed("missing string field \"url\""))?;
-        if url.len() > 8192 || !url.starts_with("http://") || url.len() < 8 {
-            return Err(OrganelleError::failed(
+        // Wave125: missing vs mistyped url distinct; scheme/host are
+        // case-insensitive and canonicalized to lowercase for fetch/output.
+        let url = match input.get("url") {
+            None => return Err(OrganelleError::new("rejected", "missing field \"url\"")),
+            Some(v) => v
+                .as_str()
+                .ok_or_else(|| OrganelleError::new("rejected", "url must be a string"))?,
+        };
+        if url.len() > 8192 || url.len() < 8 || !url[..7].eq_ignore_ascii_case("http://") {
+            return Err(OrganelleError::new(
+                "rejected",
                 "url must be an http:// URL of at most 8192 chars",
             ));
         }
+        // Wave125: raw non-ASCII / DEL / invalid percent-encoding must
+        // not reach the wire (canonical URLs percent-encode).
+        let bad_percent = {
+            let b = url.as_bytes();
+            (0..b.len()).any(|i| {
+                b[i] == b'%'
+                    && (i + 2 >= b.len()
+                        || !b[i + 1].is_ascii_hexdigit()
+                        || !b[i + 2].is_ascii_hexdigit())
+            })
+        };
         if url
             .chars()
             .any(|c| c.is_control() || c == ' ' || c == '\\' || c == '#' || is_format_char(c))
         {
-            return Err(OrganelleError::failed(
+            return Err(OrganelleError::new(
+                "rejected",
                 "url host must not contain whitespace, control, format, backslash or fragment",
+            ));
+        }
+        if !url.is_ascii() || bad_percent {
+            return Err(OrganelleError::new(
+                "rejected",
+                "url must be ASCII percent-encoded",
             ));
         }
         // Wave91: authority ends at '?' as well as '/' — a query-only
@@ -142,15 +170,28 @@ impl Organelle for ScrapeExtract {
         let rest = &url[7..];
         let auth_end = rest.find(['/', '?']).unwrap_or(rest.len());
         let authority = &rest[..auth_end];
-        let fetch_url;
-        let fetch = if rest[auth_end..].starts_with('?') {
-            fetch_url = format!("http://{authority}/{}", &rest[auth_end..]);
-            &fetch_url
+        let tail = &rest[auth_end..];
+        let path_query = if tail.starts_with('?') {
+            format!("/{tail}")
+        } else if tail.is_empty() {
+            "/".to_string()
         } else {
-            url
+            tail.to_string()
         };
+        // Canonical fetch URL: lowercase scheme + authority.
+        let fetch_url = format!("http://{}{path_query}", authority.to_ascii_lowercase());
+        let fetch = &fetch_url;
+        // Wave125: output URL never echoes the query (may carry secrets).
+        let output_url = format!(
+            "http://{}{}",
+            authority.to_ascii_lowercase(),
+            path_query.split('?').next().unwrap_or("/")
+        );
         if authority.contains('@') {
-            return Err(OrganelleError::failed("url must not contain userinfo"));
+            return Err(OrganelleError::new(
+                "rejected",
+                "url must not contain userinfo",
+            ));
         }
         let (url_host, port) = if let Some(rest) = authority.strip_prefix('[') {
             match rest.split_once(']') {
@@ -165,10 +206,14 @@ impl Organelle for ScrapeExtract {
             }
         };
         if url_host.is_empty() {
-            return Err(OrganelleError::failed("url host must be non-empty"));
+            return Err(OrganelleError::new(
+                "rejected",
+                "url host must be non-empty",
+            ));
         }
         if authority.starts_with('[') && !authority.contains(']') {
-            return Err(OrganelleError::failed(
+            return Err(OrganelleError::new(
+                "rejected",
                 "url host IPv6 literal must be closed",
             ));
         }
@@ -178,7 +223,8 @@ impl Organelle for ScrapeExtract {
         // LDH, IPv4-lookalikes are canonical dotted quads.
         if authority.starts_with('[') {
             if url_host.parse::<std::net::Ipv6Addr>().is_err() {
-                return Err(OrganelleError::failed(
+                return Err(OrganelleError::new(
+                    "rejected",
                     "url host must be a valid IPv6 literal",
                 ));
             }
@@ -193,7 +239,8 @@ impl Organelle for ScrapeExtract {
                         || !l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
                 });
             if bad_label {
-                return Err(OrganelleError::failed(
+                return Err(OrganelleError::new(
+                    "rejected",
                     "url host must be a canonical hostname",
                 ));
             }
@@ -207,7 +254,8 @@ impl Organelle for ScrapeExtract {
                             || l.parse::<u32>().map_or(true, |n| n > 255)
                     }))
             {
-                return Err(OrganelleError::failed(
+                return Err(OrganelleError::new(
+                    "rejected",
                     "url host must be a canonical IPv4 address",
                 ));
             }
@@ -215,7 +263,8 @@ impl Organelle for ScrapeExtract {
         if let Some(p) = port {
             // Leading-zero ports are non-canonical (octal ambiguity).
             if p.len() > 1 && p.starts_with('0') {
-                return Err(OrganelleError::failed(
+                return Err(OrganelleError::new(
+                    "rejected",
                     "url port must be canonical (no leading zeros)",
                 ));
             }
@@ -223,10 +272,16 @@ impl Organelle for ScrapeExtract {
                 && p.bytes().all(|b| b.is_ascii_digit())
                 && p.parse::<u32>().is_ok_and(|n| (1..=65535).contains(&n));
             if !ok {
-                return Err(OrganelleError::failed("url port must be in 1..=65535"));
+                return Err(OrganelleError::new(
+                    "rejected",
+                    "url port must be in 1..=65535",
+                ));
             }
         } else if authority.contains(':') && !authority.starts_with('[') {
-            return Err(OrganelleError::failed("url port must be in 1..=65535"));
+            return Err(OrganelleError::new(
+                "rejected",
+                "url port must be in 1..=65535",
+            ));
         }
         // JSON Schema "integer" admits integral floats (5000.0); the
         // host gate accepts them, so direct handle must agree.
@@ -242,7 +297,7 @@ impl Organelle for ScrapeExtract {
             Some(v) => int_field(v)
                 .filter(|t| (1..=30_000).contains(t))
                 .ok_or_else(|| {
-                    OrganelleError::failed("timeout_ms must be an integer in 1..=30000")
+                    OrganelleError::new("rejected", "timeout_ms must be an integer in 1..=30000")
                 })?,
         };
         let max_bytes = match input.get("max_bytes") {
@@ -250,7 +305,7 @@ impl Organelle for ScrapeExtract {
             Some(v) => int_field(v)
                 .filter(|t| (1..=10_000_000).contains(t))
                 .ok_or_else(|| {
-                    OrganelleError::failed("max_bytes must be an integer in 1..=10000000")
+                    OrganelleError::new("rejected", "max_bytes must be an integer in 1..=10000000")
                 })? as usize,
         };
         // P1 lane 3: host egress policy gates the fetch (default deny).
@@ -259,12 +314,46 @@ impl Organelle for ScrapeExtract {
             .map_err(|e| OrganelleError::failed(e.to_string()))?;
         let html = String::from_utf8_lossy(&r.body);
         let ex = ref_common::extract_text(&html);
+        // Wave125: dangerous-scheme links (javascript:/data:/...) dropped
+        // and count/length capped. Relative links stay raw — resolving
+        // them broke pinned equivalence-matrix semantics (attempt2 log),
+        // so resolution is withdrawn, filtering kept.
+        let mut links: Vec<String> = Vec::new();
+        for raw in &ex.links {
+            if links.len() >= 4096 {
+                break;
+            }
+            let l = raw.trim();
+            if l.is_empty() || l.len() > 8192 {
+                continue;
+            }
+            if let Some(colon) = l.find(':') {
+                let scheme = &l[..colon];
+                let scheme_like = !scheme.is_empty()
+                    && scheme
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+                    && scheme
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphabetic());
+                if scheme_like
+                    && !scheme.eq_ignore_ascii_case("http")
+                    && !scheme.eq_ignore_ascii_case("https")
+                {
+                    continue;
+                }
+            }
+            if !l.chars().any(|c| c.is_control() || c == ' ') {
+                links.push(l.to_string());
+            }
+        }
         Ok(serde_json::json!({
-            "url": url,
+            "url": output_url,
             "status": r.status,
             "title": ex.title,
             "text": ex.text,
-            "links": ex.links,
+            "links": links,
             "bytes": r.body.len(),
             "truncated": r.truncated,
         }))

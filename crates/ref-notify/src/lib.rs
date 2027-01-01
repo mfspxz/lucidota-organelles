@@ -13,15 +13,41 @@ use organelle_manifest::{
 use serde_json::Value;
 use std::sync::Arc;
 
-/// Wave90: error echoes bounded/masked.
+/// Wave125: extended invisible/bidi set masked; truncation marked.
 fn bounded(s: &str) -> String {
-    s.chars()
+    let mut out: String = s
+        .chars()
         .take(64)
-        .map(|c| if c.is_control() { '?' } else { c })
-        .collect()
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}' | '\u{180e}'
+                    | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2065}' | '\u{2066}'..='\u{2069}' | '\u{3164}'
+                    | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                    | '\u{e0001}' | '\u{e0020}'..='\u{e007f}') {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().nth(64).is_some() {
+        out.push_str("...");
+    }
+    out
 }
+/// Identity fields (channel): full extended invisible set refused.
 fn is_invisible_format(c: char) -> bool {
-    matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+    c.is_control()
+        || matches!(c, '\u{ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}' | '\u{180e}'
+                    | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2065}' | '\u{2066}'..='\u{2069}' | '\u{3164}'
+                    | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                    | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+}
+/// Prose fields (title): bidi/tag/filler refused, but legitimate emoji
+/// joiners (ZWJ/ZWNJ) and variation selectors are content, not spoofing.
+fn is_title_format(c: char) -> bool {
+    is_invisible_format(c) && !matches!(c, '\u{200c}' | '\u{200d}' | '\u{fe0f}')
 }
 
 fn manifest() -> OrganelleManifest {
@@ -38,8 +64,8 @@ fn manifest() -> OrganelleManifest {
                 "type": "object", "required": ["channel", "title", "body"],
                 "additionalProperties": false,
                 "properties": {
-                    "channel": {"type": "string", "minLength": 1, "maxLength": 256},
-                    "title": {"type": "string", "minLength": 1, "maxLength": 4096},
+                    "channel": {"type": "string", "minLength": 1, "maxLength": 256, "description": "canonical: non-blank, unpadded, no control/invisible chars"},
+                    "title": {"type": "string", "minLength": 1, "maxLength": 4096, "description": "canonical: non-blank, unpadded, no control/bidi chars"},
                     "body": {"type": "string", "maxLength": 100000}
                 }
             }),
@@ -79,11 +105,15 @@ pub fn organelle_with_outbox(outbox: String) -> Arc<dyn Organelle> {
 }
 
 pub fn default_outbox() -> String {
-    std::env::var("NOTIFY_OUTBOX").unwrap_or_else(|_| {
-        let mut p = std::env::temp_dir();
-        p.push("organelle-notify-outbox");
-        p.to_string_lossy().into_owned()
-    })
+    // Wave125: an empty/blank NOTIFY_OUTBOX was taken literally.
+    std::env::var("NOTIFY_OUTBOX")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| {
+            let mut p = std::env::temp_dir();
+            p.push("organelle-notify-outbox");
+            p.to_string_lossy().into_owned()
+        })
 }
 
 impl Organelle for Notify {
@@ -107,11 +137,17 @@ impl Organelle for Notify {
         // Wave28: direct handle() must enforce the contract itself —
         // missing/mistyped fields previously queued as nulls, unbounded.
         // Validate before approving/creating the outbox dir.
+        // Wave125: non-object input and missing vs mistyped fields distinct.
+        if !input.is_object() {
+            return Err(OrganelleError::new("rejected", "input must be an object"));
+        }
         let field = |k: &str, min: usize, max: usize| -> Result<String, OrganelleError> {
-            let s = input
+            let v = input
                 .get(k)
-                .and_then(Value::as_str)
-                .ok_or_else(|| OrganelleError::new("rejected", format!("{k} required string")))?;
+                .ok_or_else(|| OrganelleError::new("rejected", format!("missing field \"{k}\"")))?;
+            let s = v
+                .as_str()
+                .ok_or_else(|| OrganelleError::new("rejected", format!("{k} must be a string")))?;
             // Wave90: schema maxLength counts characters, not bytes.
             let n = s.chars().count();
             if n < min || n > max {
@@ -137,23 +173,42 @@ impl Organelle for Notify {
         let channel = field("channel", 1, 256)?;
         let title = field("title", 1, 4096)?;
         let body = field("body", 0, 100_000)?;
-        for (k, v) in [("channel", &channel), ("title", &title)] {
-            if v.trim() != v
-                || v.trim().is_empty()
-                || v.chars().any(|c| c.is_control() || is_invisible_format(c))
-            {
+        for (k, v, bad) in [
+            ("channel", &channel, is_invisible_format as fn(char) -> bool),
+            ("title", &title, is_title_format as fn(char) -> bool),
+        ] {
+            if v.trim() != v || v.trim().is_empty() || v.chars().any(bad) {
                 return Err(OrganelleError::new(
                     "rejected",
                     format!("{k} must be canonical: non-blank, unpadded, no control chars"),
                 ));
             }
         }
+        // Wave125: blank outbox is a misconfiguration, named as such
+        // before the write-root gate turns it into a misleading denial.
+        if self.outbox.trim().is_empty() {
+            return Err(OrganelleError::failed(
+                "outbox not configured (blank outbox path)",
+            ));
+        }
         // P1 lane 3: the outbox dir must sit under an approved write root.
         // The filename is a content hash, so joining it onto the approved
         // dir cannot escape.
         let outbox = host.approve_write_path(&self.outbox)?;
-        std::fs::create_dir_all(&outbox)
-            .map_err(|e| OrganelleError::failed(format!("outbox: {e}")))?;
+        // Wave125: a created outbox dir was world-readable (file inside
+        // was 0600); create it 0700. Pre-existing dirs are left alone.
+        {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder
+                .create(&outbox)
+                .map_err(|e| OrganelleError::failed(format!("outbox: {e}")))?;
+        }
         let envelope = serde_json::json!({
             "channel": channel,
             "title": title,
@@ -170,24 +225,50 @@ impl Organelle for Notify {
         // final name, and a pre-planted symlink at the final name is
         // replaced rather than followed out of the outbox.
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let tmp = outbox.join(format!(".{id}.tmp-{}-{seq}", std::process::id()));
-        let write_tmp = || -> std::io::Result<()> {
-            let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
+        // Wave125: retry on a stale temp-name collision (pid reuse after
+        // restart resets SEQ); fsync the directory after rename so a
+        // `queued: true` reply survives a crash.
+        let mut last_err: Option<std::io::Error> = None;
+        let mut queued = false;
+        for _ in 0..16 {
+            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let tmp = outbox.join(format!(".{id}.tmp-{}-{seq}", std::process::id()));
+            let write_tmp = || -> std::io::Result<()> {
+                let mut opts = std::fs::OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                let mut f = opts.open(&tmp)?;
+                use std::io::Write;
+                f.write_all(body.as_bytes())?;
+                f.sync_all()
+            };
+            match write_tmp().and_then(|()| std::fs::rename(&tmp, &path)) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    std::fs::File::open(&outbox)
+                        .and_then(|d| d.sync_all())
+                        .map_err(|e| OrganelleError::failed(format!("write: {e}")))?;
+                    queued = true;
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    last_err = Some(e);
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(OrganelleError::failed(format!("write: {e}")));
+                }
             }
-            let mut f = opts.open(&tmp)?;
-            use std::io::Write;
-            f.write_all(body.as_bytes())?;
-            f.sync_all()
-        };
-        if let Err(e) = write_tmp().and_then(|()| std::fs::rename(&tmp, &path)) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(OrganelleError::failed(format!("write: {e}")));
+        }
+        if !queued {
+            return Err(OrganelleError::failed(format!(
+                "write: {}",
+                last_err.map(|e| e.to_string()).unwrap_or_default()
+            )));
         }
         Ok(serde_json::json!({
             "queued": true,

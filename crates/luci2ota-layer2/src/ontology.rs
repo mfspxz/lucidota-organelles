@@ -107,6 +107,7 @@ pub enum RingExtensionSource {
 
 /// Offline-pinned certified term snapshot exported from `NVIDIA/auto-ontology`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NvidiaAutoOntologyConfig {
     /// Source database catalog / namespace identifier.
     pub catalog_name: String,
@@ -159,9 +160,29 @@ pub struct CompiledOntology {
     pub c25_terms: BTreeSet<String>,
 }
 
-/// wave86: catalog/ring/custom names were padded/control/unbounded.
+/// wave125: names/terms refuse the extended invisible/bidi set;
+/// require_term echoes are bounded/masked.
+fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}' | '\u{180e}'
+                    | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2065}' | '\u{2066}'..='\u{2069}' | '\u{3164}'
+                    | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                    | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+}
+fn bounded(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if is_invisible(c) { '?' } else { c })
+        .collect();
+    if s.chars().nth(64).is_some() {
+        out.push_str("...");
+    }
+    out
+}
 fn valid_name(s: &str) -> bool {
-    !s.is_empty() && s.trim() == s && s.len() <= 128 && !s.chars().any(|c| c.is_control())
+    !s.is_empty() && s.trim() == s && s.len() <= 128 && !s.chars().any(is_invisible)
 }
 
 impl CompiledOntology {
@@ -247,7 +268,7 @@ impl CompiledOntology {
         if self.contains_exact(term) {
             Ok(())
         } else {
-            Err(OntologyError::UnknownTerm(term.to_string()))
+            Err(OntologyError::UnknownTerm(bounded(term)))
         }
     }
 
@@ -303,11 +324,7 @@ fn validate_term_list(terms: &[String]) -> Result<BTreeSet<String>, OntologyErro
     }
     let mut set = BTreeSet::new();
     for t in terms {
-        if t.trim().is_empty()
-            || t != t.trim()
-            || t.len() > 128
-            || t.chars().any(|c| c.is_control())
-        {
+        if t.trim().is_empty() || t != t.trim() || t.len() > 128 || t.chars().any(is_invisible) {
             return Err(OntologyError::InvalidTermSyntax);
         }
         // Duplicates were silently deduped, evading the 25-term ring

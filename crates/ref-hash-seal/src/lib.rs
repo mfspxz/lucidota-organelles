@@ -25,9 +25,9 @@ fn manifest() -> OrganelleManifest {
                 input_schema: serde_json::json!({
                     "type": "object", "required": ["data"],
                     "additionalProperties": false,
-                    "properties": {"data": {}}
+                    "properties": {"data": {"description": "any JSON value; canonical form capped at 1000000 bytes, 100000 nodes, depth 128; floats refused"}}
                 }),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
@@ -36,9 +36,9 @@ fn manifest() -> OrganelleManifest {
                 input_schema: serde_json::json!({
                     "type": "object", "required": ["data", "sha256"],
                     "additionalProperties": false,
-                    "properties": {"data": {}, "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}
+                    "properties": {"data": {}, "sha256": {"type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-f]{64}$"}}
                 }),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],
@@ -57,23 +57,27 @@ fn manifest() -> OrganelleManifest {
     }
 }
 
-/// Wave91: error echoes of caller-controlled op/field names are
-/// bounded and masked (control/format/bidi chars become '?').
+/// Wave125: extended invisible/bidi set masked; truncation marked.
 fn bounded(s: &str) -> String {
-    s.chars()
+    let mut out: String = s
+        .chars()
         .take(64)
         .map(|c| {
-            if c.is_control()
-                || matches!(c, '\u{ad}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}'
-                    | '\u{2066}'..='\u{2069}' | '\u{feff}')
-            {
+            if c.is_control() || matches!(c, '\u{ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}' | '\u{180e}'
+                    | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2065}' | '\u{2066}'..='\u{2069}' | '\u{3164}'
+                    | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                    | '\u{e0001}' | '\u{e0020}'..='\u{e007f}') {
                 '?'
             } else {
                 c
             }
         })
-        .collect()
+        .collect();
+    if s.chars().nth(64).is_some() {
+        out.push_str("...");
+    }
+    out
 }
 
 pub struct HashSeal {
@@ -110,10 +114,10 @@ fn check_data(v: &Value) -> Result<(), OrganelleError> {
     while let Some((cur, depth)) = stack.pop() {
         nodes += 1;
         if nodes > 100_000 {
-            return Err(OrganelleError::failed("data exceeds 100000 nodes"));
+            return Err(OrganelleError::new("rejected", "data exceeds 100000 nodes"));
         }
         if depth > 128 {
-            return Err(OrganelleError::failed("data exceeds depth 128"));
+            return Err(OrganelleError::new("rejected", "data exceeds depth 128"));
         }
         match cur {
             Value::Array(a) => {
@@ -121,29 +125,32 @@ fn check_data(v: &Value) -> Result<(), OrganelleError> {
                 // Cap before extending: a flat mega-array must not
                 // allocate a stack proportional to its length first.
                 if nodes + stack.len() + a.len() > 100_000 {
-                    return Err(OrganelleError::failed("data exceeds 100000 nodes"));
+                    return Err(OrganelleError::new("rejected", "data exceeds 100000 nodes"));
                 }
                 stack.extend(a.iter().map(|e| (e, depth + 1)));
             }
             Value::Object(o) => {
                 bytes = bytes.saturating_add(2 + o.len().saturating_sub(1));
                 if nodes + stack.len() + o.len() > 100_000 {
-                    return Err(OrganelleError::failed("data exceeds 100000 nodes"));
+                    return Err(OrganelleError::new("rejected", "data exceeds 100000 nodes"));
                 }
                 for (k, val) in o {
-                    bytes = bytes.saturating_add(escaped_len(k) + 1);
+                    bytes = bytes.saturating_add(escaped_len(k) + 3); // quotes + colon (wave125)
                     stack.push((val, depth + 1));
                 }
             }
-            Value::String(s) => bytes = bytes.saturating_add(escaped_len(s)),
+            Value::String(s) => bytes = bytes.saturating_add(escaped_len(s) + 2), // quotes
             Value::Number(n) => bytes = bytes.saturating_add(n.to_string().len()),
             Value::Bool(b) => bytes = bytes.saturating_add(if *b { 4 } else { 5 }),
             Value::Null => bytes = bytes.saturating_add(4),
         }
-        if bytes > MAX_DATA_BYTES {
-            return Err(OrganelleError::failed(format!(
-                "data exceeds {MAX_DATA_BYTES} canonical bytes"
-            )));
+        // +2 allowance preserves the pinned boundary (a root string of
+        // exactly MAX_DATA_BYTES chars seals; its quotes are the allowance).
+        if bytes > MAX_DATA_BYTES + 2 {
+            return Err(OrganelleError::new(
+                "rejected",
+                format!("data exceeds {MAX_DATA_BYTES} canonical bytes"),
+            ));
         }
     }
     Ok(())
@@ -154,7 +161,7 @@ fn check_data(v: &Value) -> Result<(), OrganelleError> {
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| OrganelleError::failed("input must be an object"))?;
+        .ok_or_else(|| OrganelleError::new("rejected", "input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
             return Err(OrganelleError::new(
@@ -169,7 +176,7 @@ fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
 fn data_in(input: &Value) -> Result<&Value, OrganelleError> {
     let d = input
         .get("data")
-        .ok_or_else(|| OrganelleError::failed("missing field \"data\""))?;
+        .ok_or_else(|| OrganelleError::new("rejected", "missing field \"data\""))?;
     check_data(d)?;
     Ok(d)
 }
@@ -196,7 +203,7 @@ impl Organelle for HashSeal {
             "seal" => {
                 check_fields(&input, &["data"])?;
                 let digest = organelle_manifest::hash_value_checked(data_in(&input)?)
-                    .map_err(|e| OrganelleError::failed(format!("seal refused: {e}")))?;
+                    .map_err(|e| OrganelleError::new("rejected", format!("seal refused: {e}")))?;
                 Ok(serde_json::json!({
                     "sha256": digest,
                     "sealed_at": organelle_manifest::utc_now_iso(),
@@ -206,19 +213,23 @@ impl Organelle for HashSeal {
                 check_fields(&input, &["data", "sha256"])?;
                 // Wave91: validate the claimed digest before hashing
                 // data — a mistyped digest was masked by data errors.
-                let claimed = input
-                    .get("sha256")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| {
-                        s.len() == 64
-                            && s.bytes()
-                                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                    })
-                    .ok_or_else(|| {
-                        OrganelleError::failed("sha256 must be 64 lowercase hex chars")
-                    })?;
+                let claimed = match input.get("sha256") {
+                    None => {
+                        return Err(OrganelleError::new("rejected", "missing field \"sha256\""))
+                    }
+                    Some(v) => v
+                        .as_str()
+                        .filter(|s| {
+                            s.len() == 64
+                                && s.bytes()
+                                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                        })
+                        .ok_or_else(|| {
+                            OrganelleError::new("rejected", "sha256 must be 64 lowercase hex chars")
+                        })?,
+                };
                 let digest = organelle_manifest::hash_value_checked(data_in(&input)?)
-                    .map_err(|e| OrganelleError::failed(format!("verify refused: {e}")))?;
+                    .map_err(|e| OrganelleError::new("rejected", format!("verify refused: {e}")))?;
                 Ok(serde_json::json!({
                     "match": digest == claimed,
                     "computed": digest,

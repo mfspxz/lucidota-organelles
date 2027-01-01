@@ -13,12 +13,27 @@ use std::sync::Arc;
 
 const EARTH_M: f64 = 6_371_000.0;
 
-/// Wave90: error echoes bounded/masked.
+/// Wave125: extended invisible/bidi set masked; truncation marked.
 fn bounded(s: &str) -> String {
-    s.chars()
+    let mut out: String = s
+        .chars()
         .take(64)
-        .map(|c| if c.is_control() { '?' } else { c })
-        .collect()
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}' | '\u{180e}'
+                    | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2065}' | '\u{2066}'..='\u{2069}' | '\u{3164}'
+                    | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                    | '\u{e0001}' | '\u{e0020}'..='\u{e007f}') {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().nth(64).is_some() {
+        out.push_str("...");
+    }
+    out
 }
 
 fn manifest() -> OrganelleManifest {
@@ -39,12 +54,14 @@ fn manifest() -> OrganelleManifest {
                     "required": ["lat1", "lon1", "lat2", "lon2"],
                     "properties": {"lat1": lat, "lon1": coord, "lat2": lat, "lon2": coord}
                 }),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "in_bbox".to_string(),
-                description: "point-in-bounding-box test".to_string(),
+                description:
+                    "point-in-bounding-box test (min_lon > max_lon crosses the antimeridian)"
+                        .to_string(),
                 input_schema: serde_json::json!({
                     "type": "object", "additionalProperties": false,
                     "required": ["lat", "lon", "min_lat", "min_lon", "max_lat", "max_lon"],
@@ -53,7 +70,7 @@ fn manifest() -> OrganelleManifest {
                         "lon": coord, "min_lon": coord, "max_lon": coord
                     }
                 }),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],
@@ -106,14 +123,23 @@ impl Organelle for GeoPoint {
         // Wave27: direct handle must not default missing/mistyped
         // coordinates to 0.0 or accept out-of-range values the schema
         // would reject.
+        // Wave125: caller errors are `rejected`, with missing /
+        // mistyped / out-of-range kept distinct.
         let coord = |k: &str, lo: f64, hi: f64| -> Result<f64, OrganelleError> {
-            input
+            let v = input
                 .get(k)
-                .and_then(|v| v.as_f64())
-                .filter(|x| x.is_finite() && *x >= lo && *x <= hi)
-                .ok_or_else(|| {
-                    OrganelleError::failed(format!("{k} must be a number in [{lo}, {hi}]"))
-                })
+                .ok_or_else(|| OrganelleError::new("rejected", format!("missing field \"{k}\"")))?;
+            let x = v
+                .as_f64()
+                .filter(|x| x.is_finite())
+                .ok_or_else(|| OrganelleError::new("rejected", format!("{k} must be a number")))?;
+            if x < lo || x > hi {
+                return Err(OrganelleError::new(
+                    "rejected",
+                    format!("{k} must be in [{lo}, {hi}]"),
+                ));
+            }
+            Ok(x)
         };
         let lat = |k: &str| coord(k, -90.0, 90.0);
         let lon = |k: &str| coord(k, -180.0, 180.0);
@@ -133,15 +159,14 @@ impl Organelle for GeoPoint {
             Some(obj) => {
                 for k in obj.keys() {
                     if !allowed.contains(&k.as_str()) {
-                        return Err(OrganelleError::failed(format!(
-                            "unknown field {:?} in {} input",
-                            bounded(k),
-                            bounded(op)
-                        )));
+                        return Err(OrganelleError::new(
+                            "rejected",
+                            format!("unknown field {} in {} input", bounded(k), bounded(op)),
+                        ));
                     }
                 }
             }
-            None => return Err(OrganelleError::failed("input must be an object")),
+            None => return Err(OrganelleError::new("rejected", "input must be an object")),
         }
         match op {
             "distance" => {
@@ -153,7 +178,8 @@ impl Organelle for GeoPoint {
                 let (min_lat, max_lat) = (lat("min_lat")?, lat("max_lat")?);
                 let (min_lon, max_lon) = (lon("min_lon")?, lon("max_lon")?);
                 if min_lat > max_lat {
-                    return Err(OrganelleError::failed(
+                    return Err(OrganelleError::new(
+                        "rejected",
                         "bbox min_lat must not exceed max_lat",
                     ));
                 }

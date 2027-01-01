@@ -30,6 +30,7 @@ pub enum StepKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorkflowStep {
     pub id: String,
     pub kind: StepKind,
@@ -73,6 +74,27 @@ fn push_digest_field(buf: &mut Vec<u8>, bytes: &[u8]) {
     buf.extend_from_slice(bytes);
 }
 
+/// Wave125: extended invisible/bidi identity set; bounded error echoes.
+fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}' | '\u{180e}'
+                    | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2065}' | '\u{2066}'..='\u{2069}' | '\u{3164}'
+                    | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                    | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+}
+fn bounded(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if is_invisible(c) { '?' } else { c })
+        .collect();
+    if s.chars().nth(64).is_some() {
+        out.push_str("...");
+    }
+    out
+}
+
 /// Declarative workflow specification validated against the 95/5 doctrine.
 ///
 /// NOTE (Integration Wave 1, Lane D deletion D5): the spec's former
@@ -95,6 +117,7 @@ pub struct WorkflowSpec {
 /// `ObligationSet` (adding execution bindings and authorised verifiers);
 /// the gate then requires a distinct valid receipt per obligation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VerificationObligation {
     pub proposal_step_id: String,
     pub check_step_id: String,
@@ -106,6 +129,7 @@ pub struct VerificationObligation {
 /// so a validation decision can later be audited against the exact policy
 /// that produced it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorkflowValidationRecord {
     /// Id of the validated workflow spec.
     pub workflow_id: String,
@@ -263,17 +287,31 @@ impl WorkflowSpec {
         policy: &WorkflowPolicy,
     ) -> Result<WorkflowValidationRecord, WorkflowError> {
         if self.steps.is_empty() || self.id.trim().is_empty() {
-            return Err(WorkflowError::EmptyWorkflow(self.id.clone()));
+            return Err(WorkflowError::EmptyWorkflow(bounded(&self.id)));
         }
         // wave86: padded/control/oversized workflow and step ids accepted.
         let valid_id = |s: &str| {
-            !s.is_empty() && s.trim() == s && s.len() <= 4096 && !s.chars().any(|c| c.is_control())
+            !s.is_empty() && s.trim() == s && s.len() <= 4096 && !s.chars().any(is_invisible)
         };
         if !valid_id(&self.id) {
-            return Err(WorkflowError::InvalidId(self.id.chars().take(64).collect()));
+            return Err(WorkflowError::InvalidId(bounded(&self.id)));
         }
         if let Some(s) = self.steps.iter().find(|s| !valid_id(&s.id)) {
-            return Err(WorkflowError::InvalidId(s.id.chars().take(64).collect()));
+            return Err(WorkflowError::InvalidId(bounded(&s.id)));
+        }
+        // Wave125: step descriptions were unvalidated (blank/control/
+        // unbounded prose rode into records and converter docs).
+        for s in &self.steps {
+            let d = &s.description;
+            if d.trim().is_empty()
+                || d.chars().count() > 4096
+                || d.chars().any(|c| {
+                    is_invisible(c)
+                        && !matches!(c, '\u{200c}' | '\u{200d}' | '\u{fe0f}' | '\n' | '\t')
+                })
+            {
+                return Err(WorkflowError::InvalidId(bounded(&s.id)));
+            }
         }
 
         // Step ids must be unique.
@@ -281,8 +319,8 @@ impl WorkflowSpec {
         for step in &self.steps {
             if !seen_ids.insert(step.id.as_str()) {
                 return Err(WorkflowError::DuplicateStepId {
-                    workflow: self.id.clone(),
-                    step_id: step.id.clone(),
+                    workflow: bounded(&self.id),
+                    step_id: bounded(&step.id),
                 });
             }
         }
@@ -298,9 +336,9 @@ impl WorkflowSpec {
                 StepKind::ModelProposal => {
                     if step.verifies.is_some() {
                         return Err(WorkflowError::InvalidVerificationTarget {
-                            workflow: self.id.clone(),
-                            step_id: step.id.clone(),
-                            target: step.verifies.clone().unwrap_or_default(),
+                            workflow: bounded(&self.id),
+                            step_id: bounded(&step.id),
+                            target: bounded(step.verifies.as_deref().unwrap_or_default()),
                         });
                     }
                     if pending_proposal.is_some() {
@@ -313,8 +351,8 @@ impl WorkflowSpec {
                         Some(target) => target,
                         None => {
                             return Err(WorkflowError::MissingVerificationTarget {
-                                workflow: self.id.clone(),
-                                step_id: step.id.clone(),
+                                workflow: bounded(&self.id),
+                                step_id: bounded(&step.id),
                             })
                         }
                     };
@@ -322,15 +360,15 @@ impl WorkflowSpec {
                         Some(proposal) if proposal.id == *target => {
                             verification_obligations.push(VerificationObligation {
                                 proposal_step_id: proposal.id.clone(),
-                                check_step_id: step.id.clone(),
+                                check_step_id: bounded(&step.id),
                             });
                             pending_proposal = None;
                         }
                         _ => {
                             return Err(WorkflowError::InvalidVerificationTarget {
-                                workflow: self.id.clone(),
-                                step_id: step.id.clone(),
-                                target: target.clone(),
+                                workflow: bounded(&self.id),
+                                step_id: bounded(&step.id),
+                                target: bounded(target),
                             })
                         }
                     }
@@ -338,16 +376,16 @@ impl WorkflowSpec {
                 StepKind::DeterministicOp => {
                     if step.verifies.is_some() {
                         return Err(WorkflowError::InvalidVerificationTarget {
-                            workflow: self.id.clone(),
-                            step_id: step.id.clone(),
-                            target: step.verifies.clone().unwrap_or_default(),
+                            workflow: bounded(&self.id),
+                            step_id: bounded(&step.id),
+                            target: bounded(step.verifies.as_deref().unwrap_or_default()),
                         });
                     }
                 }
             }
         }
         if pending_proposal.is_some() {
-            return Err(WorkflowError::UnverifiedModelProposal(self.id.clone()));
+            return Err(WorkflowError::UnverifiedModelProposal(bounded(&self.id)));
         }
 
         // 95/5 ratio with exact cross-multiplied integer comparison.
@@ -363,7 +401,7 @@ impl WorkflowSpec {
             // error never displays a bps at or below the cap it exceeded.
             let actual_bps = ((ai_steps as u64 * 10_000 + total as u64 - 1) / total as u64) as u32;
             return Err(WorkflowError::AiRatioExceeded {
-                workflow: self.id.clone(),
+                workflow: bounded(&self.id),
                 ai_steps,
                 total_steps: total,
                 actual_bps,
@@ -372,7 +410,7 @@ impl WorkflowSpec {
         }
 
         if stacked_proposals {
-            return Err(WorkflowError::UnverifiedModelProposal(self.id.clone()));
+            return Err(WorkflowError::UnverifiedModelProposal(bounded(&self.id)));
         }
 
         Ok(WorkflowValidationRecord {
@@ -399,6 +437,7 @@ impl WorkflowSpec {
 
 /// Pure-data Persona Profile (read-only behavioral lens; NEVER bypasses Layer 3 policy).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "PersonaProfileRaw")]
 pub struct PersonaProfile {
     pub id: String,
     pub display_name: String,
@@ -407,4 +446,65 @@ pub struct PersonaProfile {
     /// Higher values require stricter citation density (0..=100).
     pub skepticism: u8,
     pub allowed_capabilities: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersonaProfileRaw {
+    id: String,
+    display_name: String,
+    domain_lens: String,
+    tone: String,
+    skepticism: u8,
+    allowed_capabilities: Vec<String>,
+}
+
+impl TryFrom<PersonaProfileRaw> for PersonaProfile {
+    type Error = String;
+    fn try_from(r: PersonaProfileRaw) -> Result<Self, String> {
+        let p = PersonaProfile {
+            id: r.id,
+            display_name: r.display_name,
+            domain_lens: r.domain_lens,
+            tone: r.tone,
+            skepticism: r.skepticism,
+            allowed_capabilities: r.allowed_capabilities,
+        };
+        p.validate().map_err(|e| e.to_string())?;
+        Ok(p)
+    }
+}
+
+impl PersonaProfile {
+    /// Wave125: persona profiles had no validation at all — skepticism
+    /// beyond the documented 0..=100, blank/padded identity, and
+    /// duplicate/blank capabilities were accepted verbatim.
+    pub fn validate(&self) -> Result<(), WorkflowError> {
+        let bad = |s: &str| WorkflowError::InvalidId(bounded(s));
+        if self.skepticism > 100 {
+            return Err(bad(&self.id));
+        }
+        for s in [&self.id, &self.display_name, &self.domain_lens, &self.tone] {
+            if s.trim().is_empty()
+                || s.trim() != s.as_str()
+                || s.len() > 4096
+                || s.chars()
+                    .any(|c| is_invisible(c) && !matches!(c, '\u{200c}' | '\u{200d}' | '\u{fe0f}'))
+            {
+                return Err(bad(s));
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        for cap in &self.allowed_capabilities {
+            if cap.trim().is_empty()
+                || cap.trim() != cap.as_str()
+                || cap.len() > 256
+                || cap.chars().any(is_invisible)
+                || !seen.insert(cap.as_str())
+            {
+                return Err(bad(cap));
+            }
+        }
+        Ok(())
+    }
 }
