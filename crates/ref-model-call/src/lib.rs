@@ -122,15 +122,34 @@ fn organelle_with_base(base: Option<String>) -> Arc<dyn Organelle> {
 
 // Wave90: direct handle enforces the contract itself — mistyped or
 // unknown fields were silently defaulted/dropped/clamped.
-fn bounded(s: &str) -> String {
-    s.chars()
-        .take(64)
-        .map(|c| if c.is_control() { '?' } else { c })
-        .collect()
-}
 fn is_invisible_format(c: char) -> bool {
-    matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+    // Wave124 extended set: variation selectors, tag chars, fillers.
+    matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}'
+        | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn bounded(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible_format(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push_str("...");
+    }
+    out
+}
+/// Wave124: caller input errors are `rejected`, not `failed`.
+fn rejected(m: impl Into<String>) -> OrganelleError {
+    OrganelleError::new("rejected", m)
 }
 fn canonical(s: &str, max: usize) -> bool {
     !s.is_empty()
@@ -141,13 +160,10 @@ fn canonical(s: &str, max: usize) -> bool {
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| OrganelleError::failed("input must be an object"))?;
+        .ok_or_else(|| rejected("input must be an object"))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(OrganelleError::failed(format!(
-                "unknown field {:?}",
-                bounded(k)
-            )));
+            return Err(rejected(format!("unknown field {:?}", bounded(k))));
         }
     }
     Ok(())
@@ -158,11 +174,9 @@ fn opt_canonical(input: &Value, key: &str, max: usize) -> Result<Option<String>,
         Some(v) => {
             let s = v
                 .as_str()
-                .ok_or_else(|| OrganelleError::failed(format!("{key} must be a string")))?;
+                .ok_or_else(|| rejected(format!("{key} must be a string")))?;
             if !canonical(s, max) {
-                return Err(OrganelleError::failed(format!(
-                    "{key} must be canonical, <={max} chars"
-                )));
+                return Err(rejected(format!("{key} must be canonical, <={max} chars")));
             }
             Ok(Some(s.to_string()))
         }
@@ -172,17 +186,33 @@ fn opt_int(input: &Value, key: &str, lo: u64, hi: u64) -> Result<Option<u64>, Or
     match input.get(key) {
         None => Ok(None),
         Some(v) => {
+            // Wave124: JSON-schema integer accepts integral floats.
             let n = v
                 .as_u64()
-                .ok_or_else(|| OrganelleError::failed(format!("{key} must be an integer")))?;
+                .or_else(|| {
+                    v.as_f64()
+                        .filter(|f| f.is_finite() && f.fract() == 0.0 && *f >= 0.0)
+                        .map(|f| f as u64)
+                })
+                .ok_or_else(|| rejected(format!("{key} must be an integer")))?;
             if n < lo || n > hi {
-                return Err(OrganelleError::failed(format!("{key} must be {lo}..={hi}")));
+                return Err(rejected(format!("{key} must be {lo}..={hi}")));
             }
             Ok(Some(n))
         }
     }
 }
 
+fn provider_label(base: &str) -> String {
+    match base.split_once("://") {
+        Some((scheme, rest)) => {
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+            let authority = authority.rsplit('@').next().unwrap_or(authority);
+            format!("{scheme}://{authority}")
+        }
+        None => "provider".to_string(),
+    }
+}
 fn stub_reply(messages: &Value) -> String {
     let last_user = messages
         .as_array()
@@ -222,18 +252,18 @@ impl ModelCall {
                 "model",
             ],
         )?;
-        let npc_id = opt_canonical(input, "npc_id", 256)?
-            .ok_or_else(|| OrganelleError::failed("npc_id required"))?;
-        let topic = opt_canonical(input, "topic", 256)?
-            .ok_or_else(|| OrganelleError::failed("topic required"))?;
+        let npc_id =
+            opt_canonical(input, "npc_id", 256)?.ok_or_else(|| rejected("npc_id required"))?;
+        let topic =
+            opt_canonical(input, "topic", 256)?.ok_or_else(|| rejected("topic required"))?;
         let context = match input.get("context") {
             None => String::new(),
             Some(v) => {
                 let s = v
                     .as_str()
-                    .ok_or_else(|| OrganelleError::failed("context must be a string"))?;
+                    .ok_or_else(|| rejected("context must be a string"))?;
                 if s.chars().count() > 100_000 {
-                    return Err(OrganelleError::failed("context exceeds 100000 chars"));
+                    return Err(rejected("context exceeds 100000 chars"));
                 }
                 s.to_string()
             }
@@ -245,21 +275,17 @@ impl ModelCall {
             Some(v) => {
                 let arr = v
                     .as_array()
-                    .ok_or_else(|| OrganelleError::failed("allowed_topics must be an array"))?;
+                    .ok_or_else(|| rejected("allowed_topics must be an array"))?;
                 if arr.is_empty() || arr.len() > 64 {
-                    return Err(OrganelleError::failed(
-                        "allowed_topics must be 1..=64 entries",
-                    ));
+                    return Err(rejected("allowed_topics must be 1..=64 entries"));
                 }
                 let mut out: Vec<String> = Vec::new();
                 for item in arr {
                     let t = item.as_str().filter(|t| canonical(t, 256)).ok_or_else(|| {
-                        OrganelleError::failed("allowed_topics entries must be canonical strings")
+                        rejected("allowed_topics entries must be canonical strings")
                     })?;
                     if out.iter().any(|x| x == t) {
-                        return Err(OrganelleError::failed(
-                            "allowed_topics entries must be unique",
-                        ));
+                        return Err(rejected("allowed_topics entries must be unique"));
                     }
                     out.push(t.to_string());
                 }
@@ -267,7 +293,7 @@ impl ModelCall {
             }
         };
         if !allowed.iter().any(|t| t == &topic) {
-            return Err(OrganelleError::failed("topic must be in allowed_topics"));
+            return Err(rejected("topic must be in allowed_topics"));
         }
         let max_chars = opt_int(input, "max_chars", 1, 500)?
             .unwrap_or(validated::DEFAULT_MAX_CHARS as u64) as usize;
@@ -365,24 +391,20 @@ impl Organelle for ModelCall {
         let messages = input["messages"]
             .as_array()
             .filter(|a| !a.is_empty() && a.len() <= 128)
-            .ok_or_else(|| OrganelleError::failed("messages must be an array of 1..=128"))?;
+            .ok_or_else(|| rejected("messages must be an array of 1..=128"))?;
         let mut total_chars = 0usize;
         for m in messages {
             check_fields(m, &["role", "content"])?;
             match m["role"].as_str() {
                 Some("system" | "user" | "assistant") => {}
-                _ => {
-                    return Err(OrganelleError::failed(
-                        "message role must be system|user|assistant",
-                    ))
-                }
+                _ => return Err(rejected("message role must be system|user|assistant")),
             }
             let content = m["content"]
                 .as_str()
-                .ok_or_else(|| OrganelleError::failed("message content must be a string"))?;
+                .ok_or_else(|| rejected("message content must be a string"))?;
             total_chars += content.chars().count();
             if content.chars().count() > 100_000 || total_chars > 1_000_000 {
-                return Err(OrganelleError::failed("message content too large"));
+                return Err(rejected("message content too large"));
             }
         }
         let messages = &input["messages"];
@@ -400,13 +422,18 @@ impl Organelle for ModelCall {
                         if !(200..300).contains(&status) {
                             return Err(OrganelleError::failed(format!("provider http {status}")));
                         }
+                        // Wave124: a 200 with no content is a provider
+                        // failure, not an empty reply; the base URL is
+                        // echoed only as scheme://authority (userinfo,
+                        // query and fragment may carry secrets).
                         let reply = v["choices"][0]["message"]["content"]
                             .as_str()
-                            .unwrap_or("")
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| OrganelleError::failed("provider returned no content"))?
                             .to_string();
                         Ok(serde_json::json!({
                             "reply": reply, "model": model,
-                            "provider": base, "stub": false,
+                            "provider": provider_label(&base), "stub": false,
                         }))
                     }
                     Err(e) => Err(OrganelleError::failed(e.to_string())),
@@ -615,5 +642,47 @@ mod tests {
     fn manifest_validates() {
         let m = serde_json::to_value(manifest()).unwrap();
         assert!(organelle_manifest::validate_manifest_json(&m).is_ok());
+    }
+
+    #[test]
+    fn wave124_live_provider_echo_redacted_and_empty_reply_refused() {
+        // Base URL carrying a secret path segment must not be echoed whole.
+        let (port, server) = serve(vec![
+            br#"{"choices":[{"message":{"content":"live-reply"}}]}"#,
+            br#"{"choices":[]}"#,
+        ]);
+        let h = Host::new();
+        h.set_egress_policy(organelle_host::EgressPolicy::allowlist(&["127.0.0.1"]).unwrap());
+        h.register(organelle_with_base(Some(format!(
+            "http://127.0.0.1:{port}/SECRET124"
+        ))))
+        .unwrap();
+        let ctx = CallContext::new("test", vec!["model.call".to_string()]);
+        let out = h
+            .call(
+                &ctx,
+                "mc",
+                "chat",
+                serde_json::json!({"messages": [{"role": "user", "content": "hi"}], "model": "t"}),
+            )
+            .unwrap()
+            .output;
+        assert!(
+            !out.to_string().contains("SECRET124"),
+            "provider echo leaked base-url secret: {out}"
+        );
+        assert_eq!(
+            out["provider"],
+            serde_json::json!(format!("http://127.0.0.1:{port}"))
+        );
+        // A 200 with no choices/content is not an empty reply.
+        let r = h.call(
+            &ctx,
+            "mc",
+            "chat",
+            serde_json::json!({"messages": [{"role": "user", "content": "hi"}], "model": "t"}),
+        );
+        server.join().unwrap();
+        assert!(r.is_err(), "empty provider reply must not be Ok");
     }
 }

@@ -62,6 +62,62 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+fn is_invisible_format(c: char) -> bool {
+    matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}'
+        | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+/// Wave124: bounded, masked caller-string echo for errors/envelopes.
+fn bounded(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible_format(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push_str("...");
+    }
+    out
+}
+fn valid_method(m: &str) -> bool {
+    !m.is_empty()
+        && m.len() <= 32
+        && m.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+fn valid_header_name(n: &str) -> bool {
+    !n.is_empty()
+        && n.len() <= 256
+        && n.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(
+                    c,
+                    '!' | '#'
+                        | '$'
+                        | '%'
+                        | '&'
+                        | '\''
+                        | '*'
+                        | '+'
+                        | '-'
+                        | '.'
+                        | '^'
+                        | '_'
+                        | '`'
+                        | '|'
+                        | '~'
+                )
+        })
+}
+
 #[cfg(feature = "organelle")]
 use organelle_host::{CallContext, HostRef, Organelle, OrganelleError};
 #[cfg(feature = "organelle")]
@@ -93,6 +149,72 @@ pub struct ShellRequest {
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     params: BTreeMap<String, String>,
+}
+
+/// JSON value parser that refuses duplicate object keys at any depth.
+struct DupCheckValue(Value);
+impl<'de> serde::Deserialize<'de> for DupCheckValue {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = DupCheckValue;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_bool<E>(self, v: bool) -> Result<DupCheckValue, E> {
+                Ok(DupCheckValue(Value::Bool(v)))
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<DupCheckValue, E> {
+                Ok(DupCheckValue(Value::from(v)))
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<DupCheckValue, E> {
+                Ok(DupCheckValue(Value::from(v)))
+            }
+            fn visit_f64<E>(self, v: f64) -> Result<DupCheckValue, E> {
+                Ok(DupCheckValue(
+                    serde_json::Number::from_f64(v).map_or(Value::Null, Value::Number),
+                ))
+            }
+            fn visit_str<E>(self, v: &str) -> Result<DupCheckValue, E> {
+                Ok(DupCheckValue(Value::String(v.to_string())))
+            }
+            fn visit_string<E>(self, v: String) -> Result<DupCheckValue, E> {
+                Ok(DupCheckValue(Value::String(v)))
+            }
+            fn visit_none<E>(self) -> Result<DupCheckValue, E> {
+                Ok(DupCheckValue(Value::Null))
+            }
+            fn visit_unit<E>(self) -> Result<DupCheckValue, E> {
+                Ok(DupCheckValue(Value::Null))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<DupCheckValue, A::Error> {
+                let mut out = Vec::new();
+                while let Some(x) = seq.next_element::<DupCheckValue>()? {
+                    out.push(x.0);
+                }
+                Ok(DupCheckValue(Value::Array(out)))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<DupCheckValue, A::Error> {
+                let mut out = serde_json::Map::new();
+                while let Some((k, v)) = map.next_entry::<String, DupCheckValue>()? {
+                    if out.insert(k.clone(), v.0).is_some() {
+                        return Err(serde::de::Error::custom(format!(
+                            "duplicate key {}",
+                            bounded(&k)
+                        )));
+                    }
+                }
+                Ok(DupCheckValue(Value::Object(out)))
+            }
+        }
+        d.deserialize_any(V)
+    }
 }
 
 impl ShellRequest {
@@ -179,8 +301,17 @@ impl ShellRequest {
                 "request body is empty, expected JSON",
             ));
         }
-        serde_json::from_slice(&self.body)
-            .map_err(|e| ShellError::bad_request(format!("request body is not valid JSON: {e}")))
+        // Wave124: bounded body; duplicate object keys are refused
+        // instead of serde last-wins.
+        if self.body.len() > 4_194_304 {
+            return Err(ShellError::bad_request("request body exceeds 4MiB"));
+        }
+        let mut de = serde_json::Deserializer::from_slice(&self.body);
+        let value = <DupCheckValue as serde::Deserialize>::deserialize(&mut de)
+            .map_err(|e| ShellError::bad_request(format!("request body is not valid JSON: {e}")))?;
+        de.end()
+            .map_err(|e| ShellError::bad_request(format!("request body is not valid JSON: {e}")))?;
+        Ok(value.0)
     }
 
     pub fn body_as<T: serde::de::DeserializeOwned>(&self) -> Result<T, ShellError> {
@@ -464,29 +595,65 @@ struct Route {
 }
 
 fn parse_pattern(pattern: &str) -> Result<Vec<Segment>, ShellError> {
-    if !pattern.starts_with('/') {
+    // Wave124: canonical patterns only — no empty segments (// or
+    // trailing slash), no duplicate/invalid capture names, no
+    // interior ':'/'*' in literals, bounded length/segments.
+    if !pattern.starts_with('/') || pattern.len() > 1024 {
         return Err(ShellError::internal(format!(
-            "route pattern must start with '/': {pattern}"
+            "route pattern must start with '/' and be <=1024 bytes: {}",
+            bounded(pattern)
+        )));
+    }
+    if pattern != "/" && (pattern.contains("//") || pattern.ends_with('/')) {
+        return Err(ShellError::internal(format!(
+            "route pattern has an empty segment: {}",
+            bounded(pattern)
         )));
     }
     let parts: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.len() > 64 {
+        return Err(ShellError::internal("route pattern exceeds 64 segments"));
+    }
+    let valid_name = |n: &str| {
+        !n.is_empty()
+            && n.len() <= 64
+            && n.chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
     let mut segments = Vec::with_capacity(parts.len());
+    let mut names: Vec<&str> = Vec::new();
     for (i, part) in parts.iter().enumerate() {
         if let Some(name) = part.strip_prefix(':') {
-            if name.is_empty() {
+            if !valid_name(name) || names.contains(&name) {
                 return Err(ShellError::internal(format!(
-                    "route pattern has an empty param name: {pattern}"
+                    "route pattern param name invalid or duplicate: {}",
+                    bounded(pattern)
                 )));
             }
+            names.push(name);
             segments.push(Segment::Param(name.to_string()));
         } else if let Some(name) = part.strip_prefix('*') {
-            if name.is_empty() || i + 1 != parts.len() {
+            if !valid_name(name) || names.contains(&name) || i + 1 != parts.len() {
                 return Err(ShellError::internal(format!(
-                    "route pattern wildcard must be the last segment and named: {pattern}"
+                    "route pattern wildcard must be last, named, unique: {}",
+                    bounded(pattern)
                 )));
             }
+            names.push(name);
             segments.push(Segment::Wildcard(name.to_string()));
         } else {
+            if part.contains([':', '*'])
+                || part
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace() || is_invisible_format(c))
+            {
+                return Err(ShellError::internal(format!(
+                    "route pattern literal segment invalid: {}",
+                    bounded(pattern)
+                )));
+            }
             segments.push(Segment::Literal(part.to_string()));
         }
     }
@@ -542,6 +709,12 @@ struct Router {
 impl Router {
     fn add(&mut self, method: &str, pattern: &str, handler: Handler) -> Result<(), ShellError> {
         let segments = parse_pattern(pattern)?;
+        if !valid_method(method) {
+            return Err(ShellError::internal(format!(
+                "route method invalid: {}",
+                bounded(method)
+            )));
+        }
         let method = method.to_ascii_uppercase();
         if self
             .routes
@@ -549,7 +722,8 @@ impl Router {
             .any(|r| r.method == method && r.pattern == pattern)
         {
             return Err(ShellError::internal(format!(
-                "duplicate route: {method} {pattern}"
+                "duplicate route: {method} {}",
+                bounded(pattern)
             )));
         }
         self.routes.push(Route {
@@ -611,11 +785,60 @@ pub struct SecretGate {
 
 impl SecretGate {
     pub fn new(config: GateConfig) -> Result<Self, ShellError> {
-        if config.header.trim().is_empty() {
-            return Err(ShellError::internal("gate header name must not be empty"));
+        // Wave124: gate knobs are canonical or refused — a CRLF
+        // header, padded env name, "/*" exempt-everything, duplicate
+        // or non-path exemptions and an empty query_param (which
+        // matches "?=secret") must not construct.
+        if !valid_header_name(&config.header) {
+            return Err(ShellError::internal(
+                "gate header name must be a header token",
+            ));
         }
-        if config.secret_env.trim().is_empty() {
-            return Err(ShellError::internal("gate secret_env must not be empty"));
+        if config.secret_env.trim() != config.secret_env
+            || config.secret_env.is_empty()
+            || config.secret_env.chars().count() > 256
+            || config
+                .secret_env
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || is_invisible_format(c))
+        {
+            return Err(ShellError::internal("gate secret_env must be canonical"));
+        }
+        if config.exempt.len() > 256 {
+            return Err(ShellError::internal("gate exempt list exceeds 256"));
+        }
+        let mut seen: Vec<&str> = Vec::new();
+        for ex in &config.exempt {
+            let body = ex.strip_suffix("/*").unwrap_or(ex);
+            if !ex.starts_with('/')
+                || body.is_empty()
+                || ex.chars().count() > 1024
+                || ex
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace() || is_invisible_format(c))
+                || seen.contains(&ex.as_str())
+            {
+                return Err(ShellError::internal(format!(
+                    "gate exempt path invalid: {}",
+                    bounded(ex)
+                )));
+            }
+            seen.push(ex.as_str());
+        }
+        if let Some(q) = &config.query_param {
+            if q.trim() != q
+                || q.is_empty()
+                || q.chars().count() > 128
+                || q.chars().any(|c| {
+                    c.is_control()
+                        || c.is_whitespace()
+                        || is_invisible_format(c)
+                        || c == '='
+                        || c == '&'
+                })
+            {
+                return Err(ShellError::internal("gate query_param must be canonical"));
+            }
         }
         Ok(SecretGate { config })
     }
@@ -899,14 +1122,20 @@ impl Shell {
             RouteOutcome::MethodNotAllowed(allowed) => ShellError::new(
                 405,
                 "method_not_allowed",
-                format!("{} is not available for {}", req.method, req.path),
+                format!(
+                    "{} is not available for {}",
+                    bounded(&req.method),
+                    bounded(&req.path)
+                ),
             )
             .into_response()
             .with_header("allow", allowed.join(", ")),
-            RouteOutcome::NotFound => {
-                ShellError::not_found(format!("no route for {} {}", req.method, req.path))
-                    .into_response()
-            }
+            RouteOutcome::NotFound => ShellError::not_found(format!(
+                "no route for {} {}",
+                bounded(&req.method),
+                bounded(&req.path)
+            ))
+            .into_response(),
         }
     }
 
@@ -931,7 +1160,8 @@ impl Shell {
             Ok(())
         } else {
             Err(ShellError::not_found(format!(
-                "no scheduled handler for cron {cron:?}"
+                "no scheduled handler for cron {}",
+                bounded(cron)
             )))
         }
     }
@@ -950,11 +1180,11 @@ impl Shell {
 #[cfg(feature = "organelle")]
 fn manifest() -> OrganelleManifest {
     let route_obj = serde_json::json!({
-        "type": "object",
+        "type": "object", "additionalProperties": false,
         "required": ["method", "pattern"],
         "properties": {
-            "method": {"type": "string"},
-            "pattern": {"type": "string"}
+            "method": {"type": "string", "minLength": 1, "maxLength": 32},
+            "pattern": {"type": "string", "minLength": 1, "maxLength": 1024}
         }
     });
     let read = Some(MutationClass::ReadOnly);
@@ -976,12 +1206,12 @@ fn manifest() -> OrganelleManifest {
                 op: "match_route".to_string(),
                 description: "match_route {routes: [{method, pattern}], method, path} -> {matched, pattern?, params, allowed_methods}; a path known under other methods reports them instead of pretending not-found".to_string(),
                 input_schema: serde_json::json!({
-                    "type": "object",
+                    "type": "object", "additionalProperties": false,
                     "required": ["routes", "method", "path"],
                     "properties": {
-                        "routes": {"type": "array", "items": route_obj},
-                        "method": {"type": "string"},
-                        "path": {"type": "string"}
+                        "routes": {"type": "array", "maxItems": 256, "items": route_obj},
+                        "method": {"type": "string", "minLength": 1, "maxLength": 32},
+                        "path": {"type": "string", "minLength": 1, "maxLength": 4096}
                     }
                 }),
                 mutation_class: read,
@@ -991,11 +1221,11 @@ fn manifest() -> OrganelleManifest {
                 op: "secret_eq".to_string(),
                 description: "secret_eq {a, b} -> {equal}: the gate's timing-safe comparison (constant-time over the longer input, length difference folded in); the host owns custody of both values — the op compares, it does not store".to_string(),
                 input_schema: serde_json::json!({
-                    "type": "object",
+                    "type": "object", "additionalProperties": false,
                     "required": ["a", "b"],
                     "properties": {
-                        "a": {"type": "string"},
-                        "b": {"type": "string"}
+                        "a": {"type": "string", "maxLength": 8192},
+                        "b": {"type": "string", "maxLength": 8192}
                     }
                 }),
                 mutation_class: read,
@@ -1005,11 +1235,11 @@ fn manifest() -> OrganelleManifest {
                 op: "ok_envelope".to_string(),
                 description: "ok_envelope {value, status?} -> {status, body}: the success envelope ({\"ok\": true, ...}) exactly as ShellResponse::ok renders it".to_string(),
                 input_schema: serde_json::json!({
-                    "type": "object",
+                    "type": "object", "additionalProperties": false,
                     "required": ["value"],
                     "properties": {
                         "value": {},
-                        "status": {"type": "integer"}
+                        "status": {"type": "integer", "minimum": 100, "maximum": 599}
                     }
                 }),
                 mutation_class: read,
@@ -1019,12 +1249,12 @@ fn manifest() -> OrganelleManifest {
                 op: "error_envelope".to_string(),
                 description: "error_envelope {status, code, message?} -> {status, body}: the honest error envelope ({\"ok\": false, \"error\": code, \"message\": ...}) exactly as ShellResponse::error renders it".to_string(),
                 input_schema: serde_json::json!({
-                    "type": "object",
+                    "type": "object", "additionalProperties": false,
                     "required": ["status", "code"],
                     "properties": {
-                        "status": {"type": "integer"},
-                        "code": {"type": "string"},
-                        "message": {"type": "string"}
+                        "status": {"type": "integer", "minimum": 100, "maximum": 599},
+                        "code": {"type": "string", "minLength": 1, "maxLength": 64},
+                        "message": {"type": "string", "maxLength": 4096}
                     }
                 }),
                 mutation_class: read,
@@ -1071,40 +1301,100 @@ impl Organelle for EdgeWorkerShell {
         op: &str,
         input: Value,
     ) -> Result<Value, OrganelleError> {
+        // Wave124: direct handle enforces the contract — unknown
+        // fields, mistyped optionals and wrapping statuses were
+        // silently defaulted/clamped.
+        fn rejected(m: impl Into<String>) -> OrganelleError {
+            OrganelleError::new("rejected", m)
+        }
+        fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
+            let obj = input
+                .as_object()
+                .ok_or_else(|| rejected("input must be an object"))?;
+            for k in obj.keys() {
+                if !allowed.contains(&k.as_str()) {
+                    return Err(rejected(format!("unknown field {}", bounded(k))));
+                }
+            }
+            Ok(())
+        }
+        fn status_of(input: &Value, required: bool) -> Result<u16, OrganelleError> {
+            match input.get("status") {
+                None if !required => Ok(200),
+                None => Err(rejected("status required")),
+                Some(v) => {
+                    let n = v
+                        .as_u64()
+                        .or_else(|| {
+                            v.as_f64()
+                                .filter(|f| f.is_finite() && f.fract() == 0.0 && *f >= 0.0)
+                                .map(|f| f as u64)
+                        })
+                        .filter(|n| (100..=599).contains(n))
+                        .ok_or_else(|| rejected("status must be an integer 100..=599"))?;
+                    Ok(n as u16)
+                }
+            }
+        }
         match op {
             "match_route" => {
+                check_fields(&input, &["routes", "method", "path"])?;
                 let method = input["method"]
                     .as_str()
-                    .ok_or_else(|| OrganelleError::new("rejected", "method must be a string"))?;
+                    .filter(|m| valid_method(m))
+                    .ok_or_else(|| rejected("method must be a canonical token"))?;
                 let path = input["path"]
                     .as_str()
-                    .ok_or_else(|| OrganelleError::new("rejected", "path must be a string"))?;
+                    .filter(|p| {
+                        p.starts_with('/')
+                            && p.chars().count() <= 4096
+                            && !p.chars().any(|c| c.is_control() || is_invisible_format(c))
+                    })
+                    .ok_or_else(|| rejected("path must be a canonical path"))?;
                 let routes = input["routes"]
                     .as_array()
-                    .ok_or_else(|| OrganelleError::new("rejected", "routes must be an array"))?;
+                    .filter(|r| r.len() <= 256)
+                    .ok_or_else(|| rejected("routes must be an array of <=256"))?;
                 let mut allowed: Vec<String> = Vec::new();
+                let mut seen: Vec<(String, String)> = Vec::new();
+                // Validate the whole table first: a duplicate or
+                // malformed later route is not hidden by an early match.
+                let mut table: Vec<(String, String, Vec<Segment>)> = Vec::new();
                 for route in routes {
-                    let rmethod = route["method"].as_str().ok_or_else(|| {
-                        OrganelleError::new("rejected", "route method must be a string")
-                    })?;
-                    let pattern = route["pattern"].as_str().ok_or_else(|| {
-                        OrganelleError::new("rejected", "route pattern must be a string")
-                    })?;
+                    check_fields(route, &["method", "pattern"])?;
+                    let rmethod = route["method"]
+                        .as_str()
+                        .filter(|m| valid_method(m))
+                        .ok_or_else(|| rejected("route method must be a canonical token"))?;
+                    let pattern = route["pattern"]
+                        .as_str()
+                        .ok_or_else(|| rejected("route pattern must be a string"))?;
                     let segments = parse_pattern(pattern).map_err(|e| {
-                        OrganelleError::new("rejected", format!("pattern {pattern}: {}", e.message))
+                        rejected(format!("pattern {}: {}", bounded(pattern), e.message))
                     })?;
-                    if let Some(params) = match_segments(&segments, path) {
+                    let key = (rmethod.to_ascii_uppercase(), pattern.to_string());
+                    if seen.contains(&key) {
+                        return Err(rejected(format!(
+                            "duplicate route: {} {}",
+                            key.0,
+                            bounded(pattern)
+                        )));
+                    }
+                    seen.push(key.clone());
+                    table.push((key.0, pattern.to_string(), segments));
+                }
+                for (rmethod, pattern, segments) in &table {
+                    if let Some(params) = match_segments(segments, path) {
                         if rmethod.eq_ignore_ascii_case(method) {
                             return Ok(serde_json::json!({
                                 "matched": true,
                                 "pattern": pattern,
                                 "params": params,
-                                "allowed_methods": [rmethod.to_ascii_uppercase()],
+                                "allowed_methods": [rmethod],
                             }));
                         }
-                        let upper = rmethod.to_ascii_uppercase();
-                        if !allowed.contains(&upper) {
-                            allowed.push(upper);
+                        if !allowed.contains(rmethod) {
+                            allowed.push(rmethod.clone());
                         }
                     }
                 }
@@ -1116,6 +1406,7 @@ impl Organelle for EdgeWorkerShell {
                 }))
             }
             "secret_eq" => {
+                check_fields(&input, &["a", "b"])?;
                 if !ctx.capabilities.iter().any(|c| c == "edge.shell") {
                     return Err(OrganelleError::new(
                         "denied",
@@ -1124,30 +1415,56 @@ impl Organelle for EdgeWorkerShell {
                 }
                 let a = input["a"]
                     .as_str()
-                    .ok_or_else(|| OrganelleError::new("rejected", "a must be a string"))?;
+                    .filter(|s| s.len() <= 8192)
+                    .ok_or_else(|| rejected("a must be a string <=8192 bytes"))?;
                 let b = input["b"]
                     .as_str()
-                    .ok_or_else(|| OrganelleError::new("rejected", "b must be a string"))?;
+                    .filter(|s| s.len() <= 8192)
+                    .ok_or_else(|| rejected("b must be a string <=8192 bytes"))?;
                 Ok(serde_json::json!({"equal": timing_safe_eq(a.as_bytes(), b.as_bytes())}))
             }
             "ok_envelope" => {
-                let status = input["status"].as_u64().unwrap_or(200) as u16;
+                check_fields(&input, &["value", "status"])?;
+                if input.get("value").is_none() {
+                    return Err(rejected("value required"));
+                }
+                let status = status_of(&input, false)?;
                 let resp = ShellResponse::ok_with_status(status, input["value"].clone());
                 Ok(serde_json::json!({"status": resp.status, "body": resp.body_json()}))
             }
             "error_envelope" => {
-                let status = input["status"]
-                    .as_u64()
-                    .ok_or_else(|| OrganelleError::new("rejected", "status must be an integer"))?
-                    as u16;
+                check_fields(&input, &["status", "code", "message"])?;
+                let status = status_of(&input, true)?;
                 let code = input["code"]
                     .as_str()
-                    .ok_or_else(|| OrganelleError::new("rejected", "code must be a string"))?;
-                let message = input["message"].as_str().unwrap_or("");
+                    .filter(|c| {
+                        !c.is_empty()
+                            && c.chars().count() <= 64
+                            && c.chars().all(|ch| {
+                                ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.')
+                            })
+                    })
+                    .ok_or_else(|| rejected("code must be a canonical token <=64 chars"))?;
+                let message = match input.get("message") {
+                    None => "",
+                    Some(v) => v
+                        .as_str()
+                        .filter(|m| {
+                            m.chars().count() <= 4096
+                                && !m.chars().any(|c| {
+                                    (c.is_control() && c != '\n' && c != '\t')
+                                        || is_invisible_format(c)
+                                })
+                        })
+                        .ok_or_else(|| rejected("message must be a bounded string"))?,
+                };
                 let resp = ShellResponse::error(status, code, message);
                 Ok(serde_json::json!({"status": resp.status, "body": resp.body_json()}))
             }
-            _ => Err(OrganelleError::not_found(format!("unknown op {op}"))),
+            _ => Err(OrganelleError::not_found(format!(
+                "unknown op {}",
+                bounded(op)
+            ))),
         }
     }
 }

@@ -100,15 +100,29 @@ fn check_fields(input: &Value, allowed: &[&str], what: &str) -> Result<(), Organ
     }
     Ok(())
 }
-fn bounded(s: &str) -> String {
-    s.chars()
-        .take(64)
-        .map(|c| if c.is_control() { '?' } else { c })
-        .collect()
-}
 fn is_invisible_format(c: char) -> bool {
-    matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+    matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}'
+        | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn bounded(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible_format(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push_str("...");
+    }
+    out
 }
 fn canonical_label(s: &str, max: usize) -> bool {
     !s.trim().is_empty()
@@ -166,8 +180,13 @@ fn prov(input: &Value) -> Result<Provenance, OrganelleError> {
             let s = v
                 .as_str()
                 .ok_or_else(|| err("provenance detail must be a string"))?;
-            if s.len() > 100_000 {
-                return Err(err("provenance detail exceeds 100000 chars"));
+            // Wave124: cap counts chars (schema maxLength), and
+            // control/bidi detail is refused.
+            if s.chars().count() > 100_000
+                || s.chars()
+                    .any(|c| (c.is_control() && c != '\n' && c != '\t') || is_invisible_format(c))
+            {
+                return Err(err("provenance detail must be <=100000 chars, no controls"));
             }
             s.to_string()
         }
@@ -195,18 +214,39 @@ fn val_of(v: &Value, default_unit: &str) -> Result<Val, OrganelleError> {
             if !canonical_label(unit, 256) {
                 return Err(err("Val unit must be canonical, non-blank"));
             }
+            // Wave124: an explicitly-unitted operand must carry the
+            // unit the formula slot states (rides in USD is not
+            // rides/day). Plain numbers adopt the slot unit.
+            if unit != default_unit {
+                return Err(err(format!(
+                    "Val unit mismatch: expected {default_unit}, got {}",
+                    bounded(unit)
+                )));
+            }
         }
         Val::NotKnown { reason, .. } => {
-            if reason.chars().count() > 4096
+            if reason.trim() != reason
+                || reason.trim().is_empty()
+                || reason.chars().count() > 4096
                 || reason
                     .chars()
                     .any(|c| c.is_control() || is_invisible_format(c))
             {
-                return Err(err("Val reason must be <=4096 chars, no controls"));
+                return Err(err("Val reason must be canonical, non-blank, <=4096 chars"));
             }
         }
     }
     Ok(val)
+}
+fn val_of_any(v: &Value) -> Result<Val, OrganelleError> {
+    // Plain numbers adopt a placeholder unit the caller relabels;
+    // explicit Vals keep their own unit for the mismatch check.
+    let unit = v
+        .get("unit")
+        .and_then(|u| u.as_str())
+        .unwrap_or("unit")
+        .to_string();
+    val_of(v, &unit)
 }
 fn input_of(input: &Value, name: &str, unit: &str) -> Result<Input, OrganelleError> {
     Ok(Input {
@@ -363,25 +403,32 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 return Err(err("gains exceeds 10000 entries"));
             }
             prov_budget(input, gains_v.len() + 2)?;
-            if let Some(u) = input.get("ev_unit") {
-                let s = u.as_str().ok_or_else(|| err("ev_unit must be a string"))?;
-                if !canonical_label(s, 256) {
-                    return Err(err("ev_unit must be canonical, non-blank"));
+            // Wave124: ev_unit is required and stated first; caps
+            // carry the stock unit, gains the flow unit ev_unit/day.
+            let ev_unit = match input.get("ev_unit") {
+                Some(u) => {
+                    let s = u.as_str().ok_or_else(|| err("ev_unit must be a string"))?;
+                    if !canonical_label(s, 256) {
+                        return Err(err("ev_unit must be canonical, non-blank"));
+                    }
+                    s.to_string()
                 }
-            }
+                None => return Err(err("ev_unit required")),
+            };
+            let flow_unit = format!("{ev_unit}/day");
             let mut gains = Vec::new();
             for (i, g) in gains_v.iter().enumerate() {
                 gains.push(Input {
                     name: format!("gain_{i}"),
-                    val: val_of(g, "events/day")?,
+                    val: val_of(g, &flow_unit)?,
                     provenance: prov(input)?,
                 });
             }
             let inputs = AccumulationInputs::new(
                 gains,
-                input_of(input, "cap_stat", "events")?,
-                input_of(input, "cap_total", "events")?,
-                input["ev_unit"].as_str().unwrap_or(""),
+                input_of(input, "cap_stat", &ev_unit)?,
+                input_of(input, "cap_total", &ev_unit)?,
+                &ev_unit,
             )
             .map_err(|e| err(e.to_string()))?;
             let r = accumulation(&inputs, &scenario(input)?);
@@ -396,8 +443,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             if input.get("a").is_none() || input.get("b").is_none() {
                 return Err(err("a and b required"));
             }
-            let a = val_of(&input["a"], "unit")?;
-            let b = val_of(&input["b"], "unit")?;
+            // Explicit operand units are checked against the stated
+            // unit below (add/sub/min); mul/div state a result unit.
+            let a = val_of_any(&input["a"])?;
+            let b = val_of_any(&input["b"])?;
             let unit = match input.get("unit") {
                 None => return Err(err("unit required")),
                 Some(v) => {

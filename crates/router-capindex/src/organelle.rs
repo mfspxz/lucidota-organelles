@@ -24,7 +24,13 @@ fn bounded(s: &str) -> String {
     let mut out: String = s
         .chars()
         .take(64)
-        .map(|c| if c.is_control() { '?' } else { c })
+        .map(|c| {
+            if c.is_control() || crate::is_invisible_format(c) {
+                '?'
+            } else {
+                c
+            }
+        })
         .collect();
     if s.chars().count() > 64 {
         out.push_str("...");

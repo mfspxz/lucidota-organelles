@@ -50,8 +50,13 @@ const MAX_CAPABILITIES: usize = 256;
 const MAX_DELEGATION_DEPTH: usize = 8;
 
 fn is_invisible_format(c: char) -> bool {
-    matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+    // Wave124: extended set (variation selectors, tag chars, Hangul
+    // fillers, soft hyphen, word joiners) — lookalike identities.
+    matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}'
+        | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
 }
 /// Canonical identity: non-blank, unpadded, no control/invisible
 /// format chars, bounded. Padded/invisible variants must not become
@@ -63,10 +68,22 @@ fn canonical_identity(s: &str) -> bool {
         && !s.chars().any(|c| c.is_control() || is_invisible_format(c))
 }
 fn bounded(s: &str) -> String {
-    s.chars()
+    // Wave124: mask invisible/bidi lookalikes, mark truncation.
+    let mut out: String = s
+        .chars()
         .take(64)
-        .map(|c| if c.is_control() { '?' } else { c })
-        .collect()
+        .map(|c| {
+            if c.is_control() || is_invisible_format(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push_str("...");
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -297,6 +314,12 @@ impl PrincipalRegistry {
                 "principal name must be canonical".into(),
             ));
         }
+        // Wave124: display_name was unvalidated (blank/bidi/huge).
+        if !canonical_identity(&spec.display_name) {
+            return Err(RegistryError::InvalidRegistration(
+                "display name must be canonical".into(),
+            ));
+        }
         if spec.max_capabilities.len() > MAX_CAPABILITIES {
             return Err(RegistryError::InvalidRegistration(
                 "too many ceiling capabilities".into(),
@@ -359,7 +382,11 @@ impl PrincipalRegistry {
     /// A09, grant level: revoke one grant by its jti (readable from the
     /// token's payload — the payload is integrity-protected, not secret).
     pub fn revoke_grant(&mut self, jti: &str) {
-        self.revoked_jtis.insert(jti.to_string());
+        // Wave124: invalid/oversized jtis are not stored (unbounded
+        // revocation-set growth via garbage identities).
+        if canonical_identity(jti) {
+            self.revoked_jtis.insert(jti.to_string());
+        }
     }
 
     fn issuance_record(&self, id: &PrincipalId) -> Result<&PrincipalRecord, RegistryError> {
@@ -627,9 +654,15 @@ impl std::fmt::Display for HostError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             HostError::Registry(e) => write!(f, "{e}"),
-            HostError::MissingEnvKey(v) => write!(f, "environment variable {v} is not set"),
+            HostError::MissingEnvKey(v) => {
+                write!(f, "environment variable {} is not set", bounded(v))
+            }
             HostError::MalformedEnvKey(v) => {
-                write!(f, "environment variable {v} is not a 64-char hex key")
+                write!(
+                    f,
+                    "environment variable {} is not a 64-char hex key",
+                    bounded(v)
+                )
             }
             HostError::Keystore(e) => write!(f, "keystore: {e}"),
         }
@@ -688,6 +721,19 @@ impl HostConfig {
         resource_policy: ResourcePolicyRef,
         promotion_capability: CapabilityRef,
     ) -> Result<Self, HostError> {
+        // Wave124: key_id / policy / capability refs were unvalidated.
+        for (what, v) in [
+            ("key_id", key_id),
+            ("resource_policy", resource_policy.0.as_str()),
+            ("promotion_capability", promotion_capability.0.as_str()),
+        ] {
+            if !canonical_identity(v) {
+                return Err(RegistryError::InvalidRegistration(format!(
+                    "{what} must be canonical"
+                ))
+                .into());
+            }
+        }
         let mut registry = PrincipalRegistry::new(authority);
         for spec in principals {
             registry.register(spec.clone())?;
@@ -718,6 +764,13 @@ impl HostConfig {
         resource_policy: ResourcePolicyRef,
         promotion_capability: CapabilityRef,
     ) -> Result<Self, HostError> {
+        // Wave124: an all-zero grant key seals forgeable tokens.
+        if key == [0u8; 32] {
+            return Err(RegistryError::InvalidRegistration(
+                "grant key must not be all zero".into(),
+            )
+            .into());
+        }
         Self::build(
             GrantAuthority::with_key(key),
             key_id,
@@ -778,8 +831,16 @@ impl HostConfig {
         promotion_capability: CapabilityRef,
     ) -> Result<Self, HostError> {
         let raw = std::env::var(var).map_err(|_| HostError::MissingEnvKey(var.to_string()))?;
-        let bytes =
-            hex::decode(raw.trim()).map_err(|_| HostError::MalformedEnvKey(var.to_string()))?;
+        // Wave124: canonical key spelling only — exactly 64 lowercase
+        // hex chars, no padding (zero is refused in with_key).
+        if raw.len() != 64
+            || !raw
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(HostError::MalformedEnvKey(var.to_string()));
+        }
+        let bytes = hex::decode(&raw).map_err(|_| HostError::MalformedEnvKey(var.to_string()))?;
         let key: [u8; 32] = bytes
             .try_into()
             .map_err(|_| HostError::MalformedEnvKey(var.to_string()))?;
@@ -866,8 +927,7 @@ impl HostConfig {
 /// describe WORK (brief, constraints, operation, claim) and nothing else.
 /// Any authority-shaped field in a scenario is a schema error
 /// (`deny_unknown_fields`), not a value that gets ignored.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ScenarioWork {
     pub brief_markdown: String,
     pub constraint_log: serde_json::Value,
@@ -877,12 +937,118 @@ pub struct ScenarioWork {
 
 /// A19: operation descriptors are typed values, hashed via canonical typed
 /// encoding by the consumer — never delimiter-formatted strings.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct OperationDescriptor {
     pub kind: OpKind,
     pub path: String,
     pub content_sha256: String,
+}
+
+// Wave124: deserialization validates bounds/canonical text. Before,
+// unbounded brief/claim/constraint_log and invisible-only or
+// bidi-bearing claim/path text entered as honest work. The digest
+// shape stays the consumer's check (guardwire AdmissionError).
+fn valid_work_text(s: &str, single_line: bool) -> bool {
+    s.chars().count() <= 100_000
+        && s.chars()
+            .any(|c| !c.is_whitespace() && !is_invisible_format(c) && !c.is_control())
+        && (!single_line || !s.chars().any(|c| c.is_control() || is_invisible_format(c)))
+}
+fn valid_constraint_log(v: &serde_json::Value) -> bool {
+    // Iterative budget: total string chars + nodes, depth-capped.
+    let mut budget = 1_000_000usize;
+    let mut stack: Vec<(&serde_json::Value, usize)> = vec![(v, 0)];
+    while let Some((cur, depth)) = stack.pop() {
+        if depth > 64 || budget == 0 {
+            return false;
+        }
+        budget -= 1;
+        match cur {
+            serde_json::Value::String(s) => {
+                let n = s.chars().count();
+                if n > budget {
+                    return false;
+                }
+                budget -= n;
+            }
+            serde_json::Value::Array(a) => {
+                for x in a {
+                    stack.push((x, depth + 1));
+                }
+            }
+            serde_json::Value::Object(o) => {
+                for (k, x) in o {
+                    let n = k.chars().count();
+                    if n > budget {
+                        return false;
+                    }
+                    budget -= n;
+                    stack.push((x, depth + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+impl<'de> Deserialize<'de> for OperationDescriptor {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Raw {
+            kind: OpKind,
+            path: String,
+            content_sha256: String,
+        }
+        let raw = Raw::deserialize(d)?;
+        if raw.path.trim() != raw.path
+            || raw.path.is_empty()
+            || raw.path.chars().count() > 4096
+            || raw
+                .path
+                .chars()
+                .any(|c| c.is_control() || is_invisible_format(c))
+        {
+            return Err(serde::de::Error::custom("operation path must be canonical"));
+        }
+        Ok(OperationDescriptor {
+            kind: raw.kind,
+            path: raw.path,
+            content_sha256: raw.content_sha256,
+        })
+    }
+}
+impl<'de> Deserialize<'de> for ScenarioWork {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Raw {
+            brief_markdown: String,
+            constraint_log: serde_json::Value,
+            operation: OperationDescriptor,
+            claim_text: String,
+        }
+        let raw = Raw::deserialize(d)?;
+        if !valid_work_text(&raw.brief_markdown, false) {
+            return Err(serde::de::Error::custom(
+                "brief_markdown must be visible text <=100000 chars",
+            ));
+        }
+        if !valid_work_text(&raw.claim_text, true) {
+            return Err(serde::de::Error::custom(
+                "claim_text must be canonical visible text <=100000 chars",
+            ));
+        }
+        if !valid_constraint_log(&raw.constraint_log) {
+            return Err(serde::de::Error::custom("constraint_log exceeds budget"));
+        }
+        Ok(ScenarioWork {
+            brief_markdown: raw.brief_markdown,
+            constraint_log: raw.constraint_log,
+            operation: raw.operation,
+            claim_text: raw.claim_text,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

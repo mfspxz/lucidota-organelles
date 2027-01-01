@@ -78,8 +78,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const MAX_GRANT_TTL_MS: u64 = 86_400_000;
 const MAX_RECEIPTS: usize = 10_000;
 fn is_invisible_format(c: char) -> bool {
-    matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+    matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}'
+        | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
 }
 fn canonical_id(s: &str) -> bool {
     !s.is_empty()
@@ -89,11 +92,47 @@ fn canonical_id(s: &str) -> bool {
         })
 }
 fn bounded(s: &str) -> String {
-    s.chars()
+    let mut out: String = s
+        .chars()
         .take(64)
-        .map(|c| if c.is_control() { '?' } else { c })
-        .collect()
+        .map(|c| {
+            if c.is_control() || is_invisible_format(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push_str("...");
+    }
+    out
 }
+fn valid_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 256
+        && name.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(
+                    c,
+                    '!' | '#'
+                        | '$'
+                        | '%'
+                        | '&'
+                        | '\''
+                        | '*'
+                        | '+'
+                        | '-'
+                        | '.'
+                        | '^'
+                        | '_'
+                        | '`'
+                        | '|'
+                        | '~'
+                )
+        })
+}
+const MAX_GRANTS: usize = 10_000;
 fn valid_scope_host(h: &str) -> bool {
     if h == "*" {
         return true;
@@ -188,27 +227,7 @@ impl Placement {
     /// anything reaches the transport.
     fn validate(&self, value: &SecretValue) -> Result<(), BrokerError> {
         if let Placement::CustomHeader(name) = self {
-            let token = !name.is_empty()
-                && name.chars().all(|c| {
-                    c.is_ascii_alphanumeric()
-                        || matches!(
-                            c,
-                            '!' | '#'
-                                | '$'
-                                | '%'
-                                | '&'
-                                | '\''
-                                | '*'
-                                | '+'
-                                | '-'
-                                | '.'
-                                | '^'
-                                | '_'
-                                | '`'
-                                | '|'
-                                | '~'
-                        )
-                });
+            let token = valid_header_name(name);
             let smuggling = matches!(
                 name.to_ascii_lowercase().as_str(),
                 "host" | "content-length" | "transfer-encoding" | "connection"
@@ -438,11 +457,16 @@ fn url_host(url: &str) -> String {
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     let hostport = authority.rsplit('@').next().unwrap_or("");
+    // Wave124: bracketed IPv6 hosts keep their colons; a trailing
+    // dot is the same host spelled fully-qualified.
+    if let Some(rest) = hostport.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or("").to_ascii_lowercase();
+    }
     hostport
-        .trim_start_matches('[')
-        .split([':', ']'])
+        .split(':')
         .next()
         .unwrap_or("")
+        .trim_end_matches('.')
         .to_ascii_lowercase()
 }
 
@@ -484,11 +508,21 @@ impl MemoryBackend {
         }
     }
 
-    pub fn insert(&self, reference: CredentialRef, value: impl Into<String>, placement: Placement) {
-        self.entries
-            .lock()
-            .expect("memory backend lock")
-            .insert(reference, (value.into(), placement));
+    /// Insert a credential. Wave124: an existing reference is
+    /// never silently overwritten (rotation is a new reference or
+    /// an explicit backend rebuild); returns false when refused.
+    pub fn insert(
+        &self,
+        reference: CredentialRef,
+        value: impl Into<String>,
+        placement: Placement,
+    ) -> bool {
+        let mut entries = self.entries.lock().expect("memory backend lock");
+        if entries.contains_key(&reference) {
+            return false;
+        }
+        entries.insert(reference, (value.into(), placement));
+        true
     }
 }
 
@@ -568,14 +602,33 @@ impl fmt::Debug for FileBackend {
 
 impl CredentialBackend for FileBackend {
     fn resolve(&self, reference: &CredentialRef) -> Result<ResolvedCredential, BrokerError> {
-        let (_, path, placement) = self
-            .entries
-            .iter()
-            .find(|(r, _, _)| r == reference)
+        // Wave124: duplicate references are ambiguous, not first-wins.
+        let mut matches = self.entries.iter().filter(|(r, _, _)| r == reference);
+        let (_, path, placement) = matches
+            .next()
             .ok_or_else(|| BrokerError::UnknownRef(reference.clone()))?;
-        let raw = std::fs::read_to_string(path).map_err(|e| {
-            BrokerError::Backend(format!("read credential file for {reference}: {e}"))
-        })?;
+        if matches.next().is_some() {
+            return Err(BrokerError::Backend(format!(
+                "duplicate credential ref {reference} in file backend"
+            )));
+        }
+        // Bounded read: a credential file is a value, not a corpus.
+        let raw = {
+            use std::io::Read;
+            let file = std::fs::File::open(path).map_err(|e| {
+                BrokerError::Backend(format!("read credential file for {reference}: {e}"))
+            })?;
+            let mut buf = String::new();
+            file.take(8192 + 2).read_to_string(&mut buf).map_err(|e| {
+                BrokerError::Backend(format!("read credential file for {reference}: {e}"))
+            })?;
+            if buf.len() > 8192 + 2 {
+                return Err(BrokerError::Backend(format!(
+                    "credential file for {reference} is oversized"
+                )));
+            }
+            buf
+        };
         let value = raw
             .strip_suffix("\r\n")
             .or_else(|| raw.strip_suffix('\n'))
@@ -593,7 +646,13 @@ impl CredentialBackend for FileBackend {
     }
 
     fn known_refs(&self) -> Vec<CredentialRef> {
-        self.entries.iter().map(|(r, _, _)| r.clone()).collect()
+        let mut refs: Vec<CredentialRef> = Vec::new();
+        for (r, _, _) in &self.entries {
+            if !refs.contains(r) {
+                refs.push(r.clone());
+            }
+        }
+        refs
     }
 }
 
@@ -635,6 +694,52 @@ pub struct Broker<B: CredentialBackend, T: HttpsTransport> {
     grants: Mutex<HashMap<String, GrantState>>,
     seq: AtomicU64,
     nonce: [u8; 16],
+}
+
+fn validate_request(req: &HttpsRequest) -> Result<(), BrokerError> {
+    let bad = |m: &str| BrokerError::InvalidRequest(m.to_string());
+    if req.url.len() < 8
+        || req.url.len() > 8192
+        || req
+            .url
+            .chars()
+            .any(|c| c.is_control() || c == ' ' || c == '\\' || is_invisible_format(c))
+    {
+        return Err(bad("request url must be canonical, <=8192"));
+    }
+    if let Some((_, rest)) = req.url.split_once("://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.contains('@') {
+            return Err(bad("request url must not carry userinfo"));
+        }
+    } else {
+        return Err(bad("request url must be absolute"));
+    }
+    if req.headers.len() > 64 {
+        return Err(bad("request headers exceed 64 entries"));
+    }
+    for (k, v) in &req.headers {
+        if !valid_header_name(k)
+            || matches!(
+                k.to_ascii_lowercase().as_str(),
+                "host" | "content-length" | "transfer-encoding" | "connection"
+            )
+            || v.len() > 8192
+            || v.chars().any(|c| c.is_control() || c == '\u{7f}')
+        {
+            return Err(bad("request header is not a safe header"));
+        }
+    }
+    if req.body.as_ref().is_some_and(|b| b.len() > 16_777_216) {
+        return Err(bad("request body exceeds 16MiB"));
+    }
+    if req.timeout_ms == 0 || req.timeout_ms > 300_000 {
+        return Err(bad("request timeout_ms must be 1..=300000"));
+    }
+    if req.max_bytes == 0 || req.max_bytes > 67_108_864 {
+        return Err(bad("request max_bytes must be 1..=67108864"));
+    }
+    Ok(())
 }
 
 impl<B: CredentialBackend, T: HttpsTransport> Broker<B, T> {
@@ -741,6 +846,13 @@ impl<B: CredentialBackend, T: HttpsTransport> Broker<B, T> {
         if let Err(e) = Self::check_caller(caller).and_then(|()| reference.validate()) {
             return Err(fail(e, "invalid"));
         }
+        // Wave124: the direct API enforces what the organelle
+        // surface does — no smuggling headers, CRLF, userinfo URLs
+        // or unbounded request knobs reach the transport with a
+        // credential attached.
+        if let Err(e) = validate_request(&req) {
+            return Err(fail(e, "invalid"));
+        }
         let resolved = self
             .backend
             .resolve(reference)
@@ -833,10 +945,15 @@ impl<B: CredentialBackend, T: HttpsTransport> Broker<B, T> {
         // Purge expired grants so the map cannot grow forever.
         {
             let now = now_unix_ms();
-            self.grants
-                .lock()
-                .expect("grant lock")
-                .retain(|_, g| g.expires_at_unix_ms >= now);
+            let mut grants = self.grants.lock().expect("grant lock");
+            grants.retain(|_, g| g.expires_at_unix_ms >= now);
+            // Wave124: live grants are bounded too.
+            if grants.len() >= MAX_GRANTS {
+                drop(grants);
+                return Err(fail(BrokerError::InvalidRequest(
+                    "live grant cap reached".to_string(),
+                )));
+            }
         }
 
         let expires_at = now_unix_ms().saturating_add(ttl_ms);
@@ -1304,9 +1421,17 @@ fn opt_int(input: &Value, key: &str, lo: u64, hi: u64) -> Result<Option<u64>, Or
     match input.get(key) {
         None => Ok(None),
         Some(v) => {
-            let n = v.as_u64().ok_or_else(|| {
-                OrganelleError::new("rejected", format!("{key} must be an integer"))
-            })?;
+            // Wave124: JSON-schema integer accepts integral floats.
+            let n = v
+                .as_u64()
+                .or_else(|| {
+                    v.as_f64()
+                        .filter(|f| f.is_finite() && f.fract() == 0.0 && *f >= 0.0)
+                        .map(|f| f as u64)
+                })
+                .ok_or_else(|| {
+                    OrganelleError::new("rejected", format!("{key} must be an integer"))
+                })?;
             if n < lo || n > hi {
                 return Err(OrganelleError::new(
                     "rejected",
@@ -1364,7 +1489,7 @@ fn parse_request(input: &Value) -> Result<HttpsRequest, OrganelleError> {
                 .ok_or_else(|| {
                     OrganelleError::new("rejected", "header values must be bounded strings")
                 })?;
-            if k.len() > 256 || k.chars().any(|c| c.is_control() || c == ' ' || c == ':') {
+            if !valid_header_name(k) {
                 return Err(OrganelleError::new("rejected", "header name invalid"));
             }
             req.headers.push((k.clone(), v.to_string()));
@@ -1500,8 +1625,10 @@ impl<B: CredentialBackend, T: HttpsTransport + Send + Sync> Organelle
                 )?;
                 let handle = input["handle"]
                     .as_str()
-                    .filter(|h| h.len() <= 256)
-                    .ok_or_else(|| OrganelleError::new("rejected", "handle required string"))?;
+                    .filter(|h| (8..=256).contains(&h.len()))
+                    .ok_or_else(|| {
+                        OrganelleError::new("rejected", "handle required string 8..=256")
+                    })?;
                 let req = parse_request(&input)?;
                 host.approve_egress(&req.url)?;
                 let (resp, receipt) = self.broker.redeem_http(caller, handle, req).map_err(fail)?;
@@ -1511,8 +1638,10 @@ impl<B: CredentialBackend, T: HttpsTransport + Send + Sync> Organelle
                 check_fields(&input, &["handle"])?;
                 let handle = input["handle"]
                     .as_str()
-                    .filter(|h| h.len() <= 256)
-                    .ok_or_else(|| OrganelleError::new("rejected", "handle required string"))?;
+                    .filter(|h| (8..=256).contains(&h.len()))
+                    .ok_or_else(|| {
+                        OrganelleError::new("rejected", "handle required string 8..=256")
+                    })?;
                 let receipt = self.broker.revoke_grant(caller, handle).map_err(fail)?;
                 Ok(serde_json::json!({
                     "revoked": true,

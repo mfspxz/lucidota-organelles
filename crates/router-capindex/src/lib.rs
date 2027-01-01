@@ -15,6 +15,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 
+pub(crate) fn is_invisible_format(c: char) -> bool {
+    matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}'
+        | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+
 // ---------------------------------------------------------------------------
 // Type vocabulary (TYPED-DAG-DESIGN.md): Digest, Receipt, Verdict,
 // ErrorRecord, Proposal<T>, Verified<T>, plus primitives. `Unknown` is a
@@ -51,12 +59,13 @@ impl TypeExpr {
         if depth > 32 {
             return Err("type expression nested too deeply".to_string());
         }
-        let s = s.trim();
+        // Wave124: canonical spelling only — padded/interior-spaced
+        // forms are not the type vocabulary; echoes are bounded.
         for (prefix, ctor) in [("Proposal<", 0u8), ("Verified<", 1u8)] {
             if let Some(rest) = s.strip_prefix(prefix) {
                 let inner = rest
                     .strip_suffix('>')
-                    .ok_or_else(|| format!("unbalanced type: {s}"))?;
+                    .ok_or_else(|| format!("unbalanced type: {}", bounded(s)))?;
                 let inner = TypeExpr::parse_depth(inner, depth + 1)?;
                 return Ok(if ctor == 0 {
                     TypeExpr::Proposal(Box::new(inner))
@@ -77,7 +86,7 @@ impl TypeExpr {
             "Json" => TypeExpr::Json,
             "Timestamp" => TypeExpr::Timestamp,
             "Unknown" => TypeExpr::Unknown,
-            other => return Err(format!("not in the type vocabulary: {other}")),
+            other => return Err(format!("not in the type vocabulary: {}", bounded(other))),
         })
     }
 }
@@ -152,21 +161,16 @@ pub fn can_feed(producer: &TypeExpr, consumer: &TypeExpr) -> Compat {
     if producer == consumer {
         return Compat::Exact;
     }
-    // Iterative Verified-stripping (was recursion).
+    // Iterative Verified-stripping (was recursion). Wave124:
+    // Verified<X> feeds X whatever X is — Verified<Verified<T>>
+    // feeds Verified<T>, Verified<Proposal<T>> feeds Proposal<T>;
+    // verification is a property a consumer may ignore.
     let mut producer = producer;
-    loop {
-        match (producer, consumer) {
-            // Verified<T> source may feed a plain T target.
-            (TypeExpr::Verified(t), c)
-                if !matches!(c, TypeExpr::Verified(_) | TypeExpr::Proposal(_)) =>
-            {
-                if t.as_ref() == c {
-                    return Compat::Compatible;
-                }
-                producer = t;
-            }
-            _ => break,
+    while let TypeExpr::Verified(t) = producer {
+        if t.as_ref() == consumer {
+            return Compat::Compatible;
         }
+        producer = t;
     }
     match (producer, consumer) {
         // Proposal<T> -> Verified<T>: only via a check capability.
@@ -190,6 +194,10 @@ pub fn can_feed(producer: &TypeExpr, consumer: &TypeExpr) -> Compat {
 /// Does `cap` act as a check for payload type `t` — i.e. does it consume
 /// `Proposal<T>` and produce `Verified<T>` (plus a Verdict)?
 pub fn is_check_for(cap: &Capability, t: &TypeExpr) -> bool {
+    // Wave124: a check for Unknown discharges nothing.
+    if contains_unknown(t) {
+        return false;
+    }
     let want_in = TypeExpr::Proposal(Box::new(t.clone()));
     let want_out = TypeExpr::Verified(Box::new(t.clone()));
     cap.inputs.iter().any(|p| p.ty == want_in)
@@ -305,6 +313,13 @@ pub fn tokenize(text: &str) -> Vec<String> {
     let mut cur = String::new();
     let mut prev_lower_or_digit = false;
     for ch in text.chars() {
+        // Wave124: fullwidth folds to ASCII and invisible joiners
+        // vanish, so extraction sees the word that renders.
+        let ch = match ch {
+            '\u{ff01}'..='\u{ff5e}' => char::from_u32(ch as u32 - 0xfee0).unwrap_or(ch),
+            c if is_invisible_format(c) => continue,
+            c => c,
+        };
         if ch.is_alphanumeric() {
             if ch.is_uppercase() && prev_lower_or_digit && !cur.is_empty() {
                 out.push(std::mem::take(&mut cur));
@@ -537,7 +552,13 @@ fn bounded(s: &str) -> String {
     let mut out: String = s
         .chars()
         .take(64)
-        .map(|c| if c.is_control() { '?' } else { c })
+        .map(|c| {
+            if c.is_control() || is_invisible_format(c) {
+                '?'
+            } else {
+                c
+            }
+        })
         .collect();
     if s.chars().count() > 64 {
         out.push_str("...");
@@ -546,7 +567,11 @@ fn bounded(s: &str) -> String {
 }
 fn valid_row_id(id: &str) -> bool {
     // wave86: padded/control-char ids were accepted as identities.
-    !id.is_empty() && id.trim() == id && id.len() <= 512 && !id.chars().any(|c| c.is_control())
+    // Wave124: bidi/invisible lookalikes too; cap counts chars.
+    !id.is_empty()
+        && id.trim() == id
+        && id.chars().count() <= 512
+        && !id.chars().any(|c| c.is_control() || is_invisible_format(c))
 }
 
 pub fn build_index(
@@ -618,7 +643,10 @@ pub fn build_index(
                     .get("OUTPUTS")
                     .map(|s| extract_types(s, "OUTPUTS"))
                     .unwrap_or_default();
-                let io_known = secs.contains_key("INPUTS") && secs.contains_key("OUTPUTS");
+                // Wave124: an empty INPUTS/OUTPUTS section states
+                // nothing; it is not known I/O.
+                let io_known = secs.get("INPUTS").is_some_and(|s| !s.trim().is_empty())
+                    && secs.get("OUTPUTS").is_some_and(|s| !s.trim().is_empty());
                 let (failures, fk) = match secs.get("DOES NOT GUARANTEE") {
                     Some(s) => (split_clauses(s), true),
                     None => (Vec::new(), false),
@@ -750,7 +778,7 @@ pub fn write_sqlite(index: &Index, path: &std::path::Path) -> Result<(), String>
         let mut seen = std::collections::BTreeSet::new();
         for cap in &index.capabilities {
             if !seen.insert(cap.id.as_str()) {
-                return Err(format!("duplicate capability id: {}", cap.id));
+                return Err(format!("duplicate capability id: {}", bounded(&cap.id)));
             }
         }
     }
@@ -860,8 +888,11 @@ fn write_sqlite_inner(index: &Index, path: &std::path::Path) -> Result<(), Strin
 }
 
 pub fn load_sqlite(path: &std::path::Path) -> Result<Index, String> {
+    // Wave124: read-only open — loading a missing db must not
+    // create the file it then fails to read.
     let conn =
-        rusqlite::Connection::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| format!("open {}: {e}", path.display()))?;
     let cov_json: String = conn
         .query_row("SELECT value FROM meta WHERE key='coverage'", [], |r| {
             r.get(0)
@@ -965,7 +996,7 @@ pub fn load_sqlite(path: &std::path::Path) -> Result<Index, String> {
                 "typed" => ContractKind::Typed,
                 "prose_only" => ContractKind::ProseOnly,
                 "uncontracted" => ContractKind::Uncontracted,
-                other => return Err(format!("unknown contract_kind in db: {other}")),
+                other => return Err(format!("unknown contract_kind in db: {}", bounded(other))),
             },
             io_known: match io_known {
                 0 => false,
@@ -996,7 +1027,8 @@ pub fn load_sqlite(path: &std::path::Path) -> Result<Index, String> {
 /// decision-2 stage-1 shape (indexed retrieval narrows; types decide).
 pub fn sql_candidates_by_tag(path: &std::path::Path, tag: &str) -> Result<Vec<String>, String> {
     let conn =
-        rusqlite::Connection::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| format!("open {}: {e}", path.display()))?;
     let mut stmt = conn
         .prepare("SELECT id FROM cap_tags WHERE tag=?1 ORDER BY id")
         .map_err(|e| e.to_string())?;
@@ -1197,7 +1229,11 @@ pub fn retrieve(index: &Index, q: &Query) -> Vec<Hit> {
 
 fn dump_escape(s: &str) -> String {
     // Field-boundary ambiguity: unescaped |, newline, comma let distinct
-    // indexes produce identical dumps (wave32).
+    // indexes produce identical dumps (wave32). Wave124: an
+    // empty-string entry must not dump as an absent list.
+    if s.is_empty() {
+        return "\\e".to_string();
+    }
     s.replace('\\', "\\\\")
         .replace('|', "\\|")
         .replace('\n', "\\n")
@@ -1237,8 +1273,17 @@ pub fn canonical_dump(index: &Index) -> String {
         let mut outs: Vec<String> = cap.outputs.iter().map(port).collect();
         let mut tags: Vec<String> = cap.problem_classes.iter().map(|t| dump_escape(t)).collect();
         ins.sort();
+        ins.dedup();
         outs.sort();
+        outs.dedup();
         tags.sort();
+        tags.dedup();
+        // Wave124: storage dedupes ports/tags/cautions (pinned
+        // wave32); the canonical dump dedupes the same lists so a
+        // duplicate-bearing index dumps identically to its reload.
+        let mut cautions: Vec<String> = cap.cautions.iter().map(|s| dump_escape(s)).collect();
+        cautions.sort();
+        cautions.dedup();
         let opt = |o: &Option<String>| match o {
             None => "-".to_string(),
             Some(s) => format!("+{}", dump_escape(s)),
@@ -1261,11 +1306,7 @@ pub fn canonical_dump(index: &Index) -> String {
                 .map(|s| dump_escape(s))
                 .collect::<Vec<_>>()
                 .join(","),
-            cap.cautions
-                .iter()
-                .map(|s| dump_escape(s))
-                .collect::<Vec<_>>()
-                .join(","),
+            cautions.join(","),
             opt(&cap.registry_contract),
             opt(&cap.limitations)
         ));

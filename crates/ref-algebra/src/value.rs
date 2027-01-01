@@ -58,7 +58,7 @@ pub enum State {
 }
 
 /// Where an input value came from.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Provenance {
     /// State of the value.
     pub state: State,
@@ -66,6 +66,47 @@ pub struct Provenance {
     pub source: String,
     /// Human-readable detail (what was measured / decided, and how).
     pub detail: String,
+}
+
+// Wave124: provenance deserialization enforces its own contract —
+// source never empty/canonical, no unknown fields.
+impl<'de> Deserialize<'de> for Provenance {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Raw {
+            state: State,
+            source: String,
+            detail: String,
+        }
+        let raw = Raw::deserialize(d)?;
+        let invisible = |c: char| {
+            matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+                | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}'
+                | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+                | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+        };
+        if raw.source.trim() != raw.source
+            || raw.source.trim().is_empty()
+            || raw.source.chars().count() > 4096
+            || raw.source.chars().any(|c| c.is_control() || invisible(c))
+            || raw.detail.chars().count() > 100_000
+            || raw
+                .detail
+                .chars()
+                .any(|c| (c.is_control() && c != '\n' && c != '\t') || invisible(c))
+        {
+            return Err(serde::de::Error::custom(
+                "provenance source/detail must be canonical and bounded",
+            ));
+        }
+        Ok(Provenance {
+            state: raw.state,
+            source: raw.source,
+            detail: raw.detail,
+        })
+    }
 }
 
 /// The kind of a NotKnown value.
@@ -118,6 +159,18 @@ pub enum Val {
         /// Why it is not known (e.g. "no observed fare on record").
         reason: String,
     },
+}
+
+/// Wave124: concatenated reasons are capped so op chains cannot
+/// grow provenance without bound.
+fn cap_reason(s: &str) -> String {
+    if s.chars().count() <= 4096 {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(4093).collect();
+        out.push_str("...");
+        out
+    }
 }
 
 impl Val {
@@ -193,6 +246,11 @@ impl Val {
     fn combine(&self, other: &Val, op: fn(f64, f64) -> f64, unit: &str) -> Val {
         match (self, other) {
             (Val::Known { value: a, .. }, Val::Known { value: b, .. }) => {
+                // Wave124: a manufactured non-finite Known operand
+                // must not compute into a Known (min(inf, cap)).
+                if !a.is_finite() || !b.is_finite() {
+                    return Val::false_value("non-finite Known operand");
+                }
                 // Wave57: overflow to inf/NaN serializes as JSON null —
                 // a Known value must never silently become null. Like
                 // division by zero, the result is known not to exist
@@ -213,7 +271,7 @@ impl Val {
                     absence: k2,
                     reason: r2,
                 },
-            ) => Val::not_known((*k1).max(*k2), &format!("{r1}; {r2}")),
+            ) => Val::not_known((*k1).max(*k2), &cap_reason(&format!("{r1}; {r2}"))),
             (v @ Val::NotKnown { .. }, _) | (_, v @ Val::NotKnown { .. }) => v.clone(),
         }
     }
@@ -236,7 +294,9 @@ impl Val {
     pub fn div(&self, other: &Val, unit: &str) -> Val {
         match (self, other) {
             (Val::Known { value: a, .. }, Val::Known { value: b, .. }) => {
-                if *b == 0.0 {
+                if !a.is_finite() || !b.is_finite() {
+                    Val::false_value("non-finite Known operand")
+                } else if *b == 0.0 {
                     Val::false_value("division by zero")
                 } else if (a / b).is_finite() {
                     Val::known(a / b, unit)
@@ -253,7 +313,7 @@ impl Val {
                     absence: k2,
                     reason: r2,
                 },
-            ) => Val::not_known((*k1).max(*k2), &format!("{r1}; {r2}")),
+            ) => Val::not_known((*k1).max(*k2), &cap_reason(&format!("{r1}; {r2}"))),
             (v @ Val::NotKnown { .. }, _) | (_, v @ Val::NotKnown { .. }) => v.clone(),
         }
     }
@@ -268,6 +328,9 @@ impl Val {
     pub fn scale(&self, w: f64, unit: &str) -> Val {
         match self {
             Val::Known { value, .. } => {
+                if !value.is_finite() || !w.is_finite() {
+                    return Val::false_value("non-finite Known operand");
+                }
                 let r = value * w;
                 if r.is_finite() {
                     Val::known(r, unit)
@@ -282,6 +345,7 @@ impl Val {
 
 /// A named input to a formula, with its value and provenance.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Input {
     pub name: String,
     pub val: Val,
@@ -326,6 +390,7 @@ impl Input {
 /// A computed formula output with full provenance. The `id` is the sha256
 /// of the canonical JSON of this struct with `id` removed.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Computation {
     /// Formula name from algebra-primitives.json.
     pub formula: String,
@@ -350,6 +415,7 @@ pub struct Computation {
 
 /// A named derived value attached to a computation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Derived {
     pub name: String,
     pub val: Val,
@@ -364,7 +430,23 @@ impl Computation {
         let v = serde_json::to_value(&self).expect("Computation serialises");
         let mut obj = v.as_object().cloned().expect("Computation is an object");
         obj.remove("id");
-        let canon = serde_json::to_string(&serde_json::Value::Object(obj)).expect("canonical JSON");
+        // Wave124: -0.0 and 0.0 are the same computation; normalize
+        // signed zero before hashing so identity does not split.
+        fn norm_zero(v: &mut serde_json::Value) {
+            match v {
+                serde_json::Value::Number(n) => {
+                    if n.as_f64() == Some(0.0) {
+                        *v = serde_json::json!(0.0);
+                    }
+                }
+                serde_json::Value::Array(a) => a.iter_mut().for_each(norm_zero),
+                serde_json::Value::Object(o) => o.values_mut().for_each(norm_zero),
+                _ => {}
+            }
+        }
+        let mut root = serde_json::Value::Object(obj);
+        norm_zero(&mut root);
+        let canon = serde_json::to_string(&root).expect("canonical JSON");
         use sha2::{Digest, Sha256};
         let mut h = Sha256::new();
         h.update(canon.as_bytes());

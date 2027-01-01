@@ -616,6 +616,16 @@ pub fn accumulation(
                 CapCheck::Fail
             }
         }
+        // Wave124: every step Known and non-negative but the sum
+        // overflowed f64 — the total provably exceeds any finite
+        // cap_total, so the check FAILs, it is not Unknown.
+        (None, Some(_))
+            if series
+                .iter()
+                .all(|v| v.value().is_some_and(|x| x >= 0.0 && x.is_finite())) =>
+        {
+            CapCheck::Fail
+        }
         _ => CapCheck::Unknown,
     };
     let cap_note = match (total.value(), inputs.cap_total.val.value(), cap_check) {
@@ -624,6 +634,9 @@ pub fn accumulation(
         }
         (Some(t), Some(c), CapCheck::Fail) => {
             format!("cap_total check: total {t} <= cap_total {c}: FAIL — total exceeds cap_total")
+        }
+        (None, Some(c), CapCheck::Fail) => {
+            format!("cap_total check: total overflowed f64 and exceeds cap_total {c}: FAIL")
         }
         _ => "cap_total check: UNKNOWN (total or cap_total unknown)".to_string(),
     };

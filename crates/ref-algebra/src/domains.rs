@@ -35,7 +35,7 @@ impl Fraction {
                 domain: "[0,1]".to_string(),
             });
         }
-        Ok(Fraction(value))
+        Ok(Fraction(if value == 0.0 { 0.0 } else { value }))
     }
 
     pub fn get(self) -> f64 {
@@ -98,7 +98,7 @@ impl NonNegative {
                 domain: ">= 0".to_string(),
             });
         }
-        Ok(NonNegative(value))
+        Ok(NonNegative(if value == 0.0 { 0.0 } else { value }))
     }
 
     pub fn get(self) -> f64 {

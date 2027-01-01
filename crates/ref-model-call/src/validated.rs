@@ -319,16 +319,43 @@ fn parse_flat_object(raw: &str) -> Result<Vec<(String, FlatValue)>, Violation> {
 /// Normalization for the banned-pattern scan: fullwidth fold,
 /// zero-width/bidi strip, casefold. Not full NFKC (see module docs).
 fn normalize_for_scan(s: &str) -> String {
+    // Wave124: strip the extended invisible set and all whitespace,
+    // so "java script:", "https ://" and joiner-split spellings scan
+    // as the banned pattern they render as.
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
-            '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{feff}' => {}
+            '\u{00ad}'
+            | '\u{034f}'
+            | '\u{061c}'
+            | '\u{115f}'
+            | '\u{1160}'
+            | '\u{17b4}'
+            | '\u{17b5}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{e0020}'..='\u{e007f}'
+            | '\u{e0100}'..='\u{e01ef}' => {}
             '\u{ff01}'..='\u{ff5e}' => out.push(char::from_u32(c as u32 - 0xfee0).unwrap_or(c)),
-            '\u{3000}' => out.push(' '),
+            c if c.is_whitespace() => {}
             _ => out.extend(c.to_lowercase()),
         }
     }
     out
+}
+fn is_invisible_format(c: char) -> bool {
+    matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}'
+        | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
 }
 
 pub fn validate(
@@ -375,16 +402,17 @@ pub fn validate(
     if BANNED.iter().any(|b| norm.contains(b)) {
         return Err(Violation("banned_pattern"));
     }
-    if line
-        .chars()
-        .any(|c| ((c as u32) < 32 && c != '\n' && c != '\t') || (0x7f..0xa0).contains(&(c as u32)))
-    {
+    if line.chars().any(|c| {
+        ((c as u32) < 32 && c != '\n' && c != '\t')
+            || (0x7f..0xa0).contains(&(c as u32))
+            || is_invisible_format(c)
+    }) {
         return Err(Violation("control_chars"));
     }
     Ok(ValidatedLine {
         line: line.trim().to_string(),
         topic,
-        confidence,
+        confidence: if confidence == 0.0 { 0.0 } else { confidence },
     })
 }
 
@@ -414,7 +442,9 @@ impl NpcLimiter {
     pub fn new(limit: usize, window_ms: u64) -> Self {
         Self {
             limit,
-            window: Duration::from_millis(window_ms),
+            // Wave124: a zero window pruned every hit instantly and
+            // disabled the limiter.
+            window: Duration::from_millis(window_ms.max(1)),
             hits: Mutex::new(HashMap::new()),
             last_prune: Mutex::new(None),
         }
@@ -504,7 +534,9 @@ where
     if !limiter.admit(req.npc_id, Instant::now()) {
         violations.push("rate_limited");
     } else {
-        for attempt in 0..=req.k {
+        // Wave124: direct callers cannot retry unboundedly; the
+        // organelle contract caps k at 5.
+        for attempt in 0..=req.k.min(5) {
             if token.is_cancelled() {
                 violations.push("deadline");
                 break;
