@@ -10,14 +10,51 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
-fn invisible(c: char) -> bool {
-    // Wave114: bidi/invisible lookalikes passed the controls-only check.
+
+/// Wave149: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) leaked through error echoes / identity checks;
+/// truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
     c.is_control()
-        || matches!(
-            c,
-            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
-                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
-        )
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if is_invisible(c) { '?' } else { c })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave149: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
+fn invisible(c: char) -> bool {
+    is_invisible(c)
 }
 
 // ---- Graph shim: same fields/methods the ported code uses, built from
@@ -183,14 +220,16 @@ fn graph_from_input(input: &Value) -> Result<Graph, OrganelleError> {
     })
 }
 fn series_from_input(input: &Value) -> Result<Vec<f64>, OrganelleError> {
-    let a = input["series"]
+    let series_v = field(input, "series")?;
+    let a = series_v
         .as_array()
-        .ok_or_else(|| err("series required"))?;
+        .ok_or_else(|| err(format!("series must be an array, got {}", shape(series_v))))?;
     if a.len() > 1_000_000 {
         return Err(err("series too long"));
     }
     a.iter()
-        .map(|v| {
+        .enumerate()
+        .map(|(i, v)| {
             // Integer magnitude compared before f64 conversion.
             let exact = if let Some(u) = v.as_u64() {
                 (u <= 9_007_199_254_740_992).then_some(u as f64)
@@ -199,9 +238,12 @@ fn series_from_input(input: &Value) -> Result<Vec<f64>, OrganelleError> {
             } else {
                 v.as_f64()
             };
-            exact
-                .filter(|x| x.is_finite())
-                .ok_or_else(|| err("series must be finite numbers"))
+            exact.filter(|x| x.is_finite()).ok_or_else(|| {
+                err(format!(
+                    "series[{i}] must be a finite number (integers within 2^53), got {}",
+                    shape(v)
+                ))
+            })
         })
         .collect()
 }
@@ -278,12 +320,15 @@ impl Default for EnsembleConfig {
 
 /// Vote: cluster all detectors' candidates, confirm clusters with >= min_votes.
 pub fn ensemble_vote(detectors: &[DetectorVotes], cfg: &EnsembleConfig) -> Vec<Boundary> {
-    // One detector, one vote: duplicate names (direct API) count once,
-    // keeping the first entry, as the op handler already enforces.
-    let mut uniq: Vec<&DetectorVotes> = Vec::new();
+    // One detector, one vote: duplicate names (direct API) count once.
+    // Wave149: later entries' points were silently dropped with the
+    // duplicate; merge points instead (handler rejects duplicates).
+    let mut uniq: Vec<DetectorVotes> = Vec::new();
     for d in detectors {
-        if !uniq.iter().any(|u| u.detector == d.detector) {
-            uniq.push(d);
+        if let Some(u) = uniq.iter_mut().find(|u| u.detector == d.detector) {
+            u.points.extend(d.points.iter().copied());
+        } else {
+            uniq.push(d.clone());
         }
     }
     let detectors = &uniq;
@@ -407,10 +452,10 @@ pub fn segments(y: &[f64], cps: &[usize]) -> Vec<Segment> {
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("input must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -424,20 +469,24 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let d = EnsembleConfig::default();
             let tolerance = match input.get("tolerance") {
                 None => d.tolerance,
-                Some(v) => v
-                    .as_u64()
-                    .filter(|t| *t <= 1_000_000)
-                    .ok_or_else(|| err("tolerance must be an integer in [0,1000000]"))?
-                    as usize,
+                Some(v) => v.as_u64().filter(|t| *t <= 1_000_000).ok_or_else(|| {
+                    err(format!(
+                        "tolerance must be an integer in [0,1000000], got {}",
+                        shape(v)
+                    ))
+                })? as usize,
             };
             let min_votes = match input.get("min_votes") {
                 None => d.min_votes,
                 Some(v) => {
-                    let m = v
-                        .as_u64()
-                        .ok_or_else(|| err("min_votes must be a positive integer"))?;
+                    let m = v.as_u64().ok_or_else(|| {
+                        err(format!(
+                            "min_votes must be a positive integer, got {}",
+                            shape(v)
+                        ))
+                    })?;
                     if m == 0 {
-                        return Err(err("min_votes must be a positive integer"));
+                        return Err(err("min_votes must be a positive integer, got 0"));
                     }
                     m as usize
                 }
@@ -446,9 +495,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 None => None,
                 Some(_) => Some(series_from_input(input)?),
             };
-            let dets = input["detectors"]
+            let dets_v = field(input, "detectors")?;
+            let dets = dets_v
                 .as_array()
-                .ok_or_else(|| err("detectors required"))?;
+                .ok_or_else(|| err(format!("detectors must be an array, got {}", shape(dets_v))))?;
             if dets.is_empty() || dets.len() > 100_000 {
                 return Err(err("detectors must be 1..=100000"));
             }
@@ -456,11 +506,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // or cloning names: points cap and total name chars.
             let mut total_points = 0usize;
             let mut total_name_chars = 0usize;
-            for det in dets {
+            for (di, det) in dets.iter().enumerate() {
                 check_fields(det, &["detector", "points"])?;
-                let name = det["detector"]
-                    .as_str()
-                    .ok_or_else(|| err("detector name required (non-blank unpadded string)"))?;
+                let name_v = det.get("detector").ok_or_else(|| {
+                    err(format!("detectors[{di}].detector: missing required field"))
+                })?;
+                let name = name_v.as_str().ok_or_else(|| {
+                    err(format!(
+                        "detectors[{di}].detector must be a string, got {}",
+                        shape(name_v)
+                    ))
+                })?;
                 if name.trim().is_empty()
                     || name.trim() != name
                     || name.chars().count() > 4096
@@ -474,9 +530,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 if total_name_chars > 1_000_000 {
                     return Err(err("detector name chars exceed 1000000 total"));
                 }
-                let pts = det["points"]
-                    .as_array()
-                    .ok_or_else(|| err("detector points required (array)"))?;
+                let pts_v = det.get("points").ok_or_else(|| {
+                    err(format!("detectors[{di}].points: missing required field"))
+                })?;
+                let pts = pts_v.as_array().ok_or_else(|| {
+                    err(format!(
+                        "detectors[{di}].points must be an array, got {}",
+                        shape(pts_v)
+                    ))
+                })?;
                 total_points += pts.len();
                 if total_points > 100_000 {
                     return Err(err("detector points capped at 100000 total"));
@@ -484,22 +546,19 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             let mut seen = std::collections::HashSet::new();
             let mut detectors: Vec<DetectorVotes> = Vec::with_capacity(dets.len());
-            for det in dets {
+            for (di, det) in dets.iter().enumerate() {
                 let name = det["detector"].as_str().unwrap();
                 if !seen.insert(name.to_string()) {
                     return Err(err(
                         "detector names must be unique (one detector, one vote)",
                     ));
                 }
-                let points = det["points"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|v| {
-                        v.as_u64()
-                            .filter(|p| *p <= 1_000_000)
-                            .map(|v| v as usize)
-                            .ok_or_else(|| err("detector points must be integers in [0,1000000]"))
+                let points = det["points"].as_array().unwrap().iter().enumerate()
+                    .map(|(pi, v)| {
+                        v.as_u64().filter(|p| *p <= 1_000_000).map(|v| v as usize)
+                            .ok_or_else(|| err(format!(
+                                "detectors[{di}].points[{pi}] must be an integer in [0,1000000], got {}",
+                                shape(v))))
                     })
                     .collect::<Result<Vec<usize>, OrganelleError>>()?;
                 let mut seen_pts = std::collections::HashSet::new();
@@ -537,7 +596,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             }
             Ok(out)
         }
-        _ => Err(OrganelleError::not_found("unknown op".to_string())),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -550,9 +612,9 @@ pub fn manifest() -> OrganelleManifest {
         description: "Reference CPD ensemble vote organelle (inventory A32)".to_string(),
         contracts: vec![Contract {
             op: "vote".to_string(),
-            description: "Diameter-bounded ensemble vote; series optional for segments".to_string(),
+            description: "Diameter-bounded ensemble vote; detectors 1..=100000 unique names; points unique per detector capped 100000 total; tolerance default 7 in [0, 1000000]; min_votes default 2 positive; series capped 1000000 finite; integers within 2^53; diameter-bounded clusters; median representative".to_string(),
             input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["detectors"],"properties":{"detectors":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["detector","points"],"properties":{"detector":{"type":"string","maxLength":4096},"points":{"type":"array","maxItems":100000,"items":{"type":"integer","minimum":0,"maximum":1000000}}}}},"tolerance":{"type":"integer","minimum":0,"maximum":1000000,"default":7},"min_votes":{"type":"integer","minimum":1,"default":2},"series":{"type":"array","maxItems":1000000,"items":{"type":"number"}}}}),
-            mutation_class: None,
+            mutation_class: Some(MutationClass::ReadOnly),
             required_capability: None,
         }],
         authority: Authority {

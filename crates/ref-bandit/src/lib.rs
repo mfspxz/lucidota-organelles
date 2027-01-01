@@ -10,14 +10,59 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
+/// Wave149: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) leaked through error echoes / identity checks;
+/// truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if is_invisible(c) { '?' } else { c })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave149: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
+
 fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
-    v.as_array()
-        .ok_or_else(|| err("string array required"))?
-        .iter()
-        .map(|x| {
+    let a = v
+        .as_array()
+        .ok_or_else(|| err(format!("actions must be an array, got {}", shape(v))))?;
+    a.iter()
+        .enumerate()
+        .map(|(i, x)| {
             x.as_str()
                 .map(|s| s.to_string())
-                .ok_or_else(|| err("string array required"))
+                .ok_or_else(|| err(format!("actions[{i}] must be a string, got {}", shape(x))))
         })
         .collect()
 }
@@ -214,10 +259,10 @@ pub type Policy = std::collections::HashMap<String, [f64; 2]>;
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("input must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -249,13 +294,7 @@ fn nz(x: f64) -> f64 {
 }
 
 fn invisible(c: char) -> bool {
-    // Wave113: bidi/invisible lookalikes passed the controls-only check.
-    c.is_control()
-        || matches!(
-            c,
-            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
-                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
-        )
+    is_invisible(c)
 }
 fn unpadded(s: &str, what: &str) -> Result<(), OrganelleError> {
     if s.trim().is_empty() || s.trim() != s || s.chars().count() > 4096 || s.chars().any(invisible)
@@ -273,7 +312,7 @@ fn policy_from(input: &Value) -> Result<Policy, OrganelleError> {
         Some(v) => {
             let o = v
                 .as_object()
-                .ok_or_else(|| err("policy must be an object"))?;
+                .ok_or_else(|| err(format!("policy must be an object, got {}", shape(v))))?;
             if o.len() > 100_000 {
                 return Err(err("policy exceeds 100000 entries"));
             }
@@ -282,18 +321,31 @@ fn policy_from(input: &Value) -> Result<Policy, OrganelleError> {
             }
             for (k, v) in o {
                 unpadded(k, "policy action ids")?;
-                let a = v
-                    .as_array()
-                    .filter(|a| a.len() == 2)
-                    .ok_or_else(|| err("policy entries must be [total_reward, n]"))?;
-                let total = exact(&a[0])
-                    .filter(|x| x.is_finite())
-                    .ok_or_else(|| err("policy total_reward must be finite"))?;
+                let a = v.as_array().filter(|a| a.len() == 2).ok_or_else(|| {
+                    err(format!(
+                        "policy[{}] must be [total_reward, n] array, got {}",
+                        echo(k),
+                        shape(v)
+                    ))
+                })?;
+                let total = exact(&a[0]).filter(|x| x.is_finite()).ok_or_else(|| {
+                    err(format!(
+                        "policy[{}][0] total_reward must be a finite number, got {}",
+                        echo(k),
+                        shape(&a[0])
+                    ))
+                })?;
                 let n = exact(&a[1])
                     .filter(|x| {
                         x.is_finite() && *x >= 0.0 && *x <= 1_000_000_000.0 && x.fract() == 0.0
                     })
-                    .ok_or_else(|| err("policy n must be an integer in [0, 1000000000]"))?;
+                    .ok_or_else(|| {
+                        err(format!(
+                            "policy[{}][1] n must be an integer in [0, 1000000000], got {}",
+                            echo(k),
+                            shape(&a[1])
+                        ))
+                    })?;
                 if n == 0.0 && total != 0.0 {
                     return Err(err("policy total_reward nonzero with n=0"));
                 }
@@ -328,9 +380,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "update" => {
             check_fields(input, &["policy", "updates"])?;
             let mut policy = policy_from(input)?;
-            let updates = input["updates"]
-                .as_array()
-                .ok_or_else(|| err("updates required"))?;
+            let updates_v = field(input, "updates")?;
+            let updates = updates_v.as_array().ok_or_else(|| {
+                err(format!(
+                    "updates must be an array, got {}",
+                    shape(updates_v)
+                ))
+            })?;
             if updates.len() > 100_000 {
                 return Err(err("updates exceed 100000 entries"));
             }
@@ -344,15 +400,27 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             {
                 return Err(err("updates identity chars exceed 1000000"));
             }
-            for u in updates {
+            for (i, u) in updates.iter().enumerate() {
                 check_fields(u, &["action_id", "reward"])?;
-                let action = u["action_id"]
-                    .as_str()
-                    .ok_or_else(|| err("action_id required (non-blank string)"))?;
+                let action_v = u.get("action_id").ok_or_else(|| {
+                    err(format!("updates[{i}].action_id: missing required field"))
+                })?;
+                let action = action_v.as_str().ok_or_else(|| {
+                    err(format!(
+                        "updates[{i}].action_id must be a string, got {}",
+                        shape(action_v)
+                    ))
+                })?;
                 unpadded(action, "action_id")?;
-                let r = exact(&u["reward"])
-                    .filter(|x| x.is_finite())
-                    .ok_or_else(|| err("reward required (finite number)"))?;
+                let reward_v = u
+                    .get("reward")
+                    .ok_or_else(|| err(format!("updates[{i}].reward: missing required field")))?;
+                let r = exact(reward_v).filter(|x| x.is_finite()).ok_or_else(|| {
+                    err(format!(
+                        "updates[{i}].reward must be a finite number, got {}",
+                        shape(reward_v)
+                    ))
+                })?;
                 let s = policy.entry(action.to_string()).or_insert([0.0, 0.0]);
                 // Wave113: n past 1e9 produced a policy its own input
                 // validation rejects on re-entry.
@@ -388,27 +456,39 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 None => "linucb",
                 Some(v) => match v.as_str() {
                     Some(a @ ("linucb" | "epsilon_greedy" | "thompson")) => a,
-                    _ => return Err(err("algorithm must be linucb, epsilon_greedy, or thompson")),
+                    _ => {
+                        return Err(err(format!(
+                            "algorithm must be linucb, epsilon_greedy, or thompson, got {}",
+                            v.as_str().map(echo).unwrap_or_else(|| shape(v).to_string())
+                        )))
+                    }
                 },
             };
             let epsilon = match input.get("epsilon") {
                 None => 0.1,
                 Some(v) => exact(v)
                     .filter(|e| e.is_finite() && (0.0..=1.0).contains(e))
-                    .ok_or_else(|| err("epsilon must be a number in [0,1]"))?,
+                    .ok_or_else(|| {
+                        err(format!(
+                            "epsilon must be a number in [0,1], got {}",
+                            shape(v)
+                        ))
+                    })?,
             };
             let seed = match input.get("seed") {
                 None => 7,
-                Some(v) => v.as_i64().ok_or_else(|| err("seed must be an integer"))?,
+                Some(v) => v
+                    .as_i64()
+                    .ok_or_else(|| err(format!("seed must be an integer, got {}", shape(v))))?,
             };
             // Context norm in scaled parts (max, ratio) so huge finite
             // values do not overflow x*x into inf exploration scores.
             let (ctx_max, ctx_ratio) = match input.get("context") {
                 None => (1.0, 1.0),
                 Some(v) => {
-                    let o = v
-                        .as_object()
-                        .ok_or_else(|| err("context must be an object"))?;
+                    let o = v.as_object().ok_or_else(|| {
+                        err(format!("context must be an object, got {}", shape(v)))
+                    })?;
                     if o.len() > 100_000 {
                         return Err(err("context exceeds 100000 entries"));
                     }
@@ -422,12 +502,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         (1.0, 1.0)
                     } else {
                         let mut vals = Vec::with_capacity(o.len());
-                        for x in o.values() {
-                            vals.push(
-                                exact(x)
-                                    .filter(|x| x.is_finite())
-                                    .ok_or_else(|| err("context values must be finite numbers"))?,
-                            );
+                        for (k, x) in o {
+                            vals.push(exact(x).filter(|x| x.is_finite()).ok_or_else(|| {
+                                err(format!(
+                                    "context[{}] must be a finite number, got {}",
+                                    echo(k),
+                                    shape(x)
+                                ))
+                            })?);
                         }
                         let m = vals.iter().fold(0.0f64, |a, x| a.max(x.abs()));
                         if m == 0.0 {
@@ -441,9 +523,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             };
             let policy = policy_from(input)?;
             // Borrowed shape/identity budget before cloning actions.
-            let raw_actions = input["actions"]
-                .as_array()
-                .ok_or_else(|| err("string array required"))?;
+            let actions_v = field(input, "actions")?;
+            let raw_actions = actions_v.as_array().ok_or_else(|| {
+                err(format!(
+                    "actions must be an array, got {}",
+                    shape(actions_v)
+                ))
+            })?;
             if raw_actions.len() > 100_000 {
                 return Err(err("actions exceed 100000 entries"));
             }
@@ -456,9 +542,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             {
                 return Err(err("actions identity chars exceed 1000000"));
             }
-            let actions = str_list(&input["actions"])?;
+            let actions = str_list(actions_v)?;
             if actions.is_empty() {
-                return Err(err("actions required"));
+                return Err(err("actions must be non-empty"));
             }
             let mut seen = std::collections::HashSet::new();
             for a in &actions {
@@ -486,28 +572,36 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 }
                 best.unwrap().0
             } else {
-                // (action, score, halved score): when scores overflow
-                // to inf, compare halved sums so ordering survives.
-                let mut best: Option<(String, f64, f64)> = None;
+                // (action, score, scaled score, capped): Wave149 the
+                // f64::MAX exploration cap flipped ordering when both
+                // explorations capped; compare scores scaled by
+                // ctx_max (score/ctx_max) whenever cap/overflow hits.
+                let mut best: Option<(String, f64, f64, bool)> = None;
                 for a in &actions {
                     let n = policy.get(a).copied().unwrap_or([0.0, 0.0])[1];
-                    let exploration =
-                        ((0.1 / (1.0 + n).sqrt()) * ctx_max * ctx_ratio).min(f64::MAX);
+                    let coeff = 0.1 / (1.0 + n).sqrt();
+                    let raw_exploration = coeff * ctx_max * ctx_ratio;
+                    let capped = !raw_exploration.is_finite();
+                    let exploration = raw_exploration.min(f64::MAX);
                     let r = reward(&policy, a);
                     let score = r + exploration;
-                    let halved = r / 2.0 + exploration / 2.0;
+                    let scaled = if ctx_max > 0.0 {
+                        r / ctx_max + coeff * ctx_ratio
+                    } else {
+                        r
+                    };
                     let better = match &best {
                         None => true,
-                        Some((_, bs, bh)) => {
-                            if score.is_finite() && bs.is_finite() {
-                                score > *bs
+                        Some((_, bs, bscaled, bcapped)) => {
+                            if capped || *bcapped || !score.is_finite() || !bs.is_finite() {
+                                scaled > *bscaled
                             } else {
-                                halved > *bh
+                                score > *bs
                             }
                         }
                     };
                     if better {
-                        best = Some((a.clone(), score, halved));
+                        best = Some((a.clone(), score, scaled, capped));
                     }
                 }
                 best.unwrap().0
@@ -519,7 +613,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "confidence_bound": 1.0 / (1.0 + n_chosen).sqrt(),
                 "algorithm": algorithm}))
         }
-        _ => Err(OrganelleError::not_found("unknown op".to_string())),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -528,8 +625,8 @@ pub fn manifest() -> OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "bandit".to_string(), codon: "ba".to_string(),
         version: "1.0.0".to_string(), description: "Reference bandit router organelle (ALGOS bandit_router.py port)".to_string(),
-        contracts: vec![Contract { op: "update".to_string(), description: "Fold reward updates into supplied policy state, return new policy".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["updates"],"properties":{"policy":{"type":"object","additionalProperties":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}}},"updates":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["action_id","reward"],"properties":{"action_id":{"type":"string","maxLength":4096},"reward":{"type":"number"}}}}}}), mutation_class: None, required_capability: None },
-Contract { op: "select".to_string(), description: "LinUCB-lite/Thompson/epsilon-greedy action selection; seed int, policy/context optional".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["actions"],"properties":{"policy":{"type":"object","additionalProperties":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}}},"actions":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}},"algorithm":{"type":"string","enum":["linucb","epsilon_greedy","thompson"],"default":"linucb"},"epsilon":{"type":"number","minimum":0,"maximum":1,"default":0.1},"seed":{"type":"integer","default":7},"context":{"type":"object","additionalProperties":{"type":"number"}}}}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "update".to_string(), description: "Fold reward updates into supplied policy state, return new policy; updates capped 100000; policy n in [0, 1000000000]; integers within 2^53".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["updates"],"properties":{"policy":{"type":"object","additionalProperties":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}}},"updates":{"type":"array","maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["action_id","reward"],"properties":{"action_id":{"type":"string","maxLength":4096},"reward":{"type":"number"}}}}}}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None },
+Contract { op: "select".to_string(), description: "LinUCB-lite/Thompson/epsilon-greedy action selection; actions unique non-blank capped 100000; algorithm default linucb; epsilon default 0.1 in [0, 1]; seed default 7 integer; context values finite; integers within 2^53".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["actions"],"properties":{"policy":{"type":"object","additionalProperties":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}}},"actions":{"type":"array","maxItems":100000,"items":{"type":"string","maxLength":4096}},"algorithm":{"type":"string","enum":["linucb","epsilon_greedy","thompson"],"default":"linucb"},"epsilon":{"type":"number","minimum":0,"maximum":1,"default":0.1},"seed":{"type":"integer","default":7},"context":{"type":"object","additionalProperties":{"type":"number"}}}}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly,
             declared_valence: Valence::Proven, required_capability: None,
             granted_capabilities: vec![] },

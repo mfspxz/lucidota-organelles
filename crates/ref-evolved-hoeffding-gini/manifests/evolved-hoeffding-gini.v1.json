@@ -8,7 +8,7 @@
   "codon": "eh",
   "contracts": [
     {
-      "description": "Hoeffding bound",
+      "description": "Hoeffding bound; r > 0 exclusive; delta in (0, 1) exclusive; n >= 1; integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -33,10 +33,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "bound"
     },
     {
-      "description": "Hoeffding split test",
+      "description": "Hoeffding split test; gains and tie in [0, 1] best >= second; tie_threshold default 0.05; r > 0 exclusive; delta in (0, 1) exclusive; n >= 1",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -78,10 +79,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "should_split"
     },
     {
-      "description": "Gini inequality coefficient",
+      "description": "Gini inequality coefficient; values non-negative capped 100000; integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -100,10 +102,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "gini_coefficient"
     },
     {
-      "description": "Gini impurity",
+      "description": "Gini impurity; counts non-negative positive total capped 100000; integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -122,10 +125,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "impurity"
     },
     {
-      "description": "Gini gain of split",
+      "description": "Gini gain of split; counts non-negative positive total; left + right partitions parent; capped 100000",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -164,10 +168,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "gain"
     },
     {
-      "description": "Per-attribute Gini gains",
+      "description": "Per-attribute Gini gains; counts non-negative positive total; left + right partitions parent; splits capped work",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -203,10 +208,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "gains"
     },
     {
-      "description": "Hybrid split decision",
+      "description": "Hybrid split decision; delta default 1e-7; n_samples default 1; tie_threshold default 0.05; parent at least 2 classes for hybrid score",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -259,10 +265,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "hybrid"
     },
     {
-      "description": "Gain + epsilon score",
+      "description": "Gain + epsilon score; delta default 1e-7; n_samples default 1; parent at least 2 classes for hybrid score; left + right partitions parent",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -312,6 +319,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "score"
     }
   ],

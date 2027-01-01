@@ -12,6 +12,49 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave149: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) leaked through error echoes / identity checks;
+/// truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if is_invisible(c) { '?' } else { c })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave149: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
@@ -158,23 +201,17 @@ const PATTERNS: [(&str, &str, bool); 32] = [
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input object required"))?;
+        .ok_or_else(|| err(format!("input must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
 }
 
 fn invisible(c: char) -> bool {
-    // Wave115: bidi/invisible lookalikes passed the controls-only check.
-    c.is_control()
-        || matches!(
-            c,
-            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'
-                ..='\u{202e}' | '\u{2060}' | '\u{feff}'
-        )
+    is_invisible(c)
 }
 fn clean_str(s: &str) -> bool {
     !s.trim().is_empty() && s.trim() == s && !s.chars().any(invisible)
@@ -316,7 +353,7 @@ fn strict_bool(input: &Value, key: &str, default: bool) -> Result<bool, Organell
         None => Ok(default),
         Some(v) => v
             .as_bool()
-            .ok_or_else(|| err(format!("{key} must be a boolean"))),
+            .ok_or_else(|| err(format!("{key} must be a boolean, got {}", shape(v)))),
     }
 }
 fn check_label_items(labels: &[String]) -> Result<(), OrganelleError> {
@@ -361,17 +398,17 @@ fn check_identity(s: &str, what: &str) -> Result<(), OrganelleError> {
 fn labels_borrowed(v: &Value, max_count: Option<usize>) -> Result<Vec<String>, OrganelleError> {
     let a = v
         .as_array()
-        .ok_or_else(|| err("labels must be a string array"))?;
+        .ok_or_else(|| err(format!("labels must be an array, got {}", shape(v))))?;
     if let Some(m) = max_count {
         if a.len() > m {
             return Err(err("labels exceeds 64"));
         }
     }
     let mut total = 0usize;
-    for x in a {
+    for (i, x) in a.iter().enumerate() {
         let t = x
             .as_str()
-            .ok_or_else(|| err("labels must be a string array"))?;
+            .ok_or_else(|| err(format!("labels[{i}] must be a string, got {}", shape(x))))?;
         total = total.saturating_add(t.chars().count());
         if total > 1_000_000 {
             return Err(err("labels total chars exceeds 1000000"));
@@ -379,16 +416,19 @@ fn labels_borrowed(v: &Value, max_count: Option<usize>) -> Result<Vec<String>, O
     }
     Ok(a.iter().map(|x| x.as_str().unwrap().to_string()).collect())
 }
+fn text_field<'a>(input: &'a Value, key: &str) -> Result<&'a str, OrganelleError> {
+    let v = field(input, key)?;
+    v.as_str()
+        .ok_or_else(|| err(format!("{key} must be a string, got {}", shape(v))))
+}
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "literal" => {
             check_fields(input, &["text", "labels", "case_sensitive"])?;
             let case_sensitive = strict_bool(input, "case_sensitive", false)?;
-            let labels = labels_borrowed(&input["labels"], Some(MAX_LABELS))?;
+            let labels = labels_borrowed(field(input, "labels")?, Some(MAX_LABELS))?;
             check_labels(&labels, false)?;
-            let text = input["text"]
-                .as_str()
-                .ok_or_else(|| err("text required (string)"))?;
+            let text = text_field(input, "text")?;
             check_text_cap(text)?;
             let spans = literal_fallback(text, &labels, case_sensitive);
             if spans.len() > 4096 {
@@ -409,9 +449,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     Some(keep)
                 }
             };
-            let text = input["text"]
-                .as_str()
-                .ok_or_else(|| err("text required (string)"))?;
+            let text = text_field(input, "text")?;
             check_text_cap(text)?;
             let mut spans = code_fallback(text);
             if let Some(keep) = keep {
@@ -442,7 +480,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                         }
                         parts
                     }
-                    None => return Err(err("raw must be a string")),
+                    None => return Err(err(format!("raw must be a string, got {}", shape(v)))),
                 },
             };
             check_label_items(&labels)?;
@@ -464,32 +502,34 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     "generated_at",
                 ],
             )?;
-            if input.get("model").is_some_and(|m| !m.is_null()) {
-                return Err(err("GLiNER model backend is not in this organelle; \
-                    fallback only (labelled)"));
+            if let Some(m) = input.get("model") {
+                if !m.is_null() {
+                    return Err(err(format!(
+                        "model must be null, got {}; GLiNER model backend is not in this organelle; fallback only (labelled)",
+                        shape(m)
+                    )));
+                }
             }
             let no_fallback = strict_bool(input, "no_fallback", false)?;
             let availability = match input.get("availability") {
                 None => "ModuleNotFoundError: No module named 'gliner'".to_string(),
                 Some(v) => {
-                    let a = v
-                        .as_str()
-                        .ok_or_else(|| err("availability must be a non-blank unpadded string"))?;
+                    let a = v.as_str().ok_or_else(|| {
+                        err(format!("availability must be a string, got {}", shape(v)))
+                    })?;
                     check_identity(a, "availability")?;
                     a.to_string()
                 }
             };
             if let Some(g) = input.get("generated_at") {
                 if !g.is_null() {
-                    let t = g
-                        .as_str()
-                        .ok_or_else(|| err("generated_at must be a non-blank unpadded string"))?;
+                    let t = g.as_str().ok_or_else(|| {
+                        err(format!("generated_at must be a string, got {}", shape(g)))
+                    })?;
                     check_identity(t, "generated_at")?;
                 }
             }
-            let raw_text = input["text"]
-                .as_str()
-                .ok_or_else(|| err("text required (string)"))?;
+            let raw_text = text_field(input, "text")?;
             if raw_text.chars().count() > 1_000_000 {
                 return Err(err("text exceeds 1000000 chars"));
             }
@@ -504,6 +544,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 // Validate before the documented 64-label truncation.
                 check_label_items(&labels)?;
             }
+            // Wave149: label/span truncation was silent (only text
+            // truncation was disclosed); disclose both.
+            let labels_truncated = labels.len() > MAX_LABELS;
             labels.truncate(MAX_LABELS);
             let (spans, backend) = if no_fallback {
                 (Vec::new(), "gliner_missing_or_model_unspecified")
@@ -513,6 +556,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     "literal_fallback_no_gliner",
                 )
             };
+            let spans_truncated = spans.len() > MAX_SPANS;
             let spans: Vec<Value> = spans.into_iter().take(MAX_SPANS).collect();
             Ok(serde_json::json!({
                 "schema": "lucidota.proof_hoard.gliner_zero_shot_extractor.v1",
@@ -525,9 +569,14 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     "install_command": "pip install gliner"},
                 "install_instruction": "pip install gliner",
                 "text_truncated": truncated,
+                "labels_truncated": labels_truncated,
+                "spans_truncated": spans_truncated,
                 "span_count": spans.len(), "spans": spans}))
         }
-        _ => Err(OrganelleError::not_found("unknown op")),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -536,10 +585,10 @@ pub fn manifest() -> OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "gliner-fallback".to_string(), codon: "gl".to_string(),
         version: "1.0.0".to_string(), description: "Reference GLiNER literal/code-entity fallback extractor (ALGOS gliner_zero_shot_extractor.py port; model backend supplied/rejected)".to_string(),
-        contracts: vec![Contract { op: "literal".to_string(), description: "Literal label matching with offset spans".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text","labels"],"properties":{"text":{"type":"string","maxLength":20000},"labels":{"type":"array","maxItems":64,"items":{"type":"string","maxLength":256}},"case_sensitive":{"type":"boolean"}}}), mutation_class: None, required_capability: None },
-Contract { op: "code_fallback".to_string(), description: "Regex code-entity extraction".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":20000},"labels":{"type":"array","maxItems":64,"items":{"type":"string","maxLength":256}}}}), mutation_class: None, required_capability: None },
-Contract { op: "parse_labels".to_string(), description: "Parse comma labels or defaults".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{"raw":{"type":"string","maxLength":100000}}}), mutation_class: None, required_capability: None },
-Contract { op: "extract".to_string(), description: "Fallback extract envelope (no model)".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":1000000},"labels":{"type":"array","items":{"type":"string","maxLength":256}},"model":{"type":"null"},"no_fallback":{"type":"boolean"},"availability":{"type":"string","maxLength":4096},"generated_at":{"maxLength":4096}}}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "literal".to_string(), description: "Literal label matching with offset spans; text capped 20000 chars; labels 1..=64 unique case-insensitively; case_sensitive default false".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text","labels"],"properties":{"text":{"type":"string","maxLength":20000},"labels":{"type":"array","maxItems":64,"items":{"type":"string","maxLength":256}},"case_sensitive":{"type":"boolean"}}}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None },
+Contract { op: "code_fallback".to_string(), description: "Regex code-entity extraction; text capped 20000 chars; labels known code labels only capped 64".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":20000},"labels":{"type":"array","maxItems":64,"items":{"type":"string","maxLength":256}}}}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None },
+Contract { op: "parse_labels".to_string(), description: "Parse comma labels or defaults; raw capped 100000 chars; empty raw gives defaults; labels capped 64 unique case-insensitively".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{"raw":{"type":"string","maxLength":100000}}}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None },
+Contract { op: "extract".to_string(), description: "Fallback extract envelope (no model); model must be null; text capped 1000000 chars truncated to 20000 disclosed; spans capped 256 disclosed; labels truncated to 64 disclosed".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","maxLength":1000000},"labels":{"type":"array","items":{"type":"string","maxLength":256}},"model":{"type":"null"},"no_fallback":{"type":"boolean"},"availability":{"type":"string","maxLength":4096},"generated_at":{"maxLength":4096}}}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly,
             declared_valence: Valence::Proven, required_capability: None,
             granted_capabilities: vec![] },

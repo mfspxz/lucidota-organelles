@@ -8,7 +8,7 @@
   "codon": "ce",
   "contracts": [
     {
-      "description": "Diameter-bounded ensemble vote; series optional for segments",
+      "description": "Diameter-bounded ensemble vote; detectors 1..=100000 unique names; points unique per detector capped 100000 total; tolerance default 7 in [0, 1000000]; min_votes default 2 positive; series capped 1000000 finite; integers within 2^53; diameter-bounded clusters; median representative",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -63,6 +63,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "vote"
     }
   ],

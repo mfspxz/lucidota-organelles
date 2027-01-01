@@ -8,7 +8,7 @@
   "codon": "ba",
   "contracts": [
     {
-      "description": "Fold reward updates into supplied policy state, return new policy",
+      "description": "Fold reward updates into supplied policy state, return new policy; updates capped 100000; policy n in [0, 1000000000]; integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -50,10 +50,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "update"
     },
     {
-      "description": "LinUCB-lite/Thompson/epsilon-greedy action selection; seed int, policy/context optional",
+      "description": "LinUCB-lite/Thompson/epsilon-greedy action selection; actions unique non-blank capped 100000; algorithm default linucb; epsilon default 0.1 in [0, 1]; seed default 7 integer; context values finite; integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -107,6 +108,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "select"
     }
   ],

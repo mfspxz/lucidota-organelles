@@ -8,7 +8,7 @@
   "codon": "xg",
   "contracts": [
     {
-      "description": "Sigmoid of margin(s)",
+      "description": "Sigmoid of margin(s); margin number or array capped 100000; integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -19,10 +19,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "sigmoid"
     },
     {
-      "description": "Binary logistic gradient/hessian",
+      "description": "Binary logistic gradient/hessian; y_true in [0, 1] equal length capped 100000; integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -49,10 +50,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "grad_hess"
     },
     {
-      "description": "Optimal leaf weight",
+      "description": "Optimal leaf weight; hessian_sum reg_lambda >= 0 positive sum; reg_lambda default 1; integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -75,10 +77,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "leaf_weight"
     },
     {
-      "description": "Split gain",
+      "description": "Split gain; hessians reg_lambda gamma >= 0; gamma default 0; denominators positive; reg_lambda default 1",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -115,10 +118,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "split_gain"
     },
     {
-      "description": "XGBClassifier kwargs from config (composition)",
+      "description": "XGBClassifier kwargs from config (composition); num_class in [2, 100000]; learning_rate in (0, 1] exclusive lower; tree_method one of auto exact approx hist; integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -207,6 +211,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "config_kwargs"
     }
   ],

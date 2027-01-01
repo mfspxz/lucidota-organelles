@@ -8,7 +8,7 @@
   "codon": "gl",
   "contracts": [
     {
-      "description": "Literal label matching with offset spans",
+      "description": "Literal label matching with offset spans; text capped 20000 chars; labels 1..=64 unique case-insensitively; case_sensitive default false",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -34,10 +34,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "literal"
     },
     {
-      "description": "Regex code-entity extraction",
+      "description": "Regex code-entity extraction; text capped 20000 chars; labels known code labels only capped 64",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -59,10 +60,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "code_fallback"
     },
     {
-      "description": "Parse comma labels or defaults",
+      "description": "Parse comma labels or defaults; raw capped 100000 chars; empty raw gives defaults; labels capped 64 unique case-insensitively",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -74,10 +76,11 @@
         "required": [],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "parse_labels"
     },
     {
-      "description": "Fallback extract envelope (no model)",
+      "description": "Fallback extract envelope (no model); model must be null; text capped 1000000 chars truncated to 20000 disclosed; spans capped 256 disclosed; labels truncated to 64 disclosed",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -111,6 +114,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "extract"
     }
   ],

@@ -13,13 +13,56 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave149: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) leaked through error echoes / identity checks;
+/// truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if is_invisible(c) { '?' } else { c })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave149: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("input must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -49,23 +92,36 @@ fn nz(x: f64) -> f64 {
 
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    let arr = v.as_array().ok_or_else(|| err("number array required"))?;
+    f64_list_named(v, "value")
+}
+fn f64_list_named(v: &Value, name: &str) -> Result<Vec<f64>, OrganelleError> {
+    let arr = v
+        .as_array()
+        .ok_or_else(|| err(format!("{name} must be an array, got {}", shape(v))))?;
     if arr.len() > 100_000 {
-        return Err(err("number array exceeds 100000 elements"));
+        return Err(err(format!("{name} exceeds 100000 elements")));
     }
     arr.iter()
-        .map(|x| {
-            exact(x)
-                .filter(|f| f.is_finite())
-                .ok_or_else(|| err("finite numbers required (integers <=2^53)"))
+        .enumerate()
+        .map(|(i, x)| {
+            exact(x).filter(|f| f.is_finite()).ok_or_else(|| {
+                err(format!(
+                    "{name}[{i}] must be a finite number (integers within 2^53), got {}",
+                    shape(x)
+                ))
+            })
         })
         .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    exact(&input[key])
-        .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number, integers <=2^53)")))
+    let v = field(input, key)?;
+    exact(v).filter(|f| f.is_finite()).ok_or_else(|| {
+        err(format!(
+            "{key} must be a finite number (integers within 2^53), got {}",
+            shape(v)
+        ))
+    })
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -166,8 +222,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
         "sigmoid" => {
             check_fields(input, &["margin"])?;
-            if input["margin"].is_array() {
-                let margins = f64_list(&input["margin"])?;
+            if field(input, "margin")?.is_array() {
+                let margins = f64_list_named(field(input, "margin")?, "margin")?;
                 Ok(serde_json::json!({"p": margins
                     .iter().map(|m| sigmoid(*m)).collect::<Vec<_>>()}))
             } else {
@@ -176,8 +232,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "grad_hess" => {
             check_fields(input, &["y_true", "margin"])?;
-            let y = f64_list(&input["y_true"])?;
-            let m = f64_list(&input["margin"])?;
+            let y = f64_list_named(field(input, "y_true")?, "y_true")?;
+            let m = f64_list_named(field(input, "margin")?, "margin")?;
             if y.len() != m.len() {
                 return Err(err("y_true/margin length mismatch"));
             }
@@ -307,12 +363,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             // optional config shape validated before required num_class
             if let Some(cfg) = input.get("config") {
                 if !cfg.is_object() {
-                    return Err(err("config must be an object"));
+                    return Err(err(format!("config must be an object, got {}", shape(cfg))));
                 }
             }
-            let num_class = input["num_class"]
-                .as_i64()
-                .ok_or_else(|| err("num_class required"))?;
+            let num_class_v = field(input, "num_class")?;
+            let num_class = num_class_v.as_i64().ok_or_else(|| {
+                err(format!(
+                    "num_class must be an integer, got {}",
+                    shape(num_class_v)
+                ))
+            })?;
             // Wave14: num_class 0/1/negative silently became binary, a
             // non-object config and malformed fields silently defaulted,
             // and an explicit non-binary objective was silently overridden.
@@ -322,7 +382,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let cfg = match input.get("config") {
                 None => &Value::Null,
                 Some(v) if v.is_object() => v,
-                Some(_) => return Err(err("config must be an object")),
+                Some(v) => return Err(err(format!("config must be an object, got {}", shape(v)))),
             };
             if cfg.is_object() {
                 check_fields(
@@ -346,9 +406,9 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let get_i = |k: &str, d: i64| -> Result<i64, OrganelleError> {
                 match cfg.get(k) {
                     None => Ok(d),
-                    Some(v) => v
-                        .as_i64()
-                        .ok_or_else(|| err(format!("config.{k} must be an integer"))),
+                    Some(v) => v.as_i64().ok_or_else(|| {
+                        err(format!("config.{k} must be an integer, got {}", shape(v)))
+                    }),
                 }
             };
             let get_f = |k: &str, d: f64| -> Result<f64, OrganelleError> {
@@ -356,7 +416,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                     None => Ok(d),
                     Some(v) => exact(v).filter(|f| f.is_finite()).ok_or_else(|| {
                         err(format!(
-                            "config.{k} must be a finite number (integers <=2^53)"
+                            "config.{k} must be a finite number (integers within 2^53), got {}",
+                            shape(v)
                         ))
                     }),
                 }
@@ -370,13 +431,13 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                             !s.is_empty()
                                 && s.trim() == *s
                                 && s.chars().count() <= 4096
-                                && !s.chars()
-                                    .any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+                                && !s.chars().any(is_invisible)
                         })
                         .map(String::from)
                         .ok_or_else(|| {
                             err(format!(
-                                "config.{k} must be a non-empty unpadded string <=4096 chars, no control characters"
+                                "config.{k} must be a non-empty unpadded string <=4096 chars, no invisible/control characters, got {}",
+                                shape(v)
                             ))
                         }),
                 }
@@ -423,6 +484,15 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             {
                 return Err(err("config values out of range"));
             }
+            // Wave149: objective was allowlisted (wave108) but
+            // tree_method was any clean string echoed into kwargs.
+            let tree_method = get_s("tree_method", "hist")?;
+            if !matches!(tree_method.as_str(), "auto" | "exact" | "approx" | "hist") {
+                return Err(err(format!(
+                    "tree_method must be one of auto exact approx hist, got {}",
+                    echo(&tree_method)
+                )));
+            }
             let mut out = serde_json::json!({
                 "objective": objective,
                 "n_estimators": n_estimators,
@@ -435,13 +505,16 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 "random_state": random_state,
                 "n_jobs": n_jobs,
                 "eval_metric": get_s("eval_metric", "mlogloss")?,
-                "tree_method": get_s("tree_method", "hist")? });
+                "tree_method": tree_method });
             if num_class > 2 {
                 out["num_class"] = serde_json::json!(num_class);
             }
             Ok(serde_json::json!({"kwargs": out}))
         }
-        _ => Err(OrganelleError::not_found("unknown op")),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -456,37 +529,37 @@ pub fn manifest() -> OrganelleManifest {
         contracts: vec![
             Contract {
                 op: "sigmoid".to_string(),
-                description: "Sigmoid of margin(s)".to_string(),
+                description: "Sigmoid of margin(s); margin number or array capped 100000; integers within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["margin"],"properties":{"margin":{}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "grad_hess".to_string(),
-                description: "Binary logistic gradient/hessian".to_string(),
+                description: "Binary logistic gradient/hessian; y_true in [0, 1] equal length capped 100000; integers within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["y_true","margin"],"properties":{"y_true":{"type":"array","maxItems":100000,"items":{"type":"number","minimum":0,"maximum":1}},"margin":{"type":"array","maxItems":100000,"items":{"type":"number"}}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "leaf_weight".to_string(),
-                description: "Optimal leaf weight".to_string(),
+                description: "Optimal leaf weight; hessian_sum reg_lambda >= 0 positive sum; reg_lambda default 1; integers within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["gradient_sum","hessian_sum"],"properties":{"gradient_sum":{"type":"number"},"hessian_sum":{"type":"number","minimum":0},"reg_lambda":{"type":"number","minimum":0,"default":1.0}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "split_gain".to_string(),
-                description: "Split gain".to_string(),
+                description: "Split gain; hessians reg_lambda gamma >= 0; gamma default 0; denominators positive; reg_lambda default 1".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["left_gradient","left_hessian","right_gradient","right_hessian"],"properties":{"left_gradient":{"type":"number"},"left_hessian":{"type":"number","minimum":0},"right_gradient":{"type":"number"},"right_hessian":{"type":"number","minimum":0},"reg_lambda":{"type":"number","minimum":0,"default":1.0},"gamma":{"type":"number","minimum":0,"default":0.0}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "config_kwargs".to_string(),
-                description: "XGBClassifier kwargs from config (composition)".to_string(),
+                description: "XGBClassifier kwargs from config (composition); num_class in [2, 100000]; learning_rate in (0, 1] exclusive lower; tree_method one of auto exact approx hist; integers within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["num_class"],"properties":{"num_class":{"type":"integer","minimum":2,"maximum":100000},"config":{"type":"object","additionalProperties":false,"properties":{"objective":{"type":"string","minLength":1,"maxLength":4096},"n_estimators":{"type":"integer","minimum":1,"maximum":1000000,"default":96},"learning_rate":{"type":"number","minimum":0,"maximum":1,"default":0.08},"max_depth":{"type":"integer","minimum":0,"maximum":1000,"default":5},"subsample":{"type":"number","minimum":0,"maximum":1,"default":0.85},"colsample_bytree":{"type":"number","minimum":0,"maximum":1,"default":0.85},"reg_lambda":{"type":"number","minimum":0,"default":1.0},"min_child_weight":{"type":"number","minimum":0,"default":1.0},"random_state":{"type":"integer","minimum":0,"default":414},"n_jobs":{"type":"integer","minimum":-1,"maximum":100000,"default":-1},"eval_metric":{"type":"string","minLength":1,"maxLength":4096,"default":"mlogloss"},"tree_method":{"type":"string","minLength":1,"maxLength":4096,"default":"hist"}}}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],

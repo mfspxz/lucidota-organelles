@@ -8,7 +8,7 @@
   "codon": "sv",
   "contracts": [
     {
-      "description": "1-D SSIM",
+      "description": "1-D SSIM; x and y equal length non-empty capped 100000; dynamic_range > 0 exclusive; k1 k2 >= 0; defaults 255 0.01 0.03; integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -48,10 +48,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "ssim"
     },
     {
-      "description": "Gaussian KL summed",
+      "description": "Gaussian KL summed; equal length non-empty capped 100000; sigma strictly positive; integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -92,10 +93,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "kl"
     },
     {
-      "description": "Gaussian variational free energy",
+      "description": "Gaussian variational free energy; equal length capped 100000; sigma strictly positive; integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -152,10 +154,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "free_energy"
     },
     {
-      "description": "One perception gradient step",
+      "description": "One perception gradient step; eta default 0.1; sigma strictly positive; A capped 100000 elements; integers within 2^53",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -204,10 +207,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "belief_update"
     },
     {
-      "description": "Route packet + SSIM + free energy (route supplied)",
+      "description": "Route packet + SSIM + free energy (route supplied); packet and route objects; text capped 1000000 chars",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -224,10 +228,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "hybrid"
     },
     {
-      "description": "Hybrid + belief refine (route supplied)",
+      "description": "Hybrid + belief refine (route supplied); packet and route objects; text capped 1000000 chars; eta default 0.05",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -248,10 +253,11 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "refine"
     },
     {
-      "description": "Similarity + FE + refined FE (route supplied)",
+      "description": "Similarity + FE + refined FE (route supplied); packet and route objects; text capped 1000000 chars; eta default 0.05",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -272,6 +278,7 @@
         ],
         "type": "object"
       },
+      "mutation_class": "read_only",
       "op": "evaluate"
     }
   ],

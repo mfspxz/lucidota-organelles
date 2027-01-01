@@ -13,13 +13,56 @@ use std::sync::Arc;
 fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
+
+/// Wave149: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) leaked through error echoes / identity checks;
+/// truncation is marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+fn echo(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| if is_invisible(c) { '?' } else { c })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave149: name the actual JSON shape; missing vs null vs mistyped
+/// were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
 fn check_fields(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("input must be an object"))?;
+        .ok_or_else(|| err(format!("input must be an object, got {}", shape(input))))?;
     for k in obj.keys() {
         if !allowed.contains(&k.as_str()) {
-            return Err(err("unknown field"));
+            return Err(err(format!("unknown field {}", echo(k))));
         }
     }
     Ok(())
@@ -58,23 +101,61 @@ fn finite(x: f64, what: &str) -> Result<f64, OrganelleError> {
 
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
-    let a = v.as_array().ok_or_else(|| err("number array required"))?;
+    f64_list_named(v, "value")
+}
+fn f64_list_named(v: &Value, name: &str) -> Result<Vec<f64>, OrganelleError> {
+    let a = v
+        .as_array()
+        .ok_or_else(|| err(format!("{name} must be an array, got {}", shape(v))))?;
     if a.len() > 100_000 {
-        return Err(err("number array exceeds 100000 entries"));
+        return Err(err(format!("{name} exceeds 100000 entries")));
     }
     a.iter()
-        .map(|x| {
-            exact(x)
-                .filter(|f| f.is_finite())
-                .ok_or_else(|| err("finite numbers required"))
+        .enumerate()
+        .map(|(i, x)| {
+            exact(x).filter(|f| f.is_finite()).ok_or_else(|| {
+                err(format!(
+                    "{name}[{i}] must be a finite number (integers within 2^53), got {}",
+                    shape(x)
+                ))
+            })
         })
+        .collect()
+}
+fn matrix_named(v: &Value, name: &str) -> Result<Vec<Vec<f64>>, OrganelleError> {
+    let rows = v.as_array().ok_or_else(|| {
+        err(format!(
+            "{name} must be a matrix (array of number arrays), got {}",
+            shape(v)
+        ))
+    })?;
+    if rows.len() > 100_000 {
+        return Err(err(format!("{name} exceeds 100000 elements")));
+    }
+    let mut total = 0usize;
+    for (i, r) in rows.iter().enumerate() {
+        let r = r
+            .as_array()
+            .ok_or_else(|| err(format!("{name}[{i}] must be an array, got {}", shape(r))))?;
+        total = total.saturating_add(r.len());
+        if total > 100_000 {
+            return Err(err(format!("{name} exceeds 100000 elements")));
+        }
+    }
+    rows.iter()
+        .enumerate()
+        .map(|(i, r)| f64_list_named(r, &format!("{name}[{i}]")))
         .collect()
 }
 #[allow(dead_code)]
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
-    exact(&input[key])
-        .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+    let v = field(input, key)?;
+    exact(v).filter(|f| f.is_finite()).ok_or_else(|| {
+        err(format!(
+            "{key} must be a finite number (integers within 2^53), got {}",
+            shape(v)
+        ))
+    })
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -202,10 +283,21 @@ fn ssim(x: &[f64], y: &[f64], dynamic_range: f64, k1: f64, k2: f64) -> Result<f6
         / n;
     let c1 = (k1 * dynamic_range).powi(2);
     let c2 = (k2 * dynamic_range).powi(2);
-    finite(
-        ((2.0 * mx * my + c1) * (2.0 * cov + c2)) / ((mx * mx + my * my + c1) * (vx + vy + c2)),
-        "ssim",
-    )
+    let direct =
+        ((2.0 * mx * my + c1) * (2.0 * cov + c2)) / ((mx * mx + my * my + c1) * (vx + vy + c2));
+    if direct.is_finite() {
+        return finite(direct, "ssim");
+    }
+    // Wave149: tiny samples/dynamic_range underflowed every square to
+    // 0/0 although SSIM is scale-invariant; rescale only in the
+    // underflow regime (huge-sample rejection is pinned semantics).
+    let scale = x.iter().chain(y).fold(dynamic_range, |m, v| m.max(v.abs()));
+    if scale > 0.0 && scale < 1.0 {
+        let xs: Vec<f64> = x.iter().map(|v| v / scale).collect();
+        let ys: Vec<f64> = y.iter().map(|v| v / scale).collect();
+        return ssim(&xs, &ys, dynamic_range / scale, k1, k2);
+    }
+    finite(direct, "ssim")
 }
 fn kl(mu_q: &[f64], sigma_q: &[f64], mu_p: &[f64], sigma_p: &[f64]) -> Result<f64, OrganelleError> {
     if mu_q.len() != sigma_q.len() || mu_q.len() != mu_p.len() || mu_q.len() != sigma_p.len() {
@@ -312,14 +404,37 @@ fn hybrid(
     route_in: &Value,
 ) -> Result<(Value, Vec<f64>, Vec<f64>, f64), OrganelleError> {
     if !packet.is_object() {
-        return Err(err("packet object required"));
+        return Err(err(format!(
+            "packet must be an object, got {}",
+            shape(packet)
+        )));
     }
+    // Wave149: route is echoed back; invisible keys at any depth were
+    // passed through as lookalike identities.
+    fn check_route_keys(v: &Value) -> Result<(), OrganelleError> {
+        match v {
+            Value::Object(o) => {
+                for (k, val) in o {
+                    if k.chars().any(is_invisible) {
+                        return Err(err(
+                            "route keys must not contain invisible or control characters",
+                        ));
+                    }
+                    check_route_keys(val)?;
+                }
+                Ok(())
+            }
+            Value::Array(a) => a.iter().try_for_each(check_route_keys),
+            _ => Ok(()),
+        }
+    }
+    check_route_keys(route_in)?;
     let pick = |v: &Value| -> Result<String, OrganelleError> {
         // Validate every present text field, even lower-priority ones.
         for k in ["text_surface", "raw_command", "text"] {
             if let Some(s) = v.get(k) {
                 if !s.is_string() {
-                    return Err(err(format!("{k} must be a string")));
+                    return Err(err(format!("{k} must be a string, got {}", shape(s))));
                 }
             }
         }
@@ -359,7 +474,7 @@ fn hybrid(
     }
     let mut route = route_in
         .as_object()
-        .ok_or_else(|| err("route object required"))?
+        .ok_or_else(|| err(format!("route must be an object, got {}", shape(route_in))))?
         .clone();
     route.insert(
         "engine_channel".into(),
@@ -400,7 +515,12 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         "belief_update" => check_fields(input, &["mu_q", "obs", "A", "sigma_obs", "eta"])?,
         "hybrid" => check_fields(input, &["packet", "route"])?,
         "refine" | "evaluate" => check_fields(input, &["packet", "route", "eta"])?,
-        _ => return Err(OrganelleError::not_found("unknown op".to_string())),
+        _ => {
+            return Err(OrganelleError::not_found(format!(
+                "unknown op {}",
+                echo(op)
+            )))
+        }
     }
     match op {
         "ssim" => {
@@ -409,30 +529,31 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             let k1 = num_or(input, "k1", 0.01)?;
             let k2 = num_or(input, "k2", 0.03)?;
             Ok(serde_json::json!({"ssim": ssim(
-                &f64_list(&input["x"])?, &f64_list(&input["y"])?,
+                &f64_list_named(field(input, "x")?, "x")?, &f64_list_named(field(input, "y")?, "y")?,
                 dynamic_range, k1, k2)?}))
         }
         "kl" => Ok(serde_json::json!({"kl": kl(
-            &f64_list(&input["mu_q"])?, &f64_list(&input["sigma_q"])?,
-            &f64_list(&input["mu_p"])?, &f64_list(&input["sigma_p"])?)?})),
+            &f64_list_named(field(input, "mu_q")?, "mu_q")?, &f64_list_named(field(input, "sigma_q")?, "sigma_q")?,
+            &f64_list_named(field(input, "mu_p")?, "mu_p")?, &f64_list_named(field(input, "sigma_p")?, "sigma_p")?)?})),
         "free_energy" => Ok(serde_json::json!({"free_energy": free_energy(
-            &f64_list(&input["mu_q"])?, &f64_list(&input["sigma_q"])?,
-            &f64_list(&input["mu_p"])?, &f64_list(&input["sigma_p"])?,
-            &f64_list(&input["obs"])?, &f64_list(&input["sigma_obs"])?)?})),
+            &f64_list_named(field(input, "mu_q")?, "mu_q")?, &f64_list_named(field(input, "sigma_q")?, "sigma_q")?,
+            &f64_list_named(field(input, "mu_p")?, "mu_p")?, &f64_list_named(field(input, "sigma_p")?, "sigma_p")?,
+            &f64_list_named(field(input, "obs")?, "obs")?, &f64_list_named(field(input, "sigma_obs")?, "sigma_obs")?)?})),
         "belief_update" => {
             let eta = num_or(input, "eta", 0.1)?;
             Ok(serde_json::json!({"mu_q_new": belief_update(
-                &f64_list(&input["mu_q"])?, &f64_list(&input["obs"])?,
-                &matrix(&input["A"])?, &f64_list(&input["sigma_obs"])?,
+                &f64_list_named(field(input, "mu_q")?, "mu_q")?, &f64_list_named(field(input, "obs")?, "obs")?,
+                &matrix_named(field(input, "A")?, "A")?, &f64_list_named(field(input, "sigma_obs")?, "sigma_obs")?,
                 eta)?}))
         }
         "hybrid" => {
-            let (route, _, _, _) = hybrid(&input["packet"], &input["route"])?;
+            let (route, _, _, _) = hybrid(field(input, "packet")?, field(input, "route")?)?;
             Ok(route)
         }
         "refine" | "evaluate" => {
             let eta = num_or(input, "eta", 0.05)?;
-            let (route, vec_in, vec_out, similarity) = hybrid(&input["packet"], &input["route"])?;
+            let (route, vec_in, vec_out, similarity) =
+                hybrid(field(input, "packet")?, field(input, "route")?)?;
             let n = vec_in.len();
             let sigma_obs = vec![1e-6 + (1.0 - similarity) * 255.0f64.powi(2); n];
             // Identity-A belief step computed directly (was an n x n
@@ -462,7 +583,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             route.insert("belief_update_step".into(), serde_json::json!(eta));
             Ok(Value::Object(route))
         }
-        _ => Err(OrganelleError::not_found("unknown op".to_string())),
+        _ => Err(OrganelleError::not_found(format!(
+            "unknown op {}",
+            echo(op)
+        ))),
     }
 }
 
@@ -476,51 +600,51 @@ pub fn manifest() -> OrganelleManifest {
         contracts: vec![
             Contract {
                 op: "ssim".to_string(),
-                description: "1-D SSIM".to_string(),
+                description: "1-D SSIM; x and y equal length non-empty capped 100000; dynamic_range > 0 exclusive; k1 k2 >= 0; defaults 255 0.01 0.03; integers within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x", "y"],"properties":{"x":{"type":"array","maxItems":100000,"items":{"type":"number"}},"y":{"type":"array","maxItems":100000,"items":{"type":"number"}},"dynamic_range":{"type":"number","minimum":0,"default":255},"k1":{"type":"number","minimum":0,"default":0.01},"k2":{"type":"number","minimum":0,"default":0.03}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "kl".to_string(),
-                description: "Gaussian KL summed".to_string(),
+                description: "Gaussian KL summed; equal length non-empty capped 100000; sigma strictly positive; integers within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["mu_q", "sigma_q", "mu_p", "sigma_p"],"properties":{"mu_q":{"type":"array","maxItems":100000,"items":{"type":"number"}},"sigma_q":{"type":"array","maxItems":100000,"items":{"type":"number"}},"mu_p":{"type":"array","maxItems":100000,"items":{"type":"number"}},"sigma_p":{"type":"array","maxItems":100000,"items":{"type":"number"}}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "free_energy".to_string(),
-                description: "Gaussian variational free energy".to_string(),
+                description: "Gaussian variational free energy; equal length capped 100000; sigma strictly positive; integers within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["mu_q", "sigma_q", "mu_p", "sigma_p", "obs", "sigma_obs"],"properties":{"mu_q":{"type":"array","maxItems":100000,"items":{"type":"number"}},"sigma_q":{"type":"array","maxItems":100000,"items":{"type":"number"}},"mu_p":{"type":"array","maxItems":100000,"items":{"type":"number"}},"sigma_p":{"type":"array","maxItems":100000,"items":{"type":"number"}},"obs":{"type":"array","maxItems":100000,"items":{"type":"number"}},"sigma_obs":{"type":"array","maxItems":100000,"items":{"type":"number"}}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "belief_update".to_string(),
-                description: "One perception gradient step".to_string(),
+                description: "One perception gradient step; eta default 0.1; sigma strictly positive; A capped 100000 elements; integers within 2^53".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["mu_q", "obs", "A", "sigma_obs"],"properties":{"mu_q":{"type":"array","maxItems":100000,"items":{"type":"number"}},"obs":{"type":"array","maxItems":100000,"items":{"type":"number"}},"A":{"type":"array","maxItems":100000,"items":{"type":"array","maxItems":100000,"items":{"type":"number"}}},"sigma_obs":{"type":"array","maxItems":100000,"items":{"type":"number"}},"eta":{"type":"number","default":0.1}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "hybrid".to_string(),
-                description: "Route packet + SSIM + free energy (route supplied)".to_string(),
+                description: "Route packet + SSIM + free energy (route supplied); packet and route objects; text capped 1000000 chars".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["packet", "route"],"properties":{"packet":{"type":"object"},"route":{"type":"object"}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "refine".to_string(),
-                description: "Hybrid + belief refine (route supplied)".to_string(),
+                description: "Hybrid + belief refine (route supplied); packet and route objects; text capped 1000000 chars; eta default 0.05".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["packet", "route"],"properties":{"packet":{"type":"object"},"route":{"type":"object"},"eta":{"type":"number","default":0.05}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "evaluate".to_string(),
-                description: "Similarity + FE + refined FE (route supplied)".to_string(),
+                description: "Similarity + FE + refined FE (route supplied); packet and route objects; text capped 1000000 chars; eta default 0.05".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["packet", "route"],"properties":{"packet":{"type":"object"},"route":{"type":"object"},"eta":{"type":"number","default":0.05}}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],
