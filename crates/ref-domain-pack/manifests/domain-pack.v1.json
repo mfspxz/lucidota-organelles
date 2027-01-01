@@ -1,13 +1,12 @@
 {
-    "authority": {
-        "declared_valence": "proven",
-        "granted_capabilities": [],
-        "mutation_class": "read_only",
-        "required_capability": null
-    },
+    "schema_version": "1",
+    "name": "domain-pack",
     "codon": "do",
+    "version": "1.0.0",
+    "description": "Reference Groq domain-pack dispatch table (scripts/groq_domain_pack_dispatch.py port)",
     "contracts": [
         {
+            "op": "workorders",
             "description": "Dispatch table: name, prompt, out_file",
             "input_schema": {
                 "additionalProperties": false,
@@ -15,9 +14,10 @@
                 "required": [],
                 "type": "object"
             },
-            "op": "workorders"
+            "mutation_class": "read_only"
         },
         {
+            "op": "payload",
             "description": "Chat payload for a workorder prompt",
             "input_schema": {
                 "additionalProperties": false,
@@ -28,6 +28,7 @@
                         "type": "integer"
                     },
                     "prompt": {
+                        "description": "non-blank: whitespace/control/invisible-only prompts rejected (handler-enforced)",
                         "maxLength": 100000,
                         "minLength": 1,
                         "type": "string"
@@ -38,14 +39,16 @@
                 ],
                 "type": "object"
             },
-            "op": "payload"
+            "mutation_class": "read_only"
         },
         {
+            "op": "strip_fences",
             "description": "Strip markdown fences from model output",
             "input_schema": {
                 "additionalProperties": false,
                 "properties": {
                     "content": {
+                        "description": "must contain non-blank code after fence stripping (handler-enforced)",
                         "maxLength": 1000000,
                         "minLength": 1,
                         "type": "string"
@@ -56,22 +59,24 @@
                 ],
                 "type": "object"
             },
-            "op": "strip_fences"
+            "mutation_class": "read_only"
         }
     ],
-    "description": "Reference Groq domain-pack dispatch table (scripts/groq_domain_pack_dispatch.py port)",
-    "name": "domain-pack",
-    "receipt_policy": {
-        "algorithm": "sha256",
-        "chain": true,
-        "content_addressed": true
+    "authority": {
+        "mutation_class": "read_only",
+        "declared_valence": "proven",
+        "required_capability": null,
+        "granted_capabilities": []
     },
-    "schema_version": "1",
     "transports": [
         "native",
         "unix_socket",
         "mcp",
         "rest"
     ],
-    "version": "1.0.0"
+    "receipt_policy": {
+        "content_addressed": true,
+        "algorithm": "sha256",
+        "chain": true
+    }
 }

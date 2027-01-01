@@ -1,31 +1,34 @@
 {
-    "authority": {
-        "declared_valence": "proven",
-        "granted_capabilities": [],
-        "mutation_class": "read_only",
-        "required_capability": null
-    },
+    "schema_version": "1",
+    "name": "ssim",
     "codon": "si",
+    "version": "1.0.0",
+    "description": "Reference SSIM organelle (ALGOS ssim.py port)",
     "contracts": [
         {
+            "op": "ssim",
             "description": "Structural similarity of equal-length samples",
             "input_schema": {
                 "additionalProperties": false,
                 "properties": {
                     "dynamic_range": {
+                        "description": "must be > 0 (exclusive bound, handler-enforced); default 255",
                         "minimum": 0,
                         "type": "number"
                     },
                     "k1": {
+                        "description": "must be > 0 (exclusive bound, handler-enforced); default 0.01",
                         "minimum": 0,
                         "type": "number"
                     },
                     "k2": {
+                        "description": "must be > 0 (exclusive bound, handler-enforced); default 0.03",
                         "minimum": 0,
                         "type": "number"
                     },
                     "x": {
                         "items": {
+                            "description": "finite; integers beyond 2^53 rejected (handler-enforced)",
                             "type": "number"
                         },
                         "maxItems": 1000000,
@@ -33,7 +36,9 @@
                         "type": "array"
                     },
                     "y": {
+                        "description": "must have the same length as x (handler-enforced)",
                         "items": {
+                            "description": "finite; integers beyond 2^53 rejected (handler-enforced)",
                             "type": "number"
                         },
                         "maxItems": 1000000,
@@ -47,22 +52,24 @@
                 ],
                 "type": "object"
             },
-            "op": "ssim"
+            "mutation_class": "read_only"
         }
     ],
-    "description": "Reference SSIM organelle (ALGOS ssim.py port)",
-    "name": "ssim",
-    "receipt_policy": {
-        "algorithm": "sha256",
-        "chain": true,
-        "content_addressed": true
+    "authority": {
+        "mutation_class": "read_only",
+        "declared_valence": "proven",
+        "required_capability": null,
+        "granted_capabilities": []
     },
-    "schema_version": "1",
     "transports": [
         "native",
         "unix_socket",
         "mcp",
         "rest"
     ],
-    "version": "1.0.0"
+    "receipt_policy": {
+        "content_addressed": true,
+        "algorithm": "sha256",
+        "chain": true
+    }
 }

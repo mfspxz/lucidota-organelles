@@ -1,86 +1,90 @@
 {
-  "authority": {
-    "declared_valence": "proven",
-    "granted_capabilities": [],
-    "mutation_class": "read_only",
-    "required_capability": null
-  },
-  "codon": "tg",
-  "contracts": [
-    {
-      "description": "exact substring search over documents via trigram index",
-      "input_schema": {
-        "additionalProperties": false,
-        "properties": {
-          "documents": {
-            "items": {
-              "additionalProperties": false,
-              "properties": {
-                "id": {
-                  "maxLength": 4096,
-                  "minLength": 1,
-                  "type": "string"
+    "schema_version": "1",
+    "name": "trigram-search",
+    "codon": "tg",
+    "version": "1.0.0",
+    "description": "Substring search via trigram inverted index + exact verification (substring-search-arbitrary-mid-string)",
+    "contracts": [
+        {
+            "op": "search",
+            "description": "exact substring search over documents via trigram index",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "documents": {
+                        "items": {
+                            "additionalProperties": false,
+                            "properties": {
+                                "id": {
+                                    "description": "canonical identity: unpadded, unique, no control/invisible/bidi characters",
+                                    "maxLength": 4096,
+                                    "minLength": 1,
+                                    "type": "string"
+                                },
+                                "text": {
+                                    "description": "total text across documents capped at 10000000 bytes (handler-enforced)",
+                                    "type": "string"
+                                }
+                            },
+                            "required": [
+                                "id",
+                                "text"
+                            ],
+                            "type": "object"
+                        },
+                        "maxItems": 100000,
+                        "minItems": 1,
+                        "type": "array"
+                    },
+                    "query": {
+                        "maxLength": 100000,
+                        "minLength": 1,
+                        "type": "string"
+                    }
                 },
-                "text": {
-                  "type": "string"
-                }
-              },
-              "required": [
-                "id",
-                "text"
-              ],
-              "type": "object"
+                "required": [
+                    "documents",
+                    "query"
+                ],
+                "type": "object"
             },
-            "maxItems": 100000,
-            "minItems": 1,
-            "type": "array"
-          },
-          "query": {
-            "maxLength": 100000,
-            "minLength": 1,
-            "type": "string"
-          }
+            "mutation_class": "read_only"
         },
-        "required": [
-          "documents",
-          "query"
-        ],
-        "type": "object"
-      },
-      "op": "search"
+        {
+            "op": "trigrams",
+            "description": "unique lowercase char trigrams of text",
+            "input_schema": {
+                "additionalProperties": false,
+                "properties": {
+                    "text": {
+                        "maxLength": 1000000,
+                        "minLength": 1,
+                        "type": "string"
+                    }
+                },
+                "required": [
+                    "text"
+                ],
+                "type": "object"
+            },
+            "mutation_class": "read_only"
+        }
+    ],
+    "authority": {
+        "mutation_class": "read_only",
+        "declared_valence": "proven",
+        "required_capability": null,
+        "granted_capabilities": []
     },
-    {
-      "description": "unique lowercase char trigrams of text",
-      "input_schema": {
-        "additionalProperties": false,
-        "properties": {
-          "text": {
-            "maxLength": 1000000,
-            "minLength": 1,
-            "type": "string"
-          }
-        },
-        "required": [
-          "text"
-        ],
-        "type": "object"
-      },
-      "op": "trigrams"
+    "transports": [
+        "native",
+        "unix_socket",
+        "mcp",
+        "rest"
+    ],
+    "receipt_policy": {
+        "content_addressed": true,
+        "algorithm": "sha256",
+        "chain": true
     }
-  ],
-  "description": "Substring search via trigram inverted index + exact verification (substring-search-arbitrary-mid-string)",
-  "name": "trigram-search",
-  "receipt_policy": {
-    "algorithm": "sha256",
-    "chain": true,
-    "content_addressed": true
-  },
-  "schema_version": "1",
-  "transports": [
-    "native",
-    "unix_socket",
-    "mcp",
-    "rest"
-  ],
-  "version": "1.0.0"
 }

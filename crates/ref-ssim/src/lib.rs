@@ -14,28 +14,76 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
-/// Wave99: bounded/masked error echo.
+/// Wave133: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes;
+/// truncation is now marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars()
+    let mut out: String = s
+        .chars()
         .take(64)
         .map(|c| {
-            if c.is_control()
-                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
-            {
+            if c.is_control() || is_invisible(c) {
                 '?'
             } else {
                 c
             }
         })
-        .collect()
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave133: name the actual JSON shape; non-object inputs and
+/// mistyped fields were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+/// Wave133: missing vs null vs mistyped are distinct error classes.
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
+#[allow(dead_code)]
+fn req_str<'a>(input: &'a Value, key: &str) -> Result<&'a str, OrganelleError> {
+    let v = field(input, key)?;
+    v.as_str()
+        .ok_or_else(|| err(format!("{key}: expected string, got {}", shape(v))))
+}
+#[allow(dead_code)]
+fn req_array<'a>(input: &'a Value, key: &str) -> Result<&'a Vec<Value>, OrganelleError> {
+    let v = field(input, key)?;
+    v.as_array()
+        .ok_or_else(|| err(format!("{key}: expected array, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
+    f64_list_named(v, "values")
+}
+fn f64_list_named(v: &Value, field: &str) -> Result<Vec<f64>, OrganelleError> {
     v.as_array()
-        .ok_or_else(|| err("number array required"))?
+        .ok_or_else(|| err(format!("{field}: expected array, got {}", shape(v))))?
         .iter()
-        .map(|x| {
+        .enumerate()
+        .map(|(i, x)| {
             // Integers beyond 2^53 round through f64; distinct samples
             // looked identical. Reject (wave64, as auc/gini).
             if let Some(u) = x.as_u64() {
@@ -48,9 +96,12 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
                     return Err(err("integer beyond exact f64 range"));
                 }
             }
-            x.as_f64()
-                .filter(|f| f.is_finite())
-                .ok_or_else(|| err("finite numbers required"))
+            x.as_f64().filter(|f| f.is_finite()).ok_or_else(|| {
+                err(format!(
+                    "{field}[{i}]: expected finite number, got {}",
+                    shape(x)
+                ))
+            })
         })
         .collect()
 }
@@ -58,20 +109,20 @@ fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
 fn num(input: &Value, key: &str) -> Result<f64, OrganelleError> {
     // Integers beyond 2^53 round through f64; reject rather than
     // silently accept the rounded value (wave64, as auc/gini).
-    if let Some(u) = input[key].as_u64() {
+    let v = field(input, key)?;
+    if let Some(u) = v.as_u64() {
         if u > (1u64 << 53) {
             return Err(err("integer beyond exact f64 range"));
         }
     }
-    if let Some(i) = input[key].as_i64() {
+    if let Some(i) = v.as_i64() {
         if i.unsigned_abs() > (1u64 << 53) {
             return Err(err("integer beyond exact f64 range"));
         }
     }
-    input[key]
-        .as_f64()
+    v.as_f64()
         .filter(|f| f.is_finite())
-        .ok_or_else(|| err(format!("{key} required (finite number)")))
+        .ok_or_else(|| err(format!("{key}: expected finite number, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn num_or(input: &Value, key: &str, default: f64) -> Result<f64, OrganelleError> {
@@ -161,7 +212,7 @@ pub fn ssim(
 fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("object input required"))?;
+        .ok_or_else(|| err(format!("object input required, got {}", shape(input))))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
         return Err(err(format!("unknown field {}", echo(k))));
     }
@@ -179,21 +230,17 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 num_or(input, "k1", 0.01)?,
                 num_or(input, "k2", 0.03)?,
             );
-            let (xa, ya) = (
-                input["x"]
-                    .as_array()
-                    .ok_or_else(|| err("number array required"))?,
-                input["y"]
-                    .as_array()
-                    .ok_or_else(|| err("number array required"))?,
-            );
+            let (xa, ya) = (req_array(input, "x")?, req_array(input, "y")?);
             if xa.len() != ya.len() {
                 return Err(err("samples must have equal length"));
             }
             if xa.len() > 1_000_000 {
                 return Err(err("samples capped at 1000000"));
             }
-            let (x, y) = (f64_list(&input["x"])?, f64_list(&input["y"])?);
+            let (x, y) = (
+                f64_list_named(&input["x"], "x")?,
+                f64_list_named(&input["y"], "y")?,
+            );
             Ok(
                 serde_json::json!({"ssim": ssim(&x, &y, dynamic_range, k1, k2)?,
                 "n": x.len()}),
@@ -216,8 +263,8 @@ pub fn manifest() -> OrganelleManifest {
         contracts: vec![Contract {
             op: "ssim".to_string(),
             description: "Structural similarity of equal-length samples".to_string(),
-            input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x","y"],"properties":{"x":{"type":"array","minItems":1,"maxItems":1000000,"items":{"type":"number"}},"y":{"type":"array","minItems":1,"maxItems":1000000,"items":{"type":"number"}},"dynamic_range":{"type":"number","minimum":0},"k1":{"type":"number","minimum":0},"k2":{"type":"number","minimum":0}}}),
-            mutation_class: None,
+            input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["x","y"],"properties":{"x":{"type":"array","minItems":1,"maxItems":1000000,"items":{"type":"number","description":"finite; integers beyond 2^53 rejected (handler-enforced)"}},"y":{"type":"array","minItems":1,"maxItems":1000000,"description":"must have the same length as x (handler-enforced)","items":{"type":"number","description":"finite; integers beyond 2^53 rejected (handler-enforced)"}},"dynamic_range":{"type":"number","minimum":0,"description":"must be > 0 (exclusive bound, handler-enforced); default 255"},"k1":{"type":"number","minimum":0,"description":"must be > 0 (exclusive bound, handler-enforced); default 0.01"},"k2":{"type":"number","minimum":0,"description":"must be > 0 (exclusive bound, handler-enforced); default 0.03"}}}),
+            mutation_class: Some(MutationClass::ReadOnly),
             required_capability: None,
         }],
         authority: Authority {

@@ -16,17 +16,71 @@ fn err(m: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", m)
 }
 
-/// Wave100: bounded/masked error echo.
+/// Wave133: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes;
+/// truncation is now marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars().take(64).map(|c| {
-        if c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}') { '?' } else { c }
-    }).collect()
+    let mut out: String = s
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_control() || is_invisible(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave133: name the actual JSON shape; non-object inputs and
+/// mistyped fields were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+/// Wave133: missing vs null vs mistyped are distinct error classes.
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
+#[allow(dead_code)]
+fn req_str<'a>(input: &'a Value, key: &str) -> Result<&'a str, OrganelleError> {
+    let v = field(input, key)?;
+    v.as_str()
+        .ok_or_else(|| err(format!("{key}: expected string, got {}", shape(v))))
+}
+#[allow(dead_code)]
+fn req_array<'a>(input: &'a Value, key: &str) -> Result<&'a Vec<Value>, OrganelleError> {
+    let v = field(input, key)?;
+    v.as_array()
+        .ok_or_else(|| err(format!("{key}: expected array, got {}", shape(v))))
 }
 
 fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("object input required"))?;
+        .ok_or_else(|| err(format!("object input required, got {}", shape(input))))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
         return Err(err(format!("unknown field {}", echo(k))));
     }
@@ -161,8 +215,10 @@ pub fn search(docs: &[(String, String)], query: &str) -> Result<Value, Organelle
 /// Wave100: canonical identity (non-blank, unpadded, <=4096 chars, no
 /// control/invisible/bidi characters minting lookalikes).
 fn canonical_id(s: &str) -> bool {
-    !s.is_empty() && s.trim() == s && s.chars().count() <= 4096
-        && !s.chars().any(|c| c.is_control() || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'))
+    !s.is_empty()
+        && s.trim() == s
+        && s.chars().count() <= 4096
+        && !s.chars().any(|c| c.is_control() || is_invisible(c))
 }
 pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
     match op {
@@ -170,12 +226,8 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
             check_keys(input, &["documents", "query"])?;
             // Wave100: query type-checked first (was masked by document
             // errors) and caps checked before cloning document strings.
-            let query = input["query"]
-                .as_str()
-                .ok_or_else(|| err("query required"))?;
-            let arr = input["documents"]
-                .as_array()
-                .ok_or_else(|| err("documents: array required"))?;
+            let query = req_str(input, "query")?;
+            let arr = req_array(input, "documents")?;
             if arr.len() > 100_000 {
                 return Err(err("search: documents capped at 100000"));
             }
@@ -189,16 +241,36 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 }
             }
             let mut docs = Vec::new();
-            for d in arr {
+            for (i, d) in arr.iter().enumerate() {
+                if !d.is_object() {
+                    return Err(err(format!(
+                        "documents[{i}]: expected object, got {}",
+                        shape(d)
+                    )));
+                }
                 check_keys(d, &["id", "text"])?;
+                let id = d
+                    .get("id")
+                    .ok_or_else(|| err(format!("documents[{i}].id: missing required field")))?;
+                let text = d
+                    .get("text")
+                    .ok_or_else(|| err(format!("documents[{i}].text: missing required field")))?;
                 docs.push((
-                    d["id"]
-                        .as_str()
-                        .ok_or_else(|| err("documents[].id required"))?
+                    id.as_str()
+                        .ok_or_else(|| {
+                            err(format!(
+                                "documents[{i}].id: expected string, got {}",
+                                shape(id)
+                            ))
+                        })?
                         .to_string(),
-                    d["text"]
-                        .as_str()
-                        .ok_or_else(|| err("documents[].text required"))?
+                    text.as_str()
+                        .ok_or_else(|| {
+                            err(format!(
+                                "documents[{i}].text: expected string, got {}",
+                                shape(text)
+                            ))
+                        })?
                         .to_string(),
                 ));
             }
@@ -206,7 +278,7 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
         }
         "trigrams" => {
             check_keys(input, &["text"])?;
-            trigrams_op(input["text"].as_str().ok_or_else(|| err("text required"))?)
+            trigrams_op(req_str(input, "text")?)
         }
         _ => Err(OrganelleError::not_found(format!(
             "unknown op {}",
@@ -219,8 +291,8 @@ pub fn manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(), name: "trigram-search".to_string(), codon: "tg".to_string(),
         version: "1.0.0".to_string(), description: "Substring search via trigram inverted index + exact verification (substring-search-arbitrary-mid-string)".to_string(),
-        contracts: vec![Contract { op: "search".to_string(), description: "exact substring search over documents via trigram index".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["documents","query"],"properties":{"documents":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["id","text"],"properties":{"id":{"type":"string","minLength":1,"maxLength":4096},"text":{"type":"string"}}}},"query":{"type":"string","minLength":1,"maxLength":100000}}}), mutation_class: None, required_capability: None },
-            Contract { op: "trigrams".to_string(), description: "unique lowercase char trigrams of text".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","minLength":1,"maxLength":1000000}}}), mutation_class: None, required_capability: None }],
+        contracts: vec![Contract { op: "search".to_string(), description: "exact substring search over documents via trigram index".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["documents","query"],"properties":{"documents":{"type":"array","minItems":1,"maxItems":100000,"items":{"type":"object","additionalProperties":false,"required":["id","text"],"properties":{"id":{"type":"string","minLength":1,"maxLength":4096,"description":"canonical identity: unpadded, unique, no control/invisible/bidi characters"},"text":{"type":"string","description":"total text across documents capped at 10000000 bytes (handler-enforced)"}}}},"query":{"type":"string","minLength":1,"maxLength":100000}}}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None },
+            Contract { op: "trigrams".to_string(), description: "unique lowercase char trigrams of text".to_string(), input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["text"],"properties":{"text":{"type":"string","minLength":1,"maxLength":1000000}}}), mutation_class: Some(MutationClass::ReadOnly), required_capability: None }],
         authority: Authority { mutation_class: MutationClass::ReadOnly, declared_valence: Valence::Proven, required_capability: None, granted_capabilities: vec![] },
         transports: Transport::all().to_vec(),
         receipt_policy: ReceiptPolicy { content_addressed: true, algorithm: RECEIPT_ALGORITHM.to_string(), chain: true },

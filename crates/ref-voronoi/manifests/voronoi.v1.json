@@ -1,13 +1,12 @@
 {
-    "authority": {
-        "declared_valence": "proven",
-        "granted_capabilities": [],
-        "mutation_class": "read_only",
-        "required_capability": null
-    },
+    "schema_version": "1",
+    "name": "voronoi",
     "codon": "vo",
+    "version": "1.0.0",
+    "description": "Reference Voronoi assignment organelle (ALGOS voronoi_partition.py port)",
     "contracts": [
         {
+            "op": "distance",
             "description": "Euclidean distance between two points",
             "input_schema": {
                 "additionalProperties": false,
@@ -35,9 +34,10 @@
                 ],
                 "type": "object"
             },
-            "op": "distance"
+            "mutation_class": "read_only"
         },
         {
+            "op": "nearest",
             "description": "Index of nearest seed (ties by index)",
             "input_schema": {
                 "additionalProperties": false,
@@ -70,16 +70,19 @@
                 ],
                 "type": "object"
             },
-            "op": "nearest"
+            "mutation_class": "read_only"
         },
         {
+            "op": "assign",
             "description": "Group points by nearest seed index",
             "input_schema": {
                 "additionalProperties": false,
                 "properties": {
                     "points": {
+                        "description": "work budget: points*seeds at most 16000000 (handler-enforced); seeds must be non-empty when points is non-empty",
                         "items": {
                             "items": {
+                                "description": "finite; integers beyond 2^53 rejected (handler-enforced)",
                                 "type": "number"
                             },
                             "maxItems": 2,
@@ -92,6 +95,7 @@
                     "seeds": {
                         "items": {
                             "items": {
+                                "description": "finite; integers beyond 2^53 rejected (handler-enforced)",
                                 "type": "number"
                             },
                             "maxItems": 2,
@@ -108,22 +112,24 @@
                 ],
                 "type": "object"
             },
-            "op": "assign"
+            "mutation_class": "read_only"
         }
     ],
-    "description": "Reference Voronoi assignment organelle (ALGOS voronoi_partition.py port)",
-    "name": "voronoi",
-    "receipt_policy": {
-        "algorithm": "sha256",
-        "chain": true,
-        "content_addressed": true
+    "authority": {
+        "mutation_class": "read_only",
+        "declared_valence": "proven",
+        "required_capability": null,
+        "granted_capabilities": []
     },
-    "schema_version": "1",
     "transports": [
         "native",
         "unix_socket",
         "mcp",
         "rest"
     ],
-    "version": "1.0.0"
+    "receipt_policy": {
+        "content_addressed": true,
+        "algorithm": "sha256",
+        "chain": true
+    }
 }

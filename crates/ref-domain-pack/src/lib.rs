@@ -13,21 +13,65 @@ fn err(msg: impl Into<String>) -> OrganelleError {
     OrganelleError::new("rejected", msg)
 }
 
-/// Wave98: bounded/masked error echo.
+/// Wave133: extended invisible set (variation selectors incl.
+/// supplement, tag chars, Hangul fillers, grapheme joiner, braille
+/// blank, ...) — the earlier set leaked these through error echoes;
+/// truncation is now marked with U+2026.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+        | '\u{17b4}' | '\u{17b5}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
 fn echo(s: &str) -> String {
-    s.chars()
+    let mut out: String = s
+        .chars()
         .take(64)
         .map(|c| {
-            if c.is_control()
-                || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-                    | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
-            {
+            if c.is_control() || is_invisible(c) {
                 '?'
             } else {
                 c
             }
         })
-        .collect()
+        .collect();
+    if s.chars().count() > 64 {
+        out.push('\u{2026}');
+    }
+    out
+}
+/// Wave133: name the actual JSON shape; non-object inputs and
+/// mistyped fields were masked behind a generic "required".
+fn shape(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+/// Wave133: missing vs null vs mistyped are distinct error classes.
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a Value, OrganelleError> {
+    input
+        .get(key)
+        .ok_or_else(|| err(format!("{key}: missing required field")))
+}
+#[allow(dead_code)]
+fn req_str<'a>(input: &'a Value, key: &str) -> Result<&'a str, OrganelleError> {
+    let v = field(input, key)?;
+    v.as_str()
+        .ok_or_else(|| err(format!("{key}: expected string, got {}", shape(v))))
+}
+#[allow(dead_code)]
+fn req_array<'a>(input: &'a Value, key: &str) -> Result<&'a Vec<Value>, OrganelleError> {
+    let v = field(input, key)?;
+    v.as_array()
+        .ok_or_else(|| err(format!("{key}: expected array, got {}", shape(v))))
 }
 #[allow(dead_code)]
 fn f64_list(v: &Value) -> Result<Vec<f64>, OrganelleError> {
@@ -68,7 +112,7 @@ fn point(v: &Value) -> Result<(f64, f64), OrganelleError> {
 fn check_keys(input: &Value, allowed: &[&str]) -> Result<(), OrganelleError> {
     let obj = input
         .as_object()
-        .ok_or_else(|| err("object input required"))?;
+        .ok_or_else(|| err(format!("object input required, got {}", shape(input))))?;
     if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
         return Err(err(format!("unknown field {}", echo(k))));
     }
@@ -89,10 +133,7 @@ fn str_list(v: &Value) -> Result<Vec<String>, OrganelleError> {
 }
 #[allow(dead_code)]
 fn text_of(input: &Value, key: &str) -> Result<String, OrganelleError> {
-    input[key]
-        .as_str()
-        .map(String::from)
-        .ok_or_else(|| err(format!("{key} required (string)")))
+    req_str(input, key).map(String::from)
 }
 #[allow(dead_code)]
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -132,10 +173,19 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 Some(v) => v
                     .as_u64()
                     .filter(|n| (1..=1_000_000).contains(n))
-                    .ok_or_else(|| err("max_tokens must be an integer in 1..=1000000"))?,
+                    .ok_or_else(|| {
+                        err(format!(
+                            "max_tokens must be an integer in 1..=1000000, got {}",
+                            shape(v)
+                        ))
+                    })?,
             };
             let prompt = text_of(input, "prompt")?;
-            if prompt.trim().is_empty() || prompt.chars().count() > 100_000 {
+            if prompt
+                .chars()
+                .all(|c| c.is_whitespace() || c.is_control() || is_invisible(c))
+                || prompt.chars().count() > 100_000
+            {
                 return Err(err("prompt must be non-blank, capped at 100000 chars"));
             }
             Ok(serde_json::json!({"model": "llama-3.3-70b-versatile",
@@ -161,7 +211,10 @@ pub fn handle_op(op: &str, input: &Value) -> Result<Value, OrganelleError> {
                 }
                 code = code.trim().to_string();
             }
-            if code.is_empty() {
+            if code
+                .chars()
+                .all(|c| c.is_whitespace() || c.is_control() || is_invisible(c))
+            {
                 return Err(err("no code content after fence stripping"));
             }
             Ok(serde_json::json!({"code": code, "bytes": code.len()}))
@@ -187,21 +240,21 @@ pub fn manifest() -> OrganelleManifest {
                 op: "workorders".to_string(),
                 description: "Dispatch table: name, prompt, out_file".to_string(),
                 input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":[],"properties":{}}),
-                mutation_class: None,
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "payload".to_string(),
                 description: "Chat payload for a workorder prompt".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["prompt"],"properties":{"prompt":{"type":"string","minLength":1,"maxLength":100000},"max_tokens":{"type":"integer","minimum":1,"maximum":1000000}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["prompt"],"properties":{"prompt":{"type":"string","minLength":1,"maxLength":100000,"description":"non-blank: whitespace/control/invisible-only prompts rejected (handler-enforced)"},"max_tokens":{"type":"integer","minimum":1,"maximum":1000000}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
             Contract {
                 op: "strip_fences".to_string(),
                 description: "Strip markdown fences from model output".to_string(),
-                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["content"],"properties":{"content":{"type":"string","minLength":1,"maxLength":1000000}}}),
-                mutation_class: None,
+                input_schema: serde_json::json!({"type":"object","additionalProperties":false,"required":["content"],"properties":{"content":{"type":"string","minLength":1,"maxLength":1000000,"description":"must contain non-blank code after fence stripping (handler-enforced)"}}}),
+                mutation_class: Some(MutationClass::ReadOnly),
                 required_capability: None,
             },
         ],
